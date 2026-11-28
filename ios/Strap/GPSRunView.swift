@@ -475,7 +475,7 @@ struct GPSRunView: View {
             at: workoutClock, connected: store.band.isConnected)
 
         return ZStack(alignment: .top) {
-            // Three-page TabView
+            // Exactly two swipe pages: combined strain/HR and GPS map
             TabView(selection: $workoutPage) {
                 // PAGE 1: Activity Strain
                 ActivityStrainPage(
@@ -494,22 +494,7 @@ struct GPSRunView: View {
                 )
                 .tag(WorkoutPage.strain)
 
-                // PAGE 2: Heart Rate
-                HeartRatePage(
-                    elapsedSeconds: recorder.elapsedSeconds,
-                    currentHR: currentHR,
-                    avgHR: recorder.currentSession?.metrics.averageHeartRate,
-                    activityStrain: recorder.liveActivityStrain,
-                    calories: recorder.liveCalories,
-                    hrHistory: hrHistory,
-                    isConnected: store.band.isConnected,
-                    isPaused: recorder.phase == .paused,
-                    maxHR: store.maxHeartRate,
-                    restingHR: store.measuredRestingHR
-                )
-                .tag(WorkoutPage.heartRate)
-
-                // PAGE 3: Map
+                // PAGE 2: GPS map
                 MapPage(
                     elapsedSeconds: recorder.elapsedSeconds,
                     distanceMeters: recorder.distanceMeters,
@@ -571,7 +556,7 @@ struct GPSRunView: View {
 // MARK: - Supporting Views
 
 enum WorkoutPage: Hashable {
-    case strain, heartRate, map
+    case strain, map
 }
 
 struct HeartRateSample: Identifiable {
