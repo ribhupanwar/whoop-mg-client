@@ -50,7 +50,7 @@ jobs:
       - name: Select Xcode 26 for native Liquid Glass
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: '26.0'
+          xcode-version: '26.2'
 
       - name: Verify Swift SDK
         run: |
@@ -125,7 +125,13 @@ jobs:
       - name: Unit tests on a concrete iPhone simulator
         run: |
           set -uo pipefail
-          UDID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(v["udid"] for k in sorted(d, reverse=True) for v in d[k] if v.get("isAvailable") and v["name"].startswith("iPhone")))')
+          xcodebuild -project ios/Strap.xcodeproj -scheme Strap -showdestinations > ios-destinations.log 2>&1
+          UDID=$(awk '/Ineligible destinations/ {exit} /platform:iOS Simulator/ && /name:iPhone/ {print}' ios-destinations.log \
+            | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p')
+          if [ -z "$UDID" ]; then
+            tail -25 ios-destinations.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
           echo "Using simulator $UDID"
           xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
             -destination "platform=iOS Simulator,id=$UDID" \
@@ -296,7 +302,7 @@ jobs:
         run: |
           for log in build.log test.log archive.log; do
             if [ -f "$log" ]; then
-              grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" "$log" | head -30 | while IFS= read -r line; do
+              grep -Ei 'error:|failed|unable to find|\.swift:[0-9]+:[0-9]+: warning:' "$log" | head -30 | while IFS= read -r line; do
                 echo "::error::$line"
               done || true
             fi
@@ -310,6 +316,7 @@ jobs:
           path: |
             build.log
             test.log
+            ios-destinations.log
             archive.log
           if-no-files-found: ignore
 
