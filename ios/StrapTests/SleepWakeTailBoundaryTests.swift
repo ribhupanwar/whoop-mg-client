@@ -288,6 +288,20 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         }) + awake).first?.endUnix, interruption - 1)
     }
 
+    func testStableWristAfterFinalWakeDoesNotImplyResumption() throws {
+        let (early, wake, _) = capture(upSeconds: 0)
+        let movementEnd = wake + 3 * 60
+        let restEnd = movementEnd + 7 * 60
+        let movement = (wake..<movementEnd).map { row($0, hr: 83, accel: 0.2, state: 3) }
+        let settledAwake = (movementEnd..<restEnd).map { row($0, hr: 59, accel: 0.008, state: 3) }
+        let laterMovement = (restEnd..<(restEnd + 600)).map { row($0, hr: 81, accel: 0.2, state: 3) }
+        let period = try XCTUnwrap(SleepDetect.detect(early).first)
+        let rows = early + movement + settledAwake + laterMovement
+        XCTAssertNil(SleepDetect.observedShortResumption(after: period, samples: rows,
+                                                        before: restEnd + 600))
+        XCTAssertEqual(SleepDetect.detect(rows).first?.endUnix, period.endUnix)
+    }
+
     func testWakeAnchorMinuteCanBeQuietBeforeObservedMovementAndResettling() throws {
         let (early, wake, _) = capture(upSeconds: 0)
         let anchor = (wake..<(wake + 60)).map { row($0, hr: 55, accel: 0.008, state: 3) }

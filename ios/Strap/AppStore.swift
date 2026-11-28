@@ -344,8 +344,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Manual End Sleep immediately bounds the active sleep session and triggers
-    /// full recalculation and morning journal progression.
+    /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
         guard let session = band.latestSleepSession, let lastUnix = band.summary?.lastUnix else { return }
         let now = Int(Date().timeIntervalSince1970)
@@ -355,16 +354,9 @@ final class AppStore: ObservableObject {
         guard expectedSessionID == sessionID, sleepLifecycle.phase == .detected,
               sleepLifecycle.sessionID == sessionID,
               session.canEndNow(lastObservedUnix: lastUnix, nowUnix: now) else { return }
-        let nowUnix = max(session.startUnix + 60, min(now, lastUnix + 60))
-
-        let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
-        let updated = SleepCorrectionStore.saving([session.startUnix, nowUnix], for: session.sourcePeriod,
-                                                  overrides: overrides, explicitlyEndSleep: true,
-                                                  competingPeriods: band.sleepCorrectionSourcePeriods)
-        UserDefaults.standard.set(updated, forKey: SleepCorrectionStore.defaultsKey)
-
-        let correctedID = session.applyingSavedBounds(updated).lifecycleID
-        sleepLifecycle.end(sessionID: sessionID, at: nowUnix, resultingSessionID: correctedID)
+        // The current right edge is the archive frontier. Completing the
+        // lifecycle leaves that automatic boundary eligible for late history.
+        sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
         sleepLifecyclePersistence.save(sleepLifecycle)
         band.notifySleepCorrectionChanged()
     }

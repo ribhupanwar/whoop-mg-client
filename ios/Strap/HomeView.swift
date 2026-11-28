@@ -945,7 +945,7 @@ struct HomeView: View {
                             Button("Cancel", role: .cancel) {}
                             Button("End Sleep", role: .destructive) { store.endSleepNow(expectedSessionID: endSleepSessionID) }
                         } message: {
-                            Text("Only confirm if you have finished sleeping. This saves a manual wake time that later band history will not extend automatically. If you plan to return to bed, cancel. You can remove the correction using Automatic Detection in Sleep Analysis.")
+                            Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
                         }
 
                         Button {

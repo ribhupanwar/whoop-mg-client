@@ -193,14 +193,40 @@ final class SleepSessionTests: XCTestCase {
         XCTAssertEqual(insufficient.map(\.endUnix), [oldEnd])
     }
 
+    func testOrphanedEditedSnapshotCanReconcileWhenAutomaticOnsetMovesLater() throws {
+        let oldEnd = start + 68 * 60
+        let newStart = oldEnd - 10 * 60
+        let newEnd = newStart + 4 * 3600
+        let stale = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: oldEnd,
+            staging: .unavailable, heartRate: [], movementBouts: 0,
+            isEdited: true, sourceEndUnix: oldEnd, bandSleepConfirmed: false)
+        let restored = try JSONDecoder().decode(SleepSession.self, from: JSONEncoder().encode(stale))
+        let rows = (start..<newEnd).map { confirmedSleepSample($0) }
+        let period = SleepPeriod(startUnix: newStart, endUnix: newEnd - 1,
+                                 quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        let fresh = SleepSession.make(samples: rows, period: period)
+        let repaired = SleepSession.retainingUncovered(previous: [restored], fresh: [fresh],
+            coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix, samples: rows)
+        XCTAssertEqual(repaired, [fresh])
+        let duplicate = SleepSession.retainingUncovered(previous: repaired, fresh: [fresh],
+            coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix, samples: rows)
+        XCTAssertEqual(duplicate, repaired)
+        let protected = SleepSession.retainingUncovered(previous: [restored], fresh: [fresh],
+            coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix, samples: rows,
+            overrides: [String(start): [start, oldEnd]])
+        XCTAssertEqual(protected.map(\.endUnix), [oldEnd])
+        XCTAssertEqual(protected.map(\.isEdited), [true])
+    }
+
     func testUnchangedAutomaticWindowDoesNotCreateManualWakeLock() {
         let provisional = period(68 * 60)
         let bounds = [provisional.startUnix, provisional.endUnix + 1]
         XCTAssertTrue(SleepCorrectionStore.saving(bounds, for: provisional, overrides: [:]).isEmpty)
-        let explicit = SleepCorrectionStore.saving(bounds, for: provisional, overrides: [:],
-                                                   explicitlyEndSleep: true)
-        XCTAssertEqual(explicit[String(provisional.startUnix)], bounds)
-        XCTAssertEqual(SleepCorrectionStore.saving(bounds, for: provisional, overrides: explicit), explicit)
+        let manual = [bounds[0], bounds[1] - 60]
+        let explicit = SleepCorrectionStore.saving(manual, for: provisional, overrides: [:])
+        XCTAssertEqual(explicit[String(provisional.startUnix)], manual)
+        XCTAssertEqual(SleepCorrectionStore.saving(manual, for: provisional, overrides: explicit), explicit)
         let changed = [bounds[0], bounds[1] + 60]
         XCTAssertEqual(SleepCorrectionStore.saving(changed, for: provisional, overrides: [:])[String(bounds[0])], changed)
     }
@@ -213,7 +239,7 @@ final class SleepSessionTests: XCTestCase {
         let refreshed = SleepCorrectionStore.EditorSnapshot(period: full,
             displayed: [full.startUnix, full.endUnix + 1])
         XCTAssertFalse(initial.canSave(initial.displayed, current: refreshed))
-        XCTAssertFalse(initial.canSave(initial.displayed, current: refreshed, explicitlyEnding: true))
+        XCTAssertFalse(initial.canSave([full.startUnix, full.endUnix], current: refreshed))
         XCTAssertFalse(refreshed.canSave(refreshed.displayed, current: refreshed))
         XCTAssertTrue(refreshed.canSave([full.startUnix, full.endUnix], current: refreshed))
     }

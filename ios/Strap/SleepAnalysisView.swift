@@ -15,6 +15,8 @@ struct SleepAnalysisView: View {
     @State private var preparingSleepExport = false
     @State private var showSleepEditor = false
     @State private var confirmEndSleep = false
+    @State private var endSleepNowSessionID: String?
+    @State private var confirmEndSleepNow = false
     @State private var confirmShortenedSleep = false
     @State private var sleepEditorSnapshot: SleepCorrectionStore.EditorSnapshot?
     @State private var sleepEditorSessionID: String?
@@ -107,7 +109,9 @@ struct SleepAnalysisView: View {
                     Button("End Sleep") {
                         confirmEndSleep = true
                     }
-                    .disabled(correctedSleepEnd <= correctedSleepStart || !sleepEditorIsCurrent)
+                    .disabled(correctedSleepEnd <= correctedSleepStart || !sleepEditorIsCurrent ||
+                        sleepEditorSnapshot?.displayed == [Int(correctedSleepStart.timeIntervalSince1970),
+                                                          Int(correctedSleepEnd.timeIntervalSince1970)])
                     .accessibilityHint("Confirm the selected wake-up time as the end of this sleep session")
                     if session?.isEdited == true {
                         Button("Use Automatic Detection", role: .destructive) {
@@ -157,7 +161,7 @@ struct SleepAnalysisView: View {
         }
         .alert("End Sleep?", isPresented: $confirmEndSleep) {
             Button("Cancel", role: .cancel) {}
-            Button("End Sleep") { saveSleepCorrection(explicitlyEndSleep: true) }
+            Button("End Sleep") { saveSleepCorrection() }
         } message: {
             Text("Set the sleep end to the selected time? Only confirm if you have finished sleeping. This creates a manual correction; later band history will not extend it automatically. You can remove it using Automatic Detection.")
         }
@@ -205,15 +209,15 @@ struct SleepAnalysisView: View {
         return "Time in bed: \\(CoachFormat.duration(Double(previous) / 3600)) → \\(CoachFormat.duration(Double(proposed) / 3600))."
     }
 
-    private func saveSleepCorrection(explicitlyEndSleep: Bool = false) {
+    private func saveSleepCorrection() {
         let times = [Int(correctedSleepStart.timeIntervalSince1970),
                      Int(correctedSleepEnd.timeIntervalSince1970)]
         guard sleepEditorIsCurrent, let current = currentSleepEditorSnapshot else { return }
-        guard sleepEditorSnapshot?.canSave(times, current: current, explicitlyEnding: explicitlyEndSleep) == true
+        guard sleepEditorSnapshot?.canSave(times, current: current) == true
         else { showSleepEditor = false; return }
         let oldCorrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
         let corrections = SleepCorrectionStore.saving(
-            times, for: current.period, overrides: oldCorrections, explicitlyEndSleep: explicitlyEndSleep,
+            times, for: current.period, overrides: oldCorrections,
             competingPeriods: store.band.sleepCorrectionSourcePeriods
         )
         guard corrections != oldCorrections else { showSleepEditor = false; return }
@@ -365,7 +369,9 @@ struct SleepAnalysisView: View {
     }
 
     private func canEndSleepNow(at now: Date) -> Bool {
-        guard let period = editablePeriod, let session else { return false }
+        guard let period = editablePeriod, let session,
+              store.sleepLifecycle.phase == .detected,
+              store.sleepLifecycle.sessionID == session.lifecycleID else { return false }
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
         guard SleepCorrectionStore.times(for: period, overrides: corrections) == nil else { return false }
         return session.canEndNow(lastObservedUnix: store.band.summary?.lastUnix,
@@ -373,18 +379,9 @@ struct SleepAnalysisView: View {
     }
 
     private func requestEndSleepNow() {
-        let now = Date()
-        guard canEndSleepNow(at: now), let snapshot = currentSleepEditorSnapshot else { return }
-        let start = Date(timeIntervalSince1970: Double(snapshot.displayed[0]))
-        guard now > start, now.timeIntervalSince(start) <= 86400 else {
-            openSleepEditor()
-            return
-        }
-        sleepEditorSnapshot = snapshot
-        sleepEditorSessionID = session?.lifecycleID
-        correctedSleepStart = start
-        correctedSleepEnd = now
-        confirmEndSleep = true
+        guard canEndSleepNow(at: Date()), let session else { return }
+        endSleepNowSessionID = session.lifecycleID
+        confirmEndSleepNow = true
     }
 
     private var lastNightPanel: some View {
@@ -426,7 +423,13 @@ struct SleepAnalysisView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(Color.appSleep)
-                        .accessibilityHint("Confirm ending the current sleep at the present time")
+                        .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
+                        .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
+                            Button("Cancel", role: .cancel) {}
+                            Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
+                        } message: {
+                            Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
+                        }
                         .padding(.bottom, 12)
                     }
                 }
