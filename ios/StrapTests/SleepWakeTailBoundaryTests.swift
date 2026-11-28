@@ -313,6 +313,50 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(SleepDetect.observedShortResumption(after: period, samples: rows, before: end), end - 1)
     }
 
+    func testAutomaticPartialArchiveDoesNotPublishCompletedActivityBeforeAnyTap() throws {
+        let midnight = try XCTUnwrap(Calendar.current.date(from: DateComponents(
+            year: 2026, month: 10, day: 18, hour: 0)))
+        let frontier = Int(midnight.timeIntervalSince1970)
+        let start = frontier - 68 * 60
+        let wake = frontier + 4 * 3600
+        let active = ((start - 600)..<start).map { row($0, hr: 85, accel: 0.2, state: 0) }
+        let early = (start..<frontier).map { row($0, hr: 55, accel: 0.006, state: 1) }
+        let late = (frontier..<wake).map { row($0, hr: 53, accel: 0.006, state: 2) }
+        let awake = (wake..<(wake + 25 * 60)).map { row($0, hr: 85, accel: 0.2, state: 3) }
+        let partial = CaptureSummary.make(samples: active + early, sex: .unspecified, maxHR: nil)
+        let restored = try JSONDecoder().decode(CaptureSummary.self, from: JSONEncoder().encode(partial))
+        let provisional = try XCTUnwrap(restored.latestSleepSession)
+        XCTAssertEqual(provisional.endUnix, frontier)
+        XCTAssertFalse(provisional.isEdited)
+        XCTAssertTrue(restored.latestSleepWakePending, "Home must withhold the wake time and scores after relaunch")
+        let provisionalDays = DailyAnalysis.metrics(from: active + early, sex: .unspecified, maxHR: nil,
+            analyzedSleepSessions: restored.sleepSessions, provisionalSleepSessionID: restored.provisionalSleepSessionID)
+        XCTAssertNil(DailyAnalysis.recoveryDay(for: provisional, in: provisionalDays))
+
+        let rows = active + early + late + awake
+        var complete = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil)
+        var stale = restored
+        stale.refreshLatestSleepWakeEvidence(samples: rows)
+        XCTAssertTrue(stale.latestSleepWakePending, "Valid sleep after the obsolete boundary is not wake evidence")
+        XCTAssertFalse(SleepDetect.hasObservedFinalWake(after: provisional.endUnix,
+                                                         samples: active + early + awake),
+                       "A gap followed by later activity does not validate the frontier")
+
+        complete.sleepSessions = SleepSession.retainingUncovered(
+            previous: restored.sleepSessions ?? [], fresh: complete.sleepSessions ?? [],
+            coverageStart: complete.firstUnix, coverageEnd: complete.lastUnix, samples: rows
+        )
+        complete.refreshLatestSleepWakeEvidence(samples: rows)
+        XCTAssertEqual(complete.sleepSessions?.map(\.endUnix), [wake])
+        XCTAssertEqual(complete.latestSleepSession?.isEdited, false)
+        XCTAssertFalse(complete.latestSleepWakePending)
+        let days = DailyAnalysis.metrics(from: rows, sex: .unspecified, maxHR: nil,
+            analyzedSleepSessions: complete.sleepSessions, provisionalSleepSessionID: complete.provisionalSleepSessionID)
+        XCTAssertEqual(days.compactMap(\.sleepEndUnix), [wake - 1])
+        let final = try XCTUnwrap(complete.latestSleepSession)
+        XCTAssertEqual(DailyAnalysis.recoveryDay(for: final, in: days)?.sleepHours, final.asleepHours)
+    }
+
     func testSleepEndWithPartialArchiveReplaysIntoOneFullSessionAfterRelaunch() throws {
         let day = Calendar.current.date(from: DateComponents(
             year: 2026, month: 11, day: 18, hour: 0, minute: 0))!

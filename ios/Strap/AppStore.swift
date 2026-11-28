@@ -309,28 +309,29 @@ final class AppStore: ObservableObject {
     /// Issue #160: Keep the published sleep lifecycle synchronized with confirmed
     /// sensor sessions without prematurely finalizing or reopening past nights.
     private func syncSleepLifecycle(_ fresh: CaptureSummary?) {
-        guard let session = fresh?.latestSleepSession else { return }
+        guard let fresh, let session = fresh.latestSleepSession else { return }
         let sessionID = session.lifecycleID
         let nowUnix = Int(Date().timeIntervalSince1970)
-        let isOngoing = session.canEndNow(lastObservedUnix: fresh?.lastUnix, nowUnix: nowUnix)
+        let wakePending = fresh.latestSleepWakePending
+        let isOngoing = wakePending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.band.latestSleepSession?.lifecycleID == sessionID else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
-                session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: isOngoing
+                session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: wakePending
             )
             self.sleepLifecycle.completeWhenSuperseded(by: session.startUnix)
-            if isOngoing {
-                self.sleepLifecycle.resume(sessionID: sessionID)
+            if wakePending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
-            } else if self.sleepLifecycle.sessionID == sessionID {
-                if session.isEdited || (fresh?.lastUnix ?? 0) - session.endUnix >= SleepDetect.wakeObservationWindowS {
-                    self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
+                if isOngoing {
+                    self.sleepLifecycle.resume(sessionID: sessionID)
                 } else {
                     self.sleepLifecycle.observeProvisionalWake(sessionID: sessionID)
                 }
+            } else if self.sleepLifecycle.sessionID == sessionID {
+                self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
                 self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
             }
             if self.sleepLifecycle != previous {

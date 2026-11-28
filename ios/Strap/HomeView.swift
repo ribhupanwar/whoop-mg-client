@@ -1,16 +1,5 @@
 import SwiftUI
 
-/// Presentation only: an existing unresolved wake is not a confirmed split sleep.
-/// Never infer pending sleep from a six-hour duration or a sync freshness limit.
-enum HomeProvisionalSleepNotice {
-    static func shouldShow(phase: SleepLifecyclePhase, lifecycleID: String?, latestID: String?,
-                           isEdited: Bool, isCurrentDay: Bool, isPreview: Bool) -> Bool {
-        guard phase == .provisionalWake, let lifecycleID, !lifecycleID.isEmpty,
-              lifecycleID == latestID, !isEdited, isCurrentDay, !isPreview else { return false }
-        return true
-    }
-}
-
 /// Home — ports the approved mockup's structure and ordering.
 /// Live mode: every unmeasured metric is "—"; waiting states say what is needed.
 /// Demo mode: labelled sample values behind the persistent banner.
@@ -571,7 +560,8 @@ struct HomeView: View {
     }
 
     private var sleepPercent: Int? {
-        guard let score = store.band.lastSleepAnalysis?.performancePct, score.isFinite else { return nil }
+        guard store.band.summary?.latestSleepWakePending != true,
+              let score = store.band.lastSleepAnalysis?.performancePct, score.isFinite else { return nil }
         return Int(min(100, max(0, score)).rounded())
     }
 
@@ -670,6 +660,7 @@ struct HomeView: View {
         if let reason = store.band.recovery.reason {
             return "\(reason). Each history capture adds its own days; baselines need a week of them."
         }
+        if store.band.summary?.latestSleepWakePending == true { return "Waiting for band history to confirm wake." }
         if store.band.isAnalyzingHistory { return "Updating the saved sleep window and its metrics…" }
         if let session = store.band.latestSleepSession {
             if let hours = session.asleepHours {
@@ -847,14 +838,7 @@ struct HomeView: View {
     }
 
     private var showProvisionalSleepNotice: Bool {
-        guard dayOffset == 0, let session = store.band.latestSleepSession,
-              case .overnight = session.classification, session.endUnix > session.startUnix else { return false }
-        let currentDay = JournalStore.dayKey(for: Date())
-        let wakeDay = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix - 1)))
-        return HomeProvisionalSleepNotice.shouldShow(
-            phase: store.sleepLifecycle.phase, lifecycleID: store.sleepLifecycle.sessionID,
-            latestID: session.lifecycleID, isEdited: session.isEdited,
-            isCurrentDay: currentDay == wakeDay, isPreview: demo)
+        dayOffset == 0 && !demo && store.band.summary?.latestSleepWakePending == true
     }
 
     private var provisionalSleepNotice: some View {
@@ -865,7 +849,7 @@ struct HomeView: View {
                     Text("WAKE CONFIRMATION PENDING")
                         .font(StrapTypography.body(12, weight: .bold))
                         .foregroundStyle(Color.appSleep)
-                    Text("Sleep and recovery values are provisional and may change when more band history arrives.")
+                    Text("Waiting for more band history to confirm the end of this sleep session.")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -905,7 +889,8 @@ struct HomeView: View {
                             .progressViewStyle(.circular)
                             .tint(Color.appFG)
                             .scaleEffect(0.8)
-                        Text("Calculating sleep stages and recovery metrics...")
+                        Text(store.band.summary?.latestSleepWakePending == true
+                             ? "Waiting for more band history…" : "Calculating sleep stages and recovery metrics…")
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                     }
@@ -980,9 +965,10 @@ struct HomeView: View {
 
             if demo || store.band.latestSleepSession != nil {
             NavigationLink(value: Route.sleepAnalysis) {
-                activityTile(icon: ActivityIconRegistry.sleep, name: "Sleep",
-                             value: demo ? SampleData.lastNightSleep : lastNightText,
-                             detail: demo ? "00:26\n07:33" : sleepTimesText,
+                let provisional = !demo && store.band.summary?.latestSleepWakePending == true
+                activityTile(icon: ActivityIconRegistry.sleep, name: provisional ? "Sleep pending" : "Sleep",
+                             value: provisional ? "—" : (demo ? SampleData.lastNightSleep : lastNightText),
+                             detail: provisional ? "Wake pending" : (demo ? "00:26\n07:33" : sleepTimesText),
                              tint: Color.appSleep)
             }
             .buttonStyle(.plain)

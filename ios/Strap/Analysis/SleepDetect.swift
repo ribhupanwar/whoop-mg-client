@@ -510,6 +510,40 @@ enum SleepDetect {
         }
     }
 
+    /// Confirm the detector's chosen boundary from observed post-wake
+    /// records. A clock advance or an archive jump alone proves nothing.
+    static func hasObservedFinalWake(after wake: Int, samples: [V18Sample]) -> Bool {
+        guard wake >= 20 * 60, wake <= Int.max - wakeObservationWindowS else { return false }
+        let bucketSeconds = 5 * 60
+        let nearby = samples.filter { wake - 20 * 60 <= $0.unix && $0.unix < wake + wakeObservationWindowS }
+        let unique = HistoricalCaptureRecovery.merged(nearby).values.filter {
+            $0.wearing && (35...220).contains($0.heartRate)
+                && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
+        }
+        let reference = unique.filter { $0.unix < wake - 2 * 60 && ($0.dynamicAccelG ?? .infinity) <= 0.015 }
+        let restingHR = Stats.median(reference.map { Double($0.heartRate) })
+        let after = unique.filter { $0.unix >= wake }
+        let buckets = Dictionary(grouping: after) { ($0.unix - wake) / bucketSeconds }
+        let dense = buckets.filter { $0.value.count >= 270 }
+        // A bathroom interruption can itself be brisk. Require subsequent
+        // observations and reject a stale boundary with measured sleep beyond it.
+        guard (0..<4).allSatisfy({ dense[$0] != nil }), reference.count >= 600 else { return false }
+        let declaredSleep = after.filter {
+            $0.sleepState == 2 && ($0.dynamicAccelG ?? .infinity) <= 0.015
+                && Double($0.heartRate) <= restingHR + 6
+        }.sorted { $0.unix < $1.unix }
+        guard !Hrv.contiguousRuns(declaredSleep).contains(where: { $0.count >= 300 }) else { return false }
+        if dense.values.contains(where: { rows in
+            let elevated = rows.filter { Double($0.heartRate) >= restingHR + 10 }.count
+            let moving = rows.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
+            return elevated >= 240 && moving >= 90
+        }) { return true }
+        guard dense.count == wakeObservationWindowS / bucketSeconds, let first = dense[0] else { return false }
+        return first.filter {
+            Double($0.heartRate) >= restingHR + 10 && ($0.dynamicAccelG ?? 0) >= 0.08
+        }.count >= 30
+    }
+
     /// A short return to sleep need not qualify as a new, hour-long session.
     /// Require an observed interruption followed by dense quiet minutes near
     /// the preceding night's HR. When state 3 persists, stable wrist angle
