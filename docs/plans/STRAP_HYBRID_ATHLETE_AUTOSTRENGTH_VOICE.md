@@ -25,3 +25,13 @@ Status: foundation only; no automatic activity writes, exercise recognition, cal
 3. Validated automatic exercise/rep/set detection and summaries.
 4. Hybrid training planner and voice command layer.
 5. Instagram-ready static/video recap export.
+
+## Consolidated personal-athlete acceptance scope
+- Single coordinated draft PR #351, with incremental reviewable commits; no competing branches or frozen algorithm edits. Recheck main and current head before changes.
+- Personal goals: half marathon 1:45, longer-term 1:30, HYROX and Yoddha/OCR. Plan concurrent strength/endurance with recovery days and adjustable progression, not rigid prescriptions.
+- Gym: editable exercise history, previous load/reps, personal records, progressive overload suggestions, unilateral sets, supersets, rest timer, active/elapsed time, muscle-group volume and clearly labeled estimated recovery. Manual weight entry; unknown sensor observations stay unknown.
+- HYROX: configurable station order, distance, transitions, station timer and running splits; OCR grip/carry practice. Do not invent station completion from wrist motion.
+- Coach: offline exercise library with licensed or original demonstrations, Hindi/Hinglish/English cues, AirPods audio routing, opt-in listening, rest countdown, next exercise and session-state questions. Optional local camera pose assessment with explicit consent; wrist-only cues limited to measured tempo and motion consistency. No claim of injury prevention or full-body form recognition.
+- UI: live gym dashboard, editable workout summary, weekly/monthly comparisons, calendar, PRs, muscle map, shareable 9:16 and 4:5 recap; optional video export after static export works. Respect accessibility and privacy.
+- Export: preserve merged #348 authorized Apple Health/WorkoutPort relay; verify background delivery on real device, offer FIT/TCX manual fallback. Never reuse third-party private OAuth credentials.
+- Core operation must not require paid subscriptions or cloud inference. Clearly disclose unavailable features, estimates and platform limitations. Add feature flags, migration tests, battery/latency measurements and rollback path. Fix experimental rep detector cycle logic and add synthetic and real-device regression tests before connecting live capture. Do not mark draft ready or merge until required checks and acceptance gates pass; report any missing device evidence explicitly.
