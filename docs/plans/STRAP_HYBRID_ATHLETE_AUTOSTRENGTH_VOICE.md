@@ -48,3 +48,14 @@ Status: foundation only; no automatic activity writes, exercise recognition, cal
 - Define explicit per-metric source provenance, stable workout UUIDs, idempotent imports, conflict resolution, retry and acknowledgements; avoid double counting overlapping WHOOP/Watch workouts, steps, calories and HR samples. Preserve WHOOP-derived recovery calculations and allow explicit workout source preference. Do not average incompatible HRV definitions or invent missing sensor values.
 - Watch dashboard and supported complications: recovery, strain, steps, readiness, workout status with timestamps and stale indicators. Optional watch motion rep detection only after independent device validation; no automatic exercise claims without evidence.
 - Add cross-device tests for offline recording, reconnect, duplicate/reordered messages, clock skew, overlapping workouts, permission denial, interrupted sessions and migration. Require watchOS build, simulator checks and physical watch validation in addition to existing iOS/protocol/freeze checks. Keep scope coordinated within #351; implementation is not complete until these gates pass.
+
+## Approved proactive athlete intelligence additions
+- Training overload indicators based on validated personal load trends, symptoms entered by the user and recovery context; never diagnose injury or claim predictive injury accuracy. Suggest conservative rest or professional assessment when appropriate.
+- Opt-in local journal for sleep, nutrition, alcohol, soreness and training; report associations with sample sizes and uncertainty, not causation.
+- Race Day Mode: configurable splits, pace, gel/hydration reminders and estimated finish time; Smart Recovery Coach: rest, mobility and easy-session suggestions.
+- Running form trends limited to validated cadence, stride and available motion measurements. Hybrid Fitness Score must be transparent, reproducible, separately validated and never substitute for existing recovery metrics.
+- Nutrition/hydration guidance with user-adjustable estimates and no mandatory dietary prescriptions.
+- Automatic local backup with explicit retention, encryption using platform-supported protection, schema versioning, restore verification, and duplicate-safe import. Clearly disclose uninstall/device-loss limitations of local-only storage; offer user-controlled export.
+- Sensor Quality Monitor: source provenance, coverage, stale readings, gaps, confidence and actionable diagnostics. Never silently fabricate missing data.
+- Monthly Athlete Report: comparable training volume, endurance, strength, recovery and goal progress with missing-data flags and user-initiated sharing.
+- Keep all additions within coordinated #351 scope, prioritize reliable core functionality, preserve frozen algorithms, and require tests and real-device evidence before enabling experimental features. Scope approval is not implementation completion.
