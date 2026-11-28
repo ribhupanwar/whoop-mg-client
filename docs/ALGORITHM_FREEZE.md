@@ -14,6 +14,10 @@ The manifest pins core source and existing regression test blobs. Shared files l
 
 Only the repository owner may approve a change to protected behavior after a reproducible defect, actual diagnostic evidence, before/after replay, prior-good-night comparison and explicit approval. Document the approval and scope in the PR; never infer approval from generic merge requests or a green CI status. The frozen manifest/guard must not be modified by routine automation. An approved exception requires a separately reviewed update to the policy and pinned baseline, and the normal protocol matrix and native iOS/IPA validation. Do not disable the guard to get a green build.
 
+## Reviewed sleep accuracy transition
+
+The owner approved the sleep-specific changes in PR #354 after repeated partial-night publication and retained-history replay. The companion policy PR records the exact replacement blobs at the reviewed feature revision. The guard accepts the complete previous or revised set on the transition base. Once the base contains the revised set, later pull requests must preserve it. The other protected algorithms and regressions retain their existing pins. Any feature change that modifies an approved pinned blob must be reviewed against a new exact hash.
+
 ## Validation
 
 Existing native fixtures include delayed evening settling, bathroom resumption with latched state 3, stale editor saves, correction reset, replay after relaunch, preserved explicit edits, RR duration coverage and step ledger idempotence. Run the entire native suite and six protocol jobs. Use the owner's November 27–28 replay as a **private** golden reference, with correction retained and reset tested separately, plus prior successful nights. Keep exact personal timing, biometric measurements and raw captures outside the repository. The accepted replay results are owner-reported; this PR does not claim to have rerun the private native replay or validated future physical nights. A guard verifies source integrity, not biometric accuracy.

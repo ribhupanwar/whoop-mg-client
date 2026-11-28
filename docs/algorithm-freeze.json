@@ -50,5 +50,16 @@
     "ios/Strap/Protocol/Gen5Frame.swift",
     "ios/Strap/Protocol/V18Record.swift",
     "whoop/health.py"
-  ]
+  ],
+  "reviewed_sleep_transition": {
+    "pull_request": 354,
+    "reviewed_revision": "846ac9f532f5bd41e07555a7e08af972d88ae18e",
+    "replacement_blobs": {
+      "ios/Strap/Analysis/SleepDetect.swift": "3d953b8bb90c82bc1de5703b67b3896a71f700a3",
+      "ios/Strap/Analysis/SleepSession.swift": "eaaf0ffe457a33e01fb917dc3480a8f51d41b20f",
+      "ios/StrapTests/SleepOvernightOnsetBoundaryTests.swift": "6ee18b3b44efb1bf90fae9bc50085e661db24e24",
+      "ios/StrapTests/SleepSessionTests.swift": "45d6d02cdf0d5e981cf8ce30e3cff81ceae09cb4",
+      "ios/StrapTests/SleepWakeTailBoundaryTests.swift": "8eb5d0a95287207877c21c0676376037bc0b7534"
+    }
+  }
 }
