@@ -245,11 +245,51 @@ struct AppleHealthImportView: View {
 struct StravaIntegrationView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var recorder = WorkoutRecorder.shared
+    @ObservedObject private var gpsRecorder = GPSRunRecorder.shared
     @ObservedObject private var relay = RecordedRunHealthRelay.shared
     @AppStorage(RecordedRunHealthRelay.enabledKey) private var relayEnabled = false
     @State private var selectedID: UUID?
     @State private var exported: URL?
     @State private var error: String?
+    @State private var watchRunID: UUID?
+    @State private var watchFile: URL?
+    @State private var watchExportError: String?
+
+    private var watchRuns: [GPSRunRecord] {
+        gpsRecorder.savedRuns.filter { $0.watchMetrics != nil }
+    }
+
+    private var watchRunsSection: some View {
+    Section("Apple Watch Runs") {
+        if watchRuns.isEmpty {
+            Text("Completed STRAP runs appear here after syncing from your Watch.")
+        } else {
+            Picker("Watch run", selection: $watchRunID) {
+                Text("Select").tag(UUID?.none)
+                ForEach(watchRuns) { run in
+                    Text(run.startedAt.formatted(date: .abbreviated, time: .shortened))
+                        .tag(Optional(run.id))
+                }
+            }
+            if let run = watchRuns.first(where: { $0.id == watchRunID }) {
+                Text("\(run.distanceMeters / 1000, specifier: "%.2f") km · Watch GPS")
+                Button("Prepare FIT for Strava") {
+                    watchFile = nil
+                    watchExportError = nil
+                    do { watchFile = try GPSRunExport.write(run, format: .fit) }
+                    catch { watchExportError = error.localizedDescription }
+                }
+            }
+            if let watchFile {
+                ShareLink("Save FIT to Files", item: watchFile)
+                Link("Open Strava file uploader", destination: URL(string: "https://www.strava.com/upload/select")!)
+                Text("Sign in to Strava and select the saved FIT file. If Strava already imported this run from Apple Health, skip this upload.")
+                    .font(.footnote)
+            }
+            if let watchExportError { Text(watchExportError).foregroundStyle(.red).font(.footnote) }
+        }
+    }
+    }
 
     var body: some View {
         Form {
@@ -319,6 +359,7 @@ struct StravaIntegrationView: View {
                 Text("Exports only recorded route and timestamped heart rate. Older indoor workouts without samples cannot be converted into a valid track. No invented measurements.")
                     .font(.footnote)
             }
+            watchRunsSection
             Section("Avoid duplicate uploads") {
                 Text("Use one method per workout. STRAP does not have access to your Strava upload history. No Strava API credentials are stored.")
                     .font(.footnote)
@@ -327,5 +368,6 @@ struct StravaIntegrationView: View {
         .navigationTitle("Strava")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: selectedID) { _, _ in exported = nil; error = nil }
+        .onChange(of: watchRunID) { _, _ in watchFile = nil; watchExportError = nil }
     }
 }

@@ -18,7 +18,11 @@ AirPods to the Watch before heading out.
 Heart rate and active energy come from the Watch's HealthKit workout builder.
 Distance and pace come from the Watch's location fixes. The Watch does not
 connect to WHOOP over BLE. Cadence and strain are not calculated. STRAP does
-not have its own authorized Strava OAuth integration in this checkout.
+not have its own authorized Strava OAuth integration. For a manual upload,
+open **More → Health Integrations → Strava → Apple Watch Runs** on the iPhone.
+Select the synced run, prepare its FIT file, save it to Files, then open
+Strava’s uploader. Check Strava before uploading a run that Apple Health
+may have already imported.
 
 ## Signing and installation
 
