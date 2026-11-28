@@ -129,7 +129,8 @@ struct GPSRunView: View {
     private var prestartView: some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 650
-            let circleSize = min(geometry.size.width * 0.46, compact ? 240.0 : 320.0)
+            let circleSize = min(geometry.size.width * 0.45, compact ? 240.0 : 320.0)
+            let accent = Color(red: 0.035, green: 0.60, blue: 0.93)
             ZStack(alignment: .top) {
                 Map(position: $mapPosition) { UserAnnotation() }
                     .mapStyle(.standard(elevation: .flat, emphasis: .automatic))
@@ -163,7 +164,7 @@ struct GPSRunView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 20)
                     .frame(height: 84)
-                    .background(Color.black.opacity(0.88))
+                    .background(Color.black.opacity(0.86))
 
                     if showPicker {
                         prestartActivityPicker
@@ -174,7 +175,7 @@ struct GPSRunView: View {
                                     Spacer()
                                     Toggle("Track Route", isOn: $trackRoute)
                                         .font(.system(size: 13, weight: .semibold))
-                                        .tint(Color(red: 0.035, green: 0.60, blue: 0.93))
+                                        .toggleStyle(TransparentPrestartToggleStyle())
                                         .fixedSize()
                                         .disabled(!canRecordGPS)
                                         .accessibilityIdentifier("running.trackRouteToggle")
@@ -184,22 +185,31 @@ struct GPSRunView: View {
                                 Spacer()
                             }
                             Circle()
-                                .fill(Color(red: 0.035, green: 0.60, blue: 0.93).opacity(0.86))
+                                .fill(accent.opacity(0.19))
+                                .frame(width: circleSize * 1.22, height: circleSize * 1.25)
+                            Circle()
+                                .fill(accent.opacity(0.91))
                                 .frame(width: circleSize, height: circleSize)
                                 .overlay {
-                                    VStack(spacing: 13) {
+                                    VStack(spacing: 10) {
                                         StrapIconView(asset: .healthHeartRate, size: 36, frameWidth: 36)
                                             .accessibilityHidden(true)
-                                        Text(store.band.isConnected ? "READY" : "CALIBRATING")
-                                            .font(.system(size: compact ? 27 : 31, weight: .bold))
-                                            .tracking(0.4)
-                                        if store.band.isConnected {
-                                            Text(liveBPM(at: workoutClock).map { "\($0) BPM" } ?? "HR WAITING")
-                                                .font(.system(size: 16, weight: .semibold))
-                                            if let battery = store.band.batteryPercent {
-                                                Label("\(Int(battery))%", systemImage: "battery.100percent")
-                                                    .font(.system(size: 14, weight: .medium))
-                                            }
+                                        if let bpm = liveBPM(at: workoutClock), store.band.isConnected {
+                                            Text("\(bpm)")
+                                                .font(.system(size: 86, weight: .bold, design: .rounded))
+                                                .monospacedDigit()
+                                                .minimumScaleFactor(0.7)
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(store.band.isConnected ? "READY" : "HR WAITING")
+                                                .font(.system(size: compact ? 26 : 30, weight: .bold))
+                                            Text("HR WAITING")
+                                                .font(.system(size: 15, weight: .medium))
+                                        }
+                                        if let battery = store.band.batteryPercent {
+                                            Label("\(Int(battery))%", systemImage: "battery.100percent")
+                                                .font(.system(size: 17, weight: .medium))
+                                                .foregroundStyle(.black.opacity(0.67))
                                         }
                                     }
                                     .foregroundStyle(.white)
@@ -225,11 +235,11 @@ struct GPSRunView: View {
                                     .tracking(1.3)
                                 Toggle("STRAIN TARGET", isOn: $strainTargetEnabled)
                                     .labelsHidden()
-                                    .tint(Color(red: 0.035, green: 0.60, blue: 0.93))
+                                    .toggleStyle(TransparentPrestartToggleStyle())
                                     .accessibilityIdentifier("running.strainTargetToggle")
                             }
                             .padding(.horizontal, 22)
-                            .frame(height: 76)
+                            .frame(height: 66)
                             Button {
                     hrHistory.removeAll()
                     // Pass profile data for accurate calorie/HR/strain calculations
@@ -252,12 +262,14 @@ struct GPSRunView: View {
                                     .background(Color(red: 0.035, green: 0.60, blue: 0.93), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .padding(.horizontal, 28)
-                            .padding(.top, 16)
-                            .padding(.bottom, 28)
+                            .padding(.horizontal, 72)
+                            .padding(.top, 42)
+                            .padding(.bottom, 22)
                             .accessibilityIdentifier("running.startActivity")
                         }
-                        .background(Color.white)
+                        .padding(.top, 10)
+                        .padding(.bottom, 38)
+                        .background(Color(red: 0.965, green: 0.965, blue: 0.965), in: UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
                         .foregroundStyle(.black)
                     }
                 }
@@ -1138,5 +1150,31 @@ enum ActivityPickerCategory: String, CaseIterable, Identifiable {
         case .strain:
             return !Self.sleep.includes(activity) && !Self.recovery.includes(activity)
         }
+    }
+}
+/// Transparent track with a visible thumb, matching the prestart reference.
+private struct TransparentPrestartToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                configuration.label
+                Capsule()
+                    .fill(configuration.isOn ? Color.black.opacity(0.08) : Color.white.opacity(0.18))
+                    .overlay {
+                        Capsule().strokeBorder(Color.gray.opacity(0.20), lineWidth: 0.7)
+                    }
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle()
+                            .fill(configuration.isOn ? Color.black : Color.white)
+                            .frame(width: 30, height: 30)
+                            .padding(2)
+                    }
+                    .frame(width: 58, height: 34)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(configuration.isOn ? .isSelected : [])
     }
 }
