@@ -16,6 +16,10 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     @Published var returnToStart = false
     @AppStorage("watch.coach.splits") var speakSplits = true
     @AppStorage("watch.coach.navigation") var speakNavigation = true
+    @AppStorage("watch.coach.pace") var targetPace = 360
+    @AppStorage("watch.coach.paceAlerts") var speakPace = false
+    @AppStorage("watch.coach.zoneAlerts") var speakZones = false
+    @AppStorage("watch.coach.maximumHR") var maximumHR = 0
     @AppStorage("watch.coach.language") var language = "en-US"
 
     private let files = WatchRunFiles()
@@ -26,6 +30,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private var builder: HKLiveWorkoutBuilder?
     private var coach = WatchCoaching()
     private var audioObserver: NSObjectProtocol?
+    private var lastNavigationCheck = Date.distantPast
     private var lastFixWrite: Date = .distantPast
 
     private override init() {
@@ -48,7 +53,11 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
 
     func activate() {
         WatchRunLink.shared.activate()
-        route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
+        WatchRunLink.shared.flush()
+        if run?.phase == .finished { deliver() }
+        if run == nil {
+            route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
+        }
         recover()
     }
 
@@ -102,6 +111,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 let now = Date()
                 let newRun = WatchRun(at: now)
                 try files.write(newRun, to: files.checkpoint)
+                route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
                 run = newRun
                 coach = WatchCoaching()
                 fix = nil
@@ -207,10 +217,21 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                                   date: point.timestamp, accuracy: point.horizontalAccuracy)
             guard run?.accept(sample, now: now) == true else { continue }
             fix = sample
-            let distance = returnToStart ? nil : route?.distanceFromRoute(sample)
-            if let distance, coach.navigation(distance: distance, accuracy: sample.accuracy) {
-                WKInterfaceDevice.current().play(.notification)
-                if speakNavigation { announce("Off route", hindi: "आप रूट से बाहर हैं") }
+            if let route, !returnToStart, sample.date.timeIntervalSince(lastNavigationCheck) >= 4 {
+                lastNavigationCheck = sample.date
+                if let distance = route.distanceFromRoute(sample),
+                   coach.navigation(distance: distance, accuracy: sample.accuracy) {
+                    WKInterfaceDevice.current().play(.notification)
+                    if speakNavigation { announce("Off route", hindi: "आप रूट से बाहर हैं") }
+                }
+                if speakNavigation, !coach.offRoute, let turn = coach.turn(on: route, near: sample) {
+                    WKInterfaceDevice.current().play(.directionUp)
+                    switch turn {
+                    case .left: announce("Turn left", hindi: "बाएँ मुड़ें")
+                    case .right: announce("Turn right", hindi: "दाएँ मुड़ें")
+                    case .straight: announce("Continue straight", hindi: "सीधे जाएँ")
+                    }
+                }
             }
             if let run, run.splits.count > coach.announcedSplits, let split = run.splits.last {
                 coach.announcedSplits = run.splits.count
@@ -219,6 +240,14 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                     let seconds = split % 60
                     announce("\(run.splits.count) kilometers. Split \(minutes) minutes \(seconds) seconds.",
                              hindi: "\(run.splits.count) किलोमीटर। स्प्लिट \(minutes) मिनट \(seconds) सेकंड।")
+                }
+            }
+            if speakPace, !speech.isSpeaking, let run, run.distance >= 200, let pace = run.currentPace,
+               let band = coach.paceAlert(pace: pace, target: Double(targetPace), at: sample.date) {
+                if band > 0 {
+                    announce("Below target pace. Speed up if comfortable.", hindi: "रफ़्तार लक्ष्य से कम है।")
+                } else {
+                    announce("Above target pace. Ease back if needed.", hindi: "रफ़्तार लक्ष्य से ज़्यादा है।")
                 }
             }
         }
@@ -267,7 +296,15 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 let stats = workoutBuilder.statistics(for: type)
                 switch type.identifier {
                 case HKQuantityTypeIdentifier.heartRate.rawValue:
-                    self.run?.heartRate = stats?.mostRecentQuantity()?.doubleValue(for: .count().unitDivided(by: .minute()))
+                    let bpm = stats?.mostRecentQuantity()?.doubleValue(for: .count().unitDivided(by: .minute()))
+                    self.run?.heartRate = bpm
+                    if let bpm, self.maximumHR > 0, self.speakZones, !self.speech.isSpeaking,
+                       self.run?.phase == .running {
+                        let zone = WatchCoaching.zone(bpm: bpm, maximum: self.maximumHR)
+                        if self.coach.zoneAlert(zone: zone, at: Date()) {
+                            self.announce("Heart rate zone \(zone)", hindi: "हार्ट रेट ज़ोन \(zone)")
+                        }
+                    }
                 case HKQuantityTypeIdentifier.activeEnergyBurned.rawValue:
                     self.run?.calories = stats?.sumQuantity()?.doubleValue(for: .kilocalorie())
                 default: break

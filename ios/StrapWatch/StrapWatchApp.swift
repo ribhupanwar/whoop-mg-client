@@ -14,7 +14,7 @@ struct StrapWatchApp: App {
 
     var body: some Scene {
         WindowGroup {
-            WatchRunView(workout: .shared)
+            NavigationStack { WatchRunView(workout: .shared) }
                 .task { WatchWorkout.shared.activate() }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { WatchWorkout.shared.activate() }
@@ -35,6 +35,11 @@ struct WatchRunView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
                         metric("HEART RATE", run.heartRate.map { "\(Int($0)) bpm" } ?? "—")
+                        if let bpm = run.heartRate, workout.maximumHR > 0 {
+                            let zone = WatchCoaching.zone(bpm: bpm, maximum: workout.maximumHR)
+                            metric("HEART RATE ZONE", "\(zone) / 5")
+                            ProgressView(value: Double(zone), total: 5).tint(accent)
+                        }
                         metric("ACTIVE ENERGY", run.calories.map { "\(Int($0)) kcal" } ?? "—")
                         Text("Apple Watch · HealthKit").font(.caption2).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
@@ -81,6 +86,15 @@ struct WatchRunView: View {
         Form {
             Toggle("Splits", isOn: $workout.speakSplits)
             Toggle("Navigation", isOn: $workout.speakNavigation)
+            Toggle("Pace Alerts", isOn: $workout.speakPace)
+            if workout.speakPace {
+                Stepper("Target \(clock(Double(workout.targetPace)))/km",
+                        value: $workout.targetPace, in: 180...900, step: 15)
+            }
+            Toggle("Zone Alerts", isOn: $workout.speakZones)
+            Stepper(workout.maximumHR == 0 ? "Set Max HR" : "Max HR \(workout.maximumHR)",
+                    value: Binding(get: { workout.maximumHR == 0 ? 100 : workout.maximumHR },
+                                   set: { workout.maximumHR = $0 }), in: 100...230)
             Picker("Language", selection: $workout.language) {
                 Text("English").tag("en-US")
                 Text("Hindi").tag("hi-IN")
@@ -126,7 +140,7 @@ struct WatchRunView: View {
     private func navigation(_ run: WatchRun?) -> some View {
         let breadcrumbs = run?.segments ?? []
         let course = workout.route?.segments ?? []
-        let start = course.first?.first ?? breadcrumbs.first(where: { !$0.isEmpty })?.first
+        let start = breadcrumbs.first(where: { !$0.isEmpty })?.first
         let retrace = workout.returnToStart ? Array(breadcrumbs.reversed().map { Array($0.reversed()) }) : []
         return ScrollView {
             VStack(alignment: .leading, spacing: 4) {

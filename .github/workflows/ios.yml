@@ -347,23 +347,37 @@ jobs:
         run: |
           set -euo pipefail
           watch_device() {
-            xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next((v["udid"] for k in sorted(d, reverse=True) if "watchOS" in k for v in d[k] if v.get("isAvailable")), ""))'
+            xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch -showdestinations > watch-destinations.log 2>&1
+            awk '/Ineligible destinations/ {exit} /platform:watchOS Simulator/ && /id:/ {print}' watch-destinations.log \
+              | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p'
           }
           UDID=$(watch_device)
           if [ -z "$UDID" ]; then
             xcodebuild -downloadPlatform watchOS
             UDID=$(watch_device)
           fi
-          test -n "$UDID"
+          if [ -z "$UDID" ]; then
+            while IFS= read -r line; do echo "::error::$line"; done < watch-destinations.log
+            exit 1
+          fi
           xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch \
             -destination "platform=watchOS Simulator,id=$UDID" \
             -resultBundlePath "$RUNNER_TEMP/WatchTestResults.xcresult" \
             CODE_SIGNING_ALLOWED=NO test 2>&1 | tee watch-test.log
+      - name: Report Watch build or test errors
+        if: failure()
+        run: |
+          if [ -f watch-test.log ]; then
+            grep -Ei 'error:|failed|unable to find' watch-test.log | head -25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done || true
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Strap-Watch-test-results
           path: |
             watch-test.log
+            watch-destinations.log
             ${{ runner.temp }}/WatchTestResults.xcresult
           if-no-files-found: ignore

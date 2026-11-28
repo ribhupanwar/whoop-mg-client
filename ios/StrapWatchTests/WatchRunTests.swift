@@ -61,4 +61,27 @@ final class WatchRunTests: XCTestCase {
         XCTAssertFalse(coach.navigation(distance: 0, accuracy: 5))
         XCTAssertFalse(coach.offRoute)
     }
+
+    func testExplicitTurnPromptFiresOnce() throws {
+        let route = try WatchRoute(gpx: Data("""
+        <gpx><rte><rtept lat="0" lon="0"/><rtept lat="0.001" lon="0">
+        <name>Turn right</name></rtept></rte></gpx>
+        """.utf8))
+        var coach = WatchCoaching()
+        XCTAssertNil(coach.turn(on: route, near: fix(0, at: 0)))
+        XCTAssertEqual(coach.turn(on: route, near: fix(0.0009, at: 20)), .right)
+        XCTAssertNil(coach.turn(on: route, near: fix(0.001, at: 25)))
+    }
+
+    func testPaceAndZoneAlertsHonorTargetsAndCooldown() {
+        var coach = WatchCoaching()
+        XCTAssertNil(coach.paceAlert(pace: 365, target: 360, at: start))
+        XCTAssertEqual(coach.paceAlert(pace: 420, target: 360, at: start), 1)
+        XCTAssertNil(coach.paceAlert(pace: 310, target: 360, at: start.addingTimeInterval(20)))
+        XCTAssertEqual(coach.paceAlert(pace: 310, target: 360, at: start.addingTimeInterval(100)), -1)
+        XCTAssertEqual(WatchCoaching.zone(bpm: 144, maximum: 180), 4)
+        XCTAssertFalse(coach.zoneAlert(zone: 2, at: start))
+        XCTAssertTrue(coach.zoneAlert(zone: 3, at: start.addingTimeInterval(20)))
+        XCTAssertFalse(coach.zoneAlert(zone: 4, at: start.addingTimeInterval(25)))
+    }
 }
