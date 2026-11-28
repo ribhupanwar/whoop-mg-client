@@ -109,6 +109,10 @@ struct WatchRunFiles {
     var checkpoint: URL { root.appendingPathComponent("active.json") }
     var outbox: URL { root.appendingPathComponent("outbox", isDirectory: true) }
 
+    func receipt(_ id: String) -> URL {
+        root.appendingPathComponent("receipts", isDirectory: true).appendingPathComponent(id + ".json")
+    }
+
     func write<T: Encodable>(_ value: T, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)

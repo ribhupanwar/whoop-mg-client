@@ -32,7 +32,11 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
               run.id.uuidString == id, run.phase == .finished, let end = run.endedAt else { return }
         DispatchQueue.main.async {
             do {
-                try self.files.write(run, to: self.files.root.appendingPathComponent(id + ".json"))
+                let receipt = self.files.receipt(id)
+                if FileManager.default.fileExists(atPath: receipt.path) {
+                    session.transferUserInfo(["receipt": id])
+                    return
+                }
                 let record = GPSRunRecord(id: run.id, startedAt: run.startedAt, endedAt: end,
                                           movingSeconds: Int(run.accumulated), distanceMeters: run.distance,
                                           splitSeconds: run.splits, route: run.segments.flatMap { segment in
@@ -40,8 +44,10 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
                         GPSRunPoint(latitude: $0.latitude, longitude: $0.longitude,
                                     unix: $0.date.timeIntervalSince1970, accuracyMeters: $0.accuracy)
                     }
-                })
-                guard GPSRunHistory().save(record) else { return }
+                }, watchMetrics: .init(lastHeartRate: run.heartRate, activeEnergyKcal: run.calories,
+                                       savedToAppleHealth: run.healthSaved))
+                guard GPSRunRecorder.shared.acceptWatchRun(record) else { return }
+                try self.files.write(true, to: receipt)
                 session.transferUserInfo(["receipt": id])
             } catch { return }
         }

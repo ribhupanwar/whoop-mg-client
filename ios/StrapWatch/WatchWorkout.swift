@@ -31,7 +31,9 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private var coach = WatchCoaching()
     private var audioObserver: NSObjectProtocol?
     private var lastNavigationCheck = Date.distantPast
-    private var lastFixWrite: Date = .distantPast
+    private var lastCheckpointWrite: Date = .distantPast
+
+    var canResume: Bool { session != nil && !busy }
 
     private override init() {
         super.init()
@@ -41,6 +43,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         location.distanceFilter = 3
         do {
             run = try files.read(WatchRun.self, at: files.checkpoint)
+            fix = run?.segments.reversed().compactMap { $0.last }.first
         } catch {
             if FileManager.default.fileExists(atPath: files.checkpoint.path) {
                 status = "Workout checkpoint unavailable"
@@ -238,8 +241,16 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private func checkpoint() {
         guard var snapshot = run else { return }
         snapshot.checkpointedAt = Date()
-        do { try files.write(snapshot, to: files.checkpoint) }
-        catch { status = "Workout checkpoint could not be saved" }
+        do {
+            try files.write(snapshot, to: files.checkpoint)
+            lastCheckpointWrite = Date()
+        } catch {
+            status = "Workout checkpoint could not be saved"
+        }
+    }
+
+    private func checkpointIfDue(at now: Date) {
+        if now.timeIntervalSince(lastCheckpointWrite) >= 5 { checkpoint() }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
@@ -265,7 +276,8 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                     }
                 }
             }
-            if let run, run.splits.count > coach.announcedSplits, let split = run.splits.last {
+            if let run, run.splits.count > coach.announcedSplits, let split = run.splits.last,
+               !speakSplits || !speech.isSpeaking {
                 coach.announcedSplits = run.splits.count
                 if speakSplits {
                     let minutes = split / 60
@@ -283,10 +295,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 }
             }
         }
-        if now.timeIntervalSince(lastFixWrite) >= 5 {
-            checkpoint()
-            lastFixWrite = now
-        }
+        checkpointIfDue(at: now)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -342,6 +351,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 default: break
                 }
             }
+            self.checkpointIfDue(at: Date())
         }
     }
 

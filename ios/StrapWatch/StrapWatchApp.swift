@@ -59,7 +59,7 @@ struct WatchRunView: View {
                     VStack {
                         if run.phase == .running {
                             Button("Pause", systemImage: "pause.fill") { workout.pause() }
-                        } else {
+                        } else if workout.canResume {
                             Button("Resume", systemImage: "play.fill") { workout.resume() }
                         }
                         Button("Finish", systemImage: "stop.fill", role: .destructive) {
