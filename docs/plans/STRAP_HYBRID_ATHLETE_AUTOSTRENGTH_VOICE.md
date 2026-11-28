@@ -59,3 +59,7 @@ Status: foundation only; no automatic activity writes, exercise recognition, cal
 - Sensor Quality Monitor: source provenance, coverage, stale readings, gaps, confidence and actionable diagnostics. Never silently fabricate missing data.
 - Monthly Athlete Report: comparable training volume, endurance, strength, recovery and goal progress with missing-data flags and user-initiated sharing.
 - Keep all additions within coordinated #351 scope, prioritize reliable core functionality, preserve frozen algorithms, and require tests and real-device evidence before enabling experimental features. Scope approval is not implementation completion.
+
+## WatchOS visual acceptance
+- Native watch-first dark interface, high-contrast typography, compact equal recovery rings, large glanceable pace/HR/reps/timers, consistent semantic colors, and minimal scrolling during workouts. Use system fonts and accessible Dynamic Type, reduce-motion, and always-on display behavior where supported.
+- Distinct recovery dashboard, live running, strength, HYROX station and coach screens; Digital Crown navigation where appropriate, large touch targets, haptic confirmations, and clearly visible pause/end controls. Use authorized brand assets only. Show disconnected/stale/unknown values honestly. Verify layouts on supported small and large watch sizes, outdoor readability, and physical-device workout interaction. No decorative animation at the expense of battery or readability.
