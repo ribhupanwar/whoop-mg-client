@@ -1,0 +1,306 @@
+import AVFoundation
+import CoreLocation
+import HealthKit
+import SwiftUI
+import WatchKit
+
+final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
+                          HKLiveWorkoutBuilderDelegate, CLLocationManagerDelegate {
+    static let shared = WatchWorkout()
+
+    @Published private(set) var run: WatchRun?
+    @Published private(set) var route: WatchRoute?
+    @Published private(set) var fix: WatchFix?
+    @Published private(set) var status = ""
+    @Published private(set) var busy = false
+    @Published var returnToStart = false
+    @AppStorage("watch.coach.splits") var speakSplits = true
+    @AppStorage("watch.coach.navigation") var speakNavigation = true
+    @AppStorage("watch.coach.language") var language = "en-US"
+
+    private let files = WatchRunFiles()
+    private let health = HKHealthStore()
+    private let location = CLLocationManager()
+    private let speech = AVSpeechSynthesizer()
+    private var session: HKWorkoutSession?
+    private var builder: HKLiveWorkoutBuilder?
+    private var coach = WatchCoaching()
+    private var audioObserver: NSObjectProtocol?
+    private var lastFixWrite: Date = .distantPast
+
+    private override init() {
+        super.init()
+        location.delegate = self
+        location.activityType = .fitness
+        location.desiredAccuracy = kCLLocationAccuracyBest
+        location.distanceFilter = 3
+        do {
+            run = try files.read(WatchRun.self, at: files.checkpoint)
+        } catch {
+            if FileManager.default.fileExists(atPath: files.checkpoint.path) {
+                status = "Workout checkpoint unavailable"
+            }
+        }
+        audioObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.stopSpeaking() }
+    }
+
+    func activate() {
+        WatchRunLink.shared.activate()
+        route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
+        recover()
+    }
+
+    func recover() {
+        guard session == nil, !busy, let run, run.phase != .finished else { return }
+        busy = true
+        health.recoverActiveWorkoutSession { [weak self] recovered, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                guard let recovered else {
+                    self.status = "Interrupted workout. Save the recorded portion."
+                    return
+                }
+                self.attach(recovered)
+                self.coach.announcedSplits = run.splits.count
+                if recovered.state == .running {
+                    if self.run?.phase == .paused { self.run?.resume(at: Date()) }
+                    self.run?.segments.append([])
+                    self.run?.currentPace = nil
+                    self.location.startUpdatingLocation()
+                } else if recovered.state == .paused {
+                    self.run?.pause(at: Date())
+                }
+                self.checkpoint()
+            }
+        }
+    }
+
+    func start() {
+        guard !busy, run == nil, !FileManager.default.fileExists(atPath: files.checkpoint.path) else { return }
+        busy = true
+        status = ""
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let heart = HKQuantityType.quantityType(forIdentifier: .heartRate)!
+                let energy = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)!
+                try await health.requestAuthorization(toShare: [HKObjectType.workoutType()],
+                                                      read: [heart, energy])
+                guard health.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized else {
+                    status = "Allow workout saving in Health settings."
+                    return
+                }
+                let config = HKWorkoutConfiguration()
+                config.activityType = .running
+                config.locationType = .outdoor
+                let newSession = try HKWorkoutSession(healthStore: health, configuration: config)
+                attach(newSession)
+                builder?.dataSource = HKLiveWorkoutDataSource(healthStore: health, workoutConfiguration: config)
+                let now = Date()
+                let newRun = WatchRun(at: now)
+                try files.write(newRun, to: files.checkpoint)
+                run = newRun
+                coach = WatchCoaching()
+                fix = nil
+                returnToStart = false
+                newSession.startActivity(with: now)
+                try await builder?.beginCollection(at: now)
+                location.requestWhenInUseAuthorization()
+                location.startUpdatingLocation()
+            } catch {
+                session?.end()
+                session = nil
+                builder = nil
+                status = error.localizedDescription
+            }
+        }
+    }
+
+    private func attach(_ session: HKWorkoutSession) {
+        self.session = session
+        let builder = session.associatedWorkoutBuilder()
+        self.builder = builder
+        session.delegate = self
+        builder.delegate = self
+    }
+
+    func pause() {
+        session?.pause()
+        run?.pause(at: Date())
+        location.stopUpdatingLocation()
+        checkpoint()
+        stopSpeaking()
+    }
+
+    func resume() {
+        guard let session, session.state == .paused else { return }
+        run?.resume(at: Date())
+        session.resume()
+        location.startUpdatingLocation()
+        checkpoint()
+    }
+
+    func finish() {
+        guard !busy, let current = run, current.phase != .finished else { return }
+        let end = session == nil ? current.segments.flatMap { $0 }.last?.date
+            ?? current.activeSince ?? current.startedAt : Date()
+        run?.finish(at: end)
+        location.stopUpdatingLocation()
+        stopSpeaking()
+        checkpoint()
+        guard let builder, let session else {
+            deliver()
+            return
+        }
+        busy = true
+        session.end()
+        Task { @MainActor in
+            defer {
+                self.session = nil
+                self.builder = nil
+                busy = false
+                deliver()
+            }
+            do {
+                try await builder.addMetadata([HKMetadataKeySyncIdentifier: current.id.uuidString,
+                                               HKMetadataKeySyncVersion: 1])
+                try await builder.endCollection(at: end)
+                guard try await builder.finishWorkout() != nil else {
+                    status = "Run recorded locally. Apple Health save unavailable."
+                    return
+                }
+                run?.healthSaved = true
+                checkpoint()
+            } catch {
+                status = "Run recorded locally. Apple Health save failed."
+            }
+        }
+    }
+
+    func deliver() {
+        guard !busy, let run, run.phase == .finished else { return }
+        do {
+            try files.write(run, to: files.root.appendingPathComponent(run.id.uuidString + ".json"))
+            try files.write(run, to: files.outbox.appendingPathComponent(run.id.uuidString + ".json"))
+            try FileManager.default.removeItem(at: files.checkpoint)
+            self.run = nil
+            WatchRunLink.shared.flush()
+            if status.isEmpty { status = run.healthSaved ? "Run saved" : "Run saved on Watch" }
+        } catch {
+            status = "Storage unavailable. Retry saving."
+        }
+    }
+
+    private func checkpoint() {
+        guard let run else { return }
+        do { try files.write(run, to: files.checkpoint) }
+        catch { status = "Workout checkpoint could not be saved" }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        let now = Date()
+        for point in locations {
+            let sample = WatchFix(latitude: point.coordinate.latitude, longitude: point.coordinate.longitude,
+                                  date: point.timestamp, accuracy: point.horizontalAccuracy)
+            guard run?.accept(sample, now: now) == true else { continue }
+            fix = sample
+            let distance = returnToStart ? nil : route?.distanceFromRoute(sample)
+            if let distance, coach.navigation(distance: distance, accuracy: sample.accuracy) {
+                WKInterfaceDevice.current().play(.notification)
+                if speakNavigation { announce("Off route", hindi: "आप रूट से बाहर हैं") }
+            }
+            if let run, run.splits.count > coach.announcedSplits, let split = run.splits.last {
+                coach.announcedSplits = run.splits.count
+                if speakSplits {
+                    let minutes = split / 60
+                    let seconds = split % 60
+                    announce("\(run.splits.count) kilometers. Split \(minutes) minutes \(seconds) seconds.",
+                             hindi: "\(run.splits.count) किलोमीटर। स्प्लिट \(minutes) मिनट \(seconds) सेकंड।")
+                }
+            }
+        }
+        if now.timeIntervalSince(lastFixWrite) >= 5 {
+            checkpoint()
+            lastFixWrite = now
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if (error as? CLError)?.code == .denied { status = "Location permission is required for GPS." }
+    }
+
+    func workoutSession(_ workoutSession: HKWorkoutSession, didChangeTo toState: HKWorkoutSessionState,
+                        from fromState: HKWorkoutSessionState, date: Date) {
+        DispatchQueue.main.async {
+            guard self.session === workoutSession else { return }
+            if toState == .paused {
+                self.run?.pause(at: date)
+                self.location.stopUpdatingLocation()
+                self.stopSpeaking()
+            } else if toState == .running, self.run?.phase == .paused {
+                self.run?.resume(at: date)
+                self.location.startUpdatingLocation()
+            }
+            self.checkpoint()
+        }
+    }
+
+    func workoutSession(_ workoutSession: HKWorkoutSession, didFailWithError error: Error) {
+        DispatchQueue.main.async {
+            guard self.session === workoutSession else { return }
+            self.session = nil
+            self.builder = nil
+            self.pause()
+            self.status = "Workout interrupted. Save the recorded portion."
+        }
+    }
+
+    func workoutBuilderDidCollectEvent(_ workoutBuilder: HKLiveWorkoutBuilder) {}
+
+    func workoutBuilder(_ workoutBuilder: HKLiveWorkoutBuilder, didCollectDataOf types: Set<HKSampleType>) {
+        DispatchQueue.main.async {
+            guard self.builder === workoutBuilder, self.run?.phase != .finished else { return }
+            for case let type as HKQuantityType in types {
+                let stats = workoutBuilder.statistics(for: type)
+                switch type.identifier {
+                case HKQuantityTypeIdentifier.heartRate.rawValue:
+                    self.run?.heartRate = stats?.mostRecentQuantity()?.doubleValue(for: .count().unitDivided(by: .minute()))
+                case HKQuantityTypeIdentifier.activeEnergyBurned.rawValue:
+                    self.run?.calories = stats?.sumQuantity()?.doubleValue(for: .kilocalorie())
+                default: break
+                }
+            }
+        }
+    }
+
+    private func announce(_ english: String, hindi: String) {
+        guard !speech.isSpeaking else { return }
+        let audio = AVAudioSession.sharedInstance()
+        do {
+            try audio.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try audio.setActive(true)
+        } catch { return }
+        let voice = AVSpeechSynthesisVoice(language: language)
+        let utterance = AVSpeechUtterance(string: language == "hi-IN" && voice != nil ? hindi : english)
+        utterance.voice = voice ?? AVSpeechSynthesisVoice(language: "en-US")
+        speech.delegate = self
+        speech.speak(utterance)
+    }
+
+    private func stopSpeaking() {
+        speech.stopSpeaking(at: .immediate)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+extension WatchWorkout: AVSpeechSynthesizerDelegate {
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async {
+            guard !self.speech.isSpeaking else { return }
+            self.stopSpeaking()
+        }
+    }
+}

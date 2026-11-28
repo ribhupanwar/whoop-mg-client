@@ -4,6 +4,7 @@ import SwiftUI
 /// CoreBluetooth capture and live heart rate are wired through `BandLink`.
 @main
 struct StrapApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     private let restoreIssue: String?
     init() {
         do {
@@ -29,6 +30,10 @@ struct StrapApp: App {
                 }.padding()
             } else {
                 RootView()
+                    .task { WatchRunLink.shared.activate() }
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .active { WatchRunLink.shared.flush() }
+                    }
             }
         }
     }

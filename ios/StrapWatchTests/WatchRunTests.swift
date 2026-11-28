@@ -1,0 +1,64 @@
+import Foundation
+import XCTest
+
+final class WatchRunTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 100)
+
+    private func fix(_ latitude: Double, at seconds: Double, accuracy: Double = 4) -> WatchFix {
+        WatchFix(latitude: latitude, longitude: 0, date: start.addingTimeInterval(seconds), accuracy: accuracy)
+    }
+
+    func testGPSRejectsJitterBadAccuracyAndSpeedAndBreaksAcrossGap() {
+        var run = WatchRun(at: start)
+        for (point, accepted) in [(fix(0, at: 0), true), (fix(0.00001, at: 1), false),
+                                  (fix(0.001, at: 2), false), (fix(0.0001, at: 4, accuracy: 30), false),
+                                  (fix(0.0001, at: 4), true), (fix(0.0002, at: 9), true)] {
+            XCTAssertEqual(run.accept(point, now: point.date), accepted)
+        }
+        XCTAssertEqual(run.distance, 22.24, accuracy: 0.1)
+        XCTAssertEqual(run.currentPace ?? 0, 382.2, accuracy: 1)
+        let gap = fix(0.003, at: 30)
+        XCTAssertTrue(run.accept(gap, now: gap.date))
+        XCTAssertNil(run.currentPace)
+        XCTAssertEqual(run.segments.count, 2)
+        XCTAssertEqual(run.distance, 22.24, accuracy: 0.1)
+    }
+
+    func testPauseRestoreResumeAndFinishPreserveIdentityAndMovingTime() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = WatchRunFiles(root: directory)
+        var run = WatchRun(at: start)
+        run.pause(at: start.addingTimeInterval(40))
+        try files.write(run, to: files.checkpoint)
+        var restored = try files.read(WatchRun.self, at: files.checkpoint)
+        XCTAssertEqual(restored.id, run.id)
+        XCTAssertEqual(restored.phase, .paused)
+        restored.resume(at: start.addingTimeInterval(120))
+        restored.finish(at: start.addingTimeInterval(140))
+        restored.finish(at: start.addingTimeInterval(200))
+        XCTAssertEqual(restored.accumulated, 60)
+        XCTAssertEqual(restored.endedAt, start.addingTimeInterval(140))
+        XCTAssertEqual(restored.segments.count, 2)
+    }
+
+    func testGPXSegmentsAndOffRouteHysteresis() throws {
+        let gpx = """
+        <gpx xmlns="http://www.topografix.com/GPX/1/1"><trk>
+        <trkseg><trkpt lat="0" lon="0"/><trkpt lat="0.001" lon="0"/></trkseg>
+        <trkseg><trkpt lat="0.006" lon="0"/><trkpt lat="0.007" lon="0"/></trkseg>
+        </trk></gpx>
+        """
+        let route = try WatchRoute(gpx: Data(gpx.utf8))
+        XCTAssertEqual(route.segments.count, 2)
+        XCTAssertLessThan(route.distanceFromRoute(fix(0.0005, at: 0)) ?? 100, 1)
+        XCTAssertGreaterThan(route.distanceFromRoute(fix(0.003, at: 0)) ?? 0, 200)
+        var coach = WatchCoaching()
+        XCTAssertFalse(coach.navigation(distance: 100, accuracy: 5))
+        XCTAssertFalse(coach.navigation(distance: 100, accuracy: 5))
+        XCTAssertTrue(coach.navigation(distance: 100, accuracy: 5))
+        XCTAssertFalse(coach.navigation(distance: 100, accuracy: 5))
+        XCTAssertFalse(coach.navigation(distance: 0, accuracy: 5))
+        XCTAssertFalse(coach.offRoute)
+    }
+}

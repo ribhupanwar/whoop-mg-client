@@ -1,0 +1,78 @@
+import Foundation
+import WatchConnectivity
+
+final class WatchRunLink: NSObject, WCSessionDelegate {
+    static let shared = WatchRunLink()
+    private let files = WatchRunFiles()
+
+    func activate() {
+        guard WCSession.isSupported() else { return }
+        WCSession.default.delegate = self
+        WCSession.default.activate()
+    }
+
+    func flush() {
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        let pending = Set(session.outstandingFileTransfers.compactMap { $0.file.metadata?["id"] as? String })
+        let urls = (try? FileManager.default.contentsOfDirectory(at: files.outbox,
+                                                               includingPropertiesForKeys: nil)) ?? []
+        for url in urls where url.pathExtension == "json" {
+            let id = url.deletingPathExtension().lastPathComponent
+            if !pending.contains(id) { session.transferFile(url, metadata: ["id": id]) }
+        }
+    }
+
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState,
+                 error: Error?) {
+        DispatchQueue.main.async { self.flush() }
+    }
+
+    func session(_ session: WCSession, didReceive file: WCSessionFile) {
+        guard let id = file.metadata?["id"] as? String, UUID(uuidString: id) != nil else { return }
+        #if os(iOS)
+        guard let run = try? files.read(WatchRun.self, at: file.fileURL),
+              run.id.uuidString == id, run.phase == .finished, let end = run.endedAt else { return }
+        DispatchQueue.main.async {
+            do {
+                try self.files.write(run, to: self.files.root.appendingPathComponent(id + ".json"))
+                let record = GPSRunRecord(id: run.id, startedAt: run.startedAt, endedAt: end,
+                                          movingSeconds: Int(run.accumulated), distanceMeters: run.distance,
+                                          splitSeconds: run.splits, route: run.segments.flatMap { segment in
+                    segment.map {
+                        GPSRunPoint(latitude: $0.latitude, longitude: $0.longitude,
+                                    unix: $0.date.timeIntervalSince1970, accuracyMeters: $0.accuracy)
+                    }
+                })
+                guard GPSRunHistory().save(record) else { return }
+                session.transferUserInfo(["receipt": id])
+            } catch { return }
+        }
+        #else
+        guard let route = try? files.read(WatchRoute.self, at: file.fileURL) else { return }
+        DispatchQueue.main.async {
+            do {
+                try self.files.write(route, to: self.files.root.appendingPathComponent("route.json"))
+                session.transferUserInfo(["receipt": id])
+            } catch { return }
+        }
+        #endif
+    }
+
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let id = userInfo["receipt"] as? String, UUID(uuidString: id) != nil else { return }
+        DispatchQueue.main.async {
+            try? FileManager.default.removeItem(at: self.files.outbox.appendingPathComponent(id + ".json"))
+        }
+    }
+
+    #if os(iOS)
+    func sessionDidBecomeInactive(_ session: WCSession) {}
+    func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+
+    func sendRoute(_ route: WatchRoute) throws {
+        try files.write(route, to: files.outbox.appendingPathComponent(UUID().uuidString + ".json"))
+        flush()
+    }
+    #endif
+}
