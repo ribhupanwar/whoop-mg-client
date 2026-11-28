@@ -84,4 +84,20 @@ final class WatchRunTests: XCTestCase {
         XCTAssertTrue(coach.zoneAlert(zone: 3, at: start.addingTimeInterval(20)))
         XCTAssertFalse(coach.zoneAlert(zone: 4, at: start.addingTimeInterval(25)))
     }
+
+    func testTransferRemainsQueuedUntilDurableReceipt() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = WatchRunFiles(root: directory)
+        var run = WatchRun(at: start)
+        run.finish(at: start.addingTimeInterval(10))
+        let id = run.id.uuidString
+        try files.write(run, to: files.outbox.appendingPathComponent(id + ".json"))
+        XCTAssertEqual(files.pendingTransfers(excluding: []).map { $0.id }, [id])
+        XCTAssertTrue(files.pendingTransfers(excluding: [id]).isEmpty)
+        XCTAssertEqual(WatchRunFiles(root: directory).pendingTransfers(excluding: []).map { $0.id }, [id])
+        files.acknowledge(id)
+        files.acknowledge(id)
+        XCTAssertTrue(files.pendingTransfers(excluding: []).isEmpty)
+    }
 }

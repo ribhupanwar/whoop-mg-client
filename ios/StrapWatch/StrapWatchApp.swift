@@ -16,6 +16,9 @@ struct StrapWatchApp: App {
         WindowGroup {
             NavigationStack { WatchRunView(workout: .shared) }
                 .task { WatchWorkout.shared.activate() }
+                .onReceive(NotificationCenter.default.publisher(for: .watchRouteReceived)) { _ in
+                    WatchWorkout.shared.reloadRoute()
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { WatchWorkout.shared.activate() }
                 }
@@ -26,6 +29,13 @@ struct StrapWatchApp: App {
 struct WatchRunView: View {
     @ObservedObject var workout: WatchWorkout
     @State private var confirmingFinish = false
+    @AppStorage("watch.coach.splits") private var speakSplits = true
+    @AppStorage("watch.coach.navigation") private var speakNavigation = true
+    @AppStorage("watch.coach.pace") private var targetPace = 360
+    @AppStorage("watch.coach.paceAlerts") private var speakPace = false
+    @AppStorage("watch.coach.zoneAlerts") private var speakZones = false
+    @AppStorage("watch.coach.maximumHR") private var maximumHR = 0
+    @AppStorage("watch.coach.language") private var language = "en-US"
     private let accent = Color(red: 0.67, green: 1, blue: 0.38)
 
     var body: some View {
@@ -35,8 +45,8 @@ struct WatchRunView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 7) {
                         metric("HEART RATE", run.heartRate.map { "\(Int($0)) bpm" } ?? "—")
-                        if let bpm = run.heartRate, workout.maximumHR > 0 {
-                            let zone = WatchCoaching.zone(bpm: bpm, maximum: workout.maximumHR)
+                        if let bpm = run.heartRate, maximumHR > 0 {
+                            let zone = WatchCoaching.zone(bpm: bpm, maximum: maximumHR)
                             metric("HEART RATE ZONE", "\(zone) / 5")
                             ProgressView(value: Double(zone), total: 5).tint(accent)
                         }
@@ -84,18 +94,18 @@ struct WatchRunView: View {
 
     private var coachingSettings: some View {
         Form {
-            Toggle("Splits", isOn: $workout.speakSplits)
-            Toggle("Navigation", isOn: $workout.speakNavigation)
-            Toggle("Pace Alerts", isOn: $workout.speakPace)
-            if workout.speakPace {
-                Stepper("Target \(clock(Double(workout.targetPace)))/km",
-                        value: $workout.targetPace, in: 180...900, step: 15)
+            Toggle("Splits", isOn: $speakSplits)
+            Toggle("Navigation", isOn: $speakNavigation)
+            Toggle("Pace Alerts", isOn: $speakPace)
+            if speakPace {
+                Stepper("Target \(clock(Double(targetPace)))/km",
+                        value: $targetPace, in: 180...900, step: 15)
             }
-            Toggle("Zone Alerts", isOn: $workout.speakZones)
-            Stepper(workout.maximumHR == 0 ? "Set Max HR" : "Max HR \(workout.maximumHR)",
-                    value: Binding(get: { workout.maximumHR == 0 ? 100 : workout.maximumHR },
-                                   set: { workout.maximumHR = $0 }), in: 100...230)
-            Picker("Language", selection: $workout.language) {
+            Toggle("Zone Alerts", isOn: $speakZones)
+            Stepper(maximumHR == 0 ? "Set Max HR" : "Max HR \(maximumHR)",
+                    value: Binding(get: { maximumHR == 0 ? 100 : maximumHR },
+                                   set: { maximumHR = $0 }), in: 100...230)
+            Picker("Language", selection: $language) {
                 Text("English").tag("en-US")
                 Text("Hindi").tag("hi-IN")
             }

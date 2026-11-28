@@ -12,6 +12,7 @@ struct WatchRoute: Codable {
 
     let segments: [[WatchFix]]
     var turns: [Turn]?
+    var sentAt: Date?
 
     init(gpx data: Data) throws {
         guard data.count <= 5_000_000 else { throw CocoaError(.fileReadTooLarge) }

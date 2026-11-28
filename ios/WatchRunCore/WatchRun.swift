@@ -27,6 +27,7 @@ struct WatchRun: Codable, Identifiable {
     var activeSince: Date?
     var accumulated: TimeInterval = 0
     var endedAt: Date?
+    var checkpointedAt: Date?
     var distance: Double = 0
     var segments: [[WatchFix]] = [[]]
     var splits: [Int] = []
@@ -112,6 +113,22 @@ struct WatchRunFiles {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try JSONEncoder().encode(value).write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+    }
+
+    func pendingTransfers(excluding inFlight: Set<String>) -> [(id: String, url: URL)] {
+        let urls = (try? FileManager.default.contentsOfDirectory(at: outbox,
+                                                                includingPropertiesForKeys: nil)) ?? []
+        return urls.compactMap { url in
+            let id = url.deletingPathExtension().lastPathComponent
+            guard url.pathExtension == "json", UUID(uuidString: id) != nil,
+                  !inFlight.contains(id) else { return nil }
+            return (id, url)
+        }
+    }
+
+    func acknowledge(_ id: String) {
+        guard UUID(uuidString: id) != nil else { return }
+        try? FileManager.default.removeItem(at: outbox.appendingPathComponent(id + ".json"))
     }
 
     func read<T: Decodable>(_ type: T.Type, at url: URL) throws -> T {

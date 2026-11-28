@@ -51,13 +51,16 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         ) { [weak self] _ in self?.stopSpeaking() }
     }
 
+    func reloadRoute() {
+        guard run == nil else { return }
+        route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
+    }
+
     func activate() {
         WatchRunLink.shared.activate()
         WatchRunLink.shared.flush()
         if run?.phase == .finished { deliver() }
-        if run == nil {
-            route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
-        }
+        reloadRoute()
         recover()
     }
 
@@ -69,6 +72,9 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 guard let self else { return }
                 self.busy = false
                 guard let recovered else {
+                    let last = run.checkpointedAt ?? run.segments.last?.last?.date ?? run.startedAt
+                    self.run?.pause(at: last)
+                    self.checkpoint()
                     self.status = "Interrupted workout. Save the recorded portion."
                     return
                 }
@@ -96,7 +102,8 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
             do {
                 let heart = HKQuantityType.quantityType(forIdentifier: .heartRate)!
                 let energy = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)!
-                try await health.requestAuthorization(toShare: [HKObjectType.workoutType()],
+                try await health.requestAuthorization(toShare: [HKObjectType.workoutType(),
+                                                                HKSeriesType.workoutRoute()],
                                                       read: [heart, energy])
                 guard health.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized else {
                     status = "Allow workout saving in Health settings."
@@ -155,8 +162,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
 
     func finish() {
         guard !busy, let current = run, current.phase != .finished else { return }
-        let end = session == nil ? current.segments.flatMap { $0 }.last?.date
-            ?? current.activeSince ?? current.startedAt : Date()
+        let end = Date()
         run?.finish(at: end)
         location.stopUpdatingLocation()
         stopSpeaking()
@@ -178,15 +184,40 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 try await builder.addMetadata([HKMetadataKeySyncIdentifier: current.id.uuidString,
                                                HKMetadataKeySyncVersion: 1])
                 try await builder.endCollection(at: end)
-                guard try await builder.finishWorkout() != nil else {
+                guard let workout = try await builder.finishWorkout() else {
                     status = "Run recorded locally. Apple Health save unavailable."
                     return
                 }
                 run?.healthSaved = true
                 checkpoint()
+                await saveHealthRoute(for: workout)
             } catch {
                 status = "Run recorded locally. Apple Health save failed."
             }
+        }
+    }
+
+    @MainActor
+    private func saveHealthRoute(for workout: HKWorkout) async {
+        guard health.authorizationStatus(for: HKSeriesType.workoutRoute()) == .sharingAuthorized,
+              let segments = run?.segments else { return }
+        let routeBuilder = HKWorkoutRouteBuilder(healthStore: health, device: .local())
+        do {
+            var wroteLocations = false
+            for segment in segments where !segment.isEmpty {
+                for start in stride(from: 0, to: segment.count, by: 500) {
+                    let locations = segment[start..<min(start + 500, segment.count)].map {
+                        CLLocation(coordinate: .init(latitude: $0.latitude, longitude: $0.longitude),
+                                   altitude: 0, horizontalAccuracy: $0.accuracy, verticalAccuracy: -1,
+                                   timestamp: $0.date)
+                    }
+                    try await routeBuilder.insertRouteData(locations)
+                    wroteLocations = true
+                }
+            }
+            if wroteLocations { _ = try await routeBuilder.finishRoute(with: workout, metadata: nil) }
+        } catch {
+            status = "Run saved. GPS route is available in STRAP."
         }
     }
 
@@ -205,8 +236,9 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     }
 
     private func checkpoint() {
-        guard let run else { return }
-        do { try files.write(run, to: files.checkpoint) }
+        guard var snapshot = run else { return }
+        snapshot.checkpointedAt = Date()
+        do { try files.write(snapshot, to: files.checkpoint) }
         catch { status = "Workout checkpoint could not be saved" }
     }
 

@@ -15,11 +15,8 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
         let session = WCSession.default
         guard session.activationState == .activated else { return }
         let pending = Set(session.outstandingFileTransfers.compactMap { $0.file.metadata?["id"] as? String })
-        let urls = (try? FileManager.default.contentsOfDirectory(at: files.outbox,
-                                                               includingPropertiesForKeys: nil)) ?? []
-        for url in urls where url.pathExtension == "json" {
-            let id = url.deletingPathExtension().lastPathComponent
-            if !pending.contains(id) { session.transferFile(url, metadata: ["id": id]) }
+        for transfer in files.pendingTransfers(excluding: pending) {
+            session.transferFile(transfer.url, metadata: ["id": transfer.id])
         }
     }
 
@@ -52,7 +49,12 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
         guard let route = try? files.read(WatchRoute.self, at: file.fileURL) else { return }
         DispatchQueue.main.async {
             do {
-                try self.files.write(route, to: self.files.root.appendingPathComponent("route.json"))
+                let url = self.files.root.appendingPathComponent("route.json")
+                let current = try? self.files.read(WatchRoute.self, at: url)
+                if (current?.sentAt ?? .distantPast) <= (route.sentAt ?? .distantPast) {
+                    try self.files.write(route, to: url)
+                    NotificationCenter.default.post(name: .watchRouteReceived, object: nil)
+                }
                 session.transferUserInfo(["receipt": id])
             } catch { return }
         }
@@ -62,7 +64,7 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         guard let id = userInfo["receipt"] as? String, UUID(uuidString: id) != nil else { return }
         DispatchQueue.main.async {
-            try? FileManager.default.removeItem(at: self.files.outbox.appendingPathComponent(id + ".json"))
+            self.files.acknowledge(id)
         }
     }
 
@@ -71,8 +73,14 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 
     func sendRoute(_ route: WatchRoute) throws {
+        var route = route
+        route.sentAt = Date()
         try files.write(route, to: files.outbox.appendingPathComponent(UUID().uuidString + ".json"))
         flush()
     }
     #endif
+}
+
+extension Notification.Name {
+    static let watchRouteReceived = Notification.Name("strap.watch.route.received")
 }

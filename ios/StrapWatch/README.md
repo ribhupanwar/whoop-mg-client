@@ -8,9 +8,12 @@ delivers it. The Watch can record without a phone nearby or an LTE connection.
 Import a GPX track or route from **More → Apple Watch Routes** on iPhone.
 Wait for it to appear in **Route Preview** before leaving your phone. The Watch
 stores the route geometry and records breadcrumbs. Back to Start draws the
-breadcrumbs in reverse. The route view has no basemap tiles. Voice Coach
-supports kilometer splits and off-route announcements in English or installed
-Hindi voices. AirPods need to be paired to the Watch.
+breadcrumbs in reverse. The route view uses stored geometry without basemap
+tiles. GPX route points named “Turn left”, “Turn right” or “Continue straight”
+can trigger turn prompts. Voice Coach supports kilometer splits, pace target
+alerts, heart-rate zone changes and off-route announcements in English or
+installed Hindi voices. Set your maximum heart rate to display zones. Pair
+AirPods to the Watch before heading out.
 
 Heart rate and active energy come from the Watch's HealthKit workout builder.
 Distance and pace come from the Watch's location fixes. The Watch does not
