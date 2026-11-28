@@ -1,0 +1,27 @@
+# STRAP Hybrid Athlete / AutoStrength / Voice Coach — implementation contract
+
+Status: foundation only; no automatic activity writes, exercise recognition, calorie model, voice assistant or Instagram export shipped by this branch.
+
+## Scope
+- Running, HYROX, obstacle-course racing and gym strength share a unified training calendar, without altering frozen sleep/HRV/RHR, BLE decoding or Healthspan calculations.
+- Ingest WHOOP 5.0 IMU samples only after verifying units, axes, timestamp continuity and dynamic acceleration (gravity removed). The isolated StrengthRepDetector is an experimental movement-cycle counter, not a production exercise classifier.
+- Never claim a named exercise without a validated wrist-specific classifier and confidence threshold. Never infer weight from wrist motion. Unknown movements remain unknown.
+- Sets/reps require device-labeled gym sessions, human correction and validation across exercise types and wear positions. No autonomous workout saves until false-positive rate is measured.
+- Calories are estimates from a separately validated HR/profile/duration pipeline, never from motion cycles alone. Show provenance and confidence.
+- Provide a premium workout recap with duration, active/rest time, confirmed sets/reps, exercise labels, HR and estimated calories; 9:16 story and 4:5 feed export must be user-initiated with privacy controls.
+- Build a free, offline-first hybrid coach with conservative deterministic programming: running progression, strength overload, HYROX stations, OCR grip/carries, rest and recovery. Never invent sensor values or claim medical advice.
+- Add an opt-in bilingual voice interface using iOS speech recognition and speech synthesis, with explicit microphone permissions and visible listening state. Commands: start/pause/finish, next exercise, how many reps, what next, rest timer. Confirm destructive actions. Voice responses must use verified workout state; no fabricated rep counts.
+- Preserve background audio behavior, battery life, accessibility reduce-motion, data exports, signing and existing app workflows.
+
+## Validation gates
+1. Unit tests for invalid, duplicate, sparse and timestamp-gap IMU samples, rep cadence, rest grouping and no false exercise labeling.
+2. Real-device tests with ground-truth video and manual rep counts; stratify by exercise, wrist, machine, running crossover and sensor dropouts.
+3. Record exercise-classification precision/recall, rep MAE, set F1, workout false starts, battery impact and latency before enabling automatic recording.
+4. Run all six protocol matrix jobs, native build-test-ipa and algorithm-freeze. Keep this branch separate from ongoing sensor/UI PRs.
+
+## Delivery stages
+1. Isolated sensor foundation and tests.
+2. Opt-in gym capture and corrected exercise journal.
+3. Validated automatic exercise/rep/set detection and summaries.
+4. Hybrid training planner and voice command layer.
+5. Instagram-ready static/video recap export.
