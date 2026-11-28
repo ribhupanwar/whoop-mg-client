@@ -194,10 +194,10 @@ struct GPSRunView: View {
                                             .font(.system(size: compact ? 27 : 31, weight: .bold))
                                             .tracking(0.4)
                                         if store.band.isConnected {
-                                            Text(liveBPM(at: workoutClock).map { "\\($0) BPM" } ?? "HR WAITING")
+                                            Text(liveBPM(at: workoutClock).map { "\($0) BPM" } ?? "HR WAITING")
                                                 .font(.system(size: 16, weight: .semibold))
                                             if let battery = store.band.batteryPercent {
-                                                Label("\\(Int(battery))%", systemImage: "battery.100percent")
+                                                Label("\(Int(battery))%", systemImage: "battery.100percent")
                                                     .font(.system(size: 14, weight: .medium))
                                             }
                                         }
