@@ -224,6 +224,12 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
                 catch { BLEDiagnosticLog.shared.log("Calorie shadow diagnostic write failed; workout preserved") }
             }
             savedWorkouts = history.all()
+            // Deliver saved runs to the opt-in Health relay without opening Integrations.
+            // WorkoutPort can then auto-sync the Health workout to Strava when configured.
+            // The relay owns deduplication, authorization and failure status; local save is final.
+            if RecordedRunHealthRelay.activityType(session.activityKind) == .running {
+                Task { await RecordedRunHealthRelay.shared.export(session) }
+            }
             currentSession = session
             phase = .saved
             status = String(format: "Saved · %.2f km · %d:%02d", distanceMeters / 1000, elapsedSeconds / 60, elapsedSeconds % 60)
