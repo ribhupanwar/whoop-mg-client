@@ -239,7 +239,7 @@ struct StrapAICoachView: View {
                             Text("Groq GPT-OSS 20B fast").tag("Groq GPT-OSS 20B fast")
                             Text("Gemini Flash").tag("Gemini Flash")
                             Text("Auto cloud (Groq → Gemini)").tag("Auto cloud (Groq → Gemini)")
-                        }
+                        }.accessibilityIdentifier("coach.model")
                         Text("Groq requires internet, your own API key and is subject to free-tier limits.").font(.footnote)
                     }
                     Section("Groq key") {

@@ -114,30 +114,13 @@ jobs:
         run: xcodegen generate
 
       - name: Build for iOS Simulator
+        id: ios_build
         run: |
           set -uo pipefail
           xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
             -destination "generic/platform=iOS Simulator" \
             -configuration Debug -derivedDataPath build \
             STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log
-          exit ${PIPESTATUS[0]}
-
-      - name: Unit tests on a concrete iPhone simulator
-        run: |
-          set -uo pipefail
-          xcodebuild -project ios/Strap.xcodeproj -scheme Strap -showdestinations > ios-destinations.log 2>&1
-          UDID=$(awk '/Ineligible destinations/ {exit} /platform:iOS Simulator/ && /name:iPhone/ {print}' ios-destinations.log \
-            | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p')
-          if [ -z "$UDID" ]; then
-            tail -25 ios-destinations.log | while IFS= read -r line; do echo "::error::$line"; done
-            exit 1
-          fi
-          echo "Using simulator $UDID"
-          xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            -configuration Debug -derivedDataPath build \
-            -resultBundlePath "$RUNNER_TEMP/TestResults.xcresult" \
-            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
           exit ${PIPESTATUS[0]}
 
       - name: Archive and package SideStore-ready ad-hoc signed IPA
@@ -290,6 +273,35 @@ jobs:
             ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
           if-no-files-found: error
 
+      - name: Upload iPhone and Watch companion IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Strap-Watch-unsigned-ipa
+          path: |
+            ${{ runner.temp }}/ipa/Strap-Watch-unsigned.ipa
+            ${{ runner.temp }}/ipa/Watch-embedded-entitlements.plist
+            ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
+          if-no-files-found: error
+
+      - name: Unit tests on a concrete iPhone simulator
+        if: ${{ !cancelled() && steps.ios_build.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          xcodebuild -project ios/Strap.xcodeproj -scheme Strap -showdestinations > ios-destinations.log 2>&1
+          UDID=$(awk '/Ineligible destinations/ {exit} /platform:iOS Simulator/ && /name:iPhone/ {print}' ios-destinations.log \
+            | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p')
+          if [ -z "$UDID" ]; then
+            tail -25 ios-destinations.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          echo "Using simulator $UDID"
+          xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -configuration Debug -derivedDataPath build \
+            -resultBundlePath "$RUNNER_TEMP/TestResults.xcresult" \
+            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
+          exit ${PIPESTATUS[0]}
+
       # Native screenshots are intentionally excluded from the IPA delivery job.
       # Simulator boot, repeated app launches, and screenshots previously consumed
       # the remaining job budget and caused the entire build to be cancelled.
@@ -328,16 +340,6 @@ jobs:
           path: ${{ runner.temp }}/TestResults.xcresult
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Upload iPhone and Watch companion IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: Strap-Watch-unsigned-ipa
-          path: |
-            ${{ runner.temp }}/ipa/Strap-Watch-unsigned.ipa
-            ${{ runner.temp }}/ipa/Watch-embedded-entitlements.plist
-            ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
-          if-no-files-found: error
 
   build-test-watch:
     runs-on: macos-15
