@@ -227,8 +227,10 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             // Deliver saved runs to the opt-in Health relay without opening Integrations.
             // WorkoutPort can then auto-sync the Health workout to Strava when configured.
             // The relay owns deduplication, authorization and failure status; local save is final.
-            if RecordedRunHealthRelay.activityType(session.activityKind) == .running {
-                Task { await RecordedRunHealthRelay.shared.export(session) }
+            Task { @MainActor in
+                if RecordedRunHealthRelay.activityType(session.activityKind) == .running {
+                    await RecordedRunHealthRelay.shared.export(session)
+                }
             }
             currentSession = session
             phase = .saved
