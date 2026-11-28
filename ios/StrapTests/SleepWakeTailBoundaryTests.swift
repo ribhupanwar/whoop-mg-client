@@ -313,7 +313,7 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(SleepDetect.observedShortResumption(after: period, samples: rows, before: end), end - 1)
     }
 
-    func testPartialArchiveFrontierReplaysIntoOneFullSessionAfterRelaunch() throws {
+    func testSleepEndWithPartialArchiveReplaysIntoOneFullSessionAfterRelaunch() throws {
         let day = Calendar.current.date(from: DateComponents(
             year: 2026, month: 11, day: 18, hour: 0, minute: 0))!
         let frontier = Int(day.timeIntervalSince1970)
@@ -327,15 +327,43 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         let old = try XCTUnwrap(partial.latestSleepSession)
         XCTAssertEqual(old.endUnix, frontier)
         XCTAssertFalse(old.isEdited)
+        let suite = "SleepEndReplay-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let persistence = SleepLifecyclePersistence(defaults: defaults)
+        var lifecycle = persistence.load()
+        lifecycle.confirm(sessionID: old.lifecycleID, startUnix: old.startUnix)
+        XCTAssertFalse(lifecycle.finishAutomaticSession(old, expectedSessionID: "stale-confirmation"))
+        XCTAssertTrue(lifecycle.finishAutomaticSession(old, expectedSessionID: old.lifecycleID))
+        XCTAssertFalse(lifecycle.finishAutomaticSession(old, expectedSessionID: old.lifecycleID))
+        persistence.save(lifecycle)
+        lifecycle = persistence.load()
+        XCTAssertEqual(lifecycle.phase, .processing)
+        XCTAssertEqual(lifecycle.endedAtUnix, frontier)
+        let corrections = defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
+        XCTAssertTrue(corrections.isEmpty)
         let restored = try JSONDecoder().decode(SleepSession.self, from: JSONEncoder().encode(old))
 
         let rows = active + early + late + awake
         let full = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil)
         let firstPass = SleepSession.retainingUncovered(previous: [restored], fresh: full.sleepSessions ?? [],
-            coverageStart: full.firstUnix, coverageEnd: full.lastUnix, samples: rows)
+            coverageStart: full.firstUnix, coverageEnd: full.lastUnix, samples: rows, overrides: corrections)
         XCTAssertEqual(firstPass.map(\.endUnix), [wake])
         XCTAssertEqual(firstPass.first?.startUnix, start)
         XCTAssertEqual(firstPass.first?.isEdited, false)
+        let final = try XCTUnwrap(firstPass.first)
+        XCTAssertTrue(lifecycle.reconcileAutomaticExtension(
+            final.sourcePeriod, id: final.lifecycleID, isEdited: final.isEdited, isOngoing: false
+        ))
+        XCTAssertEqual(lifecycle.endedAtUnix, wake)
+        let oldDays = DailyAnalysis.metrics(from: active + early, sex: .unspecified, maxHR: nil,
+                                           analyzedSleepSessions: [restored])
+        XCTAssertNil(DailyAnalysis.recoveryDay(for: final, in: oldDays))
+        let days = DailyAnalysis.metrics(from: rows, sex: .unspecified, maxHR: nil,
+                                        analyzedSleepSessions: firstPass)
+        let recoveryDay = try XCTUnwrap(DailyAnalysis.recoveryDay(for: final, in: days))
+        XCTAssertEqual(recoveryDay.sleepEndUnix, wake - 1)
+        XCTAssertEqual(recoveryDay.sleepHours, final.asleepHours)
         XCTAssertEqual(SleepSession.retainingUncovered(previous: firstPass, fresh: full.sleepSessions ?? [],
             coverageStart: full.firstUnix, coverageEnd: full.lastUnix, samples: rows), firstPass)
     }

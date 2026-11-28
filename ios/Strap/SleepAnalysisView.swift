@@ -106,7 +106,7 @@ struct SleepAnalysisView: View {
                         Text("Saving a shorter window creates a manual correction. Later band history will not extend it automatically. Use Automatic Detection to remove the correction.")
                             .font(StrapTypography.body(11))
                     }
-                    Button("End Sleep") {
+                    Button("Save Wake Time") {
                         confirmEndSleep = true
                     }
                     .disabled(correctedSleepEnd <= correctedSleepStart || !sleepEditorIsCurrent ||
@@ -159,9 +159,9 @@ struct SleepAnalysisView: View {
                 }
             }
         }
-        .alert("End Sleep?", isPresented: $confirmEndSleep) {
+        .alert("Save Manual Wake Time?", isPresented: $confirmEndSleep) {
             Button("Cancel", role: .cancel) {}
-            Button("End Sleep") { saveSleepCorrection() }
+            Button("Save Wake Time") { saveSleepCorrection() }
         } message: {
             Text("Set the sleep end to the selected time? Only confirm if you have finished sleeping. This creates a manual correction; later band history will not extend it automatically. You can remove it using Automatic Detection.")
         }
@@ -368,18 +368,14 @@ struct SleepAnalysisView: View {
         showSleepEditor = true
     }
 
-    private func canEndSleepNow(at now: Date) -> Bool {
-        guard let period = editablePeriod, let session,
-              store.sleepLifecycle.phase == .detected,
+    private var canEndSleepNow: Bool {
+        guard editablePeriod != nil, let session, !session.isEdited,
               store.sleepLifecycle.sessionID == session.lifecycleID else { return false }
-        let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
-        guard SleepCorrectionStore.times(for: period, overrides: corrections) == nil else { return false }
-        return session.canEndNow(lastObservedUnix: store.band.summary?.lastUnix,
-                                 nowUnix: Int(now.timeIntervalSince1970))
+        return store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .provisionalWake
     }
 
     private func requestEndSleepNow() {
-        guard canEndSleepNow(at: Date()), let session else { return }
+        guard canEndSleepNow, let session else { return }
         endSleepNowSessionID = session.lifecycleID
         confirmEndSleepNow = true
     }
@@ -412,27 +408,23 @@ struct SleepAnalysisView: View {
             }
             .padding(.bottom, 8)
 
-            if !demo {
-                TimelineView(.periodic(from: .now, by: 60)) { timeline in
-                    if canEndSleepNow(at: timeline.date) {
-                        Button(action: requestEndSleepNow) {
-                            Label("END SLEEP NOW", systemImage: "stop.circle")
-                                .font(StrapTypography.body(12, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(Color.appSleep)
-                        .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
-                        .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
-                            Button("Cancel", role: .cancel) {}
-                            Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
-                        } message: {
-                            Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
-                        }
-                        .padding(.bottom, 12)
-                    }
+            if !demo, canEndSleepNow {
+                Button(action: requestEndSleepNow) {
+                    Label("END SLEEP NOW", systemImage: "stop.circle")
+                        .font(StrapTypography.body(12, weight: .bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
                 }
+                .buttonStyle(.bordered)
+                .tint(Color.appSleep)
+                .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
+                .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
+                } message: {
+                    Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
+                }
+                .padding(.bottom, 12)
             }
 
             if demo {

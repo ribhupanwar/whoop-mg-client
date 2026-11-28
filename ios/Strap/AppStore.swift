@@ -346,19 +346,12 @@ final class AppStore: ObservableObject {
 
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
-        guard let session = band.latestSleepSession, let lastUnix = band.summary?.lastUnix else { return }
-        let now = Int(Date().timeIntervalSince1970)
-        let sessionID = session.lifecycleID
-        // A stale lifecycle card or archive frontier must not save a historical
-        // candidate as a newly confirmed manual wake time.
-        guard expectedSessionID == sessionID, sleepLifecycle.phase == .detected,
-              sleepLifecycle.sessionID == sessionID,
-              session.canEndNow(lastObservedUnix: lastUnix, nowUnix: now) else { return }
-        // The current right edge is the archive frontier. Completing the
-        // lifecycle leaves that automatic boundary eligible for late history.
-        sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
+        guard let session = band.latestSleepSession,
+              sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) else { return }
         sleepLifecyclePersistence.save(sleepLifecycle)
-        band.notifySleepCorrectionChanged()
+        BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
+        band.resumeHistoryProcessing()
+        band.recalculateRetainedMetrics()
     }
 
     /// Manually trigger immediate final processing for a detected sleep window.
@@ -844,6 +837,16 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
     mutating func resume(sessionID: String) {
         guard phase == .provisionalWake, self.sessionID == sessionID else { return }
         phase = .detected
+    }
+
+    /// A wake-time tap completes processing for the displayed automatic session.
+    /// The stored end remains the measured boundary and can reconcile after sync.
+    mutating func finishAutomaticSession(_ session: SleepSession, expectedSessionID: String?) -> Bool {
+        let id = session.lifecycleID
+        guard !session.isEdited, expectedSessionID == id, sessionID == id,
+              phase == .detected || phase == .provisionalWake else { return false }
+        end(sessionID: id, at: session.endUnix)
+        return phase == .processing
     }
 
     /// Both automatic and manual End Sleep use this idempotent transition.
