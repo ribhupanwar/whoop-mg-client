@@ -127,27 +127,149 @@ struct GPSRunView: View {
     }
 
     private var prestartView: some View {
-        VStack(spacing: 0) {
-            // Activity header with picker
-            HStack(spacing: 16) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showPicker.toggle() }
-                } label: {
-                    HStack(spacing: 16) {
-                        Image(systemName: selectedActivity.icon).font(.system(size: 28))
-                        Text(selectedActivity.label.uppercased())
-                            .font(.system(size: 19, weight: .bold)).tracking(2)
-                        Spacer()
-                        Image(systemName: showPicker ? "chevron.up" : "chevron.down")
+        GeometryReader { geometry in
+            let compact = geometry.size.height < 650
+            let circleSize = min(geometry.size.width * 0.46, compact ? 240.0 : 320.0)
+            ZStack(alignment: .top) {
+                Map(position: $mapPosition) { UserAnnotation() }
+                    .mapStyle(.standard(elevation: .flat, emphasis: .automatic))
+                    .ignoresSafeArea()
+                    .accessibilityIdentifier("running.prestartMap")
+
+                VStack(spacing: 0) {
+                    HStack(spacing: 18) {
+                        Button { showPicker = false } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 25, weight: .medium))
+                                .frame(width: 44, height: 44)
+                        }
+                        .accessibilityIdentifier("running.closePicker")
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { showPicker.toggle() }
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: selectedActivity.icon)
+                                    .font(.system(size: 27, weight: .medium))
+                                Text(selectedActivity.label.uppercased())
+                                    .font(.system(size: 15, weight: .bold))
+                                    .tracking(1.8)
+                                Spacer()
+                                Image(systemName: showPicker ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 20, weight: .bold))
+                            }
+                        }
+                        .accessibilityIdentifier("running.activityPicker")
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .frame(height: 84)
+                    .background(Color.black.opacity(0.88))
+
+                    if showPicker {
+                        prestartActivityPicker
+                    } else {
+                        ZStack {
+                            VStack {
+                                HStack {
+                                    Spacer()
+                                    Toggle("Track Route", isOn: $trackRoute)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .tint(Color(red: 0.035, green: 0.60, blue: 0.93))
+                                        .fixedSize()
+                                        .disabled(!canRecordGPS)
+                                        .accessibilityIdentifier("running.trackRouteToggle")
+                                }
+                                .padding(.horizontal, 20)
+                                .padding(.top, 16)
+                                Spacer()
+                            }
+                            Circle()
+                                .fill(Color(red: 0.035, green: 0.60, blue: 0.93).opacity(0.86))
+                                .frame(width: circleSize, height: circleSize)
+                                .overlay {
+                                    VStack(spacing: 13) {
+                                        StrapIconView(asset: .healthHeartRate, size: 36, frameWidth: 36)
+                                            .accessibilityHidden(true)
+                                        Text(store.band.isConnected ? "READY" : "CALIBRATING")
+                                            .font(.system(size: compact ? 27 : 31, weight: .bold))
+                                            .tracking(0.4)
+                                        if store.band.isConnected {
+                                            Text(liveBPM(at: workoutClock).map { "\\($0) BPM" } ?? "HR WAITING")
+                                                .font(.system(size: 16, weight: .semibold))
+                                            if let battery = store.band.batteryPercent {
+                                                Label("\\(Int(battery))%", systemImage: "battery.100percent")
+                                                    .font(.system(size: 14, weight: .medium))
+                                            }
+                                        }
+                                    }
+                                    .foregroundStyle(.white)
+                                }
+                                .accessibilityIdentifier("running.prestartStatusCircle")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        VStack(spacing: 0) {
+                            HStack(spacing: 14) {
+                                Button { showStrain = true } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "circle.dotted")
+                                            .foregroundStyle(Color(red: 0.035, green: 0.60, blue: 0.93))
+                                        Text(dayStrain.map { String(format: "%.1f", $0) } ?? "—")
+                                            .font(.system(size: 20, weight: .bold))
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                Text("STRAIN TARGET")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .tracking(1.3)
+                                Toggle("STRAIN TARGET", isOn: $strainTargetEnabled)
+                                    .labelsHidden()
+                                    .tint(Color(red: 0.035, green: 0.60, blue: 0.93))
+                                    .accessibilityIdentifier("running.strainTargetToggle")
+                            }
+                            .padding(.horizontal, 22)
+                            .frame(height: 76)
+                            Button {
+                    hrHistory.removeAll()
+                    // Pass profile data for accurate calorie/HR/strain calculations
+                    recorder.updateProfile(
+                        weightKg: store.settings.weightKG,
+                        maxHR: store.maxHeartRate,
+                        restingHR: store.measuredRestingHR,
+                        sex: store.settings.sex,
+                        heightCm: store.settings.heightCM,
+                        age: store.settings.profileAge().map { Int($0) }
+                    )
+                    recorder.start(activity: selectedActivity, trackRoute: trackRoute && canRecordGPS)
+                            } label: {
+                                Text("START ACTIVITY")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .tracking(1.5)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 58)
+                                    .foregroundStyle(.white)
+                                    .background(Color(red: 0.035, green: 0.60, blue: 0.93), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 16)
+                            .padding(.bottom, 28)
+                            .accessibilityIdentifier("running.startActivity")
+                        }
+                        .background(Color.white)
+                        .foregroundStyle(.black)
                     }
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("running.activityPicker")
             }
-            .foregroundStyle(.white)
-            .padding(24)
-            .background(.black)
+            .sheet(isPresented: $showStrain) { strainTargetSheet }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+    }
 
+    private var prestartActivityPicker: some View {
+        ZStack {
+            Color.black.opacity(0.94)
             if showPicker {
                 ZStack {
                     Map(position: $mapPosition) { UserAnnotation() }
@@ -248,117 +370,9 @@ struct GPSRunView: View {
                 .background(Color.black)
                 .foregroundStyle(.white)
                 .accessibilityIdentifier("running.activityPicker.overlay")
-            } else {
-                ZStack {
-                    Map(position: $mapPosition) {
-                        UserAnnotation()
-                    }
-                    .mapControls { MapCompass() }
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Toggle("TRACK ROUTE", isOn: $trackRoute)
-                                .font(.system(size: 12, weight: .semibold))
-                                .fixedSize()
-                                .padding(12)
-                                .background(.regularMaterial, in: Capsule())
-                                .disabled(!canRecordGPS)
-                                .accessibilityIdentifier("running.trackRouteToggle")
-                        }
-                        .padding(12)
-                        Spacer()
-                        Button {
-                            mapPosition = .userLocation(fallback: .automatic)
-                        } label: {
-                            Image(systemName: "location.fill")
-                                .padding(12)
-                                .background(.regularMaterial, in: Circle())
-                        }
-                        .accessibilityIdentifier("running.recenterMap")
-                        Circle()
-                            .fill(Color(red: 0.07, green: 0.58, blue: 0.92).opacity(0.84))
-                            .frame(width: 192, height: 192)
-                            .overlay {
-                                VStack(spacing: 10) {
-                                    StrapIconView(asset: .healthHeartRate, size: 30, frameWidth: 30)
-                                        .accessibilityHidden(true)
-                                    Text("READY").font(.system(size: 38, weight: .bold))
-                                    Text(liveBPM(at: Date()).map { "\($0) BPM" } ?? "HR WAITING")
-                                        .font(.system(size: 15, weight: .semibold))
-                                    if let battery = store.band.batteryPercent {
-                                        Label("\(Int(battery))%", systemImage: "battery.100percent")
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(.white.opacity(0.82))
-                                    }
-                                }
-                                .foregroundStyle(.white)
-                            }
-                        Spacer()
-                    }
-                }
-                .frame(maxHeight: .infinity)
-
-                // Day Strain button
-                Button { showStrain = true } label: {
-                    HStack {
-                        Text("DAY STRAIN").font(.system(size: 15, weight: .bold)).tracking(1)
-                        Spacer()
-                        Text(dayStrain.map { String(format: "%.1f", $0) } ?? "—")
-                        Image(systemName: "chevron.right")
-                    }
-                    .padding(20)
-                }
-                .sheet(isPresented: $showStrain) {
-                    strainTargetSheet
-                }
-                Toggle("STRAIN TARGET", isOn: $strainTargetEnabled)
-                    .font(.system(size: 13, weight: .bold))
-                    .tracking(1)
-                    .tint(Color(red: 0.04, green: 0.60, blue: 0.94))
-                    .padding(.horizontal, 20)
-                    .accessibilityIdentifier("running.strainTargetToggle")
-
-                // Activity-specific guidance
-                if !canRecordGPS {
-                    Text("GPS recording supports running, cycling, hiking, and outdoor activities. Other activities record heart rate and time only.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 18)
-                } else if !trackRoute {
-                    Text("Enable Track Route to record GPS route for this outdoor activity.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 18)
-                }
-
-                // Start Activity button
-                Button {
-                    hrHistory.removeAll()
-                    // Pass profile data for accurate calorie/HR/strain calculations
-                    recorder.updateProfile(
-                        weightKg: store.settings.weightKG,
-                        maxHR: store.maxHeartRate,
-                        restingHR: store.measuredRestingHR,
-                        sex: store.settings.sex,
-                        heightCm: store.settings.heightCM,
-                        age: store.settings.profileAge().map { Int($0) }
-                    )
-                    recorder.start(activity: selectedActivity, trackRoute: trackRoute && canRecordGPS)
-                } label: {
-                    Text("START ACTIVITY")
-                        .font(.system(size: 17, weight: .bold))
-                        .tracking(2)
-                        .frame(maxWidth: .infinity)
-                        .padding(18)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.04, green: 0.60, blue: 0.94))
-                .clipShape(Capsule())
-                .padding(18)
-                Text(recorder.status).font(.caption).foregroundStyle(.secondary).padding(.bottom, 10)
             }
         }
-        .background(Color(.systemBackground))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func activityPickerRow(_ activity: ActivityKind) -> some View {
