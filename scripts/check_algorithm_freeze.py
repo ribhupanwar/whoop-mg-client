@@ -24,36 +24,17 @@ def blobs(ref):
             result[path.decode("utf-8")] = sha
     return result
 
-def mismatches(pins, actual):
-    return [path for path, expected in sorted(pins.items()) if actual.get(path) != expected]
-
-
-def check(manifest, actual, base=None):
+def check(manifest, actual):
     pins = manifest["protected_blobs"]
     if manifest["schema"] != 1 or not pins:
         raise ValueError("Invalid or empty freeze manifest")
-    transition = manifest.get("reviewed_sleep_transition")
-    replacement = transition["replacement_blobs"] if transition else {}
-    if transition and (
-        not replacement or not replacement.keys() <= pins.keys()
-        or any(not path.rsplit("/", 1)[-1].startswith("Sleep") for path in replacement)
-        or not re.fullmatch(r"[0-9a-f]{40}", transition["reviewed_revision"])
-    ):
-        raise ValueError("Invalid reviewed sleep transition")
-    for path, sha in list(pins.items()) + list(replacement.items()):
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+    errors = []
+    for path, expected in sorted(pins.items()):
+        if not re.fullmatch(r"[0-9a-f]{40}", expected):
             raise ValueError("Invalid pinned Git blob: " + path)
-    errors = mismatches(pins, actual)
-    if not replacement:
-        return errors
-    revised = pins | replacement
-    revised_errors = mismatches(revised, actual)
-    # Allow the exact old or revised set while the approved patch is pending.
-    # Once the base has the reviewed files, PRs must retain the revised pins.
-    if base is not None and not mismatches(replacement, base):
-        return revised_errors
-    return min(errors, revised_errors, key=len)
-
+        if actual.get(path) != expected:
+            errors.append(path)
+    return errors
 
 def main():
     parser = argparse.ArgumentParser()
@@ -69,7 +50,7 @@ def main():
                 if actual.get(path) != base.get(path):
                     errors.append(path + " (freeze policy change requires owner review)")
             trusted = json.loads(git("show", args.base + ":" + MANIFEST))
-            errors.extend(check(trusted, actual, base))
+            errors.extend(check(trusted, actual))
         else:
             print("Bootstrap: no freeze manifest on base; verify owner-approved initial pins.")
         for path in manifest["shared_review_paths"]:
