@@ -37,12 +37,12 @@ struct WatchRunningView: View {
                         }
                     }
                 ),
+                from: 0,
+                through: Double(WatchRunningPage.allCases.count - 1),
+                by: 1,
                 sensitivity: .high,
-                onChange: { _, newPhase in
-                    if newPhase == .idle {
-                        recorder.stop(save: false)
-                    }
-                }
+                isContinuous: false,
+                isHapticFeedbackEnabled: true
             )
             
             VStack {
@@ -304,7 +304,6 @@ private struct MapPage: View {
         .mapStyle(.standard)
         .mapControls {
             MapCompass()
-            MapScaleView()
         }
         .onAppear {
             updateMapPosition()
