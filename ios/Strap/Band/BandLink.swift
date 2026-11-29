@@ -196,6 +196,10 @@ final class BandLink: NSObject, ObservableObject {
     private var liveDayStrainKey: String = ""
     var liveDayStrainDateKey: String { liveDayStrainKey }
     private var lastLiveStrainSampleUnix: Int?
+    /// Cached Stress Engine V2 result from the latest analysis pass.
+    /// Runs in parallel with the existing StressWindows estimator; does not
+    /// replace protected HRV/RHR/Recovery metrics.
+    private var cachedStressEngineV2Result: StressEngineV2.Result?
     private var configuredRestingHR: Double?
     @Published private(set) var lastLiveHRAt: Date?
     @Published private(set) var liveHRNotificationCount = 0
@@ -1034,6 +1038,15 @@ final class BandLink: NSObject, ObservableObject {
             )
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
+            // Stress Engine V2: hybrid HRV + HR estimator alongside the
+            // protected StressWindows path. Sleep windows excluded from awake
+            // split; workout windows excluded from outside-workout split.
+            let workoutWindows = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
+            cachedStressEngineV2Result = StressEngineV2.build(
+                samples: samples,
+                sleepWindows: sleepWindows,
+                workoutWindows: workoutWindows
+            )
             // Use the newly analyzed nights for sleep consistency. The
             // previously persisted day can still describe the pre-edit bounds.
             let nights = Array(allDays.map { day in
@@ -1194,6 +1207,13 @@ final class BandLink: NSObject, ObservableObject {
             unavailableReason: nil
         )
         return StressResult(index: point.index, reason: nil, diagnostics: diag)
+    }
+
+    /// Stress Engine V2 result from the latest analysis pass.
+    /// Hybrid HRV + HR estimator with confidence tiers, motion gating,
+    /// and EMA smoothing. Runs alongside the protected StressWindows path.
+    var stressEngineV2: StressEngineV2.Result? {
+        cachedStressEngineV2Result
     }
 
     /// Corrected bounds select the sensor samples used for nightly metrics;
