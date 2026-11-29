@@ -1028,8 +1028,18 @@ final class BandLink: NSObject, ObservableObject {
                 byDay[day.dateKey] = day
             }
             let allDays = byDay.values.sorted { $0.dateKey < $1.dateKey }
-            let awakeNorm = DailyAnalysis.awakeBaseline(from: allDays, before: JournalStore.dayKey(for: Date(), calendar: calendar))
+            let dailyAwakeNorm = DailyAnalysis.awakeBaseline(from: allDays, before: JournalStore.dayKey(for: Date(), calendar: calendar))
             let sleepWindows = (fresh.sleepSessions ?? []).map { (start: $0.startUnix, end: $0.endUnix - 1) }
+            let workoutWindows = fresh.activities.filter { !isActivityDeleted($0) }.map { (start: $0.startUnix, end: $0.endUnix) }
+            let awakeNorm: Baseline?
+            if let norm = dailyAwakeNorm, norm.days >= Recovery.minBaselineDays,
+               norm.lnRMSSDSD.isFinite, norm.lnRMSSDSD > 0 {
+                awakeNorm = norm
+            } else {
+                awakeNorm = StressWindows.calibration(samples: samples, excluded: sleepWindows + workoutWindows,
+                    now: Date(), calendar: calendar) ?? dailyAwakeNorm
+            }
+            fresh.stressCalibration = awakeNorm
             fresh.awakeStress = StressWindows.share(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.outsideWorkoutStress = StressWindows.outsideWorkouts(
                 samples: samples, baseline: awakeNorm, sleep: sleepWindows,
@@ -1172,8 +1182,9 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var stress: StressResult {
-        guard let baseline = awakeBaseline, baseline.days >= Recovery.minBaselineDays else {
-            return Recovery.stressIndex(lnRMSSD: nil, baseline: awakeBaseline)
+        let norm = summary?.stressCalibration ?? awakeBaseline
+        guard let baseline = norm, baseline.days >= Recovery.minBaselineDays else {
+            return Recovery.stressIndex(lnRMSSD: nil, baseline: norm)
         }
         guard let point = summary?.stressSeries?.last else {
             let diag = StressDiagnostics(
@@ -2236,6 +2247,19 @@ final class BandLink: NSObject, ObservableObject {
         let interval = HistorySyncPolicy.foregroundSeconds * backoff
         if let lastSyncAttempt, now.timeIntervalSince(lastSyncAttempt) < interval { return }
         if let observed = capturedTodayStepAt, now.timeIntervalSince(observed) < interval { return }
+        readHistory()
+    }
+
+    /// Refresh recent history while the stress screen is visible using the
+    /// authenticated drain and the same backoff as foreground workout history.
+    func refreshStressHistoryIfNeeded(now: Date = Date()) {
+        guard status.isReady, isConnected, hrBondConfirmed,
+              drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory else { return }
+        let backoff = min(4.0, pow(2, Double(max(0, min(emptySyncStreak - 2, 2)))))
+        let interval = HistorySyncPolicy.foregroundSeconds * backoff
+        if let lastSyncAttempt, now.timeIntervalSince(lastSyncAttempt) < interval { return }
+        if let point = summary?.stressSeries?.last,
+           now.timeIntervalSince1970 - Double(point.unix) < Double(StressWindows.windowSeconds) { return }
         readHistory()
     }
 
