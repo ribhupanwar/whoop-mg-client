@@ -1,4 +1,5 @@
 import XCTest
+import CoreLocation
 
 final class WatchRunningRecorderTests: XCTestCase {
     private var recorder: WatchRunningRecorder!
@@ -40,7 +41,7 @@ final class WatchRunningRecorderTests: XCTestCase {
         resetRecorderFully()
         recorder.start()
         XCTAssertEqual(recorder.phase, .recording)
-        XCTAssertNotNil(recorder.startTime)
+        XCTAssertEqual(recorder.metrics.elapsedSeconds, 0)
     }
     
     func testPauseFromRecordingTransitionsToPaused() {
@@ -85,8 +86,8 @@ final class WatchRunningRecorderTests: XCTestCase {
         recorder.addHeartRateSample(160)
         
         XCTAssertEqual(recorder.metrics.currentHR, 160)
-        XCTAssertEqual(recorder.metrics.avgHR, 150)
-        XCTAssertEqual(recorder.metrics.maxHR, 160)
+        XCTAssertEqual(recorder.metrics.averageHeartRate, 150)
+        XCTAssertEqual(recorder.metrics.maximumHeartRate, 160)
     }
     
     func testCaloriesRequiresProfileData() {
@@ -143,10 +144,10 @@ final class WatchRunningRecorderTests: XCTestCase {
         recorder.start()
         
         // Simulate location updates
-        let loc1 = CLLocation(latitude: 37.7749, longitude: -122.4194, timestamp: Date())
-        let loc2 = CLLocation(latitude: 37.7750, longitude: -122.4195, timestamp: Date().addingTimeInterval(5))
+        let loc1 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date())
+        let loc2 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7750, longitude: -122.4195), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date().addingTimeInterval(5))
         
-        recorder.locationManager(recorder.locationManager, didUpdateLocations: [loc1, loc2])
+        recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc1, loc2])
         
         XCTAssertGreaterThan(recorder.metrics.distanceMeters, 0)
         XCTAssertTrue(recorder.metrics.hasGPS)
@@ -156,11 +157,11 @@ final class WatchRunningRecorderTests: XCTestCase {
         resetRecorderFully()
         recorder.start()
         
-        let loc1 = CLLocation(latitude: 37.7749, longitude: -122.4194, timestamp: Date())
+        let loc1 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date())
         // Teleport 10km in 1 second (impossible)
-        let loc2 = CLLocation(latitude: 37.8749, longitude: -122.4194, timestamp: Date().addingTimeInterval(1))
+        let loc2 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.8749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date().addingTimeInterval(1))
         
-        recorder.locationManager(recorder.locationManager, didUpdateLocations: [loc1, loc2])
+        recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc1, loc2])
         
         // Distance should not increase due to teleportation filter
         XCTAssertEqual(recorder.metrics.distanceMeters, 0)
@@ -176,12 +177,8 @@ final class WatchRunningRecorderTests: XCTestCase {
         let startTime = Date()
         
         for i in 0..<150 {
-            let loc = CLLocation(
-                latitude: currentLat,
-                longitude: currentLon,
-                timestamp: startTime.addingTimeInterval(Double(i * 10))
-            )
-            recorder.locationManager(recorder.locationManager, didUpdateLocations: [loc])
+            let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: startTime.addingTimeInterval(Double(i * 10)))
+            recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc])
             
             // Move ~10m per step
             currentLat += 0.00009
@@ -242,12 +239,12 @@ final class WatchRunningRecorderTests: XCTestCase {
 
 final class WatchSplitTests: XCTestCase {
     func testPaceStringFormatting() {
-        let split = WatchSplit(index: 1, distanceMeters: 1000, elapsedSeconds: 300, averageHeartRate: 150)
+        let split = WorkoutSplit(index: 1, distanceMeters: 1000, elapsedSeconds: 300, averageHeartRate: 150)
         XCTAssertEqual(split.paceString, "5:00 /km")
     }
     
     func testPaceStringFast() {
-        let split = WatchSplit(index: 1, distanceMeters: 1000, elapsedSeconds: 210, averageHeartRate: 170)
+        let split = WorkoutSplit(index: 1, distanceMeters: 1000, elapsedSeconds: 210, averageHeartRate: 170)
         XCTAssertEqual(split.paceString, "3:30 /km")
     }
 }
