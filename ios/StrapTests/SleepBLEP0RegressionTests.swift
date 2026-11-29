@@ -330,7 +330,7 @@ final class SleepBLEP0RegressionTests: XCTestCase {
     /// A capture that ends before the terminal wake is observed is provisional
     /// (publication pending). When the late terminal-wake history arrives, the
     /// same session becomes confirmed and eligible for scoring.
-    func testLateHistoryConfirmsProvisionalSleep() {
+    func testLateHistoryConfirmsProvisionalSleep() throws {
         let partial = canonicalNight().filter { $0.unix < base + nightEndOffset }
         let provisional = CaptureSummary.make(samples: partial, sex: .male, maxHR: 190)
         let session = try XCTUnwrap(provisional.latestSleepSession,
