@@ -5,16 +5,30 @@ final class DataRangeFallbackDaterTests: XCTestCase {
     private var dater: DataRangeFallbackDater!
     private var validRange: DataRangeResponse!
 
+    private func makeDataRange(oldestUnix: Int, newestUnix: Int) -> DataRangeResponse {
+        DataRangeResponse(
+            revision: 1,
+            rawOldPage: 80,
+            readPage: 80,
+            writePage: 100,
+            trimPage: 80,
+            wrapCount: 0,
+            totalPages: 1000,
+            usedRecords: 200,
+            freeRecords: 800,
+            oldestUnix: oldestUnix,
+            trimUnix: oldestUnix,
+            currentReadUnix: oldestUnix,
+            newestUnix: newestUnix
+        )
+    }
+
     override func setUp() {
         super.setUp()
         dater = DataRangeFallbackDater(maxRetries: 3)
-        validRange = DataRangeResponse(
-            writePage: 100,
-            trimPage: 80,
-            pagesBehind: 20,
+        validRange = makeDataRange(
             oldestUnix: 1_700_000_000,
-            newestUnix: 1_700_003_600, // 1 hour span
-            crcVerified: true
+            newestUnix: 1_700_003_600  // 1 hour span
         )
     }
 
@@ -62,13 +76,9 @@ final class DataRangeFallbackDaterTests: XCTestCase {
     }
 
     func testInvalidRangeSpanRejected() {
-        let invalidRange = DataRangeResponse(
-            writePage: 100,
-            trimPage: 80,
-            pagesBehind: 20,
+        let invalidRange = makeDataRange(
             oldestUnix: 1_700_000_000,
-            newestUnix: 1_700_000_000 - 100, // backwards
-            crcVerified: true
+            newestUnix: 1_700_000_000 - 100 // backwards
         )
         dater.setDataRange(invalidRange)
         for _ in 0..<3 { dater.noteRtcFailure() }

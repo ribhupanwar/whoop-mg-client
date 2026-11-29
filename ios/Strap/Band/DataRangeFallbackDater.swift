@@ -53,9 +53,11 @@ public final class DataRangeFallbackDater {
     }
 
     private func isDataRangeValid(_ dataRange: DataRangeResponse?) -> Bool {
-        guard let dataRange, dataRange.isPlausible,
+        guard let dataRange,
               let oldest = dataRange.oldestUnix,
               let newest = dataRange.newestUnix,
+              oldest >= DataRangeResponse.minPlausibleUnix,
+              newest <= DataRangeResponse.maxPlausibleUnix,
               newest >= oldest else {
             return false
         }
