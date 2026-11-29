@@ -13,7 +13,7 @@ import sys
 MANIFEST = "docs/algorithm-freeze.json"
 
 GUARD_FILES = (MANIFEST, "scripts/check_algorithm_freeze.py",
-               ".github/workflows/algorithm-regression-guard.yml", "AGENTS.md",
+               ".github/workflows/algorithm-freeze.yml", "AGENTS.md",
                "docs/ALGORITHM_FREEZE.md")
 
 def git(*args):
@@ -62,6 +62,17 @@ def main():
     if args.base:
         base = blobs(args.base)
         if MANIFEST in base:
+            trusted = json.loads(git("show", args.base + ":" + MANIFEST))
+            if trusted.get("schema") == 2:
+                for t in trusted.get("protected_regression_tests", []):
+                    if t not in actual or t not in manifest.get("protected_regression_tests", []):
+                        errors.append(f"TRUSTED REGRESSION TEST REMOVED: {t}")
+                if schema != 2:
+                    errors.append("Regression policy downgrade is not permitted")
+            else:
+                for path, expected in trusted.get("protected_blobs", {}).items():
+                    if actual.get(path) != expected:
+                        errors.append(f"LEGACY FREEZE VIOLATION: {path}")
             for path in GUARD_FILES:
                 if actual.get(path) != base.get(path):
                     errors.append(
