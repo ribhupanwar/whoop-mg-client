@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Home — ports the approved mockup's structure and ordering.
 /// Live mode: every unmeasured metric is "—"; waiting states say what is needed.
@@ -21,6 +22,9 @@ struct HomeView: View {
 
     @State private var appStreak = AppOpenStreak.stored().current
     @State private var compactScores = false
+    @State private var showWhoopImport = false
+    @State private var whoopImportError: String?
+    @State private var whoopReference: WhoopComparisonSnapshot?
     @State private var pullProgress: CGFloat = 0
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
@@ -259,6 +263,37 @@ struct HomeView: View {
             syncSuccessDismissal?.cancel()
             syncSuccessDismissal = nil
             syncSuccessAt = nil
+        }
+        .fileImporter(isPresented: $showWhoopImport, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                guard url.startAccessingSecurityScopedResource() else {
+                    whoopImportError = "Unable to access selected file."
+                    return
+                }
+                defer { url.stopAccessingSecurityScopedResource() }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 128_000 else {
+                    whoopImportError = "Reference file too large."
+                    return
+                }
+                let snapshot = try WhoopComparisonSnapshot.decode(data)
+                guard snapshot.validate() else {
+                    whoopImportError = "Invalid reference or wrong local date."
+                    return
+                }
+                whoopReference = snapshot
+            } catch {
+                whoopImportError = "Invalid WHOOP reference JSON."
+            }
+        }
+        .alert("WHOOP comparison", isPresented: Binding(
+            get: { whoopImportError != nil },
+            set: { if !$0 { whoopImportError = nil } }
+        )) {
+            Button("OK") { whoopImportError = nil }
+        } message: {
+            Text(whoopImportError ?? "")
         }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showLogger) {
@@ -540,8 +575,49 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .frame(height: 108)
+            HStack(spacing: AppLayout.ringGap) {
+                whoopComparisonCell(reference: whoopReference?.sleepPerformance, local: sleepPercent.map(Double.init), percent: true)
+                whoopComparisonCell(reference: whoopReference?.recovery, local: recoveryScore, percent: true)
+                whoopComparisonCell(reference: whoopReference?.strain, local: strain, percent: false)
+            }
+            .frame(maxWidth: .infinity)
+            HStack(spacing: 12) {
+                Button {
+                    showWhoopImport = true
+                } label: {
+                    Label("Import WHOOP reference", systemImage: "square.and.arrow.down")
+                        .font(StrapTypography.body(10))
+                }
+                if whoopReference != nil {
+                    Button("Clear") { whoopReference = nil }
+                        .font(StrapTypography.body(10))
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.appMuted)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 5)
         }
         .padding(.bottom, 18)
+
+    private func whoopComparisonCell(reference: Double?, local: Double?, percent: Bool) -> some View {
+        VStack(spacing: 2) {
+            if let reference, whoopReference?.validate() == true {
+                Text(percent ? String(format: "WHOOP %.0f%%", reference) : String(format: "WHOOP %.1f", reference))
+                    .font(StrapTypography.body(9, weight: .medium))
+                if let local {
+                    Text(percent ? String(format: "%+.0f pts", local - reference) : String(format: "%+.1f", local - reference))
+                        .font(StrapTypography.body(9))
+                }
+            } else {
+                Text("WHOOP —")
+                    .font(StrapTypography.body(9))
+            }
+        }
+        .foregroundStyle(Color.appMuted)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
     }
 
     private func percentText(_ value: Int?) -> String {
