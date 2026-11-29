@@ -266,7 +266,7 @@ enum StressEngineV2 {
         )
 
         // Persist calibration if we have a new reference.
-        if let reference, calibration?.reference == nil || calibration?.lastCalibratedUnix < nowUnix - 86_400 {
+        if let reference, calibration?.reference == nil || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
             persistCalibration(reference: reference, eligibleDays: reference.calibrationDays)
         }
 
@@ -436,8 +436,8 @@ enum StressEngineV2 {
             }
             for (_, windowMinutes) in by5Min {
                 guard windowMinutes.count >= 60 else { continue } // full 5-minute coverage
-                var allRR: [Int] = []
-                for m in windowMinutes { allRR.append(contentsOf: m.rrIntervalsMS) }
+                var allRR: [Double] = []
+                for m in windowMinutes { allRR.append(contentsOf: m.rrIntervalsMS.map(Double.init)) }
                 guard allRR.count >= Hrv.minCleanBeats else { continue }
                 let hrv = Hrv.fromRR(allRR)
                 guard let rmssd = hrv.rmssdMS, rmssd > 0 else { continue }
@@ -494,7 +494,7 @@ enum StressEngineV2 {
         var unclamped: Double?
         var rrBeats = ev.rrIntervalsMS.count
         var measuredDuration = 0
-        var estimated = false
+        let estimated = false
         var provenance = "no valid cardiac evidence"
 
         if hasRR && wearing && !motionHigh {
@@ -685,7 +685,7 @@ enum StressEngineV2 {
         windows.contains { $0.start <= unix && unix <= $0.end }
     }
 
-    private static func calendarDayKey(_ unix: Int, _ calendar: Calendar = .current) -> String {
+    private static func calendarDayKey(_ unix: Int, calendar: Calendar = .current) -> String {
         let date = Date(timeIntervalSince1970: Double(unix))
         return calendar.dateKey(for: date) // uses JournalStore.dayKey equivalent
     }
