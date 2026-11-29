@@ -1005,9 +1005,18 @@ enum SleepDetect {
                 let confirmedExtended = confirmedExtendedNocturnalResumption(
                     current, next, gapSamples: gapSamples, samples: samples, quietAccelG: quietAccelG
                 )
-                let validWaso = isWasoGap && (gapSamples.filter {
+                // Wear coverage alone cannot establish an in-bed awakening.
+                // Count distinct observed seconds and veto sustained active gaps.
+                let validGapSeconds = Set(gapSamples.lazy.filter {
                     $0.wearing && (35...220).contains($0.heartRate)
-                }.count * 5 >= Int(Double(gap) * 0.40))
+                        && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
+                }.map(\.unix)).count
+                let activeGapSeconds = Set(gapSamples.lazy.filter {
+                    $0.wearing && (35...220).contains($0.heartRate)
+                        && (($0.dynamicAccelG ?? 0) >= 0.12 || $0.sleepState == 0)
+                }.map(\.unix)).count
+                let validWaso = isWasoGap && validGapSeconds * 5 >= gap * 3
+                    && activeGapSeconds < 5 * 60
                 guard maxAwakeningGapS == 30 * 60, (confirmedExtended || validWaso) else {
                     merged.append(current)
                     current = next
