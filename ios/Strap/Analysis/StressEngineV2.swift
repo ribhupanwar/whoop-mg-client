@@ -115,7 +115,8 @@ enum StressEngineV2 {
         let lnRMSSDMedian: Double    // median lnRMSSD across calibration days
         let lnRMSSDMAD: Double       // MAD of lnRMSSD
         let calibrationDays: Int     // number of days used
-        let dateRange: (start: Int, end: Int) // unix bounds of calibration window
+        let dateRangeStart: Int      // unix start of calibration window
+        let dateRangeEnd: Int        // unix end of calibration window
     }
 
     /// Calibration state persisted across syncs.
@@ -415,7 +416,8 @@ enum StressEngineV2 {
             lnRMSSDMedian: lnRMSSDMedian,
             lnRMSSDMAD: lnRMSSDMAD,
             calibrationDays: sortedDays.count,
-            dateRange: (start: start, end: end)
+            dateRangeStart: start,
+            dateRangeEnd: end
         )
     }
 
