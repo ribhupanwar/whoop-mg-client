@@ -15,47 +15,6 @@ enum WorkoutPhase: String, Codable, Equatable, CaseIterable {
 }
 
 /// Activity kind shared between platforms
-enum ActivityKind: String, Codable, CaseIterable, Identifiable {
-    case run
-    case outdoorRun
-    case trailRun
-    case intervalRun
-    case walk
-    case hiking
-    case cycling
-    case mountainBiking
-    case swimming
-    case other
-    
-    var id: String { rawValue }
-    
-    var label: String {
-        switch self {
-        case .run: return "Run"
-        case .outdoorRun: return "Outdoor Running"
-        case .trailRun: return "Trail Running"
-        case .intervalRun: return "Interval Running"
-        case .walk: return "Walk"
-        case .hiking: return "Hiking"
-        case .cycling: return "Cycling"
-        case .mountainBiking: return "Mountain Biking"
-        case .swimming: return "Swimming"
-        case .other: return "Other"
-        }
-    }
-    
-    var supportsGPS: Bool {
-        switch self {
-        case .run, .outdoorRun, .trailRun, .intervalRun,
-             .walk, .hiking, .cycling, .mountainBiking,
-             .swimming:
-            return true
-        default:
-            return false
-        }
-    }
-}
-
 /// Workout metrics shared between platforms
 struct WorkoutMetrics: Codable, Equatable {
     var elapsedSeconds: Int = 0
@@ -245,12 +204,6 @@ enum Spo2CandidateKind: String, Codable, Equatable {
 }
 
 // MARK: - User Profile
-
-enum Sex: String, Codable, CaseIterable, Equatable {
-    case male
-    case female
-    case unspecified
-}
 
 enum HKBiologicalSex: String, Codable, CaseIterable, Equatable {
     case male
