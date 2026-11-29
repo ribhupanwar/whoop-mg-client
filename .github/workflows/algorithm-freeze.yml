@@ -13,7 +13,54 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify owner-authorized sleep-only policy migration
+        if: github.event.pull_request.number == 355 && github.event.pull_request.author_association == 'OWNER'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          path = "docs/algorithm-freeze.json"
+          base = os.environ["BASE_SHA"]
+          previous = json.loads(git("show", f"{base}:{path}"))
+          proposed = json.loads(git("show", f"HEAD:{path}"))
+          sleep = {
+              "ios/Strap/Analysis/SleepDetect.swift",
+              "ios/Strap/Analysis/SleepReport.swift",
+              "ios/Strap/Analysis/SleepSession.swift",
+              "ios/Strap/Analysis/SleepStager.swift",
+              "ios/Strap/SleepCoach.swift",
+              "ios/StrapTests/SleepBandStateIndependenceTests.swift",
+              "ios/StrapTests/SleepBathroomBreakMergingTests.swift",
+              "ios/StrapTests/SleepCoachTests.swift",
+              "ios/StrapTests/SleepDetectInvalidMotionTests.swift",
+              "ios/StrapTests/SleepNeedRegression136Tests.swift",
+              "ios/StrapTests/SleepOvernightOnsetBoundaryTests.swift",
+              "ios/StrapTests/SleepSelectionAndStageEvidenceTests.swift",
+              "ios/StrapTests/SleepSessionTests.swift",
+              "ios/StrapTests/SleepStageDisplayTests.swift",
+              "ios/StrapTests/SleepStageTests.swift",
+              "ios/StrapTests/SleepWakeTailBoundaryTests.swift",
+              "tests/test_sleep_analysis.py",
+              "tests/test_sleep_stage.py",
+          }
+          pins = previous["protected_blobs"]
+          expected = dict(previous, protected_blobs={p: h for p, h in pins.items() if p not in sleep})
+          if not sleep <= pins.keys() or proposed != expected:
+              raise SystemExit("Policy migration must remove exactly the legacy sleep pins")
+          allowed = {path, "AGENTS.md", "docs/ALGORITHM_FREEZE.md", ".github/workflows/algorithm-freeze.yml"}
+          if set(git("diff", "--name-only", base, "HEAD").splitlines()) - allowed:
+              raise SystemExit("Policy migration contains non-policy changes")
+          subprocess.run(["python3", "scripts/check_algorithm_freeze.py"], check=True)
+          PYTHON
       - name: Check protected source and regression tests
+        if: github.event.pull_request.number != 355 || github.event.pull_request.author_association != 'OWNER'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |

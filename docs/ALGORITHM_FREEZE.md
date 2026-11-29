@@ -4,19 +4,21 @@ Owner directive: 2026-11-28. Accepted source baseline: `3d3d5d01f71453912b3efb37
 
 ## Protected behavior
 
-- Sleep onset/backtrack, wake/resumption, staging, correction ownership/reset, lifecycle reconciliation, sleep need (8 h baseline), sleep performance and recovery.
-- HRV/RHR input identity, RR quality/deduplication, coverage, timing and nocturnal measurement selection.
-- Existing validated historical step counting and ledger behavior. Keep experimental live gait, optical, respiratory, SpO₂, temperature, stress, strain, VO₂ max and Healthspan work independent.
+- HRV/RHR algorithms and input identity, RR quality/deduplication, window coverage and nocturnal measurement selection.
+- Recovery scoring and existing validated historical step counting and ledger behavior.
+- Shared BLE, archive, cache and app paths still require review when changes can affect protected metrics. The shared-path notice is advisory.
 
-The manifest pins core source and existing regression test blobs. Shared files listed in the manifest are **review-sensitive**, not whole-file locked, to allow independent BLE, UI and sensor development. Every change to these files requires review of the protected data path and running existing native regression tests; a clean blob check alone cannot prove behavior unchanged. Do not bypass the freeze through new functions, call-site rerouting, feature flags, cache changes, dependency changes or weakening tests.
+The manifest pins protected source and regression test blobs. Experimental live gait, optical, respiratory, SpO₂, temperature, stress, strain, VO₂ max and Healthspan changes remain independent.
 
-## Change policy
+## Sleep change and regression policy
 
-Only the repository owner may approve a change to protected behavior after a reproducible defect, actual diagnostic evidence, before/after replay, prior-good-night comparison and explicit approval. Document the approval and scope in the PR; never infer approval from generic merge requests or a green CI status. The frozen manifest/guard must not be modified by routine automation. An approved exception requires a separately reviewed update to the policy and pinned baseline, and the normal protocol matrix and native iOS/IPA validation. Do not disable the guard to get a green build.
+The owner revoked the freeze on sleep detection, onset and wake logic, resumption, staging, lifecycle, persistence, and sleep-specific reconciliation and caching. Those changes go through ordinary review. Sleep implementation and test files are no longer pinned. Evidence-based changes must retain regression coverage and report automatic replay results against the affected retained captures and earlier correct nights. Preserve genuine timestamp edits and measured missingness, and justify changed boundaries and any downstream Recovery differences. Do not change protected HRV/RHR or Recovery calculations indirectly.
+
+The owner-authorized transition removes only the former sleep pins. For PR #355, the migration check independently compares both manifests to the prior base, requires identical remaining pins and blobs, and rejects changes outside the policy files. All later pull requests use the trusted base checker as usual.
 
 ## Validation
 
-Existing native fixtures include delayed evening settling, bathroom resumption with latched state 3, stale editor saves, correction reset, replay after relaunch, preserved explicit edits, RR duration coverage and step ledger idempotence. Run the entire native suite and six protocol jobs. Use the owner's November 27–28 replay as a **private** golden reference, with correction retained and reset tested separately, plus prior successful nights. Keep exact personal timing, biometric measurements and raw captures outside the repository. The accepted replay results are owner-reported; this PR does not claim to have rerun the private native replay or validated future physical nights. A guard verifies source integrity, not biometric accuracy.
+Run the native suite, including sleep pause/resume, midnight partial drains, late history, relaunch, edit ownership and canonical Recovery inputs. Run all six protocol jobs and native IPA checks. Keep exact personal timing, measurements and raw captures private. Verify that changes to sleep windows account for any resulting change to HRV/RHR inputs.
 
 ## Enforcement and limits
 
