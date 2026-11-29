@@ -20,7 +20,7 @@
     "tests/test_v18_rr_padding_171.py",
     "tests/test_respiration.py",
     "tests/test_sleep_analysis.py",
-    "tests/test_reproduction_stability_hardening.py"
+    "tests/test_production_stability_hardening.py"
   ],
   "shared_review_paths": [
     "ios/Strap/Analysis/AnalysisTypes.swift",
