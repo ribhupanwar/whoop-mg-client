@@ -6,6 +6,7 @@ options:
   bundleIdPrefix: com.ribhupanwar
   deploymentTarget:
     iOS: "18.0"
+    watchOS: "11.0"
   createIntermediateGroups: true
 
 settings:
@@ -29,9 +30,12 @@ targets:
     dependencies:
       - package: ZIPFoundation
       - sdk: libsqlite3.tbd
+      - target: StrapWatch
+        embed: true
       - target: StrapWorkoutWidget
         embed: true
     sources:
+      - path: WatchRunCore
       - path: Shared
       - path: Strap
         excludes:
@@ -86,6 +90,49 @@ targets:
         # Custom icon in Strap/Assets.xcassets; no vendor artwork.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
+  StrapWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: WatchRunCore
+      - path: StrapWatch
+        excludes: ["Info.plist"]
+    info:
+      path: StrapWatch/Info.plist
+      properties:
+        CFBundleDisplayName: Strap
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: com.ribhupanwar.strap
+        WKRunsIndependentlyOfCompanionApp: true
+        WKBackgroundModes: [workout-processing]
+        NSHealthShareUsageDescription: "Strap displays heart rate and active energy during your Watch run."
+        NSHealthUpdateUsageDescription: "Strap saves your running workouts to Apple Health."
+        NSLocationWhenInUseUsageDescription: "Strap records your distance, pace and route using Watch GPS."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watchkitapp
+        TARGETED_DEVICE_FAMILY: "4"
+        CODE_SIGN_ENTITLEMENTS: StrapWatch/StrapWatch.entitlements
+        SKIP_INSTALL: "YES"
+
+  StrapWatchTests:
+    type: bundle.unit-test
+    platform: watchOS
+    sources:
+      - path: WatchRunCore/WatchRun.swift
+      - path: WatchRunCore/WatchRoute.swift
+      - path: StrapWatchTests
+    dependencies:
+      - target: StrapWatch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watchtests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StrapWatch.app/StrapWatch"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
   StrapWorkoutWidget:
     type: app-extension
     platform: iOS
@@ -132,6 +179,15 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
 
 schemes:
+  StrapWatch:
+    build:
+      targets:
+        StrapWatch: all
+        StrapWatchTests: [test]
+    test:
+      config: Debug
+      targets:
+        - StrapWatchTests
   Strap:
     build:
       targets:

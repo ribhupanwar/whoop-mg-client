@@ -8,6 +8,12 @@ struct GPSRunPoint: Codable, Equatable {
 }
 
 struct GPSRunRecord: Codable, Identifiable, Equatable {
+    struct WatchMetrics: Codable, Equatable {
+        let lastHeartRate: Double?
+        let activeEnergyKcal: Double?
+        let savedToAppleHealth: Bool
+    }
+
     var id: UUID
     let startedAt: Date
     let endedAt: Date
@@ -15,6 +21,7 @@ struct GPSRunRecord: Codable, Identifiable, Equatable {
     let distanceMeters: Double
     let splitSeconds: [Int]
     let route: [GPSRunPoint]
+    var watchMetrics: WatchMetrics? = nil
 
     var paceSecondsPerKM: Double? {
         guard distanceMeters >= 100, movingSeconds > 0 else { return nil }

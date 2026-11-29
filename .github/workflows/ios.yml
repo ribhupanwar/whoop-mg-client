@@ -50,7 +50,7 @@ jobs:
       - name: Select Xcode 26 for native Liquid Glass
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: '26.0'
+          xcode-version: '26.2'
 
       - name: Verify Swift SDK
         run: |
@@ -114,24 +114,13 @@ jobs:
         run: xcodegen generate
 
       - name: Build for iOS Simulator
+        id: ios_build
         run: |
           set -uo pipefail
           xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
             -destination "generic/platform=iOS Simulator" \
             -configuration Debug -derivedDataPath build \
             STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log
-          exit ${PIPESTATUS[0]}
-
-      - name: Unit tests on a concrete iPhone simulator
-        run: |
-          set -uo pipefail
-          UDID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(v["udid"] for k in sorted(d, reverse=True) for v in d[k] if v.get("isAvailable") and v["name"].startswith("iPhone")))')
-          echo "Using simulator $UDID"
-          xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            -configuration Debug -derivedDataPath build \
-            -resultBundlePath "$RUNNER_TEMP/TestResults.xcresult" \
-            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
           exit ${PIPESTATUS[0]}
 
       - name: Archive and package SideStore-ready ad-hoc signed IPA
@@ -152,6 +141,14 @@ jobs:
           # authorized re-signing on the user's device.
           APP="$RUNNER_TEMP/ipa/Payload/Strap.app"
           WIDGET="$APP/PlugIns/StrapWorkoutWidget.appex"
+          WATCH="$APP/Watch/StrapWatch.app"
+          test -d "$WATCH" || { echo "::error::Missing watchOS companion in IPA"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :WKCompanionAppBundleIdentifier" "$WATCH/Info.plist" | grep -qx com.ribhupanwar.strap
+          /usr/bin/codesign --force --sign - \
+            --entitlements ios/StrapWatch/StrapWatch.entitlements \
+            --generate-entitlement-der "$WATCH"
+          /usr/bin/codesign -d --entitlements :- "$WATCH" 2>/dev/null > "$RUNNER_TEMP/ipa/Watch-embedded-entitlements.plist"
+          /usr/libexec/PlistBuddy -c "Print :com.apple.developer.healthkit" "$RUNNER_TEMP/ipa/Watch-embedded-entitlements.plist" | grep -qx true
           test -d "$WIDGET" || { echo "::error::Missing WidgetKit extension in IPA"; exit 1; }
           # Sign nested code FIRST with the widget's OWN App Group grant;
           # --deep during parent signing can replace its entitlements.
@@ -171,8 +168,15 @@ jobs:
           /usr/bin/codesign -d --entitlements :- "$WIDGET" 2>/dev/null > "$RUNNER_TEMP/ipa/Widget-embedded-entitlements.plist"
           /usr/libexec/PlistBuddy -c "Print :com.apple.security.application-groups:0" "$RUNNER_TEMP/ipa/Widget-embedded-entitlements.plist" | grep -qx group.com.ribhupanwar.strap
           cd "$RUNNER_TEMP/ipa"
+          /usr/bin/zip -qry Strap-Watch-unsigned.ipa Payload
+          # Preserve the existing iPhone-only sideload artifact and its signing behavior.
+          rm -r "$WATCH"
+          /usr/bin/codesign --force --sign - \
+            --entitlements "$OLDPWD/ios/Strap/Strap.entitlements" \
+            --generate-entitlement-der "$APP"
+          /usr/bin/codesign --verify --deep --strict "$APP"
           /usr/bin/zip -qry Strap-unsigned.ipa Payload
-          shasum -a 256 Strap-unsigned.ipa
+          shasum -a 256 Strap-unsigned.ipa Strap-Watch-unsigned.ipa
 
       - name: Verify licensed fonts are bundled in IPA
         run: |
@@ -269,6 +273,35 @@ jobs:
             ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
           if-no-files-found: error
 
+      - name: Upload iPhone and Watch companion IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Strap-Watch-unsigned-ipa
+          path: |
+            ${{ runner.temp }}/ipa/Strap-Watch-unsigned.ipa
+            ${{ runner.temp }}/ipa/Watch-embedded-entitlements.plist
+            ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
+          if-no-files-found: error
+
+      - name: Unit tests on a concrete iPhone simulator
+        if: ${{ !cancelled() && steps.ios_build.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          xcodebuild -project ios/Strap.xcodeproj -scheme Strap -showdestinations > ios-destinations.log 2>&1
+          UDID=$(awk '/Ineligible destinations/ {exit} /platform:iOS Simulator/ && /name:iPhone/ {print}' ios-destinations.log \
+            | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p')
+          if [ -z "$UDID" ]; then
+            tail -25 ios-destinations.log | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          echo "Using simulator $UDID"
+          xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -configuration Debug -derivedDataPath build \
+            -resultBundlePath "$RUNNER_TEMP/TestResults.xcresult" \
+            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
+          exit ${PIPESTATUS[0]}
+
       # Native screenshots are intentionally excluded from the IPA delivery job.
       # Simulator boot, repeated app launches, and screenshots previously consumed
       # the remaining job budget and caused the entire build to be cancelled.
@@ -281,7 +314,7 @@ jobs:
         run: |
           for log in build.log test.log archive.log; do
             if [ -f "$log" ]; then
-              grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" "$log" | head -30 | while IFS= read -r line; do
+              grep -Ei 'error:|failed|unable to find|\.swift:[0-9]+:[0-9]+: warning:' "$log" | head -30 | while IFS= read -r line; do
                 echo "::error::$line"
               done || true
             fi
@@ -295,6 +328,7 @@ jobs:
           path: |
             build.log
             test.log
+            ios-destinations.log
             archive.log
           if-no-files-found: ignore
 
@@ -306,3 +340,61 @@ jobs:
           path: ${{ runner.temp }}/TestResults.xcresult
           if-no-files-found: ignore
           retention-days: 14
+
+  build-test-watch:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          # macos-15 ships a matching 26.2 Watch simulator runtime.
+          xcode-version: '26.2'
+      - run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - run: xcodegen generate
+        working-directory: ios
+      - name: Select Watch simulator and run native tests
+        run: |
+          set -euo pipefail
+          watch_device() {
+            xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch -showdestinations > watch-destinations.log 2>&1
+            awk '/Ineligible destinations/ {exit} /platform:watchOS Simulator/ && /id:/ {print}' watch-destinations.log \
+              | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p'
+          }
+          UDID=$(watch_device)
+          if [ -z "$UDID" ]; then
+            xcodebuild -downloadPlatform watchOS 2>&1 | tee watch-runtime.log || true
+            UDID=$(watch_device)
+          fi
+          if [ -z "$UDID" ]; then
+            xcrun simctl list runtimes > watch-runtimes.log
+            for log in watch-destinations.log watch-runtimes.log watch-runtime.log; do
+              if [ -f "$log" ]; then
+                tail -20 "$log" | while IFS= read -r line; do echo "::error::$line"; done
+              fi
+            done
+            exit 1
+          fi
+          xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch \
+            -destination "platform=watchOS Simulator,id=$UDID" \
+            -resultBundlePath "$RUNNER_TEMP/WatchTestResults.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test 2>&1 | tee watch-test.log
+      - name: Report Watch build or test errors
+        if: failure()
+        run: |
+          if [ -f watch-test.log ]; then
+            grep -Ei 'error:|failed|unable to find' watch-test.log | head -25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Strap-Watch-test-results
+          path: |
+            watch-test.log
+            watch-destinations.log
+            watch-runtime.log
+            watch-runtimes.log
+            ${{ runner.temp }}/WatchTestResults.xcresult
+          if-no-files-found: ignore

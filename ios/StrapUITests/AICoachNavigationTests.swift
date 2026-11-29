@@ -22,6 +22,7 @@ final class AICoachNavigationTests: XCTestCase {
         XCTAssertTrue(answer.label.contains("mL/kg/min"))
         app.buttons["coach.settings"].tap()
         XCTAssertTrue(app.navigationBars["Coach AI"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["AI model"].exists)
+        let model = app.descendants(matching: .any)["coach.model"].firstMatch
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
     }
 }
