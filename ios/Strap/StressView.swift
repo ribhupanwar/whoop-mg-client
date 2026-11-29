@@ -100,7 +100,7 @@ struct StressView: View {
             let time = Date(timeIntervalSince1970: Double(point.unix)).formatted(date: .omitted, time: .shortened)
             return "Stale · last measured at \(time). Waiting for a new qualifying R-R window."
         }
-        let effective = stressV2?.legacyStressResult() ?? store.band.stress
+        let effective = store.band.stressEngineV2?.legacyStressResult() ?? store.band.stress
         if let reason = effective.reason { return reason }
         if let diagnostics = effective.diagnostics,
            let deviation = diagnostics.unclampedScore, deviation <= 0 {
