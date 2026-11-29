@@ -26,7 +26,7 @@ struct WatchRunningView: View {
                     .tag(WatchRunningPage.splits)
             }
             .tabViewStyle(.page(indexDisplayMode: .always))
-            .indexViewStyle(.page(backgroundDisplayMode: .always))
+            // watchOS manages the page indicator; .always is iOS-only.
             .digitalCrownRotation(
                 Binding(
                     get: { Double(currentPage.rawValue) },
