@@ -38,7 +38,7 @@ The 34 previously identified candidate improvements are evaluated across the 10 
 | ID | Candidate Improvement | Sixteen Binary Evidence | Current STRAP Status | Classification | Action & Verification |
 |:---|:---|:---|:---|:---:|:---|
 | **01** | **Replay Frontier Honesty vs Reported Newest** | `"Note: the strap's REPORTED newest banked record is %.1f h old. On this strap that field is unreliable, so treat it as a hint, not proof. the replay frontier is the honest measure of what we actually hold."` | `StuckStrapDetector` previously treated `strapNewestTs` as authoritative. | **PARTIAL -> IMPLEMENTED** | Updated `StuckStrapDetector` in Swift & Python to guard implausible or lagging `strapNewestTs` as an unverified hint. Covered in `StuckStrapDetectorTests`. |
-| **02** | **Data Range Span Fallback Dating** | `"enabling Data Range fallback dating: records will be dated from the strap's banked span instead of being dropped. Raw:"`, `"DATING records from the Data Range span"` | STRAP isolates unanchored records into `HistoryClockGate`. | **PARTIAL** | Preserved STRAP's safe unanchored quarantine. |
+| **02** | **Data Range Span Fallback Dating** | `"Strap RTC INVALID after %d retries — enabling Data Range fallback dating: records will be dated from the strap's banked span instead of being dropped. Raw:"`, `"DATING records from the Data Range span"` | STRAP isolates unanchored records into `HistoryClockGate`. | **PARTIAL -> IMPLEMENTED** | Added clean-room `DataRangeFallbackDater` in Swift (`DataRangeFallbackDater.swift`) and Python (`whoop/fallback_dating.py`). Covered in `DataRangeFallbackDaterTests` and `test_fallback_dating.py`. |
 | **03** | **Missing-Data Vital Coverage Tracking** | `emptyReason_3day5night4band6health8timeZoneSSAA8VitalKeyO...`, `missingFrac` in vital summaries | STRAP tracks missing fraction in `DailyCoverageSummary` and `CaptureAnalysis.swift`. | **IMPLEMENTED** | Existing coverage tracking verified. |
 | **04** | **Plain Offload Backfill Isolation** | `"Historical backfill: SEND_HISTORICAL_DATA (22) [plain offload, no high-freq]"`, `"EXIT_HIGH_FREQ_SYNC (97)"` | STRAP enforces plain offload without active high-freq streaming (`BandLink.swift:1840`). | **IMPLEMENTED** | Verified in `BandConnectionStateMachineTests`. |
 
@@ -161,6 +161,16 @@ The 34 previously identified candidate improvements are evaluated across the 10 
    - Clean-room implementation in `whoop/health.py` and `ios/Strap/Analysis/Respiration.swift`.
    - Computes longest unbroken R-R stretch and explicitly reports required threshold ($150\,\text{s}$) when coverage is insufficient.
    - Verified in `tests/test_respiration.py` and `ios/StrapTests/RespirationQualityRegressionTests.swift`.
+
+5. **`DataRangeFallbackDater` (Domain 1):**
+   - Clean-room implementation in `whoop/fallback_dating.py` and `ios/Strap/Band/DataRangeFallbackDater.swift`.
+   - Engages fallback dating from the strap's banked Data Range span after 3 RTC sync failures, preventing data loss when strap clock is unconfirmed.
+   - Verified in `tests/test_fallback_dating.py` and `ios/StrapTests/DataRangeFallbackDaterTests.swift`.
+
+6. **`IngestQuarantineLedger` (Domains 2 & 9):**
+   - Clean-room implementation in `whoop/quarantine_ledger.py` and `ios/Strap/Band/IngestQuarantineLedger.swift`.
+   - Tracks frame decoding drops (`droppedImplausible`, `undecoded`, `rrBundlesRejected`), enforces per-pass corrupt frame cap (500 frames), refuses backfill while quarantine holds, and auto-recovers when a pass decodes normally.
+   - Verified in `tests/test_quarantine_ledger.py` and `ios/StrapTests/IngestQuarantineLedgerTests.swift`.
 
 ---
 

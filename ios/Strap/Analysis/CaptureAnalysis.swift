@@ -359,7 +359,7 @@ enum DailyAnalysis {
             }
             struct DayContext: Codable {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
-                let respirationRecipe = 2
+                var respirationRecipe: Int = 2
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
