@@ -35,14 +35,25 @@ struct WatchRunView: View {
     @State private var showCachedBasemap = false
 
     @AppStorage("watch.coach.splits") private var speakSplits = true
+    @AppStorage("watch.coach.splitFrequency") private var splitFrequencyRaw = WatchVoiceCoachPolicy.SplitFrequency.every1km.rawValue
     @AppStorage("watch.coach.navigation") private var speakNavigation = true
     @AppStorage("watch.coach.pace") private var targetPace = 360
     @AppStorage("watch.coach.paceAlerts") private var speakPace = false
     @AppStorage("watch.coach.zoneAlerts") private var speakZones = false
+    @AppStorage("watch.coach.finishPrediction") private var speakFinishPrediction = true
+    @AppStorage("watch.coach.fuelMinutes") private var fuelIntervalMinutes = 0
+    @AppStorage("watch.coach.intervalWork") private var intervalWorkSeconds = 0
+    @AppStorage("watch.coach.intervalRest") private var intervalRestSeconds = 0
+    @AppStorage("watch.coach.quietMode") private var quietMode = false
+    @AppStorage("watch.coach.readiness") private var readinessRaw = WatchReadinessTier.unspecified.rawValue
     @AppStorage("watch.coach.maximumHR") private var maximumHR = 0
     @AppStorage("watch.coach.restingHR") private var restingHR = 0
     @AppStorage("watch.coach.language") private var language = "en-US"
     @AppStorage("watch.ui.batterySaver") private var forceBatterySaver = false
+    @State private var stravaClientId = WatchStravaKeychain.load()?.clientId ?? ""
+    @State private var stravaClientSecret = WatchStravaKeychain.load()?.clientSecret ?? ""
+    @State private var stravaAccessToken = WatchStravaKeychain.load()?.accessToken ?? ""
+    @State private var stravaRefreshToken = WatchStravaKeychain.load()?.refreshToken ?? ""
 
     private let accent = Color(red: 0.67, green: 1, blue: 0.38)
 
@@ -104,6 +115,30 @@ struct WatchRunView: View {
                 if !workout.status.isEmpty {
                     Text(workout.status).font(.caption2).foregroundStyle(.orange)
                 }
+                if let summary = workout.lastSummary {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("LAST RUN SUMMARY").font(.caption2.weight(.bold)).foregroundStyle(accent)
+                        Text(String(format: "%.2f km · %@", summary.distanceMeters / 1000, clock(summary.elapsedSeconds)))
+                            .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                        if let drift = summary.cardiacDriftPercent {
+                            Text(String(format: "Cardiac drift: %.1f%%", drift))
+                                .font(.caption2).foregroundStyle(.cyan)
+                        }
+                        if !summary.brokenPRs.isEmpty {
+                            Text("New PRs: \(summary.brokenPRs.joined(separator: ", "))")
+                                .font(.caption2.weight(.bold)).foregroundStyle(.yellow)
+                        }
+                        Text(summary.coachingNote).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                    .background(Color(white: 0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
+                HStack(spacing: 4) {
+                    Text(workout.stravaState.label).font(.caption2).foregroundStyle(.secondary)
+                    if case .failed = workout.stravaState {
+                        Button("Retry") { workout.retryStravaUpload() }.font(.caption2)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -111,19 +146,49 @@ struct WatchRunView: View {
 
     private var coachingSettings: some View {
         Form {
-            Section("Audio Coach") {
+            Section("AirPods & Audio") {
+                Text(workout.airPodsConnected ? "AirPods / BT Audio Connected" : "Watch Speaker (pair AirPods)")
+                    .font(.caption2).foregroundStyle(workout.airPodsConnected ? accent : .secondary)
+                Toggle("Quiet Mode (Haptics Only)", isOn: $quietMode)
                 Toggle("Splits", isOn: $speakSplits)
+                Picker("Split Freq", selection: $splitFrequencyRaw) {
+                    Text("1 km").tag(WatchVoiceCoachPolicy.SplitFrequency.every1km.rawValue)
+                    Text("5 min").tag(WatchVoiceCoachPolicy.SplitFrequency.every5min.rawValue)
+                    Text("10 min").tag(WatchVoiceCoachPolicy.SplitFrequency.every10min.rawValue)
+                    Text("Off").tag(WatchVoiceCoachPolicy.SplitFrequency.off.rawValue)
+                }
                 Toggle("Navigation", isOn: $speakNavigation)
                 Toggle("Pace Alerts", isOn: $speakPace)
                 Stepper("Target \(clock(Double(targetPace)))/km",
                         value: $targetPace, in: 180...900, step: 15)
                 Toggle("Zone Alerts", isOn: $speakZones)
+                Toggle("Finish Est. Cues", isOn: $speakFinishPrediction)
+                Picker("Fuel Reminder", selection: $fuelIntervalMinutes) {
+                    Text("Off").tag(0)
+                    Text("Every 20m").tag(20)
+                    Text("Every 30m").tag(30)
+                    Text("Every 45m").tag(45)
+                }
+                Picker("Intervals", selection: $intervalWorkSeconds) {
+                    Text("Off").tag(0)
+                    Text("60s / 60s").tag(60)
+                    Text("120s / 60s").tag(120)
+                    Text("180s / 60s").tag(180)
+                }
+                .onChange(of: intervalWorkSeconds) { _, val in
+                    intervalRestSeconds = val > 0 ? 60 : 0
+                }
                 Picker("Language", selection: $language) {
                     Text("English").tag("en-US")
                     Text("Hindi").tag("hi-IN")
                 }
             }
-            Section("Physiology Anchors") {
+            Section("Physiology & Readiness") {
+                Picker("Readiness", selection: $readinessRaw) {
+                    ForEach(WatchReadinessTier.allCases, id: \.rawValue) { tier in
+                        Text(tier.label).tag(tier.rawValue)
+                    }
+                }
                 Stepper(restingHR == 0 ? "Set Resting HR" : "RHR \(restingHR)",
                         value: Binding(get: { restingHR == 0 ? 55 : restingHR },
                                        set: { restingHR = $0 }), in: 35...110)
@@ -131,11 +196,52 @@ struct WatchRunView: View {
                         value: Binding(get: { maximumHR == 0 ? 185 : maximumHR },
                                        set: { maximumHR = $0 }), in: 100...230)
             }
+            Section("Strava Direct Upload") {
+                NavigationLink("Strava OAuth") { stravaSettings }
+                Text(workout.stravaState.label).font(.caption2).foregroundStyle(.secondary)
+            }
+            Section("Sensor Provenance") {
+                Text("GPS: \(workout.provenance.gpsSource)").font(.caption2)
+                Text("HR: \(workout.provenance.heartRateSource)").font(.caption2)
+                Text("Cadence: \(workout.provenance.cadenceSource)").font(.caption2)
+                Text("WHOOP 5.0 Watch BLE: \(workout.provenance.whoopWatchBleStatus)")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             Section("Battery") {
                 Toggle("Battery Saver", isOn: $forceBatterySaver)
             }
         }
         .navigationTitle("Coach & Anchors")
+    }
+
+    private var stravaSettings: some View {
+        Form {
+            Section("STRAP-Owned Strava App") {
+                TextField("Client ID", text: $stravaClientId)
+                SecureField("Client Secret", text: $stravaClientSecret)
+                SecureField("Access Token", text: $stravaAccessToken)
+                SecureField("Refresh Token", text: $stravaRefreshToken)
+                Button("Save to Keychain") {
+                    let creds = WatchStravaCredentials(
+                        clientId: stravaClientId,
+                        clientSecret: stravaClientSecret,
+                        accessToken: stravaAccessToken,
+                        refreshToken: stravaRefreshToken,
+                        expiresAtUnix: Date().timeIntervalSince1970 + 3_600
+                    )
+                    try? WatchStravaKeychain.save(creds)
+                    workout.retryStravaUpload()
+                }
+                Button("Clear Credentials", role: .destructive) {
+                    WatchStravaKeychain.clear()
+                    stravaClientId = ""
+                    stravaClientSecret = ""
+                    stravaAccessToken = ""
+                    stravaRefreshToken = ""
+                }
+            }
+        }
+        .navigationTitle("Strava OAuth")
     }
 
     // MARK: - Page 1: Primary Run Cockpit

@@ -1,6 +1,12 @@
 import XCTest
 @testable import StrapWatch
 
+typealias WatchFix = StrapWatch.WatchFix
+typealias WatchRoute = StrapWatch.WatchRoute
+typealias WatchCoaching = StrapWatch.WatchCoaching
+typealias WatchRun = StrapWatch.WatchRun
+typealias WatchRunFiles = StrapWatch.WatchRunFiles
+
 final class WatchEliteNavigationTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_000)
 
@@ -115,5 +121,69 @@ final class WatchEliteNavigationTests: XCTestCase {
         let aod = WatchBatteryPolicy.evaluate(batteryLevel: 0.85, lowPowerMode: false, isLuminanceReduced: true)
         XCTAssertEqual(aod.mode, .ambient)
         XCTAssertEqual(aod.uiRefreshSeconds, 5)
+    }
+
+    func testVoiceCoachTimeSplitFuelIntervalAndFinishCues() {
+        var policy = WatchVoiceCoachPolicy()
+        policy.splitFrequency = .every5min
+        policy.fuelIntervalMinutes = 20
+        policy.intervalWorkSeconds = 120
+        policy.intervalRestSeconds = 60
+        policy.speakFinishPrediction = true
+
+        var state = WatchVoiceCoachState()
+        state.reset(policy: policy)
+
+        let cues1 = state.pollCues(elapsed: 120, distanceMeters: 500, targetRaceMeters: 10_000,
+                                   projectedFinishSeconds: 3_000, policy: policy)
+        XCTAssertEqual(cues1.count, 1)
+        XCTAssertEqual(cues1.first?.haptic, .interval)
+
+        let cues2 = state.pollCues(elapsed: 1_200, distanceMeters: 5_000, targetRaceMeters: 10_000,
+                                   projectedFinishSeconds: 3_000, policy: policy)
+        XCTAssertTrue(cues2.contains { $0.haptic == .split })
+        XCTAssertTrue(cues2.contains { $0.haptic == .fuel })
+        XCTAssertTrue(cues2.contains { $0.haptic == .finish })
+    }
+
+    func testPersonalRecordsAndCardiacDrift() {
+        var prs = WatchPersonalRecords()
+        let first = prs.update(distanceMeters: 5_000, activeSeconds: 1_500)
+        XCTAssertEqual(first, ["1K", "5K"])
+        let slower = prs.update(distanceMeters: 5_000, activeSeconds: 1_600)
+        XCTAssertTrue(slower.isEmpty)
+        let faster10K = prs.update(distanceMeters: 10_000, activeSeconds: 2_800)
+        XCTAssertEqual(faster10K, ["1K", "5K", "10K"])
+
+        // Short run returns nil drift
+        XCTAssertNil(WatchCardiacDrift.evaluate(hrSamples: [], firstHalfDistance: 500,
+                                                secondHalfDistance: 500, totalElapsed: 600))
+        // Second half HR rises 140 -> 154 at same speed => ~9% positive drift
+        let hrs = (0..<8).map { (elapsed: Double($0 * 60 + 60), bpm: 140.0) }
+            + (0..<8).map { (elapsed: Double($0 * 60 + 960), bpm: 154.0) }
+        let drift = WatchCardiacDrift.evaluate(hrSamples: hrs, firstHalfDistance: 3_000,
+                                               secondHalfDistance: 3_000, totalElapsed: 1_800)
+        XCTAssertNotNil(drift)
+        XCTAssertEqual(drift?.driftPercent ?? 0, 9.09, accuracy: 0.5)
+    }
+
+    func testStravaGPXEncoderAndOfflineQueue() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+
+        var run = WatchRun(at: start)
+        run.segments = [[fix(0, 0, at: 0, ele: 100), fix(0.001, 0, at: 30, ele: 105)]]
+        run.finish(at: start.addingTimeInterval(30))
+
+        let gpx = String(data: WatchStravaGPXEncoder.encode(run: run), encoding: .utf8) ?? ""
+        XCTAssertTrue(gpx.contains("<trkpt lat=\"0.0\" lon=\"0.0\"><ele>100.0</ele>"))
+        XCTAssertTrue(gpx.contains("<type>running</type>"))
+
+        try queue.enqueue(run)
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+        let state = await queue.flush(credentials: nil)
+        XCTAssertEqual(state, .queued(pendingCount: 1))
     }
 }
