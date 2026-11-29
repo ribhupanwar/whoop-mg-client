@@ -114,6 +114,8 @@ struct CaptureSummary: Codable, Equatable {
     /// Stress Engine V2 hybrid HRV + HR result from the latest analysis pass.
     /// Runs alongside the protected StressWindows path; not a replacement.
     var stressEngineV2: StressEngineV2.Result?
+    /// Calibration actually used to score this capture; optional for old archives.
+    var stressCalibration: Baseline? = nil
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
@@ -130,7 +132,7 @@ struct CaptureSummary: Codable, Equatable {
         respiration: RespRate(breathsPerMinute: nil, reason: nil, beats: 0, windows: 0),
         spo2: Spo2Summary(pct: nil, readings: 0, saturated: 0, diagnostic: 0, reason: nil),
         sleepPeriods: [], sleepStaging: nil, activities: [], awakeStress: nil, outsideWorkoutStress: nil,
-        stressSeries: nil, stressEngineV2: nil,
+        stressSeries: nil, stressEngineV2: nil, stressCalibration: nil,
         skinTempMean: nil, skinTempMin: nil,
         skinTempMax: nil, motionMeanG: nil, steps: nil, strain: nil
     )
