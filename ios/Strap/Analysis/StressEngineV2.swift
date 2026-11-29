@@ -223,8 +223,8 @@ enum StressEngineV2 {
         let smoothed = applyEMASmoothing(scored, reference: reference)
 
         // 7. Build day-level splits.
-        let dayKey = calendarDayKey(nowUnix, calendar: calendar)
-        let dayMinutes = smoothed.filter { calendarDayKey($0.unix, calendar: calendar) == dayKey }
+        let dayKey = calendarDayKey(nowUnix, calendar)
+        let dayMinutes = smoothed.filter { calendarDayKey($0.unix, calendar) == dayKey }
         let awakeSplit = splitForMinutes(
             dayMinutes.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
             reference: reference, kind: "awake"
@@ -262,7 +262,7 @@ enum StressEngineV2 {
         )
 
         // Persist calibration if we have a new reference.
-        if let reference, calibration?.reference == nil || calibration?.lastCalibratedUnix < nowUnix - 86_400 {
+        if let reference, calibration?.reference == nil || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
             persistCalibration(reference: reference, eligibleDays: reference.calibrationDays)
         }
 
@@ -381,7 +381,7 @@ enum StressEngineV2 {
         // Group by day for multi-day median/MAD normalization.
         var byDay: [String: [MinuteEvidence]] = [:]
         for m in quietMinutes {
-            let key = calendarDayKey(m.unix, calendar: calendar)
+            let key = calendarDayKey(m.unix, calendar)
             byDay[key, default: []].append(m)
         }
 
@@ -436,7 +436,7 @@ enum StressEngineV2 {
                 var allRR: [Int] = []
                 for m in windowMinutes { allRR.append(contentsOf: m.rrIntervalsMS) }
                 guard allRR.count >= Hrv.minCleanBeats else { continue }
-                let hrv = Hrv.fromRR(allRR)
+                let hrv = Hrv.fromRR(allRR.map(Double.init))
                 guard let rmssd = hrv.rmssdMS, rmssd > 0 else { continue }
                 result.append(log(rmssd))
             }
