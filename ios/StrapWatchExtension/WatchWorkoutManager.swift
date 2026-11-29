@@ -131,7 +131,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     private var lastSplitElapsed: Int = 0
     private var currentActivityKind: ActivityKind = .run
     private var trackRoute: Bool = true
-    private var gpsEnabled: Bool = false
+    private(set) var gpsEnabled: Bool = false
     private var paceSamples: [Double] = []
     private var cadenceSamples: [Int] = []
     private var lastCadenceUpdate: Date?

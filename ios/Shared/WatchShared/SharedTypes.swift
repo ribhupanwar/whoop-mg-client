@@ -54,6 +54,23 @@ enum ActivityKind: String, Codable, CaseIterable, Identifiable {
             return false
         }
     }
+
+    var icon: String {
+        switch self {
+        case .run, .outdoorRun, .trailRun, .intervalRun:
+            return "figure.run"
+        case .walk:
+            return "figure.walk"
+        case .hiking:
+            return "figure.hiking"
+        case .cycling, .mountainBiking:
+            return "figure.outdoor.cycle"
+        case .swimming:
+            return "figure.pool.swim"
+        case .other:
+            return "figure.mixed.cardio"
+        }
+    }
 }
 
 /// Workout metrics shared between platforms

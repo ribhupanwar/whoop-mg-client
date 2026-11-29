@@ -14,7 +14,7 @@ final class WatchConnectivityManager: NSObject, ObservableObject {
     
     private let session: WCSession
     private var pendingMessages: [String: Any] = [:]
-    private var messageQueue: [(String, [String: Any], ((Error?) -> Void)?)] = []
+    private var messageQueue: [(String, [String: Any], ((Error) -> Void)?)] = []
     private let queue = DispatchQueue(label: "watch.connectivity.queue", qos: .utility)
     
     override private init() {

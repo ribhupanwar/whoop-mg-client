@@ -431,6 +431,6 @@ struct WatchMetricCard: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 }

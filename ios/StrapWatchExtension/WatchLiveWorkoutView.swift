@@ -374,7 +374,7 @@ struct WatchMetricsPage: View {
                 Spacer(minLength: 60)
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color.black)
     }
     
     private var batteryIcon: String {
@@ -430,7 +430,7 @@ struct WatchMetricTile: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -533,7 +533,7 @@ struct WatchHeartRatePage: View {
                 Spacer(minLength: 60)
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color.black)
     }
     
     private func formatTime(_ seconds: Int) -> String {
@@ -631,7 +631,7 @@ struct WatchHRTrendChart: View {
                 )
             }
         }
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -684,7 +684,7 @@ struct WatchMapPage: View {
                         .padding(.horizontal, 20)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(.systemBackground))
+                .background(Color.black)
             }
             
             // Off-route warning overlay
@@ -764,7 +764,7 @@ struct WatchMapPage: View {
                 }
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color.black)
     }
     
     private func formatTime(_ seconds: Int) -> String {
@@ -912,7 +912,7 @@ struct WatchRaceGhostPage: View {
                     }
                     .padding(.vertical, 8)
                     .padding(.horizontal, 16)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 8)
                 }
                 
@@ -930,14 +930,14 @@ struct WatchRaceGhostPage: View {
                     }
                     .padding(.vertical, 8)
                     .padding(.horizontal, 16)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 8)
                 }
                 
                 Spacer(minLength: 60)
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color.black)
     }
     
     private func targetPace(for ghost: WatchRaceGhost) -> Double? {
