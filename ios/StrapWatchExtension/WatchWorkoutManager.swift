@@ -936,12 +936,18 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
             exportPauseStarted: exportPauseStarted,
             energyTotal: energyTotal,
             activityTRIMP: activityTRIMP,
-            lastEnergySample: lastEnergySample,
+            lastEnergySample: lastEnergySample.map { WatchCalorieSample(hr: $0.bpm, at: $0.at) },
             route: route,
             splitSeconds: splitSeconds,
             nextSplitMeters: nextSplitMeters,
             lastSplitElapsed: lastSplitElapsed,
-            lastFix: lastFix,
+            lastFix: lastFix.map {
+                WatchCrashCoordinate(
+                    latitude: $0.coordinate.latitude,
+                    longitude: $0.coordinate.longitude,
+                    timestamp: $0.timestamp
+                )
+            },
             rawPaceSamples: rawPaceSamples,
             cadenceSamples: cadenceSamples
         )
@@ -976,12 +982,20 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         exportPauseStarted = crashState.exportPauseStarted
         energyTotal = crashState.energyTotal
         activityTRIMP = crashState.activityTRIMP
-        lastEnergySample = crashState.lastEnergySample
+        lastEnergySample = crashState.lastEnergySample.map { ($0.at, $0.hr) }
         route = crashState.route
         splitSeconds = crashState.splitSeconds
         nextSplitMeters = crashState.nextSplitMeters
         lastSplitElapsed = crashState.lastSplitElapsed
-        lastFix = crashState.lastFix
+        lastFix = crashState.lastFix.map {
+            CLLocation(
+                coordinate: CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude),
+                altitude: 0,
+                horizontalAccuracy: 0,
+                verticalAccuracy: -1,
+                timestamp: $0.timestamp
+            )
+        }
         rawPaceSamples = crashState.rawPaceSamples
         cadenceSamples = crashState.cadenceSamples
         
@@ -1109,6 +1123,12 @@ enum TurnDirection: String, Codable, Equatable {
     }
 }
 
+struct WatchCrashCoordinate: Codable, Equatable {
+    let latitude: Double
+    let longitude: Double
+    let timestamp: Date
+}
+
 struct WatchCrashState: Codable, Equatable {
     let session: WatchWorkoutSession
     let phase: WatchWorkoutPhase
@@ -1122,12 +1142,12 @@ struct WatchCrashState: Codable, Equatable {
     let exportPauseStarted: Date?
     let energyTotal: Double
     let activityTRIMP: Double
-    let lastEnergySample: (at: Date, bpm: Int)?
+    let lastEnergySample: WatchCalorieSample?
     let route: [WatchRoutePoint]
     let splitSeconds: [Int]
     let nextSplitMeters: Double
     let lastSplitElapsed: Int
-    let lastFix: CLLocation?
+    let lastFix: WatchCrashCoordinate?
     let rawPaceSamples: [Double]
     let cadenceSamples: [Int]
 }
