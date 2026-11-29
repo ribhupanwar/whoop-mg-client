@@ -96,15 +96,15 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         cadenceSamples = []
         
         startTime = Date()
-        activeSince = Date()
-        
-        // Request HealthKit authorization and start workout session
+        activeSince = nil
+        status = "Starting HealthKit…"
+
+        // GPS may start acquiring, but recording must await successful
+        // HealthKit collection startup.
         Task {
             await startWorkoutSession(activityType: .running)
         }
-        
-        status = "Starting…"
-        
+
         // Start location updates
         if CLLocationManager.locationServicesEnabled() {
             locationManager.requestWhenInUseAuthorization()
@@ -119,12 +119,8 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             status = "Recording · Location services off"
         }
         
-        phase = .recording
-        
-        // Start crash-state persistence timer
-        crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
-            self.persistCrashState()
-        }
+        // Recording and crash persistence start only after HealthKit confirms
+        // collection startup in startWorkoutSession.
     }
     
     private func startWorkoutSession(activityType: HKWorkoutActivityType) async {
@@ -142,8 +138,27 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             workoutBuilder?.delegate = self
             
             workoutSession?.startActivity(with: startTime ?? Date())
-            try await workoutBuilder?.beginCollection(at: startTime ?? Date())
+            guard let builder = workoutBuilder else {
+                throw NSError(domain: "STRAP.WatchRunning", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "HealthKit builder unavailable"])
+            }
+            try await builder.beginCollection(at: startTime ?? Date())
+            guard phase == .preparing else { return }
+            activeSince = Date()
+            phase = .recording
+            status = "Recording · HealthKit active"
+            crashStateTimer?.invalidate()
+            crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                self?.persistCrashState()
+            }
         } catch {
+            workoutSession?.end()
+            workoutSession = nil
+            workoutBuilder = nil
+            routeBuilder = nil
+            locationManager.stopUpdatingLocation()
+            activeSince = nil
+            phase = .idle
             status = "HealthKit error: \(error.localizedDescription)"
         }
     }
