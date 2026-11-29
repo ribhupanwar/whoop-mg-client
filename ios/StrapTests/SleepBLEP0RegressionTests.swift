@@ -59,28 +59,28 @@ final class SleepBLEP0RegressionTests: XCTestCase {
     /// Timeline (offsets from `base`):
     ///   - 0..<1800       quiet-awake lead in bed (band 3 "up", HR 80, minor motion)
     ///   - 1800..<10800   sleep segment 1 (band 2, HR 55, still)  [onset at 1800]
-    ///   - 10800..<12720  bathroom interruption (band 3, HR 88, moving) [32 min]
-    ///   - 12720..<25200  sleep segment 2 (band 2, HR 54, still)  [resumes]
+    ///   - 10800..<11520  short bathroom interruption (band 3, HR 88, moving) [12 min]
+    ///   - 11520..<25200  sleep segment 2 (band 2, HR 54, still)  [resumes]
     ///   - 25200..<27000  terminal morning wake (band 0, HR 90, moving)
     ///
-    /// The 32-minute interruption matches the proven
-    /// `SleepBathroomBreakMergingTests.testDetectorRejoinsConfirmedQuietThirtyTwoMinuteInterruption`
-    /// scenario, so the merge assertions are deterministic.
+    /// A short (<= 30-minute) high-motion bathroom break merges into one
+    /// overnight session via the standard awakening-gap path and is staged as
+    /// in-bed awake time. This matches the proven
+    /// `SleepBathroomBreakMergingTests.testNocturnalBathroomBreakMergesIntoSingleSleepSession`
+    /// scenario, so the merge and staging assertions are deterministic.
     private func canonicalNight() -> [V18Sample] {
         var rows: [V18Sample] = []
         for i in 0..<1800 { rows.append(sample(unix: base + i, hr: 80, accel: 0.04, state: 3)) }
         for i in 1800..<10800 { rows.append(sample(unix: base + i, hr: 55, accel: 0.01, state: 2)) }
-        for i in 10800..<12720 {
-            rows.append(sample(unix: base + i, hr: 88, accel: 0.20, state: 3))
-        }
-        for i in 12720..<25200 { rows.append(sample(unix: base + i, hr: 54, accel: 0.01, state: 2)) }
+        for i in 10800..<11520 { rows.append(sample(unix: base + i, hr: 88, accel: 0.20, state: 3)) }
+        for i in 11520..<25200 { rows.append(sample(unix: base + i, hr: 54, accel: 0.01, state: 2)) }
         for i in 25200..<27000 { rows.append(sample(unix: base + i, hr: 90, accel: 0.20, state: 0)) }
         return rows
     }
 
     private let onsetOffset = 1800
     private let interruptionStart = 10800
-    private let resumptionOffset = 12720
+    private let resumptionOffset = 11520
     private let nightEndOffset = 25200
 
     // MARK: - 1. False automatic sleep onset
@@ -291,5 +291,84 @@ final class SleepBLEP0RegressionTests: XCTestCase {
         XCTAssertNil(summary.provisionalSleepSessionID)
         XCTAssertFalse(summary.unscoredSleepSessionIDs.contains(session.lifecycleID),
                        "A corroborated session must no longer be excluded from scoring")
+    }
+
+    // MARK: - BLE disconnect and reconnect
+
+    /// A BLE disconnect drops a span of overnight history; the reconnected drain
+    /// replays the missing chunk. Coverage must report the gap, detection must
+    /// not fabricate sleep across it, and the reconnected night must resolve to
+    /// a single canonical session.
+    func testBLEDisconnectThenReconnectRestoresOvernightSession() {
+        let rows = canonicalNight()
+        let disconnectStart = base + 16000
+        let disconnectSeconds = 45 * 60
+        let disconnected = rows.filter { !((disconnectStart..<(disconnectStart + disconnectSeconds)).contains($0.unix)) }
+        let coverage = HistoryCoverage(disconnected)
+        XCTAssertEqual(coverage.missingSeconds, disconnectSeconds,
+                       "A BLE disconnect must be reported as missing seconds")
+
+        // The detector must not bridge the disconnect into fabricated sleep.
+        let before = SleepDetect.detect(disconnected)
+        XCTAssertFalse(before.contains { $0.startUnix < disconnectStart && $0.endUnix > disconnectStart + disconnectSeconds },
+                       "The detector must not fabricate sleep across a BLE disconnect")
+
+        // Reconnect replays the missing chunk: coverage restores and the night
+        // collapses back to one canonical session.
+        let gapChunk = rows.filter { (disconnectStart..<(disconnectStart + disconnectSeconds)).contains($0.unix) }
+        let reconnected = HistoricalCaptureRecovery.merged(disconnected + gapChunk)
+        let restored = HistoryCoverage(Array(reconnected.values))
+        XCTAssertEqual(restored.missingSeconds, 0,
+                       "Reconnected history must restore full coverage")
+        let after = SleepDetect.detect(Array(reconnected.values))
+        XCTAssertEqual(after.count, 1,
+                       "Reconnected overnight history must resolve to a single session")
+    }
+
+    // MARK: - Late history arriving after provisional sleep
+
+    /// A capture that ends before the terminal wake is observed is provisional
+    /// (publication pending). When the late terminal-wake history arrives, the
+    /// same session becomes confirmed and eligible for scoring.
+    func testLateHistoryConfirmsProvisionalSleep() {
+        let partial = canonicalNight().filter { $0.unix < base + nightEndOffset }
+        let provisional = CaptureSummary.make(samples: partial, sex: .male, maxHR: 190)
+        let session = try XCTUnwrap(provisional.latestSleepSession,
+                                    "The partial night must yield a latest session")
+        XCTAssertTrue(provisional.latestSleepPublicationPending,
+                      "A night without an observed terminal wake is provisional")
+
+        let complete = partial + canonicalNight().filter { $0.unix >= base + nightEndOffset }
+        let confirmed = CaptureSummary.make(samples: complete, sex: .male, maxHR: 190)
+        XCTAssertFalse(confirmed.latestSleepPublicationPending,
+                       "Late terminal-wake history confirms and publishes the night")
+        XCTAssertNil(confirmed.provisionalSleepSessionID)
+        XCTAssertEqual(confirmed.latestSleepSession?.lifecycleID, session.lifecycleID,
+                       "The confirmed session is the same canonical night")
+    }
+
+    // MARK: - Band reboot during overnight recording
+
+    /// A band reboot drops a span of overnight samples and restarts its clock,
+    /// yielding a coverage gap plus an out-of-order record. The gap must be
+    /// counted as missing (not synthesized as sleep) and the detector must not
+    /// bridge the reboot gap into one continuous night.
+    func testBandRebootGapIsReportedNotFabricated() {
+        let rows = canonicalNight()
+        let rebootStart = base + 16000
+        let rebootGapSeconds = 45 * 60
+        var postReboot = rows.filter { !((rebootStart..<(rebootStart + rebootGapSeconds)).contains($0.unix)) }
+        // Simulate the reboot clock jumping backwards by re-emitting an already-seen second.
+        postReboot.append(sample(unix: base + 15000, hr: 55, accel: 0.01, state: 2))
+
+        let coverage = HistoryCoverage(postReboot)
+        XCTAssertEqual(coverage.missingSeconds, rebootGapSeconds,
+                       "A reboot gap must be counted as missing seconds")
+        XCTAssertGreaterThanOrEqual(coverage.backwardsTransitions, 1,
+                                    "A reboot clock reset must appear as a backwards transition")
+
+        let detected = SleepDetect.detect(postReboot)
+        XCTAssertFalse(detected.contains { $0.startUnix < rebootStart && $0.endUnix > rebootStart + rebootGapSeconds },
+                       "The detector must not fabricate sleep spanning a band reboot gap")
     }
 }
