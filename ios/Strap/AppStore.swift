@@ -783,8 +783,14 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
         // A replayed or re-analyzed finalized session must not bring back the
         // Sleep Detected card or overwrite the last acknowledged journal.
         if phase == .completed || phase == .provisionalWake {
+            // A provisional wake has no endedAtUnix yet (end() never ran), so
+            // fall back to the end embedded in the prior session ID. A genuinely
+            // new, non-overlapping next-night session can then be confirmed while
+            // a replayed/overlapping one is still rejected.
+            let previousEnd = endedAtUnix
+                ?? self.sessionID?.split(separator: "-").last.flatMap { Int($0) }
             guard self.sessionID != sessionID,
-                  let previousEnd = endedAtUnix,
+                  let previousEnd,
                   startUnix >= previousEnd else { return }
         }
         self.sessionID = sessionID
