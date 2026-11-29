@@ -1,10 +1,10 @@
 import WatchKit
+import Combine
 import HealthKit
 import CoreLocation
 
 // MARK: - Watch Running Types
 
-typealias WatchWorkoutPhase = WorkoutPhase
 
 enum WatchRunningPage: Int, CaseIterable, Hashable {
     case pace = 0
@@ -30,11 +30,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     @Published private(set) var profileMaxHR: Double?
     @Published private(set) var profileRestingHR: Double?
     
-    private let locationManager = CLLocationManager()
+    let locationManager = CLLocationManager()
     private let healthStore = HKHealthStore()
     private var workoutSession: HKWorkoutSession?
     private var workoutBuilder: HKLiveWorkoutBuilder?
-    private var startTime: Date?
+    private(set) var startTime: Date?
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
     private var lastFix: CLLocation?
@@ -66,10 +66,6 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         restoreCrashState()
     }
     
-    private func restoreCrashState() {
-        // Check for any incomplete workout that needs restoration
-        // This is a placeholder for actual crash-state restoration logic
-    }
     
     func updateProfile(
         weightKg: Double?,
@@ -412,7 +408,7 @@ if delta >= 1 {
             phase: phase,
             elapsedSeconds: metrics.elapsedSeconds,
             distanceMeters: metrics.distanceMeters,
-            route: route.map { WatchRoutePoint(location: $0) },
+            route: route.map { RecorderCrashRoutePoint(location: $0) },
             splits: splits,
             heartRateSamples: heartRateSamples,
             cadenceSamples: cadenceSamples,
@@ -468,7 +464,7 @@ struct WatchCrashState: Codable {
     let phase: WorkoutPhase
     let elapsedSeconds: Int
     let distanceMeters: Double
-    let route: [WatchRoutePoint]
+    let route: [RecorderCrashRoutePoint]
     let splits: [WorkoutSplit]
     let heartRateSamples: [Int]
     let cadenceSamples: [Int]
@@ -479,7 +475,7 @@ struct WatchCrashState: Codable {
     let timestamp: Date
 }
 
-struct WatchRoutePoint: Codable {
+struct RecorderCrashRoutePoint: Codable {
     let latitude: Double
     let longitude: Double
     let altitude: Double

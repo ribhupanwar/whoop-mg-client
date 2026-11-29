@@ -1,21 +1,23 @@
 import SwiftUI
 import WatchKit
 
+/// Research-only app root; the production companion uses StrapWatchApp.
 struct WatchRootView: View {
-    @StateObject private var appState = WatchAppState.shared
-    @Environment(\.scenePhase) private var scenePhase
-    
+    @StateObject private var recorder = WatchRunningRecorder.shared
+
     var body: some View {
         Group {
-            if appState.isWorkoutActive {
+            if recorder.phase == .recording || recorder.phase == .paused || recorder.phase == .preparing || recorder.phase == .saving {
                 WatchRunningView()
             } else {
-                WatchDashboardView()
+                VStack(spacing: 8) {
+                    Text("Recorder Research")
+                        .font(.headline)
+                    Button("Start Running") { recorder.start() }
+                    Text(recorder.status)
+                        .font(.caption2)
+                }
             }
-        }
-        .environmentObject(appState)
-        .onChange(of: scenePhase) { _, newPhase in
-            appState.handleScenePhaseChange(newPhase)
         }
     }
 }

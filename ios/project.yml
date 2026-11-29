@@ -37,6 +37,7 @@ targets:
     sources:
       - path: WatchRunCore
       - path: Shared
+        excludes: ["WatchShared"]
       - path: Strap
         excludes:
           - "Info.plist"
@@ -96,7 +97,7 @@ targets:
     sources:
       - path: WatchRunCore
       - path: StrapWatch
-        excludes: ["Info.plist"]
+        excludes: ["Info.plist", "WatchRootView.swift"]
     info:
       path: StrapWatch/Info.plist
       properties:
@@ -123,7 +124,9 @@ targets:
     sources:
       - path: WatchRunCore/WatchRun.swift
       - path: WatchRunCore/WatchRoute.swift
-      - path: StrapWatchTests
+      - path: StrapWatchTests/WatchRunTests.swift
+      - path: StrapWatchTests/WatchEliteNavigationTests.swift
+      - path: StrapWatchTests/WatchFinishPredictionTests.swift
     dependencies:
       - target: StrapWatch
     settings:
@@ -138,6 +141,7 @@ targets:
     platform: iOS
     sources:
       - path: Shared
+        excludes: ["WatchShared"]
       - path: StrapWorkoutWidget
     info:
       path: StrapWorkoutWidget/Info.plist
@@ -178,56 +182,19 @@ targets:
         TEST_TARGET_NAME: Strap
         GENERATE_INFOPLIST_FILE: "YES"
 
-  StrapWatch:
+  # Experimental recorder is a separate, non-embedded Watch app. Keep its
+  # tests in the native scheme, but never shadow the production companion.
+  StrapWatchExtension:
     type: application
     platform: watchOS
-    dependencies:
-      - target: StrapWatchExtension
-        embed: true
     sources:
-      - path: Shared
-        excludes:
-          # ActivityKit Live Activity attributes are iOS-only; watchOS has no
-          # ActivityKit module, so these shared files must not compile here.
-          - "CapturedStepsActivityAttributes.swift"
-          - "WorkoutActivityAttributes.swift"
-      - path: StrapWatch
-    info:
-      path: StrapWatch/Info.plist
-      properties:
-        CFBundleDisplayName: Strap
-        NSSupportsLiveActivities: false
-        StrapBuildRevision: "$(STRAP_BUILD_REVISION)"
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
-        UILaunchScreen: {}
-        NSHealthShareUsageDescription: "Strap can read Apple Health activity, heart rate, sleep and fitness data to compare with band measurements."
-        NSHealthUpdateUsageDescription: "Optional: saves measured workouts to Apple Health."
-        WKWatchOnly: true
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch
-        CODE_SIGN_ENTITLEMENTS: StrapWatch/StrapWatch.entitlements
-        ENABLE_PREVIEWS: "YES"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-
-  StrapWatchExtension:
-    type: app-extension
-    platform: watchOS
-    sources:
-      - path: Shared
-        excludes:
-          # ActivityKit Live Activity attributes are iOS-only; watchOS has no
-          # ActivityKit module, so these shared files must not compile here.
-          - "CapturedStepsActivityAttributes.swift"
-          - "WorkoutActivityAttributes.swift"
+      - path: Shared/ActivityKind.swift
+      - path: Shared/WatchShared
+      - path: StrapWatch/WatchRootView.swift
       - path: StrapWatchExtension
         excludes:
-          # Deprecated CLLocationManager-based implementation, retained in the
-          # repo for reference but not wired into the app entry point. These
-          # files duplicate types (WatchRoutePoint, WatchCrashState,
-          # WatchRaceGhost) that the retained WatchRunCore/WatchRunningRecorder
-          # path owns, so they must not compile.
+          - "Info.plist"
+          # Existing legacy implementation is not the selected recorder.
           - "WatchWorkoutManager.swift"
           - "WatchLiveWorkoutView.swift"
           - "WatchPrestartView.swift"
@@ -237,34 +204,35 @@ targets:
     info:
       path: StrapWatchExtension/Info.plist
       properties:
-        CFBundleDisplayName: Strap
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.watchkit
+        CFBundleDisplayName: Strap Research
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        WKApplication: true
         WKWatchOnly: true
-        NSHealthShareUsageDescription: "Strap can read Apple Health activity, heart rate, sleep and fitness data to compare with band measurements."
-        NSHealthUpdateUsageDescription: "Optional: saves measured workouts to Apple Health."
+        WKBackgroundModes: [workout-processing]
+        NSHealthShareUsageDescription: "Strap reads heart rate for workout research."
+        NSHealthUpdateUsageDescription: "Strap saves your running workouts to Apple Health."
+        NSLocationWhenInUseUsageDescription: "Strap records workout routes using Watch GPS."
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch.extension
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.experimentalwatch
+        TARGETED_DEVICE_FAMILY: "4"
         CODE_SIGN_ENTITLEMENTS: StrapWatchExtension/StrapWatchExtension.entitlements
-        GENERATE_INFOPLIST_FILE: "NO"
         SKIP_INSTALL: "YES"
 
-  StrapWatchTests:
+  StrapWatchExperimentalTests:
     type: bundle.unit-test
     platform: watchOS
     sources:
-      - path: StrapWatchTests
-        excludes:
-          # Tests the deprecated WatchWorkoutManager, which is excluded from
-          # the extension target above.
-          - "WatchWorkoutTests.swift"
+      - path: StrapWatchTests/GPXRouteParserTests.swift
+      - path: StrapWatchTests/WatchRunningRecorderTests.swift
     dependencies:
       - target: StrapWatchExtension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch.tests
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StrapWatch.app/PlugIns/StrapWatchExtension.appex/StrapWatchExtension"
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.experimentalwatch.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StrapWatchExtension.app/StrapWatchExtension"
         BUNDLE_LOADER: "$(TEST_HOST)"
 
 schemes:
@@ -273,10 +241,13 @@ schemes:
       targets:
         StrapWatch: all
         StrapWatchTests: [test]
+        StrapWatchExtension: [test]
+        StrapWatchExperimentalTests: [test]
     test:
       config: Debug
       targets:
         - StrapWatchTests
+        - StrapWatchExperimentalTests
   Strap:
     build:
       targets:
@@ -297,22 +268,3 @@ schemes:
     archive:
       config: Release
 
-  StrapWatch:
-    build:
-      targets:
-        StrapWatch: all
-        StrapWatchExtension: all
-        StrapWatchTests: [test]
-    run:
-      config: Debug
-      watchMode: true
-    test:
-      config: Debug
-      targets:
-        - StrapWatchTests
-    profile:
-      config: Release
-    analyze:
-      config: Debug
-    archive:
-      config: Release

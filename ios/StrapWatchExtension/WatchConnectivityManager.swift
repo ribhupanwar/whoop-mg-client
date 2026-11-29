@@ -180,7 +180,11 @@ extension WatchConnectivityManager: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         DispatchQueue.main.async {
             self.isReachable = session.isReachable
+            #if os(iOS)
             self.isWatchAppInstalled = session.isWatchAppInstalled
+            #elseif os(watchOS)
+            self.isWatchAppInstalled = session.isCompanionAppInstalled
+            #endif
         }
         
         if activationState == .activated {
@@ -202,7 +206,7 @@ extension WatchConnectivityManager: WCSessionDelegate {
         }
     }
     
-    #if os(watchOS)
+    #if os(iOS)
     func sessionWatchStateDidChange(_ session: WCSession) {
         DispatchQueue.main.async {
             self.isWatchAppInstalled = session.isWatchAppInstalled
