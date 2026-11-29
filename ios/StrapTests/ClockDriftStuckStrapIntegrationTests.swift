@@ -27,12 +27,12 @@ final class ClockDriftStuckStrapIntegrationTests: XCTestCase {
     func testFrontierGateSuppressesFutureStrapNewest() {
         let now: TimeInterval = 1_800_000_000
         let accepted = HistoryFrontierClock.acceptedStrapNewest(
-            reported: now + 3600, reference: now)
+            reported: Int(now) + 3600, reference: now)
         XCTAssertNil(accepted, "Future strap newest must be suppressed")
         // A plausible, on-time strap newest passes through unchanged.
         let ok = HistoryFrontierClock.acceptedStrapNewest(
-            reported: now - 30, reference: now)
-        XCTAssertEqual(ok, now - 30)
+            reported: Int(now) - 30, reference: now)
+        XCTAssertEqual(ok, Int(now) - 30)
     }
 
     /// Regression: without the gate, a future strap newest makes the pure stuck
