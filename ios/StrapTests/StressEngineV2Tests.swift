@@ -81,7 +81,7 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertNotNil(result.reason)
         XCTAssertTrue(result.reason!.contains("days"))
         XCTAssertEqual(result.latest?.method, .unavailable)
-        XCTAssertEqual(result.latest?.confidence, .none)
+        XCTAssertEqual(result.latest?.confidence, StressEngineV2.Confidence.none)
     }
 
     func testThreeCalibrationDaysProducesReferenceAndScores() {
