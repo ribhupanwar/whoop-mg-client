@@ -289,14 +289,13 @@ struct SleepAnalysisView: View {
     private var experimentalScorePanel: some View {
         Panel {
             SectionTitle("EXPERIMENTAL SLEEP SCORE")
-            if let analysis, let session,
-               let score = SleepReport.experimentalPerformance(analysis, inBedHours: session.timeInBedHours) {
+            if let score = analysis?.experimentalPerformancePct {
                 Text("\(Int(score.rounded()))%")
                     .font(StrapTypography.metric(28, weight: .bold))
                     .foregroundStyle(Color.appSleep)
-                Hint("Four-factor local research estimate. High stress uses scored RR windows, not WHOOP's measured time. This score does not change Sleep Performance or Recovery.")
+                Hint("Four-factor local research estimate. High stress uses observed seconds in quality-checked local RR windows, not WHOOP's measured time. This score does not change Sleep Performance or Recovery.")
             } else {
-                Hint("Requires a confirmed sleep session, at least four consistency nights and sufficient scored sleep-stress windows. Missing stress is never treated as zero.")
+                Hint("Requires a confirmed sleep session, at least four consistency nights and 80% observed, qualifying sleep RR coverage. Missing stress is never treated as zero.")
             }
         }
     }
