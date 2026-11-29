@@ -245,7 +245,8 @@ struct SleepSession: Codable, Equatable {
             // firmware-confirmed sleep and a newer detector candidate.
             // Explicit saved corrections remain authoritative.
             let confirmedLateExtension = savedEdit == nil && old.isEdited && fresh.contains { candidate in
-                guard !candidate.isEdited, candidate.startUnix <= old.startUnix,
+                guard !candidate.isEdited, first <= old.startUnix, last >= candidate.endUnix - 1,
+                      candidate.startUnix <= old.endUnix - 5 * 60,
                       candidate.endUnix > old.endUnix else { return false }
                 let tail = samples.filter {
                     $0.unix >= old.endUnix && $0.unix < candidate.endUnix
@@ -380,21 +381,21 @@ enum SleepCorrectionStore {
                 && displayed == current.displayed
         }
 
-        func canSave(_ times: [Int], current: EditorSnapshot, explicitlyEnding: Bool = false) -> Bool {
-            matches(current) && (explicitlyEnding || times != displayed)
+        func canSave(_ times: [Int], current: EditorSnapshot) -> Bool {
+            matches(current) && times != displayed
         }
     }
 
     /// Saving a recovered edit replaces its aliases instead of creating another night.
     static func saving(
         _ times: [Int], for period: SleepPeriod, overrides: [String: [Int]],
-        explicitlyEndSleep: Bool = false, competingPeriods: [SleepPeriod] = []
+        competingPeriods: [SleepPeriod] = []
     ) -> [String: [Int]] {
         guard let times = validated(times) else { return overrides }
         // Merely saving an unchanged automatic window must not freeze an
         // archive-frontier candidate before the rest of the night arrives.
-        // A deliberate End Sleep or an existing edit remains authoritative.
-        if !explicitlyEndSleep, self.times(for: period, overrides: overrides) == nil,
+        // A changed bound or an existing edit remains authoritative.
+        if self.times(for: period, overrides: overrides) == nil,
            times == [period.startUnix, period.endUnix + 1] { return overrides }
         var result = removing(for: period, overrides: overrides, competingPeriods: competingPeriods)
         result[String(period.startUnix)] = times

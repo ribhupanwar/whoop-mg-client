@@ -1578,13 +1578,20 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
                             "or thin evidence lacks peak-train corroboration",
                             total_beats, len(active_rates))
     if not active_rates:
+        longest_unbroken_s = 0
+        for segment in segments:
+            if segment:
+                seg_span = segment[-1][0] - segment[0][0] + 1
+                if seg_span > longest_unbroken_s:
+                    longest_unbroken_s = seg_span
+        min_required_s = int(RSA_WINDOW_S / 2.0)
         return RespRate(
             None,
             ("no usable RSA peak train - RR beat duration exceeded elapsed recording time"
              if overcounted_segments else
              ("no usable RSA peak train - insufficient RR beat-time coverage"
               if undercovered_segments else
-              "no usable RSA peak train - needs a continuous still or sleep R-R window")),
+              f"no usable RSA peak train - longest unbroken stretch {longest_unbroken_s} s, short of {min_required_s} s (needs a continuous still or sleep R-R window)")),
             total_beats,
             0,
         )

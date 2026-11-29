@@ -266,7 +266,12 @@ enum SleepDetect {
                     verifiedStart = max(verifiedStart, leadingAwakeEnd + 1)
                 }
                 let refinedStart = refineOvernightOnset(run, start: verifiedStart, quietAccelG: quietAccelG)
-                if run[run.count - 1].unix - refinedStart + 1 >= minSleepS {
+                if refinedStart == verifiedStart,
+                   let settlingStart = corroboratedStillTransition(run, after: verifiedStart, traceSink: traceSink) {
+                    // A real awake lead must stay excluded when a partial
+                    // archive has not yet observed a full sleep candidate.
+                    verifiedStart = settlingStart
+                } else if run[run.count - 1].unix - refinedStart + 1 >= minSleepS {
                     verifiedStart = refinedStart
                 }
             }
@@ -507,6 +512,60 @@ enum SleepDetect {
         }
     }
 
+    /// The broad actigraphy run is a candidate. If firmware has not
+    /// corroborated it, publish the onset only after a local, measured
+    /// transition from higher HR to dense stillness at its left boundary.
+    static func hasObservedSleepOnset(at onset: Int, samples: [V18Sample]) -> Bool {
+        let window = 5 * 60
+        guard onset >= window, onset <= Int.max - window else { return false }
+        let nearby = samples.filter { onset - window <= $0.unix && $0.unix < onset + window }
+        let observed = HistoricalCaptureRecovery.merged(nearby).values.filter {
+            $0.wearing && (35...220).contains($0.heartRate)
+        }
+        let before = observed.filter { $0.unix < onset }
+        let settled = observed.filter { row in
+            row.unix >= onset && row.sleepState != 3
+                && (row.dynamicAccelG.map { (0...0.02).contains($0) } ?? false)
+        }
+        guard before.count >= 270, settled.count >= 270 else { return false }
+        return Stats.median(before.map { Double($0.heartRate) })
+            >= Stats.median(settled.map { Double($0.heartRate) }) + 8
+    }
+
+    /// Confirm the detector's chosen boundary from observed post-wake
+    /// records. A clock advance or an archive jump alone proves nothing.
+    static func hasObservedFinalWake(after wake: Int, samples: [V18Sample]) -> Bool {
+        guard wake >= 20 * 60, wake <= Int.max - wakeObservationWindowS else { return false }
+        let bucketSeconds = 5 * 60
+        let nearby = samples.filter { wake - 20 * 60 <= $0.unix && $0.unix < wake + wakeObservationWindowS }
+        let unique = HistoricalCaptureRecovery.merged(nearby).values.filter {
+            $0.wearing && (35...220).contains($0.heartRate)
+                && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
+        }
+        let reference = unique.filter { $0.unix < wake - 2 * 60 && ($0.dynamicAccelG ?? .infinity) <= 0.015 }
+        let restingHR = Stats.median(reference.map { Double($0.heartRate) })
+        let after = unique.filter { $0.unix >= wake }
+        let buckets = Dictionary(grouping: after) { ($0.unix - wake) / bucketSeconds }
+        let dense = buckets.filter { $0.value.count >= 270 }
+        // A bathroom interruption can itself be brisk. Require subsequent
+        // observations and reject a stale boundary with measured sleep beyond it.
+        guard (0..<4).allSatisfy({ dense[$0] != nil }), reference.count >= 600 else { return false }
+        let declaredSleep = after.filter {
+            $0.sleepState == 2 && ($0.dynamicAccelG ?? .infinity) <= 0.015
+                && Double($0.heartRate) <= restingHR + 6
+        }.sorted { $0.unix < $1.unix }
+        guard !Hrv.contiguousRuns(declaredSleep).contains(where: { $0.count >= 300 }) else { return false }
+        if dense.values.contains(where: { rows in
+            let elevated = rows.filter { Double($0.heartRate) >= restingHR + 10 }.count
+            let moving = rows.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
+            return elevated >= 240 && moving >= 90
+        }) { return true }
+        guard dense.count == wakeObservationWindowS / bucketSeconds, let first = dense[0] else { return false }
+        return first.filter {
+            Double($0.heartRate) >= restingHR + 10 && ($0.dynamicAccelG ?? 0) >= 0.08
+        }.count >= 30
+    }
+
     /// A short return to sleep need not qualify as a new, hour-long session.
     /// Require an observed interruption followed by dense quiet minutes near
     /// the preceding night's HR. When state 3 persists, stable wrist angle
@@ -562,6 +621,7 @@ enum SleepDetect {
         var firstQuiet: Int?
         var quietMinutes = 0
         var declaredMinutes = 0
+        var nearBaselineMinutes = 0
         var rejectedMinutes = 0
         var lastQuietEnd: Int?
         var confirmed = false
@@ -574,13 +634,17 @@ enum SleepDetect {
                 continue
             }
             let quiet = window.filter { ($0.dynamicAccelG ?? .infinity) <= 0.015 }
-            let settled = window.count >= 50 && quiet.count >= 38
-                && Stats.median(quiet.map { Double($0.heartRate) }) <= resting + 6
+            let quietHR = Stats.median(quiet.map { Double($0.heartRate) })
+            let settled = window.count >= 50 && quiet.count >= 38 && quietHR <= resting + 6
             let declared = settled && quiet.filter { $0.sleepState == 2 }.count >= 38
             let returned = settled && stableAngle(quiet.filter { $0.sleepState == 3 })
             let decision = declared ? "bandSleepAndSettled" : returned ? "latchedUpAndSettled" : "rejected"
-            traceSink?(["gate": "resumptionMinute", "verdict": decision, "start": minute,
-                        "observed": window.count, "quiet": quiet.count, "nightHR": resting])
+            if let traceSink {
+                var event: [String: Any] = ["gate": "resumptionMinute", "verdict": decision, "start": minute,
+                                            "observed": window.count, "quiet": quiet.count, "nightHR": resting]
+                if quietHR.isFinite { event["quietHR"] = quietHR }
+                traceSink(event)
+            }
             if declared || returned {
                 if firstQuiet == nil {
                     let gap = minute - wake
@@ -589,9 +653,15 @@ enum SleepDetect {
                 }
                 quietMinutes += 1
                 if declared { declaredMinutes += 1 }
+                if quietHR <= resting + 2 { nearBaselineMinutes += 1 }
                 lastQuietEnd = window.last?.unix
                 rejectedMinutes = 0
-                if quietMinutes >= 6 || declaredMinutes >= 5 { confirmed = true }
+                // Stable wrist angle alone cannot distinguish sleep from resting
+                // after getting up. With a latched up state, require most quiet
+                // minutes to return to the preceding sleep HR.
+                if declaredMinutes >= 5 || (quietMinutes >= 6 && nearBaselineMinutes >= 4) {
+                    confirmed = true
+                }
             } else if firstQuiet != nil {
                 rejectedMinutes += 1
                 // Brief arousals may occur after resettling. A sparse minute
@@ -658,6 +728,37 @@ enum SleepDetect {
         }
         traceSink?(["gate": "eveningSettling", "verdict": "noCorroboratedOnset", "hint": hint, "searchStart": floor])
         return nil
+    }
+
+    /// Trim a sustained quiet-awake lead when the first still transition
+    /// coincides with an HR drop and later sustained band sleep.
+    private static func corroboratedStillTransition(
+        _ run: [V18Sample], after start: Int, traceSink: TraceSink?
+    ) -> Int? {
+        let worn = run.filter { $0.unix >= start && $0.wearing && (35...220).contains($0.heartRate) }
+        guard let hint = Hrv.contiguousRuns(worn.filter { $0.sleepState == 2 })
+            .first(where: { $0.count >= 300 }), let sleepStart = hint.first?.unix,
+              let still = Hrv.contiguousRuns(worn.filter { $0.sleepState == 1 && $0.unix < sleepStart })
+                .first(where: { $0.count >= 300 }), let transition = still.first?.unix,
+              let stillEnd = still.last?.unix,
+              transition - start >= 15 * 60, sleepStart - transition <= 45 * 60,
+              sleepStart - stillEnd <= 3 * 60 else { return nil }
+        let before = worn.filter { transition - 15 * 60 <= $0.unix && $0.unix < transition }
+        let after = Array(still.prefix(300))
+        let anchor = Stats.median(hint.prefix(300).map { Double($0.heartRate) })
+        let settled = Stats.median(after.map { Double($0.heartRate) })
+        let quiet = after.filter {
+            $0.dynamicAccelG.map { (0...0.02).contains($0) } == true
+        }.count
+        let active = before.filter {
+            $0.dynamicAccelG.map { $0.isFinite && $0 > 0.02 } == true
+        }.count
+        guard before.filter({ $0.sleepState == 0 }).count >= 810, active >= 135, quiet >= 270,
+              settled <= anchor + 6,
+              Stats.median(before.map { Double($0.heartRate) }) >= settled + 8 else { return nil }
+        traceSink?(["gate": "corroboratedStillTransition", "verdict": "passed",
+                    "previousStart": start, "settlingStart": transition, "sleepHint": sleepStart])
+        return transition
     }
 
     /// The full-run HR median can hide a prolonged elevated-HR lead-in.

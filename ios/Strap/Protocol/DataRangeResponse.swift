@@ -85,3 +85,51 @@ public struct DataRangeResponse: Equatable {
         )
     }
 }
+
+/// Manages CRC validation tolerance for GET_DATA_RANGE command responses.
+///
+/// Derived from Sixteen 2.0.11 clean-room reverse engineering:
+/// - "GET_DATA_RANGE reply failed its CRC %d times in a row. Standing the CRC gate down for this connection:
+///    a CRC we compute wrongly must not disable the range latch outright."
+/// - "GET_DATA_RANGE reply FAILED its CRC (...). Not latching the strap's banked span from a frame we cannot verify:
+///    a partial span would narrow the ingest gate and could make a live strap read as caught up."
+public struct DataRangeCrcGate: Equatable {
+    public let maxConsecutiveFailures: Int
+    public private(set) var consecutiveFailures: Int = 0
+    public private(set) var isStoodDown: Bool = false
+
+    public init(maxConsecutiveFailures: Int = 3) {
+        self.maxConsecutiveFailures = maxConsecutiveFailures
+    }
+
+    public mutating func validate(body: [UInt8], expectedCrc: UInt32) -> (isValid: Bool, isStoodDown: Bool) {
+        // Standard IEEE 802.3 CRC32
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in body {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                let mask = (crc & 1) != 0 ? 0xEDB88320 : 0
+                crc = (crc >> 1) ^ UInt32(mask)
+            }
+        }
+        let computed = ~crc
+
+        if computed == expectedCrc {
+            consecutiveFailures = 0
+            isStoodDown = false
+            return (isValid: true, isStoodDown: false)
+        }
+
+        consecutiveFailures += 1
+        if consecutiveFailures >= maxConsecutiveFailures {
+            isStoodDown = true
+            return (isValid: true, isStoodDown: true)
+        }
+        return (isValid: false, isStoodDown: false)
+    }
+
+    public mutating func reset() {
+        consecutiveFailures = 0
+        isStoodDown = false
+    }
+}

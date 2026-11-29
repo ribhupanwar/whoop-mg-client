@@ -43,4 +43,19 @@ final class StuckStrapDetectorTests: XCTestCase {
         XCTAssertFalse(detector.observe(strapNewestTs: nil, ourFrontierTs: 1786000000, now: 100.0))
         XCTAssertFalse(detector.observe(strapNewestTs: 1786002000, ourFrontierTs: nil, now: 100.0))
     }
+
+    func testImplausibleStrapNewestIsTreatedAsUnreliableHint() {
+        var detector = StuckStrapDetector(stuckAfterSeconds: 60.0, behindGapSeconds: 300)
+        // Strap reports garbage / sentinel (0 or year 2100)
+        XCTAssertFalse(detector.observe(strapNewestTs: 0, ourFrontierTs: 1786000000, now: 100.0))
+        XCTAssertFalse(detector.observe(strapNewestTs: 0, ourFrontierTs: 1786000000, now: 200.0))
+        XCTAssertFalse(detector.observe(strapNewestTs: 9_999_999_999, ourFrontierTs: 1786000000, now: 300.0))
+    }
+
+    func testStrapNewestBehindOurFrontierIsNeverStuck() {
+        var detector = StuckStrapDetector(stuckAfterSeconds: 60.0, behindGapSeconds: 300)
+        // Strap reported newest is older than our local frontier (stale hint)
+        XCTAssertFalse(detector.observe(strapNewestTs: 1785999000, ourFrontierTs: 1786000000, now: 100.0))
+        XCTAssertFalse(detector.observe(strapNewestTs: 1785999000, ourFrontierTs: 1786000000, now: 200.0))
+    }
 }

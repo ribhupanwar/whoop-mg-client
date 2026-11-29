@@ -150,37 +150,25 @@ final class SleepLifecycleReconciliationTests: XCTestCase {
 }
 
 final class HomeProvisionalSleepNoticeTests: XCTestCase {
-    private func shows(_ phase: SleepLifecyclePhase, id: String? = "100-18100",
-                       latest: String? = "100-18100", edited: Bool = false,
-                       today: Bool = true, preview: Bool = false) -> Bool {
-        HomeProvisionalSleepNotice.shouldShow(phase: phase, lifecycleID: id, latestID: latest,
-            isEdited: edited, isCurrentDay: today, isPreview: preview)
-    }
-
-    func testOnlyMatchingUneditedCurrentProvisionalWakeShowsNotice() {
-        XCTAssertTrue(shows(.provisionalWake))
-        XCTAssertFalse(shows(.provisionalWake, id: nil))
-        XCTAssertFalse(shows(.provisionalWake, latest: nil))
-        XCTAssertFalse(shows(.provisionalWake, latest: "100-25000"))
-        XCTAssertFalse(shows(.provisionalWake, edited: true))
-        XCTAssertFalse(shows(.provisionalWake, today: false))
-        XCTAssertFalse(shows(.provisionalWake, preview: true))
-    }
-
-    func testResumedSleepAndCompletedShortNightAreNotSuppressed() {
-        var lifecycle = SleepLifecycleSnapshot()
-        let id = "100-18100" // five-hour window
-        lifecycle.confirm(sessionID: id, startUnix: 100)
-        lifecycle.observeProvisionalWake(sessionID: id)
-        XCTAssertTrue(shows(lifecycle.phase))
-        lifecycle.resume(sessionID: id)
-        XCTAssertFalse(shows(lifecycle.phase))
-        lifecycle.end(sessionID: id, at: 18100)
-        XCTAssertFalse(shows(lifecycle.phase))
-        lifecycle.finishProcessing(sessionID: id, hasJournalQuestions: false)
-        XCTAssertEqual(lifecycle.phase, .completed)
-        XCTAssertFalse(shows(lifecycle.phase))
-        XCTAssertFalse(shows(.journalPending))
-        XCTAssertFalse(shows(.idle))
+    func testSavedWakeConfirmationBelongsToTheExactCanonicalSession() throws {
+        let midnight = try XCTUnwrap(Calendar.current.date(from: DateComponents(
+            year: 2026, month: 10, day: 18, hour: 0)))
+        let end = Int(midnight.timeIntervalSince1970)
+        let start = end - 68 * 60
+        let source = SleepPeriod(startUnix: start, endUnix: end - 1,
+                                 quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        let partial = SleepSession.make(samples: [], period: source)
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [partial]
+        XCTAssertTrue(summary.latestSleepWakePending)
+        summary.confirmedWakeSessionID = partial.lifecycleID
+        XCTAssertFalse(summary.latestSleepWakePending)
+        let extended = SleepPeriod(startUnix: start, endUnix: end + 3600,
+                                   quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        summary.sleepSessions = [SleepSession.make(samples: [], period: extended)]
+        let reloaded = try JSONDecoder().decode(CaptureSummary.self, from: JSONEncoder().encode(summary))
+        XCTAssertTrue(reloaded.latestSleepWakePending)
+        summary.sleepSessions = [SleepSession.make(samples: [], period: source, correctedTimes: [start, end - 60])]
+        XCTAssertFalse(summary.latestSleepWakePending)
     }
 }

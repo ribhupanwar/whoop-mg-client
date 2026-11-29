@@ -87,4 +87,14 @@ final class RespirationQualityRegressionTests: XCTestCase {
             XCTAssertEqual(segments.map { $0.map { $0.rr } }, [[900], [920]])
         }
     }
+
+    func testShortUnbrokenStretchReportsStretchDiagnostics() {
+        // 100 beats (100 seconds) < 150 seconds (windowS / 2.0)
+        let rows = (0..<100).map { second in
+            row(second, rr: [1000])
+        }
+        let result = Respiration.estimate(rows)
+        XCTAssertNil(result.breathsPerMinute)
+        XCTAssertTrue(result.reason?.contains("longest unbroken stretch 100 s, short of 150 s") == true)
+    }
 }
