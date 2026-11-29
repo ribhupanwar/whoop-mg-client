@@ -490,7 +490,9 @@ struct GPSRunView: View {
                     isConnected: store.band.isConnected,
                     isPaused: recorder.phase == .paused,
                     bandBattery: store.band.batteryPercent,
-                    bandCadence: bandCadence
+                    bandCadence: bandCadence,
+                    profileMaxHR: store.maxHeartRate,
+                    profileRestingHR: store.measuredRestingHR
                 )
                 .tag(WorkoutPage.strain)
 
@@ -660,6 +662,15 @@ struct ActivityStrainPage: View {
     let isPaused: Bool
     let bandBattery: Int?
     var bandCadence: Int? = nil
+    var profileMaxHR: Double? = nil
+    var profileRestingHR: Double? = nil
+
+    private var hrZone: HeartRateZone? {
+        guard let hr = currentHR,
+              let profileMaxHR,
+              let profileRestingHR else { return nil }
+        return HeartRateZone.zone(for: hr, maxHR: profileMaxHR, restingHR: profileRestingHR)
+    }
 
     var body: some View {
         ScrollView {
@@ -700,6 +711,31 @@ struct ActivityStrainPage: View {
                     }
                 }
                 .padding(.top, 20)
+
+                // Compact Live HR & Zone Bar
+                VStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label("LIVE HR", systemImage: "heart.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Text(currentHR.map { "\($0) BPM" } ?? "—")
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .accessibilityIdentifier("running.liveHR")
+                        if let zone = hrZone {
+                            Text(zone.rawValue)
+                                .font(.system(size: 11, weight: .bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(zone.color.opacity(0.18), in: Capsule())
+                                .foregroundStyle(zone.color)
+                        }
+                    }
+                    HRZoneStrip(currentZone: hrZone)
+                }
+                .padding(.horizontal, 20)
+                .accessibilityIdentifier("running.hrZoneBar")
 
                 // Metrics Grid
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
