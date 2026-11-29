@@ -401,7 +401,7 @@ final class StressEngineV2Tests: XCTestCase {
         let now = 1_700_000_000 + 3 * 86_400
         let result = StressEngineV2.build(samples: samples, nowUnix: now)
         XCTAssertFalse(result.legacySeries.isEmpty)
-        let live = result.legacyStressResult()
+        let live = result.legacyStressResult(now: Date(timeIntervalSince1970: Double(now)))
         XCTAssertNotNil(live.index)
         XCTAssertNil(live.reason)
         let split = result.legacyAwakeSplit
