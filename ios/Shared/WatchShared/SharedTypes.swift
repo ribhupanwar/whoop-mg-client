@@ -258,6 +258,35 @@ enum HKBiologicalSex: String, Codable, CaseIterable, Equatable {
     case unspecified
 }
 
+enum ActivityPickerCategory: String, CaseIterable, Identifiable {
+    case all = "ALL"
+    case strain = "STRAIN"
+    case recovery = "RECOVERY"
+    case sleep = "SLEEP"
+
+    var id: String { rawValue }
+
+    private static let recoveryLabels: Set<String> = [
+        "acupuncture", "air compression", "air compression (normatec)",
+        "breathwork", "bright light therapy", "chiropractor", "cold shower",
+        "contrast therapy", "ice bath", "massage", "meditation", "sauna",
+        "stretching", "yoga", "breathing", "relaxation", "recovery"
+    ]
+
+    func includes(_ activity: ActivityKind) -> Bool {
+        let name = activity.label.lowercased()
+        switch self {
+        case .all: return true
+        case .sleep:
+            return name == "sleep" || name == "nap"
+        case .recovery:
+            return Self.recoveryLabels.contains(name)
+        case .strain:
+            return !Self.sleep.includes(activity) && !Self.recovery.includes(activity)
+        }
+    }
+}
+
 // MARK: - Recovery/HRV
 
 struct HRZone: Codable, Equatable {

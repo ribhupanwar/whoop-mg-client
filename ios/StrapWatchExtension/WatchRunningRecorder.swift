@@ -4,8 +4,6 @@ import CoreLocation
 
 // MARK: - Watch Running Types
 
-typealias WatchWorkoutPhase = WorkoutPhase
-
 enum WatchRunningPage: Int, CaseIterable, Hashable {
     case pace = 0
     case heartRate = 1
@@ -64,11 +62,6 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         
         // Restore crash state if any
         restoreCrashState()
-    }
-    
-    private func restoreCrashState() {
-        // Check for any incomplete workout that needs restoration
-        // This is a placeholder for actual crash-state restoration logic
     }
     
     func updateProfile(
@@ -408,7 +401,7 @@ if delta >= 1 {
     
     private func persistCrashState() {
         // Persist minimal state for crash recovery
-        let state = WatchCrashState(
+        let state = WatchRecorderCrashState(
             phase: phase,
             elapsedSeconds: metrics.elapsedSeconds,
             distanceMeters: metrics.distanceMeters,
@@ -429,7 +422,7 @@ if delta >= 1 {
     
     private func restoreCrashState() {
         guard let data = UserDefaults.standard.data(forKey: "watch.crash.state"),
-              let state = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
+              let state = try? JSONDecoder().decode(WatchRecorderCrashState.self, from: data) else { return }
         
         // Only restore if the crash was recent (within 1 hour)
         guard Date().timeIntervalSince(state.timestamp) < 3600 else {
@@ -464,7 +457,7 @@ if delta >= 1 {
 
 // MARK: - Crash State Models
 
-struct WatchCrashState: Codable {
+struct WatchRecorderCrashState: Codable {
     let phase: WorkoutPhase
     let elapsedSeconds: Int
     let distanceMeters: Double

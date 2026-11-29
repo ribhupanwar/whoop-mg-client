@@ -2,6 +2,8 @@ import Foundation
 import CoreLocation
 import Combine
 import HealthKit
+import SwiftUI
+import WatchKit
 
 enum WatchWorkoutPhase: String, Codable, Equatable, CaseIterable {
     case idle
@@ -135,15 +137,11 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     
     // Profile data for accurate calorie/HR/strain calculations
     private var profileWeightKg: Double?
-    private var profileMaxHR: Double?
-    private var profileRestingHR: Double?
+    private(set) var profileMaxHR: Double?
+    private(set) var profileRestingHR: Double?
     private var profileSex: Sex?
     private var profileHeightCm: Double?
     private var profileAge: Int?
-    
-    // Expose for UI
-    var profileMaxHR: Double? { profileMaxHR }
-    var profileRestingHR: Double? { profileRestingHR }
     
     private var heartRateSamples: [Int] = []
     private var exportHeartRate: [WatchExportHeartRate] = []
@@ -1149,39 +1147,3 @@ extension CLLocation {
         return (bearing + 360).truncatingRemainder(dividingBy: 360)
     }
 }
-
-// Codable conformance for CLLocation
-extension CLLocation: @retroactive Codable {
-    private enum CodingKeys: String, CodingKey {
-        case latitude, longitude, altitude, horizontalAccuracy, verticalAccuracy, timestamp
-    }
-    
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(coordinate.latitude, forKey: .latitude)
-        try container.encode(coordinate.longitude, forKey: .longitude)
-        try container.encode(altitude, forKey: .altitude)
-        try container.encode(horizontalAccuracy, forKey: .horizontalAccuracy)
-        try container.encode(verticalAccuracy, forKey: .verticalAccuracy)
-        try container.encode(timestamp, forKey: .timestamp)
-    }
-    
-    public convenience init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let latitude = try container.decode(Double.self, forKey: .latitude)
-        let longitude = try container.decode(Double.self, forKey: .longitude)
-        let altitude = try container.decode(Double.self, forKey: .altitude)
-        let horizontalAccuracy = try container.decode(Double.self, forKey: .horizontalAccuracy)
-        let verticalAccuracy = try container.decode(Double.self, forKey: .verticalAccuracy)
-        let timestamp = try container.decode(Date.self, forKey: .timestamp)
-        
-        self.init(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
-                  altitude: altitude,
-                  horizontalAccuracy: horizontalAccuracy,
-                  verticalAccuracy: verticalAccuracy,
-                  timestamp: timestamp)
-    }
-}
-
-// Make tuple codable
-extension (at: Date, bpm: Int): @retroactive Codable where Date: Codable, Int: Codable {}

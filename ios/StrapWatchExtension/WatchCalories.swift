@@ -8,7 +8,7 @@ struct WatchCalories {
             return 10 * weightKg + 6.25 * heightCm - 5 * age + 5
         case .female:
             return 10 * weightKg + 6.25 * heightCm - 5 * age - 161
-        case .other:
+        case .unspecified:
             return (10 * weightKg + 6.25 * heightCm - 5 * age + 5 + 10 * weightKg + 6.25 * heightCm - 5 * age - 161) / 2
         }
     }
@@ -38,14 +38,14 @@ final class WatchCalorieShadowCapture {
         let maxHR: Double
     }
     
-    private var samples: [(hr: Int, at: Date)] = []
+    private var samples: [WatchCalorieSample] = []
     private var anchors: Anchors?
     private var interrupted = false
     
     func append(hr: Int, at: Date, anchors: Anchors?) {
         guard !interrupted else { return }
         self.anchors = anchors
-        samples.append((hr, at))
+        samples.append(WatchCalorieSample(hr: hr, at: at))
     }
     
     func interrupt() {
@@ -62,10 +62,15 @@ final class WatchCalorieShadowCapture {
     }
 }
 
+struct WatchCalorieSample: Codable, Equatable {
+    let hr: Int
+    let at: Date
+}
+
 struct WatchCalorieShadowEvidence: Codable, Equatable {
     let workoutID: UUID
     let anchors: WatchCalorieShadowCapture.Anchors?
-    let samples: [(hr: Int, at: Date)]
+    let samples: [WatchCalorieSample]
 }
 
 extension WatchCalorieShadowCapture {
