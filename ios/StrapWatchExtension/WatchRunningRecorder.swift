@@ -412,7 +412,7 @@ if delta >= 1 {
             phase: phase,
             elapsedSeconds: metrics.elapsedSeconds,
             distanceMeters: metrics.distanceMeters,
-            route: route.map { WatchRoutePoint(location: $0) },
+            route: route.map { WatchSnapshotPoint(location: $0) },
             splits: splits,
             heartRateSamples: heartRateSamples,
             cadenceSamples: cadenceSamples,
@@ -468,7 +468,7 @@ struct WatchCrashState: Codable {
     let phase: WorkoutPhase
     let elapsedSeconds: Int
     let distanceMeters: Double
-    let route: [WatchRoutePoint]
+    let route: [WatchSnapshotPoint]
     let splits: [WorkoutSplit]
     let heartRateSamples: [Int]
     let cadenceSamples: [Int]
@@ -479,7 +479,7 @@ struct WatchCrashState: Codable {
     let timestamp: Date
 }
 
-struct WatchRoutePoint: Codable {
+struct WatchSnapshotPoint: Codable {
     let latitude: Double
     let longitude: Double
     let altitude: Double

@@ -33,7 +33,6 @@ targets:
       - target: StrapWorkoutWidget
         embed: true
     sources:
-      - path: Shared/ActivityKind.swift
       - path: Shared/CapturedStepsActivityAttributes.swift
       - path: Shared/StepWidgetSnapshot.swift
       - path: Shared/WorkoutActivityAttributes.swift
@@ -94,7 +93,6 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - path: Shared/ActivityKind.swift
       - path: Shared/CapturedStepsActivityAttributes.swift
       - path: Shared/StepWidgetSnapshot.swift
       - path: Shared/WorkoutActivityAttributes.swift

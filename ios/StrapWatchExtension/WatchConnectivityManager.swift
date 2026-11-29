@@ -1,4 +1,5 @@
 import Foundation
+import CoreLocation
 import WatchConnectivity
 import Combine
 
@@ -179,7 +180,9 @@ extension WatchConnectivityManager: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         DispatchQueue.main.async {
             self.isReachable = session.isReachable
+            #if os(iOS)
             self.isWatchAppInstalled = session.isWatchAppInstalled
+            #endif
         }
         
         if activationState == .activated {
@@ -201,11 +204,13 @@ extension WatchConnectivityManager: WCSessionDelegate {
         }
     }
     
+    #if os(iOS)
     func sessionWatchStateDidChange(_ session: WCSession) {
         DispatchQueue.main.async {
             self.isWatchAppInstalled = session.isWatchAppInstalled
         }
     }
+    #endif
     
     func session(_ session: WCSession, didReceiveMessage message: [String : Any], replyHandler: @escaping ([String : Any]) -> Void) {
         lastMessageReceived = Date()

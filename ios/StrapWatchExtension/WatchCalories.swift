@@ -1,9 +1,5 @@
 import Foundation
 
-enum Sex: String, Codable, Equatable, CaseIterable {
-    case male, female, other
-}
-
 struct WatchCalories {
     static func bmrKcalPerDay(weightKg: Double, heightCm: Double, age: Double, sex: Sex) -> Double? {
         guard weightKg > 0, heightCm > 0, age > 0 else { return nil }
