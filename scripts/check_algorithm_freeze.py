@@ -13,7 +13,7 @@ import sys
 MANIFEST = "docs/algorithm-freeze.json"
 
 GUARD_FILES = (MANIFEST, "scripts/check_algorithm_freeze.py",
-               ".github/workflows/algorithm-regression-guard.yml", "AGENTS.md",
+               ".github/workflows/algorithm-freeze.yml", "AGENTS.md",
                "docs/ALGORITHM_FREEZE.md")
 
 def git(*args):

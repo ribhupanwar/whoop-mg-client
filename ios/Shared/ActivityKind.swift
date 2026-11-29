@@ -246,7 +246,7 @@ enum ActivityKind: String, Codable, CaseIterable, Identifiable {
 // MARK: - Sex (Shared)
 
 enum Sex: String, Codable, Equatable, CaseIterable {
-    case male, female, other
+    case male, female, unspecified
 }
 
 // MARK: - ActivityPickerCategory (Shared)
