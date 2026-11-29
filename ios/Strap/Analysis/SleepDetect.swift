@@ -266,11 +266,13 @@ enum SleepDetect {
                     verifiedStart = max(verifiedStart, leadingAwakeEnd + 1)
                 }
                 let refinedStart = refineOvernightOnset(run, start: verifiedStart, quietAccelG: quietAccelG)
-                let settlingStart = refinedStart == verifiedStart
-                    ? corroboratedStillTransition(run, after: verifiedStart, traceSink: traceSink) ?? refinedStart
-                    : refinedStart
-                if run[run.count - 1].unix - settlingStart + 1 >= minSleepS {
+                if refinedStart == verifiedStart,
+                   let settlingStart = corroboratedStillTransition(run, after: verifiedStart, traceSink: traceSink) {
+                    // A real awake lead must stay excluded when a partial
+                    // archive has not yet observed a full sleep candidate.
                     verifiedStart = settlingStart
+                } else if run[run.count - 1].unix - refinedStart + 1 >= minSleepS {
+                    verifiedStart = refinedStart
                 }
             }
 

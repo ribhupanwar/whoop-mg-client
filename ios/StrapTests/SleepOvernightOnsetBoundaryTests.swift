@@ -88,6 +88,9 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
             row($0.unix, seconds: $0.unix - awakeStart + 600, sleeping: true,
                 sleepState: $0.sleepState, heartRate: $0.sleepState == 1 ? 57 : 59, dynamicAccelG: 0.008)
         }
+        let partial = active + quietAwake + Array(settled.prefix(40 * 60))
+        XCTAssertTrue(SleepDetect.detect(partial).isEmpty,
+                      "A partly downloaded night cannot borrow duration from its rejected awake lead")
         let night = try XCTUnwrap(SleepDetect.detect(active + quietAwake + settled).first)
         XCTAssertEqual(night.startUnix, onset)
         XCTAssertEqual(night.endUnix, onset + 160 * 60 - 1)
