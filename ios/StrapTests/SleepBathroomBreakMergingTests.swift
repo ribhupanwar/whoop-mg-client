@@ -360,4 +360,61 @@ final class SleepBathroomBreakMergingTests: XCTestCase {
             XCTAssertEqual(night.endUnix, settledEnd - 1)
         }
     }
+
+    // MARK: - GenieMax Asymmetric & Discontinuity Integrations
+
+    func testWasoBackwardMergeUpTo120Min() {
+        let start1 = 1_700_002_800 // 23:00 UTC
+        let end1 = start1 + 4 * 3600 // 03:00 UTC
+        let gapS = 90 * 60 // 90 min WASO
+        let start2 = end1 + gapS
+        let end2 = start2 + 3 * 3600
+
+        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0)
+        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0)
+
+        let gapSamples = (end1..<start2).map {
+            makeV18Sample(unix: $0, hr: 65, accel: 0.04)
+        }
+
+        let merged = SleepDetect.mergeNocturnalPeriods([p1, p2], samples: gapSamples)
+        XCTAssertEqual(merged.count, 1, "90-minute WASO with valid on-wrist coverage must merge")
+        XCTAssertEqual(merged.first?.startUnix, start1)
+        XCTAssertEqual(merged.first?.endUnix, end2)
+    }
+
+    func testMorningLieInExclusionAfter0600() {
+        // Base timestamp: 23:00 UTC
+        let start1 = 1_700_002_800
+        let end1 = start1 + Int(7.5 * 3600) // 06:30 UTC
+        let gapS = 45 * 60 // 45 min awakening
+        let start2 = end1 + gapS // 07:15 UTC
+        let end2 = start2 + 30 * 60 // 30 min morning doze (< 0.5x duration)
+
+        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0)
+        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0)
+
+        let gapSamples = (end1..<start2).map {
+            makeV18Sample(unix: $0, hr: 70, accel: 0.03)
+        }
+
+        let merged = SleepDetect.mergeNocturnalPeriods([p1, p2], samples: gapSamples)
+        XCTAssertEqual(merged.count, 2, "Morning lie-in doze must not be merged into primary night")
+        XCTAssertEqual(merged.first?.endUnix, end1, "Wake onset timestamp of main sleep must be preserved")
+    }
+
+    func testTelemetryDiscontinuitySplitsNight() {
+        let start1 = 1_700_002_800
+        let end1 = start1 + 4 * 3600
+        let gapS = 20 * 60 // 20 min unobserved gap
+        let start2 = end1 + gapS
+        let end2 = start2 + 3 * 3600
+
+        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0)
+        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0)
+
+        // Empty telemetry samples across the 20-min gap
+        let merged = SleepDetect.mergeNocturnalPeriods([p1, p2], samples: [])
+        XCTAssertEqual(merged.count, 2, "Unobserved telemetry gap > 15m must split the candidate periods")
+    }
 }

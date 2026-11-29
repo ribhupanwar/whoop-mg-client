@@ -709,4 +709,26 @@ final class RemainingNativeRoutesTests: XCTestCase {
         XCTAssertEqual(routes.lastECGSampleCount, 1)
         XCTAssertEqual(routes.lastECGReceivedAt, date)
     }
+
+    func testNativeRespiratoryRateDecoding() {
+        var inner = bytes(realV18Hex)
+        // Default in realV18Hex is 241 (out of range 8...50), so nativeRespRateRPM is nil
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+
+        // Valid physiological respiratory rate: 14 rpm
+        inner[35] = 14
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 14)
+
+        // Boundary checks
+        inner[35] = 8
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 8)
+        inner[35] = 50
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 50)
+
+        // Out of bounds
+        inner[35] = 7
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        inner[35] = 51
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+    }
 }

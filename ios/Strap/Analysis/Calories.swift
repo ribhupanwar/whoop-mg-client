@@ -83,6 +83,46 @@ enum Calories {
         return max(0, base + sexConstant)
     }
 
+    /// Katch-McArdle BMR from lean body mass (kcal/day).
+    /// Used when measured body composition is available.
+    static func katchMcArdleBMR(weightKg: Double, bodyFatPct: Double) -> Double? {
+        guard weightKg.isFinite, (30...300).contains(weightKg),
+              bodyFatPct.isFinite, (3...60).contains(bodyFatPct) else { return nil }
+        let lbm = weightKg * (1.0 - bodyFatPct / 100.0)
+        return 370.0 + 21.6 * lbm
+    }
+
+    /// Effective BMR: uses Katch-McArdle when measured body composition (bodyFatPct)
+    /// is available; otherwise falls back to Mifflin-St Jeor 1990.
+    static func effectiveBMRKcalPerDay(
+        weightKg: Double, heightCm: Double, age: Double, sex: Sex, bodyFatPct: Double? = nil
+    ) -> Double? {
+        if let bodyFatPct, let km = katchMcArdleBMR(weightKg: weightKg, bodyFatPct: bodyFatPct) {
+            return km
+        }
+        return bmrKcalPerDay(weightKg: weightKg, heightCm: heightCm, age: age, sex: sex)
+    }
+
+    /// Typical metabolic equivalent of task (MET) from Compendium of Physical Activities (Ainsworth et al.).
+    static func metForActivity(_ activity: String) -> Double {
+        switch activity.lowercased() {
+        case "run", "running": return 9.5
+        case "walk", "walking": return 3.5
+        case "weightlifting", "strength", "strength training": return 5.5
+        case "bike", "cycling": return 7.0
+        case "hiit": return 8.0
+        case "yoga": return 2.5
+        case "swim", "swimming": return 8.0
+        default: return 6.0
+        }
+    }
+
+    /// MET-based active energy (kcal) for a session: (MET - 1) * 3.5 * kg / 200 * minutes (net above resting).
+    static func metActiveKcal(activity: String, weightKg: Double, minutes: Double) -> Double {
+        let met = metForActivity(activity)
+        return max(0, met - 1.0) * 3.5 * weightKg / 200.0 * max(0, minutes)
+    }
+
     /// The heart rate at or above which a minute is billed the Keytel active
     /// rate. Nil when the anchors cannot define one — a meaningless gate would
     /// bill every resting minute as exercise.
@@ -188,23 +228,36 @@ enum Calories {
         weightKg: Double,
         heightCm: Double,
         age: Double,
-        sex: Sex
+        sex: Sex,
+        activity: String? = nil,
+        bodyFatPct: Double? = nil
     ) -> Double? {
         guard minutes > 0, minutes.isFinite,
-              let bmr = bmrKcalPerDay(weightKg: weightKg, heightCm: heightCm, age: age, sex: sex),
+              let bmr = effectiveBMRKcalPerDay(weightKg: weightKg, heightCm: heightCm, age: age, sex: sex, bodyFatPct: bodyFatPct),
               let gate = gateHR(restingHR: restingHR, maxHR: maxHR) else { return nil }
         let basalPerMinute = bmr / 1440
         if let meanHR, meanHR.isFinite, (35...220).contains(meanHR), meanHR >= gate {
             let perMinute = keytelKcalPerS(
                 hr: meanHR, maxHR: maxHR, weightKg: weightKg, age: age, sex: sex
             ) * 60
-            return max(0, perMinute - basalPerMinute) * minutes
+            let keytelActive = max(0, perMinute - basalPerMinute) * minutes
+            // For static/intermittent activities (Weightlifting / Strength) where HR overestimates aerobic work:
+            if let activity, ["weightlifting", "strength", "strength training"].contains(activity.lowercased()) {
+                let metActive = metActiveKcal(activity: activity, weightKg: weightKg, minutes: minutes)
+                return 0.60 * metActive + 0.40 * keytelActive
+            }
+            return keytelActive
         }
         let cadence = Double(max(0, steps)) / minutes
-        guard cadence >= walkingCadenceFloor else { return 0 }
-        // Tudor-Locke 2019: 100/110/120/130 spm ≈ 3/4/5/6 MET, linear between,
-        // clamped at the fitted ends.
-        let met = min(6, 3 + 0.1 * (cadence - walkingCadenceFloor))
-        return max(0, met - 1) * basalPerMinute * minutes
+        if cadence >= walkingCadenceFloor {
+            // Tudor-Locke 2019: 100/110/120/130 spm ≈ 3/4/5/6 MET, linear between,
+            // clamped at the fitted ends.
+            let met = min(6, 3 + 0.1 * (cadence - walkingCadenceFloor))
+            return max(0, met - 1) * basalPerMinute * minutes
+        }
+        if let activity, !activity.isEmpty {
+            return metActiveKcal(activity: activity, weightKg: weightKg, minutes: minutes)
+        }
+        return 0
     }
 }
