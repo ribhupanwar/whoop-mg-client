@@ -308,9 +308,9 @@ jobs:
           retention-days: 14
 
   build-test-watchos:
-    # watchOS 11 requires Xcode 26+ (same runner).
+    # Xcode 26 SDK and watchOS Simulator runtime are separate installations.
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -327,6 +327,16 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk watchsimulator --show-sdk-version
+
+      - name: Ensure watchOS Simulator runtime is installed
+        run: |
+          set -euo pipefail
+          xcrun simctl list runtimes
+          if ! xcrun simctl list runtimes available | grep -q 'watchOS 26'; then
+            xcodebuild -downloadPlatform watchOS
+          fi
+          xcrun simctl list runtimes available | grep 'watchOS 26'
+          xcrun simctl list devices available
 
       - name: Install XcodeGen
         run: brew install xcodegen
