@@ -915,6 +915,7 @@ final class BandLink: NSObject, ObservableObject {
         let sessionsSnapshot = summary?.sleepSessions ?? []
         let wakeConfirmation = summary?.confirmedWakeSessionID
         let onsetConfirmation = summary?.confirmedOnsetSessionID
+        let previousPendingSleepIDs = summary?.unscoredSleepSessionIDs ?? []
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
             as? [String: [Int]] ?? [:]
         let cancellation = HistoryAnalysisCancellation()
@@ -966,16 +967,17 @@ final class BandLink: NSObject, ObservableObject {
                 samples: samples, overrides: corrections, cache: cache
             )
             rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
+            rebuilt.retainPendingSleepHistory(from: previousPendingSleepIDs, samples: samples)
             rebuilt.sleepStaging = rebuilt.latestSleepSession?.staging
             var fresh = rebuilt
-            let provisionalSleepID = fresh.provisionalSleepSessionID
-            let scoredSessions = (fresh.sleepSessions ?? []).filter { $0.lifecycleID != provisionalSleepID }
+            let excludedSleepIDs = fresh.unscoredSleepSessionIDs
+            let scoredSessions = (fresh.sleepSessions ?? []).filter { !excludedSleepIDs.contains($0.lifecycleID) }
             var reusedDays = 0
             let daysBegan = Date()
             var freshDays = DailyAnalysis.metrics(
                 from: samples, sex: sexSnapshot, maxHR: maxSnapshot,
                 sleepCorrections: corrections, analyzedSleepSessions: fresh.sleepSessions,
-                provisionalSleepSessionID: provisionalSleepID, analysisCache: cache, shouldContinue: { !cancellation.isCancelled }, diagnostic: { key, stage, elapsed in
+                retainedPendingSleepIDs: excludedSleepIDs, analysisCache: cache, shouldContinue: { !cancellation.isCancelled }, diagnostic: { key, stage, elapsed in
                     BLEDiagnosticLog.shared.log("analysis day=\(key) stage=\(stage) elapsedMs=\(elapsed)")
                 }, progress: { completed, total, reused in
                     if reused { reusedDays += 1 }

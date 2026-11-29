@@ -381,6 +381,42 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(DailyAnalysis.recoveryDay(for: final, in: days)?.sleepHours, final.asleepHours)
     }
 
+    func testPendingOlderNightDoesNotEnterRecoveryWhenNextNightCompletes() throws {
+        let midnight = try XCTUnwrap(Calendar.current.date(from: DateComponents(
+            year: 2026, month: 10, day: 18, hour: 0)))
+        let frontier = Int(midnight.timeIntervalSince1970)
+        let start = frontier - 68 * 60
+        let nextStart = Int(try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1,
+            to: Date(timeIntervalSince1970: Double(start)))).timeIntervalSince1970)
+        let nextWake = nextStart + 6 * 3600
+        let first = ((start - 600)..<start).map { row($0, hr: 85, accel: 0.2, state: 0) }
+            + (start..<frontier).map { row($0, hr: 55, accel: 0.006, state: 2) }
+        let previous = CaptureSummary.make(samples: first, sex: .unspecified, maxHR: nil)
+        let restored = try JSONDecoder().decode(CaptureSummary.self, from: JSONEncoder().encode(previous))
+        let older = try XCTUnwrap(restored.latestSleepSession)
+        XCTAssertTrue(restored.unscoredSleepSessionIDs.contains(older.lifecycleID))
+
+        let second = ((nextStart - 600)..<nextStart).map { row($0, hr: 85, accel: 0.2, state: 0) }
+            + (nextStart..<nextWake).map { row($0, hr: 55, accel: 0.006, state: 2) }
+            + (nextWake..<(nextWake + 25 * 60)).map { row($0, hr: 85, accel: 0.2, state: 3) }
+        let rows = first + second
+        var fresh = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil)
+        fresh.sleepSessions = SleepSession.retainingUncovered(previous: restored.sleepSessions ?? [],
+            fresh: fresh.sleepSessions ?? [], coverageStart: fresh.firstUnix,
+            coverageEnd: fresh.lastUnix, samples: rows)
+        fresh.refreshLatestSleepBoundaryEvidence(samples: rows)
+        fresh.retainPendingSleepHistory(from: restored.unscoredSleepSessionIDs, samples: rows)
+        let reloaded = try JSONDecoder().decode(CaptureSummary.self, from: JSONEncoder().encode(fresh))
+        let newer = try XCTUnwrap(reloaded.latestSleepSession)
+        XCTAssertEqual(newer.endUnix, nextWake)
+        XCTAssertEqual(reloaded.sleepSessions?.count, 2)
+        XCTAssertEqual(reloaded.unscoredSleepSessionIDs, [older.lifecycleID])
+        let days = DailyAnalysis.metrics(from: rows, sex: .unspecified, maxHR: nil,
+            analyzedSleepSessions: reloaded.sleepSessions, retainedPendingSleepIDs: reloaded.unscoredSleepSessionIDs)
+        XCTAssertNil(DailyAnalysis.recoveryDay(for: older, in: days))
+        XCTAssertEqual(DailyAnalysis.recoveryDay(for: newer, in: days)?.sleepEndUnix, nextWake - 1)
+    }
+
     func testSleepEndWithPartialArchiveReplaysIntoOneFullSessionAfterRelaunch() throws {
         let day = Calendar.current.date(from: DateComponents(
             year: 2026, month: 11, day: 18, hour: 0, minute: 0))!

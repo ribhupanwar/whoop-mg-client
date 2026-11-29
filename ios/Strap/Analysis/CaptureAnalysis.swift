@@ -52,6 +52,26 @@ struct CaptureSummary: Codable, Equatable {
         latestSleepPublicationPending ? latestSleepSession?.lifecycleID : nil
     }
 
+    // Optional for summaries saved before pending history was tracked.
+    var retainedPendingSleepIDs: Set<String>? = nil
+
+    var unscoredSleepSessionIDs: Set<String> {
+        var ids = retainedPendingSleepIDs ?? []
+        if let provisionalSleepSessionID { ids.insert(provisionalSleepSessionID) }
+        return ids
+    }
+
+    mutating func retainPendingSleepHistory(from previousIDs: Set<String>, samples: [V18Sample]) {
+        let pending = (sleepSessions ?? []).filter { session in
+            guard !session.isEdited, previousIDs.contains(session.lifecycleID),
+                  session.lifecycleID != latestSleepSession?.lifecycleID else { return false }
+            let onsetConfirmed = session.bandSleepConfirmed == true
+                || SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: samples)
+            return !onsetConfirmed || !SleepDetect.hasObservedFinalWake(after: session.endUnix, samples: samples)
+        }
+        retainedPendingSleepIDs = Set(pending.map(\.lifecycleID))
+    }
+
     mutating func refreshLatestSleepBoundaryEvidence(
         samples: [V18Sample], priorOnset: String? = nil, priorWake: String? = nil
     ) {
@@ -272,6 +292,7 @@ enum DailyAnalysis {
         sleepCorrections: [String: [Int]] = [:],
         analyzedSleepSessions: [SleepSession]? = nil,
         provisionalSleepSessionID: String? = nil,
+        retainedPendingSleepIDs: Set<String> = [],
         analysisCache: HistoryAnalysisCache? = nil,
         shouldContinue: () -> Bool = { true },
         diagnostic: ((String, String, Int) -> Void)? = nil,
@@ -307,7 +328,8 @@ enum DailyAnalysis {
         )
         // Sleep duration, nightly biometrics and awake load must share the
         // canonical edited bounds. The measurements remain sensor-derived.
-        let scoredSessions = sleepSessions.filter { $0.lifecycleID != provisionalSleepSessionID }
+        let excluded = retainedPendingSleepIDs.union(provisionalSleepSessionID.map { [$0] } ?? [])
+        let scoredSessions = sleepSessions.filter { !excluded.contains($0.lifecycleID) }
         let periods = sleepSessions.map {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
                         quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
@@ -345,7 +367,7 @@ enum DailyAnalysis {
                 let zone: String
                 let sessions: [SleepSession]
                 let primarySelectionRecipe: Int
-                let provisionalSleepSessionID: String?
+                let excludedSleepIDs: [String]
             }
             // A night ending today can begin yesterday. Include its earlier
             // packets and every canonical bound that excludes today's awake load.
@@ -365,8 +387,7 @@ enum DailyAnalysis {
                 let context = DayContext(key: key, sex: sex, maxHR: maxHR,
                                          calendar: String(describing: calendar.identifier),
                                          zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 1,
-                                         provisionalSleepSessionID: related.contains { $0.lifecycleID == provisionalSleepSessionID }
-                                             ? provisionalSleepSessionID : nil)
+                                         excludedSleepIDs: related.map(\.lifecycleID).filter { excluded.contains($0) }.sorted())
                 return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: inputs, context: context)
             }
             if let saved = analysisCache?.load(DayMetrics.self, ticket: ticket) {
