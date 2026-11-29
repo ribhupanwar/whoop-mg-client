@@ -143,8 +143,9 @@ targets:
       - target: StrapWatchExtension
         embed: true
     sources:
-      - path: Shared/WatchShared
       - path: StrapWatch
+        excludes:
+          - "**/*.swift"
     info:
       path: StrapWatch/Info.plist
       properties:
