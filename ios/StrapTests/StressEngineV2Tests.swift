@@ -224,7 +224,9 @@ final class StressEngineV2Tests: XCTestCase {
 
     func testAwakeSplitHasDistribution() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_000_000 + 3 * 86_400
+        // Splits represent the current calendar day, not all retained history.
+        // Keep now within the third sample day instead of the following day.
+        let now = 1_700_000_000 + 2 * 86_400 + 3_600
         let result = StressEngineV2.build(samples: samples, nowUnix: now)
         XCTAssertNotNil(result.awakeSplit.lowPct)
         XCTAssertNotNil(result.awakeSplit.mediumPct)
