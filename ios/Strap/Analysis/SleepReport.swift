@@ -132,6 +132,36 @@ enum SleepReport {
         )
     }
 
+
+    // MARK: - Experimental score (shadow only)
+    /// User-approved exploratory regression fitted on WHOOP-derived inputs.
+    /// Not a proprietary WHOOP formula. Never feeds Home, Recovery, or history.
+    /// Percent inputs must be on a 0...100 scale; missing stress is not zero.
+    static func experimentalPerformance(
+        sufficiency: Double, consistency: Double?, efficiency: Double, highStress: Double?
+    ) -> Double? {
+        guard let consistency, let highStress else { return nil }
+        let inputs = [sufficiency, consistency, efficiency, highStress]
+        guard inputs.allSatisfy({ $0.isFinite && (0...100).contains($0) }) else { return nil }
+        let score = -9.4046 + 0.7941 * sufficiency + 0.3061 * consistency
+            + 0.1019 * efficiency - 0.4326 * highStress
+        return min(100, max(0, score))
+    }
+
+    /// The existing local sleep stress split is a scored-window proxy, not
+    /// measured WHOOP stress duration. Suppress the experimental score if
+    /// the archive lacks enough scored windows; leave production untouched.
+    static func experimentalPerformance(_ report: SleepAnalysis, inBedHours: Double) -> Double? {
+        guard inBedHours.isFinite, inBedHours > 0,
+              report.stress.reason == nil, report.stress.windows > 0,
+              report.consistencyNights >= 4 else { return nil }
+        let nominalWindowCoverage = Double(report.stress.windows * stressWindowS) / (inBedHours * 3600)
+        guard nominalWindowCoverage >= 0.8 else { return nil }
+        return experimentalPerformance(sufficiency: report.hoursVsNeededPct,
+            consistency: report.consistencyPct, efficiency: report.efficiencyPct,
+            highStress: report.stress.highPct)
+    }
+
     // MARK: - Canonical session report
 
     /// Production reports use the exact same staged session as Home and Recovery.
