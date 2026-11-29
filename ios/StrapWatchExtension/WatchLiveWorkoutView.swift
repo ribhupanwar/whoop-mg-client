@@ -86,7 +86,6 @@ struct WatchLiveWorkoutView: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .always))
-            .indexViewStyle(.page(backgroundDisplayMode: .always))
             
             // Timer header overlay
             WatchTimerHeader(
