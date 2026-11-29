@@ -122,6 +122,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     private let history = WatchWorkoutHistory()
     private let manager = CLLocationManager()
     private let healthStore = HKHealthStore()
+    private var heartRateQuery: HKAnchoredObjectQuery?
     private var startTime: Date?
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
@@ -178,9 +179,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         manager.activityType = .fitness
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 3
-        manager.pausesLocationUpdatesAutomatically = false
         manager.allowsBackgroundLocationUpdates = true
-        manager.showsBackgroundLocationIndicator = true
         
         // Restore crash state if any
         restoreCrashState()
@@ -324,21 +323,11 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func activitySupportsGPS(_ activity: ActivityKind) -> Bool {
-        switch activity {
-        case .run, .outdoorRun, .trailRun, .intervalRun,
-             .walk, .hiking, .cycling, .mountainBiking,
-             .crossCountrySkiing, .skiing, .snowboarding,
-             .rowing, .sailing, .kayaking, .canoeing,
-             .golf, .horsebackRiding, .mountaineering,
-             .obstacleCourseRacing, .parkour:
-            return true
-        default:
-            return false
-        }
+        activity.supportsGPS
     }
     
     private func startHeartRateMonitoring() {
-        guard HKHealthStore.isHealthDataAvailable() else { return }
+        guard HKHealthStore.isHealthDataAvailable(), heartRateQuery == nil else { return }
         
         let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate)!
         let query = HKAnchoredObjectQuery(type: heartRateType, predicate: nil, anchor: nil, limit: HKObjectQueryNoLimit) { [weak self] _, samples, _, _, _ in
@@ -347,6 +336,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         query.updateHandler = { [weak self] _, samples, _, _, _ in
             self?.processHeartRateSamples(samples)
         }
+        heartRateQuery = query
         healthStore.execute(query)
     }
     
@@ -464,7 +454,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     func tick() {
         refreshElapsed()
         updateRaceGhost()
-        checkOffRoute()
+        if let lastFix { checkOffRoute(currentLocation: lastFix) }
     }
     
     func addHeartRateSample(_ hr: Int, observedAt: Date = Date()) {
@@ -626,6 +616,8 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
                         }
                         currentPace = smoothPace(rawPaceSamples)
                         updateAveragePace()
+                        // Approximate GPS-derived cadence is diagnostic-only, never native cadence.
+                        updateCadenceFromGPS(speed: speed)
                     }
                     
                     while distanceMeters >= nextSplitMeters {
@@ -648,9 +640,6 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
                 elevation: fix.altitude.isFinite ? fix.altitude : nil
             )
             route.append(routePoint)
-            
-            // Update cadence from GPS stride (rough estimate)
-            updateCadenceFromGPS(speed: delta / max(seconds, 0.1))
             
             // Update turn guidance
             updateTurnGuidance(currentLocation: fix)
@@ -1026,7 +1015,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     // MARK: - Battery-Aware Behavior
     
     var isLowPowerMode: Bool {
-        batteryLevel < 0.2 || batteryState == .low
+        batteryLevel >= 0 && batteryLevel < 0.2
     }
     
     var gpsUpdateInterval: TimeInterval {
@@ -1060,7 +1049,10 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     func stopHeartRateMonitoring() {
-        healthStore.stopAllQueries()
+        if let heartRateQuery {
+            healthStore.stop(heartRateQuery)
+            self.heartRateQuery = nil
+        }
     }
 }
 
