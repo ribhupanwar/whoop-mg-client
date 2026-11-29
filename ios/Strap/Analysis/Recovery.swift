@@ -272,7 +272,10 @@ struct OxygenWindowEvidence: Equatable {
             }
         }
         finish()
-        return Self(candidateMean: medians.isEmpty ? nil : Stats.rounded(Stats.mean(medians), 1),
+        // Research-only evidence: each qualifying SpO2 burst receives equal weight,
+        // with a robust median across burst medians (LeonardSEO §13/§18).
+        // This does not change any protected recovery or production SpO2 score.
+        return Self(candidateMean: medians.isEmpty ? nil : Stats.rounded(Stats.median(medians), 1),
                     observedWindows: observed, acceptedWindows: medians.count, acceptedSeconds: seconds)
     }
 }
