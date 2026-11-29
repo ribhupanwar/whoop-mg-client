@@ -913,6 +913,9 @@ final class BandLink: NSObject, ObservableObject {
         let isActivityDeleted = isDetectedActivityDeleted
         let daysSnapshot = days
         let sessionsSnapshot = summary?.sleepSessions ?? []
+        let wakeConfirmation = summary?.confirmedWakeSessionID
+        let onsetConfirmation = summary?.confirmedOnsetSessionID
+        let previousPendingSleepIDs = summary?.unscoredSleepSessionIDs ?? []
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
             as? [String: [Int]] ?? [:]
         let cancellation = HistoryAnalysisCancellation()
@@ -963,14 +966,18 @@ final class BandLink: NSObject, ObservableObject {
                 coverageStart: rebuilt.firstUnix, coverageEnd: rebuilt.lastUnix,
                 samples: samples, overrides: corrections, cache: cache
             )
+            rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
+            rebuilt.retainPendingSleepHistory(from: previousPendingSleepIDs, samples: samples)
             rebuilt.sleepStaging = rebuilt.latestSleepSession?.staging
             var fresh = rebuilt
+            let excludedSleepIDs = fresh.unscoredSleepSessionIDs
+            let scoredSessions = (fresh.sleepSessions ?? []).filter { !excludedSleepIDs.contains($0.lifecycleID) }
             var reusedDays = 0
             let daysBegan = Date()
             var freshDays = DailyAnalysis.metrics(
                 from: samples, sex: sexSnapshot, maxHR: maxSnapshot,
                 sleepCorrections: corrections, analyzedSleepSessions: fresh.sleepSessions,
-                analysisCache: cache, shouldContinue: { !cancellation.isCancelled }, diagnostic: { key, stage, elapsed in
+                retainedPendingSleepIDs: excludedSleepIDs, analysisCache: cache, shouldContinue: { !cancellation.isCancelled }, diagnostic: { key, stage, elapsed in
                     BLEDiagnosticLog.shared.log("analysis day=\(key) stage=\(stage) elapsedMs=\(elapsed)")
                 }, progress: { completed, total, reused in
                     if reused { reusedDays += 1 }
@@ -1035,13 +1042,13 @@ final class BandLink: NSObject, ObservableObject {
             let sleepBaseline = DailyAnalysis.baseline(
                 from: Array(allDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays))
             )
-            let recordedNights = SleepCoach.recordedNights(days: allDays, sessions: fresh.sleepSessions ?? [],
+            let recordedNights = SleepCoach.recordedNights(days: allDays, sessions: scoredSessions,
                 imported: importedNights, baselineHours: needSnapshot, corrections: corrections, calendar: calendar)
             func target(for session: SleepSession) -> SleepNeedBreakdown {
                 SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, priorNights: recordedNights,
                     wakeDate: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: calendar)
             }
-            let report = fresh.latestSleepSession.flatMap { session in
+            let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
                 let need = target(for: session)
                 return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
                     nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need)
@@ -1294,12 +1301,16 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var recovery: RecoveryResult {
-        latestSleepSession.map { recoveryAssessment(for: $0).result }
+        if summary?.latestSleepPublicationPending == true {
+            return RecoveryResult(score: nil, reason: "Waiting for band history to confirm sleep",
+                                  hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)
+        }
+        return latestSleepSession.map { recoveryAssessment(for: $0).result }
             ?? Recovery.score(lnRMSSD: nil, rhr: nil, sleepHours: nil, sleepNeedHours: needHours, baseline: nil)
     }
 
     var recoveryNight: DayMetrics? {
-        guard let session = latestSleepSession else { return nil }
+        guard summary?.latestSleepPublicationPending != true, let session = latestSleepSession else { return nil }
         return DailyAnalysis.recoveryDay(for: session, in: days)
     }
 
