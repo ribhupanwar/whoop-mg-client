@@ -33,9 +33,10 @@ targets:
       - target: StrapWorkoutWidget
         embed: true
     sources:
-      - path: Shared
-        excludes:
-          - "WatchShared/**"
+      - path: Shared/ActivityKind.swift
+      - path: Shared/CapturedStepsActivityAttributes.swift
+      - path: Shared/StepWidgetSnapshot.swift
+      - path: Shared/WorkoutActivityAttributes.swift
       - path: Strap
         excludes:
           - "Info.plist"
@@ -93,9 +94,10 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - path: Shared
-        excludes:
-          - "WatchShared/**"
+      - path: Shared/ActivityKind.swift
+      - path: Shared/CapturedStepsActivityAttributes.swift
+      - path: Shared/StepWidgetSnapshot.swift
+      - path: Shared/WorkoutActivityAttributes.swift
       - path: StrapWorkoutWidget
     info:
       path: StrapWorkoutWidget/Info.plist
