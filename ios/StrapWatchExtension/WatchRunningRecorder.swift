@@ -111,12 +111,12 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             if locationManager.authorizationStatus == .authorizedWhenInUse ||
                locationManager.authorizationStatus == .authorizedAlways {
                 locationManager.startUpdatingLocation()
-                status = "Recording · GPS active"
+                status = "Starting HealthKit · GPS acquiring"
             } else {
-                status = "Recording · No GPS permission"
+                status = "Starting HealthKit · GPS permission pending"
             }
         } else {
-            status = "Recording · Location services off"
+            status = "Starting HealthKit · Location services off"
         }
         
         // Recording and crash persistence start only after HealthKit confirms
