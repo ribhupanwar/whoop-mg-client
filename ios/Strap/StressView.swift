@@ -104,6 +104,13 @@ struct StressView: View {
                 }
             }
         }
+        .task {
+            guard !demo else { return }
+            while !Task.isCancelled {
+                store.band.refreshStressHistoryIfNeeded()
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+        }
         .fileImporter(isPresented: $showWhoopImport, allowedContentTypes: [.json]) { result in
             do {
                 let url = try result.get()
