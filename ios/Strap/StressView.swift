@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// One explicit source for the headline, chart and awake distributions.
 /// A V2 minute is an estimate, not a direct measurement of psychological stress.
@@ -75,6 +76,10 @@ struct StressMonitorPresentation {
 
 struct StressView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var showWhoopImport = false
+    @State private var whoopReference: WhoopComparisonSnapshot?
+    @State private var importError: String?
+
     private var demo: Bool { store.isPreview }
 
     var body: some View {
@@ -95,6 +100,37 @@ struct StressView: View {
                     nocturnalStressPanel(v2?.sleepSplit)
                 }
             }
+        }
+        .fileImporter(isPresented: $showWhoopImport, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                guard url.startAccessingSecurityScopedResource() else {
+                    importError = "Unable to access file."
+                    return
+                }
+                defer { url.stopAccessingSecurityScopedResource() }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 128_000 else {
+                    importError = "Reference file too large."
+                    return
+                }
+                let reference = try WhoopComparisonSnapshot.decode(data)
+                guard reference.validate() else {
+                    importError = "Invalid or non-current WHOOP reference."
+                    return
+                }
+                whoopReference = reference
+            } catch {
+                importError = "Could not read WHOOP JSON."
+            }
+        }
+        .alert("WHOOP comparison", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK") { importError = nil }
+        } message: {
+            Text(importError ?? "")
         }
         .navigationTitle("STRESS MONITOR")
         .navigationBarTitleDisplayMode(.inline)
