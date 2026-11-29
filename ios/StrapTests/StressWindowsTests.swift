@@ -280,4 +280,27 @@ final class StressWindowsTests: XCTestCase {
         XCTAssertNil(SleepReport.experimentalHighSleepStress(samples: rows + Array(rows.prefix(30)), period: period, baseline: nil))
         XCTAssertEqual(SleepReport.experimentalHighSleepStress(samples: rows + rows, period: period, baseline: high), 100)
     }
+
+    func testStressFallbackCalibrationUsesPriorQualifiedDaysOnly() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.startOfDay(for: Date(timeIntervalSince1970: 1_700_000_000))
+        let end = Int(now.timeIntervalSince1970)
+        // Each of seven days contains two distinct 200-second qualified windows,
+        // not an uninterrupted 300-second quiet run.
+        let rows = (1...7).flatMap { day in
+            [0, 600].flatMap { offset in
+                (0..<200).map { second in
+                    sample(end - day * 86_400 + offset + second,
+                           rr: [second.isMultiple(of: 2) ? 800 : 810 + day * 2])
+                }
+            }
+        }
+        let norm = try XCTUnwrap(StressWindows.calibration(samples: rows, excluded: [], now: now, calendar: calendar))
+        XCTAssertEqual(norm.days, 7)
+        XCTAssertGreaterThan(norm.lnRMSSDSD, 0)
+        XCTAssertEqual(StressWindows.calibration(samples: rows + window(end), excluded: [], now: now, calendar: calendar), norm)
+        XCTAssertNil(StressWindows.calibration(samples: rows, excluded: [(start: end - 86_400, end: end - 1)], now: now, calendar: calendar))
+        XCTAssertNil(StressWindows.calibration(samples: [], excluded: [], now: now, calendar: calendar))
+    }
 }
