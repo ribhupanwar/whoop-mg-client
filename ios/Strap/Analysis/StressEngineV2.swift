@@ -707,9 +707,9 @@ enum StressEngineV2 {
             .filter { $0.start <= unix }
             .max { $0.start < $1.start }
         if let window = applicable {
-            return calendarDayKey(window.end, calendar: calendar)
+            return calendarDayKey(window.end, calendar)
         }
-        return calendarDayKey(unix, calendar: calendar)
+        return calendarDayKey(unix, calendar)
     }
 
     // MARK: - Empty result
