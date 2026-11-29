@@ -309,28 +309,29 @@ final class AppStore: ObservableObject {
     /// Issue #160: Keep the published sleep lifecycle synchronized with confirmed
     /// sensor sessions without prematurely finalizing or reopening past nights.
     private func syncSleepLifecycle(_ fresh: CaptureSummary?) {
-        guard let session = fresh?.latestSleepSession else { return }
+        guard let fresh, let session = fresh.latestSleepSession else { return }
         let sessionID = session.lifecycleID
         let nowUnix = Int(Date().timeIntervalSince1970)
-        let isOngoing = session.canEndNow(lastObservedUnix: fresh?.lastUnix, nowUnix: nowUnix)
+        let boundariesPending = fresh.latestSleepPublicationPending
+        let isOngoing = !fresh.latestSleepOnsetPending && boundariesPending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.band.latestSleepSession?.lifecycleID == sessionID else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
-                session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: isOngoing
+                session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: boundariesPending
             )
             self.sleepLifecycle.completeWhenSuperseded(by: session.startUnix)
-            if isOngoing {
-                self.sleepLifecycle.resume(sessionID: sessionID)
+            if boundariesPending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
-            } else if self.sleepLifecycle.sessionID == sessionID {
-                if session.isEdited || (fresh?.lastUnix ?? 0) - session.endUnix >= SleepDetect.wakeObservationWindowS {
-                    self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
+                if isOngoing {
+                    self.sleepLifecycle.resume(sessionID: sessionID)
                 } else {
                     self.sleepLifecycle.observeProvisionalWake(sessionID: sessionID)
                 }
+            } else if !boundariesPending, self.sleepLifecycle.sessionID == sessionID {
+                self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
                 self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
             }
             if self.sleepLifecycle != previous {
@@ -344,29 +345,14 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// Manual End Sleep immediately bounds the active sleep session and triggers
-    /// full recalculation and morning journal progression.
+    /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
-        guard let session = band.latestSleepSession, let lastUnix = band.summary?.lastUnix else { return }
-        let now = Int(Date().timeIntervalSince1970)
-        let sessionID = session.lifecycleID
-        // A stale lifecycle card or archive frontier must not save a historical
-        // candidate as a newly confirmed manual wake time.
-        guard expectedSessionID == sessionID, sleepLifecycle.phase == .detected,
-              sleepLifecycle.sessionID == sessionID,
-              session.canEndNow(lastObservedUnix: lastUnix, nowUnix: now) else { return }
-        let nowUnix = max(session.startUnix + 60, min(now, lastUnix + 60))
-
-        let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
-        let updated = SleepCorrectionStore.saving([session.startUnix, nowUnix], for: session.sourcePeriod,
-                                                  overrides: overrides, explicitlyEndSleep: true,
-                                                  competingPeriods: band.sleepCorrectionSourcePeriods)
-        UserDefaults.standard.set(updated, forKey: SleepCorrectionStore.defaultsKey)
-
-        let correctedID = session.applyingSavedBounds(updated).lifecycleID
-        sleepLifecycle.end(sessionID: sessionID, at: nowUnix, resultingSessionID: correctedID)
+        guard let session = band.latestSleepSession,
+              sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) else { return }
         sleepLifecyclePersistence.save(sleepLifecycle)
-        band.notifySleepCorrectionChanged()
+        BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
+        band.resumeHistoryProcessing()
+        band.recalculateRetainedMetrics()
     }
 
     /// Manually trigger immediate final processing for a detected sleep window.
@@ -852,6 +838,16 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
     mutating func resume(sessionID: String) {
         guard phase == .provisionalWake, self.sessionID == sessionID else { return }
         phase = .detected
+    }
+
+    /// A wake-time tap completes processing for the displayed automatic session.
+    /// The stored end remains the measured boundary and can reconcile after sync.
+    mutating func finishAutomaticSession(_ session: SleepSession, expectedSessionID: String?) -> Bool {
+        let id = session.lifecycleID
+        guard !session.isEdited, expectedSessionID == id, sessionID == id,
+              phase == .detected || phase == .provisionalWake else { return false }
+        end(sessionID: id, at: session.endUnix)
+        return phase == .processing
     }
 
     /// Both automatic and manual End Sleep use this idempotent transition.

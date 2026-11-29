@@ -103,3 +103,47 @@ def decode_data_range_response(body: bytes) -> Optional[DataRangeResponse]:
         current_read_unix=_parse_unix(read_s),
         newest_unix=_parse_unix(newest_s),
     )
+
+
+class DataRangeCrcGate:
+    """Manages CRC validation tolerance for GET_DATA_RANGE command responses.
+
+    Derived from Sixteen 2.0.11 clean-room reverse engineering:
+    - "GET_DATA_RANGE reply failed its CRC %d times in a row. Standing the CRC gate down for this connection:
+       a CRC we compute wrongly must not disable the range latch outright."
+    - "GET_DATA_RANGE reply FAILED its CRC (...). Not latching the strap's banked span from a frame we cannot verify:
+       a partial span would narrow the ingest gate and could make a live strap read as caught up."
+    """
+
+    def __init__(self, max_consecutive_failures: int = 3) -> None:
+        self.max_consecutive_failures = max_consecutive_failures
+        self.consecutive_failures = 0
+        self.is_stood_down = False
+
+    def validate(self, body: bytes, expected_crc: int) -> tuple[bool, bool]:
+        """Validate body against expected CRC32.
+
+        Returns (is_valid, is_stood_down):
+        - If CRC matches: resets failure counter, returns (True, False).
+        - If CRC fails: increments failure count. If failure count >= max_consecutive_failures,
+          stands down the gate to prevent framing mismatches from permanently wedging the latch: returns (True, True).
+        - If CRC fails and gate is not stood down: returns (False, False).
+        """
+        import zlib
+
+        computed = zlib.crc32(body) & 0xFFFFFFFF
+        if computed == expected_crc:
+            self.consecutive_failures = 0
+            self.is_stood_down = False
+            return True, False
+
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= self.max_consecutive_failures:
+            self.is_stood_down = True
+            return True, True
+        return False, False
+
+    def reset(self) -> None:
+        self.consecutive_failures = 0
+        self.is_stood_down = False
+

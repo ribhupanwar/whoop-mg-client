@@ -73,6 +73,29 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
         return (active + laptop + Array(settled.dropFirst(900)), awakeStart, start)
     }
 
+    func testObservedSettlingTrimsQuietAwakeLeadBeforeDelayedFirmwareSleep() throws {
+        let (sleep, onset) = capture(startHour: 23, startMinute: 40, totalMinutes: 160,
+                                     sleepStateDelay: 27 * 60)
+        let awakeStart = onset - 25 * 60
+        let active = (0..<600).map {
+            row(awakeStart - 600 + $0, seconds: $0, sleeping: false, sleepState: 0)
+        }
+        let quietAwake = (0..<(25 * 60)).map {
+            row(awakeStart + $0, seconds: $0 + 600, sleeping: true, sleepState: 0,
+                heartRate: 66, dynamicAccelG: $0.isMultiple(of: 5) ? 0.025 : 0.008)
+        }
+        let settled = sleep.dropFirst(900).map {
+            row($0.unix, seconds: $0.unix - awakeStart + 600, sleeping: true,
+                sleepState: $0.sleepState, heartRate: $0.sleepState == 1 ? 57 : 59, dynamicAccelG: 0.008)
+        }
+        let partial = active + quietAwake + Array(settled.prefix(40 * 60))
+        XCTAssertTrue(SleepDetect.detect(partial).isEmpty,
+                      "A partly downloaded night cannot borrow duration from its rejected awake lead")
+        let night = try XCTUnwrap(SleepDetect.detect(active + quietAwake + settled).first)
+        XCTAssertEqual(night.startUnix, onset)
+        XCTAssertEqual(night.endUnix, onset + 160 * 60 - 1)
+    }
+
     func testMotionlessLaptopUseBeforeSleepDoesNotSetOvernightOnset() throws {
         let (rows, _, start) = laptopThenSleep(totalMinutes: 130, sleepStateDelay: 14 * 60)
         let night = try XCTUnwrap(SleepDetect.detect(rows).first)
