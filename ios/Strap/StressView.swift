@@ -14,6 +14,8 @@ struct StressView: View {
                 seriesPanel
                 totalDayPanel
                 outsideWorkoutsPanel
+                nocturnalStressPanel
+                stressEngineV2Panel
             }
         }
         .navigationTitle("STRESS MONITOR")
@@ -68,6 +70,26 @@ struct StressView: View {
 
     private var stressIndex: Double? { store.band.stress.index ?? lastMeasured?.index }
 
+    /// Stress Engine V2 live/fresh minute, if within the freshness gate.
+    private var stressEngineV2Live: StressEngineV2.StressMinute? {
+        store.band.stressEngineV2?.live
+    }
+
+    /// Nocturnal (in-bed) stress split from Stress Engine V2.
+    private var nocturnalStressSplit: StressEngineV2.StressSplitV2? {
+        store.band.stressEngineV2?.sleepSplit
+    }
+
+    /// Awake stress split from Stress Engine V2.
+    private var stressEngineV2AwakeSplit: StressEngineV2.StressSplitV2? {
+        store.band.stressEngineV2?.awakeSplit
+    }
+
+    /// Outside-workout stress split from Stress Engine V2.
+    private var stressEngineV2OutsideWorkoutSplit: StressEngineV2.StressSplitV2? {
+        store.band.stressEngineV2?.outsideWorkoutSplit
+    }
+
     private var gaugeValue: String {
         guard let index = stressIndex else { return "—" }
         return String(format: "%.1f", index)
@@ -78,8 +100,9 @@ struct StressView: View {
             let time = Date(timeIntervalSince1970: Double(point.unix)).formatted(date: .omitted, time: .shortened)
             return "Stale · last measured at \(time). Waiting for a new qualifying R-R window."
         }
-        if let reason = store.band.stress.reason { return reason }
-        if let diagnostics = store.band.stress.diagnostics,
+        let effective = stressV2?.legacyStressResult() ?? store.band.stress
+        if let reason = effective.reason { return reason }
+        if let diagnostics = effective.diagnostics,
            let deviation = diagnostics.unclampedScore, deviation <= 0 {
             return "Low estimate: HRV at or above your awake baseline"
         }
@@ -187,6 +210,84 @@ struct StressView: View {
         }
     }
 
+    /// Nocturnal (in-bed) stress panel from Stress Engine V2.
+    private var nocturnalStressPanel: some View {
+        Panel {
+            SectionTitle("Nocturnal stress (in bed)")
+            if demo {
+                SplitBar(segments: [
+                    SplitBar.Segment(fraction: 0.50, color: .appGood),
+                    SplitBar.Segment(fraction: 0.30, color: .appAccent),
+                    SplitBar.Segment(fraction: 0.20, color: .appWarn)
+                ])
+                .padding(.bottom, 10)
+                HStack(spacing: 8) {
+                    splitValue("6:42", label: "low")
+                    splitValue("2:15", label: "medium")
+                    splitValue("1:03", label: "high")
+                }
+            } else if let split = nocturnalStressSplit, split.lowPct != nil {
+                SplitBar(segments: segmentsV2(for: split))
+                    .padding(.bottom, 10)
+                HStack(spacing: 8) {
+                    splitValue(durationTextV2(split.lowPct, in: split), label: "low")
+                    splitValue(durationTextV2(split.mediumPct, in: split), label: "medium")
+                    splitValue(durationTextV2(split.highPct, in: split), label: "high")
+                }
+                Hint("In-bed stress scored by Stress Engine V2; sleep windows excluded from the awake split.")
+            } else {
+                EmptyState(
+                    title: "No nocturnal stress yet",
+                    detail: "Needs Stress Engine V2 calibration plus in-bed R-R windows."
+                )
+            }
+        }
+    }
+
+    /// Stress Engine V2 panel: live/last-measured value and awake distribution.
+    private var stressEngineV2Panel: some View {
+        Panel {
+            SectionTitle("Stress Engine V2")
+            if let live = stressEngineV2Live {
+                HStack(spacing: 8) {
+                    Text("Live")
+                        .font(StrapTypography.body(10, weight: .medium))
+                        .foregroundStyle(Color.appMuted)
+                    Text(String(format: "%.1f", live.index))
+                        .font(StrapTypography.metric(20, weight: .bold))
+                        .foregroundStyle(Color.appFG)
+                    Text(live.confidence.rawValue.capitalized)
+                        .font(StrapTypography.body(9, weight: .medium))
+                        .foregroundStyle(Color.appMuted)
+                    Spacer()
+                }
+                .padding(.bottom, 6)
+            }
+            if let lastMeasured = store.band.stressEngineV2?.lastMeasured, stressEngineV2Live == nil {
+                let time = Date(timeIntervalSince1970: Double(lastMeasured.unix)).formatted(date: .omitted, time: .shortened)
+                HStack(spacing: 8) {
+                    Text("Last measured · \(time)")
+                        .font(StrapTypography.body(10, weight: .medium))
+                        .foregroundStyle(Color.appMuted)
+                    Text(String(format: "%.1f", lastMeasured.index))
+                        .font(StrapTypography.metric(20, weight: .bold))
+                        .foregroundStyle(Color.appFG)
+                    Spacer()
+                }
+                .padding(.bottom, 6)
+            }
+            if let awake = stressEngineV2AwakeSplit, awake.lowPct != nil {
+                HStack(spacing: 8) {
+                    Text("Awake: \(String(format: "%.0f%%", awake.lowPct ?? 0)) low · \(String(format: "%.0f%%", awake.mediumPct ?? 0)) med · \(String(format: "%.0f%%", awake.highPct ?? 0)) high")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                    Spacer()
+                }
+            }
+            Hint("Hybrid HRV + HR estimator with confidence tiers and EMA smoothing. Runs alongside the protected StressWindows path.")
+        }
+    }
+
     private var awakeStress: StressSplit? {
         guard let split = store.band.summary?.awakeStress, split.lowPct != nil else { return nil }
         return split
@@ -207,9 +308,24 @@ struct StressView: View {
         ]
     }
 
+    private func segmentsV2(for split: StressEngineV2.StressSplitV2) -> [SplitBar.Segment] {
+        [
+            SplitBar.Segment(fraction: (split.lowPct ?? 0) / 100.0, color: .appAccent),
+            SplitBar.Segment(fraction: (split.mediumPct ?? 0) / 100.0, color: .appGood),
+            SplitBar.Segment(fraction: (split.highPct ?? 0) / 100.0, color: .appWarn)
+        ]
+    }
+
     private func durationText(_ pct: Double?, in split: StressSplit) -> String {
         guard let pct, let seconds = StressWindows.scoredSeconds(split) else { return "—" }
         let hours = seconds * pct / 100.0 / 3600.0
+        return CoachFormat.duration(hours)
+    }
+
+    private func durationTextV2(_ pct: Double?, in split: StressEngineV2.StressSplitV2) -> String {
+        guard let pct else { return "—" }
+        let measured = Double(split.measuredDurationSeconds) + Double(split.estimatedDurationSeconds)
+        let hours = measured * pct / 100.0 / 3600.0
         return CoachFormat.duration(hours)
     }
 
