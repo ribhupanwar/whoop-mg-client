@@ -1,5 +1,4 @@
 import XCTest
-@testable import StrapWatchExtension
 
 final class WatchWorkoutManagerTests: XCTestCase {
     var manager: WatchWorkoutManager!

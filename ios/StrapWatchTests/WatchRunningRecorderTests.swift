@@ -1,5 +1,4 @@
 import XCTest
-@testable import StrapWatchExtension
 
 final class WatchRunningRecorderTests: XCTestCase {
     private var recorder: WatchRunningRecorder!

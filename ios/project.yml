@@ -194,14 +194,18 @@ targets:
     type: bundle.unit-test
     platform: watchOS
     sources:
-      - StrapWatchTests
+      - path: Shared/WatchShared
+      - path: StrapWatchExtension
+        excludes:
+          - StrapWatchExtension.swift
+      - path: StrapWatchTests
     dependencies:
-      - target: StrapWatchExtension
+      - package: ZIPFoundation
+      - sdk: libsqlite3.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch.tests
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StrapWatch.app/PlugIns/StrapWatchExtension.appex/StrapWatchExtension"
-        BUNDLE_LOADER: "$(TEST_HOST)"
+        GENERATE_INFOPLIST_FILE: "YES"
 
 schemes:
   Strap:
