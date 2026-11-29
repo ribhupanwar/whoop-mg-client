@@ -1042,7 +1042,7 @@ final class BandLink: NSObject, ObservableObject {
             // protected StressWindows path. Sleep windows excluded from awake
             // split; workout windows excluded from outside-workout split.
             let workoutWindows = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
-            cachedStressEngineV2Result = StressEngineV2.build(
+            self.cachedStressEngineV2Result = StressEngineV2.build(
                 samples: samples,
                 sleepWindows: sleepWindows,
                 workoutWindows: workoutWindows
