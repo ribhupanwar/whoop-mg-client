@@ -5,6 +5,15 @@ struct WatchFix: Codable, Equatable {
     let longitude: Double
     let date: Date
     let accuracy: Double
+    var elevationMeters: Double?
+
+    init(latitude: Double, longitude: Double, date: Date, accuracy: Double, elevationMeters: Double? = nil) {
+        self.latitude = latitude
+        self.longitude = longitude
+        self.date = date
+        self.accuracy = accuracy
+        self.elevationMeters = elevationMeters
+    }
 
     var validCoordinate: Bool {
         (-90...90).contains(latitude) && (-180...180).contains(longitude)
@@ -16,6 +25,18 @@ struct WatchFix: Codable, Equatable {
             + cos(latitude * radians) * cos(other.latitude * radians)
             * pow(sin((other.longitude - longitude) * radians / 2), 2)
         return 12_742_000 * asin(sqrt(min(1, max(0, a))))
+    }
+
+    /// Initial compass bearing in degrees [0, 360) from self to `other`.
+    func bearingDegrees(to other: Self) -> Double {
+        let rad = Double.pi / 180
+        let lat1 = latitude * rad
+        let lat2 = other.latitude * rad
+        let dLon = (other.longitude - longitude) * rad
+        let y = sin(dLon) * cos(lat2)
+        let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        let deg = atan2(y, x) * 180 / Double.pi
+        return (deg + 360).truncatingRemainder(dividingBy: 360)
     }
 }
 
@@ -34,6 +55,8 @@ struct WatchRun: Codable, Identifiable {
     var currentPace: Double?
     var heartRate: Double?
     var calories: Double?
+    var cadenceSpm: Double?
+    var qualifiedStrain: Double?
     var healthSaved: Bool = false
 
     init(at date: Date, id: UUID = UUID()) {
