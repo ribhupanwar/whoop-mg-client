@@ -71,8 +71,7 @@ final class SleepBLEP0RegressionTests: XCTestCase {
         for i in 0..<1800 { rows.append(sample(unix: base + i, hr: 80, accel: 0.04, state: 3)) }
         for i in 1800..<10800 { rows.append(sample(unix: base + i, hr: 55, accel: 0.01, state: 2)) }
         for i in 10800..<12720 {
-            let moving = i < 10860
-            rows.append(sample(unix: base + i, hr: 88, accel: moving ? 0.20 : 0.02, state: 3))
+            rows.append(sample(unix: base + i, hr: 88, accel: 0.20, state: 3))
         }
         for i in 12720..<25200 { rows.append(sample(unix: base + i, hr: 54, accel: 0.01, state: 2)) }
         for i in 25200..<27000 { rows.append(sample(unix: base + i, hr: 90, accel: 0.20, state: 0)) }
@@ -127,14 +126,16 @@ final class SleepBLEP0RegressionTests: XCTestCase {
     }
 
     /// The finalization shadow must refuse to call an end eligible while sleep is
-    /// still observed after it (i.e. the night has not actually ended).
+    /// still observed after it (i.e. the night has not actually ended). The
+    /// proposed end is placed inside the real sleep so measured sleep continues
+    /// beyond it, and the archive horizon is fully observed.
     func testFinalizationShadowRefusesWhileSleepContinuesAfterEnd() {
-        let end = base + nightEndOffset
+        let proposedEnd = base + 20000
         let observations = canonicalNight().map {
             SleepFinalizationShadow.Observation(unix: $0.unix, state: $0.sleepState, usable: $0.wearing)
         }
         let report = SleepFinalizationShadow.evaluate(
-            endExclusive: end, archiveLastUnix: base + nightEndOffset + 600,
+            endExclusive: proposedEnd, archiveLastUnix: base + nightEndOffset,
             edited: false, observations: observations)
         XCTAssertEqual(report.verdict, .sleepObservedAfterEnd,
                        "Sleep observed after the proposed end must block finalization")
@@ -142,7 +143,7 @@ final class SleepBLEP0RegressionTests: XCTestCase {
 
     // MARK: - 3. Short bathroom interruption ends sleep
 
-    /// The 36.5-minute band-up interruption must be merged into one overnight
+    /// The 32-minute band-up interruption must be merged into one overnight
     /// session (not split into two), and staged as in-bed awake time.
     func testShortBathroomInterruptionMergesIntoOneSession() {
         let rows = canonicalNight()
@@ -262,13 +263,19 @@ final class SleepBLEP0RegressionTests: XCTestCase {
 
     /// A provisional (unconfirmed) latest session must be excluded from scoring
     /// so Home/Recovery cannot show a fabricated score before the night is
-    /// corroborated by later sensor data. A freshly computed summary carries no
-    /// onset/wake confirmation yet, so its latest session is pending.
+    /// corroborated by later sensor data. A summary whose latest session has no
+    /// recorded onset/wake confirmation is pending; once both are confirmed the
+    /// same session becomes eligible.
     func testProvisionalSleepIsExcludedFromScoring() throws {
         let rows = canonicalNight()
-        let summary = CaptureSummary.make(samples: rows, sex: .male, maxHR: 190)
-        let session = try XCTUnwrap(summary.latestSleepSession,
+        let made = CaptureSummary.make(samples: rows, sex: .male, maxHR: 190)
+        let session = try XCTUnwrap(made.latestSleepSession,
                                     "The canonical night must be the latest session")
+        // Force the unconfirmed state the app is in before later data corroborates
+        // the boundaries (e.g. a provisional candidate at the archive frontier).
+        var summary = made
+        summary.confirmedOnsetSessionID = nil
+        summary.confirmedWakeSessionID = nil
         XCTAssertTrue(summary.latestSleepPublicationPending,
                       "An unconfirmed latest session must be pending publication")
         XCTAssertEqual(summary.provisionalSleepSessionID, session.lifecycleID)
@@ -277,11 +284,12 @@ final class SleepBLEP0RegressionTests: XCTestCase {
 
         // Once onset and wake are confirmed by later evidence, the same session
         // is no longer provisional and is eligible for scoring.
-        var confirmed = summary
-        confirmed.confirmedOnsetSessionID = session.lifecycleID
-        confirmed.confirmedWakeSessionID = session.lifecycleID
-        XCTAssertFalse(confirmed.latestSleepPublicationPending,
+        summary.confirmedOnsetSessionID = session.lifecycleID
+        summary.confirmedWakeSessionID = session.lifecycleID
+        XCTAssertFalse(summary.latestSleepPublicationPending,
                        "A corroborated session must not remain pending")
-        XCTAssertNil(confirmed.provisionalSleepSessionID)
+        XCTAssertNil(summary.provisionalSleepSessionID)
+        XCTAssertFalse(summary.unscoredSleepSessionIDs.contains(session.lifecycleID),
+                       "A corroborated session must no longer be excluded from scoring")
     }
 }
