@@ -321,6 +321,20 @@ var icon: String {
     var usesSets: Bool { 
         self == .lift || self == .strengthTraining || self == .weightlifting || self == .powerlifting || self == .calisthenics
     }
+
+    var supportsGPS: Bool {
+        switch self {
+        case .run, .outdoorRun, .trailRun, .intervalRun,
+             .walk, .hiking, .cycling, .mountainBiking,
+             .crossCountrySkiing, .skiing, .snowboarding,
+             .rowing, .sailing, .kayaking, .canoeing,
+             .golf, .horsebackRiding, .mountaineering,
+             .obstacleCourseRacing, .parkour:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// Presentation mapping based on WHOOP's public legacy sport table. The
@@ -487,21 +501,6 @@ enum ActivityIconRegistry {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
-
-    var supportsGPS: Bool {
-        switch self {
-        case .run, .outdoorRun, .trailRun, .intervalRun,
-             .walk, .hiking, .cycling, .mountainBiking,
-             .crossCountrySkiing, .skiing, .snowboarding,
-             .rowing, .sailing, .kayaking, .canoeing,
-             .golf, .horsebackRiding, .mountaineering,
-             .obstacleCourseRacing, .parkour:
-            return true
-        default:
-            return false
-        }
-    }
-
 }
 
 
