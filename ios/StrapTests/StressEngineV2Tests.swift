@@ -37,7 +37,7 @@ final class StressEngineV2Tests: XCTestCase {
     /// N consecutive days of quiet-awake data, starting at midnight UTC.
     /// Each day has `quietMinutesPerDay` minutes with valid RR and HR.
     private func quietAwakeDays(
-        dayCount: Int, quietMinutesPerDay: Int = 60, startUnix: Int = 1_700_000_000,
+        dayCount: Int, quietMinutesPerDay: Int = 60, startUnix: Int = 1_700_049_600,
         rrMS: Int = 1000, hr: Int = 60, motion: Double = 0.01
     ) -> [V18Sample] {
         var samples: [V18Sample] = []
