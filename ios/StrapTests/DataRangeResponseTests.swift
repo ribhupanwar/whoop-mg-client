@@ -77,4 +77,44 @@ final class DataRangeResponseTests: XCTestCase {
         XCTAssertNil(res.newestUnix)
         XCTAssertTrue(res.isEmpty)
     }
+
+    func testCrcGateMatchingValid() {
+        var gate = DataRangeCrcGate(maxConsecutiveFailures: 3)
+        let body: [UInt8] = Array(repeating: 0x41, count: 65)
+        // Known CRC32 of 65 'A's
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in body {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                let mask = (crc & 1) != 0 ? 0xEDB88320 : 0
+                crc = (crc >> 1) ^ UInt32(mask)
+            }
+        }
+        let expected = ~crc
+
+        let result = gate.validate(body: body, expectedCrc: expected)
+        XCTAssertTrue(result.isValid)
+        XCTAssertFalse(result.isStoodDown)
+        XCTAssertEqual(gate.consecutiveFailures, 0)
+    }
+
+    func testCrcGateStandsDownAfterThreeFailures() {
+        var gate = DataRangeCrcGate(maxConsecutiveFailures: 3)
+        let body: [UInt8] = Array(repeating: 0x41, count: 65)
+        let wrongCrc: UInt32 = 0x12345678
+
+        let r1 = gate.validate(body: body, expectedCrc: wrongCrc)
+        XCTAssertFalse(r1.isValid)
+        XCTAssertFalse(r1.isStoodDown)
+
+        let r2 = gate.validate(body: body, expectedCrc: wrongCrc)
+        XCTAssertFalse(r2.isValid)
+        XCTAssertFalse(r2.isStoodDown)
+
+        // Third consecutive failure stands down gate
+        let r3 = gate.validate(body: body, expectedCrc: wrongCrc)
+        XCTAssertTrue(r3.isValid)
+        XCTAssertTrue(r3.isStoodDown)
+        XCTAssertTrue(gate.isStoodDown)
+    }
 }
