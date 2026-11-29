@@ -2,21 +2,10 @@ import Foundation
 
 // MARK: - Settings
 
-enum Sex: String, Codable, CaseIterable, Identifiable {
-    case female
-    case male
-    case unspecified
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .female: return "Female"
-        case .male: return "Male"
-        case .unspecified: return "Not set"
-        }
-    }
-}
+// Sex is the canonical shared enum declared in Shared/ActivityKind.swift
+// (cases male, female, unspecified; Identifiable with a label). It is NOT
+// redeclared here to avoid an invalid redeclaration when the Strap target
+// compiles both Shared and Strap sources.
 
 /// One customisable row of the shared Home/Dashboard stack. Raw values are the
 /// persisted keys: renaming a case without keeping its string silently resets

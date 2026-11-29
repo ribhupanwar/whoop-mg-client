@@ -1,8 +1,7 @@
 import Foundation
 
-enum Sex: String, Codable, Equatable, CaseIterable {
-    case male, female, other
-}
+// Sex is the canonical shared enum declared in Shared/ActivityKind.swift
+// (cases male, female, unspecified). It is NOT redeclared here.
 
 struct WatchCalories {
     static func bmrKcalPerDay(weightKg: Double, heightCm: Double, age: Double, sex: Sex) -> Double? {
@@ -12,7 +11,7 @@ struct WatchCalories {
             return 10 * weightKg + 6.25 * heightCm - 5 * age + 5
         case .female:
             return 10 * weightKg + 6.25 * heightCm - 5 * age - 161
-        case .other:
+        case .unspecified:
             return (10 * weightKg + 6.25 * heightCm - 5 * age + 5 + 10 * weightKg + 6.25 * heightCm - 5 * age - 161) / 2
         }
     }
