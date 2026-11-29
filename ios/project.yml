@@ -178,6 +178,72 @@ targets:
         TEST_TARGET_NAME: Strap
         GENERATE_INFOPLIST_FILE: "YES"
 
+  StrapWatch:
+    type: application
+    platform: watchOS
+    dependencies:
+      - target: StrapWatchExtension
+        embed: true
+    sources:
+      - path: Shared
+      - path: StrapWatch
+    info:
+      path: StrapWatch/Info.plist
+      properties:
+        CFBundleDisplayName: Strap
+        NSSupportsLiveActivities: false
+        StrapBuildRevision: "$(STRAP_BUILD_REVISION)"
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        NSHealthShareUsageDescription: "Strap can read Apple Health activity, heart rate, sleep and fitness data to compare with band measurements."
+        NSHealthUpdateUsageDescription: "Optional: saves measured workouts to Apple Health."
+        WKWatchOnly: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch
+        CODE_SIGN_ENTITLEMENTS: StrapWatch/StrapWatch.entitlements
+        ENABLE_PREVIEWS: "YES"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  StrapWatchExtension:
+    type: app-extension
+    platform: watchOS
+    sources:
+      - path: Shared
+      - path: StrapWatchExtension
+    dependencies:
+      - package: ZIPFoundation
+      - sdk: libsqlite3.tbd
+    info:
+      path: StrapWatchExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Strap
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.watchkit
+        WKWatchOnly: true
+        NSHealthShareUsageDescription: "Strap can read Apple Health activity, heart rate, sleep and fitness data to compare with band measurements."
+        NSHealthUpdateUsageDescription: "Optional: saves measured workouts to Apple Health."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch.extension
+        CODE_SIGN_ENTITLEMENTS: StrapWatchExtension/StrapWatchExtension.entitlements
+        GENERATE_INFOPLIST_FILE: "NO"
+        SKIP_INSTALL: "YES"
+
+  StrapWatchTests:
+    type: bundle.unit-test
+    platform: watchOS
+    sources:
+      - StrapWatchTests
+    dependencies:
+      - target: StrapWatchExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watch.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StrapWatch.app/PlugIns/StrapWatchExtension.appex/StrapWatchExtension"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
 schemes:
   StrapWatch:
     build:
@@ -201,6 +267,26 @@ schemes:
       targets:
         - StrapTests
         - StrapUITests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  StrapWatch:
+    build:
+      targets:
+        StrapWatch: all
+        StrapWatchExtension: all
+        StrapWatchTests: [test]
+    run:
+      config: Debug
+      watchMode: true
+    test:
+      config: Debug
+      targets:
+        - StrapWatchTests
     profile:
       config: Release
     analyze:
