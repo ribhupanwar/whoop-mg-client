@@ -970,6 +970,7 @@ enum SleepDetect {
             let combinedSpan = combinedEnd - current.startUnix + 1
 
             let isNocturnal = isNocturnalPeriod(current) && isNocturnalPeriod(next)
+            let gapSamples = samples.filter { current.endUnix < $0.unix && $0.unix < next.startUnix }
 
             // Telemetry discontinuity protection: an unobserved gap > 15 minutes splits the night
             if gap > 15 * 60 && gapSamples.isEmpty {
