@@ -114,7 +114,7 @@ final class StressEngineV2Tests: XCTestCase {
         // 3 days of data with HR but no RR intervals.
         var samples: [V18Sample] = []
         let daySeconds = 86_400
-        let start = 1_700_000_000
+        let start = 1_700_049_600
         for day in 0..<3 {
             let dayStart = start + day * daySeconds
             for minute in 0..<60 {
@@ -157,7 +157,7 @@ final class StressEngineV2Tests: XCTestCase {
     func testHighMotionDisqualifiesHRVScoring() {
         var samples: [V18Sample] = []
         let daySeconds = 86_400
-        let start = 1_700_000_000
+        let start = 1_700_049_600
         for day in 0..<3 {
             let dayStart = start + day * daySeconds
             for minute in 0..<60 {
@@ -204,7 +204,7 @@ final class StressEngineV2Tests: XCTestCase {
         // 3 days of data with a gap in the middle.
         var samples: [V18Sample] = []
         let daySeconds = 86_400
-        let start = 1_700_000_000
+        let start = 1_700_049_600
         // Day 1: quiet
         samples.append(contentsOf: quietAwakeDays(dayCount: 1, quietMinutesPerDay: 60, startUnix: start))
         // Gap: skip day 2
