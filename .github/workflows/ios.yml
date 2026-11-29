@@ -306,3 +306,82 @@ jobs:
           path: ${{ runner.temp }}/TestResults.xcresult
           if-no-files-found: ignore
           retention-days: 14
+
+  build-test-watchos:
+    # watchOS 11 requires Xcode 26+ (same runner).
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26 for watchOS 11
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.0'
+
+      - name: Verify Swift SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk watchsimulator --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build for watchOS Simulator
+        run: |
+          set -uo pipefail
+          xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch \
+            -destination "generic/platform=watchOS Simulator" \
+            -configuration Debug -derivedDataPath build \
+            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee watch-build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Unit tests on watchOS Simulator
+        run: |
+          set -uo pipefail
+          UDID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(v["udid"] for k in sorted(d, reverse=True) for v in d[k] if v.get("isAvailable") and v["name"].startswith("Apple Watch")))')
+          echo "Using watch simulator $UDID"
+          xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch \
+            -destination "platform=watchOS Simulator,id=$UDID" \
+            -configuration Debug -derivedDataPath build \
+            -resultBundlePath "$RUNNER_TEMP/WatchTestResults.xcresult" \
+            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee watch-test.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Summarize compiler errors
+        if: failure()
+        run: |
+          for log in watch-build.log watch-test.log; do
+            if [ -f "$log" ]; then
+              grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" "$log" | head -30 | while IFS= read -r line; do
+                echo "::error::$line"
+              done || true
+            fi
+          done
+
+      - name: Upload watchOS build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watchos-build-logs
+          path: |
+            watch-build.log
+            watch-test.log
+          if-no-files-found: ignore
+
+      - name: Upload watchOS test results bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watchos-test-results
+          path: ${{ runner.temp }}/WatchTestResults.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
