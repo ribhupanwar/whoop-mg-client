@@ -3088,7 +3088,17 @@ final class BandLink: NSObject, ObservableObject {
                     lastDataRangeResponse = response
                     BLEDiagnosticLog.shared.log("getDataRange decoded: write=\(response.writePage) trim=\(response.trimPage) behind=\(response.pagesBehind) newest=\(response.newestUnix ?? 0)")
                     if let newest = response.newestUnix {
-                        strapReportedNewestUnix = newest
+                        // Ignore a future-dated / implausible band clock instead of
+                        // trusting its range. A future strap newest would otherwise
+                        // make StuckStrapDetector report a false "stuck strap" and
+                        // re-initiate the historical drain repeatedly.
+                        if let accepted = HistoryFrontierClock.acceptedStrapNewest(
+                            reported: newest, reference: Date().timeIntervalSince1970) {
+                            strapReportedNewestUnix = accepted
+                        } else {
+                            strapReportedNewestUnix = nil
+                            BLEDiagnosticLog.shared.log("getDataRange ignored future/implausible strap clock newest=\(newest)")
+                        }
                     }
                 }
             } else if cmdResult.commandOpcode == BandCommand.rebootStrap.rawValue {
