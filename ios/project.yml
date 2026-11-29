@@ -222,6 +222,15 @@ targets:
           - "CapturedStepsActivityAttributes.swift"
           - "WorkoutActivityAttributes.swift"
       - path: StrapWatchExtension
+        excludes:
+          # Deprecated CLLocationManager-based implementation, retained in the
+          # repo for reference but not wired into the app entry point. These
+          # files duplicate types (WatchRoutePoint, WatchCrashState,
+          # WatchRaceGhost) that the retained WatchRunCore/WatchRunningRecorder
+          # path owns, so they must not compile.
+          - "WatchWorkoutManager.swift"
+          - "WatchLiveWorkoutView.swift"
+          - "WatchPrestartView.swift"
     dependencies:
       - package: ZIPFoundation
       - sdk: libsqlite3.tbd
@@ -246,6 +255,10 @@ targets:
     platform: watchOS
     sources:
       - StrapWatchTests
+        excludes:
+          # Tests the deprecated WatchWorkoutManager, which is excluded from
+          # the extension target above.
+          - "WatchWorkoutTests.swift"
     dependencies:
       - target: StrapWatchExtension
     settings:
