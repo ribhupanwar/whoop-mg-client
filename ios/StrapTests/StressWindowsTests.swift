@@ -267,4 +267,17 @@ final class StressWindowsTests: XCTestCase {
         XCTAssertEqual(split.windows, 0)
         XCTAssertTrue(StressWindows.series(samples: overCounted, baseline: baseline(mean: 4.605)).isEmpty)
     }
+
+    func testExperimentalSleepStressRequiresObservedCoverage() throws {
+        let rows = window(0)
+        let period = SleepPeriod(startUnix: 0, endUnix: 299, quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let ln = try XCTUnwrap(Hrv.fromSamples(rows, rrRange: 300...2000).lnRMSSD)
+        let low = baseline(mean: ln)
+        let high = baseline(mean: ln + 1.5)
+        XCTAssertEqual(SleepReport.experimentalHighSleepStress(samples: rows, period: period, baseline: low), 0)
+        XCTAssertEqual(SleepReport.experimentalHighSleepStress(samples: rows, period: period, baseline: high), 100)
+        XCTAssertNil(SleepReport.experimentalHighSleepStress(samples: Array(rows.prefix(200)), period: period, baseline: low))
+        XCTAssertNil(SleepReport.experimentalHighSleepStress(samples: rows + Array(rows.prefix(30)), period: period, baseline: nil))
+        XCTAssertEqual(SleepReport.experimentalHighSleepStress(samples: rows + rows, period: period, baseline: high), 100)
+    }
 }
