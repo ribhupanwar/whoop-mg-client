@@ -254,7 +254,7 @@ targets:
     type: bundle.unit-test
     platform: watchOS
     sources:
-      - StrapWatchTests
+      - path: StrapWatchTests
         excludes:
           # Tests the deprecated WatchWorkoutManager, which is excluded from
           # the extension target above.
