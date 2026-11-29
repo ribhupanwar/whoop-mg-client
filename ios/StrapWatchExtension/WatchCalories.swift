@@ -40,15 +40,20 @@ final class WatchCalorieShadowCapture {
         let restingHR: Double
         let maxHR: Double
     }
-    
-    private var samples: [(hr: Int, at: Date)] = []
+
+    struct Sample: Codable, Equatable {
+        let hr: Int
+        let at: Date
+    }
+
+    private var samples: [Sample] = []
     private var anchors: Anchors?
     private var interrupted = false
-    
+
     func append(hr: Int, at: Date, anchors: Anchors?) {
         guard !interrupted else { return }
         self.anchors = anchors
-        samples.append((hr, at))
+        samples.append(Sample(hr: hr, at: at))
     }
     
     func interrupt() {
@@ -68,7 +73,7 @@ final class WatchCalorieShadowCapture {
 struct WatchCalorieShadowEvidence: Codable, Equatable {
     let workoutID: UUID
     let anchors: WatchCalorieShadowCapture.Anchors?
-    let samples: [(hr: Int, at: Date)]
+    let samples: [WatchCalorieShadowCapture.Sample]
 }
 
 extension WatchCalorieShadowCapture {
