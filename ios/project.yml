@@ -241,13 +241,33 @@ schemes:
       targets:
         StrapWatch: all
         StrapWatchTests: [test]
-        StrapWatchExtension: [test]
-        StrapWatchExperimentalTests: [test]
+    run:
+      config: Debug
+      watchMode: true
     test:
       config: Debug
       targets:
         - StrapWatchTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+  StrapWatchExperimental:
+    build:
+      targets:
+        StrapWatchExtension: all
+        StrapWatchExperimentalTests: [test]
+    run:
+      config: Debug
+      watchMode: true
+    test:
+      config: Debug
+      targets:
         - StrapWatchExperimentalTests
+
   Strap:
     build:
       targets:

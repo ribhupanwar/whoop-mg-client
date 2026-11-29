@@ -110,12 +110,17 @@ enum StressEngineV2 {
 
     /// Personal quiet-awake heart-rate reference and HRV normalization.
     struct QuietAwakeReference: Codable, Equatable {
+        struct DateRange: Codable, Equatable {
+            let start: Int
+            let end: Int
+        }
+
         let hrMean: Double           // personal quiet-awake HR (bpm)
         let hrMAD: Double            // median absolute deviation of quiet-awake HR
         let lnRMSSDMedian: Double    // median lnRMSSD across calibration days
         let lnRMSSDMAD: Double       // MAD of lnRMSSD
         let calibrationDays: Int     // number of days used
-        let dateRange: (start: Int, end: Int) // unix bounds of calibration window
+        let dateRange: DateRange     // unix bounds of calibration window
     }
 
     /// Calibration state persisted across syncs.
@@ -415,7 +420,7 @@ enum StressEngineV2 {
             lnRMSSDMedian: lnRMSSDMedian,
             lnRMSSDMAD: lnRMSSDMAD,
             calibrationDays: sortedDays.count,
-            dateRange: (start: start, end: end)
+            dateRange: QuietAwakeReference.DateRange(start: start, end: end)
         )
     }
 
