@@ -186,6 +186,11 @@ targets:
         embed: true
     sources:
       - path: Shared
+        excludes:
+          # ActivityKit Live Activity attributes are iOS-only; watchOS has no
+          # ActivityKit module, so these shared files must not compile here.
+          - "CapturedStepsActivityAttributes.swift"
+          - "WorkoutActivityAttributes.swift"
       - path: StrapWatch
     info:
       path: StrapWatch/Info.plist
@@ -211,6 +216,11 @@ targets:
     platform: watchOS
     sources:
       - path: Shared
+        excludes:
+          # ActivityKit Live Activity attributes are iOS-only; watchOS has no
+          # ActivityKit module, so these shared files must not compile here.
+          - "CapturedStepsActivityAttributes.swift"
+          - "WorkoutActivityAttributes.swift"
       - path: StrapWatchExtension
     dependencies:
       - package: ZIPFoundation
