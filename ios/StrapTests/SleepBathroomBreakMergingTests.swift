@@ -370,8 +370,8 @@ final class SleepBathroomBreakMergingTests: XCTestCase {
         let start2 = end1 + gapS
         let end2 = start2 + 3 * 3600
 
-        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0)
-        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0)
+        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0, wakeEvents: 0)
+        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0, wakeEvents: 0)
 
         let gapSamples = (end1..<start2).map {
             makeV18Sample(unix: $0, hr: 65, accel: 0.04)
@@ -391,8 +391,8 @@ final class SleepBathroomBreakMergingTests: XCTestCase {
         let start2 = end1 + gapS // 07:15 UTC
         let end2 = start2 + 30 * 60 // 30 min morning doze (< 0.5x duration)
 
-        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0)
-        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0)
+        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0, wakeEvents: 0)
+        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0, wakeEvents: 0)
 
         let gapSamples = (end1..<start2).map {
             makeV18Sample(unix: $0, hr: 70, accel: 0.03)
@@ -410,8 +410,8 @@ final class SleepBathroomBreakMergingTests: XCTestCase {
         let start2 = end1 + gapS
         let end2 = start2 + 3 * 3600
 
-        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0)
-        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0)
+        let p1 = SleepPeriod(startUnix: start1, endUnix: end1, quietFraction: 0.9, meanHR: 55.0, wakeEvents: 0)
+        let p2 = SleepPeriod(startUnix: start2, endUnix: end2, quietFraction: 0.9, meanHR: 55.0, wakeEvents: 0)
 
         // Empty telemetry samples across the 20-min gap
         let merged = SleepDetect.mergeNocturnalPeriods([p1, p2], samples: [])
