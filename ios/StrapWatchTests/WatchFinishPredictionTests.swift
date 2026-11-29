@@ -1,5 +1,5 @@
 import XCTest
-@testable import WatchRunCore
+@testable import StrapWatch
 
 final class WatchFinishPredictionTests: XCTestCase {
     func testHalfMarathonProjectionUsesObservedMovingPace() {
