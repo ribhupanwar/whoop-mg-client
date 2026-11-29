@@ -34,6 +34,8 @@ targets:
         embed: true
     sources:
       - path: Shared
+        excludes:
+          - "WatchShared/**"
       - path: Strap
         excludes:
           - "Info.plist"
@@ -92,6 +94,8 @@ targets:
     platform: iOS
     sources:
       - path: Shared
+        excludes:
+          - "WatchShared/**"
       - path: StrapWorkoutWidget
     info:
       path: StrapWorkoutWidget/Info.plist
@@ -139,7 +143,7 @@ targets:
       - target: StrapWatchExtension
         embed: true
     sources:
-      - path: Shared
+      - path: Shared/WatchShared
       - path: StrapWatch
     info:
       path: StrapWatch/Info.plist
@@ -164,7 +168,7 @@ targets:
     type: app-extension
     platform: watchOS
     sources:
-      - path: Shared
+      - path: Shared/WatchShared
       - path: StrapWatchExtension
     dependencies:
       - package: ZIPFoundation
