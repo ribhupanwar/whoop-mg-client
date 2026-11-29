@@ -2,6 +2,7 @@ import struct
 import unittest
 
 from whoop.data_range import (
+    DataRangeCrcGate,
     DataRangeResponse,
     decode_data_range_response,
 )
@@ -72,6 +73,67 @@ class TestDataRangeResponse(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertIsNone(res.newest_unix)
         self.assertTrue(res.is_empty)
+
+
+class TestDataRangeCrcGate(unittest.TestCase):
+    def test_matching_crc_is_valid_and_active(self):
+        import zlib
+        body = b"A" * 65
+        expected_crc = zlib.crc32(body) & 0xFFFFFFFF
+        gate = DataRangeCrcGate(max_consecutive_failures=3)
+
+        is_valid, is_stood_down = gate.validate(body, expected_crc)
+        self.assertTrue(is_valid)
+        self.assertFalse(is_stood_down)
+        self.assertEqual(gate.consecutive_failures, 0)
+
+    def test_mismatched_crc_fails_before_threshold(self):
+        body = b"A" * 65
+        wrong_crc = 0x12345678
+        gate = DataRangeCrcGate(max_consecutive_failures=3)
+
+        # Attempt 1
+        is_valid, is_stood_down = gate.validate(body, wrong_crc)
+        self.assertFalse(is_valid)
+        self.assertFalse(is_stood_down)
+        self.assertEqual(gate.consecutive_failures, 1)
+
+        # Attempt 2
+        is_valid, is_stood_down = gate.validate(body, wrong_crc)
+        self.assertFalse(is_valid)
+        self.assertFalse(is_stood_down)
+        self.assertEqual(gate.consecutive_failures, 2)
+
+    def test_crc_gate_stands_down_after_three_consecutive_failures(self):
+        # Sixteen 2.0.11: "Standing the CRC gate down for this connection:
+        # a CRC we compute wrongly must not disable the range latch outright."
+        body = b"A" * 65
+        wrong_crc = 0x12345678
+        gate = DataRangeCrcGate(max_consecutive_failures=3)
+
+        gate.validate(body, wrong_crc) # 1
+        gate.validate(body, wrong_crc) # 2
+        is_valid, is_stood_down = gate.validate(body, wrong_crc) # 3: stands down!
+
+        self.assertTrue(is_valid)
+        self.assertTrue(is_stood_down)
+        self.assertTrue(gate.is_stood_down)
+
+    def test_matching_crc_resets_failure_count(self):
+        import zlib
+        body = b"A" * 65
+        correct_crc = zlib.crc32(body) & 0xFFFFFFFF
+        wrong_crc = 0xDEADBEEF
+        gate = DataRangeCrcGate(max_consecutive_failures=3)
+
+        gate.validate(body, wrong_crc)
+        self.assertEqual(gate.consecutive_failures, 1)
+
+        is_valid, is_stood_down = gate.validate(body, correct_crc)
+        self.assertTrue(is_valid)
+        self.assertFalse(is_stood_down)
+        self.assertEqual(gate.consecutive_failures, 0)
+
 
 
 if __name__ == "__main__":

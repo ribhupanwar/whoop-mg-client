@@ -47,6 +47,14 @@ class TestRespRateFromRR(unittest.TestCase):
         self.assertIsNone(result.breaths_per_min)
         self.assertIn("no usable RSA peak train", result.reason)
 
+    def test_short_unbroken_stretch_reports_stretch_diagnostics(self):
+        # 100 beats (100 seconds) < 150 seconds (RSA_WINDOW_S / 2.0)
+        rows = [sample(i, [1000]) for i in range(100)]
+        result = resp_rate_from_rr(rows)
+        self.assertIsNone(result.breaths_per_min)
+        self.assertIn("longest unbroken stretch 100 s, short of 150 s", result.reason)
+
+
     def test_too_few_beats_returns_a_reason(self):
         result = resp_rate_from_rr(rsa_series(0, 20, 15))
         self.assertIsNone(result.breaths_per_min)
