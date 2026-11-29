@@ -10,6 +10,13 @@ struct WatchRoute: Codable {
         let direction: Direction
     }
 
+    struct RouteProgress: Equatable {
+        let distanceAlongMeters: Double
+        let remainingMeters: Double
+        let offRouteMeters: Double
+        let nearestSegmentIndex: Int
+    }
+
     let segments: [[WatchFix]]
     var turns: [Turn]?
     var sentAt: Date?
@@ -27,27 +34,100 @@ struct WatchRoute: Codable {
         guard !segments.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
     }
 
-    init(segments: [[WatchFix]]) {
+    init(segments: [[WatchFix]], turns: [Turn]? = nil) {
         self.segments = segments
+        self.turns = turns
     }
 
     var start: WatchFix? { segments.first?.first }
 
-    func distanceFromRoute(_ fix: WatchFix) -> Double? {
-        var nearest: Double?
+    var totalDistanceMeters: Double {
+        var total = 0.0
         for segment in segments {
+            for (first, second) in zip(segment, segment.dropFirst()) {
+                total += first.distance(to: second)
+            }
+        }
+        return total
+    }
+
+    var hasElevation: Bool {
+        segments.contains { $0.contains { $0.elevationMeters?.isFinite == true } }
+    }
+
+    var elevationGainMeters: Double {
+        var gain = 0.0
+        for segment in segments {
+            for (first, second) in zip(segment, segment.dropFirst()) {
+                guard let e1 = first.elevationMeters, let e2 = second.elevationMeters,
+                      e1.isFinite, e2.isFinite else { continue }
+                let delta = e2 - e1
+                if delta > 1.5 { gain += delta }
+            }
+        }
+        return gain
+    }
+
+    func progress(along fix: WatchFix) -> RouteProgress? {
+        var bestOffRoute: Double?
+        var bestAlong = 0.0
+        var bestSegmentIndex = 0
+        var cumulative = 0.0
+        for (segIdx, segment) in segments.enumerated() {
             for (first, second) in zip(segment, segment.dropFirst()) {
                 let a = first.distance(to: fix)
                 let b = second.distance(to: fix)
                 let length = first.distance(to: second)
                 guard length > 0 else { continue }
                 let projection = (a * a + length * length - b * b) / (2 * length)
+                let clampedProj = min(length, max(0, projection))
                 let distance = projection <= 0 ? a :
                     projection >= length ? b : sqrt(max(0, a * a - projection * projection))
-                nearest = min(nearest ?? distance, distance)
+                if bestOffRoute == nil || distance < bestOffRoute! {
+                    bestOffRoute = distance
+                    bestAlong = cumulative + clampedProj
+                    bestSegmentIndex = segIdx
+                }
+                cumulative += length
             }
         }
-        return nearest
+        guard let offRoute = bestOffRoute else { return nil }
+        let total = max(cumulative, bestAlong)
+        return RouteProgress(distanceAlongMeters: bestAlong,
+                             remainingMeters: max(0, total - bestAlong),
+                             offRouteMeters: offRoute,
+                             nearestSegmentIndex: bestSegmentIndex)
+    }
+
+    func distanceFromRoute(_ fix: WatchFix) -> Double? {
+        progress(along: fix)?.offRouteMeters
+    }
+
+    /// Returns explicit GPX turns if present, otherwise infers geometric turns from polyline angles.
+    func effectiveTurns(minAngleDegrees: Double = 40, minSpacingMeters: Double = 25) -> [Turn] {
+        if let turns, !turns.isEmpty { return turns }
+        var inferred: [Turn] = []
+        var lastTurnPoint: WatchFix?
+        for segment in segments where segment.count >= 3 {
+            for idx in 1..<(segment.count - 1) {
+                let prev = segment[idx - 1]
+                let curr = segment[idx]
+                let next = segment[idx + 1]
+                guard prev.distance(to: curr) >= minSpacingMeters,
+                      curr.distance(to: next) >= minSpacingMeters else { continue }
+                if let last = lastTurnPoint, last.distance(to: curr) < minSpacingMeters { continue }
+                let b1 = prev.bearingDegrees(to: curr)
+                let b2 = curr.bearingDegrees(to: next)
+                var delta = (b2 - b1).truncatingRemainder(dividingBy: 360)
+                if delta > 180 { delta -= 360 }
+                if delta < -180 { delta += 360 }
+                guard abs(delta) >= minAngleDegrees else { continue }
+                let direction: Turn.Direction = delta > 0 ? .right : .left
+                inferred.append(Turn(point: curr, direction: direction))
+                lastTurnPoint = curr
+            }
+        }
+        return inferred
     }
 }
 
@@ -57,12 +137,16 @@ private final class GPXReader: NSObject, XMLParserDelegate {
     private var path: [String] = []
     var turns: [WatchRoute.Turn] = []
     private var label = ""
+    private var elevationBuffer = ""
     private var points = 0
 
     func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?,
                 qualifiedName: String?, attributes: [String: String]) {
         path.append(element)
         if path == ["gpx", "rte", "rtept", "name"] { label = "" }
+        if path == ["gpx", "trk", "trkseg", "trkpt", "ele"] || path == ["gpx", "rte", "rtept", "ele"] {
+            elevationBuffer = ""
+        }
         if path.count == 1 { isGPX = element == "gpx" }
         if path == ["gpx", "trk", "trkseg"] || path == ["gpx", "rte"] {
             segments.append([])
@@ -84,10 +168,22 @@ private final class GPXReader: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if path == ["gpx", "rte", "rtept", "name"], label.count < 80 { label += string }
+        if path == ["gpx", "trk", "trkseg", "trkpt", "ele"] || path == ["gpx", "rte", "rtept", "ele"],
+           elevationBuffer.count < 32 {
+            elevationBuffer += string
+        }
     }
 
     func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?,
                 qualifiedName: String?) {
+        if path == ["gpx", "trk", "trkseg", "trkpt", "ele"] || path == ["gpx", "rte", "rtept", "ele"],
+           let ele = Double(elevationBuffer.trimmingCharacters(in: .whitespacesAndNewlines)),
+           ele.isFinite, (-500...9_000).contains(ele),
+           !segments.isEmpty, !segments[segments.count - 1].isEmpty {
+            let lastSeg = segments.count - 1
+            let lastIdx = segments[lastSeg].count - 1
+            segments[lastSeg][lastIdx].elevationMeters = ele
+        }
         if path == ["gpx", "rte", "rtept", "name"], let point = segments.last?.last {
             let direction: WatchRoute.Turn.Direction?
             switch label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -141,12 +237,28 @@ struct WatchCoaching {
     }
 
     mutating func turn(on route: WatchRoute, near fix: WatchFix) -> WatchRoute.Turn.Direction? {
-        guard let turns = route.turns, turnIndex < turns.count else { return nil }
+        let turns = route.effectiveTurns()
+        guard turnIndex < turns.count else { return nil }
         guard let next = turns.indices.dropFirst(turnIndex).first(where: {
             turns[$0].point.distance(to: fix) <= 30
         }) else { return nil }
         turnIndex = next + 1
         return turns[next].direction
+    }
+
+    func upcomingTurn(on route: WatchRoute, near fix: WatchFix,
+                      maxPreviewMeters: Double = 250) -> (direction: WatchRoute.Turn.Direction, distanceMeters: Double)? {
+        let turns = route.effectiveTurns()
+        guard turnIndex < turns.count else { return nil }
+        var best: (WatchRoute.Turn.Direction, Double)?
+        for turn in turns[turnIndex...] {
+            let dist = turn.point.distance(to: fix)
+            guard dist <= maxPreviewMeters else { continue }
+            if best == nil || dist < best!.1 {
+                best = (turn.direction, dist)
+            }
+        }
+        return best
     }
 
     mutating func navigation(distance: Double, accuracy: Double) -> Bool {

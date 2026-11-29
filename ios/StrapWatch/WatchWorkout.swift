@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreLocation
+import CoreMotion
 import HealthKit
 import SwiftUI
 import WatchKit
@@ -11,36 +12,73 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     @Published private(set) var run: WatchRun?
     @Published private(set) var route: WatchRoute?
     @Published private(set) var fix: WatchFix?
+    @Published private(set) var smoothedPace: Double?
+    @Published private(set) var routeProgress: WatchRoute.RouteProgress?
+    @Published private(set) var upcomingTurn: (direction: WatchRoute.Turn.Direction, distanceMeters: Double)?
+    @Published private(set) var isOffRoute = false
+    @Published private(set) var wasCrashRestored = false
+    @Published private(set) var recentElevationDeltaMeters: Double?
+    @Published private(set) var recentElevationDistanceMeters: Double = 0
+    @Published private(set) var batteryPolicy = WatchBatteryPolicy.evaluate(batteryLevel: nil,
+                                                                           lowPowerMode: false,
+                                                                           isLuminanceReduced: false)
+    @Published private(set) var personalRecords = WatchPersonalRecords()
+    @Published private(set) var lastSummary: WatchPostRunSummary?
+    @Published private(set) var stravaState: WatchStravaUploadState = .idle
+    @Published private(set) var airPodsConnected = false
+    @Published private(set) var provenance = WatchSensorProvenance()
     @Published private(set) var status = ""
     @Published private(set) var busy = false
     @Published var returnToStart = false
     @AppStorage("watch.coach.splits") var speakSplits = true
+    @AppStorage("watch.coach.splitFrequency") var splitFrequencyRaw = WatchVoiceCoachPolicy.SplitFrequency.every1km.rawValue
     @AppStorage("watch.coach.navigation") var speakNavigation = true
     @AppStorage("watch.coach.pace") var targetPace = 360
     @AppStorage("watch.coach.paceAlerts") var speakPace = false
     @AppStorage("watch.coach.zoneAlerts") var speakZones = false
+    @AppStorage("watch.coach.finishPrediction") var speakFinishPrediction = true
+    @AppStorage("watch.coach.fuelMinutes") var fuelIntervalMinutes = 0
+    @AppStorage("watch.coach.intervalWork") var intervalWorkSeconds = 0
+    @AppStorage("watch.coach.intervalRest") var intervalRestSeconds = 0
+    @AppStorage("watch.coach.quietMode") var quietMode = false
+    @AppStorage("watch.coach.readiness") var readinessRaw = WatchReadinessTier.unspecified.rawValue
     @AppStorage("watch.coach.maximumHR") var maximumHR = 0
+    @AppStorage("watch.coach.restingHR") var restingHR = 0
     @AppStorage("watch.coach.language") var language = "en-US"
+    @AppStorage("watch.ui.batterySaver") var forceBatterySaver = false
 
     private let files = WatchRunFiles()
+    private let stravaQueue: WatchStravaUploadQueue
     private let health = HKHealthStore()
     private let location = CLLocationManager()
+    private let pedometer = CMPedometer()
     private let speech = AVSpeechSynthesizer()
     private var session: HKWorkoutSession?
     private var builder: HKLiveWorkoutBuilder?
     private var coach = WatchCoaching()
+    private var voiceState = WatchVoiceCoachState()
+    private var paceSmoother = WatchPaceSmoother()
+    private var effort = WatchQualifiedEffort()
     private var audioObserver: NSObjectProtocol?
+    private var routeObserver: NSObjectProtocol?
     private var lastNavigationCheck = Date.distantPast
     private var lastCheckpointWrite: Date = .distantPast
+    private var announcedBackToStartArrival = false
+    private var elevationWindow: [(distance: Double, elevation: Double)] = []
+    private var hrHistory: [(elapsed: TimeInterval, bpm: Double)] = []
+    private var firstHalfDistance: Double = 0
 
     var canResume: Bool { session != nil && !busy }
 
     private override init() {
+        self.stravaQueue = WatchStravaUploadQueue(files: files)
         super.init()
         location.delegate = self
         location.activityType = .fitness
         location.desiredAccuracy = kCLLocationAccuracyBest
         location.distanceFilter = 3
+        personalRecords = (try? files.read(WatchPersonalRecords.self, at: files.root.appendingPathComponent("prs.json")))
+            ?? WatchPersonalRecords()
         do {
             run = try files.read(WatchRun.self, at: files.checkpoint)
             fix = run?.segments.reversed().compactMap { $0.last }.first
@@ -49,9 +87,94 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 status = "Workout checkpoint unavailable"
             }
         }
+        WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
+        refreshBatteryPolicy(isLuminanceReduced: false)
+        refreshAudioRouting()
         audioObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.stopSpeaking() }
+        ) { [weak self] note in
+            guard let self else { return }
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let type = raw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            if type == .ended {
+                let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                if AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                }
+            } else {
+                self.stopSpeaking()
+            }
+        }
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshAudioRouting() }
+    }
+
+    func refreshAudioRouting() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        airPodsConnected = outputs.contains {
+            $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
+        }
+    }
+
+    var voicePolicy: WatchVoiceCoachPolicy {
+        WatchVoiceCoachPolicy(
+            speakSplits: speakSplits,
+            splitFrequency: WatchVoiceCoachPolicy.SplitFrequency(rawValue: splitFrequencyRaw) ?? .every1km,
+            speakNavigation: speakNavigation,
+            speakPaceAlerts: speakPace,
+            targetPaceSecondsPerKm: targetPace,
+            speakZoneAlerts: speakZones,
+            speakFinishPrediction: speakFinishPrediction,
+            fuelIntervalMinutes: fuelIntervalMinutes,
+            intervalWorkSeconds: intervalWorkSeconds,
+            intervalRestSeconds: intervalRestSeconds,
+            quietMode: quietMode,
+            language: language
+        )
+    }
+
+    var readinessTier: WatchReadinessTier {
+        WatchReadinessTier(rawValue: readinessRaw) ?? .unspecified
+    }
+
+    func retryStravaUpload() {
+        Task { @MainActor in
+            stravaState = .uploading
+            stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+        }
+    }
+
+    func refreshBatteryPolicy(isLuminanceReduced: Bool) {
+        let device = WKInterfaceDevice.current()
+        let policy = WatchBatteryPolicy.evaluate(
+            batteryLevel: device.batteryLevel >= 0 ? device.batteryLevel : nil,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled || forceBatterySaver,
+            isLuminanceReduced: isLuminanceReduced
+        )
+        if policy != batteryPolicy {
+            batteryPolicy = policy
+            location.distanceFilter = policy.gpsDistanceFilterMeters
+        }
+    }
+
+    private func startPedometer(from date: Date) {
+        guard CMPedometer.isCadenceAvailable() else {
+            provenance.cadenceSource = "Unavailable"
+            return
+        }
+        provenance.cadenceSource = "Apple Watch Pedometer"
+        pedometer.startUpdates(from: date) { [weak self] data, _ in
+            guard let cadencePerSec = data?.currentCadence?.doubleValue, cadencePerSec.isFinite else { return }
+            DispatchQueue.main.async {
+                guard let self, self.run?.phase == .running else { return }
+                self.run?.cadenceSpm = cadencePerSec * 60.0
+            }
+        }
+    }
+
+    private func stopPedometer() {
+        pedometer.stopUpdates()
     }
 
     func reloadRoute() {
@@ -62,9 +185,17 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     func activate() {
         WatchRunLink.shared.activate()
         WatchRunLink.shared.flush()
+        refreshAudioRouting()
         if run?.phase == .finished { deliver() }
         reloadRoute()
         recover()
+        Task { @MainActor in
+            if !stravaQueue.pendingRuns().isEmpty {
+                stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+            } else if WatchStravaKeychain.load()?.isConfigured != true {
+                stravaState = .notConfigured
+            }
+        }
     }
 
     func recover() {
@@ -77,17 +208,22 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 guard let recovered else {
                     let last = run.checkpointedAt ?? run.segments.last?.last?.date ?? run.startedAt
                     self.run?.pause(at: last)
+                    self.wasCrashRestored = true
                     self.checkpoint()
                     self.status = "Interrupted workout. Save the recorded portion."
                     return
                 }
                 self.attach(recovered)
+                self.wasCrashRestored = true
                 self.coach.announcedSplits = run.splits.count
                 if recovered.state == .running {
                     if self.run?.phase == .paused { self.run?.resume(at: Date()) }
                     self.run?.segments.append([])
                     self.run?.currentPace = nil
+                    self.paceSmoother.reset()
+                    self.smoothedPace = nil
                     self.location.startUpdatingLocation()
+                    self.startPedometer(from: Date())
                 } else if recovered.state == .paused {
                     self.run?.pause(at: Date())
                 }
@@ -124,12 +260,28 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 route = try? files.read(WatchRoute.self, at: files.root.appendingPathComponent("route.json"))
                 run = newRun
                 coach = WatchCoaching()
+                voiceState.reset(policy: voicePolicy)
+                paceSmoother.reset()
+                effort.reset()
+                elevationWindow.removeAll()
+                hrHistory.removeAll()
+                firstHalfDistance = 0
+                lastSummary = nil
+                smoothedPace = nil
+                routeProgress = nil
+                upcomingTurn = nil
+                isOffRoute = false
+                wasCrashRestored = false
+                recentElevationDeltaMeters = nil
+                recentElevationDistanceMeters = 0
+                announcedBackToStartArrival = false
                 fix = nil
                 returnToStart = false
                 newSession.startActivity(with: now)
                 try await builder?.beginCollection(at: now)
                 location.requestWhenInUseAuthorization()
                 location.startUpdatingLocation()
+                startPedometer(from: now)
             } catch {
                 session?.end()
                 session = nil
@@ -150,16 +302,22 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     func pause() {
         session?.pause()
         run?.pause(at: Date())
+        paceSmoother.reset()
+        smoothedPace = nil
         location.stopUpdatingLocation()
+        stopPedometer()
         checkpoint()
         stopSpeaking()
     }
 
     func resume() {
         guard let session, session.state == .paused else { return }
-        run?.resume(at: Date())
+        let now = Date()
+        run?.resume(at: now)
+        wasCrashRestored = false
         session.resume()
         location.startUpdatingLocation()
+        startPedometer(from: now)
         checkpoint()
     }
 
@@ -167,7 +325,10 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         guard !busy, let current = run, current.phase != .finished else { return }
         let end = Date()
         run?.finish(at: end)
+        paceSmoother.reset()
+        smoothedPace = nil
         location.stopUpdatingLocation()
+        stopPedometer()
         stopSpeaking()
         checkpoint()
         guard let builder, let session else {
@@ -229,10 +390,41 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         do {
             try files.write(run, to: files.root.appendingPathComponent(run.id.uuidString + ".json"))
             try files.write(run, to: files.outbox.appendingPathComponent(run.id.uuidString + ".json"))
+            try stravaQueue.enqueue(run)
+            let activeSec = run.accumulated
+            let broken = personalRecords.update(distanceMeters: run.distance, activeSeconds: activeSec)
+            if !broken.isEmpty {
+                try? files.write(personalRecords, to: files.root.appendingPathComponent("prs.json"))
+            }
+            let drift = WatchCardiacDrift.evaluate(
+                hrSamples: hrHistory,
+                firstHalfDistance: firstHalfDistance,
+                secondHalfDistance: max(0, run.distance - firstHalfDistance),
+                totalElapsed: activeSec
+            )
+            let avgHR = hrHistory.isEmpty ? run.heartRate : hrHistory.map(\.bpm).reduce(0, +) / Double(hrHistory.count)
+            let avgPace = run.distance >= 100 ? activeSec * 1000 / run.distance : nil
+            let note = readinessTier != .unspecified ? readinessTier.coachingCue :
+                (drift.map { $0.driftPercent > 8 ? "Elevated cardiac drift (\(Int($0.driftPercent))%). Prioritize recovery." : "Strong aerobic stability (drift \(Int($0.driftPercent))%)." }
+                 ?? "Run saved locally. Syncs automatically when iPhone is nearby.")
+            lastSummary = WatchPostRunSummary(
+                distanceMeters: run.distance,
+                elapsedSeconds: activeSec,
+                averagePaceSecondsPerKm: avgPace,
+                averageHR: avgHR,
+                qualifiedStrain: run.qualifiedStrain,
+                cardiacDriftPercent: drift?.driftPercent,
+                brokenPRs: broken,
+                coachingNote: note
+            )
             try FileManager.default.removeItem(at: files.checkpoint)
             self.run = nil
             WatchRunLink.shared.flush()
             if status.isEmpty { status = run.healthSaved ? "Run saved" : "Run saved on Watch" }
+            Task { @MainActor in
+                stravaState = .uploading
+                stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+            }
         } catch {
             status = "Storage unavailable. Retry saving."
         }
@@ -255,43 +447,105 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let now = Date()
+        refreshBatteryPolicy(isLuminanceReduced: false)
         for point in locations {
+            let validElevation = (point.verticalAccuracy >= 0 && point.verticalAccuracy <= 25 && point.altitude.isFinite)
+                ? point.altitude : nil
             let sample = WatchFix(latitude: point.coordinate.latitude, longitude: point.coordinate.longitude,
-                                  date: point.timestamp, accuracy: point.horizontalAccuracy)
+                                  date: point.timestamp, accuracy: point.horizontalAccuracy,
+                                  elevationMeters: validElevation)
             guard run?.accept(sample, now: now) == true else { continue }
             fix = sample
-            if let route, !returnToStart, sample.date.timeIntervalSince(lastNavigationCheck) >= 4 {
+            smoothedPace = paceSmoother.push(sample)
+            if let validElevation, let totalDist = run?.distance {
+                elevationWindow.append((distance: totalDist, elevation: validElevation))
+                while elevationWindow.count > 2,
+                      let first = elevationWindow.first, totalDist - first.distance > 120 {
+                    elevationWindow.removeFirst()
+                }
+                if let first = elevationWindow.first, let last = elevationWindow.last,
+                   last.distance - first.distance >= 50 {
+                    recentElevationDistanceMeters = last.distance - first.distance
+                    recentElevationDeltaMeters = last.elevation - first.elevation
+                }
+            }
+            if returnToStart, let breadcrumbs = run?.segments,
+               let bts = WatchBackToStart.evaluate(breadcrumbs: breadcrumbs, currentFix: sample),
+               bts.arrived, !announcedBackToStartArrival {
+                announcedBackToStartArrival = true
+                WKInterfaceDevice.current().play(.success)
+            }
+            if let route, !returnToStart,
+               sample.date.timeIntervalSince(lastNavigationCheck) >= batteryPolicy.navCheckIntervalSeconds {
                 lastNavigationCheck = sample.date
-                if let distance = route.distanceFromRoute(sample),
+                let progress = route.progress(along: sample)
+                routeProgress = progress
+                if let distance = progress?.offRouteMeters,
                    coach.navigation(distance: distance, accuracy: sample.accuracy) {
+                    isOffRoute = coach.offRoute
                     WKInterfaceDevice.current().play(.notification)
                     if speakNavigation { announce("Off route", hindi: "आप रूट से बाहर हैं") }
+                } else {
+                    isOffRoute = coach.offRoute
                 }
-                if speakNavigation, !coach.offRoute, let turn = coach.turn(on: route, near: sample) {
+                upcomingTurn = coach.upcomingTurn(on: route, near: sample)
+                if !coach.offRoute, let turn = coach.turn(on: route, near: sample) {
                     WKInterfaceDevice.current().play(.directionUp)
-                    switch turn {
-                    case .left: announce("Turn left", hindi: "बाएँ मुड़ें")
-                    case .right: announce("Turn right", hindi: "दाएँ मुड़ें")
-                    case .straight: announce("Continue straight", hindi: "सीधे जाएँ")
+                    upcomingTurn = coach.upcomingTurn(on: route, near: sample)
+                    if speakNavigation {
+                        switch turn {
+                        case .left: announce("Turn left", hindi: "बाएँ मुड़ें")
+                        case .right: announce("Turn right", hindi: "दाएँ मुड़ें")
+                        case .straight: announce("Continue straight", hindi: "सीधे जाएँ")
+                        }
                     }
                 }
             }
             if let run, run.splits.count > coach.announcedSplits, let split = run.splits.last,
                !speakSplits || !speech.isSpeaking {
                 coach.announcedSplits = run.splits.count
-                if speakSplits {
+                if speakSplits && voicePolicy.splitFrequency == .every1km {
                     let minutes = split / 60
                     let seconds = split % 60
-                    announce("\(run.splits.count) kilometers. Split \(minutes) minutes \(seconds) seconds.",
-                             hindi: "\(run.splits.count) किलोमीटर। स्प्लिट \(minutes) मिनट \(seconds) सेकंड।")
+                    deliverCue(WatchCoachCue(
+                        english: "\(run.splits.count) kilometers. Split \(minutes) minutes \(seconds) seconds.",
+                        hindi: "\(run.splits.count) किलोमीटर। स्प्लिट \(minutes) मिनट \(seconds) सेकंड।",
+                        haptic: .split
+                    ))
                 }
             }
-            if speakPace, !speech.isSpeaking, let run, run.distance >= 200, let pace = run.currentPace,
+            if let run {
+                let elapsed = run.elapsed(at: now)
+                if firstHalfDistance == 0 && elapsed >= 600 {
+                    firstHalfDistance = run.distance
+                }
+                let targetDist = route?.totalDistanceMeters ?? WatchFinishPrediction.raceDistances[0]
+                let proj = WatchFinishPrediction.projectedActiveSeconds(
+                    distanceMeters: run.distance, activeSeconds: elapsed, targetMeters: targetDist
+                )
+                for cue in voiceState.pollCues(elapsed: elapsed,
+                                               distanceMeters: run.distance,
+                                               targetRaceMeters: targetDist,
+                                               projectedFinishSeconds: proj,
+                                               policy: voicePolicy) {
+                    deliverCue(cue)
+                }
+            }
+            if speakPace, !speech.isSpeaking, let run, run.distance >= 200,
+               let pace = smoothedPace ?? run.currentPace,
                let band = coach.paceAlert(pace: pace, target: Double(targetPace), at: sample.date) {
                 if band > 0 {
-                    announce("Below target pace. Speed up if comfortable.", hindi: "रफ़्तार लक्ष्य से कम है।")
+                    deliverCue(WatchCoachCue(
+                        english: "Below target pace. Speed up if comfortable.",
+                        hindi: "रफ़्तार लक्ष्य से कम है।",
+                        haptic: .warning
+                    ))
                 } else {
-                    announce("Above target pace. Ease back if needed.", hindi: "रफ़्तार लक्ष्य से ज़्यादा है।")
+                    deliverCue(WatchCoachCue(
+                        english: "Above target pace. Ease back if needed.",
+                        hindi: "रफ़्तार लक्ष्य से ज़्यादा है।",
+                        haptic: .warning
+                    ))
                 }
             }
         }
@@ -339,11 +593,24 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 case HKQuantityTypeIdentifier.heartRate.rawValue:
                     let bpm = stats?.mostRecentQuantity()?.doubleValue(for: .count().unitDivided(by: .minute()))
                     self.run?.heartRate = bpm
-                    if let bpm, self.maximumHR > 0, self.speakZones, !self.speech.isSpeaking,
-                       self.run?.phase == .running {
-                        let zone = WatchCoaching.zone(bpm: bpm, maximum: self.maximumHR)
-                        if self.coach.zoneAlert(zone: zone, at: Date()) {
-                            self.announce("Heart rate zone \(zone)", hindi: "हार्ट रेट ज़ोन \(zone)")
+                    if let bpm, let currentRun = self.run, currentRun.phase == .running {
+                        let elapsed = currentRun.elapsed(at: Date())
+                        self.hrHistory.append((elapsed: elapsed, bpm: bpm))
+                        if self.restingHR > 0, self.maximumHR > self.restingHR + 20 {
+                            self.effort.record(bpm: bpm, at: Date(),
+                                               restingHR: Double(self.restingHR),
+                                               maxHR: Double(self.maximumHR))
+                            self.run?.qualifiedStrain = self.effort.strain
+                        }
+                        if self.maximumHR > 0, self.speakZones, !self.speech.isSpeaking {
+                            let zone = WatchCoaching.zone(bpm: bpm, maximum: self.maximumHR)
+                            if self.coach.zoneAlert(zone: zone, at: Date()) {
+                                self.deliverCue(WatchCoachCue(
+                                    english: "Heart rate zone \(zone)",
+                                    hindi: "हार्ट रेट ज़ोन \(zone)",
+                                    haptic: .warning
+                                ))
+                            }
                         }
                     }
                 case HKQuantityTypeIdentifier.activeEnergyBurned.rawValue:
@@ -355,8 +622,22 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         }
     }
 
+    private func deliverCue(_ cue: WatchCoachCue) {
+        let haptic: WKHapticType = {
+            switch cue.haptic {
+            case .split, .finish: return .success
+            case .turn: return .directionUp
+            case .warning: return .notification
+            case .fuel, .interval: return .click
+            }
+        }()
+        WKInterfaceDevice.current().play(haptic)
+        guard !quietMode else { return }
+        announce(cue.english, hindi: cue.hindi)
+    }
+
     private func announce(_ english: String, hindi: String) {
-        guard !speech.isSpeaking else { return }
+        guard !quietMode, !speech.isSpeaking else { return }
         let audio = AVAudioSession.sharedInstance()
         do {
             try audio.setCategory(.playback, mode: .default, options: [.duckOthers])
