@@ -312,25 +312,25 @@ final class AppStore: ObservableObject {
         guard let fresh, let session = fresh.latestSleepSession else { return }
         let sessionID = session.lifecycleID
         let nowUnix = Int(Date().timeIntervalSince1970)
-        let wakePending = fresh.latestSleepWakePending
-        let isOngoing = wakePending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
+        let boundariesPending = fresh.latestSleepPublicationPending
+        let isOngoing = !fresh.latestSleepOnsetPending && boundariesPending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.band.latestSleepSession?.lifecycleID == sessionID else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
-                session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: wakePending
+                session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: boundariesPending
             )
             self.sleepLifecycle.completeWhenSuperseded(by: session.startUnix)
-            if wakePending {
+            if boundariesPending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
                 if isOngoing {
                     self.sleepLifecycle.resume(sessionID: sessionID)
                 } else {
                     self.sleepLifecycle.observeProvisionalWake(sessionID: sessionID)
                 }
-            } else if self.sleepLifecycle.sessionID == sessionID {
+            } else if !boundariesPending, self.sleepLifecycle.sessionID == sessionID {
                 self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
                 self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
             }

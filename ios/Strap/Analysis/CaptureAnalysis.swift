@@ -34,6 +34,14 @@ struct CaptureSummary: Codable, Equatable {
     /// The archive frontier is a candidate boundary until later sensor data
     /// confirms wake. Keep the evidence tied to the exact canonical session.
     var confirmedWakeSessionID: String? = nil
+    var confirmedOnsetSessionID: String? = nil
+
+    var latestSleepOnsetPending: Bool {
+        guard let session = latestSleepSession, !session.isEdited else { return false }
+        return confirmedOnsetSessionID != session.lifecycleID
+    }
+
+    var latestSleepPublicationPending: Bool { latestSleepOnsetPending || latestSleepWakePending }
 
     var latestSleepWakePending: Bool {
         guard let session = latestSleepSession, !session.isEdited else { return false }
@@ -41,15 +49,23 @@ struct CaptureSummary: Codable, Equatable {
     }
 
     var provisionalSleepSessionID: String? {
-        latestSleepWakePending ? latestSleepSession?.lifecycleID : nil
+        latestSleepPublicationPending ? latestSleepSession?.lifecycleID : nil
     }
 
-    mutating func refreshLatestSleepWakeEvidence(samples: [V18Sample], priorConfirmation: String? = nil) {
+    mutating func refreshLatestSleepBoundaryEvidence(
+        samples: [V18Sample], priorOnset: String? = nil, priorWake: String? = nil
+    ) {
         confirmedWakeSessionID = nil
+        confirmedOnsetSessionID = nil
         guard let session = latestSleepSession, !session.isEdited else { return }
-        if let firstUnix, firstUnix > session.endUnix, priorConfirmation == session.lifecycleID {
+        if session.bandSleepConfirmed == true
+            || SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: samples)
+            || (priorOnset == session.lifecycleID && (firstUnix ?? 0) > session.startUnix) {
+            confirmedOnsetSessionID = session.lifecycleID
+        }
+        if let firstUnix, firstUnix > session.endUnix, priorWake == session.lifecycleID {
             // Rolling analysis can age a confirmed wake out of raw coverage.
-            confirmedWakeSessionID = priorConfirmation
+            confirmedWakeSessionID = priorWake
         } else if SleepDetect.hasObservedFinalWake(after: session.endUnix, samples: samples) {
             confirmedWakeSessionID = session.lifecycleID
         }
@@ -196,7 +212,7 @@ struct CaptureSummary: Codable, Equatable {
             steps: steps,
             strain: strain
         )
-        summary.refreshLatestSleepWakeEvidence(samples: ordered)
+        summary.refreshLatestSleepBoundaryEvidence(samples: ordered)
         return summary
     }
 }

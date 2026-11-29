@@ -510,6 +510,26 @@ enum SleepDetect {
         }
     }
 
+    /// The broad actigraphy run is a candidate. If firmware has not
+    /// corroborated it, publish the onset only after a local, measured
+    /// transition from higher HR to dense stillness at its left boundary.
+    static func hasObservedSleepOnset(at onset: Int, samples: [V18Sample]) -> Bool {
+        let window = 5 * 60
+        guard onset >= window, onset <= Int.max - window else { return false }
+        let nearby = samples.filter { onset - window <= $0.unix && $0.unix < onset + window }
+        let observed = HistoricalCaptureRecovery.merged(nearby).values.filter {
+            $0.wearing && (35...220).contains($0.heartRate)
+        }
+        let before = observed.filter { $0.unix < onset }
+        let settled = observed.filter { row in
+            row.unix >= onset && row.sleepState != 3
+                && (row.dynamicAccelG.map { (0...0.02).contains($0) } ?? false)
+        }
+        guard before.count >= 270, settled.count >= 270 else { return false }
+        return Stats.median(before.map { Double($0.heartRate) })
+            >= Stats.median(settled.map { Double($0.heartRate) }) + 8
+    }
+
     /// Confirm the detector's chosen boundary from observed post-wake
     /// records. A clock advance or an archive jump alone proves nothing.
     static func hasObservedFinalWake(after wake: Int, samples: [V18Sample]) -> Bool {

@@ -26,10 +26,10 @@ struct SleepAnalysisView: View {
     private var demo: Bool { store.isPreview }
 
     private var analysis: SleepAnalysis? {
-        demo || wakePending ? nil : store.band.lastSleepAnalysis
+        demo || sleepPending ? nil : store.band.lastSleepAnalysis
     }
 
-    private var wakePending: Bool { !demo && store.band.summary?.latestSleepWakePending == true }
+    private var sleepPending: Bool { !demo && store.band.summary?.latestSleepPublicationPending == true }
 
     private var session: SleepSession? { demo ? nil : store.band.latestSleepSession }
 
@@ -88,8 +88,8 @@ struct SleepAnalysisView: View {
             VStack(alignment: .leading, spacing: 0) {
                 performancePanel
                 componentsPanel
-                if wakePending {
-                    Text("Waiting for band history to confirm wake.")
+                if sleepPending {
+                    Text("Waiting for band history to confirm sleep.")
                         .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
                 }
                 lastNightPanel
@@ -334,7 +334,7 @@ struct SleepAnalysisView: View {
 
     // MARK: Last night
 
-    private var lastNightHours: Double? { wakePending ? nil : session?.asleepHours }
+    private var lastNightHours: Double? { sleepPending ? nil : session?.asleepHours }
     private var asleepHours: Double? { session?.asleepHours }
     private var awakeHours: Double? { session?.awakeHours }
     private var reconciledHoursVsNeededPct: Double? { analysis?.hoursVsNeededPct }

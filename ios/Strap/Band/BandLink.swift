@@ -914,6 +914,7 @@ final class BandLink: NSObject, ObservableObject {
         let daysSnapshot = days
         let sessionsSnapshot = summary?.sleepSessions ?? []
         let wakeConfirmation = summary?.confirmedWakeSessionID
+        let onsetConfirmation = summary?.confirmedOnsetSessionID
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
             as? [String: [Int]] ?? [:]
         let cancellation = HistoryAnalysisCancellation()
@@ -964,7 +965,7 @@ final class BandLink: NSObject, ObservableObject {
                 coverageStart: rebuilt.firstUnix, coverageEnd: rebuilt.lastUnix,
                 samples: samples, overrides: corrections, cache: cache
             )
-            rebuilt.refreshLatestSleepWakeEvidence(samples: samples, priorConfirmation: wakeConfirmation)
+            rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
             rebuilt.sleepStaging = rebuilt.latestSleepSession?.staging
             var fresh = rebuilt
             let provisionalSleepID = fresh.provisionalSleepSessionID
@@ -1045,7 +1046,7 @@ final class BandLink: NSObject, ObservableObject {
                 SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, priorNights: recordedNights,
                     wakeDate: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: calendar)
             }
-            let report = (fresh.latestSleepWakePending ? nil : fresh.latestSleepSession).flatMap { session in
+            let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
                 let need = target(for: session)
                 return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
                     nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need)
@@ -1298,8 +1299,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var recovery: RecoveryResult {
-        if summary?.latestSleepWakePending == true {
-            return RecoveryResult(score: nil, reason: "Waiting for band history to confirm wake",
+        if summary?.latestSleepPublicationPending == true {
+            return RecoveryResult(score: nil, reason: "Waiting for band history to confirm sleep",
                                   hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)
         }
         return latestSleepSession.map { recoveryAssessment(for: $0).result }
@@ -1307,7 +1308,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var recoveryNight: DayMetrics? {
-        guard summary?.latestSleepWakePending != true, let session = latestSleepSession else { return nil }
+        guard summary?.latestSleepPublicationPending != true, let session = latestSleepSession else { return nil }
         return DailyAnalysis.recoveryDay(for: session, in: days)
     }
 

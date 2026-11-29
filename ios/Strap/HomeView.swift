@@ -126,7 +126,8 @@ struct HomeView: View {
                 if showProvisionalSleepNotice { provisionalSleepNotice }
                 monitorDuo
                 myDayOutlook
-                if store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing {
+                if store.band.summary?.latestSleepOnsetPending != true,
+                   store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing {
                     sleepDetectedCard
                 }
                 activitiesCard
@@ -560,7 +561,7 @@ struct HomeView: View {
     }
 
     private var sleepPercent: Int? {
-        guard store.band.summary?.latestSleepWakePending != true,
+        guard store.band.summary?.latestSleepPublicationPending != true,
               let score = store.band.lastSleepAnalysis?.performancePct, score.isFinite else { return nil }
         return Int(min(100, max(0, score)).rounded())
     }
@@ -660,7 +661,7 @@ struct HomeView: View {
         if let reason = store.band.recovery.reason {
             return "\(reason). Each history capture adds its own days; baselines need a week of them."
         }
-        if store.band.summary?.latestSleepWakePending == true { return "Waiting for band history to confirm wake." }
+        if store.band.summary?.latestSleepPublicationPending == true { return "Waiting for band history to confirm sleep." }
         if store.band.isAnalyzingHistory { return "Updating the saved sleep window and its metrics…" }
         if let session = store.band.latestSleepSession {
             if let hours = session.asleepHours {
@@ -838,7 +839,7 @@ struct HomeView: View {
     }
 
     private var showProvisionalSleepNotice: Bool {
-        dayOffset == 0 && !demo && store.band.summary?.latestSleepWakePending == true
+        dayOffset == 0 && !demo && store.band.summary?.latestSleepPublicationPending == true
     }
 
     private var provisionalSleepNotice: some View {
@@ -846,10 +847,11 @@ struct HomeView: View {
             HStack(alignment: .top, spacing: 12) {
                 SleepCrescentGlyph(size: 16, color: Color.appSleep)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("WAKE CONFIRMATION PENDING")
+                    Text(store.band.summary?.latestSleepOnsetPending == true
+                         ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
                         .font(StrapTypography.body(12, weight: .bold))
                         .foregroundStyle(Color.appSleep)
-                    Text("Waiting for more band history to confirm the end of this sleep session.")
+                    Text("Waiting for more band history to confirm this sleep session.")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -889,7 +891,7 @@ struct HomeView: View {
                             .progressViewStyle(.circular)
                             .tint(Color.appFG)
                             .scaleEffect(0.8)
-                        Text(store.band.summary?.latestSleepWakePending == true
+                        Text(store.band.summary?.latestSleepPublicationPending == true
                              ? "Waiting for more band history…" : "Calculating sleep stages and recovery metrics…")
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
@@ -965,10 +967,10 @@ struct HomeView: View {
 
             if demo || store.band.latestSleepSession != nil {
             NavigationLink(value: Route.sleepAnalysis) {
-                let provisional = !demo && store.band.summary?.latestSleepWakePending == true
+                let provisional = !demo && store.band.summary?.latestSleepPublicationPending == true
                 activityTile(icon: ActivityIconRegistry.sleep, name: provisional ? "Sleep pending" : "Sleep",
                              value: provisional ? "—" : (demo ? SampleData.lastNightSleep : lastNightText),
-                             detail: provisional ? "Wake pending" : (demo ? "00:26\n07:33" : sleepTimesText),
+                             detail: provisional ? "Confirmation pending" : (demo ? "00:26\n07:33" : sleepTimesText),
                              tint: Color.appSleep)
             }
             .buttonStyle(.plain)

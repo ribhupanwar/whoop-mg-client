@@ -313,6 +313,30 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(SleepDetect.observedShortResumption(after: period, samples: rows, before: end), end - 1)
     }
 
+    func testQuietAwakeCandidateCannotPublishOnsetEvenWithLaterActivity() throws {
+        let day = try XCTUnwrap(Calendar.current.date(from: DateComponents(
+            year: 2026, month: 10, day: 18, hour: 22, minute: 20)))
+        let start = Int(day.timeIntervalSince1970)
+        let end = start + 68 * 60
+        let active = ((start - 600)..<start).map { row($0, hr: 93, accel: 0.2, state: 0) }
+        let seated = (start..<end).map {
+            row($0, hr: 86, accel: $0.isMultiple(of: 5) ? 0.025 : 0.012, state: 0)
+        }
+        let after = (end..<(end + 25 * 60)).map { row($0, hr: 105, accel: 0.2, state: 3) }
+        let rows = active + seated + after
+        let summary = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil)
+        let candidate = try XCTUnwrap(summary.latestSleepSession)
+        XCTAssertFalse(candidate.isEdited)
+        XCTAssertTrue(summary.latestSleepOnsetPending)
+        XCTAssertEqual(summary.provisionalSleepSessionID, candidate.lifecycleID)
+
+        let genuine = (start..<end).map { row($0, hr: 60, accel: 0.006, state: 1) }
+        let settling = CaptureSummary.make(samples: active + genuine, sex: .unspecified, maxHR: nil)
+        XCTAssertFalse(try XCTUnwrap(settling.latestSleepSession).bandSleepConfirmed ?? false)
+        XCTAssertFalse(settling.latestSleepOnsetPending)
+        XCTAssertTrue(settling.latestSleepWakePending)
+    }
+
     func testAutomaticPartialArchiveDoesNotPublishCompletedActivityBeforeAnyTap() throws {
         let midnight = try XCTUnwrap(Calendar.current.date(from: DateComponents(
             year: 2026, month: 10, day: 18, hour: 0)))
@@ -336,7 +360,7 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         let rows = active + early + late + awake
         var complete = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil)
         var stale = restored
-        stale.refreshLatestSleepWakeEvidence(samples: rows)
+        stale.refreshLatestSleepBoundaryEvidence(samples: rows)
         XCTAssertTrue(stale.latestSleepWakePending, "Valid sleep after the obsolete boundary is not wake evidence")
         XCTAssertFalse(SleepDetect.hasObservedFinalWake(after: provisional.endUnix,
                                                          samples: active + early + awake),
@@ -346,7 +370,7 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
             previous: restored.sleepSessions ?? [], fresh: complete.sleepSessions ?? [],
             coverageStart: complete.firstUnix, coverageEnd: complete.lastUnix, samples: rows
         )
-        complete.refreshLatestSleepWakeEvidence(samples: rows)
+        complete.refreshLatestSleepBoundaryEvidence(samples: rows)
         XCTAssertEqual(complete.sleepSessions?.map(\.endUnix), [wake])
         XCTAssertEqual(complete.latestSleepSession?.isEdited, false)
         XCTAssertFalse(complete.latestSleepWakePending)
