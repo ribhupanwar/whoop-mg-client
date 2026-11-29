@@ -1,25 +1,50 @@
-# STRAP algorithm freeze
+# STRAP Algorithm Evolution and Regression Guard
 
-Owner directive: 2026-11-28. Accepted source baseline: `3d3d5d01f71453912b3efb37c500289976a748ed` (merged #324). This is a code-change freeze, not a runtime freeze. Automatic sleep, HRV, RHR, steps and recovery continue using live and historical observations. No clock times, metrics or thresholds may be fitted to one user's night.
+Owner directive: 2026-11-29. STRAP transitions from Hard Algorithm Freeze to Controlled Algorithm Evolution. No algorithm is permanently frozen. Every algorithm remains open to measurable, evidence-based improvement.
 
-## Protected behavior
+## Scope
 
-- HRV/RHR algorithms and input identity, RR quality/deduplication, window coverage and nocturnal measurement selection.
-- Recovery scoring and existing validated historical step counting and ledger behavior.
-- Shared BLE, archive, cache and app paths still require review when changes can affect protected metrics. The shared-path notice is advisory.
+All metrics are eligible for evidence-based improvement:
 
-The manifest pins protected source and regression test blobs. Experimental live gait, optical, respiratory, SpO₂, temperature, stress, strain, VO₂ max and Healthspan changes remain independent.
+- Sleep detection, staging, lifecycle, persistence, performance
+- Stress Monitor (Stress Engine V2)
+- HRV and RHR
+- Recovery
+- Respiratory rate
+- SpO₂ and skin temperature
+- Strain and calories
+- Steps and activity detection
+- VO₂max and Healthspan
+- Sleep need and consistency
+- Physiological-cycle management
 
-## Sleep change and regression policy
+## Guardrails (mandatory for every change)
 
-The owner revoked the freeze on sleep detection, onset and wake logic, resumption, staging, lifecycle, persistence, and sleep-specific reconciliation and caching. Those changes go through ordinary review. Sleep implementation and test files are no longer pinned. Evidence-based changes must retain regression coverage and report automatic replay results against the affected retained captures and earlier correct nights. Preserve genuine timestamp edits and measured missingness, and justify changed boundaries and any downstream Recovery differences. Do not change protected HRV/RHR or Recovery calculations indirectly.
+1. **Evidence first.** Every change must be backed by retained sensor captures, Atria reference comparisons, WHOOP patent evidence, peer-reviewed science, or Ghidra/OpenStrap/NOOP research. No change "to improve superficial parity" without data.
+2. **Before/after validation.** Run all six protocol matrix jobs, native iOS build-test-ipa, applicable watchOS checks, and algorithm-freeze CI. Report real replay metrics against retained captures and earlier correct nights.
+3. **No fabricated measurements.** Never invent ADC-to-SpO₂ coefficients, RR intervals, motion, or unvalidated calibration coefficients. Missing data shows as missing, never zero.
+4. **Preserve history.** Historical records, manual corrections, and previously validated results must survive algorithm upgrades. Versioned inputs and durable checkpoints are required.
+5. **No silent replacement.** Never silently replace a protected algorithm or modify a freeze/guard manifest to bypass CI. Changes go through ordinary review with before/after evidence.
+6. **Algorithm versioning.** Every scoring algorithm carries a versioned input fingerprint. Changed inputs invalidate affected checkpoints; unchanged completed work is reused.
+7. **Rollback support.** Each published score carries data provenance (source, timestamp, confidence, quality gates) so a regression can be rolled back without losing the underlying raw archive.
+8. **Shared-path review.** Shared decoder, archive, cache, BLE, and persistence changes require explicit regression review when they can affect protected metrics.
+9. **CI stays enabled.** Do not disable CI, delete tests, bypass required checks, or weaken branch protection to merge changes.
 
-The owner-authorized transition removes only the former sleep pins. For PR #355, the migration check independently compares both manifests to the prior base, requires identical remaining pins and blobs, and rejects changes outside the policy files. All later pull requests use the trusted base checker as usual.
+## What is no longer pinned
 
-## Validation
+- Source-code hash restrictions in `docs/algorithm-freeze.json` are removed.
+- No algorithm has a permanent commit hash pin.
+- Sleep, stress, HRV, RHR, Recovery, respiration, SpO₂, temperature, strain, calories, steps, VO₂max, Healthspan, and all derived scores are open to improvement under this guard.
 
-Run the native suite, including sleep pause/resume, midnight partial drains, late history, relaunch, edit ownership and canonical Recovery inputs. Run all six protocol jobs and native IPA checks. Keep exact personal timing, measurements and raw captures private. Verify that changes to sleep windows account for any resulting change to HRV/RHR inputs.
+## CI: Algorithm Regression Guard
 
-## Enforcement and limits
+Replace the algorithm-freeze workflow with an Algorithm Regression Guard that:
 
-The algorithm-freeze CI workflow checks the exact checked-out Git tree against the manifest, and on PRs compares the manifest and guard to the base versions when present. Shared-file changes produce explicit review notices. Require the algorithm-freeze check in GitHub branch protection/rulesets, restrict bypasses and require owner review for approved exceptions. This PR does not change repository permissions or branch protection; administrators can still override or edit CI. Review-sensitive changes and newly introduced paths require human review. The policy starts when this PR merges.
+- Checks behavioral parity (not source hashes) on protected regression tests.
+- Requires before/after comparison using real retained sensor captures.
+- Reports exact PR numbers and CI status in the merge gate.
+- Requires non-draft, conflict-free, exact-head green PRs under owner authorization.
+
+## Enforcement
+
+Review-sensitive changes and newly introduced paths require human review. Require the Algorithm Regression Guard check in GitHub branch protection/rulesets. Restrict bypasses and require owner review for approved exceptions. Administrators can still override or edit CI. The policy starts when this PR merges.
