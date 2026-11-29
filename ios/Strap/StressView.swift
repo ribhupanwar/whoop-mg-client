@@ -75,6 +75,10 @@ struct StressMonitorPresentation {
 
 struct StressView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var showWhoopImport = false
+    @State private var whoopReference: WhoopComparisonSnapshot?
+    @State private var importError: String?
+
     private var demo: Bool { store.isPreview }
 
     var body: some View {
@@ -87,14 +91,49 @@ struct StressView: View {
                     gaugePanel(display)
                     seriesPanel(display, now: context.date)
                     distributionPanel("Awake (outside workouts)", display: display,
-                        v2: v2?.awakeSplit, legacy: store.band.summary?.awakeStress,
+                        v2: v2?.awakeSplit, legacy: awakeStress,
                         demoFractions: [0.47, 0.27, 0.26])
                     distributionPanel("Outside workouts", display: display,
-                        v2: v2?.outsideWorkoutSplit, legacy: store.band.summary?.outsideWorkoutStress,
+                        v2: v2?.outsideWorkoutSplit, legacy: outsideWorkoutStress,
                         demoFractions: [0.30, 0.40, 0.30])
                     nocturnalStressPanel(v2?.sleepSplit)
+                    if !demo {
+                        sleepStressPanel
+                        stressDiagnosticsPanel
+                    }
                 }
             }
+        }
+        .fileImporter(isPresented: $showWhoopImport, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                guard url.startAccessingSecurityScopedResource() else {
+                    importError = "Unable to access file."
+                    return
+                }
+                defer { url.stopAccessingSecurityScopedResource() }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 128_000 else {
+                    importError = "Reference file too large."
+                    return
+                }
+                let reference = try WhoopComparisonSnapshot.decode(data)
+                guard reference.validate() else {
+                    importError = "Invalid or non-current WHOOP reference."
+                    return
+                }
+                whoopReference = reference
+            } catch {
+                importError = "Could not read WHOOP JSON."
+            }
+        }
+        .alert("WHOOP comparison", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK") { importError = nil }
+        } message: {
+            Text(importError ?? "")
         }
         .navigationTitle("STRESS MONITOR")
         .navigationBarTitleDisplayMode(.inline)
@@ -186,11 +225,11 @@ struct StressView: View {
             } else if let legacy, let low = legacy.lowPct, let medium = legacy.mediumPct, let high = legacy.highPct {
                 SplitBar(segments: segments(low, medium, high)).padding(.bottom, 10)
                 HStack(spacing: 8) {
-                    splitValue(legacyText(low, in: legacy), label: "low")
-                    splitValue(legacyText(medium, in: legacy), label: "medium")
-                    splitValue(legacyText(high, in: legacy), label: "high")
+                    splitValue(durationText(low, in: legacy), label: "low")
+                    splitValue(durationText(medium, in: legacy), label: "medium")
+                    splitValue(durationText(high, in: legacy), label: "high")
                 }
-                Hint("Legacy R-R fallback · \(legacy.windows) scored windows.")
+                Hint("Awake windows only; percentages are shown when elapsed durations cannot be established. Sleep windows are excluded.")
             } else {
                 EmptyState(title: "No qualifying stress windows", detail: legacy?.reason ?? "Waiting for eligible R-R evidence.")
             }
@@ -225,6 +264,56 @@ struct StressView: View {
         }
     }
 
+    private var sleepStressPanel: some View {
+        Panel {
+            SectionTitle("Sleep stress")
+            if store.band.summary?.latestSleepPublicationPending != true,
+               let split = store.band.lastSleepAnalysis?.stress, split.lowPct != nil {
+                SplitBar(segments: segments(for: split))
+                HStack(spacing: 8) {
+                    splitValue(durationText(split.lowPct, in: split), label: "low")
+                    splitValue(durationText(split.mediumPct, in: split), label: "medium")
+                    splitValue(durationText(split.highPct, in: split), label: "high")
+                }
+                Hint("Latest confirmed sleep: share of qualifying local RR windows. Not WHOOP stress time.")
+            } else {
+                EmptyState(title: "Sleep stress unavailable", detail: store.band.lastSleepAnalysis?.stress.reason
+                    ?? "Needs a confirmed sleep session and qualifying sleep-baseline RR windows.")
+            }
+        }
+    }
+
+    private var stressDiagnosticsPanel: some View {
+        Panel {
+            SectionTitle("Stress data status")
+            let result = store.band.stress
+            let baseline = result.diagnostics?.baselineDays ?? 0
+            Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
+                .font(StrapTypography.body(12))
+            Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
+                .font(StrapTypography.body(12))
+            if let sync = store.band.lastHistorySyncAt {
+                Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
+            }
+            Hint(store.band.liveRRQualityDiagnostic)
+            if let reason = result.reason { Hint(reason) }
+            Button("Refresh band history") { store.band.retryHistorySync() }
+                .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
+        }
+    }
+
+    private var awakeStress: StressSplit? {
+        guard let split = store.band.summary?.awakeStress, split.lowPct != nil else { return nil }
+        return split
+    }
+
+    private var outsideWorkoutStress: StressSplit? {
+        guard let split = store.band.summary?.outsideWorkoutStress, split.lowPct != nil else {
+            return nil
+        }
+        return split
+    }
+
     private func segments(_ low: Double, _ medium: Double, _ high: Double) -> [SplitBar.Segment] {
         [
             SplitBar.Segment(fraction: low / 100, color: .appGood),
@@ -233,11 +322,22 @@ struct StressView: View {
         ]
     }
 
+    private func segments(for split: StressSplit) -> [SplitBar.Segment] {
+        let low = split.lowPct ?? 0
+        let medium = split.mediumPct ?? 0
+        let high = split.highPct ?? 0
+        return segments(low, medium, high)
+    }
+
     private func percent(_ value: Double) -> String { String(format: "%.0f%%", value) }
 
-    private func legacyText(_ pct: Double, in split: StressSplit) -> String {
-        guard let seconds = StressWindows.scoredSeconds(split) else { return percent(pct) }
-        return CoachFormat.duration(seconds * pct / 100 / 3600)
+    private func durationText(_ pct: Double?, in split: StressSplit) -> String {
+        guard let pct, pct.isFinite, (0...100).contains(pct) else { return "—" }
+        // A partial qualifying window supports a distribution, not elapsed time.
+        // Previously all three values appeared blank if any window was partial.
+        guard let seconds = StressWindows.scoredSeconds(split) else { return String(format: "%.1f%%", pct) }
+        let hours = seconds * pct / 100.0 / 3600.0
+        return CoachFormat.duration(hours)
     }
 
     private func splitValue(_ value: String, label: String) -> some View {
