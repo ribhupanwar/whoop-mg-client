@@ -159,8 +159,8 @@ enum SleepReport {
             hoursVsNeededPct: hoursPct, efficiencyPct: efficiency,
             wakeEvents: session.movementBouts,
             consistencyPct: consistencyResult.pct, consistencyNights: consistencyResult.nights,
-            stress: stress, performancePct: Stats.mean(components), sleepNeedBreakdown: sleepNeedBreakdown,
-            nocturnalStressV2: nocturnalStressV2
+            stress: stress, performancePct: Stats.mean(components), nocturnalStressV2: nocturnalStressV2,
+            sleepNeedBreakdown: sleepNeedBreakdown
         )
     }
 
