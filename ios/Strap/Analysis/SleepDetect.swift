@@ -4,6 +4,7 @@ import Foundation
 /// It finds the window and scores duration/continuity; the four-class estimate
 /// is a separate pass over that window in `SleepStager`.
 enum SleepDetect {
+    static let onsetRecipe = 1
     static let quietAccelG = 0.08
     static let minSleepS = 3600
     static let maxSleepS = 12 * 3600 // WHOOP 5.80.2 TWELVE_HOUR limit (SleepWindow.swift)
@@ -108,6 +109,9 @@ enum SleepDetect {
                 fullRun, activeMedian: activeMedian, hrDropBPM: hrDropBPM, minSegmentS: minSleepS
             )
             for run in runSegments {
+                traceSink?(["gate": "actigraphy", "verdict": "candidate", "start": fullRun[0].unix,
+                            "segmentStart": run[0].unix, "segmentEnd": run[run.count - 1].unix,
+                            "awakeHR": activeMedian])
                 let duration = run[run.count - 1].unix - run[0].unix + 1
                 guard duration >= minSleepS else { continue }
             // A short evening rest or lying still is easily mistaken for
@@ -308,6 +312,15 @@ enum SleepDetect {
                     print("[SleepDetect] Autonomic onset gate advanced start by \(autonomicBacktrack / 60) min to \(Date(timeIntervalSince1970: TimeInterval(verifiedStart)))")
                 }
             }
+            // Validate a discordant awake lead after the legacy boundary proposals.
+            // A proposal or a late firmware hint cannot override observed settling.
+            switch qualifiedAwakeLeadOnset(in: run, awakeHR: activeMedian,
+                                          proposed: verifiedStart, traceSink: traceSink) {
+            case .settled(let onset): verifiedStart = onset
+            case .unresolved where verifiedStart == run[0].unix: continue
+            case .unresolved, .unchallenged: break
+            }
+
             // A trimmed onset must still leave a real sleep-length window.
             // Otherwise an hours-long quiet evening with only a few minutes
             // of declared sleep could pass the earlier duration check.
@@ -357,7 +370,9 @@ enum SleepDetect {
                 nextUnix = sample.unix
             }
             if let upStart, upSeconds >= 300 {
-                verifiedEnd = upStart - 1
+                verifiedEnd = (observedWakeBeforeBandUp(run, upStart: upStart,
+                                                        earliest: verifiedStart + minSleepS,
+                                                        traceSink: traceSink) ?? upStart) - 1
             } else if let terminalUp = run.last(where: { $0.sleepState == 3 }),
                       let lastSample = run.last,
                       lastSample.unix - terminalUp.unix <= 60 {
@@ -480,6 +495,9 @@ enum SleepDetect {
                     lastMovingUnix = nil
                 }
             }
+            traceSink?(["gate": "onsetBoundary", "verdict": "candidateAccepted", "version": onsetRecipe,
+                        "actigraphyStart": fullRun[0].unix, "segmentStart": run[0].unix,
+                        "selected": verifiedStart, "wake": verifiedEnd + 1])
             periods.append(
                 SleepPeriod(
                     startUnix: verifiedStart,
@@ -512,24 +530,193 @@ enum SleepDetect {
         }
     }
 
-    /// The broad actigraphy run is a candidate. If firmware has not
-    /// corroborated it, publish the onset only after a local, measured
-    /// transition from higher HR to dense stillness at its left boundary.
-    static func hasObservedSleepOnset(at onset: Int, samples: [V18Sample]) -> Bool {
-        let window = 5 * 60
-        guard onset >= window, onset <= Int.max - window else { return false }
-        let nearby = samples.filter { onset - window <= $0.unix && $0.unix < onset + window }
-        let observed = HistoricalCaptureRecovery.merged(nearby).values.filter {
-            $0.wearing && (35...220).contains($0.heartRate)
+    /// Locate an observed awakening immediately before sustained band-up.
+    /// The band can report sleep through the start of morning activity.
+    /// A later four-minute resettling block disqualifies an earlier burst.
+    private static func observedWakeBeforeBandUp(_ run: [V18Sample], upStart: Int,
+                                                 earliest: Int, traceSink: TraceSink?) -> Int? {
+        let from = max(earliest, upStart - 12 * 60)
+        let nearby = run.filter {
+            from - 180 <= $0.unix && $0.unix < upStart + 300
+                && $0.wearing && (35...220).contains($0.heartRate)
+                && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
         }
-        let before = observed.filter { $0.unix < onset }
+        let after = nearby.filter { $0.unix >= upStart && $0.sleepState == 3 }
+        guard after.count >= 270, after.filter({ ($0.dynamicAccelG ?? 0) > 0.03 }).count >= 45 else {
+            return nil
+        }
+        var prior: V18Sample?
+        for row in nearby {
+            defer { prior = row }
+            guard row.unix >= from, row.unix < upStart - 60,
+                  (row.dynamicAccelG ?? 0) > 0.03,
+                  prior.map({ $0.unix == row.unix - 1 && ($0.dynamicAccelG ?? 0) <= 0.03 }) == true
+            else { continue }
+            let before = nearby.filter { row.unix - 180 <= $0.unix && $0.unix < row.unix }
+            let firstMinute = nearby.filter { row.unix <= $0.unix && $0.unix < row.unix + 60 }
+            let resting = Stats.median(before.map(\.heartRate))
+            guard before.filter({ ($0.dynamicAccelG ?? .infinity) <= 0.015 }).count >= 162,
+                  firstMinute.count >= 54,
+                  firstMinute.filter({ ($0.dynamicAccelG ?? 0) > 0.03 }).count >= 12,
+                  Stats.median(firstMinute.map(\.heartRate)) >= resting + 10,
+                  Stats.median(after.map(\.heartRate)) >= resting + 10 else { continue }
+            var resumed = false
+            for start in stride(from: row.unix + 60, through: upStart - 240, by: 30) {
+                let block = nearby.filter { start <= $0.unix && $0.unix < start + 240 }
+                guard block.count >= 216 else {
+                    resumed = true   // Missing coverage cannot establish continuous wake.
+                    break
+                }
+                if block.filter({ ($0.dynamicAccelG ?? .infinity) <= 0.015 }).count >= 216,
+                   Stats.median(block.map(\.heartRate)) <= resting + 5 {
+                    resumed = true
+                    break
+                }
+            }
+            guard !resumed else { continue }
+            traceSink?(["gate": "bandUpWake", "verdict": "selected", "bandUp": upStart,
+                        "wake": row.unix, "restingHR": resting])
+            return row.unix
+        }
+        return nil
+    }
+
+    private static let onsetWindowS = 10 * 60
+
+    private enum OnsetQualification {
+        case unchallenged
+        case unresolved
+        case settled(Int)
+    }
+
+    private struct OnsetEvidence {
+        let worn: [V18Sample]
+        let measured: [V18Sample]
+        let hr: Double
+        let spread: Double
+        let quiet: Int
+        let moving: Int
+        let motionBursts: Int
+        let postureChanges: Int
+        let states: [String: Int]
+
+        init(_ rows: [V18Sample]) {
+            worn = rows.filter { $0.wearing && (35...220).contains($0.heartRate) }
+            measured = worn.filter { $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true }
+            let rates = worn.map(\.heartRate).sorted()
+            hr = Stats.median(rates)
+            spread = rates.isEmpty ? 0 : Double(rates[(rates.count - 1) * 9 / 10] - rates[rates.count / 10])
+            quiet = measured.filter { ($0.dynamicAccelG ?? .infinity) <= 0.015 }.count
+            let movingRows = measured.filter { ($0.dynamicAccelG ?? 0) > 0.03 }
+            moving = movingRows.count
+            motionBursts = movingRows.isEmpty ? 0 : 1 + zip(movingRows, movingRows.dropFirst())
+                .filter { $1.unix - $0.unix > 1 }.count
+            postureChanges = zip(worn, worn.dropFirst()).filter { a, b in
+                guard b.unix == a.unix + 1,
+                      let ax = a.gravityXG, let ay = a.gravityYG, let az = a.gravityZG,
+                      let bx = b.gravityXG, let by = b.gravityYG, let bz = b.gravityZG else { return false }
+                return hypot(hypot(ax - bx, ay - by), az - bz) > 0.12
+            }.count
+            states = worn.reduce(into: [:]) { counts, row in
+                counts[row.sleepState.map(String.init) ?? "unknown", default: 0] += 1
+            }
+        }
+
+        func isSettled(seconds: Int) -> Bool {
+            measured.count * 10 >= seconds * 9 && quiet * 10 >= seconds * 8
+                && moving * 10 <= seconds && spread <= 10
+                && postureChanges * 20 <= seconds && states["3", default: 0] * 10 <= seconds
+        }
+    }
+
+    /// Correct a dense, motion-discordant onset prefix only when a later
+    /// autonomic and actigraphy transition is observable in the same run.
+    /// Search forward from the actual candidate, so lagging firmware neither
+    /// sets the boundary nor determines the size of the search.
+    private static func qualifiedAwakeLeadOnset(in run: [V18Sample], awakeHR: Double,
+                                                proposed: Int, traceSink: TraceSink?) -> OnsetQualification {
+        guard let first = run.first?.unix, let last = run.last?.unix,
+              last - first >= onsetWindowS * 2 else { return .unchallenged }
+        let rows = Dictionary(uniqueKeysWithValues: run.map { ($0.unix, $0) })
+        func evidence(at start: Int, seconds: Int) -> OnsetEvidence {
+            OnsetEvidence((start..<(start + seconds)).compactMap { rows[$0] })
+        }
+        let lead = evidence(at: first, seconds: onsetWindowS)
+        guard lead.measured.count >= onsetWindowS * 9 / 10,
+              lead.states["1", default: 0] + lead.states["2", default: 0] <= onsetWindowS / 5,
+              lead.moving >= onsetWindowS / 10 else {
+            return .unchallenged
+        }
+        var rejected: [Int] = []
+        for onset in stride(from: first + onsetWindowS, through: last - onsetWindowS + 1, by: 60) {
+            let initial = evidence(at: onset, seconds: 60)
+            guard initial.isSettled(seconds: 60) else { continue }
+            // An isolated quiet minute next to another active bout cannot
+            // open the sustained window. Require the immediate lead-in too.
+            let firstThreeMinutes = evidence(at: onset, seconds: 180)
+            let settled = evidence(at: onset, seconds: onsetWindowS)
+            guard firstThreeMinutes.isSettled(seconds: 180),
+                  settled.isSettled(seconds: onsetWindowS),
+                  initial.hr <= settled.hr + 3,
+                  settled.hr <= awakeHR - 5,
+                  lead.hr >= settled.hr + 4,
+                  lead.moving >= settled.moving * 2 || lead.spread >= settled.spread + 4 else {
+                rejected.append(onset)
+                continue
+            }
+            traceSink?(["gate": "qualifiedOnset", "verdict": "selected", "version": onsetRecipe,
+                        "candidate": first, "proposed": proposed, "selected": onset,
+                        "awakeHR": awakeHR, "leadHR": lead.hr, "settledHR": settled.hr,
+                        "settledHRSpread": settled.spread, "quietSeconds": settled.quiet,
+                        "movingSeconds": settled.moving, "motionBursts": settled.motionBursts,
+                        "leadMotionBursts": lead.motionBursts, "leadStates": lead.states,
+                        "motionCoverageSeconds": settled.measured.count, "wornSeconds": settled.worn.count,
+                        "postureChanges": settled.postureChanges, "states": settled.states,
+                        "rrSeconds": settled.worn.filter { row in
+                            row.rrIntervalsMS.contains { (300...2000).contains($0) }
+                        }.count,
+                        "backtrackSeconds": max(0, proposed - onset), "rejected": rejected,
+                        "reason": "localHRAndMotionSettling", "confidence": "corroborated"])
+            return .settled(onset)
+        }
+        traceSink?(["gate": "qualifiedOnset", "verdict": "unresolved", "version": onsetRecipe,
+                    "candidate": first, "proposed": proposed, "awakeHR": awakeHR,
+                    "leadHR": lead.hr, "rejected": rejected, "confidence": "insufficient"])
+        return .unresolved
+    }
+
+    /// Confirm an onset based on a measured local transition. A broad
+    /// actigraphy run alone must not activate publication without firmware
+    /// corroboration or this independent physiological evidence.
+    static func hasObservedSleepOnset(at onset: Int, samples: [V18Sample]) -> Bool {
+        let fiveMinutes = 5 * 60
+        guard onset >= onsetWindowS, onset <= Int.max - onsetWindowS else { return false }
+        let nearby = samples.filter {
+            onset - onsetWindowS <= $0.unix && $0.unix < onset + onsetWindowS
+        }
+        let observed = HistoricalCaptureRecovery.merged(nearby).values
+            .filter { $0.wearing && (35...220).contains($0.heartRate) }
+            .sorted { $0.unix < $1.unix }
+        let before = observed.filter { onset - fiveMinutes <= $0.unix && $0.unix < onset }
         let settled = observed.filter { row in
-            row.unix >= onset && row.sleepState != 3
+            onset <= row.unix && row.unix < onset + fiveMinutes && row.sleepState != 3
                 && (row.dynamicAccelG.map { (0...0.02).contains($0) } ?? false)
         }
-        guard before.count >= 270, settled.count >= 270 else { return false }
-        return Stats.median(before.map { Double($0.heartRate) })
-            >= Stats.median(settled.map { Double($0.heartRate) }) + 8
+        if before.count >= 270, settled.count >= 270,
+           Stats.median(before.map(\.heartRate)) >= Stats.median(settled.map(\.heartRate)) + 8 {
+            return true
+        }
+        let lead = OnsetEvidence(observed.filter { $0.unix < onset })
+        let after = OnsetEvidence(observed.filter { $0.unix >= onset })
+        // A drop from activity to sedentary rest can be immediate. The
+        // modest-drop route needs a mixed, already-inactive lead with
+        // intermittent wrist motion, as opposed to a sustained active block.
+        return lead.measured.count >= onsetWindowS * 9 / 10
+            && lead.quiet >= onsetWindowS * 3 / 10
+            && lead.moving >= onsetWindowS / 10
+            && after.isSettled(seconds: onsetWindowS)
+            && lead.hr >= after.hr + 4
+            && lead.moving >= after.moving * 2
     }
 
     /// Confirm the detector's chosen boundary from observed post-wake
