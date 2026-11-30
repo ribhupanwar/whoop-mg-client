@@ -148,7 +148,9 @@ final class WatchRunningRecorderTests: XCTestCase {
         let startTime = Date()
         
         for i in 0..<150 {
-            let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: startTime.addingTimeInterval(Double(i * 10)))
+            // Use past timestamps to avoid future-timestamp filtering (abs(timeIntervalSinceNow) <= 10)
+            let timestamp = startTime.addingTimeInterval(Double(-150 + i * 10))
+            let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: timestamp)
             recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc])
             
             // Move ~10m per step
