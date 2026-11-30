@@ -145,11 +145,12 @@ final class WatchRunningRecorderTests: XCTestCase {
         // Simulate running 1.5km
         var currentLat = 37.7749
         var currentLon = -122.4194
-        let startTime = Date()
+        let now = Date()
         
         for i in 0..<150 {
-            // Use past timestamps to avoid future-timestamp filtering (abs(timeIntervalSinceNow) <= 10)
-            let timestamp = startTime.addingTimeInterval(Double(-150 + i * 10))
+            // Use timestamps within 10 seconds of now to pass the future-timestamp filter
+            // (abs(timeIntervalSinceNow) <= 10) - use small increments around now
+            let timestamp = now.addingTimeInterval(Double(i) * 0.05) // 0 to 7.5 seconds from now
             let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: timestamp)
             recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc])
             
