@@ -337,7 +337,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload test results bundle
-if: always()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ios-test-results
