@@ -700,13 +700,14 @@ struct HomeView: View {
             healthColor = .appMuted
         }
 
-        let stress = store.band.stress
-        let lastMeasured = stress.lastMeasuredPoint(in: store.band.summary?.stressSeries)
+        let stress = StressMonitorPresentation(v2: store.band.stressEngineV2,
+            legacy: store.band.stress, legacySeries: store.band.summary?.stressSeries ?? [],
+            now: Date(), provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
         let stressColor: Color
-        switch demo ? "low" : stress.band {
-        case "low": stressColor = .appSleep
-        case "elevated": stressColor = .appGood
-        case "high": stressColor = .appWarn
+        switch demo ? "LOW" : stress.band {
+        case "LOW": stressColor = .appSleep
+        case "MEDIUM": stressColor = .appGood
+        case "HIGH": stressColor = .appWarn
         default: stressColor = .appMuted
         }
 
@@ -726,13 +727,11 @@ struct HomeView: View {
             NavigationLink(value: Route.stress) {
                 tapCard(
                     title: "Stress monitor",
-                    pill: (demo ? SampleData.stressHome : (stress.index ?? lastMeasured?.index)).map { String(format: "%.1f", $0) } ?? "—",
+                    pill: (demo ? SampleData.stressHome : stress.index).map { String(format: "%.1f", $0) } ?? "—",
                     pillColor: stressColor,
-                    state: demo ? "LOW" : (lastMeasured == nil ? stress.band.uppercased() : "LAST MEASURED"),
+                    state: demo ? "LOW" : stress.band,
                     stateColor: stressColor,
-                    detail: demo ? "11:49 · sample" : (lastMeasured.map {
-                        "Stale · " + Date(timeIntervalSince1970: Double($0.unix)).formatted(date: .omitted, time: .shortened)
-                    } ?? stress.reason ?? (stress.diagnostics?.unclampedScore.map { $0 <= 0 } == true ? "HRV at/above baseline" : "Awake-quiet estimate"))
+                    detail: demo ? "11:49 · sample" : stress.status
                 )
             }
             .buttonStyle(.plain)
