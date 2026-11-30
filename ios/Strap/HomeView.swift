@@ -599,6 +599,7 @@ struct HomeView: View {
             .padding(.top, 5)
         }
         .padding(.bottom, 18)
+    }
 
     private func whoopComparisonCell(reference: Double?, local: Double?, percent: Bool) -> some View {
         VStack(spacing: 2) {
@@ -617,7 +618,6 @@ struct HomeView: View {
         .foregroundStyle(Color.appMuted)
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
-    }
     }
 
     private func percentText(_ value: Int?) -> String {
