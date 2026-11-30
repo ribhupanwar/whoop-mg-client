@@ -1040,8 +1040,7 @@ final class BandLink: NSObject, ObservableObject {
             )
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
-            // V3 research uses the retained, corrected sleep sessions rather
-            // than the preliminary capture windows. It does not select V2.
+            // V3 research uses the retained, corrected sleep sessions, not preliminary capture windows.
             fresh.stressEngineV3 = StressEngineV3.build(samples: samples, sleep: sleepWindows,
                 workouts: fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) },
                 nowUnix: Int(Date().timeIntervalSince1970), calendar: calendar)
@@ -1406,7 +1405,8 @@ final class BandLink: NSObject, ObservableObject {
                 deepQuietWindows: Hrv.restingWindowDiagnostics(
                     samples.filter { sample in deep.contains { $0.contains(sample.unix) } }, minWindowS: 300),
                 recomputedRHR: Hrv.restingHeartRate(samples, windowS: 300),
-                shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep),
+                shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep,
+                    sleepBounds: session.isComplete ? session.startUnix..<session.endUnix : nil),
                 hrvWindowEvidence: RecoveryDiagnostics.hrvWindowEvidence(samples: samples, session: session),
                 sleepAnalysis: sleepAnalysis,
                 upcomingSleepPlan: upcomingSleepPlan,

@@ -140,7 +140,8 @@ enum SleepReport {
         samples: [V18Sample], session: SleepSession, needHours: Double,
         nights: [NightSpan], sleepBaseline: Baseline?,
         sleepNeedBreakdown: SleepNeedBreakdown? = nil,
-        nocturnalStressV2: StressEngineV2.StressSplitV2? = nil
+        nocturnalStressV2: StressEngineV2.StressSplitV2? = nil,
+        useSPC2: Bool = true
     ) -> SleepAnalysis? {
         guard let asleep = session.asleepHours, let efficiency = session.efficiencyPct,
               needHours.isFinite, needHours > 0 else { return nil }
@@ -154,13 +155,19 @@ enum SleepReport {
         var components = [hoursPct, efficiency]
         if let pct = consistencyResult.pct { components.append(pct) }
         if let high = stress.highPct { components.append(100 - high) }
+        let legacy = Stats.mean(components)
+        let decision = SleepPerformanceSPC2.select(
+            asleepHours: asleep, needHours: needHours,
+            consistencyPct: consistencyResult.pct, legacyScore: legacy,
+            enabled: useSPC2)
         return SleepAnalysis(
             hours: asleep, needHours: needHours,
             hoursVsNeededPct: hoursPct, efficiencyPct: efficiency,
             wakeEvents: session.movementBouts,
             consistencyPct: consistencyResult.pct, consistencyNights: consistencyResult.nights,
-            stress: stress, performancePct: Stats.mean(components), nocturnalStressV2: nocturnalStressV2,
-            sleepNeedBreakdown: sleepNeedBreakdown
+            stress: stress, performancePct: decision.score, nocturnalStressV2: nocturnalStressV2,
+            sleepNeedBreakdown: sleepNeedBreakdown, performanceModel: decision.model,
+            legacyPerformancePct: legacy
         )
     }
 

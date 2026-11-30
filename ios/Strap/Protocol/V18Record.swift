@@ -178,6 +178,17 @@ enum HistoricalRecordSelection {
         let candidateHRValid = (V18Decoder.minHR...V18Decoder.maxHR).contains(candidate.heartRate)
         let currentHRValid = (V18Decoder.minHR...V18Decoder.maxHR).contains(current.heartRate)
         if candidateHRValid != currentHRValid { return candidateHRValid }
+        // Both records lack a valid HR (off-skin / optical dropout): prefer
+        // the one carrying richer auxiliary channels (motion, steps, skin temp).
+        if candidate.heartRate == 0 && current.heartRate == 0 {
+            let candidateRichness = (candidate.dynamicAccelG != nil ? 1 : 0)
+                + (candidate.stepCadence != nil ? 1 : 0)
+                + (candidate.skinTempC != nil ? 1 : 0)
+            let currentRichness = (current.dynamicAccelG != nil ? 1 : 0)
+                + (current.stepCadence != nil ? 1 : 0)
+                + (current.skinTempC != nil ? 1 : 0)
+            if candidateRichness != currentRichness { return candidateRichness > currentRichness }
+        }
         // Match the HRV replay selector: invalid/padding RR words must not
         // displace a shorter record containing more usable beat intervals.
         let candidateValidRR = candidate.rrIntervalsMS.filter {
@@ -274,6 +285,7 @@ enum V18Decoder {
         }
 
         let sleepByte = inner.count > 73 ? Int(inner[73]) : nil
+        // inner[74] is frame byte 82 (8-byte Format-1 header + 74).
         let spo2Raw = inner.count > 74 ? Int(inner[74]) : nil
         let spo2 = spo2Candidate(raw: spo2Raw)
         let respRaw = inner.count > 35 ? Int(inner[35]) : nil

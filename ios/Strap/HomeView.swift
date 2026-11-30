@@ -36,6 +36,7 @@ struct HomeView: View {
     @State private var showDeviceSettings = false
     @State private var showDashboardCustomize = false
     @State private var showSleepEditor = false
+    @State private var continuingSleepSessionID: String?
     @State private var confirmHomeEndSleep = false
     @State private var confirmHomeSleepCorrection = false
     @State private var endSleepSessionID: String?
@@ -330,6 +331,7 @@ struct HomeView: View {
                             }
                         }
                         .disabled(!sleepEditorIsCurrent || correctedSleepEnd <= correctedSleepStart
+                            || correctedSleepEnd > Date()
                             || correctedSleepEnd.timeIntervalSince(correctedSleepStart) > 86400)
                     }
                 }
@@ -843,21 +845,66 @@ struct HomeView: View {
 
     private var provisionalSleepNotice: some View {
         Panel {
-            HStack(alignment: .top, spacing: 12) {
-                SleepCrescentGlyph(size: 16, color: Color.appSleep)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(store.band.summary?.latestSleepOnsetPending == true
-                         ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .foregroundStyle(Color.appSleep)
-                    Text("Waiting for more band history to confirm this sleep session.")
-                        .font(StrapTypography.body(12))
-                        .foregroundStyle(Color.appMuted)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    SleepCrescentGlyph(size: 16, color: Color.appSleep)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(store.band.summary?.latestSleepOnsetPending == true
+                             ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .foregroundStyle(Color.appSleep)
+                        Text("Waiting for more band history to confirm this sleep session.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("home.sleep.provisionalWake")
+
+                if store.band.summary?.latestSleepOnsetPending != true,
+                   let session = store.band.latestSleepSession, !session.isEdited {
+                    HStack(spacing: 10) {
+                        Button {
+                            continuingSleepSessionID = nil
+                            openHomeSleepEditor(wakeNow: true)
+                        } label: {
+                            Text("I'M AWAKE")
+                                .font(StrapTypography.body(11, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.appSleep, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(Color.black)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(currentSleepEditorSnapshot == nil)
+                        .accessibilityIdentifier("home.sleep.manualWake")
+                        .accessibilityHint("Review and save your actual wake-up time")
+
+                        Button {
+                            continuingSleepSessionID = session.lifecycleID
+                            store.band.resumeHistoryProcessing()
+                        } label: {
+                            Text("STILL SLEEPING")
+                                .font(StrapTypography.body(11, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(Color.appFG)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.sleep.continue")
+                        .accessibilityHint("Keep automatic sleep detection and do not save a manual wake time")
+                    }
+                    if currentSleepEditorSnapshot == nil {
+                        Text("Sleep history is updating. Wake-time editing is available when the current window is ready.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    } else if continuingSleepSessionID == session.lifecycleID {
+                        Text("Automatic detection continues. No manual wake time was saved.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("home.sleep.provisionalWake")
         }
     }
 
@@ -1098,11 +1145,11 @@ struct HomeView: View {
         showSleepEditor = false
     }
 
-    private func openHomeSleepEditor() {
+    private func openHomeSleepEditor(wakeNow: Bool = false) {
         guard let snapshot = currentSleepEditorSnapshot else { return }
         sleepEditorSnapshot = snapshot
         correctedSleepStart = Date(timeIntervalSince1970: Double(snapshot.displayed[0]))
-        correctedSleepEnd = Date(timeIntervalSince1970: Double(snapshot.displayed[1]))
+        correctedSleepEnd = wakeNow ? Date() : Date(timeIntervalSince1970: Double(snapshot.displayed[1]))
         showSleepEditor = true
     }
 
