@@ -783,8 +783,11 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
         // A replayed or re-analyzed finalized session must not bring back the
         // Sleep Detected card or overwrite the last acknowledged journal.
         if phase == .completed || phase == .provisionalWake {
-            guard self.sessionID != sessionID,
-                  let previousEnd = endedAtUnix,
+            // A provisional wake has not set endedAtUnix yet.
+            let observedEnd = self.sessionID?.split(separator: "-").last.flatMap { Int($0) }
+            let previousEnd = endedAtUnix ?? (phase == .provisionalWake ? observedEnd : nil)
+            guard self.sessionID != sessionID, let previousEnd,
+                  let previousStart = confirmedStartUnix, previousEnd > previousStart,
                   startUnix >= previousEnd else { return }
         }
         self.sessionID = sessionID
