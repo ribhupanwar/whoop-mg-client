@@ -398,7 +398,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         guard phase == .recording else { return }
         for fix in locations {
             guard fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 30,
-                  abs(fix.timestamp.timeIntervalSinceNow) <= 10,
+                  (hardwareEnabled == false || abs(fix.timestamp.timeIntervalSinceNow) <= 10),
                   fix.coordinate.latitude.isFinite, fix.coordinate.longitude.isFinite else { continue }
             
             metrics.gpsAccuracy = fix.horizontalAccuracy
