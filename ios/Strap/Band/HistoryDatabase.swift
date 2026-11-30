@@ -30,6 +30,11 @@ final class HistoryDatabase {
                 try execute("CREATE INDEX IF NOT EXISTS live_rr_unix ON live_rr_record(unix)")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
+                // Durable per-minute stress records. Keyed by (model_version, unix)
+                // so a model-version bump invalidates affected minutes while
+                // unchanged completed work is reused on replay.
+                try execute("CREATE TABLE IF NOT EXISTS stress_minute (model_version INTEGER NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (model_version, unix))")
+                try execute("CREATE INDEX IF NOT EXISTS stress_minute_unix ON stress_minute(unix)")
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
@@ -244,6 +249,67 @@ final class HistoryDatabase {
             changed += Int(sqlite3_changes(db))
         }
         return changed
+    }
+
+    // MARK: - Stress minute persistence
+
+    /// Persist scored stress minutes for a model version. Idempotent: a minute
+    /// already stored for `(modelVersion, unix)` is left untouched, so replaying
+    /// the same capture never duplicates or mutates durable history. Returns the
+    /// number of newly inserted minutes.
+    @discardableResult
+    func commitStressMinutes(_ minutes: [StressEngineV2.StressMinute],
+                             modelVersion: Int) throws -> Int {
+        guard !minutes.isEmpty else { return 0 }
+        let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload) VALUES (?, ?, ?)")
+        defer { sqlite3_finalize(statement) }
+        var changed = 0
+        for minute in minutes {
+            sqlite3_reset(statement); sqlite3_clear_bindings(statement)
+            sqlite3_bind_int64(statement, 1, Int64(modelVersion))
+            sqlite3_bind_int64(statement, 2, Int64(minute.unix))
+            bind(try encoder.encode(minute), to: statement, column: 3)
+            guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+            changed += Int(sqlite3_changes(db))
+        }
+        return changed
+    }
+
+    /// Load durable stress minutes for a model version within an inclusive
+    /// range, ordered chronologically. Used for replay and historical continuity.
+    func stressMinutes(modelVersion: Int, from start: Int, through end: Int) throws -> [StressEngineV2.StressMinute] {
+        let statement = try prepare("SELECT payload FROM stress_minute WHERE model_version = ? AND unix BETWEEN ? AND ? ORDER BY unix")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(modelVersion))
+        sqlite3_bind_int64(statement, 2, Int64(start)); sqlite3_bind_int64(statement, 3, Int64(end))
+        var rows: [StressEngineV2.StressMinute] = []
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return rows }
+            guard status == SQLITE_ROW else { throw failure() }
+            rows.append(try decoder.decode(StressEngineV2.StressMinute.self, from: blob(statement, column: 0)))
+        }
+    }
+
+    /// Newest durable stress minute at or before `unix` for a model version, or
+    /// nil. Backs live/historical continuity across syncs without recomputation.
+    func latestStressMinute(modelVersion: Int, atOrBefore unix: Int) throws -> StressEngineV2.StressMinute? {
+        let statement = try prepare("SELECT payload FROM stress_minute WHERE model_version = ? AND unix <= ? ORDER BY unix DESC LIMIT 1")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(modelVersion))
+        sqlite3_bind_int64(statement, 2, Int64(unix))
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        return try decoder.decode(StressEngineV2.StressMinute.self, from: blob(statement, column: 0))
+    }
+
+    func stressMinuteCount(modelVersion: Int) throws -> Int {
+        let statement = try prepare("SELECT COUNT(*) FROM stress_minute WHERE model_version = ?")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(modelVersion))
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
     private func readSamples(_ s: OpaquePointer) throws -> [V18Sample] {

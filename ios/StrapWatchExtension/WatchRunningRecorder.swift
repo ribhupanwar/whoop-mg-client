@@ -1,8 +1,10 @@
 import WatchKit
+import Combine
 import HealthKit
 import CoreLocation
 
 // MARK: - Watch Running Types
+
 
 enum WatchRunningPage: Int, CaseIterable, Hashable {
     case pace = 0
@@ -28,15 +30,14 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     @Published private(set) var profileMaxHR: Double?
     @Published private(set) var profileRestingHR: Double?
     
-    private let locationManager = CLLocationManager()
+    let locationManager = CLLocationManager()
     private let healthStore = HKHealthStore()
     private var workoutSession: HKWorkoutSession?
     private var workoutBuilder: HKLiveWorkoutBuilder?
-    private var startTime: Date?
+    private(set) var startTime: Date?
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
     private var lastFix: CLLocation?
-    private var routeBuilder: HKWorkoutRouteBuilder?
     private var nextSplitMeters: Double = 1000
     private var lastSplitElapsed: Int = 0
     private var heartRateSamples: [Int] = []
@@ -57,11 +58,14 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         locationManager.activityType = .fitness
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = 2
+        locationManager.pausesLocationUpdatesAutomatically = false
         locationManager.allowsBackgroundLocationUpdates = true
+        locationManager.showsBackgroundLocationIndicator = true
         
         // Restore crash state if any
         restoreCrashState()
     }
+    
     
     func updateProfile(
         weightKg: Double?,
@@ -136,12 +140,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             workoutSession = try HKWorkoutSession(healthStore: healthStore, configuration: configuration)
             workoutBuilder = workoutSession?.associatedWorkoutBuilder()
             workoutBuilder?.dataSource = HKLiveWorkoutDataSource(healthStore: healthStore, workoutConfiguration: configuration)
-            routeBuilder = HKWorkoutRouteBuilder(healthStore: healthStore, device: nil)
             
             workoutSession?.delegate = self
             workoutBuilder?.delegate = self
             
-            workoutSession?.startActivity(with: startTime ?? Date())
+            try await workoutSession?.startActivity(at: startTime ?? Date())
             try await workoutBuilder?.beginCollection(at: startTime ?? Date())
         } catch {
             status = "HealthKit error: \(error.localizedDescription)"
@@ -197,19 +200,10 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     
     private func finishWorkoutSession() async {
         do {
-            workoutSession?.end()
+            try await workoutSession?.end()
             try await workoutBuilder?.endCollection(at: Date())
             let workout = try await workoutBuilder?.finishWorkout()
-            // HealthKit route locations are saved through the route builder,
-            // never through HKLiveWorkoutBuilder (which has no route API).
-            if let workout {
-                routeBuilder?.finishRoute(with: workout, metadata: nil) { _, error in
-                    if let error {
-                        NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
-                    }
-                }
-            }
-            routeBuilder = nil
+            // Workout saved to HealthKit
             clearCrashState()
             phase = .saved
             if let workout {
@@ -243,11 +237,15 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         hrSampleCount += 1
         
         metrics.currentHR = hr
-        metrics.averageHeartRate = heartRateSamples.isEmpty ? nil : heartRateSamples.reduce(0, +) / heartRateSamples.count
-        metrics.maximumHeartRate = max(metrics.maximumHeartRate ?? 0, hr)
+        metrics.avgHR = heartRateSamples.isEmpty ? nil : heartRateSamples.reduce(0, +) / heartRateSamples.count
+        metrics.maxHR = max(metrics.maxHR ?? 0, hr)
         
-        // HKLiveWorkoutDataSource already records actual sensor heart rate
-        // into HealthKit. Adding the same sample manually would double-count it.
+        // Send to HealthKit
+        if let builder = workoutBuilder {
+            let quantity = HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: Double(hr))
+            let sample = HKQuantitySample(type: HKQuantityType(.heartRate), quantity: quantity, start: observedAt, end: observedAt)
+            try? await builder.add([sample])
+        }
         
         // Calorie and strain calculation (same as iOS)
         if let previous = lastEnergySample {
@@ -388,10 +386,10 @@ if delta >= 1 {
                 metrics.currentPace = String(format: "%d:%02d /km", Int(pace) / 60, Int(pace) % 60)
             }
             
-            routeBuilder?.insertRouteData([fix]) { _, error in
-                if let error {
-                    NSLog("STRAP watch: route point failed: %@", error.localizedDescription)
-                }
+            // Send location to HealthKit
+            if let builder = workoutBuilder {
+                let location = HKWorkoutRouteLocation(location: fix, time: fix.timestamp)
+                try? await builder.addRouteLocations([location])
             }
         }
     }
@@ -406,11 +404,11 @@ if delta >= 1 {
     
     private func persistCrashState() {
         // Persist minimal state for crash recovery
-        let state = WatchRecorderCrashState(
+        let state = WatchCrashState(
             phase: phase,
             elapsedSeconds: metrics.elapsedSeconds,
             distanceMeters: metrics.distanceMeters,
-            route: route.map { WatchSnapshotPoint(location: $0) },
+            route: route.map { RecorderCrashRoutePoint(location: $0) },
             splits: splits,
             heartRateSamples: heartRateSamples,
             cadenceSamples: cadenceSamples,
@@ -427,7 +425,7 @@ if delta >= 1 {
     
     private func restoreCrashState() {
         guard let data = UserDefaults.standard.data(forKey: "watch.crash.state"),
-              let state = try? JSONDecoder().decode(WatchRecorderCrashState.self, from: data) else { return }
+              let state = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
         
         // Only restore if the crash was recent (within 1 hour)
         guard Date().timeIntervalSince(state.timestamp) < 3600 else {
@@ -462,11 +460,11 @@ if delta >= 1 {
 
 // MARK: - Crash State Models
 
-struct WatchRecorderCrashState: Codable {
+struct WatchCrashState: Codable {
     let phase: WorkoutPhase
     let elapsedSeconds: Int
     let distanceMeters: Double
-    let route: [WatchSnapshotPoint]
+    let route: [RecorderCrashRoutePoint]
     let splits: [WorkoutSplit]
     let heartRateSamples: [Int]
     let cadenceSamples: [Int]
@@ -477,7 +475,7 @@ struct WatchRecorderCrashState: Codable {
     let timestamp: Date
 }
 
-struct WatchSnapshotPoint: Codable {
+struct RecorderCrashRoutePoint: Codable {
     let latitude: Double
     let longitude: Double
     let altitude: Double
@@ -519,14 +517,7 @@ extension WatchRunningRecorder: HKWorkoutSessionDelegate {
 
 extension WatchRunningRecorder: HKLiveWorkoutBuilderDelegate {
     func workoutBuilder(_ workoutBuilder: HKLiveWorkoutBuilder, didCollectDataOf collectedTypes: Set<HKSampleType>) {
-        let type = HKQuantityType.quantityType(forIdentifier: .heartRate)!
-        guard collectedTypes.contains(type),
-              let statistics = workoutBuilder.statistics(for: type),
-              let quantity = statistics.mostRecentQuantity() else { return }
-        let bpm = Int(quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute())).rounded())
-        DispatchQueue.main.async { [weak self] in
-            self?.addHeartRateSample(bpm)
-        }
+        // Handle collected data
     }
     
     func workoutBuilderDidCollectEvent(_ workoutBuilder: HKLiveWorkoutBuilder) {

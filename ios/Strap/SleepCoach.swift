@@ -156,11 +156,20 @@ enum SleepCoach {
         return result.values.sorted { $0.dateKey < $1.dateKey }
     }
 
-    static func sleepNeed(baseNeedHours: Double, debtHours: Double?, additionalHours: Double = 0) -> SleepNeedBreakdown {
+    /// Additional sleep requirement from daytime strain, based on WHOOP patent and GenieMax models:
+    /// High-strain daytime exertion increases cellular recovery and slow-wave sleep requirements (up to 45 min).
+    static func strainAdditionalHours(dayStrain: Double) -> Double {
+        guard dayStrain.isFinite, dayStrain > 0 else { return 0 }
+        return (min(21.0, dayStrain) / 21.0) * 0.75
+    }
+
+    /// Sleep need incorporating daytime physical strain alongside baseline and accumulated debt.
+    static func sleepNeed(baseNeedHours: Double, debtHours: Double?, additionalHours: Double = 0, dayStrain: Double? = nil) -> SleepNeedBreakdown {
         let baseline = (5...12).contains(baseNeedHours) ? baseNeedHours : defaultBaselineHours
         let debt = debtHours.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let strainExtra = dayStrain.map { strainAdditionalHours(dayStrain: $0) } ?? 0
         return SleepNeedBreakdown(baselineHours: baseline, appliedDebtHours: min(debt ?? 0, debtCapHours),
-                                  additionalHours: additionalHours)
+                                  additionalHours: additionalHours + strainExtra)
     }
 
     /// A completed night cannot contribute to the target it is evaluated against.
@@ -181,10 +190,11 @@ enum SleepCoach {
         wakeMinutes: Int,
         measuredEfficiency: Double? = nil,
         scheduledWake: Date? = nil,
+        dayStrain: Double? = nil,
         calendar: Calendar = .current
     ) -> SleepRecommendation {
         let debt = debtHours.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-        let target = sleepNeed(baseNeedHours: baseNeedHours, debtHours: debt, additionalHours: intent.extraHours)
+        let target = sleepNeed(baseNeedHours: baseNeedHours, debtHours: debt, additionalHours: intent.extraHours, dayStrain: dayStrain)
         let need = target.totalHours
         let efficiency = measuredEfficiency.flatMap { $0 > 0 && $0 <= 1 ? $0 : nil }
         let timeInBed = need / (efficiency ?? 1)

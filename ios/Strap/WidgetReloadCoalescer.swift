@@ -5,13 +5,13 @@ import Foundation
 @MainActor
 final class WidgetReloadCoalescer {
     private let minimumInterval: TimeInterval
-    private let now: () -> TimeInterval
+    nonisolated private let now: @Sendable () -> TimeInterval
     private var lastReloadAt: TimeInterval?
     private var trailingTask: Task<Void, Never>?
     private var pendingAction: (@MainActor () -> Void)?
 
     nonisolated init(minimumInterval: TimeInterval = 60,
-                     now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+                     now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.minimumInterval = minimumInterval
         self.now = now
     }

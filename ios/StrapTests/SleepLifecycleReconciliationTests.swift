@@ -57,6 +57,33 @@ final class SleepLifecycleReconciliationTests: XCTestCase {
         XCTAssertEqual(lifecycle.sessionID, "\(earlyStart)-\(ongoingEnd)")
     }
 
+    func testCorrectedOnsetUpdatesCompletedNightWithoutReopeningJournal() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_700_000_000
+        let end = start + 6 * 3600
+        let originalID = "\(start)-\(end)"
+        lifecycle.confirm(sessionID: originalID, startUnix: start)
+        lifecycle.end(sessionID: originalID, at: end)
+        lifecycle.finishProcessing(sessionID: originalID, hasJournalQuestions: true)
+        lifecycle.acknowledgeJournal(sessionID: originalID)
+
+        let correctedStart = start + 35 * 60
+        let corrected = SleepPeriod(startUnix: correctedStart, endUnix: end - 1,
+                                    quietFraction: 0.96, meanHR: 62, wakeEvents: 1)
+        let correctedID = "\(correctedStart)-\(end)"
+        XCTAssertFalse(lifecycle.reconcileAutomaticExtension(corrected, id: correctedID,
+                                                             isEdited: false, isOngoing: true))
+        XCTAssertTrue(lifecycle.reconcileAutomaticExtension(corrected, id: correctedID,
+                                                            isEdited: false, isOngoing: false))
+        XCTAssertEqual(lifecycle.phase, .completed)
+        XCTAssertEqual(lifecycle.sessionID, correctedID)
+        XCTAssertEqual(lifecycle.confirmedStartUnix, correctedStart)
+        XCTAssertEqual(lifecycle.endedAtUnix, end)
+        XCTAssertTrue(lifecycle.journalPresented)
+        XCTAssertFalse(lifecycle.reconcileAutomaticExtension(corrected, id: correctedID,
+                                                             isEdited: false, isOngoing: false))
+    }
+
     func testEditedWakeBoundaryIsNeverOverriddenByAutomaticExtension() {
         var lifecycle = SleepLifecycleSnapshot()
         let start = 1_795_200_000
@@ -170,5 +197,100 @@ final class HomeProvisionalSleepNoticeTests: XCTestCase {
         XCTAssertTrue(reloaded.latestSleepWakePending)
         summary.sleepSessions = [SleepSession.make(samples: [], period: source, correctedTimes: [start, end - 60])]
         XCTAssertFalse(summary.latestSleepWakePending)
+    }
+
+    func testResumeFromDetectedIsIdempotentForOngoingSleep() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_795_200_000
+        let end = start + 7 * 3_600
+
+        lifecycle.confirm(sessionID: "\(start)-\(end)", startUnix: start)
+        XCTAssertEqual(lifecycle.phase, .detected)
+
+        // resume() from .detected (ongoing sleep) must keep it in .detected.
+        lifecycle.resume(sessionID: "\(start)-\(end)")
+        XCTAssertEqual(lifecycle.phase, .detected)
+        XCTAssertEqual(lifecycle.sessionID, "\(start)-\(end)")
+    }
+
+    func testResumeRejectsWrongSessionID() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_795_200_000
+        let end = start + 7 * 3_600
+
+        lifecycle.confirm(sessionID: "\(start)-\(end)", startUnix: start)
+        lifecycle.observeProvisionalWake(sessionID: "\(start)-\(end)")
+        XCTAssertEqual(lifecycle.phase, .provisionalWake)
+
+        // resume() with a different session ID must be rejected.
+        lifecycle.resume(sessionID: "different-session")
+        XCTAssertEqual(lifecycle.phase, .provisionalWake)
+        XCTAssertEqual(lifecycle.sessionID, "\(start)-\(end)")
+    }
+
+    func testConfirmFromProvisionalWakeStartsNewSession() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start1 = 1_795_200_000
+        let end1 = start1 + 7 * 3_600
+        let start2 = end1 + 3_600 // next night, after previous end
+        let end2 = start2 + 7 * 3_600
+
+        lifecycle.confirm(sessionID: "\(start1)-\(end1)", startUnix: start1)
+        lifecycle.observeProvisionalWake(sessionID: "\(start1)-\(end1)")
+        XCTAssertEqual(lifecycle.phase, .provisionalWake)
+
+        // confirm() a new session from .provisionalWake should succeed.
+        lifecycle.confirm(sessionID: "\(start2)-\(end2)", startUnix: start2)
+        XCTAssertEqual(lifecycle.phase, .detected)
+        XCTAssertEqual(lifecycle.sessionID, "\(start2)-\(end2)")
+        XCTAssertEqual(lifecycle.confirmedStartUnix, start2)
+        XCTAssertNil(lifecycle.endedAtUnix)
+    }
+
+    func testConfirmFromProvisionalWakeRejectsOverlappingSession() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_795_200_000
+        let end = start + 7 * 3_600
+
+        lifecycle.confirm(sessionID: "\(start)-\(end)", startUnix: start)
+        lifecycle.observeProvisionalWake(sessionID: "\(start)-\(end)")
+        XCTAssertEqual(lifecycle.phase, .provisionalWake)
+
+        // confirm() the same session (overlapping) should be rejected.
+        lifecycle.confirm(sessionID: "\(start)-\(end)", startUnix: start)
+        XCTAssertEqual(lifecycle.phase, .provisionalWake)
+    }
+
+    func testOngoingSleepStaysInDetectedNotProvisionalWake() {
+        // Simulates syncSleepLifecycle behavior: when isOngoing is true,
+        // resume() keeps the lifecycle in .detected and observeProvisionalWake()
+        // is not called.
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_795_200_000
+        let end = start + 7 * 3_600
+
+        lifecycle.confirm(sessionID: "\(start)-\(end)", startUnix: start)
+        XCTAssertEqual(lifecycle.phase, .detected)
+
+        // resume() only (no observeProvisionalWake) for ongoing sleep.
+        lifecycle.resume(sessionID: "\(start)-\(end)")
+        XCTAssertEqual(lifecycle.phase, .detected)
+        XCTAssertNil(lifecycle.endedAtUnix)
+    }
+
+    func testPrematureFinalizationPreventedWhenOngoing() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_795_200_000
+        let end = start + 7 * 3_600
+
+        lifecycle.confirm(sessionID: "\(start)-\(end)", startUnix: start)
+        lifecycle.observeProvisionalWake(sessionID: "\(start)-\(end)")
+        XCTAssertEqual(lifecycle.phase, .provisionalWake)
+
+        // resume() moves back to .detected; end() is not called,
+        // so the night is not prematurely finalized.
+        lifecycle.resume(sessionID: "\(start)-\(end)")
+        XCTAssertEqual(lifecycle.phase, .detected)
+        XCTAssertNil(lifecycle.endedAtUnix)
     }
 }

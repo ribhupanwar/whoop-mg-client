@@ -270,4 +270,22 @@ final class SleepCoachTests: XCTestCase {
         XCTAssertEqual(CoachFormat.duration(8.0 / 0.90 + 0.25), "9:08")
         XCTAssertEqual(CoachFormat.duration(5.0 + 49.0 / 60.0), "5:49")
     }
+
+    // MARK: - Strain-Dependent Sleep Need
+
+    func testStrainAdditionalHours() {
+        XCTAssertEqual(SleepCoach.strainAdditionalHours(dayStrain: 0), 0.0)
+        XCTAssertEqual(SleepCoach.strainAdditionalHours(dayStrain: -5), 0.0)
+        XCTAssertEqual(SleepCoach.strainAdditionalHours(dayStrain: 10.5), 0.375, accuracy: 0.0001)
+        XCTAssertEqual(SleepCoach.strainAdditionalHours(dayStrain: 21.0), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(SleepCoach.strainAdditionalHours(dayStrain: 25.0), 0.75, accuracy: 0.0001)
+    }
+
+    func testSleepNeedWithDayStrain() {
+        let need = SleepCoach.sleepNeed(baseNeedHours: 8.0, debtHours: 0.5, dayStrain: 14.0)
+        XCTAssertEqual(need.baselineHours, 8.0)
+        XCTAssertEqual(need.appliedDebtHours, 0.5)
+        XCTAssertEqual(need.additionalHours, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(need.totalHours, 9.0, accuracy: 0.0001)
+    }
 }

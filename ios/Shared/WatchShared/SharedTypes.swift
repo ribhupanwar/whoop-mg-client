@@ -15,64 +15,6 @@ enum WorkoutPhase: String, Codable, Equatable, CaseIterable {
 }
 
 /// Activity kind shared between platforms
-enum ActivityKind: String, Codable, CaseIterable, Identifiable {
-    case run
-    case outdoorRun
-    case trailRun
-    case intervalRun
-    case walk
-    case hiking
-    case cycling
-    case mountainBiking
-    case swimming
-    case other
-    
-    var id: String { rawValue }
-    
-    var label: String {
-        switch self {
-        case .run: return "Run"
-        case .outdoorRun: return "Outdoor Running"
-        case .trailRun: return "Trail Running"
-        case .intervalRun: return "Interval Running"
-        case .walk: return "Walk"
-        case .hiking: return "Hiking"
-        case .cycling: return "Cycling"
-        case .mountainBiking: return "Mountain Biking"
-        case .swimming: return "Swimming"
-        case .other: return "Other"
-        }
-    }
-    
-    var supportsGPS: Bool {
-        switch self {
-        case .run, .outdoorRun, .trailRun, .intervalRun,
-             .walk, .hiking, .cycling, .mountainBiking,
-             .swimming:
-            return true
-        default:
-            return false
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .run, .outdoorRun, .trailRun, .intervalRun:
-            return "figure.run"
-        case .walk:
-            return "figure.walk"
-        case .hiking:
-            return "figure.hiking"
-        case .cycling, .mountainBiking:
-            return "figure.outdoor.cycle"
-        case .swimming:
-            return "figure.pool.swim"
-        case .other:
-            return "figure.mixed.cardio"
-        }
-    }
-}
-
 /// Workout metrics shared between platforms
 struct WorkoutMetrics: Codable, Equatable {
     var elapsedSeconds: Int = 0
@@ -263,45 +205,10 @@ enum Spo2CandidateKind: String, Codable, Equatable {
 
 // MARK: - User Profile
 
-enum Sex: String, Codable, CaseIterable, Equatable {
-    case male
-    case female
-    case unspecified
-}
-
 enum HKBiologicalSex: String, Codable, CaseIterable, Equatable {
     case male
     case female
     case unspecified
-}
-
-enum ActivityPickerCategory: String, CaseIterable, Identifiable {
-    case all = "ALL"
-    case strain = "STRAIN"
-    case recovery = "RECOVERY"
-    case sleep = "SLEEP"
-
-    var id: String { rawValue }
-
-    private static let recoveryLabels: Set<String> = [
-        "acupuncture", "air compression", "air compression (normatec)",
-        "breathwork", "bright light therapy", "chiropractor", "cold shower",
-        "contrast therapy", "ice bath", "massage", "meditation", "sauna",
-        "stretching", "yoga", "breathing", "relaxation", "recovery"
-    ]
-
-    func includes(_ activity: ActivityKind) -> Bool {
-        let name = activity.label.lowercased()
-        switch self {
-        case .all: return true
-        case .sleep:
-            return name == "sleep" || name == "nap"
-        case .recovery:
-            return Self.recoveryLabels.contains(name)
-        case .strain:
-            return !Self.sleep.includes(activity) && !Self.recovery.includes(activity)
-        }
-    }
 }
 
 // MARK: - Recovery/HRV
