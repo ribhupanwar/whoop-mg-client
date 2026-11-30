@@ -817,6 +817,15 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
               phase == .processing || phase == .journalPending || phase == .completed,
               sessionID != id, let start = confirmedStartUnix, let previousEnd = endedAtUnix else { return false }
         let updatedEnd = period.endUnix + 1
+        // A qualified replay can remove an awake prefix from a finalized
+        // night. Update its identity without reopening an acknowledged journal.
+        if !isOngoing, period.startUnix >= start, updatedEnd <= previousEnd,
+           period.startUnix < updatedEnd, period.startUnix > start || updatedEnd < previousEnd {
+            sessionID = id
+            confirmedStartUnix = period.startUnix
+            endedAtUnix = updatedEnd
+            return true
+        }
         let extendsSameNight = period.startUnix < previousEnd && updatedEnd > previousEnd
         let shiftsOnsetEarlier = period.startUnix < start && updatedEnd >= previousEnd
         guard extendsSameNight || shiftsOnsetEarlier else { return false }
