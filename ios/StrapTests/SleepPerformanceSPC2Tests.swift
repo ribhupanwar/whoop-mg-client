@@ -33,7 +33,11 @@ final class SleepPerformanceSPC2Tests: XCTestCase {
     func testCanonicalSessionUsesSelectedScoreAndPreservesDuration() throws {
         let start = 1_790_000_000
         let end = start + 8 * 3600
-        let staging = SleepStaging(segments: [], deepMinutes: 120, lightMinutes: 240,
+        let staging = SleepStaging(segments: [
+            SleepStageSegment(startUnix: start, endUnix: start + 7200, stage: .deep),
+            SleepStageSegment(startUnix: start + 7200, endUnix: start + 21600, stage: .light),
+            SleepStageSegment(startUnix: start + 21600, endUnix: end, stage: .rem)
+        ], deepMinutes: 120, lightMinutes: 240,
             remMinutes: 120, wakeMinutes: 0, epochs: 960, hrCoverage: 1, reason: nil)
         let session = SleepSession(version: SleepSession.algorithmVersion,
             sourceStartUnix: start, startUnix: start, endUnix: end,
