@@ -26,7 +26,7 @@ struct WatchRunningView: View {
                     .tag(WatchRunningPage.splits)
             }
             .tabViewStyle(.page(indexDisplayMode: .always))
-            .indexViewStyle(.page(backgroundDisplayMode: .always))
+            // watchOS manages the page indicator; .always is iOS-only.
             .digitalCrownRotation(
                 Binding(
                     get: { Double(currentPage.rawValue) },
@@ -37,7 +37,12 @@ struct WatchRunningView: View {
                         }
                     }
                 ),
-                sensitivity: .high
+                from: 0,
+                through: Double(WatchRunningPage.allCases.count - 1),
+                by: 1,
+                sensitivity: .high,
+                isContinuous: false,
+                isHapticFeedbackEnabled: true
             )
             
             VStack {
@@ -299,7 +304,6 @@ private struct MapPage: View {
         .mapStyle(.standard)
         .mapControls {
             MapCompass()
-            MapScaleView()
         }
         .onAppear {
             updateMapPosition()
