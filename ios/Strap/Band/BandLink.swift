@@ -207,6 +207,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var persistedLiveRRCount: Int?
     private var pendingLiveRRRecords: [LiveRRRecord] = []
     private var liveRRSourceWindows = LiveRRSourceWindows()
+    @Published private(set) var liveStressEstimate: StressEngineV2.StressMinute?
+    private var lastLiveStressAttemptUnix: Int?
     private var liveRRFlushWork: DispatchWorkItem?
     private var liveRRMigrationComplete = false
     @Published private(set) var type40RRPackets = 0
@@ -961,7 +963,7 @@ final class BandLink: NSObject, ObservableObject {
                         .compactMap { key in trace[key].map { "\(key)=\($0)" } }
                         .joined(separator: " ")
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
-                }
+                }, reuseStressCalibration: true
             )
             guard !cancellation.isCancelled else { return }
             rebuilt.sleepSessions = SleepSession.retainingUncovered(
@@ -1408,7 +1410,8 @@ final class BandLink: NSObject, ObservableObject {
                 deepQuietWindows: Hrv.restingWindowDiagnostics(
                     samples.filter { sample in deep.contains { $0.contains(sample.unix) } }, minWindowS: 300),
                 recomputedRHR: Hrv.restingHeartRate(samples, windowS: 300),
-                shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep),
+                shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep,
+                    sleepBounds: session.isComplete ? session.startUnix..<session.endUnix : nil),
                 hrvWindowEvidence: RecoveryDiagnostics.hrvWindowEvidence(samples: samples, session: session),
                 sleepAnalysis: sleepAnalysis,
                 upcomingSleepPlan: upcomingSleepPlan,
@@ -1769,7 +1772,13 @@ final class BandLink: NSObject, ObservableObject {
         let entry = LiveSample(unix: unix, heartRate: heartRate, rrIntervalsMS: intervals)
         let received = LiveRRRecord.received(entry, source: source)
         pendingLiveRRRecords.append(received)
-        liveRRSourceWindows.ingest(received)
+        if wristState == .onWrist && !isCharging && !workoutStepRecordingRequested {
+            liveRRSourceWindows.ingest(received)
+            refreshLiveStressIfNeeded(unix: unix)
+        } else {
+            liveRRSourceWindows = LiveRRSourceWindows()
+            liveStressEstimate = nil
+        }
         if liveRRFlushWork == nil {
             let work = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
             liveRRFlushWork = work
@@ -1783,6 +1792,19 @@ final class BandLink: NSObject, ObservableObject {
         archivedLiveRRSamples = Array(archivedLiveRRSamples.suffix(3600))
         persistLiveRRArchive()
     }
+    private func refreshLiveStressIfNeeded(unix: Int) {
+        guard liveStressConnected,
+              let reference = summary?.stressEngineV2?.reference else { return }
+        if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
+        lastLiveStressAttemptUnix = unix
+        liveStressEstimate = StressEngineV2.estimateLive(windows: liveRRSourceWindows,
+            reference: reference, nowUnix: unix, onWrist: true, workoutActive: false)
+    }
+
+    var liveStressConnected: Bool {
+        isConnected && wristState == .onWrist && !isCharging && !workoutStepRecordingRequested
+    }
+
     func persistLiveRRArchive(force: Bool = false) {
         guard !archivedLiveRRSamples.isEmpty,
               force || Date().timeIntervalSince(lastLiveRRSaveAt) >= 5 else { return }
@@ -1797,6 +1819,12 @@ final class BandLink: NSObject, ObservableObject {
                 self?.liveRRMigrationComplete = true
             case .failure(let error):
                 self?.historySyncError = "Live R-R save failed; pending records retained for retry: " + error.localizedDescription
+                // Writer owns its failed records; retry even without another notification.
+                if let self, self.liveRRFlushWork == nil {
+                    let retry = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
+                    self.liveRRFlushWork = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
+                }
             }
         }
         if liveRRMigrationComplete { preferencesWriter.write(archivedLiveRRSamples, forKey: Keys.liveRRArchive) }
@@ -2053,6 +2081,8 @@ final class BandLink: NSObject, ObservableObject {
     private func resetLink() {
         linkGeneration = UUID()
         liveRRSourceWindows = LiveRRSourceWindows()
+        lastLiveStressAttemptUnix = nil
+        liveStressEstimate = nil
         liveIMUTelemetry = nil
         workoutIMURequested = false
         workoutIMULastSent = nil
@@ -3233,6 +3263,9 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
         if wristState != previousState {
+            liveRRSourceWindows = LiveRRSourceWindows()
+            lastLiveStressAttemptUnix = nil
+            liveStressEstimate = nil
             refreshNativeSensorSnapshot()
             reconcileWorkoutStepStream(sessionID: liveWorkoutStepSession, recording: workoutStepRecordingRequested)
         }

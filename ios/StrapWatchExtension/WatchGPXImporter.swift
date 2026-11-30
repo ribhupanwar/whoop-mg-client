@@ -118,6 +118,9 @@ private class GPXParserDelegate: NSObject, XMLParserDelegate {
         currentElement = elementName
         currentText = ""
         
+        if elementName == "trk" { inTrack = true }
+        if elementName == "trkseg" { inTrackSegment = true }
+
         if elementName == "trkpt" || elementName == "rtept" || elementName == "wpt" {
             if let latStr = attributeDict["lat"], let lonStr = attributeDict["lon"],
                let lat = Double(latStr), let lon = Double(lonStr) {
@@ -156,8 +159,11 @@ private class GPXParserDelegate: NSObject, XMLParserDelegate {
         case "time":
             if var point = currentTrackPoint {
                 let formatter = ISO8601DateFormatter()
+                let rawTime = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
                 formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                if let time = formatter.date(from: currentText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                let parsedTime = formatter.date(from: rawTime)
+                formatter.formatOptions = [.withInternetDateTime]
+                if let time = parsedTime ?? formatter.date(from: rawTime) {
                     currentTrackPoint = GPXTrackPoint(
                         latitude: point.latitude,
                         longitude: point.longitude,
@@ -185,9 +191,9 @@ private class GPXParserDelegate: NSObject, XMLParserDelegate {
                 currentTrackPoint = nil
             }
         case "trk":
-            inTrack = true
+            inTrack = false
         case "trkseg":
-            inTrackSegment = true
+            inTrackSegment = false
         default:
             break
         }

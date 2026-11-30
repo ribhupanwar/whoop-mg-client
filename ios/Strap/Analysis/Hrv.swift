@@ -552,7 +552,8 @@ enum Hrv {
         deepEpochs: [ClosedRange<Int>] = [],
         quietAccelG: Double = restingQuietAccelG,
         windowSeconds: Int = 300,
-        minBeatsPerWindow: Int = 21
+        minBeatsPerWindow: Int = 21,
+        lateWeightingBounds: Range<Int>? = nil
     ) -> (result: HrvResult, windowSeconds: Int, qualifyingWindows: Int, usedSWSFallback: Bool) {
         guard windowSeconds > 0 else { return (.empty, 0, 0, false) }
         var uniqueBySecond: [Int: V18Sample] = [:]
@@ -576,6 +577,7 @@ enum Hrv {
         }
 
         var windowRMSSDs: [Double] = []
+        var windowMidpoints: [Double] = []
         var windowSDNNs: [Double] = []
         var windowPNN50s: [Double] = []
         var windowMeanRRs: [Double] = []
@@ -606,6 +608,7 @@ enum Hrv {
             guard let rmssd = res.rmssdMS, rmssd.isFinite, rmssd > 0,
                   res.nnBeats >= minBeatsPerWindow else { continue }
             windowRMSSDs.append(rmssd)
+            windowMidpoints.append(Double(bucket) * Double(windowSeconds) + Double(windowSeconds) / 2)
             if let sd = res.sdnnMS, sd.isFinite { windowSDNNs.append(sd) }
             if let p50 = res.pnn50Pct, p50.isFinite { windowPNN50s.append(p50) }
             if let mrr = res.meanRRMS, mrr.isFinite { windowMeanRRs.append(mrr) }
@@ -615,7 +618,9 @@ enum Hrv {
         }
 
         if !windowRMSSDs.isEmpty {
-            let meanRMSSD = Stats.mean(windowRMSSDs)
+            let meanRMSSD = lateWeightingBounds.flatMap {
+                lateWeightedRMSSD(values: windowRMSSDs, midpoints: windowMidpoints, bounds: $0)
+            } ?? Stats.mean(windowRMSSDs)
             let result = HrvResult(
                 beats: totalBeats,
                 nnBeats: totalNNBeats,
@@ -1177,6 +1182,21 @@ extension Hrv {
             : sorted[mid]
     }
 
+    /// Independent linear late-night weighting; not WHOOP's undisclosed weights.
+    /// Pure helper; bounds must be supplied by the confirmed sleep session.
+    static func lateWeightedRMSSD(values: [Double], midpoints: [Double], bounds: Range<Int>) -> Double? {
+        guard !values.isEmpty, values.count == midpoints.count,
+              bounds.lowerBound < bounds.upperBound,
+              values.allSatisfy({ $0.isFinite && $0 > 0 }),
+              midpoints.allSatisfy({ $0.isFinite }) else { return nil }
+        let start = Double(bounds.lowerBound)
+        let span = Double(bounds.upperBound) - start
+        guard span > 0 else { return nil }
+        let weights = midpoints.map { 1 + min(1, max(0, ($0 - start) / span)) }
+        let result = zip(values, weights).reduce(0.0) { $0 + $1.0 * $1.1 } / weights.reduce(0, +)
+        return result.isFinite ? result : nil
+    }
+
     struct ShadowCandidateSummary: Encodable {
         let name: String
         let rmssdMS: Double?
@@ -1195,7 +1215,8 @@ extension Hrv {
         samples: [V18Sample],
         deepEpochs: [ClosedRange<Int>] = [],
         quietAccelG: Double = restingQuietAccelG,
-        minWindowS: Int = 300
+        minWindowS: Int = 300,
+        sleepBounds: Range<Int>? = nil
     ) -> [ShadowCandidateSummary] {
         let windowed = windowedSleepHRV(samples, deepEpochs: deepEpochs, quietAccelG: quietAccelG, windowSeconds: minWindowS)
         let candWindowed = ShadowCandidateSummary(
@@ -1248,6 +1269,21 @@ extension Hrv {
         let candQuietPooled = pooledSummary(name: "stage_independent_quiet_pooled", subset: samples)
         let deepSamples = deepEpochs.isEmpty ? [] : samples.filter { s in deepEpochs.contains { $0.contains(s.unix) } }
         let candPooledSWS = pooledSummary(name: "pooled_sws", subset: deepSamples)
-        return [candWindowed, candQuietPooled, candPooledSWS]
+        var candidates = [candWindowed, candQuietPooled, candPooledSWS]
+        if let bounds = sleepBounds, !bounds.isEmpty {
+            let weighted = windowedSleepHRV(samples.filter { bounds.contains($0.unix) },
+                deepEpochs: deepEpochs, quietAccelG: quietAccelG, windowSeconds: minWindowS,
+                lateWeightingBounds: bounds)
+            // At least two independently qualified windows are needed to
+            // distinguish weighted aggregation from a single-window fallback.
+            if weighted.qualifyingWindows >= 2, let value = weighted.result.rmssdMS {
+                candidates.append(ShadowCandidateSummary(name: "late_weighted_5m_rmssd_v1",
+                    rmssdMS: value, lnRMSSD: weighted.result.lnRMSSD,
+                    windowsUsed: weighted.qualifyingWindows, windowSeconds: weighted.windowSeconds,
+                    rawBeats: weighted.result.beats, nnBeats: weighted.result.nnBeats,
+                    rejectedBeats: max(0, weighted.result.beats - weighted.result.nnBeats)))
+            }
+        }
+        return candidates
     }
 }

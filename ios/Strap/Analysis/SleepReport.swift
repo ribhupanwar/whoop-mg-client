@@ -132,7 +132,6 @@ enum SleepReport {
         )
     }
 
-
     // MARK: - Experimental score (shadow only)
     /// User-approved exploratory regression fitted on WHOOP-derived inputs.
     /// Not a proprietary WHOOP formula. Never feeds Home, Recovery, or history.
@@ -192,7 +191,8 @@ enum SleepReport {
         samples: [V18Sample], session: SleepSession, needHours: Double,
         nights: [NightSpan], sleepBaseline: Baseline?,
         sleepNeedBreakdown: SleepNeedBreakdown? = nil,
-        nocturnalStressV2: StressEngineV2.StressSplitV2? = nil
+        nocturnalStressV2: StressEngineV2.StressSplitV2? = nil,
+        useSPC2: Bool = true
     ) -> SleepAnalysis? {
         guard let asleep = session.asleepHours, let efficiency = session.efficiencyPct,
               needHours.isFinite, needHours > 0 else { return nil }
@@ -210,13 +210,19 @@ enum SleepReport {
             sufficiency: hoursPct, consistency: consistencyResult.pct, efficiency: efficiency,
             highStress: experimentalHighSleepStress(samples: samples, period: period, baseline: sleepBaseline)
         ) : nil
+        let legacy = Stats.mean(components)
+        let decision = SleepPerformanceSPC2.select(
+            asleepHours: asleep, needHours: needHours,
+            consistencyPct: consistencyResult.pct, legacyScore: legacy,
+            enabled: useSPC2)
         return SleepAnalysis(
             hours: asleep, needHours: needHours,
             hoursVsNeededPct: hoursPct, efficiencyPct: efficiency,
             wakeEvents: session.movementBouts,
             consistencyPct: consistencyResult.pct, consistencyNights: consistencyResult.nights,
-            stress: stress, performancePct: Stats.mean(components), nocturnalStressV2: nocturnalStressV2,
-            sleepNeedBreakdown: sleepNeedBreakdown, experimentalPerformancePct: experimental
+            stress: stress, performancePct: decision.score, nocturnalStressV2: nocturnalStressV2,
+            sleepNeedBreakdown: sleepNeedBreakdown, experimentalPerformancePct: experimental,
+            performanceModel: decision.model, legacyPerformancePct: legacy
         )
     }
 

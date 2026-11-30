@@ -11,9 +11,11 @@ struct StressMonitorPresentation {
     let method: StressEngineV2.StressMethod?
     let confidence: StressEngineV2.Confidence?
     let reason: String?
+    let isProvisionalLive: Bool
 
     init(v2: StressEngineV2.Result?, legacy: StressResult, legacySeries: [StressPoint],
-         now: Date, calendar: Calendar = .current) {
+         now: Date, calendar: Calendar = .current,
+         provisionalLive: StressEngineV2.StressMinute? = nil) {
         let stamp = Int(now.timeIntervalSince1970)
         let valid = (v2?.minutes ?? []).filter {
             $0.method != .unavailable && $0.confidence != .none
@@ -29,14 +31,24 @@ struct StressMonitorPresentation {
             else { return nil }
             return minute
         }
+        let live = provisionalLive.flatMap { point -> StressEngineV2.StressMinute? in
+            guard point.method != .unavailable, point.confidence == .low,
+                  point.index.isFinite, (0...3).contains(point.index),
+                  (0...90).contains(stamp - point.unix) else { return nil }
+            return point
+        }
+        let selectedLive = live.flatMap { point in
+            fresh.map { $0.unix > point.unix } == true ? nil : point
+        }
+        isProvisionalLive = selectedLive != nil
         // Use one engine for the entire awake presentation, not a V1 gauge
         // beside a V2 graph. A stale V2 estimate remains explicitly historical.
-        usesV2 = fresh != nil || !today.isEmpty
+        usesV2 = selectedLive != nil || fresh != nil || !today.isEmpty
         if usesV2 {
-            let point = fresh ?? today.last
+            let point = selectedLive ?? fresh ?? today.last
             series = today.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.unclampedScore) }
             index = point?.index
-            isRecent = fresh != nil
+            isRecent = selectedLive != nil || fresh != nil
             lastUnix = point?.unix
             method = point?.method
             confidence = point?.confidence
@@ -56,6 +68,7 @@ struct StressMonitorPresentation {
     var band: String {
         guard let index else { return "UNAVAILABLE" }
         if !isRecent { return "LAST ESTIMATE" }
+        if isProvisionalLive { return "LIVE ESTIMATE" }
         let medium = usesV2 ? StressEngineV2.lowBandMax : Recovery.stressElevatedSD
         let high = usesV2 ? StressEngineV2.mediumBandMax : Recovery.stressHighSD
         return index < medium ? "LOW" : (index < high ? "MEDIUM" : "HIGH")
@@ -63,6 +76,7 @@ struct StressMonitorPresentation {
 
     var status: String {
         guard index != nil else { return reason ?? "No qualifying stress estimate yet." }
+        if isProvisionalLive { return "Live RR · low confidence · motion unverified" }
         let source = usesV2 ? "V2 · \(confidence?.rawValue.capitalized ?? "Unknown") confidence" : "Legacy R-R fallback"
         let evidence = method.map { " · \($0.rawValue)" } ?? ""
         if let lastUnix {
@@ -75,32 +89,26 @@ struct StressMonitorPresentation {
 
 struct StressView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var showWhoopImport = false
-    @State private var whoopReference: WhoopComparisonSnapshot?
-    @State private var importError: String?
-
     private var demo: Bool { store.isPreview }
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 30)) { context in
             let v2 = store.band.stressEngineV2
             let display = StressMonitorPresentation(v2: v2, legacy: store.band.stress,
-                legacySeries: store.band.summary?.stressSeries ?? [], now: context.date)
+                legacySeries: store.band.summary?.stressSeries ?? [], now: context.date,
+                provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
             Screen {
                 VStack(alignment: .leading, spacing: 0) {
                     gaugePanel(display)
                     seriesPanel(display, now: context.date)
                     distributionPanel("Awake (outside workouts)", display: display,
-                        v2: v2?.awakeSplit, legacy: awakeStress,
+                        v2: v2?.awakeSplit, legacy: store.band.summary?.awakeStress,
                         demoFractions: [0.47, 0.27, 0.26])
                     distributionPanel("Outside workouts", display: display,
-                        v2: v2?.outsideWorkoutSplit, legacy: outsideWorkoutStress,
+                        v2: v2?.outsideWorkoutSplit, legacy: store.band.summary?.outsideWorkoutStress,
                         demoFractions: [0.30, 0.40, 0.30])
                     nocturnalStressPanel(v2?.sleepSplit)
-                    if !demo {
-                        sleepStressPanel
-                        stressDiagnosticsPanel
-                    }
+                    if !demo { sleepStressPanel; stressDiagnosticsPanel }
                 }
             }
         }
@@ -110,37 +118,6 @@ struct StressView: View {
                 store.band.refreshStressHistoryIfNeeded()
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
-        }
-        .fileImporter(isPresented: $showWhoopImport, allowedContentTypes: [.json]) { result in
-            do {
-                let url = try result.get()
-                guard url.startAccessingSecurityScopedResource() else {
-                    importError = "Unable to access file."
-                    return
-                }
-                defer { url.stopAccessingSecurityScopedResource() }
-                let data = try Data(contentsOf: url)
-                guard data.count <= 128_000 else {
-                    importError = "Reference file too large."
-                    return
-                }
-                let reference = try WhoopComparisonSnapshot.decode(data)
-                guard reference.validate() else {
-                    importError = "Invalid or non-current WHOOP reference."
-                    return
-                }
-                whoopReference = reference
-            } catch {
-                importError = "Could not read WHOOP JSON."
-            }
-        }
-        .alert("WHOOP comparison", isPresented: Binding(
-            get: { importError != nil },
-            set: { if !$0 { importError = nil } }
-        )) {
-            Button("OK") { importError = nil }
-        } message: {
-            Text(importError ?? "")
         }
         .navigationTitle("STRESS MONITOR")
         .navigationBarTitleDisplayMode(.inline)
@@ -236,7 +213,7 @@ struct StressView: View {
                     splitValue(durationText(medium, in: legacy), label: "medium")
                     splitValue(durationText(high, in: legacy), label: "high")
                 }
-                Hint("Awake windows only; percentages are shown when elapsed durations cannot be established. Sleep windows are excluded.")
+                Hint("Legacy R-R fallback · \(legacy.windows) scored windows.")
             } else {
                 EmptyState(title: "No qualifying stress windows", detail: legacy?.reason ?? "Waiting for eligible R-R evidence.")
             }
@@ -309,18 +286,6 @@ struct StressView: View {
         }
     }
 
-    private var awakeStress: StressSplit? {
-        guard let split = store.band.summary?.awakeStress, split.lowPct != nil else { return nil }
-        return split
-    }
-
-    private var outsideWorkoutStress: StressSplit? {
-        guard let split = store.band.summary?.outsideWorkoutStress, split.lowPct != nil else {
-            return nil
-        }
-        return split
-    }
-
     private func segments(_ low: Double, _ medium: Double, _ high: Double) -> [SplitBar.Segment] {
         [
             SplitBar.Segment(fraction: low / 100, color: .appGood),
@@ -345,7 +310,7 @@ struct StressView: View {
         guard let seconds = StressWindows.scoredSeconds(split) else { return String(format: "%.1f%%", pct) }
         let hours = seconds * pct / 100.0 / 3600.0
         return CoachFormat.duration(hours)
-    }
+}
 
     private func splitValue(_ value: String, label: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {

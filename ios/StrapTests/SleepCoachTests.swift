@@ -157,13 +157,15 @@ final class SleepCoachTests: XCTestCase {
             return NightSpan(startUnix: start - offset, endUnix: end - offset)
         }
         let nights = aligned + [NightSpan(startUnix: start + 10_800, endUnix: end + 10_800)]
+        // Preserve exact historical legacy-composite anchors; SP-C2 is tested separately.
         let old = try XCTUnwrap(SleepReport.analyze(samples: [], session: session, needHours: 8,
-            nights: nights, sleepBaseline: nil))
+            nights: nights, sleepBaseline: nil, useSPC2: false))
         XCTAssertEqual(old.hoursVsNeededPct, 69.63194444444444, accuracy: 0.000001)
         XCTAssertEqual(try XCTUnwrap(old.performancePct), 82.74250520954332, accuracy: 0.000001)
         let target = SleepCoach.sleepNeed(baseNeedHours: 8, debtHours: 2)
         let revised = try XCTUnwrap(SleepReport.analyze(samples: [], session: session,
-            needHours: target.totalHours, nights: nights, sleepBaseline: nil, sleepNeedBreakdown: target))
+            needHours: target.totalHours, nights: nights, sleepBaseline: nil,
+            sleepNeedBreakdown: target, useSPC2: false))
         XCTAssertEqual(revised.hoursVsNeededPct, 55.705555555555556, accuracy: 0.000001)
         XCTAssertEqual(try XCTUnwrap(revised.performancePct), 78.10037557991369, accuracy: 0.000001)
         XCTAssertEqual(revised.sleepNeedBreakdown, target)
