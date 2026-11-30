@@ -369,6 +369,20 @@ final class WatchRouteStore {
         }
     }
     
+    #if DEBUG
+    func testSimplifyRoute(_ points: [WatchRoutePoint], tolerance: Double) -> [WatchRoutePoint] {
+        simplifyRoute(points, tolerance: tolerance)
+    }
+
+    func testComputeTurnGuidance(from points: [WatchRoutePoint]) -> [WatchTurnGuidance] {
+        computeTurnGuidance(from: points)
+    }
+
+    func testClassifyTerrain(grade: Double, points: [WatchRoutePoint]) -> TerrainType {
+        classifyTerrain(grade: grade, points: points)
+    }
+    #endif
+
     // MARK: - Breadcrumb Navigation
     
     /// Get the next breadcrumb (upcoming turn or waypoint) from current location
