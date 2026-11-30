@@ -10,21 +10,21 @@ import Foundation
 /// measurement. The native `variabilityRaw` unit is unresolved.
 extension NativeECGStatus {
     /// inner[13] signal quality.
-    var quality: Int { qualityCode }
+    var quality: Int { Int(qualityCode) }
     /// inner[14] S2-state / presence flags.
-    var flags: Int { stateBits }
+    var flags: Int { Int(stateBits) }
     /// inner[15] HeartKey result code.
-    var result: Int { classifierCode }
+    var result: Int { Int(classifierCode) }
     /// inner[16] S2 state (2 = terminal).
-    var s2State: Int { classifierState }
+    var s2State: Int { Int(classifierState) }
     /// inner[17] progress (100 = terminal, 255 = invalid/abort).
-    var progress: Int { progressRaw }
+    var progress: Int { Int(progressRaw) }
     /// inner[18] unreadable-reason mask.
-    var unreadable: Int { flagsRaw }
+    var unreadable: Int { Int(flagsRaw) }
     /// inner[19] average (final/stored) HR.
-    var averageHR: Int { hrRelatedRaw }
+    var averageHR: Int { Int(hrRelatedRaw) }
     /// inner[20] live (current) HR.
-    var liveHR: Int { additionalHRRaw }
+    var liveHR: Int { Int(additionalHRRaw) }
 
     /// inner[14] bit 3 — electrode contact, debounced by the band.
     var presence: Bool { (stateBits & 0x08) != 0 }
@@ -41,8 +41,8 @@ extension NativeECGStatus {
         if flagsRaw & 0x02 != 0 { reasons.append("significant_noise") }
         if flagsRaw & 0x04 != 0 { reasons.append("unstable_signal") }
         if flagsRaw & 0x08 != 0 { reasons.append("not_enough_data") }
-        let unknown = flagsRaw & ~0x0F
-        if unknown != 0 { reasons.append(String(format: "unknown_bits_0x%02x", unknown)) }
+        let unknown = flagsRaw & 0xF0
+        if unknown != 0 { reasons.append(String(format: "unknown_bits_0x%02x", Int(unknown))) }
         return reasons
     }
 }
