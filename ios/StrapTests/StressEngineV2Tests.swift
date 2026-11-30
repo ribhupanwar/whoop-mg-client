@@ -398,8 +398,8 @@ final class StressEngineV2Tests: XCTestCase {
 
     func testLegacyAdapterProducesSeriesAndResult() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_000_000 + 3 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let now = samples.last!.unix
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertFalse(result.legacySeries.isEmpty)
         let live = result.legacyStressResult(now: Date(timeIntervalSince1970: Double(now)))
         XCTAssertNotNil(live.index)
