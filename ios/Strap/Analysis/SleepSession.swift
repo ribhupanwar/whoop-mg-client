@@ -16,7 +16,7 @@ struct SleepSession: Codable, Equatable {
     // v9: bounded, positively corroborated nocturnal resumption merge.
     // v10: distinguish missing motion from observed stillness during staging.
     // v11: include observed short nocturnal resumptions.
-    static let algorithmVersion = 11
+    static let algorithmVersion = 12
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int

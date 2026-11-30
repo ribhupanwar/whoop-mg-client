@@ -96,6 +96,33 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
         XCTAssertEqual(night.endUnix, onset + 160 * 60 - 1)
     }
 
+    func testRecurringPhoneMotionAndModestHRDropQualifyOnsetBeforeFirmwareSleep() throws {
+        let (base, _) = capture(startHour: 1, startMinute: 0)
+        let candidate = base[900].unix
+        let leadSeconds = 35 * 60
+        let records = Array(base.prefix(900)) + (0..<(leadSeconds + 120 * 60)).map { second in
+            let preparing = second < leadSeconds
+            return row(candidate + second, seconds: second + 900, sleeping: true,
+                       sleepState: preparing ? 0 : (second < leadSeconds + 15 * 60 ? 1 : 2),
+                       heartRate: preparing ? 72 + second % 4 : 66 + second % 3,
+                       dynamicAccelG: preparing && second % 5 == 0 ? 0.05 : 0.008)
+        }
+        var decisions: [[String: Any]] = []
+        let detected = SleepDetect.detect(records, traceSink: { decisions.append($0) })
+        let night = try XCTUnwrap(detected.first)
+        XCTAssertEqual(night.startUnix, candidate + leadSeconds)
+        XCTAssertEqual(night.endUnix, records.last?.unix)
+        XCTAssertEqual(decisions.first { $0["gate"] as? String == "qualifiedOnset" }?["selected"] as? Int,
+                       night.startUnix)
+        XCTAssertEqual(SleepDetect.detect(Array(records.reversed()) + records), detected)
+
+        let withoutFirmwareSleep = records.map { sample in
+            row(sample.unix, seconds: Int(sample.header.recordIndex), sleeping: true,
+                sleepState: 0, heartRate: sample.heartRate, dynamicAccelG: sample.dynamicAccelG)
+        }
+        XCTAssertEqual(SleepDetect.detect(withoutFirmwareSleep).first?.startUnix, night.startUnix)
+    }
+
     func testMotionlessLaptopUseBeforeSleepDoesNotSetOvernightOnset() throws {
         let (rows, _, start) = laptopThenSleep(totalMinutes: 130, sleepStateDelay: 14 * 60)
         let night = try XCTUnwrap(SleepDetect.detect(rows).first)
