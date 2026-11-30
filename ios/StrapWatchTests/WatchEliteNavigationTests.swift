@@ -171,4 +171,60 @@ final class WatchEliteNavigationTests: XCTestCase {
         let state = await queue.flush(credentials: nil)
         XCTAssertEqual(state, .queued(pendingCount: 1))
     }
+
+    func testWatchMetricsCadenceAndQualifiedStrainSerialization() throws {
+        var run = StrapWatch.WatchRun(at: start)
+        run.cadenceSpm = 176.5
+        run.qualifiedStrain = 14.8
+        run.heartRate = 162
+        run.calories = 420
+        run.healthSaved = true
+
+        let metrics = GPSRunRecord.WatchMetrics(
+            lastHeartRate: run.heartRate,
+            activeEnergyKcal: run.calories,
+            savedToAppleHealth: run.healthSaved,
+            cadenceSpm: run.cadenceSpm,
+            qualifiedStrain: run.qualifiedStrain
+        )
+
+        let encoded = try JSONEncoder().encode(metrics)
+        let decoded = try JSONDecoder().decode(GPSRunRecord.WatchMetrics.self, from: encoded)
+        XCTAssertEqual(decoded.cadenceSpm, 176.5)
+        XCTAssertEqual(decoded.qualifiedStrain, 14.8)
+        XCTAssertEqual(decoded.lastHeartRate, 162)
+        XCTAssertEqual(decoded.activeEnergyKcal, 420)
+        XCTAssertTrue(decoded.savedToAppleHealth)
+
+        // Backward compatibility: JSON without cadence/strain decodes cleanly with nil
+        let legacyJSON = """
+        {"lastHeartRate": 150.0, "activeEnergyKcal": 300.0, "savedToAppleHealth": false}
+        """.data(using: .utf8)!
+        let legacyDecoded = try JSONDecoder().decode(GPSRunRecord.WatchMetrics.self, from: legacyJSON)
+        XCTAssertEqual(legacyDecoded.lastHeartRate, 150.0)
+        XCTAssertNil(legacyDecoded.cadenceSpm)
+        XCTAssertNil(legacyDecoded.qualifiedStrain)
+    }
+
+    func testStravaUploadQueueDuplicateSuppressionAndLedgerPersistence() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = StrapWatch.WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+
+        var run = StrapWatch.WatchRun(at: start)
+        run.finish(at: start.addingTimeInterval(60))
+
+        try queue.enqueue(run)
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+
+        // Simulating marking as uploaded in ledger
+        let uploadedLedgerURL = dir.appendingPathComponent("strava_uploaded.json")
+        try files.write([run.id.uuidString], to: uploadedLedgerURL)
+
+        // Once uploaded, enqueuing again is a no-op
+        try queue.enqueue(run)
+        XCTAssertEqual(queue.uploadedIDs(), Set([run.id.uuidString]))
+        XCTAssertTrue(queue.pendingRuns().isEmpty)
+    }
 }

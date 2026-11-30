@@ -118,6 +118,7 @@ final class WatchStravaUploadQueue {
     private let session: URLSession
     private var uploadedLedgerURL: URL { files.root.appendingPathComponent("strava_uploaded.json") }
     private var queueDir: URL { files.root.appendingPathComponent("strava_queue", isDirectory: true) }
+    private var acceptedURL: URL { files.root.appendingPathComponent("strava_accepted.json") }
 
     init(files: WatchRunFiles = WatchRunFiles(), session: URLSession = .shared) {
         self.files = files
@@ -133,6 +134,9 @@ final class WatchStravaUploadQueue {
         ids.insert(id)
         try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
         try? FileManager.default.removeItem(at: queueDir.appendingPathComponent(id + ".json"))
+        var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
+        accepted.removeValue(forKey: id)
+        try? files.write(accepted, to: acceptedURL)
     }
 
     func enqueue(_ run: WatchRun) throws {
@@ -173,9 +177,21 @@ final class WatchStravaUploadQueue {
         var lastUploaded: String?
         for run in pending {
             do {
-                try await upload(run: run, accessToken: activeCreds.accessToken)
-                try markUploaded(run.id.uuidString)
-                lastUploaded = run.id.uuidString
+                let id = run.id.uuidString
+                var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
+                let uploadId: Int
+                if let existing = accepted[id] {
+                    uploadId = existing
+                } else {
+                    uploadId = try await upload(run: run, accessToken: activeCreds.accessToken)
+                    accepted[id] = uploadId
+                    try? files.write(accepted, to: acceptedURL)
+                }
+                guard try await confirmUpload(id: uploadId, accessToken: activeCreds.accessToken) else {
+                    return .queued(pendingCount: pendingRuns().count)
+                }
+                try markUploaded(id)
+                lastUploaded = id
             } catch {
                 return .failed(error.localizedDescription)
             }
@@ -206,7 +222,35 @@ final class WatchStravaUploadQueue {
         return updated
     }
 
-    private func upload(run: WatchRun, accessToken: String) async throws {
+    private struct StravaUploadResponse: Decodable {
+        let id: Int?
+        let activity_id: Int?
+        let error: String?
+        let status: String?
+    }
+
+    private func confirmUpload(id: Int, accessToken: String) async throws -> Bool {
+        if id == -1 {
+            // 409 Duplicate: already accepted and processed on Strava
+            return true
+        }
+        var request = URLRequest(url: URL(string: "https://www.strava.com/api/v3/uploads/\(id)")!)
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let status = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
+        if let error = status.error, !error.isEmpty {
+            if error.localizedCaseInsensitiveContains("duplicate") {
+                return true
+            }
+            throw NSError(domain: "STRAP.Strava", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
+        }
+        return status.activity_id != nil
+    }
+
+    private func upload(run: WatchRun, accessToken: String) async throws -> Int {
         let boundary = "STRAP-\(UUID().uuidString)"
         var req = URLRequest(url: URL(string: "https://www.strava.com/api/v3/uploads")!)
         req.httpMethod = "POST"
@@ -232,10 +276,23 @@ final class WatchStravaUploadQueue {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         req.httpBody = body
 
-        let (_, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) || http.statusCode == 409 else {
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
             throw URLError(.cannotLoadFromNetwork)
         }
+        if http.statusCode == 409 {
+            // Activity was already uploaded to Strava.
+            if let accepted = try? JSONDecoder().decode(StravaUploadResponse.self, from: data),
+               let id = accepted.id {
+                return id
+            }
+            return -1
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw URLError(.cannotLoadFromNetwork)
+        }
+        let accepted = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
+        guard let id = accepted.id else { throw URLError(.badServerResponse) }
+        return id
     }
 }
