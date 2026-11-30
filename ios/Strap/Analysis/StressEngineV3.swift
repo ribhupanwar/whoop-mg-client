@@ -105,7 +105,9 @@ enum StressEngineV3 {
                       workouts: [(start: Int, end: Int)], nowUnix: Int,
                       calendar: Calendar = .current) -> Report {
         let cutoff = nowUnix - horizon
-        let start = cutoff - 14 * horizon
+        // Leave a full cardiac-window buffer between calibration and scoring.
+        let calibrationEnd = cutoff - window
+        let start = calibrationEnd - 14 * horizon
         var unique: [Int: V18Sample] = [:]
         for row in samples where row.unix >= start && row.unix < nowUnix {
             if let old = unique[row.unix],
@@ -116,11 +118,11 @@ enum StressEngineV3 {
         func overlaps(_ begin: Int, _ end: Int, _ spans: [(start: Int, end: Int)]) -> Bool {
             spans.contains { $0.start < end && $0.end >= begin }
         }
-        let historical = Dictionary(grouping: ordered.filter { $0.unix < cutoff }, by: { $0.unix / window })
+        let historical = Dictionary(grouping: ordered.filter { $0.unix < calibrationEnd }, by: { $0.unix / window })
         var byDay: [String: [Evidence]] = [:]
         for key in historical.keys.sorted() {
             let begin = key * window, end = begin + window
-            guard begin >= start, end <= cutoff,
+            guard begin >= start, end <= calibrationEnd,
                   !overlaps(begin, end, sleep), !overlaps(begin, end, workouts),
                   let rows = historical[key], let e = evidence(rows),
                   let motion = e.motion, motion <= 0.10, e.rmssd != nil else { continue }
@@ -135,7 +137,7 @@ enum StressEngineV3 {
         }
         let reference = Reference(hr: calibration.map(\.hr).sorted(),
             lnRMSSD: calibration.compactMap { $0.rmssd.map(log) }.sorted(),
-            days: eligible.count, endUnix: cutoff)
+            days: eligible.count, endUnix: calibrationEnd)
         let minutes = Dictionary(grouping: ordered.filter { $0.unix >= cutoff - window }, by: { $0.unix / cadence })
         var points: [Point] = []
         let firstEnd = (cutoff / cadence + 1) * cadence

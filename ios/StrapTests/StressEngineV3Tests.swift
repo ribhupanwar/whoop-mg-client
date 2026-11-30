@@ -48,4 +48,65 @@ final class StressEngineV3Tests: XCTestCase {
         XCTAssertNil(StressEngineV3.live(windows: LiveRRSourceWindows(), reference: reference,
             nowUnix: now, onWrist: true, workoutActive: true))
     }
+
+    private func rows(start: Int, seconds: Int, hr: Int = 60, motion: Double? = 0.01) -> [V18Sample] {
+        (0..<seconds).map { offset in
+            let unix = start + offset
+            return V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(unix),
+                    unix: UInt32(unix), subsecQ15: 0),
+                heartRate: hr, rrIntervalsMS: [offset.isMultiple(of: 2) ? 980 : 1020],
+                dynamicAccelG: motion, gravityXG: nil, gravityYG: nil, gravityZG: nil,
+                stepCounter: nil, stepCadence: nil, activityClass: 0,
+                skinTempC: nil, tempAux1C: nil, tempAux2C: nil, sleepStateByte: nil,
+                sleepState: nil, cardiacFlags: nil, hrQualityFlags: nil,
+                spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
+                signalQualityLogVariance: nil, psnrB: nil, psnrA: nil, rrPaddingValid: true)
+        }
+    }
+    func testHistoricalReplayHasPastOnlyCalibrationAndWorkoutGaps() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let calibration = (2...4).flatMap { day in
+            rows(start: now - day * 86400, seconds: 2100)
+        }
+        let recent = rows(start: now - 600, seconds: 600, hr: 70)
+        let baseline = StressEngineV3.build(samples: calibration + recent, sleep: [], workouts: [],
+            nowUnix: now, calendar: utc)
+        XCTAssertEqual(baseline.reference?.days, 3)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(baseline.reference).endUnix, now - 86400 - 300)
+        XCTAssertFalse(baseline.points.isEmpty)
+        XCTAssertTrue(baseline.points.allSatisfy { $0.unix <= now && (0...3).contains($0.index) })
+        let duplicate = StressEngineV3.build(samples: calibration + recent + recent, sleep: [], workouts: [],
+            nowUnix: now, calendar: utc)
+        XCTAssertEqual(baseline, duplicate)
+        let excluded = StressEngineV3.build(samples: calibration + recent, sleep: [],
+            workouts: [(start: now - 600, end: now)], nowUnix: now, calendar: utc)
+        XCTAssertEqual(baseline.reference, excluded.reference)
+        XCTAssertTrue(excluded.points.isEmpty)
+        let missingMotion = StressEngineV3.build(samples: calibration + rows(start: now - 600,
+            seconds: 600, motion: nil), sleep: [], workouts: [], nowUnix: now, calendar: utc)
+        XCTAssertTrue(missingMotion.points.isEmpty)
+    }
+
+    func testQualifiedLiveUsesOneTransportAndExpires() throws {
+        var windows = LiveRRSourceWindows()
+        for offset in 0..<240 {
+            let unix = now - 239 + offset
+            let sample = LiveSample(unix: unix, heartRate: 65,
+                rrIntervalsMS: [offset.isMultiple(of: 2) ? 980 : 1020])
+            for source in ["WHOOP Type-40", "Bluetooth 2A37"] {
+                windows.ingest(LiveRRRecord.received(sample, source: source,
+                    at: Date(timeIntervalSince1970: Double(unix))))
+            }
+        }
+        let p = try XCTUnwrap(StressEngineV3.live(windows: windows, reference: reference,
+            nowUnix: now, onWrist: true, workoutActive: false))
+        XCTAssertEqual(p.unix, now)
+        XCTAssertEqual(p.confidence, "low")
+        XCTAssertNil(p.motionG)
+        XCTAssertTrue(["WHOOP Type-40", "Bluetooth 2A37"].contains(p.source))
+        XCTAssertNil(StressEngineV3.live(windows: windows, reference: reference,
+            nowUnix: now + 30, onWrist: true, workoutActive: false))
+    }
 }
