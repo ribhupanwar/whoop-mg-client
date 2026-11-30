@@ -119,7 +119,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     @Published private(set) var heartRate: Int?
     @Published private(set) var heartRateHistory: [WatchHeartRateSample] = []
     
-    private let history = WatchWorkoutHistory()
+    private let history: WatchWorkoutHistory
+    private let stateDefaults: UserDefaults
+    private let hardwareEnabled: Bool
     private let manager = CLLocationManager()
     private let healthStore = HKHealthStore()
     private var heartRateQuery: HKAnchoredObjectQuery?
@@ -172,8 +174,12 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     // Haptics
     private let hapticEngine = WKHapticType.self
     
-    override init() {
+    init(testDefaults: UserDefaults? = nil) {
+        stateDefaults = testDefaults ?? .standard
+        history = WatchWorkoutHistory(defaults: testDefaults ?? .standard)
+        hardwareEnabled = testDefaults == nil
         super.init()
+        guard hardwareEnabled else { return }
         savedWorkouts = history.all()
         manager.delegate = self
         manager.activityType = .fitness
@@ -293,7 +299,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         // Start crash state persistence
         startCrashStatePersistence()
         
-        if gpsEnabled {
+        if gpsEnabled && hardwareEnabled {
             guard CLLocationManager.locationServicesEnabled() else {
                 status = "Enable Location Services in Watch Settings"
                 phase = .recording
@@ -327,6 +333,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func startHeartRateMonitoring() {
+        guard hardwareEnabled else { return }
         guard HKHealthStore.isHealthDataAvailable(), heartRateQuery == nil else { return }
         
         let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate)!
@@ -362,7 +369,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         exportPauseStarted = Date()
         breakEnergyInterval()
         lastFix = nil
-        if gpsEnabled {
+        if gpsEnabled && hardwareEnabled {
             manager.stopUpdatingLocation()
         }
         stopHeartRateMonitoring()
@@ -380,7 +387,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         }
         exportPauseStarted = nil
         lastFix = nil
-        if gpsEnabled {
+        if gpsEnabled && hardwareEnabled {
             manager.startUpdatingLocation()
         }
         startHeartRateMonitoring()
@@ -397,7 +404,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         phase = save ? .saving : .discarded
         activeSince = nil
         lastFix = nil
-        if gpsEnabled {
+        if gpsEnabled && hardwareEnabled {
             manager.stopUpdatingLocation()
         }
         stopHeartRateMonitoring()
@@ -570,7 +577,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
             status = "Location permission denied"
-            if phase == .recording && gpsEnabled {
+            if phase == .recording && gpsEnabled && hardwareEnabled {
                 gpsEnabled = false
                 manager.stopUpdatingLocation()
             }
@@ -662,8 +669,8 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         guard !samples.isEmpty else { return nil }
         // Remove outliers (top/bottom 20%)
         let sorted = samples.sorted()
-        let trimCount = max(1, Int(Double(sorted.count) * 0.2))
-        let trimmed = Array(sorted[trimCount..<sorted.count-trimCount])
+        let trimCount = Int(Double(sorted.count) * 0.2)
+        let trimmed = Array(sorted[trimCount..<(sorted.count - trimCount)])
         return trimmed.reduce(0, +) / Double(trimmed.count)
     }
     
@@ -897,6 +904,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     // MARK: - Crash State Persistence
     
     private func startCrashStatePersistence() {
+        guard hardwareEnabled else { return }
         crashStateTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.persistCrashState()
         }
@@ -943,14 +951,14 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         
         do {
             let data = try JSONEncoder().encode(crashState)
-            UserDefaults.standard.set(data, forKey: crashStateKey)
+            stateDefaults.set(data, forKey: crashStateKey)
         } catch {
             print("Failed to persist crash state: \(error)")
         }
     }
     
     private func restoreCrashState() {
-        guard let data = UserDefaults.standard.data(forKey: crashStateKey),
+        guard let data = stateDefaults.data(forKey: crashStateKey),
               let crashState = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
         
         // Only restore if the session was recent (within 24 hours)
@@ -998,7 +1006,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         if crashState.phase == .recording {
             phase = .recording
             activeSince = Date() // Restart active timer
-            if gpsEnabled { manager.startUpdatingLocation() }
+            if gpsEnabled && hardwareEnabled { manager.startUpdatingLocation() }
             startHeartRateMonitoring()
             startCrashStatePersistence()
         } else if crashState.phase == .paused {
@@ -1009,9 +1017,47 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func clearCrashState() {
-        UserDefaults.standard.removeObject(forKey: crashStateKey)
+        stateDefaults.removeObject(forKey: crashStateKey)
     }
     
+    #if DEBUG
+    // Test-only inputs, with an isolated defaults/history instance and no
+    // HealthKit, GPS, haptics or battery monitoring side effects.
+    func setElapsedForTesting(_ seconds: Int) {
+        precondition(!hardwareEnabled)
+        accumulated = Double(seconds)
+        activeSince = nil
+        elapsedSeconds = seconds
+    }
+
+    func setDistanceForTesting(_ meters: Double) {
+        precondition(!hardwareEnabled)
+        distanceMeters = meters
+        updateAveragePace()
+    }
+
+    func ingestLocationsForTesting(_ locations: [CLLocation]) {
+        precondition(!hardwareEnabled)
+        locationManager(manager, didUpdateLocations: locations)
+    }
+
+    func persistCrashStateForTesting() {
+        precondition(!hardwareEnabled)
+        persistCrashState()
+    }
+
+    func restoreCrashStateForTesting() {
+        precondition(!hardwareEnabled)
+        restoreCrashState()
+    }
+
+    func setBatteryForTesting(level: Float, state: WKInterfaceDeviceBatteryState) {
+        precondition(!hardwareEnabled)
+        batteryLevel = level
+        batteryState = state
+    }
+    #endif
+
     // MARK: - Battery-Aware Behavior
     
     var isLowPowerMode: Bool {
@@ -1045,6 +1091,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func playHaptic(_ type: WKHapticType) {
+        guard hardwareEnabled else { return }
         WKInterfaceDevice.current().play(type)
     }
     
