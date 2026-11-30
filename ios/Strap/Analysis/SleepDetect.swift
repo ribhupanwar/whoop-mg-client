@@ -596,6 +596,7 @@ enum SleepDetect {
         let spread: Double
         let quiet: Int
         let moving: Int
+        let motionBursts: Int
         let postureChanges: Int
         let states: [String: Int]
 
@@ -603,10 +604,13 @@ enum SleepDetect {
             worn = rows.filter { $0.wearing && (35...220).contains($0.heartRate) }
             measured = worn.filter { $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true }
             let rates = worn.map(\.heartRate).sorted()
-            hr = Stats.median(rates.map(Double.init))
+            hr = Stats.median(rates)
             spread = rates.isEmpty ? 0 : Double(rates[(rates.count - 1) * 9 / 10] - rates[rates.count / 10])
             quiet = measured.filter { ($0.dynamicAccelG ?? .infinity) <= 0.015 }.count
-            moving = measured.filter { ($0.dynamicAccelG ?? 0) > 0.03 }.count
+            let movingRows = measured.filter { ($0.dynamicAccelG ?? 0) > 0.03 }
+            moving = movingRows.count
+            motionBursts = movingRows.isEmpty ? 0 : 1 + zip(movingRows, movingRows.dropFirst())
+                .filter { $1.unix - $0.unix > 1 }.count
             postureChanges = zip(worn, worn.dropFirst()).filter { a, b in
                 guard b.unix == a.unix + 1,
                       let ax = a.gravityXG, let ay = a.gravityYG, let az = a.gravityZG,
@@ -647,8 +651,12 @@ enum SleepDetect {
         for onset in stride(from: first + onsetWindowS, through: last - onsetWindowS + 1, by: 60) {
             let initial = evidence(at: onset, seconds: 60)
             guard initial.isSettled(seconds: 60) else { continue }
+            // An isolated quiet minute next to another active bout cannot
+            // open the sustained window. Require the immediate lead-in too.
+            let firstThreeMinutes = evidence(at: onset, seconds: 180)
             let settled = evidence(at: onset, seconds: onsetWindowS)
-            guard settled.isSettled(seconds: onsetWindowS),
+            guard firstThreeMinutes.isSettled(seconds: 180),
+                  settled.isSettled(seconds: onsetWindowS),
                   initial.hr <= settled.hr + 3,
                   settled.hr <= awakeHR - 5,
                   lead.hr >= settled.hr + 4,
@@ -660,9 +668,13 @@ enum SleepDetect {
                         "candidate": first, "proposed": proposed, "selected": onset,
                         "awakeHR": awakeHR, "leadHR": lead.hr, "settledHR": settled.hr,
                         "settledHRSpread": settled.spread, "quietSeconds": settled.quiet,
-                        "movingSeconds": settled.moving, "motionCoverageSeconds": settled.measured.count,
-                        "wornSeconds": settled.worn.count, "postureChanges": settled.postureChanges,
-                        "states": settled.states, "rrSeconds": settled.worn.filter { !$0.rrIntervalsMS.isEmpty }.count,
+                        "movingSeconds": settled.moving, "motionBursts": settled.motionBursts,
+                        "leadMotionBursts": lead.motionBursts, "leadStates": lead.states,
+                        "motionCoverageSeconds": settled.measured.count, "wornSeconds": settled.worn.count,
+                        "postureChanges": settled.postureChanges, "states": settled.states,
+                        "rrSeconds": settled.worn.filter { row in
+                            row.rrIntervalsMS.contains { (300...2000).contains($0) }
+                        }.count,
                         "backtrackSeconds": max(0, proposed - onset), "rejected": rejected,
                         "reason": "localHRAndMotionSettling", "confidence": "corroborated"])
             return .settled(onset)
