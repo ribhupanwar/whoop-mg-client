@@ -372,7 +372,7 @@ jobs:
             xcodebuild -downloadPlatform watchOS 2>&1 | tee watch-runtime.log || true
             UDID=$(watch_device) || true
           fi
-if [ -z "$UDID" ]; then
+          if [ -z "$UDID" ]; then
             UDID=$(xcrun simctl list devices available watchOS | grep -oE '[A-F0-9-]{36}' | head -1) || true
           fi
           # A watchOS runtime can be installed without any registered watch device.
@@ -405,7 +405,7 @@ if [ -z "$UDID" ]; then
               runtime = max(watch_runtimes, key=version_key)
               print(runtime["identifier"])
               print(watch_types[0]["identifier"])
-              PY
+          PY
               runtime_id=$(sed -n '1p' watch-simulator-candidate.txt)
               device_type=$(sed -n '2p' watch-simulator-candidate.txt)
               if [ -n "$runtime_id" ] && [ -n "$device_type" ]; then
