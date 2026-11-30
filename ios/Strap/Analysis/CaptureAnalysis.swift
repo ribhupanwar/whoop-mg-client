@@ -110,6 +110,9 @@ struct CaptureSummary: Codable, Equatable {
     /// Per-window awake stress series for the through-the-day chart. nil until
     /// the awake baseline unlocks or on summaries stored before this field.
     var stressSeries: [StressPoint]?
+    /// Stress Engine V2 hybrid HRV + HR result from the latest analysis pass.
+    /// Runs alongside the protected StressWindows path; not a replacement.
+    var stressEngineV2: StressEngineV2.Result?
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
@@ -126,7 +129,7 @@ struct CaptureSummary: Codable, Equatable {
         respiration: RespRate(breathsPerMinute: nil, reason: nil, beats: 0, windows: 0),
         spo2: Spo2Summary(pct: nil, readings: 0, saturated: 0, diagnostic: 0, reason: nil),
         sleepPeriods: [], sleepStaging: nil, activities: [], awakeStress: nil, outsideWorkoutStress: nil,
-        stressSeries: nil,
+        stressSeries: nil, stressEngineV2: nil,
         skinTempMean: nil, skinTempMin: nil,
         skinTempMax: nil, motionMeanG: nil, steps: nil, strain: nil
     )
@@ -193,6 +196,14 @@ struct CaptureSummary: Codable, Equatable {
         let stressSeries = StressWindows.series(
             samples: ordered, baseline: awakeBaseline, excluded: sleepWindows
         )
+        // Stress Engine V2: hybrid HRV + HR estimator alongside the protected
+        // StressWindows path. Sleep windows excluded from awake split;
+        // workout windows excluded from outside-workout split.
+        let stressEngineV2 = StressEngineV2.build(
+            samples: ordered,
+            sleepWindows: sleepWindows,
+            workoutWindows: workoutWindows
+        )
 
         let firstUnix = ordered.first?.unix
         let lastUnix = ordered.last?.unix
@@ -225,6 +236,7 @@ struct CaptureSummary: Codable, Equatable {
                 samples: ordered, baseline: awakeBaseline, excluded: workoutWindows
             ),
             stressSeries: stressSeries.isEmpty ? nil : stressSeries,
+            stressEngineV2: stressEngineV2,
             skinTempMean: skinTemps.isEmpty ? nil : Stats.mean(skinTemps),
             skinTempMin: skinTemps.min(),
             skinTempMax: skinTemps.max(),
