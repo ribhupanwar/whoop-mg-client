@@ -22,21 +22,18 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Session Transitions
     
     func testStartFromIdleTransitionsToRecording() {
-        resetRecorderFully()
         recorder.start()
         XCTAssertEqual(recorder.phase, .recording)
         XCTAssertEqual(recorder.metrics.elapsedSeconds, 0)
     }
     
     func testPauseFromRecordingTransitionsToPaused() {
-        resetRecorderFully()
         recorder.start()
         recorder.pause()
         XCTAssertEqual(recorder.phase, .paused)
     }
     
     func testResumeFromPausedTransitionsToRecording() {
-        resetRecorderFully()
         recorder.start()
         recorder.pause()
         recorder.resume()
@@ -44,7 +41,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testStopSaveTransitionsToSaved() {
-        resetRecorderFully()
         recorder.start()
         recorder.addHeartRateSample(140)
         recorder.addHeartRateSample(150)
@@ -53,7 +49,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testStopDiscardTransitionsToDiscarded() {
-        resetRecorderFully()
         recorder.start()
         recorder.stop(save: false)
         XCTAssertEqual(recorder.phase, .discarded)
@@ -62,7 +57,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Heart Rate & Metrics
     
     func testHeartRateSampleUpdatesMetrics() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         recorder.addHeartRateSample(140)
@@ -75,7 +69,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testCaloriesRequiresProfileData() {
-        resetRecorderFully()
         // No profile data set
         recorder.start()
         recorder.addHeartRateSample(140)
@@ -84,7 +77,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testCaloriesWithProfileDataReturnsValue() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         
@@ -99,7 +91,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testActivityStrainRequiresProfileData() {
-        resetRecorderFully()
         recorder.start()
         recorder.addHeartRateSample(140)
         recorder.stop(save: true)
@@ -107,7 +98,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testActivityStrainWithProfileDataReturnsValue() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         
@@ -124,7 +114,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - GPS & Distance
     
     func testGPSLocationUpdatesDistance() {
-        resetRecorderFully()
         recorder.start()
         
         // Simulate location updates
@@ -138,7 +127,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testGPSTeleportationIgnored() {
-        resetRecorderFully()
         recorder.start()
         
         let loc1 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date())
@@ -152,7 +140,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testSplitRecording() {
-        resetRecorderFully()
         recorder.start()
         
         // Simulate running 1.5km
@@ -179,7 +166,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Cadence
     
     func testCadenceSampleUpdatesMetrics() {
-        resetRecorderFully()
         recorder.start()
         recorder.addCadenceSample(170)
         recorder.addCadenceSample(172)
@@ -198,7 +184,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Crash State
     
     func testCrashStatePersistence() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         recorder.addHeartRateSample(140)
