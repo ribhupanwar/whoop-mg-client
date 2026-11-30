@@ -57,7 +57,9 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         locationManager.activityType = .fitness
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = 2
+        #if !targetEnvironment(simulator)
         locationManager.allowsBackgroundLocationUpdates = true
+        #endif
         
         // Restore crash state if any
         restoreCrashState()
