@@ -24,7 +24,6 @@ struct HomeView: View {
     @State private var compactScores = false
     @State private var showWhoopImport = false
     @State private var whoopImportError: String?
-    @State private var whoopReference: WhoopComparisonSnapshot?
     @State private var pullProgress: CGFloat = 0
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
@@ -40,6 +39,7 @@ struct HomeView: View {
     @State private var showDeviceSettings = false
     @State private var showDashboardCustomize = false
     @State private var showSleepEditor = false
+    @State private var continuingSleepSessionID: String?
     @State private var confirmHomeEndSleep = false
     @State private var confirmHomeSleepCorrection = false
     @State private var endSleepSessionID: String?
@@ -272,29 +272,22 @@ struct HomeView: View {
                     return
                 }
                 defer { url.stopAccessingSecurityScopedResource() }
-                let data = try Data(contentsOf: url)
-                guard data.count <= 128_000 else {
-                    whoopImportError = "Reference file too large."
-                    return
-                }
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: WhoopComparisonSnapshot.maxBytes + 1) ?? Data()
                 let snapshot = try WhoopComparisonSnapshot.decode(data)
                 guard snapshot.validate() else {
                     whoopImportError = "Invalid reference or wrong local date."
                     return
                 }
-                whoopReference = snapshot
+                store.whoopComparison = snapshot
             } catch {
-                whoopImportError = "Invalid WHOOP reference JSON."
+                whoopImportError = "Invalid or oversized WHOOP reference JSON."
             }
         }
         .alert("WHOOP comparison", isPresented: Binding(
-            get: { whoopImportError != nil },
-            set: { if !$0 { whoopImportError = nil } }
-        )) {
-            Button("OK") { whoopImportError = nil }
-        } message: {
-            Text(whoopImportError ?? "")
-        }
+            get: { whoopImportError != nil }, set: { if !$0 { whoopImportError = nil } }
+        )) { Button("OK") { whoopImportError = nil } } message: { Text(whoopImportError ?? "") }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showLogger) {
             ActivityLoggerView()
@@ -365,6 +358,7 @@ struct HomeView: View {
                             }
                         }
                         .disabled(!sleepEditorIsCurrent || correctedSleepEnd <= correctedSleepStart
+                            || correctedSleepEnd > Date()
                             || correctedSleepEnd.timeIntervalSince(correctedSleepStart) > 86400)
                     }
                 }
@@ -575,49 +569,23 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .frame(height: 108)
-            HStack(spacing: AppLayout.ringGap) {
-                whoopComparisonCell(reference: whoopReference?.sleepPerformance, local: sleepPercent.map(Double.init), percent: true)
-                whoopComparisonCell(reference: whoopReference?.recovery, local: recoveryScore, percent: true)
-                whoopComparisonCell(reference: whoopReference?.strain, local: strain, percent: false)
-            }
-            .frame(maxWidth: .infinity)
-            HStack(spacing: 12) {
-                Button {
-                    showWhoopImport = true
-                } label: {
-                    Label("Import WHOOP reference", systemImage: "square.and.arrow.down")
-                        .font(StrapTypography.body(10))
+            if !demo {
+                if let reference = store.whoopComparison, reference.validate() {
+                    HStack(spacing: AppLayout.ringGap) {
+                        WhoopComparisonCell(label: "Sleep", reference: reference.sleepPerformance, local: sleepPercent.map(Double.init), unit: "pts")
+                        WhoopComparisonCell(label: "Recovery", reference: reference.recovery, local: recoveryScore, unit: "pts")
+                        WhoopComparisonCell(label: "Strain", reference: reference.strain, local: strain, unit: "")
+                    }
                 }
-                if whoopReference != nil {
-                    Button("Clear") { whoopReference = nil }
-                        .font(StrapTypography.body(10))
+                HStack(spacing: 12) {
+                    Button("Import WHOOP reference") { showWhoopImport = true }
+                    if store.whoopComparison != nil { Button("Clear") { store.whoopComparison = nil } }
                 }
+                .font(StrapTypography.body(10)).buttonStyle(.plain).foregroundStyle(Color.appMuted)
+                .padding(.top, 5)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.appMuted)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 5)
         }
         .padding(.bottom, 18)
-    }
-
-    private func whoopComparisonCell(reference: Double?, local: Double?, percent: Bool) -> some View {
-        VStack(spacing: 2) {
-            if let reference, whoopReference?.validate() == true {
-                Text(percent ? String(format: "WHOOP %.0f%%", reference) : String(format: "WHOOP %.1f", reference))
-                    .font(StrapTypography.body(9, weight: .medium))
-                if let local {
-                    Text(percent ? String(format: "%+.0f pts", local - reference) : String(format: "%+.1f", local - reference))
-                        .font(StrapTypography.body(9))
-                }
-            } else {
-                Text("WHOOP —")
-                    .font(StrapTypography.body(9))
-            }
-        }
-        .foregroundStyle(Color.appMuted)
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
     }
 
     private func percentText(_ value: Int?) -> String {
@@ -776,13 +744,14 @@ struct HomeView: View {
             healthColor = .appMuted
         }
 
-        let stress = store.band.stress
-        let lastMeasured = stress.lastMeasuredPoint(in: store.band.summary?.stressSeries)
+        let stress = StressMonitorPresentation(v2: store.band.stressEngineV2,
+            legacy: store.band.stress, legacySeries: store.band.summary?.stressSeries ?? [],
+            now: Date(), provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
         let stressColor: Color
-        switch demo ? "low" : stress.band {
-        case "low": stressColor = .appSleep
-        case "elevated": stressColor = .appGood
-        case "high": stressColor = .appWarn
+        switch demo ? "LOW" : stress.band {
+        case "LOW": stressColor = .appSleep
+        case "MEDIUM": stressColor = .appGood
+        case "HIGH": stressColor = .appWarn
         default: stressColor = .appMuted
         }
 
@@ -802,13 +771,11 @@ struct HomeView: View {
             NavigationLink(value: Route.stress) {
                 tapCard(
                     title: "Stress monitor",
-                    pill: (demo ? SampleData.stressHome : (stress.index ?? lastMeasured?.index)).map { String(format: "%.1f", $0) } ?? "—",
+                    pill: (demo ? SampleData.stressHome : stress.index).map { String(format: "%.1f", $0) } ?? "—",
                     pillColor: stressColor,
-                    state: demo ? "LOW" : (lastMeasured == nil ? stress.band.uppercased() : "LAST MEASURED"),
+                    state: demo ? "LOW" : stress.band,
                     stateColor: stressColor,
-                    detail: demo ? "11:49 · sample" : (lastMeasured.map {
-                        "Stale · " + Date(timeIntervalSince1970: Double($0.unix)).formatted(date: .omitted, time: .shortened)
-                    } ?? stress.reason ?? (stress.diagnostics?.unclampedScore.map { $0 <= 0 } == true ? "HRV at/above baseline" : "Awake-quiet estimate"))
+                    detail: demo ? "11:49 · sample" : stress.status
                 )
             }
             .buttonStyle(.plain)
@@ -920,21 +887,66 @@ struct HomeView: View {
 
     private var provisionalSleepNotice: some View {
         Panel {
-            HStack(alignment: .top, spacing: 12) {
-                SleepCrescentGlyph(size: 16, color: Color.appSleep)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(store.band.summary?.latestSleepOnsetPending == true
-                         ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .foregroundStyle(Color.appSleep)
-                    Text("Waiting for more band history to confirm this sleep session.")
-                        .font(StrapTypography.body(12))
-                        .foregroundStyle(Color.appMuted)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    SleepCrescentGlyph(size: 16, color: Color.appSleep)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(store.band.summary?.latestSleepOnsetPending == true
+                             ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .foregroundStyle(Color.appSleep)
+                        Text("Waiting for more band history to confirm this sleep session.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("home.sleep.provisionalWake")
+
+                if store.band.summary?.latestSleepOnsetPending != true,
+                   let session = store.band.latestSleepSession, !session.isEdited {
+                    HStack(spacing: 10) {
+                        Button {
+                            continuingSleepSessionID = nil
+                            openHomeSleepEditor(wakeNow: true)
+                        } label: {
+                            Text("I'M AWAKE")
+                                .font(StrapTypography.body(11, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.appSleep, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(Color.black)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(currentSleepEditorSnapshot == nil)
+                        .accessibilityIdentifier("home.sleep.manualWake")
+                        .accessibilityHint("Review and save your actual wake-up time")
+
+                        Button {
+                            continuingSleepSessionID = session.lifecycleID
+                            store.band.resumeHistoryProcessing()
+                        } label: {
+                            Text("STILL SLEEPING")
+                                .font(StrapTypography.body(11, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(Color.appFG)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.sleep.continue")
+                        .accessibilityHint("Keep automatic sleep detection and do not save a manual wake time")
+                    }
+                    if currentSleepEditorSnapshot == nil {
+                        Text("Sleep history is updating. Wake-time editing is available when the current window is ready.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    } else if continuingSleepSessionID == session.lifecycleID {
+                        Text("Automatic detection continues. No manual wake time was saved.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("home.sleep.provisionalWake")
         }
     }
 
@@ -1175,11 +1187,11 @@ struct HomeView: View {
         showSleepEditor = false
     }
 
-    private func openHomeSleepEditor() {
+    private func openHomeSleepEditor(wakeNow: Bool = false) {
         guard let snapshot = currentSleepEditorSnapshot else { return }
         sleepEditorSnapshot = snapshot
         correctedSleepStart = Date(timeIntervalSince1970: Double(snapshot.displayed[0]))
-        correctedSleepEnd = Date(timeIntervalSince1970: Double(snapshot.displayed[1]))
+        correctedSleepEnd = wakeNow ? Date() : Date(timeIntervalSince1970: Double(snapshot.displayed[1]))
         showSleepEditor = true
     }
 

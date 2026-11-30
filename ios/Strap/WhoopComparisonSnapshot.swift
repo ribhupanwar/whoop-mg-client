@@ -1,9 +1,9 @@
 import Foundation
 
-/// Explicitly user-imported, read-only WHOOP reference. No network requests or credentials.
-/// Schema is deliberately normalized rather than accepting private API tokens or cookies.
-struct WhoopComparisonSnapshot: Codable {
-    let date: String // yyyy-MM-dd in the user's local calendar
+/// User-imported, ephemeral, comparison-only reference. Never used in scoring.
+struct WhoopComparisonSnapshot: Codable, Equatable {
+    static let maxBytes = 128_000
+    let date: String
     let recovery: Double?
     let sleepPerformance: Double?
     let strain: Double?
@@ -15,19 +15,30 @@ struct WhoopComparisonSnapshot: Codable {
     let sleepEnd: Date?
 
     func validate(now: Date = Date(), calendar: Calendar = .current) -> Bool {
-        let today = Self.dayString(now, calendar: calendar)
-        guard date == today else { return false }
+        guard date == Self.dayString(now, calendar: calendar) else { return false }
         func within(_ value: Double?, _ range: ClosedRange<Double>) -> Bool {
             value.map { $0.isFinite && range.contains($0) } ?? true
         }
         guard within(recovery, 0...100), within(sleepPerformance, 0...100),
               within(strain, 0...21), within(stress, 0...3),
-              within(hrvMs, 0...1000), within(rhrBpm, 20...250) else { return false }
+              within(hrvMs, 0...1000), within(rhrBpm, 20...250),
+              (stress == nil) == (stressTimestamp == nil),
+              (sleepStart == nil) == (sleepEnd == nil) else { return false }
         guard [recovery, sleepPerformance, strain, stress, hrvMs, rhrBpm].contains(where: { $0 != nil })
-                || sleepStart != nil || sleepEnd != nil else { return false }
-        if let timestamp = stressTimestamp, abs(timestamp.timeIntervalSince(now)) > 86400 { return false }
-        if let start = sleepStart, let end = sleepEnd, end <= start || end.timeIntervalSince(start) > 86400 { return false }
+                || sleepStart != nil else { return false }
+        if let timestamp = stressTimestamp {
+            guard timestamp <= now, Self.dayString(timestamp, calendar: calendar) == date else { return false }
+        }
+        if let start = sleepStart, let end = sleepEnd {
+            guard end > start, end <= now, end.timeIntervalSince(start) <= 86400,
+                  Self.dayString(end, calendar: calendar) == date else { return false }
+        }
         return true
+    }
+
+    func stressIsAligned(localUnix: Int?) -> Bool {
+        guard let timestamp = stressTimestamp, let localUnix else { return false }
+        return abs(timestamp.timeIntervalSince1970 - Double(localUnix)) <= 60
     }
 
     static func dayString(_ date: Date, calendar: Calendar = .current) -> String {
@@ -36,6 +47,7 @@ struct WhoopComparisonSnapshot: Codable {
     }
 
     static func decode(_ data: Data) throws -> WhoopComparisonSnapshot {
+        guard data.count <= maxBytes else { throw CocoaError(.fileReadTooLarge) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(Self.self, from: data)

@@ -13,6 +13,8 @@ final class AppStore: ObservableObject {
             band.configure(sex: settings.sex, maxHR: maxHeartRate, restingHR: measuredRestingHR, needHours: settings.sleepNeedHours)
         }
     }
+    // Explicit in-memory comparison reference, never used as a metric input.
+    @Published var whoopComparison: WhoopComparisonSnapshot?
     @Published private(set) var whoopImportedDays: [String: WhoopImportedDay] = [:]
     @Published private(set) var whoopImportReadError: String?
     @Published private(set) var journalEntries: [String: JournalEntry] = [:]

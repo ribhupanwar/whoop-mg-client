@@ -116,7 +116,8 @@ struct WatchPrestartView: View {
                                                 .font(.system(size: compact ? 16 : 20, weight: .bold))
                                                 .foregroundStyle(.white)
                                         }
-                                        if let battery = manager.batteryLevel {
+                                        let battery = manager.batteryLevel
+                                        if battery >= 0 {
                                             HStack(spacing: 2) {
                                                 Image(systemName: batteryIcon(for: battery))
                                                     .font(.system(size: 11))
@@ -431,6 +432,6 @@ struct WatchMetricCard: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 }
