@@ -168,15 +168,15 @@ jobs:
           /usr/bin/codesign -d --entitlements :- "$WIDGET" 2>/dev/null > "$RUNNER_TEMP/ipa/Widget-embedded-entitlements.plist"
           /usr/libexec/PlistBuddy -c "Print :com.apple.security.application-groups:0" "$RUNNER_TEMP/ipa/Widget-embedded-entitlements.plist" | grep -qx group.com.ribhupanwar.strap
           cd "$RUNNER_TEMP/ipa"
-          /usr/bin/zip -qry Strap-Watch-unsigned.ipa Payload
+          /usr/bin/zip -qry STRAP-Elite-Watch.ipa Payload
           # Preserve the existing iPhone-only sideload artifact and its signing behavior.
           rm -r "$WATCH"
           /usr/bin/codesign --force --sign - \
             --entitlements "$OLDPWD/ios/Strap/Strap.entitlements" \
             --generate-entitlement-der "$APP"
           /usr/bin/codesign --verify --deep --strict "$APP"
-          /usr/bin/zip -qry Strap-unsigned.ipa Payload
-          shasum -a 256 Strap-unsigned.ipa Strap-Watch-unsigned.ipa
+          /usr/bin/zip -qry STRAP-iPhone-Only.ipa Payload
+          shasum -a 256 STRAP-iPhone-Only.ipa STRAP-Elite-Watch.ipa
 
       - name: Verify licensed fonts are bundled in IPA
         run: |
@@ -192,7 +192,7 @@ jobs:
 
       - name: Verify release metadata inside IPA
         run: |
-          python3 - "$RUNNER_TEMP/ipa/Strap-unsigned.ipa" "$GITHUB_SHA" <<'PY'
+          python3 - "$RUNNER_TEMP/ipa/STRAP-iPhone-Only.ipa" "$GITHUB_SHA" <<'PY'
           import plistlib
           import sys
           import zipfile
@@ -267,18 +267,18 @@ jobs:
       - name: Upload unsigned IPA and signing entitlement
         uses: actions/upload-artifact@v4
         with:
-          name: Strap-unsigned-ipa
+          name: STRAP-iPhone-Only-ipa
           path: |
-            ${{ runner.temp }}/ipa/Strap-unsigned.ipa
+            ${{ runner.temp }}/ipa/STRAP-iPhone-Only.ipa
             ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
           if-no-files-found: error
 
       - name: Upload iPhone and Watch companion IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Strap-Watch-unsigned-ipa
+          name: STRAP-Elite-Watch-ipa
           path: |
-            ${{ runner.temp }}/ipa/Strap-Watch-unsigned.ipa
+            ${{ runner.temp }}/ipa/STRAP-Elite-Watch.ipa
             ${{ runner.temp }}/ipa/Watch-embedded-entitlements.plist
             ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
           if-no-files-found: error
@@ -295,10 +295,14 @@ jobs:
             exit 1
           fi
           echo "Using simulator $UDID"
+          # Boot before tests to reduce cold-start FrontBoard installation races.
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
           xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
             -destination "platform=iOS Simulator,id=$UDID" \
             -configuration Debug -derivedDataPath build \
             -resultBundlePath "$RUNNER_TEMP/TestResults.xcresult" \
+            -parallel-testing-enabled NO \
             STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
           exit ${PIPESTATUS[0]}
 
@@ -361,10 +365,15 @@ jobs:
             awk '/Ineligible destinations/ {exit} /platform:watchOS Simulator/ && /id:/ {print}' watch-destinations.log \
               | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p'
           }
-          UDID=$(watch_device)
+          # Showdestinations can exit nonzero when the watchOS runtime is absent.
+          # Do not let errexit skip the download and diagnostics fallback.
+          UDID=$(watch_device) || true
           if [ -z "$UDID" ]; then
             xcodebuild -downloadPlatform watchOS 2>&1 | tee watch-runtime.log || true
-            UDID=$(watch_device)
+            UDID=$(watch_device) || true
+          fi
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available watchOS | grep -oE '[A-F0-9-]{36}' | head -1) || true
           fi
           if [ -z "$UDID" ]; then
             xcrun simctl list runtimes > watch-runtimes.log
@@ -375,9 +384,12 @@ jobs:
             done
             exit 1
           fi
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
           xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch \
             -destination "platform=watchOS Simulator,id=$UDID" \
             -resultBundlePath "$RUNNER_TEMP/WatchTestResults.xcresult" \
+            -parallel-testing-enabled NO \
             CODE_SIGNING_ALLOWED=NO test 2>&1 | tee watch-test.log
       - name: Report Watch build or test errors
         if: failure()

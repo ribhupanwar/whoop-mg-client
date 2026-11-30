@@ -783,14 +783,11 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
         // A replayed or re-analyzed finalized session must not bring back the
         // Sleep Detected card or overwrite the last acknowledged journal.
         if phase == .completed || phase == .provisionalWake {
-            // A provisional wake has no endedAtUnix yet (end() never ran), so
-            // fall back to the end embedded in the prior session ID. A genuinely
-            // new, non-overlapping next-night session can then be confirmed while
-            // a replayed/overlapping one is still rejected.
-            let previousEnd = endedAtUnix
-                ?? self.sessionID?.split(separator: "-").last.flatMap { Int($0) }
-            guard self.sessionID != sessionID,
-                  let previousEnd,
+            // A provisional wake has not set endedAtUnix yet.
+            let observedEnd = self.sessionID?.split(separator: "-").last.flatMap { Int($0) }
+            let previousEnd = endedAtUnix ?? (phase == .provisionalWake ? observedEnd : nil)
+            guard self.sessionID != sessionID, let previousEnd,
+                  let previousStart = confirmedStartUnix, previousEnd > previousStart,
                   startUnix >= previousEnd else { return }
         }
         self.sessionID = sessionID
@@ -820,6 +817,15 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
               phase == .processing || phase == .journalPending || phase == .completed,
               sessionID != id, let start = confirmedStartUnix, let previousEnd = endedAtUnix else { return false }
         let updatedEnd = period.endUnix + 1
+        // A qualified replay can remove an awake prefix from a finalized
+        // night. Update its identity without reopening an acknowledged journal.
+        if !isOngoing, period.startUnix >= start, updatedEnd <= previousEnd,
+           period.startUnix < updatedEnd, period.startUnix > start || updatedEnd < previousEnd {
+            sessionID = id
+            confirmedStartUnix = period.startUnix
+            endedAtUnix = updatedEnd
+            return true
+        }
         let extendsSameNight = period.startUnix < previousEnd && updatedEnd > previousEnd
         let shiftsOnsetEarlier = period.startUnix < start && updatedEnd >= previousEnd
         guard extendsSameNight || shiftsOnsetEarlier else { return false }

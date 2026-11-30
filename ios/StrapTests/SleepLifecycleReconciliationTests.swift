@@ -57,6 +57,33 @@ final class SleepLifecycleReconciliationTests: XCTestCase {
         XCTAssertEqual(lifecycle.sessionID, "\(earlyStart)-\(ongoingEnd)")
     }
 
+    func testCorrectedOnsetUpdatesCompletedNightWithoutReopeningJournal() {
+        var lifecycle = SleepLifecycleSnapshot()
+        let start = 1_700_000_000
+        let end = start + 6 * 3600
+        let originalID = "\(start)-\(end)"
+        lifecycle.confirm(sessionID: originalID, startUnix: start)
+        lifecycle.end(sessionID: originalID, at: end)
+        lifecycle.finishProcessing(sessionID: originalID, hasJournalQuestions: true)
+        lifecycle.acknowledgeJournal(sessionID: originalID)
+
+        let correctedStart = start + 35 * 60
+        let corrected = SleepPeriod(startUnix: correctedStart, endUnix: end - 1,
+                                    quietFraction: 0.96, meanHR: 62, wakeEvents: 1)
+        let correctedID = "\(correctedStart)-\(end)"
+        XCTAssertFalse(lifecycle.reconcileAutomaticExtension(corrected, id: correctedID,
+                                                             isEdited: false, isOngoing: true))
+        XCTAssertTrue(lifecycle.reconcileAutomaticExtension(corrected, id: correctedID,
+                                                            isEdited: false, isOngoing: false))
+        XCTAssertEqual(lifecycle.phase, .completed)
+        XCTAssertEqual(lifecycle.sessionID, correctedID)
+        XCTAssertEqual(lifecycle.confirmedStartUnix, correctedStart)
+        XCTAssertEqual(lifecycle.endedAtUnix, end)
+        XCTAssertTrue(lifecycle.journalPresented)
+        XCTAssertFalse(lifecycle.reconcileAutomaticExtension(corrected, id: correctedID,
+                                                             isEdited: false, isOngoing: false))
+    }
+
     func testEditedWakeBoundaryIsNeverOverriddenByAutomaticExtension() {
         var lifecycle = SleepLifecycleSnapshot()
         let start = 1_795_200_000

@@ -371,4 +371,143 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertNotNil(result.reason)
         XCTAssertEqual(result.reason, "no retained sensor history")
     }
+
+    // MARK: - Physiological day boundary
+
+    func testPhysiologicalDayAttributesPostSleepMinutesToWakeDate() {
+        // A sleep window ending at 07:00 local; a minute at 09:00 the same
+        // morning must share the wake date, not the post-midnight calendar day.
+        let calendar = Calendar.current
+        let wake = Date(timeIntervalSince1970: 1_700_000_000)
+        let wakeKey = calendar.dateKey(for: wake)
+        let sleepStart = Int(wake.timeIntervalSince1970) - 8 * 3600
+        let windows = [(start: sleepStart, end: Int(wake.timeIntervalSince1970))]
+        let morning = Int(wake.timeIntervalSince1970) + 2 * 3600
+        let key = StressEngineV2.physiologicalDayKey(morning, sleepWindows: windows, calendar: calendar)
+        XCTAssertEqual(key, wakeKey)
+    }
+
+    func testPhysiologicalDayFallsBackToCalendarWithoutSleep() {
+        let calendar = Calendar.current
+        let unix = 1_700_000_000
+        let key = StressEngineV2.physiologicalDayKey(unix, sleepWindows: [], calendar: calendar)
+        XCTAssertEqual(key, calendar.dateKey(for: Date(timeIntervalSince1970: Double(unix))))
+    }
+
+    // MARK: - Legacy adapter (view consumption)
+
+    func testLegacyAdapterProducesSeriesAndResult() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = samples.last!.unix
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        XCTAssertFalse(result.legacySeries.isEmpty)
+        let live = result.legacyStressResult(now: Date(timeIntervalSince1970: Double(now)))
+        XCTAssertNotNil(live.index)
+        XCTAssertNil(live.reason)
+        let split = result.legacyAwakeSplit
+        XCTAssertNotNil(split.lowPct)
+        XCTAssertEqual(split.windows, result.awakeSplit.windows)
+    }
+
+    func testLegacyAdapterUnavailableCarriesLastMeasured() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = 1_700_000_000 + 3 * 86_400 + 20 * 60 // 20 minutes stale
+        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let legacy = result.legacyStressResult(now: Date(timeIntervalSince1970: Double(now)))
+        XCTAssertNil(legacy.index)
+        XCTAssertNotNil(legacy.diagnostics?.lastUpdateUnix)
+    }
+
+    // MARK: - Durable persistence + idempotent replay
+
+    func testStressStorePersistsAndReplaysIdempotently() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stress-store-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try HistoryDatabase(url: directory)
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = 1_700_000_000 + 3 * 86_400
+        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+
+        let firstInsert = try database.commitStressMinutes(result.minutes,
+                                                          modelVersion: StressEngineV2.modelVersion)
+        XCTAssertEqual(firstInsert, result.minutes.count)
+        // Replaying the identical minutes must not duplicate or mutate history.
+        let secondInsert = try database.commitStressMinutes(result.minutes,
+                                                            modelVersion: StressEngineV2.modelVersion)
+        XCTAssertEqual(secondInsert, 0)
+
+        let start = result.minutes.first!.unix
+        let end = result.minutes.last!.unix
+        let replayed = StressStore.replay(database: database, from: start, through: end)
+        XCTAssertEqual(replayed, result.minutes)
+
+        let latest = StressStore.latest(database: database, atOrBefore: now)
+        XCTAssertEqual(latest?.unix, result.minutes.last?.unix)
+        XCTAssertEqual(try database.stressMinuteCount(modelVersion: StressEngineV2.modelVersion),
+                       result.minutes.count)
+    }
+
+    func testStressStoreModelVersionIsolatesMinutes() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stress-store-mv-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try HistoryDatabase(url: directory)
+        let minute = StressEngineV2.StressMinute(
+            unix: 1_700_000_000, index: 1.0, unclampedScore: 1.0, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 20, hr: 60,
+            measuredDurationSeconds: 60, estimated: false, provenance: "test")
+        try database.commitStressMinutes([minute], modelVersion: 1)
+        // A different model version sees none of version 1's minutes.
+        XCTAssertTrue(StressStore.replay(database: database, modelVersion: 2,
+                                         from: minute.unix, through: minute.unix).isEmpty)
+        XCTAssertEqual(StressStore.replay(database: database, modelVersion: 1,
+                                          from: minute.unix, through: minute.unix).count, 1)
+    }
+
+    // MARK: - Production monitor source selection
+
+    func testMonitorSelectsV2AndExpiresWithoutRebuild() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = samples.last!.unix
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        let legacy = StressResult(index: 2.9, reason: nil, diagnostics: nil)
+        let legacyPoints = [StressPoint(unix: now, index: 2.9)]
+        let recent = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: legacyPoints,
+            now: Date(timeIntervalSince1970: Double(now)), calendar: utc)
+        XCTAssertTrue(recent.usesV2)
+        XCTAssertEqual(recent.index, result.live?.index)
+        XCTAssertTrue(recent.isRecent)
+        XCTAssertFalse(recent.series.isEmpty)
+        XCTAssertNotEqual(recent.series, legacyPoints)
+        let later = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: legacyPoints,
+            now: Date(timeIntervalSince1970: Double(now + StressEngineV2.freshnessSeconds + 60)), calendar: utc)
+        XCTAssertTrue(later.usesV2)
+        XCTAssertFalse(later.isRecent)
+        XCTAssertEqual(later.band, "LAST ESTIMATE")
+    }
+
+    func testMonitorFallsBackWhenV2HasNoEvidence() {
+        let now = 1_700_049_600
+        let result = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc)
+        let legacy = StressResult(index: 1.4, reason: nil, diagnostics: nil)
+        let points = [StressPoint(unix: now, index: 1.4)]
+        let monitor = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: points,
+            now: Date(timeIntervalSince1970: Double(now)), calendar: utc)
+        XCTAssertFalse(monitor.usesV2)
+        XCTAssertEqual(monitor.index, 1.4)
+        XCTAssertEqual(monitor.series, points)
+    }
+
+    func testMonitorDoesNotShowFutureV2AsCurrent() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = samples.last!.unix
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        let legacy = StressResult(index: nil, reason: "unavailable", diagnostics: nil)
+        let monitor = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: [],
+            now: Date(timeIntervalSince1970: Double(samples.first!.unix - 60)), calendar: utc)
+        XCTAssertFalse(monitor.usesV2)
+        XCTAssertNil(monitor.index)
+        XCTAssertFalse(monitor.isRecent)
+    }
 }

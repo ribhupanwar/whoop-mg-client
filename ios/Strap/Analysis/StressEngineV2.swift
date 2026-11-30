@@ -112,8 +112,8 @@ enum StressEngineV2 {
     struct QuietAwakeReference: Codable, Equatable {
         let hrMean: Double           // personal quiet-awake HR (bpm)
         let hrMAD: Double            // median absolute deviation of quiet-awake HR
-        let lnRMSSDMedian: Double?    // median lnRMSSD across calibration days
-        let lnRMSSDMAD: Double?       // MAD of lnRMSSD
+        let lnRMSSDMedian: Double    // median lnRMSSD across calibration days
+        let lnRMSSDMAD: Double       // MAD of lnRMSSD
         let calibrationDays: Int     // number of days used
         let dateRangeStart: Int      // unix start of calibration window
         let dateRangeEnd: Int        // unix end of calibration window
@@ -223,24 +223,26 @@ enum StressEngineV2 {
         let smoothed = applyEMASmoothing(scored, reference: reference)
 
         // 7. Build day-level splits.
-        let dayKey = calendarDayKey(nowUnix, calendar: calendar)
-        let dayMinutes = smoothed.filter { calendarDayKey($0.unix, calendar: calendar) == dayKey }
+        let dayKey = physiologicalDayKey(nowUnix, sleepWindows: sleepWindows, calendar: calendar)
+        let dayMinutes = smoothed.filter { physiologicalDayKey($0.unix, sleepWindows: sleepWindows, calendar: calendar) == dayKey }
         let awakeSplit = splitForMinutes(
             dayMinutes.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
-            reference: reference, kind: "awake"
+            reference: reference, kind: "awake", dateKey: dayKey
         )
         let sleepSplit = splitForMinutes(
             dayMinutes.filter { isInWindows($0.unix, windows: sleepWindows) },
-            reference: reference, kind: "sleep"
+            reference: reference, kind: "sleep", dateKey: dayKey
         )
         let outsideWorkoutSplit = splitForMinutes(
             dayMinutes.filter { !isInWindows($0.unix, windows: workoutWindows) },
-            reference: reference, kind: "outsideWorkout"
+            reference: reference, kind: "outsideWorkout", dateKey: dayKey
         )
 
         // 8. Latest / live / last-measured.
         let latest = smoothed.last
-        let live = smoothed.last { $0.method != .unavailable && $0.unix <= nowUnix && nowUnix - $0.unix <= Self.freshnessSeconds }
+        let live = latest.flatMap { point in
+            point.method != .unavailable && (0...Self.freshnessSeconds).contains(nowUnix - point.unix) ? point : nil
+        }
         let lastMeasured = smoothed.last { $0.method != .unavailable && !$0.estimated }
 
         // 9. Diagnostics.
@@ -380,7 +382,7 @@ enum StressEngineV2 {
         // Group by day for multi-day median/MAD normalization.
         var byDay: [String: [MinuteEvidence]] = [:]
         for m in quietMinutes {
-            let key = calendarDayKey(m.unix, calendar: calendar)
+            let key = calendarDayKey(m.unix, calendar)
             byDay[key, default: []].append(m)
         }
 
@@ -402,8 +404,10 @@ enum StressEngineV2 {
         // HRV: lnRMSSD per eligible 5-minute window, then median/MAD across days.
         let selectedDays = eligibleDays.filter { sortedDays.contains($0.key) }
         let lnRMSSDValues = computeLnRMSSDPerDay(byDay: selectedDays)
-        let lnRMSSDMedian: Double? = lnRMSSDValues.count >= Self.minCalibrationDays ? Stats.median(lnRMSSDValues) : nil
-        let lnRMSSDMAD = lnRMSSDMedian.map { medianAbsoluteDeviation(lnRMSSDValues, median: $0) }
+        guard lnRMSSDValues.count >= Self.minCalibrationDays else { return nil }
+        let lnRMSSDMedian = Stats.median(lnRMSSDValues)
+        guard !lnRMSSDMedian.isNaN else { return nil }
+        let lnRMSSDMAD = medianAbsoluteDeviation(lnRMSSDValues, median: lnRMSSDMedian)
 
         let start = dayEvidence.first?.unix ?? nowUnix
         let end = dayEvidence.last?.unix ?? nowUnix
@@ -491,14 +495,14 @@ enum StressEngineV2 {
         var unclamped: Double?
         var rrBeats = ev.rrIntervalsMS.count
         var measuredDuration = 0
-        let estimated = false
+        var estimated = false
         var provenance = "no valid cardiac evidence"
 
-        if hasRR && wearing && motionQuiet, let baseline = reference.lnRMSSDMedian, let mad = reference.lnRMSSDMAD {
+        if hasRR && wearing && !motionHigh {
             // HRV path: RMSSD from RR intervals in this minute's window.
             let hrv = Hrv.fromRR(ev.rrIntervalsMS.map(Double.init))
-            if let rmssd = hrv.rmssdMS, rmssd > 0, let lnRMSSD = hrv.lnRMSSD {
-                let deviation = (baseline - lnRMSSD) / max(mad, 0.01)
+            if hrv.nnBeats >= Hrv.minCleanBeats, let rmssd = hrv.rmssdMS, rmssd > 0, let lnRMSSD = hrv.lnRMSSD {
+                let deviation = (reference.lnRMSSDMedian - lnRMSSD) / max(reference.lnRMSSDMAD, 0.01)
                 let clamped = max(0.0, min(3.0, deviation))
                 index = Stats.rounded(clamped, 2)
                 unclamped = deviation
@@ -526,6 +530,15 @@ enum StressEngineV2 {
             confidence = .medium
             measuredDuration = 60
             provenance = "HR-only (no RR); \(ev.hr!) bpm vs quiet-awake median \(String(format: "%.0f", reference.hrMean)) bpm"
+        } else if hasHR && wearing && motionMeasured && !motionQuiet {
+            // Motion present but not high enough to fully disqualify; HR-only with low confidence.
+            let hrScore = hrOnlyScore(hr: ev.hr!, reference: reference)
+            index = hrScore.index
+            unclamped = hrScore.unclamped
+            method = .hrOnly
+            confidence = .low
+            measuredDuration = 60
+            provenance = "HR-only with measured motion; \(ev.hr!) bpm vs quiet-awake median"
         } else if !wearing {
             provenance = "band off wrist; no stress measured"
         } else if motionHigh {
@@ -578,15 +591,8 @@ enum StressEngineV2 {
         var previousUnix: Int?
 
         for minute in minutes {
-            if minute.method == .unavailable {
-                previous = nil
-                previousUnix = nil
-                result.append(minute)
-                continue
-            }
             // Reset EMA across a telemetry gap (> 1 scoring cadence).
-            if let prevUnix = previousUnix,
-               minute.unix - prevUnix > scoringCadenceSeconds {
+            if minute.method == .unavailable || (previousUnix.map { minute.unix - $0 > scoringCadenceSeconds } ?? false) {
                 previous = nil
             }
 
@@ -597,7 +603,7 @@ enum StressEngineV2 {
             } else {
                 smoothed = raw
             }
-            previous = smoothed
+            previous = minute.method == .unavailable ? nil : smoothed
             previousUnix = minute.unix
 
             // Mark as estimated when the EMA moved the value away from raw.
@@ -625,13 +631,14 @@ enum StressEngineV2 {
     private static func splitForMinutes(
         _ minutes: [StressMinute],
         reference: QuietAwakeReference?,
-        kind: String
+        kind: String,
+        dateKey: String
     ) -> StressSplitV2 {
         guard !minutes.isEmpty else {
             return StressSplitV2(
                 lowPct: nil, mediumPct: nil, highPct: nil, windows: 0,
                 measuredDurationSeconds: 0, estimatedDurationSeconds: 0,
-                reason: "no \(kind) minutes", dateKey: "",
+                reason: "no \(kind) minutes", dateKey: dateKey,
                 coveragePct: 0
             )
         }
@@ -640,7 +647,7 @@ enum StressEngineV2 {
             return StressSplitV2(
                 lowPct: nil, mediumPct: nil, highPct: nil, windows: 0,
                 measuredDurationSeconds: 0, estimatedDurationSeconds: 0,
-                reason: "no scored \(kind) minutes", dateKey: "",
+                reason: "no scored \(kind) minutes", dateKey: dateKey,
                 coveragePct: 0
             )
         }
@@ -656,7 +663,6 @@ enum StressEngineV2 {
             if m.estimated { estimatedSeconds += scoringCadenceSeconds }
         }
         let total = Double(scored.count)
-        let dateKey = calendarDayKey(scored.first!.unix)
         let measuredTotal = measuredSeconds + estimatedSeconds
         let coverage = measuredTotal > 0 ? 100.0 * Double(measuredTotal) / Double(scored.count * scoringCadenceSeconds) : 0
 
@@ -679,9 +685,31 @@ enum StressEngineV2 {
         windows.contains { $0.start <= unix && unix <= $0.end }
     }
 
-    private static func calendarDayKey(_ unix: Int, calendar: Calendar = .current) -> String {
+    private static func calendarDayKey(_ unix: Int, _ calendar: Calendar = .current) -> String {
         let date = Date(timeIntervalSince1970: Double(unix))
         return calendar.dateKey(for: date) // uses JournalStore.dayKey equivalent
+    }
+
+    /// Physiological day boundary with canonical sleep-session authority.
+    ///
+    /// A minute belongs to the "day" you woke into: the calendar date of the
+    /// end (wake) of the most recent canonical sleep window that starts at or
+    /// before it. Daytime minutes after a night therefore share that night's
+    /// wake date instead of being split at midnight, and minutes still inside a
+    /// sleep window belong to that window's wake date. Windows are the
+    /// canonical, edited sleep sessions passed in by the caller — never a
+    /// re-derived or midnight boundary. With no applicable sleep window the
+    /// plain calendar day is used, so a brand-new user is not blocked.
+    static func physiologicalDayKey(_ unix: Int,
+                                    sleepWindows: [(start: Int, end: Int)],
+                                    calendar: Calendar = .current) -> String {
+        let applicable = sleepWindows
+            .filter { $0.start <= unix }
+            .max { $0.start < $1.start }
+        if let window = applicable {
+            return calendarDayKey(window.end, calendar)
+        }
+        return calendarDayKey(unix, calendar)
     }
 
     // MARK: - Empty result
@@ -748,6 +776,118 @@ extension Calendar {
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.timeZone = self.timeZone
         return formatter.string(from: date)
+    }
+}
+
+// MARK: - Durable replay / continuity
+
+/// Durable stress replay and live/historical continuity over the
+/// `stress_minute` table. Reads never recompute; they return exactly what was
+/// persisted for the current model version, so a regression can be rolled back
+/// without losing the raw archive. A model-version bump naturally isolates
+/// minutes scored under a different engine.
+enum StressStore {
+    /// Replay durable minutes for a model version within an inclusive range.
+    static func replay(database: HistoryDatabase,
+                       modelVersion: Int = StressEngineV2.modelVersion,
+                       from start: Int, through end: Int) -> [StressEngineV2.StressMinute] {
+        (try? database.stressMinutes(modelVersion: modelVersion, from: start, through: end)) ?? []
+    }
+
+    /// The most recent durable minute at or before `unix`, bridging live and
+    /// historical views without a recompute. Nil when nothing is persisted yet.
+    static func latest(database: HistoryDatabase,
+                       modelVersion: Int = StressEngineV2.modelVersion,
+                       atOrBefore unix: Int) -> StressEngineV2.StressMinute? {
+        try? database.latestStressMinute(modelVersion: modelVersion, atOrBefore: unix)
+    }
+
+    /// Persist freshly scored minutes idempotently. Returns the inserted count.
+    @discardableResult
+    static func persist(_ minutes: [StressEngineV2.StressMinute],
+                        to database: HistoryDatabase,
+                        modelVersion: Int = StressEngineV2.modelVersion) -> Int {
+        (try? database.commitStressMinutes(minutes, modelVersion: modelVersion)) ?? 0
+    }
+}
+
+// MARK: - Legacy type adapter (view consumption with fallback)
+
+/// Maps a V2 result onto the legacy `StressResult`/`StressSplit`/`StressPoint`
+/// types the existing views already render, so StressEngineV2 can be the
+/// consumed production path without rewriting the UI. The caller keeps the
+/// protected `StressWindows` path as a fallback when V2 is unavailable.
+extension StressEngineV2.Result {
+    /// Per-minute series in the legacy point shape, chronological.
+    var legacySeries: [StressPoint] {
+        minutes.compactMap { minute in
+            guard minute.method != .unavailable else { return nil }
+            return StressPoint(unix: minute.unix, index: minute.index,
+                               unclampedScore: minute.unclampedScore)
+        }
+    }
+
+    /// The awake split in the legacy shape. `durationCoverageSeconds` is only
+    /// asserted when every scored minute was directly measured (not EMA-filled).
+    var legacyAwakeSplit: StressSplit {
+        awakeSplit.legacySplit
+    }
+
+    var legacyOutsideWorkoutSplit: StressSplit {
+        outsideWorkoutSplit.legacySplit
+    }
+
+    var legacySleepSplit: StressSplit {
+        sleepSplit.legacySplit
+    }
+
+    /// Live `StressResult` for the gauge. Uses the fresh live minute when within
+    /// the freshness gate; otherwise returns an unavailable result that still
+    /// carries the last measured timestamp for historical display.
+    func legacyStressResult(now: Date = Date()) -> StressResult {
+        let nowUnix = Int(now.timeIntervalSince1970)
+        if let live, nowUnix - live.unix <= StressEngineV2.freshnessSeconds {
+            let diag = StressDiagnostics(
+                baselineMean: reference?.hrMean,
+                baselineSD: reference?.hrMAD,
+                baselineDays: reference?.calibrationDays ?? 0,
+                eligibleRRWindows: live.rrBeats,
+                rejectedRRWindows: nil,
+                unclampedScore: live.unclampedScore,
+                finalScore: live.index,
+                lastUpdateUnix: live.unix,
+                unavailableReason: nil
+            )
+            return StressResult(index: live.index, reason: nil, diagnostics: diag)
+        }
+        let last = lastMeasured ?? latest
+        let diag = StressDiagnostics(
+            baselineMean: reference?.hrMean,
+            baselineSD: reference?.hrMAD,
+            baselineDays: reference?.calibrationDays ?? 0,
+            eligibleRRWindows: last?.rrBeats ?? 0,
+            rejectedRRWindows: nil,
+            unclampedScore: last?.unclampedScore,
+            finalScore: nil,
+            lastUpdateUnix: last?.unix,
+            unavailableReason: reason ?? "No recent awake stress window; historical values remain in the chart"
+        )
+        return StressResult(index: nil,
+                            reason: reason ?? "No recent awake stress window; historical values remain in the chart",
+                            diagnostics: diag)
+    }
+}
+
+extension StressEngineV2.StressSplitV2 {
+    /// Convert to the legacy `StressSplit`. Duration coverage is asserted only
+    /// when the split has windows and no estimated (EMA-filled) seconds.
+    var legacySplit: StressSplit {
+        StressSplit(
+            highPct: highPct, mediumPct: mediumPct, lowPct: lowPct,
+            windows: windows, reason: reason,
+            durationCoverageSeconds: (windows > 0 && estimatedDurationSeconds == 0)
+                ? measuredDurationSeconds : nil
+        )
     }
 }
 

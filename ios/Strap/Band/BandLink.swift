@@ -199,7 +199,6 @@ final class BandLink: NSObject, ObservableObject {
     /// Cached Stress Engine V2 result from the latest analysis pass.
     /// Runs in parallel with the existing StressWindows estimator; does not
     /// replace protected HRV/RHR/Recovery metrics.
-    private var cachedStressEngineV2Result: StressEngineV2.Result?
     private var configuredRestingHR: Double?
     @Published private(set) var lastLiveHRAt: Date?
     @Published private(set) var liveHRNotificationCount = 0
@@ -1038,15 +1037,25 @@ final class BandLink: NSObject, ObservableObject {
             )
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
-            // Stress Engine V2: hybrid HRV + HR estimator alongside the
-            // protected StressWindows path. Sleep windows excluded from awake
-            // split; workout windows excluded from outside-workout split.
-            let workoutWindows = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
-            let stressEngineV2Result = StressEngineV2.build(
-                samples: samples,
-                sleepWindows: sleepWindows,
-                workoutWindows: workoutWindows
-            )
+            // Stress Engine V2 result is computed in CaptureAnalysis.make()
+            // and persisted on fresh.stressEngineV2; no duplicate build here.
+            // Durable stress persistence: store the freshly scored minutes so the
+            // live and historical continuity path can replay them without a full
+            // recompute. Idempotent per (modelVersion, unix); a model-version bump
+            // invalidates only the affected minutes. Failure to persist is logged
+            // but never blocks publishing the in-memory result.
+            if let stressResult = fresh.stressEngineV2, !stressResult.minutes.isEmpty {
+                do {
+                    let stressDB = try HistoryDatabase(url: databaseURL)
+                    let inserted = try stressDB.commitStressMinutes(stressResult.minutes,
+                                                                    modelVersion: StressEngineV2.modelVersion)
+                    if inserted > 0 {
+                        BLEDiagnosticLog.shared.log("stress persist model=\(StressEngineV2.modelVersion) inserted=\(inserted) total=\(stressResult.minutes.count)")
+                    }
+                } catch {
+                    BLEDiagnosticLog.shared.log("stress persist failed: \(error.localizedDescription)")
+                }
+            }
             // Use the newly analyzed nights for sleep consistency. The
             // previously persisted day can still describe the pre-edit bounds.
             let nights = Array(allDays.map { day in
@@ -1064,7 +1073,8 @@ final class BandLink: NSObject, ObservableObject {
             let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
                 let need = target(for: session)
                 return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
-                    nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need)
+                    nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
+                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
             }
             let diagnosticPeriods = fresh.sleepPeriods
             let restSamples = diagnosticPeriods.isEmpty ? samples : samples.filter { sample in
@@ -1089,7 +1099,8 @@ final class BandLink: NSObject, ObservableObject {
                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
                 let need = target(for: session)
                 let datedReport = SleepReport.analyze(samples: samples, session: session,
-                    needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need)
+                    needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
+                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
                 freshDays[index].sleepPerformancePct = datedReport?.performancePct
             }
             guard !cancellation.isCancelled else { return }
@@ -1122,7 +1133,6 @@ final class BandLink: NSObject, ObservableObject {
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
                            editedDays: editedDays)
                 self.summary = finalFresh
-                self.cachedStressEngineV2Result = stressEngineV2Result
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
                 self.lastSleepAnalysis = report
@@ -1214,7 +1224,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Hybrid HRV + HR estimator with confidence tiers, motion gating,
     /// and EMA smoothing. Runs alongside the protected StressWindows path.
     var stressEngineV2: StressEngineV2.Result? {
-        cachedStressEngineV2Result
+        summary?.stressEngineV2
     }
 
     /// Corrected bounds select the sensor samples used for nightly metrics;

@@ -914,6 +914,29 @@ extension SleepSessionTests {
 }
 
 extension SleepSessionTests {
+    func testUpgradeRestagesLaterAutomaticOnsetWhileKeepingSavedWake() throws {
+        let rows = (0..<(3 * 3600 + 30)).map { sample(start + $0) }
+        let source = period(3 * 3600)
+        let original = SleepSession.make(samples: rows, period: source)
+        let old = SleepSession(version: SleepSession.algorithmVersion - 1,
+            sourceStartUnix: original.sourceStartUnix, startUnix: original.startUnix,
+            endUnix: original.endUnix, staging: original.staging, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: original.endUnix)
+        let shifted = SleepPeriod(startUnix: start + 30 * 60, endUnix: source.endUnix + 30,
+                                  quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let candidate = SleepSession.make(samples: rows, period: shifted)
+        let fresh = SleepSession.retainingUncovered(previous: [old], fresh: [candidate],
+            coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix, samples: rows)
+        let rebuilt = try XCTUnwrap(fresh.first)
+        XCTAssertEqual(fresh.count, 1)
+        XCTAssertEqual(rebuilt.startUnix, shifted.startUnix)
+        XCTAssertEqual(rebuilt.endUnix, old.endUnix)
+        XCTAssertEqual(rebuilt.version, SleepSession.algorithmVersion)
+        XCTAssertTrue(rebuilt.isComplete)
+        XCTAssertEqual(SleepSession.retainingUncovered(previous: fresh, fresh: [candidate],
+            coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix, samples: rows), fresh)
+    }
+
     func testEmptyReanalysisCannotEraseCompleteCachedNightDespiteArchiveEndpoints() {
         let current = knownNight()
         let stored = SleepSession(version: 1, sourceStartUnix: current.sourceStartUnix,
