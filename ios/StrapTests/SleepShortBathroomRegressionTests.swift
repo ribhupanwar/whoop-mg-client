@@ -53,7 +53,7 @@ final class SleepShortBathroomRegressionTests: XCTestCase {
             XCTAssertEqual(night.endUnix, sleepEnd - 1)
             XCTAssertGreaterThanOrEqual(night.wakeEvents, 1)
             let stages = SleepStager.stage(samples: samples, period: night)
-            XCTAssertGreaterThanOrEqual(stages.wakeMinutes, bathroomSeconds / 60)
+            XCTAssertGreaterThanOrEqual(stages.wakeMinutes, Double(bathroomSeconds) / 60.0)
             XCTAssertGreaterThan(stages.asleepMinutes, 300)
         }
     }
