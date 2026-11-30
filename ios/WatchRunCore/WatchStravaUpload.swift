@@ -129,12 +129,19 @@ final class WatchStravaUploadQueue {
         (try? files.read([String].self, at: uploadedLedgerURL)).map(Set.init) ?? []
     }
 
+    private func readAccepted() throws -> [String: Int] {
+        // An unreadable existing ledger is not equivalent to an empty ledger:
+        // retrying an accepted upload could create a duplicate.
+        guard FileManager.default.fileExists(atPath: acceptedURL.path) else { return [:] }
+        return try files.read([String: Int].self, at: acceptedURL)
+    }
+
     private func markUploaded(_ id: String) throws {
         var ids = uploadedIDs()
         ids.insert(id)
         try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
         try? FileManager.default.removeItem(at: queueDir.appendingPathComponent(id + ".json"))
-        var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
+        var accepted = try readAccepted()
         accepted.removeValue(forKey: id)
         try files.write(accepted, to: acceptedURL)
     }
@@ -178,7 +185,7 @@ final class WatchStravaUploadQueue {
         for run in pending {
             do {
                 let id = run.id.uuidString
-                var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
+                var accepted = try readAccepted()
                 let uploadId: Int
                 if let existing = accepted[id] {
                     uploadId = existing
@@ -243,13 +250,13 @@ final class WatchStravaUploadQueue {
             throw URLError(.badServerResponse)
         }
         let status = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
+        if let activityID = status.activity_id, activityID > 0 {
+            return true
+        }
         if let error = status.error, !error.isEmpty {
-            if error.localizedCaseInsensitiveContains("duplicate") {
-                return true
-            }
             throw NSError(domain: "STRAP.Strava", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
         }
-        return status.activity_id != nil
+        return false
     }
 
     private func upload(run: WatchRun, accessToken: String) async throws -> Int {
