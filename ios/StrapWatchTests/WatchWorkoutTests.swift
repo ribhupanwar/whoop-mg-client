@@ -1,18 +1,29 @@
 import XCTest
+import CoreLocation
+import WatchKit
 
 final class WatchWorkoutManagerTests: XCTestCase {
     var manager: WatchWorkoutManager!
+    private var suiteName: String!
+    private var defaults: UserDefaults!
     
     override func setUp() {
         super.setUp()
-        manager = WatchWorkoutManager.shared
-        // Reset state
-        manager.discard()
+        suiteName = "strap.watch.test." + UUID().uuidString
+        defaults = UserDefaults(suiteName: suiteName)!
+        manager = WatchWorkoutManager(testDefaults: defaults)
     }
     
     override func tearDown() {
         manager.discard()
+        manager = nil
+        defaults.removePersistentDomain(forName: suiteName)
         super.tearDown()
+    }
+
+    private func fix(latitude: Double, longitude: Double = -122.4194, time: Date) -> CLLocation {
+        CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                   altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: time)
     }
     
     func testInitialState() {
@@ -35,7 +46,7 @@ final class WatchWorkoutManagerTests: XCTestCase {
     }
     
     func testStartNonGPSWorkout() {
-        manager.start(activity: .lift, trackRoute: false)
+        manager.start(activity: .other, trackRoute: false)
         
         XCTAssertEqual(manager.phase, .recording)
         XCTAssertFalse(manager.currentSession?.hasGPS ?? true)
@@ -55,7 +66,7 @@ final class WatchWorkoutManagerTests: XCTestCase {
     func testStopAndSave() {
         manager.start(activity: .run, trackRoute: true)
         manager.setElapsedForTesting(3600) // 1 hour
-        manager.distanceMeters = 10000 // 10km
+        manager.setDistanceForTesting(10000) // 10km
         
         manager.stop(save: true)
         
@@ -81,8 +92,8 @@ final class WatchWorkoutManagerTests: XCTestCase {
         manager.addHeartRateSample(150)
         
         XCTAssertEqual(manager.heartRate, 150)
-        XCTAssertEqual(manager.heartRateSamples.count, 1)
-        XCTAssertEqual(manager.heartRateSamples.first, 150)
+        XCTAssertEqual(manager.heartRateHistory.count, 1)
+        XCTAssertEqual(manager.heartRateHistory.first?.bpm, 150)
     }
     
     func testCalorieCalculation() {
@@ -118,131 +129,78 @@ final class WatchWorkoutManagerTests: XCTestCase {
     
     func testPaceSmoothing() {
         manager.start(activity: .run, trackRoute: true)
-        
-        // Simulate GPS updates with varying pace
-        let baseTime = Date()
-        let startLoc = CLLocation(latitude: 37.7749, longitude: -122.4194)
-        manager.lastFix = startLoc
-        manager.distanceMeters = 0
-        
-        // Add location updates simulating 5:00/km pace
-        for i in 1...5 {
-            let distance = 200.0 // 200m per update
-            let newLat = startLoc.coordinate.latitude + (Double(i) * distance / 111000)
-            let newLoc = CLLocation(latitude: newLat, longitude: startLoc.coordinate.longitude)
-            newLoc.timestamp = baseTime.addingTimeInterval(TimeInterval(i * 120)) // 2 min per 200m = 10 min/km
-            
-            // Simulate location update
-            manager.locationManager(manager.manager, didUpdateLocations: [newLoc])
+        let base = Date().addingTimeInterval(-8)
+        let fixes = (0...5).map { i in
+            fix(latitude: 37.7749 + Double(i) * 0.000025,
+                time: base.addingTimeInterval(Double(i)))
         }
-        
-        // Should have calculated pace
+        manager.ingestLocationsForTesting(fixes)
         XCTAssertNotNil(manager.currentPace)
+        XCTAssertGreaterThan(manager.distanceMeters, 10)
     }
     
     func testSplitTracking() {
         manager.start(activity: .run, trackRoute: true)
-        manager.setElapsedForTesting(600) // 10 minutes
-        manager.distanceMeters = 1000 // 1km
-        
-        // Trigger split
-        manager.nextSplitMeters = 1000
-        manager.lastSplitElapsed = 0
-        
-        // Add location at 1km
-        let loc = CLLocation(latitude: 37.7749, longitude: -122.4194)
-        loc.timestamp = Date()
-        manager.lastFix = loc
-        manager.locationManager(manager.manager, didUpdateLocations: [
-            CLLocation(latitude: 37.7749 + 0.009, longitude: -122.4194) // ~1km
+        manager.setElapsedForTesting(600)
+        manager.setDistanceForTesting(990)
+        let base = Date().addingTimeInterval(-6)
+        manager.ingestLocationsForTesting([
+            fix(latitude: 37.7749, time: base),
+            fix(latitude: 37.77505, time: base.addingTimeInterval(5))
         ])
-        
-        XCTAssertFalse(manager.splitSeconds.isEmpty)
+        XCTAssertEqual(manager.splitSeconds.count, 1)
+        XCTAssertGreaterThanOrEqual(manager.distanceMeters, 1000)
     }
     
     func testCrashStatePersistence() {
         manager.start(activity: .run, trackRoute: true)
-        manager.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, heightCm: 180, age: 30)
-        manager.setElapsedForTesting(1800) // 30 minutes
-        manager.distanceMeters = 5000
+        manager.setElapsedForTesting(1800)
+        manager.setDistanceForTesting(5000)
         manager.addHeartRateSample(150)
-        
-        // Trigger crash state persistence
-        manager.persistCrashState()
-        
-        // Create new manager instance and restore
-        let newManager = WatchWorkoutManager.shared
-        newManager.restoreCrashState()
-        
-        // Note: In test environment, the singleton is shared, so this tests the persistence mechanism
-        XCTAssertEqual(manager.elapsedSeconds, 1800)
-        XCTAssertEqual(manager.distanceMeters, 5000)
+        manager.persistCrashStateForTesting()
+        let restored = WatchWorkoutManager(testDefaults: defaults)
+        restored.restoreCrashStateForTesting()
+        XCTAssertEqual(restored.elapsedSeconds, 1800)
+        XCTAssertEqual(restored.distanceMeters, 5000)
+        XCTAssertEqual(restored.currentSession?.id, manager.currentSession?.id)
     }
     
-    func testBackToStartDirection() {
+    func testBackToStartDirection() throws {
         manager.start(activity: .run, trackRoute: true)
-        
-        // Add route points
-        let start = CLLocation(latitude: 37.7749, longitude: -122.4194)
-        let current = CLLocation(latitude: 37.7849, longitude: -122.4194) // ~1.1km north
-        
-        manager.route = [
-            WatchRoutePoint(latitude: 37.7749, longitude: -122.4194, unix: Date().timeIntervalSince1970, accuracyMeters: 5, heartRate: nil, pace: nil, elevation: nil)
-        ]
-        manager.lastFix = current
-        
-        let result = manager.backToStartDirection()
-        
-        XCTAssertNotNil(result)
-        XCTAssertEqual(result?.distance, 1110, accuracy: 50) // ~1.1km
-        XCTAssertEqual(result?.bearing, 180, accuracy: 5) // South
+        let base = Date().addingTimeInterval(-6)
+        manager.ingestLocationsForTesting([
+            fix(latitude: 37.7749, time: base),
+            fix(latitude: 37.7750, time: base.addingTimeInterval(5))
+        ])
+        let result = try XCTUnwrap(manager.backToStartDirection())
+        XCTAssertEqual(result.distance, 11.1, accuracy: 1)
+        XCTAssertEqual(result.bearing, 180, accuracy: 5)
     }
     
     func testOffRouteDetection() {
-        manager.start(activity: .run, trackRoute: true)
-        
-        // Set imported route
-        let importedRoute = [
-            WatchRoutePoint(latitude: 37.7749, longitude: -122.4194, unix: 0, accuracyMeters: 0, heartRate: nil, pace: nil, elevation: nil),
-            WatchRoutePoint(latitude: 37.7849, longitude: -122.4194, unix: 0, accuracyMeters: 0, heartRate: nil, pace: nil, elevation: nil)
+        let route = [
+            WatchRoutePoint(latitude: 37.7749, longitude: -122.4194, unix: 0, accuracyMeters: 5, heartRate: nil, pace: nil, elevation: nil),
+            WatchRoutePoint(latitude: 37.7849, longitude: -122.4194, unix: 0, accuracyMeters: 5, heartRate: nil, pace: nil, elevation: nil)
         ]
-        manager.currentSession?.importedRoute = importedRoute
-        
-        // Current location on route
-        let onRoute = CLLocation(latitude: 37.7799, longitude: -122.4194)
-        manager.lastFix = onRoute
-        manager.checkOffRoute(currentLocation: onRoute)
-        
+        manager.start(activity: .run, trackRoute: true, importedRoute: route)
+        manager.checkOffRoute(currentLocation: fix(latitude: 37.7749, time: Date()))
         XCTAssertFalse(manager.isOffRoute)
-        
-        // Current location off route (100m away)
-        let offRoute = CLLocation(latitude: 37.7799, longitude: -122.4100)
-        manager.lastFix = offRoute
-        manager.checkOffRoute(currentLocation: offRoute)
-        
-        XCTAssertTrue(manager.isOffRoute)
-        XCTAssertGreaterThan(manager.distanceToRoute, 50)
+        let offRouteManager = WatchWorkoutManager(testDefaults: defaults)
+        offRouteManager.start(activity: .run, trackRoute: true, importedRoute: route)
+        offRouteManager.checkOffRoute(currentLocation: fix(latitude: 37.7799, longitude: -122.4100, time: Date()))
+        XCTAssertTrue(offRouteManager.isOffRoute)
+        XCTAssertGreaterThan(offRouteManager.distanceToRoute, 50)
     }
     
-    func testRaceGhostProjection() {
-        manager.start(activity: .run, trackRoute: true)
-        
-        let ghost = WatchRaceGhost(
-            targetDistanceMeters: 10000, // 10km
-            targetDurationSeconds: 3600, // 1 hour
-            route: nil
-        )
-        manager.currentSession?.raceGhost = ghost
-        manager.setElapsedForTesting(1800) // 30 min
-        manager.distanceMeters = 5000 // 5km
-        manager.averagePace = 360 // 6:00/km
-        
-        manager.updateRaceGhost()
-        
-        let updatedGhost = manager.currentSession?.raceGhost
-        XCTAssertNotNil(updatedGhost)
-        XCTAssertEqual(updatedGhost?.currentProgress, 0.5, accuracy: 0.01)
-        XCTAssertNotNil(updatedGhost?.projectedFinishTime)
+    func testRaceGhostProjection() throws {
+        let ghost = WatchRaceGhost(targetDistanceMeters: 10000, targetDurationSeconds: 3600, route: nil)
+        manager.start(activity: .run, trackRoute: true, raceGhost: ghost)
+        manager.setElapsedForTesting(1800)
+        manager.setDistanceForTesting(5000)
+        manager.tick()
+        let updated = try XCTUnwrap(manager.currentSession?.raceGhost)
+        XCTAssertEqual(updated.currentProgress, 0.5, accuracy: 0.01)
+        XCTAssertNotNil(updated.projectedFinishTime)
     }
 }
 
@@ -349,7 +307,7 @@ final class WatchRouteStoreTests: XCTestCase {
             points.append(WatchRoutePoint(latitude: lat, longitude: lon, unix: Double(i), accuracyMeters: 5, heartRate: nil, pace: nil, elevation: nil))
         }
         
-        let simplified = store.simplifyRoute(points, tolerance: 10.0)
+        let simplified = store.testSimplifyRoute(points, tolerance: 10.0)
         
         XCTAssertLessThan(simplified.count, points.count)
         XCTAssertEqual(simplified.first?.latitude, points.first?.latitude)
@@ -364,7 +322,7 @@ final class WatchRouteStoreTests: XCTestCase {
             WatchRoutePoint(latitude: 37.7849, longitude: -122.4094, unix: 200, accuracyMeters: 5, heartRate: nil, pace: nil, elevation: nil)  // East
         ]
         
-        let turns = store.computeTurnGuidance(from: points)
+        let turns = store.testComputeTurnGuidance(from: points)
         
         XCTAssertEqual(turns.count, 1)
         XCTAssertEqual(turns[0].direction, .right)
@@ -377,14 +335,14 @@ final class WatchRouteStoreTests: XCTestCase {
         let flatPoints = (0..<10).map { i in
             WatchRoutePoint(latitude: 37.7749 + Double(i) * 0.001, longitude: -122.4194, unix: Double(i), accuracyMeters: 5, heartRate: nil, pace: nil, elevation: 10.0)
         }
-        let flatTerrain = store.classifyTerrain(grade: 0.5, points: flatPoints)
+        let flatTerrain = store.testClassifyTerrain(grade: 0.5, points: flatPoints)
         XCTAssertEqual(flatTerrain, .road)
         
         // Steep trail
         let trailPoints = (0..<10).map { i in
             WatchRoutePoint(latitude: 37.7749 + Double(i) * 0.001, longitude: -122.4194, unix: Double(i), accuracyMeters: 5, heartRate: nil, pace: nil, elevation: 10.0 + Double(i) * 20)
         }
-        let trailTerrain = store.classifyTerrain(grade: 15.0, points: trailPoints)
+        let trailTerrain = store.testClassifyTerrain(grade: 15.0, points: trailPoints)
         XCTAssertEqual(trailTerrain, .trail)
     }
 }
@@ -449,17 +407,18 @@ final class WatchWorkoutHistoryTests: XCTestCase {
 
 final class WatchBatteryTests: XCTestCase {
     func testBatteryAwareIntervals() {
-        let manager = WatchWorkoutManager.shared
+        let suite = "strap.watch.battery.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = WatchWorkoutManager(testDefaults: defaults)
         
         // Normal battery
-        manager.batteryLevel = 0.5
-        manager.batteryState = .charging
+        manager.setBatteryForTesting(level: 0.5, state: .charging)
         XCTAssertFalse(manager.isLowPowerMode)
         XCTAssertEqual(manager.gpsUpdateInterval, 1.0)
         
         // Low battery
-        manager.batteryLevel = 0.15
-        manager.batteryState = .unplugged
+        manager.setBatteryForTesting(level: 0.15, state: .unplugged)
         XCTAssertTrue(manager.isLowPowerMode)
         XCTAssertEqual(manager.gpsUpdateInterval, 5.0)
         XCTAssertEqual(manager.heartRateUpdateInterval, 10.0)
