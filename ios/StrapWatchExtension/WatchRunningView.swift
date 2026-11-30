@@ -37,12 +37,7 @@ struct WatchRunningView: View {
                         }
                     }
                 ),
-                sensitivity: .high,
-                onChange: { _, newPhase in
-                    if newPhase == .idle {
-                        recorder.stop(save: false)
-                    }
-                }
+                sensitivity: .high
             )
             
             VStack {
