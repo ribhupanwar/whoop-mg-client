@@ -112,8 +112,8 @@ enum StressEngineV2 {
     struct QuietAwakeReference: Codable, Equatable {
         let hrMean: Double           // personal quiet-awake HR (bpm)
         let hrMAD: Double            // median absolute deviation of quiet-awake HR
-        let lnRMSSDMedian: Double    // median lnRMSSD across calibration days
-        let lnRMSSDMAD: Double       // MAD of lnRMSSD
+        let lnRMSSDMedian: Double?    // median lnRMSSD across calibration days
+        let lnRMSSDMAD: Double?       // MAD of lnRMSSD
         let calibrationDays: Int     // number of days used
         let dateRangeStart: Int      // unix start of calibration window
         let dateRangeEnd: Int        // unix end of calibration window
@@ -210,7 +210,7 @@ enum StressEngineV2 {
         // 4. Build or recover the personal quiet-awake reference (14-day calibration).
         let calibration = loadCalibration()
         let reference = buildReference(
-            from: evidence,
+            from: evidence.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
             existing: calibration?.reference,
             nowUnix: nowUnix,
             calendar: calendar
@@ -240,8 +240,8 @@ enum StressEngineV2 {
 
         // 8. Latest / live / last-measured.
         let latest = smoothed.last
-        let live = smoothed.last { nowUnix - $0.unix <= Self.freshnessSeconds }
-        let lastMeasured = smoothed.last { !$0.estimated }
+        let live = smoothed.last { $0.method != .unavailable && $0.unix <= nowUnix && nowUnix - $0.unix <= Self.freshnessSeconds }
+        let lastMeasured = smoothed.last { $0.method != .unavailable && !$0.estimated }
 
         // 9. Diagnostics.
         let diagnostics = StressEngineDiagnostics(
@@ -312,8 +312,7 @@ enum StressEngineV2 {
 
             // Merge RR from historical and live sources, keeping them separate.
             var historicalRR: [Int] = []
-            var liveSource: StressSource = .none
-            var liveBeats: [Int] = []
+            var liveBySource: [StressSource: [Int]] = [:]
 
             for sample in samples {
                 let valid = sample.rrIntervalsMS.filter { (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0) }
@@ -322,22 +321,21 @@ enum StressEngineV2 {
 
             for record in live {
                 let valid = record.sample.rrIntervalsMS.filter { (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0) }
-                if !valid.isEmpty {
-                    liveBeats.append(contentsOf: valid)
-                    if record.source == StressSource.type40.rawValue {
-                        liveSource = .type40
-                    } else if record.source == StressSource.standard2A37.rawValue {
-                        liveSource = .standard2A37
-                    }
+                if !valid.isEmpty, let source = StressSource(rawValue: record.source),
+                   source == .type40 || source == .standard2A37 {
+                    liveBySource[source, default: []].append(contentsOf: valid)
                 }
             }
 
             // Never double-count: prefer live source if present, else historical.
             let rrIntervals: [Int]
             let source: StressSource
-            if !liveBeats.isEmpty {
-                rrIntervals = liveBeats
-                source = liveSource
+            if let chosen = liveBySource.sorted(by: {
+                if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
+                return $0.key.rawValue < $1.key.rawValue
+            }).first {
+                rrIntervals = chosen.value
+                source = chosen.key
             } else if !historicalRR.isEmpty {
                 rrIntervals = historicalRR
                 source = .historical
@@ -372,8 +370,9 @@ enum StressEngineV2 {
         calendar: Calendar
     ) -> QuietAwakeReference? {
         // Collect eligible awake-quiet minutes: wearing, HR present, motion measured and quiet.
+        let cutoff = nowUnix - Self.calibrationDays * 86_400
         let quietMinutes = evidence.filter { e in
-            e.wearing &&
+            e.unix >= cutoff && e.unix <= nowUnix && e.wearing &&
             e.hr.map { (40...130).contains($0) } == true &&
             e.dynamicAccelG.map { $0.isFinite && (0...0.10).contains($0) } == true
         }
@@ -401,11 +400,10 @@ enum StressEngineV2 {
         let hrMAD = medianAbsoluteDeviation(hrValues, median: hrMean)
 
         // HRV: lnRMSSD per eligible 5-minute window, then median/MAD across days.
-        let lnRMSSDValues = computeLnRMSSDPerDay(byDay: eligibleDays)
-        guard lnRMSSDValues.count >= Self.minCalibrationDays else { return nil }
-        let lnRMSSDMedian = Stats.median(lnRMSSDValues)
-        guard !lnRMSSDMedian.isNaN else { return nil }
-        let lnRMSSDMAD = medianAbsoluteDeviation(lnRMSSDValues, median: lnRMSSDMedian)
+        let selectedDays = eligibleDays.filter { sortedDays.contains($0.key) }
+        let lnRMSSDValues = computeLnRMSSDPerDay(byDay: selectedDays)
+        let lnRMSSDMedian: Double? = lnRMSSDValues.count >= Self.minCalibrationDays ? Stats.median(lnRMSSDValues) : nil
+        let lnRMSSDMAD = lnRMSSDMedian.map { medianAbsoluteDeviation(lnRMSSDValues, median: $0) }
 
         let start = dayEvidence.first?.unix ?? nowUnix
         let end = dayEvidence.last?.unix ?? nowUnix
@@ -424,7 +422,8 @@ enum StressEngineV2 {
     /// Compute one lnRMSSD value per calibration day from its 5-minute windows.
     private static func computeLnRMSSDPerDay(byDay: [String: [MinuteEvidence]]) -> [Double] {
         var result: [Double] = []
-        for (_, dayMinutes) in byDay {
+        for (_, dayMinutes) in byDay.sorted(by: { $0.key < $1.key }) {
+            var dailyWindows: [Double] = []
             // Bucket into 5-minute windows within this day.
             var by5Min: [Int: [MinuteEvidence]] = [:]
             for m in dayMinutes {
@@ -432,14 +431,15 @@ enum StressEngineV2 {
                 by5Min[bucket, default: []].append(m)
             }
             for (_, windowMinutes) in by5Min {
-                guard windowMinutes.count >= 60 else { continue } // full 5-minute coverage
+                guard windowMinutes.count == windowSeconds / scoringCadenceSeconds else { continue } // five minute records, not 60
                 var allRR: [Int] = []
-                for m in windowMinutes { allRR.append(contentsOf: m.rrIntervalsMS) }
+                for m in windowMinutes.sorted(by: { $0.unix < $1.unix }) { allRR.append(contentsOf: m.rrIntervalsMS) }
                 guard allRR.count >= Hrv.minCleanBeats else { continue }
                 let hrv = Hrv.fromRR(allRR.map(Double.init))
-                guard let rmssd = hrv.rmssdMS, rmssd > 0 else { continue }
-                result.append(log(rmssd))
+                guard hrv.nnBeats >= Hrv.minCleanBeats, let rmssd = hrv.rmssdMS, rmssd.isFinite, rmssd > 0 else { continue }
+                dailyWindows.append(log(rmssd))
             }
+            if !dailyWindows.isEmpty { result.append(Stats.median(dailyWindows)) }
         }
         return result
     }
@@ -494,11 +494,11 @@ enum StressEngineV2 {
         let estimated = false
         var provenance = "no valid cardiac evidence"
 
-        if hasRR && wearing && !motionHigh {
+        if hasRR && wearing && motionQuiet, let baseline = reference.lnRMSSDMedian, let mad = reference.lnRMSSDMAD {
             // HRV path: RMSSD from RR intervals in this minute's window.
             let hrv = Hrv.fromRR(ev.rrIntervalsMS.map(Double.init))
             if let rmssd = hrv.rmssdMS, rmssd > 0, let lnRMSSD = hrv.lnRMSSD {
-                let deviation = (reference.lnRMSSDMedian - lnRMSSD) / max(reference.lnRMSSDMAD, 0.01)
+                let deviation = (baseline - lnRMSSD) / max(mad, 0.01)
                 let clamped = max(0.0, min(3.0, deviation))
                 index = Stats.rounded(clamped, 2)
                 unclamped = deviation
@@ -526,15 +526,6 @@ enum StressEngineV2 {
             confidence = .medium
             measuredDuration = 60
             provenance = "HR-only (no RR); \(ev.hr!) bpm vs quiet-awake median \(String(format: "%.0f", reference.hrMean)) bpm"
-        } else if hasHR && wearing && motionMeasured && !motionQuiet {
-            // Motion present but not high enough to fully disqualify; HR-only with low confidence.
-            let hrScore = hrOnlyScore(hr: ev.hr!, reference: reference)
-            index = hrScore.index
-            unclamped = hrScore.unclamped
-            method = .hrOnly
-            confidence = .low
-            measuredDuration = 60
-            provenance = "HR-only with measured motion; \(ev.hr!) bpm vs quiet-awake median"
         } else if !wearing {
             provenance = "band off wrist; no stress measured"
         } else if motionHigh {
@@ -587,6 +578,12 @@ enum StressEngineV2 {
         var previousUnix: Int?
 
         for minute in minutes {
+            if minute.method == .unavailable {
+                previous = nil
+                previousUnix = nil
+                result.append(minute)
+                continue
+            }
             // Reset EMA across a telemetry gap (> 1 scoring cadence).
             if let prevUnix = previousUnix,
                minute.unix - prevUnix > scoringCadenceSeconds {
