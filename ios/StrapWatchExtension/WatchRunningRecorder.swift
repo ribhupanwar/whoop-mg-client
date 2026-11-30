@@ -1,0 +1,526 @@
+import WatchKit
+import Combine
+import HealthKit
+import CoreLocation
+
+// MARK: - Watch Running Types
+
+
+enum WatchRunningPage: Int, CaseIterable, Hashable {
+    case pace = 0
+    case heartRate = 1
+    case map = 2
+    case strain = 3
+    case splits = 4
+}
+
+typealias WatchRunningMetrics = WorkoutMetrics
+
+// MARK: - Watch Running Recorder
+
+final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerDelegate {
+    static let shared = WatchRunningRecorder()
+    
+    @Published private(set) var phase: WorkoutPhase = .idle
+    @Published private(set) var metrics = WorkoutMetrics()
+    @Published private(set) var route: [CLLocation] = []
+    @Published private(set) var splits: [WorkoutSplit] = []
+    @Published private(set) var status: String = "Ready"
+    @Published private(set) var activityTRIMP: Double = 0.0
+    @Published private(set) var profileMaxHR: Double?
+    @Published private(set) var profileRestingHR: Double?
+    
+    let locationManager = CLLocationManager()
+    private let healthStore = HKHealthStore()
+    private var workoutSession: HKWorkoutSession?
+    private var workoutBuilder: HKLiveWorkoutBuilder?
+    private(set) var startTime: Date?
+    private var activeSince: Date?
+    private var accumulated: TimeInterval = 0
+    private var lastFix: CLLocation?
+    private var nextSplitMeters: Double = 1000
+    private var lastSplitElapsed: Int = 0
+    private var heartRateSamples: [Int] = []
+    private var hrSampleCount: Int = 0
+    private var energyTotal = 0.0
+    private var lastEnergySample: (at: Date, bpm: Int)?
+    private var profileWeightKg: Double?
+    private var profileSex: HKBiologicalSex?
+    private var profileAge: Int?
+    private var cadenceSamples: [Int] = []
+    
+    // For crash-state restoration
+    private var crashStateTimer: Timer?
+    
+    override init() {
+        super.init()
+        locationManager.delegate = self
+        locationManager.activityType = .fitness
+        locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        locationManager.distanceFilter = 2
+        locationManager.pausesLocationUpdatesAutomatically = false
+        locationManager.allowsBackgroundLocationUpdates = true
+        locationManager.showsBackgroundLocationIndicator = true
+        
+        // Restore crash state if any
+        restoreCrashState()
+    }
+    
+    
+    func updateProfile(
+        weightKg: Double?,
+        maxHR: Double?,
+        restingHR: Double?,
+        sex: HKBiologicalSex?,
+        age: Int?
+    ) {
+        self.profileWeightKg = weightKg
+        self.profileMaxHR = maxHR
+        self.profileRestingHR = restingHR
+        self.profileSex = sex
+        self.profileAge = age
+    }
+    
+    func start(activity: String = "Running") {
+        guard phase == .idle || phase == .discarded || phase == .saved else { return }
+        
+        phase = .preparing
+        metrics = WatchRunningMetrics()
+        route = []
+        splits = []
+        lastFix = nil
+        accumulated = 0
+        nextSplitMeters = 1000
+        lastSplitElapsed = 0
+        heartRateSamples = []
+        hrSampleCount = 0
+        energyTotal = 0
+        activityTRIMP = 0
+        lastEnergySample = nil
+        cadenceSamples = []
+        
+        startTime = Date()
+        activeSince = Date()
+        
+        // Request HealthKit authorization and start workout session
+        Task {
+            await startWorkoutSession(activityType: .running)
+        }
+        
+        status = "Starting…"
+        
+        // Start location updates
+        if CLLocationManager.locationServicesEnabled() {
+            locationManager.requestWhenInUseAuthorization()
+            if locationManager.authorizationStatus == .authorizedWhenInUse ||
+               locationManager.authorizationStatus == .authorizedAlways {
+                locationManager.startUpdatingLocation()
+                status = "Recording · GPS active"
+            } else {
+                status = "Recording · No GPS permission"
+            }
+        } else {
+            status = "Recording · Location services off"
+        }
+        
+        phase = .recording
+        
+        // Start crash-state persistence timer
+        crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
+            self.persistCrashState()
+        }
+    }
+    
+    private func startWorkoutSession(activityType: HKWorkoutActivityType) async {
+        let configuration = HKWorkoutConfiguration()
+        configuration.activityType = activityType
+        configuration.locationType = .outdoor
+        
+        do {
+            workoutSession = try HKWorkoutSession(healthStore: healthStore, configuration: configuration)
+            workoutBuilder = workoutSession?.associatedWorkoutBuilder()
+            workoutBuilder?.dataSource = HKLiveWorkoutDataSource(healthStore: healthStore, workoutConfiguration: configuration)
+            
+            workoutSession?.delegate = self
+            workoutBuilder?.delegate = self
+            
+            try await workoutSession?.startActivity(at: startTime ?? Date())
+            try await workoutBuilder?.beginCollection(at: startTime ?? Date())
+        } catch {
+            status = "HealthKit error: \(error.localizedDescription)"
+        }
+    }
+    
+    func pause() {
+        guard phase == .recording else { return }
+        refreshElapsed()
+        accumulated += Date().timeIntervalSince(activeSince ?? Date())
+        activeSince = nil
+        phase = .paused
+        locationManager.stopUpdatingLocation()
+        workoutSession?.pause()
+        status = "Paused"
+        breakEnergyInterval()
+        persistCrashState()
+    }
+    
+    func resume() {
+        guard phase == .paused else { return }
+        phase = .recording
+        breakEnergyInterval()
+        activeSince = Date()
+        locationManager.startUpdatingLocation()
+        workoutSession?.resume()
+        status = "Recording"
+    }
+    
+    func stop(save: Bool = true) {
+        guard phase == .recording || phase == .paused else { return }
+        refreshElapsed()
+        if phase == .recording {
+            accumulated += Date().timeIntervalSince(activeSince ?? Date())
+        }
+        phase = save ? .saving : .discarded
+        activeSince = nil
+        lastFix = nil
+        locationManager.stopUpdatingLocation()
+        crashStateTimer?.invalidate()
+        crashStateTimer = nil
+        
+        if save {
+            Task {
+                await finishWorkoutSession()
+            }
+        } else {
+            clearCrashState()
+            phase = .discarded
+            status = "Discarded"
+        }
+    }
+    
+    private func finishWorkoutSession() async {
+        do {
+            try await workoutSession?.end()
+            try await workoutBuilder?.endCollection(at: Date())
+            let workout = try await workoutBuilder?.finishWorkout()
+            // Workout saved to HealthKit
+            clearCrashState()
+            phase = .saved
+            if let workout {
+                let distance = workout.totalDistance?.doubleValue(for: .meter()) ?? metrics.distanceMeters
+                let duration = workout.duration
+                status = String(format: "Saved · %.2f km · %d:%02d", distance / 1000, Int(duration) / 60, Int(duration) % 60)
+            }
+        } catch {
+            status = "Save failed: \(error.localizedDescription)"
+            phase = .recording
+        }
+    }
+    
+    private func refreshElapsed() {
+        guard phase == .recording || phase == .paused else { return }
+        let active = activeSince.map { Date().timeIntervalSince($0) } ?? 0
+        metrics.elapsedSeconds = Int((accumulated + active).rounded(.down))
+    }
+    
+    func tick() {
+        refreshElapsed()
+    }
+    
+    func addHeartRateSample(_ hr: Int, observedAt: Date = Date()) {
+        guard phase == .recording else { return }
+        guard (35...220).contains(hr), observedAt.timeIntervalSinceReferenceDate.isFinite else {
+            breakEnergyInterval()
+            return
+        }
+        heartRateSamples.append(hr)
+        hrSampleCount += 1
+        
+        metrics.currentHR = hr
+        metrics.avgHR = heartRateSamples.isEmpty ? nil : heartRateSamples.reduce(0, +) / heartRateSamples.count
+        metrics.maxHR = max(metrics.maxHR ?? 0, hr)
+        
+        // Send to HealthKit
+        if let builder = workoutBuilder {
+            let quantity = HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: Double(hr))
+            let sample = HKQuantitySample(type: HKQuantityType(.heartRate), quantity: quantity, start: observedAt, end: observedAt)
+            try? await builder.add([sample])
+        }
+        
+        // Calorie and strain calculation (same as iOS)
+        if let previous = lastEnergySample {
+            let delta = observedAt.timeIntervalSince(previous.at)
+            guard delta > 0 else { return }
+            if delta <= 30,
+               let maximum = profileMaxHR, let resting = profileRestingHR,
+               maximum.isFinite, resting.isFinite, resting > 0, maximum > resting {
+                let reserve = min(1, max(0, (Double(previous.bpm) - resting) / (maximum - resting)))
+                self.activityTRIMP += (delta / 60) * reserve * 0.64 * exp(1.92 * reserve)
+                let strain = min(21, self.activityTRIMP / 10)
+                if strain.isFinite, metrics.activityStrain != strain { metrics.activityStrain = strain }
+            }
+            if delta <= 30,
+               let weight = profileWeightKg, let age = profileAge, let sex = profileSex,
+               let resting = profileRestingHR, let maximum = profileMaxHR,
+               let bmr = bmrKcalPerDay(weightKg: weight, age: Double(age), sex: sex),
+               let gate = gateHR(restingHR: resting, maxHR: maximum) {
+                let rate = Double(previous.bpm) >= gate
+                    ? max(0, keytelKcalPerS(hr: Double(previous.bpm), maxHR: maximum, weightKg: weight, age: Double(age), sex: sex) - bmr / 86400)
+                    : 0
+                energyTotal += rate * delta
+                if energyTotal.isFinite, energyTotal < Double(Int32.max) {
+                    let rounded = Int(energyTotal.rounded())
+                    if metrics.calories != rounded { metrics.calories = rounded }
+                }
+            }
+        }
+        lastEnergySample = (observedAt, hr)
+    }
+    
+    func addCadenceSample(_ spm: Int) {
+        guard phase == .recording, (0...250).contains(spm) else { return }
+        cadenceSamples.append(spm)
+        // Use rolling median of last 10 samples for display
+        let recent = Array(cadenceSamples.suffix(10))
+        if !recent.isEmpty {
+            metrics.cadence = recent.sorted()[recent.count / 2]
+        }
+    }
+    
+    private func breakEnergyInterval() {
+        lastEnergySample = nil
+    }
+    
+    // MARK: - Calorie/Strain Helpers (matching iOS implementation)
+    
+    private func bmrKcalPerDay(weightKg: Double, age: Double, sex: HKBiologicalSex) -> Double? {
+        guard weightKg.isFinite, (30...300).contains(weightKg),
+              age.isFinite, (5...110).contains(age) else { return nil }
+        let base = 10 * weightKg - 5 * age
+        let sexConstant: Double
+        switch sex {
+        case .male: sexConstant = 5 + 6.25 * 175 // approximate height
+        case .female: sexConstant = -161 + 6.25 * 162
+        default: sexConstant = -78 + 6.25 * 168
+        }
+        return max(0, base + sexConstant)
+    }
+    
+    private func gateHR(restingHR: Double, maxHR: Double) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite,
+              restingHR > 0, maxHR > restingHR else { return nil }
+        return restingHR + 0.40 * (maxHR - restingHR)
+    }
+    
+    private func keytelKcalPerS(hr: Double, maxHR: Double, weightKg: Double, age: Double, sex: HKBiologicalSex) -> Double {
+        let c: (activeHR: Double, activeWeight: Double, activeAge: Double, activeAlpha: Double)
+        switch sex {
+        case .male:
+            c = (0.6309, 0.1988, 0.2017, -55.0969)
+        case .female:
+            c = (0.4472, -0.1263, 0.0740, -20.4022)
+        default:
+            c = (0.53905, 0.03625, 0.13785, -37.74955)
+        }
+        let capped = min(hr, maxHR)
+        let kJPerMin = c.activeHR * capped + c.activeWeight * weightKg + c.activeAge * age + c.activeAlpha
+        return max(0, kJPerMin) / 251.04
+    }
+    
+    // MARK: - CLLocationManagerDelegate
+    
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
+            status = "Location permission denied"
+            metrics.hasGPS = false
+        } else if manager.authorizationStatus == .authorizedWhenInUse ||
+                  manager.authorizationStatus == .authorizedAlways {
+            if phase == .recording {
+                locationManager.startUpdatingLocation()
+                metrics.hasGPS = true
+            }
+        }
+    }
+    
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard phase == .recording else { return }
+        for fix in locations {
+            guard fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 30,
+                  abs(fix.timestamp.timeIntervalSinceNow) <= 10,
+                  fix.coordinate.latitude.isFinite, fix.coordinate.longitude.isFinite else { continue }
+            
+            metrics.gpsAccuracy = fix.horizontalAccuracy
+            metrics.hasGPS = true
+            
+            if let previous = lastFix {
+                let delta = fix.distance(from: previous)
+                let seconds = fix.timestamp.timeIntervalSince(previous.timestamp)
+                guard seconds > 0 else { continue }
+                // Ignore GPS teleportation (8.5 m/s ≈ 30.6 km/h)
+                guard delta / seconds <= 8.5 else {
+                    lastFix = fix
+                    continue
+                }
+if delta >= 1 {
+                metrics.distanceMeters += delta
+                refreshElapsed()
+                while metrics.distanceMeters >= nextSplitMeters {
+                    let splitTime = max(0, metrics.elapsedSeconds - lastSplitElapsed)
+                    splits.append(WorkoutSplit(
+                        index: splits.count + 1,
+                        distanceMeters: nextSplitMeters,
+                        elapsedSeconds: splitTime,
+                        averageHeartRate: heartRateSamples.isEmpty ? nil : heartRateSamples.reduce(0, +) / heartRateSamples.count
+                    ))
+                    lastSplitElapsed = metrics.elapsedSeconds
+                    nextSplitMeters += 1000
+                }
+            }
+            }
+            lastFix = fix
+            route.append(fix)
+            
+            // Update pace
+            if metrics.distanceMeters >= 100, metrics.elapsedSeconds > 0 {
+                let pace = Double(metrics.elapsedSeconds) / (metrics.distanceMeters / 1000)
+                metrics.currentPace = String(format: "%d:%02d /km", Int(pace) / 60, Int(pace) % 60)
+            }
+            
+            // Send location to HealthKit
+            if let builder = workoutBuilder {
+                let location = HKWorkoutRouteLocation(location: fix, time: fix.timestamp)
+                try? await builder.addRouteLocations([location])
+            }
+        }
+    }
+    
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if phase == .recording {
+            status = "GPS: \(error.localizedDescription)"
+        }
+    }
+    
+    // MARK: - Crash State Persistence
+    
+    private func persistCrashState() {
+        // Persist minimal state for crash recovery
+        let state = WatchCrashState(
+            phase: phase,
+            elapsedSeconds: metrics.elapsedSeconds,
+            distanceMeters: metrics.distanceMeters,
+            route: route.map { RecorderCrashRoutePoint(location: $0) },
+            splits: splits,
+            heartRateSamples: heartRateSamples,
+            cadenceSamples: cadenceSamples,
+            activityTRIMP: activityTRIMP,
+            startTime: startTime,
+            activeSince: activeSince,
+            accumulated: accumulated,
+            timestamp: Date()
+        )
+        if let data = try? JSONEncoder().encode(state) {
+            UserDefaults.standard.set(data, forKey: "watch.crash.state")
+        }
+    }
+    
+    private func restoreCrashState() {
+        guard let data = UserDefaults.standard.data(forKey: "watch.crash.state"),
+              let state = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
+        
+        // Only restore if the crash was recent (within 1 hour)
+        guard Date().timeIntervalSince(state.timestamp) < 3600 else {
+            clearCrashState()
+            return
+        }
+        
+        phase = state.phase
+        metrics.elapsedSeconds = state.elapsedSeconds
+        metrics.distanceMeters = state.distanceMeters
+        route = state.route.map { $0.clLocation }
+        splits = state.splits
+        heartRateSamples = state.heartRateSamples
+        cadenceSamples = state.cadenceSamples
+        activityTRIMP = state.activityTRIMP
+        startTime = state.startTime
+        activeSince = state.activeSince
+        accumulated = state.accumulated
+        
+        if phase == .recording || phase == .paused {
+            status = "Restored from crash"
+            if phase == .recording {
+                locationManager.startUpdatingLocation()
+            }
+        }
+    }
+    
+    private func clearCrashState() {
+        UserDefaults.standard.removeObject(forKey: "watch.crash.state")
+    }
+}
+
+// MARK: - Crash State Models
+
+struct WatchCrashState: Codable {
+    let phase: WorkoutPhase
+    let elapsedSeconds: Int
+    let distanceMeters: Double
+    let route: [RecorderCrashRoutePoint]
+    let splits: [WorkoutSplit]
+    let heartRateSamples: [Int]
+    let cadenceSamples: [Int]
+    let activityTRIMP: Double
+    let startTime: Date?
+    let activeSince: Date?
+    let accumulated: TimeInterval
+    let timestamp: Date
+}
+
+struct RecorderCrashRoutePoint: Codable {
+    let latitude: Double
+    let longitude: Double
+    let altitude: Double
+    let horizontalAccuracy: Double
+    let verticalAccuracy: Double
+    let timestamp: Date
+    
+    init(location: CLLocation) {
+        self.latitude = location.coordinate.latitude
+        self.longitude = location.coordinate.longitude
+        self.altitude = location.altitude
+        self.horizontalAccuracy = location.horizontalAccuracy
+        self.verticalAccuracy = location.verticalAccuracy
+        self.timestamp = location.timestamp
+    }
+    
+    var clLocation: CLLocation {
+        CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+            altitude: altitude,
+            horizontalAccuracy: horizontalAccuracy,
+            verticalAccuracy: verticalAccuracy,
+            timestamp: timestamp
+        )
+    }
+}
+
+// MARK: - HKWorkoutSessionDelegate & HKLiveWorkoutBuilderDelegate
+
+extension WatchRunningRecorder: HKWorkoutSessionDelegate {
+    func workoutSession(_ workoutSession: HKWorkoutSession, didChangeTo toState: HKWorkoutSessionState, from fromState: HKWorkoutSessionState, date: Date) {
+        // Handle session state changes
+    }
+    
+    func workoutSession(_ workoutSession: HKWorkoutSession, didFailWithError error: Error) {
+        status = "Workout error: \(error.localizedDescription)"
+    }
+}
+
+extension WatchRunningRecorder: HKLiveWorkoutBuilderDelegate {
+    func workoutBuilder(_ workoutBuilder: HKLiveWorkoutBuilder, didCollectDataOf collectedTypes: Set<HKSampleType>) {
+        // Handle collected data
+    }
+    
+    func workoutBuilderDidCollectEvent(_ workoutBuilder: HKLiveWorkoutBuilder) {
+        // Handle events
+    }
+}
