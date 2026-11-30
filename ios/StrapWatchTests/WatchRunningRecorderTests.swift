@@ -148,12 +148,13 @@ final class WatchRunningRecorderTests: XCTestCase {
         let now = Date()
         
         for i in 0..<150 {
-            // Use realistic GPS update intervals (~1.5s) - timestamp filter bypassed in test mode
-            let timestamp = now.addingTimeInterval(Double(i) * 1.5)
+            // Use realistic GPS update intervals (2s) - timestamp filter bypassed in test mode
+            // Diagonal movement ~13m per step at 2s = 6.5 m/s, under 8.5 m/s teleportation threshold
+            let timestamp = now.addingTimeInterval(Double(i) * 2.0)
             let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: timestamp)
             recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc])
             
-            // Move ~10m per step
+            // Move ~10m per step (diagonal ~13m)
             currentLat += 0.00009
             currentLon += 0.00009
         }
