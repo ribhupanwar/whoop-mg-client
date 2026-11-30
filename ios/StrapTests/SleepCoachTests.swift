@@ -290,4 +290,27 @@ final class SleepCoachTests: XCTestCase {
         XCTAssertEqual(need.additionalHours, 0.5, accuracy: 0.0001)
         XCTAssertEqual(need.totalHours, 9.0, accuracy: 0.0001)
     }
+
+    // MARK: - Experimental Stress-Aware Sleep Score
+
+    func testExperimentalFourFactorScoreRejectsMissingInputsAndRespondsToStress() throws {
+        let low = try XCTUnwrap(SleepReport.experimentalPerformance(
+            sufficiency: 80, consistency: 70, efficiency: 90, highStress: 0))
+        let high = try XCTUnwrap(SleepReport.experimentalPerformance(
+            sufficiency: 80, consistency: 70, efficiency: 90, highStress: 40))
+        XCTAssertEqual(low, 84.7214, accuracy: 0.0001)
+        XCTAssertEqual(low - high, 17.304, accuracy: 0.0001)
+        XCTAssertNil(SleepReport.experimentalPerformance(
+            sufficiency: 80, consistency: 70, efficiency: 90, highStress: nil))
+        XCTAssertNil(SleepReport.experimentalPerformance(
+            sufficiency: 80, consistency: nil, efficiency: 90, highStress: 0))
+        XCTAssertNil(SleepReport.experimentalPerformance(
+            sufficiency: .nan, consistency: 70, efficiency: 90, highStress: 0))
+        XCTAssertNil(SleepReport.experimentalPerformance(
+            sufficiency: 80, consistency: 70, efficiency: 90, highStress: 101))
+        XCTAssertEqual(SleepReport.experimentalPerformance(
+            sufficiency: 100, consistency: 100, efficiency: 100, highStress: 0), 100)
+        XCTAssertEqual(SleepReport.experimentalPerformance(
+            sufficiency: 0, consistency: 0, efficiency: 0, highStress: 100), 0)
+    }
 }

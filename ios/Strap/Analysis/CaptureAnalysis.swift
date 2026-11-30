@@ -114,6 +114,7 @@ struct CaptureSummary: Codable, Equatable {
     /// Stress Engine V2 hybrid HRV + HR result from the latest analysis pass.
     /// Runs alongside the protected StressWindows path; not a replacement.
     var stressEngineV2: StressEngineV2.Result?
+    var stressCalibration: Baseline? = nil
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
