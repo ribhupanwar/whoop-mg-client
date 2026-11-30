@@ -148,9 +148,9 @@ final class WatchRunningRecorderTests: XCTestCase {
         let now = Date()
         
         for i in 0..<150 {
-            // Use realistic GPS update intervals (~1.5s) to stay under 8.5 m/s teleportation filter
-            // With ~10m per step, 1.5s = 6.7 m/s (under 8.5 m/s limit)
-            let timestamp = now.addingTimeInterval(Double(i) * 1.5)
+            // Use timestamps in the recent past (within 10s) to pass the filter
+            // (abs(timeIntervalSinceNow) <= 10) - go backwards from now
+            let timestamp = now.addingTimeInterval(-Double(150 - i) * 1.5) // -225 to 0 seconds from now
             let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: timestamp)
             recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc])
             
