@@ -143,7 +143,8 @@ struct CaptureSummary: Codable, Equatable {
         sleepCorrections: [String: [Int]] = [:],
         analysisCache: HistoryAnalysisCache? = nil,
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
-        sleepTraceSink: SleepDetect.TraceSink? = nil
+        sleepTraceSink: SleepDetect.TraceSink? = nil,
+        reuseStressCalibration: Bool = false
     ) -> CaptureSummary {
         let ordered = samples.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else { return .empty }
@@ -203,7 +204,8 @@ struct CaptureSummary: Codable, Equatable {
         let stressEngineV2 = StressEngineV2.build(
             samples: ordered,
             sleepWindows: sleepWindows,
-            workoutWindows: workoutWindows
+            workoutWindows: workoutWindows,
+            reuseCalibration: reuseStressCalibration
         )
 
         let firstUnix = ordered.first?.unix

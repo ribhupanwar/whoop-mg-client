@@ -220,6 +220,9 @@ struct SleepAnalysis: Codable, Equatable {
     /// the protected sleep stress path. Nil when V2 has not produced a result.
     var nocturnalStressV2: StressEngineV2.StressSplitV2? = nil
     var sleepNeedBreakdown: SleepNeedBreakdown? = nil
+    /// Optional for backwards-compatible decoding of pre-SP-C2 exports.
+    var performanceModel: String? = nil
+    var legacyPerformancePct: Double? = nil
 }
 
 // MARK: - Activities

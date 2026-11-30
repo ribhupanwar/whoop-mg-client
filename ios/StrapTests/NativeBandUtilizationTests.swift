@@ -423,6 +423,21 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(result.acceptedSeconds, 25)
     }
 
+    func testOxygenWindowNightMedianResistsAnOutlyingBurst() {
+        func row(_ unix: UInt32, _ value: Int) -> V18Sample {
+            V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: unix, unix: unix, subsecQ15: 0),
+                      heartRate: 60, spo2CandidateRaw: value,
+                      spo2CandidatePct: value, spo2CandidateKind: .pct)
+        }
+        let burst1 = (0..<5).map { row(UInt32(100 + $0), 94) }
+        let burst2 = (0..<5).map { row(UInt32(200 + $0), 96) }
+        let outlier = (0..<5).map { row(UInt32(300 + $0), 80) }
+        let evidence = OxygenWindowEvidence.calculate(burst1 + burst2 + outlier)
+        XCTAssertEqual(evidence.candidateMean, 94)
+        XCTAssertEqual(evidence.acceptedWindows, 3)
+        XCTAssertEqual(evidence.acceptedSeconds, 15)
+    }
+
     func testRespiratoryComparisonRejectsUnalignedRR() {
         let optical = V26RespiratoryEvidence.Candidate(endUnix: 2000, breathsPerMinute: 15,
             intensityConcentration: 0.9, amplitudeConcentration: 0.9)
