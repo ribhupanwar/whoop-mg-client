@@ -93,8 +93,6 @@ struct WatchRaceGhost: Codable, Equatable {
 }
 
 final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDelegate {
-    static let shared = WatchWorkoutManager()
-    
     @Published private(set) var phase: WatchWorkoutPhase = .idle
     @Published private(set) var elapsedSeconds: Int = 0
     @Published private(set) var liveCalories: Int?
@@ -175,8 +173,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     private let hapticEngine = WKHapticType.self
     
     init(testDefaults: UserDefaults? = nil) {
-        stateDefaults = testDefaults ?? .standard
-        history = WatchWorkoutHistory(defaults: testDefaults ?? .standard)
+        let defaults = testDefaults ?? .standard
+        stateDefaults = defaults
+        history = WatchWorkoutHistory(defaults: defaults)
         hardwareEnabled = testDefaults == nil
         super.init()
         guard hardwareEnabled else { return }
