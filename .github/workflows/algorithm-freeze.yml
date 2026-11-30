@@ -99,21 +99,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "$BASE_SHA" ]; then
-            # Detect manifest schema to use appropriate guard script.
-            # Schema 2 (behavioral regression) is backward-compatible and can validate
-            # both old and new manifests. Schema 1 script only works with schema 1 manifests.
-            SCHEMA=$(git show HEAD:docs/algorithm-freeze.json | python3 -c "import sys, json; print(json.load(sys.stdin).get('schema', 1))")
-            if [ "$SCHEMA" = "2" ]; then
-              # Use HEAD script for schema 2 manifests (handles both schemas)
-              python3 scripts/check_algorithm_freeze.py --base "$BASE_SHA"
+            # Use the existing base guard when available, not a modified PR copy.
+            if git cat-file -e "$BASE_SHA:scripts/check_algorithm_freeze.py" 2>/dev/null; then
+              git show "$BASE_SHA:scripts/check_algorithm_freeze.py" > "$RUNNER_TEMP/check_algorithm_freeze.py"
+              python3 "$RUNNER_TEMP/check_algorithm_freeze.py" --base "$BASE_SHA"
             else
-              # Use base script for schema 1 manifests (legacy compatibility)
-              if git cat-file -e "$BASE_SHA:scripts/check_algorithm_freeze.py" 2>/dev/null; then
-                git show "$BASE_SHA:scripts/check_algorithm_freeze.py" > "$RUNNER_TEMP/check_algorithm_freeze.py"
-                python3 "$RUNNER_TEMP/check_algorithm_freeze.py" --base "$BASE_SHA"
-              else
-                python3 scripts/check_algorithm_freeze.py --base "$BASE_SHA"
-              fi
+              python3 scripts/check_algorithm_freeze.py --base "$BASE_SHA"
             fi
           else
             python3 scripts/check_algorithm_freeze.py

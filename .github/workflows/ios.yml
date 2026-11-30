@@ -345,7 +345,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  build-test-watchos:
+  build-test-watch:
     runs-on: macos-15
     timeout-minutes: 35
     steps:
