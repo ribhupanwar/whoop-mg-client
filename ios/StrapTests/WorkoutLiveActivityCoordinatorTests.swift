@@ -150,12 +150,16 @@ final class WorkoutLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(fires, 1, "First request should fire immediately")
 
         now += 0.02
+        let trailing = expectation(description: "Latest trailing reload fires")
         coalescer.requestReload { fires += 2 }
-        coalescer.requestReload { fires += 10 }
+        coalescer.requestReload {
+            fires += 10
+            trailing.fulfill()
+        }
         XCTAssertEqual(fires, 1, "Requests inside cooldown should coalesce")
 
         now += 0.20
-        try await Task.sleep(nanoseconds: 250_000_000)
+        await fulfillment(of: [trailing], timeout: 3)
         XCTAssertEqual(fires, 11, "Only the latest trailing request should fire after cooldown")
     }
 
