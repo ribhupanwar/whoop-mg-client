@@ -2,97 +2,10 @@ import Foundation
 import CoreLocation
 import Combine
 import HealthKit
-import SwiftUI
-import WatchKit
-
-enum WatchWorkoutPhase: String, Codable, Equatable, CaseIterable {
-    case idle
-    case preparing
-    case recording
-    case paused
-    case saving
-    case saved
-    case discarded
-    case restoring
-}
-
-struct WatchWorkoutMetrics: Codable, Equatable {
-    var elapsedSeconds: Int = 0
-    var distanceMeters: Double = 0
-    var averageHeartRate: Int?
-    var maximumHeartRate: Int?
-    var calories: Int?
-    var activityStrain: Double?
-    var currentPace: Double? // seconds per kilometer
-    var averagePace: Double?
-    var cadence: Int? // steps per minute
-    var splits: [WatchWorkoutSplit] = []
-}
-
-struct WatchWorkoutSplit: Codable, Equatable {
-    let index: Int
-    let distanceMeters: Double
-    let elapsedSeconds: Int
-    let averageHeartRate: Int?
-    let averagePace: Double?
-}
-
-struct WatchRoutePoint: Codable, Equatable {
-    let latitude: Double
-    let longitude: Double
-    let unix: TimeInterval
-    let accuracyMeters: Double
-    let heartRate: Int?
-    let pace: Double?
-    let elevation: Double?
-    
-    var coordinate: CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-    }
-}
-
-struct WatchWorkoutSession: Codable, Identifiable, Equatable {
-    let id: UUID
-    let activityKind: String
-    let activityLabel: String
-    let startedAt: Date
-    var endedAt: Date?
-    var phase: WatchWorkoutPhase = .idle
-    var metrics: WatchWorkoutMetrics = WatchWorkoutMetrics()
-    var route: [WatchRoutePoint] = []
-    var hasGPS: Bool = false
-    var importedRoute: [WatchRoutePoint]? = nil
-    var raceGhost: WatchRaceGhost? = nil
-    var exportHeartRate: [WatchExportHeartRate]? = nil
-    var exportPauses: [WatchExportPause]? = nil
-    
-    var duration: TimeInterval? {
-        guard let endedAt else { return nil }
-        return endedAt.timeIntervalSince(startedAt)
-    }
-}
-
-struct WatchExportHeartRate: Codable, Equatable {
-    let unix: TimeInterval
-    let bpm: Int
-}
-
-struct WatchExportPause: Codable, Equatable {
-    let start: Date
-    let end: Date
-}
-
-struct WatchRaceGhost: Codable, Equatable {
-    let targetDistanceMeters: Double
-    let targetDurationSeconds: Int
-    let route: [WatchRoutePoint]?
-    var currentProgress: Double = 0 // 0-1
-    var projectedFinishTime: Date?
-    var isAhead: Bool = false
-    var timeDeltaSeconds: Int = 0
-}
 
 final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDelegate {
+    static let shared = WatchWorkoutManager()
+    
     @Published private(set) var phase: WatchWorkoutPhase = .idle
     @Published private(set) var elapsedSeconds: Int = 0
     @Published private(set) var liveCalories: Int?
@@ -117,12 +30,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     @Published private(set) var heartRate: Int?
     @Published private(set) var heartRateHistory: [WatchHeartRateSample] = []
     
-    private let history: WatchWorkoutHistory
-    private let stateDefaults: UserDefaults
-    private let hardwareEnabled: Bool
+    private let history = WatchWorkoutHistory()
     private let manager = CLLocationManager()
     private let healthStore = HKHealthStore()
-    private var heartRateQuery: HKAnchoredObjectQuery?
     private var startTime: Date?
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
@@ -131,18 +41,22 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     private var lastSplitElapsed: Int = 0
     private var currentActivityKind: ActivityKind = .run
     private var trackRoute: Bool = true
-    private(set) var gpsEnabled: Bool = false
+    private var gpsEnabled: Bool = false
     private var paceSamples: [Double] = []
     private var cadenceSamples: [Int] = []
     private var lastCadenceUpdate: Date?
     
     // Profile data for accurate calorie/HR/strain calculations
     private var profileWeightKg: Double?
-    private(set) var profileMaxHR: Double?
-    private(set) var profileRestingHR: Double?
+    private var profileMaxHR: Double?
+    private var profileRestingHR: Double?
     private var profileSex: Sex?
     private var profileHeightCm: Double?
     private var profileAge: Int?
+    
+    // Expose for UI
+    var profileMaxHR: Double? { profileMaxHR }
+    var profileRestingHR: Double? { profileRestingHR }
     
     private var heartRateSamples: [Int] = []
     private var exportHeartRate: [WatchExportHeartRate] = []
@@ -172,19 +86,16 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     // Haptics
     private let hapticEngine = WKHapticType.self
     
-    init(testDefaults: UserDefaults? = nil) {
-        let defaults = testDefaults ?? .standard
-        stateDefaults = defaults
-        history = WatchWorkoutHistory(defaults: defaults)
-        hardwareEnabled = testDefaults == nil
+    override init() {
         super.init()
-        guard hardwareEnabled else { return }
         savedWorkouts = history.all()
         manager.delegate = self
         manager.activityType = .fitness
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 3
+        manager.pausesLocationUpdatesAutomatically = false
         manager.allowsBackgroundLocationUpdates = true
+        manager.showsBackgroundLocationIndicator = true
         
         // Restore crash state if any
         restoreCrashState()
@@ -298,7 +209,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         // Start crash state persistence
         startCrashStatePersistence()
         
-        if gpsEnabled && hardwareEnabled {
+        if gpsEnabled {
             guard CLLocationManager.locationServicesEnabled() else {
                 status = "Enable Location Services in Watch Settings"
                 phase = .recording
@@ -328,12 +239,21 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func activitySupportsGPS(_ activity: ActivityKind) -> Bool {
-        activity.supportsGPS
+        switch activity {
+        case .run, .outdoorRun, .trailRun, .intervalRun,
+             .walk, .hiking, .cycling, .mountainBiking,
+             .crossCountrySkiing, .skiing, .snowboarding,
+             .rowing, .sailing, .kayaking, .canoeing,
+             .golf, .horsebackRiding, .mountaineering,
+             .obstacleCourseRacing, .parkour:
+            return true
+        default:
+            return false
+        }
     }
     
     private func startHeartRateMonitoring() {
-        guard hardwareEnabled else { return }
-        guard HKHealthStore.isHealthDataAvailable(), heartRateQuery == nil else { return }
+        guard HKHealthStore.isHealthDataAvailable() else { return }
         
         let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate)!
         let query = HKAnchoredObjectQuery(type: heartRateType, predicate: nil, anchor: nil, limit: HKObjectQueryNoLimit) { [weak self] _, samples, _, _, _ in
@@ -342,7 +262,6 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         query.updateHandler = { [weak self] _, samples, _, _, _ in
             self?.processHeartRateSamples(samples)
         }
-        heartRateQuery = query
         healthStore.execute(query)
     }
     
@@ -368,7 +287,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         exportPauseStarted = Date()
         breakEnergyInterval()
         lastFix = nil
-        if gpsEnabled && hardwareEnabled {
+        if gpsEnabled {
             manager.stopUpdatingLocation()
         }
         stopHeartRateMonitoring()
@@ -386,7 +305,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         }
         exportPauseStarted = nil
         lastFix = nil
-        if gpsEnabled && hardwareEnabled {
+        if gpsEnabled {
             manager.startUpdatingLocation()
         }
         startHeartRateMonitoring()
@@ -403,7 +322,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         phase = save ? .saving : .discarded
         activeSince = nil
         lastFix = nil
-        if gpsEnabled && hardwareEnabled {
+        if gpsEnabled {
             manager.stopUpdatingLocation()
         }
         stopHeartRateMonitoring()
@@ -460,7 +379,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     func tick() {
         refreshElapsed()
         updateRaceGhost()
-        if let lastFix { checkOffRoute(currentLocation: lastFix) }
+        checkOffRoute()
     }
     
     func addHeartRateSample(_ hr: Int, observedAt: Date = Date()) {
@@ -576,7 +495,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
             status = "Location permission denied"
-            if phase == .recording && gpsEnabled && hardwareEnabled {
+            if phase == .recording && gpsEnabled {
                 gpsEnabled = false
                 manager.stopUpdatingLocation()
             }
@@ -622,8 +541,6 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
                         }
                         currentPace = smoothPace(rawPaceSamples)
                         updateAveragePace()
-                        // Approximate GPS-derived cadence is diagnostic-only, never native cadence.
-                        updateCadenceFromGPS(speed: speed)
                     }
                     
                     while distanceMeters >= nextSplitMeters {
@@ -647,6 +564,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
             )
             route.append(routePoint)
             
+            // Update cadence from GPS stride (rough estimate)
+            updateCadenceFromGPS(speed: delta / max(seconds, 0.1))
+            
             // Update turn guidance
             updateTurnGuidance(currentLocation: fix)
             
@@ -668,8 +588,8 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         guard !samples.isEmpty else { return nil }
         // Remove outliers (top/bottom 20%)
         let sorted = samples.sorted()
-        let trimCount = Int(Double(sorted.count) * 0.2)
-        let trimmed = Array(sorted[trimCount..<(sorted.count - trimCount)])
+        let trimCount = max(1, Int(Double(sorted.count) * 0.2))
+        let trimmed = Array(sorted[trimCount..<sorted.count-trimCount])
         return trimmed.reduce(0, +) / Double(trimmed.count)
     }
     
@@ -903,7 +823,6 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     // MARK: - Crash State Persistence
     
     private func startCrashStatePersistence() {
-        guard hardwareEnabled else { return }
         crashStateTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.persistCrashState()
         }
@@ -932,32 +851,26 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
             exportPauseStarted: exportPauseStarted,
             energyTotal: energyTotal,
             activityTRIMP: activityTRIMP,
-            lastEnergySample: lastEnergySample.map { WatchCalorieSample(hr: $0.bpm, at: $0.at) },
+            lastEnergySample: lastEnergySample,
             route: route,
             splitSeconds: splitSeconds,
             nextSplitMeters: nextSplitMeters,
             lastSplitElapsed: lastSplitElapsed,
-            lastFix: lastFix.map {
-                WatchCrashCoordinate(
-                    latitude: $0.coordinate.latitude,
-                    longitude: $0.coordinate.longitude,
-                    timestamp: $0.timestamp
-                )
-            },
+            lastFix: lastFix,
             rawPaceSamples: rawPaceSamples,
             cadenceSamples: cadenceSamples
         )
         
         do {
             let data = try JSONEncoder().encode(crashState)
-            stateDefaults.set(data, forKey: crashStateKey)
+            UserDefaults.standard.set(data, forKey: crashStateKey)
         } catch {
             print("Failed to persist crash state: \(error)")
         }
     }
     
     private func restoreCrashState() {
-        guard let data = stateDefaults.data(forKey: crashStateKey),
+        guard let data = UserDefaults.standard.data(forKey: crashStateKey),
               let crashState = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
         
         // Only restore if the session was recent (within 24 hours)
@@ -978,20 +891,12 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         exportPauseStarted = crashState.exportPauseStarted
         energyTotal = crashState.energyTotal
         activityTRIMP = crashState.activityTRIMP
-        lastEnergySample = crashState.lastEnergySample.map { ($0.at, $0.hr) }
+        lastEnergySample = crashState.lastEnergySample
         route = crashState.route
         splitSeconds = crashState.splitSeconds
         nextSplitMeters = crashState.nextSplitMeters
         lastSplitElapsed = crashState.lastSplitElapsed
-        lastFix = crashState.lastFix.map {
-            CLLocation(
-                coordinate: CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude),
-                altitude: 0,
-                horizontalAccuracy: 0,
-                verticalAccuracy: -1,
-                timestamp: $0.timestamp
-            )
-        }
+        lastFix = crashState.lastFix
         rawPaceSamples = crashState.rawPaceSamples
         cadenceSamples = crashState.cadenceSamples
         
@@ -1005,7 +910,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         if crashState.phase == .recording {
             phase = .recording
             activeSince = Date() // Restart active timer
-            if gpsEnabled && hardwareEnabled { manager.startUpdatingLocation() }
+            if gpsEnabled { manager.startUpdatingLocation() }
             startHeartRateMonitoring()
             startCrashStatePersistence()
         } else if crashState.phase == .paused {
@@ -1016,51 +921,13 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func clearCrashState() {
-        stateDefaults.removeObject(forKey: crashStateKey)
+        UserDefaults.standard.removeObject(forKey: crashStateKey)
     }
     
-    #if DEBUG
-    // Test-only inputs, with an isolated defaults/history instance and no
-    // HealthKit, GPS, haptics or battery monitoring side effects.
-    func setElapsedForTesting(_ seconds: Int) {
-        precondition(!hardwareEnabled)
-        accumulated = Double(seconds)
-        activeSince = nil
-        elapsedSeconds = seconds
-    }
-
-    func setDistanceForTesting(_ meters: Double) {
-        precondition(!hardwareEnabled)
-        distanceMeters = meters
-        updateAveragePace()
-    }
-
-    func ingestLocationsForTesting(_ locations: [CLLocation]) {
-        precondition(!hardwareEnabled)
-        locationManager(manager, didUpdateLocations: locations)
-    }
-
-    func persistCrashStateForTesting() {
-        precondition(!hardwareEnabled)
-        persistCrashState()
-    }
-
-    func restoreCrashStateForTesting() {
-        precondition(!hardwareEnabled)
-        restoreCrashState()
-    }
-
-    func setBatteryForTesting(level: Float, state: WKInterfaceDeviceBatteryState) {
-        precondition(!hardwareEnabled)
-        batteryLevel = level
-        batteryState = state
-    }
-    #endif
-
     // MARK: - Battery-Aware Behavior
     
     var isLowPowerMode: Bool {
-        batteryLevel >= 0 && batteryLevel < 0.2
+        batteryLevel < 0.2 || batteryState == .low
     }
     
     var gpsUpdateInterval: TimeInterval {
@@ -1090,15 +957,11 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
     }
     
     private func playHaptic(_ type: WKHapticType) {
-        guard hardwareEnabled else { return }
         WKInterfaceDevice.current().play(type)
     }
     
     func stopHeartRateMonitoring() {
-        if let heartRateQuery {
-            healthStore.stop(heartRateQuery)
-            self.heartRateQuery = nil
-        }
+        healthStore.stopAllQueries()
     }
 }
 
@@ -1138,35 +1001,6 @@ struct WatchHeartRateSample: Identifiable, Codable, Equatable {
     let bpm: Int
 }
 
-struct WatchTurnGuidance: Codable, Equatable {
-    let location: WatchRoutePoint
-    let direction: TurnDirection
-    let angle: Double
-    let distanceFromStart: Double
-}
-
-enum TurnDirection: String, Codable, Equatable {
-    case left
-    case right
-    case straight
-    case uturn
-    
-    var icon: String {
-        switch self {
-        case .left: return "arrow.turn.up.left"
-        case .right: return "arrow.turn.up.right"
-        case .straight: return "arrow.up"
-        case .uturn: return "arrow.uturn.up"
-        }
-    }
-}
-
-struct WatchCrashCoordinate: Codable, Equatable {
-    let latitude: Double
-    let longitude: Double
-    let timestamp: Date
-}
-
 struct WatchCrashState: Codable, Equatable {
     let session: WatchWorkoutSession
     let phase: WatchWorkoutPhase
@@ -1180,12 +1014,12 @@ struct WatchCrashState: Codable, Equatable {
     let exportPauseStarted: Date?
     let energyTotal: Double
     let activityTRIMP: Double
-    let lastEnergySample: WatchCalorieSample?
+    let lastEnergySample: (at: Date, bpm: Int)?
     let route: [WatchRoutePoint]
     let splitSeconds: [Int]
     let nextSplitMeters: Double
     let lastSplitElapsed: Int
-    let lastFix: WatchCrashCoordinate?
+    let lastFix: CLLocation?
     let rawPaceSamples: [Double]
     let cadenceSamples: [Int]
 }
@@ -1205,3 +1039,39 @@ extension CLLocation {
         return (bearing + 360).truncatingRemainder(dividingBy: 360)
     }
 }
+
+// Codable conformance for CLLocation
+extension CLLocation: @retroactive Codable {
+    private enum CodingKeys: String, CodingKey {
+        case latitude, longitude, altitude, horizontalAccuracy, verticalAccuracy, timestamp
+    }
+    
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(coordinate.latitude, forKey: .latitude)
+        try container.encode(coordinate.longitude, forKey: .longitude)
+        try container.encode(altitude, forKey: .altitude)
+        try container.encode(horizontalAccuracy, forKey: .horizontalAccuracy)
+        try container.encode(verticalAccuracy, forKey: .verticalAccuracy)
+        try container.encode(timestamp, forKey: .timestamp)
+    }
+    
+    public convenience init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let latitude = try container.decode(Double.self, forKey: .latitude)
+        let longitude = try container.decode(Double.self, forKey: .longitude)
+        let altitude = try container.decode(Double.self, forKey: .altitude)
+        let horizontalAccuracy = try container.decode(Double.self, forKey: .horizontalAccuracy)
+        let verticalAccuracy = try container.decode(Double.self, forKey: .verticalAccuracy)
+        let timestamp = try container.decode(Date.self, forKey: .timestamp)
+        
+        self.init(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                  altitude: altitude,
+                  horizontalAccuracy: horizontalAccuracy,
+                  verticalAccuracy: verticalAccuracy,
+                  timestamp: timestamp)
+    }
+}
+
+// Make tuple codable
+extension (at: Date, bpm: Int): @retroactive Codable where Date: Codable, Int: Codable {}

@@ -53,6 +53,8 @@ struct V18Sample: Equatable, Codable {
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool
+    /// Native respiratory rate in breaths per minute (inner[35]), where supported by band firmware.
+    let nativeRespRateRPM: Int?
 
     init(
         header: BandRecordHeader,
@@ -78,7 +80,8 @@ struct V18Sample: Equatable, Codable {
         signalQualityLogVariance: Double? = nil,
         psnrB: Int? = nil,
         psnrA: Int? = nil,
-        rrPaddingValid: Bool = true
+        rrPaddingValid: Bool = true,
+        nativeRespRateRPM: Int? = nil
     ) {
         self.header = header
         self.heartRate = heartRate
@@ -104,6 +107,7 @@ struct V18Sample: Equatable, Codable {
         self.psnrB = psnrB
         self.psnrA = psnrA
         self.rrPaddingValid = rrPaddingValid
+        self.nativeRespRateRPM = nativeRespRateRPM
     }
 
     init(from decoder: Decoder) throws {
@@ -132,6 +136,7 @@ struct V18Sample: Equatable, Codable {
         self.psnrB = try container.decodeIfPresent(Int.self, forKey: .psnrB)
         self.psnrA = try container.decodeIfPresent(Int.self, forKey: .psnrA)
         self.rrPaddingValid = try container.decodeIfPresent(Bool.self, forKey: .rrPaddingValid) ?? true
+        self.nativeRespRateRPM = try container.decodeIfPresent(Int.self, forKey: .nativeRespRateRPM)
     }
 
     var unix: Int { Int(header.unix) }
@@ -173,6 +178,17 @@ enum HistoricalRecordSelection {
         let candidateHRValid = (V18Decoder.minHR...V18Decoder.maxHR).contains(candidate.heartRate)
         let currentHRValid = (V18Decoder.minHR...V18Decoder.maxHR).contains(current.heartRate)
         if candidateHRValid != currentHRValid { return candidateHRValid }
+        // Both records lack a valid HR (off-skin / optical dropout): prefer
+        // the one carrying richer auxiliary channels (motion, steps, skin temp).
+        if candidate.heartRate == 0 && current.heartRate == 0 {
+            let candidateRichness = (candidate.dynamicAccelG != nil ? 1 : 0)
+                + (candidate.stepCadence != nil ? 1 : 0)
+                + (candidate.skinTempC != nil ? 1 : 0)
+            let currentRichness = (current.dynamicAccelG != nil ? 1 : 0)
+                + (current.stepCadence != nil ? 1 : 0)
+                + (current.skinTempC != nil ? 1 : 0)
+            if candidateRichness != currentRichness { return candidateRichness > currentRichness }
+        }
         // Match the HRV replay selector: invalid/padding RR words must not
         // displace a shorter record containing more usable beat intervals.
         let candidateValidRR = candidate.rrIntervalsMS.filter {
@@ -269,8 +285,11 @@ enum V18Decoder {
         }
 
         let sleepByte = inner.count > 73 ? Int(inner[73]) : nil
+        // inner[74] is frame byte 82 (8-byte Format-1 header + 74).
         let spo2Raw = inner.count > 74 ? Int(inner[74]) : nil
         let spo2 = spo2Candidate(raw: spo2Raw)
+        let respRaw = inner.count > 35 ? Int(inner[35]) : nil
+        let nativeResp = respRaw.flatMap { (8...50).contains($0) ? $0 : nil }
 
         return V18Sample(
             header: header,
@@ -296,7 +315,8 @@ enum V18Decoder {
             signalQualityLogVariance: f32(inner, 105).map { round4($0) },
             psnrB: signedByte(inner, 100),
             psnrA: signedByte(inner, 101),
-            rrPaddingValid: paddingValid
+            rrPaddingValid: paddingValid,
+            nativeRespRateRPM: nativeResp
         )
     }
 

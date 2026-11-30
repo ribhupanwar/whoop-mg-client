@@ -113,6 +113,12 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
         status = String(format: "Finished · %.2f km · %d seconds", distanceMeters / 1000, elapsedSeconds)
     }
 
+    func acceptWatchRun(_ record: GPSRunRecord) -> Bool {
+        guard history.save(record) else { return false }
+        savedRuns = history.all()
+        return true
+    }
+
     func deleteRun(id: UUID) {
         guard history.delete(id: id) else {
             status = "Could not delete saved run. Please try again."

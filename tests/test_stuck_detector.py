@@ -43,6 +43,20 @@ class TestStuckStrapDetector(unittest.TestCase):
         self.assertFalse(detector.observe(strap_newest_ts=None, our_frontier_ts=1786000000, now=100.0))
         self.assertFalse(detector.observe(strap_newest_ts=1786002000, our_frontier_ts=None, now=100.0))
 
+    def test_implausible_strap_newest_is_treated_as_unreliable_hint(self):
+        detector = StuckStrapDetector(stuck_after_seconds=60.0, behind_gap_seconds=300)
+        # Strap reports garbage / sentinel (0 or year 2100)
+        self.assertFalse(detector.observe(strap_newest_ts=0, our_frontier_ts=1786000000, now=100.0))
+        self.assertFalse(detector.observe(strap_newest_ts=0, our_frontier_ts=1786000000, now=200.0))
+        self.assertFalse(detector.observe(strap_newest_ts=9_999_999_999, our_frontier_ts=1786000000, now=300.0))
+
+    def test_strap_newest_behind_our_frontier_is_never_stuck(self):
+        detector = StuckStrapDetector(stuck_after_seconds=60.0, behind_gap_seconds=300)
+        # Strap reported newest is older than our local frontier (stale hint)
+        self.assertFalse(detector.observe(strap_newest_ts=1785999000, our_frontier_ts=1786000000, now=100.0))
+        self.assertFalse(detector.observe(strap_newest_ts=1785999000, our_frontier_ts=1786000000, now=200.0))
+
+
 
 if __name__ == "__main__":
     unittest.main()

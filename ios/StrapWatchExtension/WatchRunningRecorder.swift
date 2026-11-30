@@ -1,4 +1,5 @@
 import WatchKit
+import Combine
 import HealthKit
 import CoreLocation
 
@@ -28,11 +29,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     @Published private(set) var profileMaxHR: Double?
     @Published private(set) var profileRestingHR: Double?
     
-    private let locationManager = CLLocationManager()
+    let locationManager = CLLocationManager()
     private let healthStore = HKHealthStore()
     private var workoutSession: HKWorkoutSession?
     private var workoutBuilder: HKLiveWorkoutBuilder?
-    private var startTime: Date?
+    private(set) var startTime: Date?
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
     private var lastFix: CLLocation?
@@ -65,6 +66,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         locationManager.activityType = .fitness
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = 2
+        locationManager.pausesLocationUpdatesAutomatically = false
         #if !targetEnvironment(simulator)
         locationManager.allowsBackgroundLocationUpdates = true
         #endif
@@ -394,7 +396,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         }
     }
     
-func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard phase == .recording else { return }
         for fix in locations {
             guard fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 30,
@@ -456,11 +458,11 @@ func locationManager(_ manager: CLLocationManager, didUpdateLocations locations:
     
     private func persistCrashState() {
         // Persist minimal state for crash recovery
-        let state = WatchRecorderCrashState(
+        let state = WatchCrashState(
             phase: phase,
             elapsedSeconds: metrics.elapsedSeconds,
             distanceMeters: metrics.distanceMeters,
-            route: route.map { WatchSnapshotPoint(location: $0) },
+            route: route.map { RecorderCrashRoutePoint(location: $0) },
             splits: splits,
             heartRateSamples: heartRateSamples,
             cadenceSamples: cadenceSamples,
@@ -477,7 +479,7 @@ func locationManager(_ manager: CLLocationManager, didUpdateLocations locations:
     
     private func restoreCrashState() {
         guard let data = defaults.data(forKey: "watch.crash.state"),
-              let state = try? JSONDecoder().decode(WatchRecorderCrashState.self, from: data) else { return }
+              let state = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
         
         // Only restore if the crash was recent (within 1 hour)
         guard Date().timeIntervalSince(state.timestamp) < 3600 else {
@@ -512,11 +514,11 @@ func locationManager(_ manager: CLLocationManager, didUpdateLocations locations:
 
 // MARK: - Crash State Models
 
-struct WatchRecorderCrashState: Codable {
+struct WatchCrashState: Codable {
     let phase: WorkoutPhase
     let elapsedSeconds: Int
     let distanceMeters: Double
-    let route: [WatchSnapshotPoint]
+    let route: [RecorderCrashRoutePoint]
     let splits: [WorkoutSplit]
     let heartRateSamples: [Int]
     let cadenceSamples: [Int]
@@ -527,7 +529,7 @@ struct WatchRecorderCrashState: Codable {
     let timestamp: Date
 }
 
-struct WatchSnapshotPoint: Codable {
+struct RecorderCrashRoutePoint: Codable {
     let latitude: Double
     let longitude: Double
     let altitude: Double

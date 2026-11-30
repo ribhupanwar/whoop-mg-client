@@ -27,7 +27,8 @@ enum Recovery {
         baseline: Baseline?,
         respiratoryRate: Double? = nil,
         respiratoryRateBaseline: Double? = nil,
-        sleepPerformance: Double? = nil
+        sleepPerformance: Double? = nil,
+        nocturnalStress: Double? = nil
     ) -> RecoveryResult {
         guard let baseline, baseline.days >= minBaselineDays else {
             return RecoveryResult(
@@ -81,6 +82,12 @@ enum Recovery {
                 let damping = max(0.0, min(0.25, 0.10 * excess))
                 score *= (1.0 - damping)
             }
+        }
+        if let nocturnalStress, nocturnalStress.isFinite, nocturnalStress > 1.5 {
+            // Elevated nocturnal stress (sympathetic overdrive) dampens recovery
+            let excess = nocturnalStress - 1.5
+            let stressDamping = max(0.0, min(0.15, 0.08 * excess))
+            score *= (1.0 - stressDamping)
         }
         return RecoveryResult(
             score: Stats.rounded(score, 1),
@@ -272,7 +279,10 @@ struct OxygenWindowEvidence: Equatable {
             }
         }
         finish()
-        return Self(candidateMean: medians.isEmpty ? nil : Stats.rounded(Stats.mean(medians), 1),
+        // Research-only evidence: each qualifying SpO2 burst receives equal weight,
+        // with a robust median across burst medians (LeonardSEO §13/§18).
+        // This does not change any protected recovery or production SpO2 score.
+        return Self(candidateMean: medians.isEmpty ? nil : Stats.rounded(Stats.median(medians), 1),
                     observedWindows: observed, acceptedWindows: medians.count, acceptedSeconds: seconds)
     }
 }

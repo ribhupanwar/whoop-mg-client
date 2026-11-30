@@ -475,7 +475,7 @@ struct GPSRunView: View {
             at: workoutClock, connected: store.band.isConnected)
 
         return ZStack(alignment: .top) {
-            // Three-page TabView
+            // Exactly two swipe pages: combined strain/HR and GPS map
             TabView(selection: $workoutPage) {
                 // PAGE 1: Activity Strain
                 ActivityStrainPage(
@@ -490,26 +490,13 @@ struct GPSRunView: View {
                     isConnected: store.band.isConnected,
                     isPaused: recorder.phase == .paused,
                     bandBattery: store.band.batteryPercent,
-                    bandCadence: bandCadence
+                    bandCadence: bandCadence,
+                    profileMaxHR: store.maxHeartRate,
+                    profileRestingHR: store.measuredRestingHR
                 )
                 .tag(WorkoutPage.strain)
 
-                // PAGE 2: Heart Rate
-                HeartRatePage(
-                    elapsedSeconds: recorder.elapsedSeconds,
-                    currentHR: currentHR,
-                    avgHR: recorder.currentSession?.metrics.averageHeartRate,
-                    activityStrain: recorder.liveActivityStrain,
-                    calories: recorder.liveCalories,
-                    hrHistory: hrHistory,
-                    isConnected: store.band.isConnected,
-                    isPaused: recorder.phase == .paused,
-                    maxHR: store.maxHeartRate,
-                    restingHR: store.measuredRestingHR
-                )
-                .tag(WorkoutPage.heartRate)
-
-                // PAGE 3: Map
+                // PAGE 2: GPS map
                 MapPage(
                     elapsedSeconds: recorder.elapsedSeconds,
                     distanceMeters: recorder.distanceMeters,
@@ -571,7 +558,7 @@ struct GPSRunView: View {
 // MARK: - Supporting Views
 
 enum WorkoutPage: Hashable {
-    case strain, heartRate, map
+    case strain, map
 }
 
 struct HeartRateSample: Identifiable {
@@ -675,6 +662,15 @@ struct ActivityStrainPage: View {
     let isPaused: Bool
     let bandBattery: Int?
     var bandCadence: Int? = nil
+    var profileMaxHR: Double? = nil
+    var profileRestingHR: Double? = nil
+
+    private var hrZone: HeartRateZone? {
+        guard let hr = currentHR,
+              let profileMaxHR,
+              let profileRestingHR else { return nil }
+        return HeartRateZone.zone(for: hr, maxHR: profileMaxHR, restingHR: profileRestingHR)
+    }
 
     var body: some View {
         ScrollView {
@@ -715,6 +711,31 @@ struct ActivityStrainPage: View {
                     }
                 }
                 .padding(.top, 20)
+
+                // Compact Live HR & Zone Bar
+                VStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label("LIVE HR", systemImage: "heart.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Text(currentHR.map { "\($0) BPM" } ?? "—")
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .accessibilityIdentifier("running.liveHR")
+                        if let zone = hrZone {
+                            Text(zone.rawValue)
+                                .font(.system(size: 11, weight: .bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(zone.color.opacity(0.18), in: Capsule())
+                                .foregroundStyle(zone.color)
+                        }
+                    }
+                    HRZoneStrip(currentZone: hrZone)
+                }
+                .padding(.horizontal, 20)
+                .accessibilityIdentifier("running.hrZoneBar")
 
                 // Metrics Grid
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
@@ -1123,35 +1144,7 @@ struct MapPage: View {
         return String(format: "%d:%02d", m, s)
     }
 }
-enum ActivityPickerCategory: String, CaseIterable, Identifiable {
-    case all = "ALL"
-    case strain = "STRAIN"
-    case recovery = "RECOVERY"
-    case sleep = "SLEEP"
 
-    var id: String { rawValue }
-
-    private static let recoveryLabels: Set<String> = [
-        "acupuncture", "air compression", "air compression (normatec)",
-        "breathwork", "bright light therapy", "chiropractor", "cold shower",
-        "contrast therapy", "ice bath", "massage", "meditation", "sauna",
-        "stretching", "yoga", "breathing", "relaxation", "recovery"
-    ]
-
-    func includes(_ activity: ActivityKind) -> Bool {
-        let name = activity.label.lowercased()
-        switch self {
-        case .all: return true
-        case .sleep:
-            return name == "sleep" || name == "nap"
-        case .recovery:
-            // Explicit, reviewable labels: do not classify activities by substring.
-            return Self.recoveryLabels.contains(name)
-        case .strain:
-            return !Self.sleep.includes(activity) && !Self.recovery.includes(activity)
-        }
-    }
-}
 /// Transparent track with a visible thumb, matching the prestart reference.
 private struct TransparentPrestartToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {

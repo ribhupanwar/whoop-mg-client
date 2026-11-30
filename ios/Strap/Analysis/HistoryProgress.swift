@@ -54,6 +54,8 @@ struct HistoryProgress: Equatable {
 enum HistorySyncPolicy {
     static let periodicSeconds: TimeInterval = 15 * 60
     static let foregroundSeconds: TimeInterval = 90
+    // Bounded catch-up budget: only advancing, durably sealed passes qualify.
+    static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
                            foreground: Bool = false, emptyStreak: Int = 0) -> Bool {
         if manual { return true }
@@ -77,7 +79,7 @@ enum HistorySyncPolicy {
     /// Chase only a genuinely advancing, still-old backlog. Never spin on
     /// duplicate/empty chunks or a future-dated strap clock.
     static func shouldContinue(timedOut: Bool, sealedAndAcknowledged: Bool, newestInserted: Int?, previous: Int?, attempts: Int, now: Date) -> Bool {
-        guard timedOut, sealedAndAcknowledged, attempts < 3, let newest = newestInserted, newest > 0,
+        guard timedOut, sealedAndAcknowledged, attempts < maximumContinuationAttempts, let newest = newestInserted, newest > 0,
               previous.map({ newest > $0 }) ?? true else { return false }
         let lag = now.timeIntervalSince1970 - Double(newest)
         return lag > 5 * 60

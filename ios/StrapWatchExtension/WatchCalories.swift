@@ -1,5 +1,8 @@
 import Foundation
 
+// Sex is the canonical shared enum declared in Shared/ActivityKind.swift
+// (cases male, female, unspecified). It is NOT redeclared here.
+
 struct WatchCalories {
     static func bmrKcalPerDay(weightKg: Double, heightCm: Double, age: Double, sex: Sex) -> Double? {
         guard weightKg > 0, heightCm > 0, age > 0 else { return nil }
@@ -37,15 +40,20 @@ final class WatchCalorieShadowCapture {
         let restingHR: Double
         let maxHR: Double
     }
-    
-    private var samples: [WatchCalorieSample] = []
+
+    struct Sample: Codable, Equatable {
+        let hr: Int
+        let at: Date
+    }
+
+    private var samples: [Sample] = []
     private var anchors: Anchors?
     private var interrupted = false
-    
+
     func append(hr: Int, at: Date, anchors: Anchors?) {
         guard !interrupted else { return }
         self.anchors = anchors
-        samples.append(WatchCalorieSample(hr: hr, at: at))
+        samples.append(Sample(hr: hr, at: at))
     }
     
     func interrupt() {
@@ -62,15 +70,10 @@ final class WatchCalorieShadowCapture {
     }
 }
 
-struct WatchCalorieSample: Codable, Equatable {
-    let hr: Int
-    let at: Date
-}
-
 struct WatchCalorieShadowEvidence: Codable, Equatable {
     let workoutID: UUID
     let anchors: WatchCalorieShadowCapture.Anchors?
-    let samples: [WatchCalorieSample]
+    let samples: [WatchCalorieShadowCapture.Sample]
 }
 
 extension WatchCalorieShadowCapture {

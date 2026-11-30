@@ -89,13 +89,18 @@ enum Respiration {
             }
         }
         guard !activeRates.isEmpty else {
+            let longestUnbrokenS = segments.map { seg -> Int in
+                guard let f = seg.first, let l = seg.last else { return 0 }
+                return l.unix - f.unix + 1
+            }.max() ?? 0
+            let minRequiredS = Int(windowS / 2.0)
             return RespRate(
                 breathsPerMinute: nil,
                 reason: overcountedSegments > 0
                     ? "no usable RSA peak train — RR beat duration exceeded elapsed recording time"
                     : (undercoveredSegments > 0
                         ? "no usable RSA peak train — insufficient RR beat-time coverage"
-                        : "no usable RSA peak train — needs a continuous still or sleep R-R window"),
+                        : "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"),
                 beats: totalBeats,
                 windows: 0
             )

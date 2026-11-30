@@ -1,4 +1,5 @@
 import XCTest
+@testable import StrapWatchExtension
 import CoreLocation
 import WatchKit
 

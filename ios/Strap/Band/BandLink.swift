@@ -196,6 +196,9 @@ final class BandLink: NSObject, ObservableObject {
     private var liveDayStrainKey: String = ""
     var liveDayStrainDateKey: String { liveDayStrainKey }
     private var lastLiveStrainSampleUnix: Int?
+    /// Cached Stress Engine V2 result from the latest analysis pass.
+    /// Runs in parallel with the existing StressWindows estimator; does not
+    /// replace protected HRV/RHR/Recovery metrics.
     private var configuredRestingHR: Double?
     @Published private(set) var lastLiveHRAt: Date?
     @Published private(set) var liveHRNotificationCount = 0
@@ -204,6 +207,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var persistedLiveRRCount: Int?
     private var pendingLiveRRRecords: [LiveRRRecord] = []
     private var liveRRSourceWindows = LiveRRSourceWindows()
+    @Published private(set) var liveStressEstimate: StressEngineV2.StressMinute?
+    private var lastLiveStressAttemptUnix: Int?
     private var liveRRFlushWork: DispatchWorkItem?
     private var liveRRMigrationComplete = false
     @Published private(set) var type40RRPackets = 0
@@ -958,7 +963,7 @@ final class BandLink: NSObject, ObservableObject {
                         .compactMap { key in trace[key].map { "\(key)=\($0)" } }
                         .joined(separator: " ")
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
-                }
+                }, reuseStressCalibration: true
             )
             guard !cancellation.isCancelled else { return }
             rebuilt.sleepSessions = SleepSession.retainingUncovered(
@@ -1034,6 +1039,25 @@ final class BandLink: NSObject, ObservableObject {
             )
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
+            // Stress Engine V2 result is computed in CaptureAnalysis.make()
+            // and persisted on fresh.stressEngineV2; no duplicate build here.
+            // Durable stress persistence: store the freshly scored minutes so the
+            // live and historical continuity path can replay them without a full
+            // recompute. Idempotent per (modelVersion, unix); a model-version bump
+            // invalidates only the affected minutes. Failure to persist is logged
+            // but never blocks publishing the in-memory result.
+            if let stressResult = fresh.stressEngineV2, !stressResult.minutes.isEmpty {
+                do {
+                    let stressDB = try HistoryDatabase(url: databaseURL)
+                    let inserted = try stressDB.commitStressMinutes(stressResult.minutes,
+                                                                    modelVersion: StressEngineV2.modelVersion)
+                    if inserted > 0 {
+                        BLEDiagnosticLog.shared.log("stress persist model=\(StressEngineV2.modelVersion) inserted=\(inserted) total=\(stressResult.minutes.count)")
+                    }
+                } catch {
+                    BLEDiagnosticLog.shared.log("stress persist failed: \(error.localizedDescription)")
+                }
+            }
             // Use the newly analyzed nights for sleep consistency. The
             // previously persisted day can still describe the pre-edit bounds.
             let nights = Array(allDays.map { day in
@@ -1051,7 +1075,8 @@ final class BandLink: NSObject, ObservableObject {
             let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
                 let need = target(for: session)
                 return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
-                    nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need)
+                    nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
+                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
             }
             let diagnosticPeriods = fresh.sleepPeriods
             let restSamples = diagnosticPeriods.isEmpty ? samples : samples.filter { sample in
@@ -1076,7 +1101,8 @@ final class BandLink: NSObject, ObservableObject {
                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
                 let need = target(for: session)
                 let datedReport = SleepReport.analyze(samples: samples, session: session,
-                    needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need)
+                    needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
+                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
                 freshDays[index].sleepPerformancePct = datedReport?.performancePct
             }
             guard !cancellation.isCancelled else { return }
@@ -1194,6 +1220,13 @@ final class BandLink: NSObject, ObservableObject {
             unavailableReason: nil
         )
         return StressResult(index: point.index, reason: nil, diagnostics: diag)
+    }
+
+    /// Stress Engine V2 result from the latest analysis pass.
+    /// Hybrid HRV + HR estimator with confidence tiers, motion gating,
+    /// and EMA smoothing. Runs alongside the protected StressWindows path.
+    var stressEngineV2: StressEngineV2.Result? {
+        summary?.stressEngineV2
     }
 
     /// Corrected bounds select the sensor samples used for nightly metrics;
@@ -1366,7 +1399,8 @@ final class BandLink: NSObject, ObservableObject {
                 deepQuietWindows: Hrv.restingWindowDiagnostics(
                     samples.filter { sample in deep.contains { $0.contains(sample.unix) } }, minWindowS: 300),
                 recomputedRHR: Hrv.restingHeartRate(samples, windowS: 300),
-                shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep),
+                shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep,
+                    sleepBounds: session.isComplete ? session.startUnix..<session.endUnix : nil),
                 hrvWindowEvidence: RecoveryDiagnostics.hrvWindowEvidence(samples: samples, session: session),
                 sleepAnalysis: sleepAnalysis,
                 upcomingSleepPlan: upcomingSleepPlan,
@@ -1727,7 +1761,13 @@ final class BandLink: NSObject, ObservableObject {
         let entry = LiveSample(unix: unix, heartRate: heartRate, rrIntervalsMS: intervals)
         let received = LiveRRRecord.received(entry, source: source)
         pendingLiveRRRecords.append(received)
-        liveRRSourceWindows.ingest(received)
+        if wristState == .onWrist && !isCharging && !workoutStepRecordingRequested {
+            liveRRSourceWindows.ingest(received)
+            refreshLiveStressIfNeeded(unix: unix)
+        } else {
+            liveRRSourceWindows = LiveRRSourceWindows()
+            liveStressEstimate = nil
+        }
         if liveRRFlushWork == nil {
             let work = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
             liveRRFlushWork = work
@@ -1741,6 +1781,19 @@ final class BandLink: NSObject, ObservableObject {
         archivedLiveRRSamples = Array(archivedLiveRRSamples.suffix(3600))
         persistLiveRRArchive()
     }
+    private func refreshLiveStressIfNeeded(unix: Int) {
+        guard liveStressConnected,
+              let reference = summary?.stressEngineV2?.reference else { return }
+        if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
+        lastLiveStressAttemptUnix = unix
+        liveStressEstimate = StressEngineV2.estimateLive(windows: liveRRSourceWindows,
+            reference: reference, nowUnix: unix, onWrist: true, workoutActive: false)
+    }
+
+    var liveStressConnected: Bool {
+        isConnected && wristState == .onWrist && !isCharging && !workoutStepRecordingRequested
+    }
+
     func persistLiveRRArchive(force: Bool = false) {
         guard !archivedLiveRRSamples.isEmpty,
               force || Date().timeIntervalSince(lastLiveRRSaveAt) >= 5 else { return }
@@ -1755,6 +1808,12 @@ final class BandLink: NSObject, ObservableObject {
                 self?.liveRRMigrationComplete = true
             case .failure(let error):
                 self?.historySyncError = "Live R-R save failed; pending records retained for retry: " + error.localizedDescription
+                // Writer owns its failed records; retry even without another notification.
+                if let self, self.liveRRFlushWork == nil {
+                    let retry = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
+                    self.liveRRFlushWork = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
+                }
             }
         }
         if liveRRMigrationComplete { preferencesWriter.write(archivedLiveRRSamples, forKey: Keys.liveRRArchive) }
@@ -2011,6 +2070,8 @@ final class BandLink: NSObject, ObservableObject {
     private func resetLink() {
         linkGeneration = UUID()
         liveRRSourceWindows = LiveRRSourceWindows()
+        lastLiveStressAttemptUnix = nil
+        liveStressEstimate = nil
         liveIMUTelemetry = nil
         workoutIMURequested = false
         workoutIMULastSent = nil
@@ -3088,7 +3149,17 @@ final class BandLink: NSObject, ObservableObject {
                     lastDataRangeResponse = response
                     BLEDiagnosticLog.shared.log("getDataRange decoded: write=\(response.writePage) trim=\(response.trimPage) behind=\(response.pagesBehind) newest=\(response.newestUnix ?? 0)")
                     if let newest = response.newestUnix {
-                        strapReportedNewestUnix = newest
+                        // Ignore a future-dated / implausible band clock instead of
+                        // trusting its range. A future strap newest would otherwise
+                        // make StuckStrapDetector report a false "stuck strap" and
+                        // re-initiate the historical drain repeatedly.
+                        if let accepted = HistoryFrontierClock.acceptedStrapNewest(
+                            reported: newest, reference: Date().timeIntervalSince1970) {
+                            strapReportedNewestUnix = accepted
+                        } else {
+                            strapReportedNewestUnix = nil
+                            BLEDiagnosticLog.shared.log("getDataRange ignored future/implausible strap clock newest=\(newest)")
+                        }
                     }
                 }
             } else if cmdResult.commandOpcode == BandCommand.rebootStrap.rawValue {
@@ -3168,6 +3239,9 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
         if wristState != previousState {
+            liveRRSourceWindows = LiveRRSourceWindows()
+            lastLiveStressAttemptUnix = nil
+            liveStressEstimate = nil
             refreshNativeSensorSnapshot()
             reconcileWorkoutStepStream(sessionID: liveWorkoutStepSession, recording: workoutStepRecordingRequested)
         }

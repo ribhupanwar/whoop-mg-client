@@ -119,6 +119,14 @@ struct MoreView: View {
 
                     Divider().overlay(Color.appLine)
 
+                    NavigationLink { WatchRouteImportView() } label: {
+                        Label("Apple Watch Routes", systemImage: "applewatch")
+                            .padding()
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+
+                    Divider().overlay(Color.appLine)
+
                     NavigationLink { DataManagementView() } label: {
                         moreRow(.dataImportExport, subtitle: "Backup, restore, WHOOP archive & captures")
                     }

@@ -138,7 +138,10 @@ enum SleepReport {
     /// Do not score an incomplete night or infer wake from a movement fraction.
     static func analyze(
         samples: [V18Sample], session: SleepSession, needHours: Double,
-        nights: [NightSpan], sleepBaseline: Baseline?, sleepNeedBreakdown: SleepNeedBreakdown? = nil
+        nights: [NightSpan], sleepBaseline: Baseline?,
+        sleepNeedBreakdown: SleepNeedBreakdown? = nil,
+        nocturnalStressV2: StressEngineV2.StressSplitV2? = nil,
+        useSPC2: Bool = true
     ) -> SleepAnalysis? {
         guard let asleep = session.asleepHours, let efficiency = session.efficiencyPct,
               needHours.isFinite, needHours > 0 else { return nil }
@@ -152,12 +155,19 @@ enum SleepReport {
         var components = [hoursPct, efficiency]
         if let pct = consistencyResult.pct { components.append(pct) }
         if let high = stress.highPct { components.append(100 - high) }
+        let legacy = Stats.mean(components)
+        let decision = SleepPerformanceSPC2.select(
+            asleepHours: asleep, needHours: needHours,
+            consistencyPct: consistencyResult.pct, legacyScore: legacy,
+            enabled: useSPC2)
         return SleepAnalysis(
             hours: asleep, needHours: needHours,
             hoursVsNeededPct: hoursPct, efficiencyPct: efficiency,
             wakeEvents: session.movementBouts,
             consistencyPct: consistencyResult.pct, consistencyNights: consistencyResult.nights,
-            stress: stress, performancePct: Stats.mean(components), sleepNeedBreakdown: sleepNeedBreakdown
+            stress: stress, performancePct: decision.score, nocturnalStressV2: nocturnalStressV2,
+            sleepNeedBreakdown: sleepNeedBreakdown, performanceModel: decision.model,
+            legacyPerformancePct: legacy
         )
     }
 
@@ -170,7 +180,8 @@ enum SleepReport {
         periods: [SleepPeriod],
         needHours: Double,
         nights: [NightSpan],
-        sleepBaseline: Baseline?
+        sleepBaseline: Baseline?,
+        nocturnalStressV2: StressEngineV2.StressSplitV2? = nil
     ) -> SleepAnalysis? {
         guard !periods.isEmpty, needHours.isFinite, needHours > 0,
               periods.allSatisfy({ $0.durationS > 0 }) else { return nil }
@@ -199,7 +210,8 @@ enum SleepReport {
             consistencyPct: consistencyResult.pct,
             consistencyNights: consistencyResult.nights,
             stress: stress,
-            performancePct: Stats.rounded(Stats.mean(components), 1)
+            performancePct: Stats.rounded(Stats.mean(components), 1),
+            nocturnalStressV2: nocturnalStressV2
         )
     }
 }

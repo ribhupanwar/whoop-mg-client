@@ -1,0 +1,92 @@
+import Foundation
+import WatchConnectivity
+
+final class WatchRunLink: NSObject, WCSessionDelegate {
+    static let shared = WatchRunLink()
+    private let files = WatchRunFiles()
+
+    func activate() {
+        guard WCSession.isSupported() else { return }
+        WCSession.default.delegate = self
+        WCSession.default.activate()
+    }
+
+    func flush() {
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        let pending = Set(session.outstandingFileTransfers.compactMap { $0.file.metadata?["id"] as? String })
+        for transfer in files.pendingTransfers(excluding: pending) {
+            session.transferFile(transfer.url, metadata: ["id": transfer.id])
+        }
+    }
+
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState,
+                 error: Error?) {
+        DispatchQueue.main.async { self.flush() }
+    }
+
+    func session(_ session: WCSession, didReceive file: WCSessionFile) {
+        guard let id = file.metadata?["id"] as? String, UUID(uuidString: id) != nil else { return }
+        #if os(iOS)
+        guard let run = try? files.read(WatchRun.self, at: file.fileURL),
+              run.id.uuidString == id, run.phase == .finished, let end = run.endedAt else { return }
+        DispatchQueue.main.async {
+            do {
+                let receipt = self.files.receipt(id)
+                if FileManager.default.fileExists(atPath: receipt.path) {
+                    session.transferUserInfo(["receipt": id])
+                    return
+                }
+                let record = GPSRunRecord(id: run.id, startedAt: run.startedAt, endedAt: end,
+                                          movingSeconds: Int(run.accumulated), distanceMeters: run.distance,
+                                          splitSeconds: run.splits, route: run.segments.flatMap { segment in
+                    segment.map {
+                        GPSRunPoint(latitude: $0.latitude, longitude: $0.longitude,
+                                    unix: $0.date.timeIntervalSince1970, accuracyMeters: $0.accuracy)
+                    }
+                }, watchMetrics: .init(lastHeartRate: run.heartRate, activeEnergyKcal: run.calories,
+                                       savedToAppleHealth: run.healthSaved))
+                guard GPSRunRecorder.shared.acceptWatchRun(record) else { return }
+                try self.files.write(true, to: receipt)
+                session.transferUserInfo(["receipt": id])
+            } catch { return }
+        }
+        #else
+        guard let route = try? files.read(WatchRoute.self, at: file.fileURL) else { return }
+        DispatchQueue.main.async {
+            do {
+                let url = self.files.root.appendingPathComponent("route.json")
+                let current = try? self.files.read(WatchRoute.self, at: url)
+                if (current?.sentAt ?? .distantPast) <= (route.sentAt ?? .distantPast) {
+                    try self.files.write(route, to: url)
+                    NotificationCenter.default.post(name: .watchRouteReceived, object: nil)
+                }
+                session.transferUserInfo(["receipt": id])
+            } catch { return }
+        }
+        #endif
+    }
+
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let id = userInfo["receipt"] as? String, UUID(uuidString: id) != nil else { return }
+        DispatchQueue.main.async {
+            self.files.acknowledge(id)
+        }
+    }
+
+    #if os(iOS)
+    func sessionDidBecomeInactive(_ session: WCSession) {}
+    func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+
+    func sendRoute(_ route: WatchRoute) throws {
+        var route = route
+        route.sentAt = Date()
+        try files.write(route, to: files.outbox.appendingPathComponent(UUID().uuidString + ".json"))
+        flush()
+    }
+    #endif
+}
+
+extension Notification.Name {
+    static let watchRouteReceived = Notification.Name("strap.watch.route.received")
+}
