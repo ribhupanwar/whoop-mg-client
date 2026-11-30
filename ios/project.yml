@@ -131,7 +131,7 @@ targets:
       - target: StrapWatch
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFER: com.ribhupanwar.strap.watchtests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watchtests
         GENERATE_INFOPLIST_FILE: "YES"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/StrapWatch.app/StrapWatch"
         BUNDLE_LOADER: "$(TEST_HOST)"
