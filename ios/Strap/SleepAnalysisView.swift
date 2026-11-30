@@ -88,6 +88,7 @@ struct SleepAnalysisView: View {
             VStack(alignment: .leading, spacing: 0) {
                 performancePanel
                 componentsPanel
+                if !demo { experimentalScorePanel }
                 if sleepPending {
                     Text("Waiting for band history to confirm sleep.")
                         .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
@@ -283,6 +284,20 @@ struct SleepAnalysisView: View {
             return session?.durationReason ?? "needs an overnight capture"
         }
         return "\(CoachFormat.duration(analysis.hours)) estimated asleep of \(CoachFormat.duration(analysis.needHours)) base need. Local score, not WHOOP's score."
+    }
+
+    private var experimentalScorePanel: some View {
+        Panel {
+            SectionTitle("EXPERIMENTAL SLEEP SCORE")
+            if let score = analysis?.experimentalPerformancePct {
+                Text("\(Int(score.rounded()))%")
+                    .font(StrapTypography.metric(28, weight: .bold))
+                    .foregroundStyle(Color.appSleep)
+                Hint("Four-factor local research estimate. High stress uses observed seconds in quality-checked local RR windows, not WHOOP's measured time. This score does not change Sleep Performance or Recovery.")
+            } else {
+                Hint("Requires a confirmed sleep session, at least four consistency nights and 80% observed, qualifying sleep RR coverage. Missing stress is never treated as zero.")
+            }
+        }
     }
 
     // MARK: Components

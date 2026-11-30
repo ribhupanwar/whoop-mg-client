@@ -116,6 +116,7 @@ struct CaptureSummary: Codable, Equatable {
     var stressEngineV2: StressEngineV2.Result?
     /// Versioned research report; optional so older snapshots still decode.
     var stressEngineV3: StressEngineV3.Report? = nil
+    var stressCalibration: Baseline? = nil
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
