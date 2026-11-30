@@ -108,11 +108,43 @@ struct StressView: View {
                         v2: v2?.outsideWorkoutSplit, legacy: store.band.summary?.outsideWorkoutStress,
                         demoFractions: [0.30, 0.40, 0.30])
                     nocturnalStressPanel(v2?.sleepSplit)
+                    if !demo { v3ResearchPanel(now: context.date) }
                 }
             }
         }
         .navigationTitle("STRESS MONITOR")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func v3ResearchPanel(now: Date) -> some View {
+        let stamp = Int(now.timeIntervalSince1970)
+        let report = store.band.summary?.stressEngineV3
+        let live = store.band.liveStressV3Estimate.flatMap { point in
+            store.band.liveStressConnected && (0...90).contains(stamp - point.unix) ? point : nil
+        }
+        let historical = (report?.points ?? []).filter {
+            $0.unix <= stamp && $0.unix > stamp - StressEngineV3.horizon
+        }
+        let latest = live ?? historical.last
+        return Panel {
+            SectionTitle("Stress V3 · Research")
+            if let latest {
+                Text(String(format: "%.2f", latest.index))
+                    .font(StrapTypography.metric(32, weight: .bold))
+                Hint(live != nil ? "Provisional live RR · motion unverified · low confidence"
+                     : "Last historical candidate · \(latest.confidence) confidence")
+            } else {
+                EmptyState(title: "V3 not available", detail: report?.reason ?? "Sync qualified sensor history.")
+            }
+            if !historical.isEmpty {
+                StressDayChart(points: historical.map {
+                    StressPoint(unix: $0.unix, index: $0.index, unclampedScore: nil)
+                }, height: 100, cadenceSeconds: StressEngineV3.cadence,
+                mediumThreshold: 1, highThreshold: 2, rolling24Hours: true)
+                Hint("Past 24 hours · \(historical.count) qualified windows. Missing windows remain gaps.")
+            }
+            Hint("Patent-inspired estimate; not the WHOOP algorithm. Existing production score remains above.")
+        }
     }
 
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
@@ -275,6 +307,7 @@ struct StressDayChart: View {
     var cadenceSeconds: Int = StressWindows.windowSeconds
     var mediumThreshold: Double = Recovery.stressElevatedSD
     var highThreshold: Double = Recovery.stressHighSD
+    var rolling24Hours = false
 
     static func todayPoints(_ points: [StressPoint], now: Date = Date(),
                             calendar: Calendar = .current) -> [StressPoint] {
@@ -290,8 +323,13 @@ struct StressDayChart: View {
     var body: some View {
         Canvas { context, size in
             let now = Date()
-            guard let day = Calendar.current.dateInterval(of: .day, for: now) else { return }
-            let visible = Self.todayPoints(points, now: now)
+            guard let localDay = Calendar.current.dateInterval(of: .day, for: now) else { return }
+            let day = rolling24Hours ? DateInterval(start: now.addingTimeInterval(-86400), end: now) : localDay
+            let visible = rolling24Hours ? points.filter {
+                let t = Double($0.unix)
+                return t >= day.start.timeIntervalSince1970 && t <= now.timeIntervalSince1970 &&
+                    $0.index.isFinite && (0...3).contains($0.index)
+            }.sorted { $0.unix < $1.unix } : Self.todayPoints(points, now: now)
             var previous: StressPoint?
             var previousPosition: CGPoint?
             for reading in visible {
@@ -313,6 +351,6 @@ struct StressDayChart: View {
             }
         }
         .frame(height: height)
-        .accessibilityLabel("Today's recorded stress windows, with gaps for missing data")
+        .accessibilityLabel(rolling24Hours ? "Past 24 hours recorded stress windows, with gaps" : "Today's recorded stress windows, with gaps for missing data")
     }
 }
