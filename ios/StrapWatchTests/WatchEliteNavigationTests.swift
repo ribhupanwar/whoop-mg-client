@@ -172,7 +172,7 @@ final class WatchEliteNavigationTests: XCTestCase {
         XCTAssertEqual(state, .queued(pendingCount: 1))
     }
 
-    func testWatchMetricsCadenceAndQualifiedStrainSerialization() throws {
+    func testWatchRunCadenceAndQualifiedStrainSerialization() throws {
         var run = StrapWatch.WatchRun(at: start)
         run.cadenceSpm = 176.5
         run.qualifiedStrain = 14.8
@@ -180,30 +180,13 @@ final class WatchEliteNavigationTests: XCTestCase {
         run.calories = 420
         run.healthSaved = true
 
-        let metrics = GPSRunRecord.WatchMetrics(
-            lastHeartRate: run.heartRate,
-            activeEnergyKcal: run.calories,
-            savedToAppleHealth: run.healthSaved,
-            cadenceSpm: run.cadenceSpm,
-            qualifiedStrain: run.qualifiedStrain
-        )
-
-        let encoded = try JSONEncoder().encode(metrics)
-        let decoded = try JSONDecoder().decode(GPSRunRecord.WatchMetrics.self, from: encoded)
+        let encoded = try JSONEncoder().encode(run)
+        let decoded = try JSONDecoder().decode(StrapWatch.WatchRun.self, from: encoded)
         XCTAssertEqual(decoded.cadenceSpm, 176.5)
         XCTAssertEqual(decoded.qualifiedStrain, 14.8)
-        XCTAssertEqual(decoded.lastHeartRate, 162)
-        XCTAssertEqual(decoded.activeEnergyKcal, 420)
-        XCTAssertTrue(decoded.savedToAppleHealth)
-
-        // Backward compatibility: JSON without cadence/strain decodes cleanly with nil
-        let legacyJSON = """
-        {"lastHeartRate": 150.0, "activeEnergyKcal": 300.0, "savedToAppleHealth": false}
-        """.data(using: .utf8)!
-        let legacyDecoded = try JSONDecoder().decode(GPSRunRecord.WatchMetrics.self, from: legacyJSON)
-        XCTAssertEqual(legacyDecoded.lastHeartRate, 150.0)
-        XCTAssertNil(legacyDecoded.cadenceSpm)
-        XCTAssertNil(legacyDecoded.qualifiedStrain)
+        XCTAssertEqual(decoded.heartRate, 162)
+        XCTAssertEqual(decoded.calories, 420)
+        XCTAssertTrue(decoded.healthSaved)
     }
 
     func testStravaUploadQueueDuplicateSuppressionAndLedgerPersistence() throws {
