@@ -121,6 +121,17 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
                 sleepState: 0, heartRate: sample.heartRate, dynamicAccelG: sample.dynamicAccelG)
         }
         XCTAssertEqual(SleepDetect.detect(withoutFirmwareSleep).first?.startUnix, night.startUnix)
+        XCTAssertTrue(SleepDetect.hasObservedSleepOnset(at: night.startUnix, samples: withoutFirmwareSleep))
+    }
+
+    func testPersistentPhoneUseCannotBorrowAnOnsetFromLowAverageHR() {
+        let (base, _) = capture(startHour: 1, startMinute: 0)
+        let awake = Array(base.prefix(900)) + base.dropFirst(900).map { sample in
+            row(sample.unix, seconds: Int(sample.header.recordIndex), sleeping: true,
+                sleepState: 0, heartRate: 72 + sample.unix % 4,
+                dynamicAccelG: sample.unix.isMultiple(of: 5) ? 0.05 : 0.008)
+        }
+        XCTAssertTrue(SleepDetect.detect(awake).isEmpty)
     }
 
     func testFinalWakeBeforeLaggingFirmwareUpPreservesEarlierBathroomResumption() throws {

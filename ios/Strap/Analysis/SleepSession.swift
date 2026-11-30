@@ -233,6 +233,28 @@ struct SleepSession: Codable, Equatable {
                       let wake = candidate.resumptionWakeUnix else { return true }
                 return SleepCorrectionStore.sourceDistance(wake, old.endUnix, toleranceS: 3 * 60) == nil
             }
+            // An upgrade can measure a later onset even when we cannot move
+            // the saved wake. Restage the intersection instead of letting an
+            // unsupported short wake extension restore the entire old prefix.
+            if unsupportedExtension, old.version < algorithmVersion,
+               !old.isEdited, savedEdit == nil, first <= old.startUnix, last >= old.endUnix - 1,
+               let candidate = fresh.first(where: {
+                   !$0.isEdited && $0.isComplete && $0.startUnix > old.startUnix
+                       && old.endUnix - $0.startUnix >= SleepDetect.minSleepS
+                       && $0.endUnix > old.endUnix && $0.endUnix - old.endUnix <= 3 * 60
+               }) {
+                let window = SleepPeriod(startUnix: candidate.startUnix, endUnix: old.endUnix - 1,
+                                         quietFraction: 0, meanHR: 0, wakeEvents: 0)
+                let rebuilt = cache?.night(samples: samples, period: window, correctedTimes: nil).0
+                    ?? make(samples: samples, period: window)
+                if rebuilt.isComplete {
+                    result.removeAll {
+                        max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
+                    }
+                    result.append(rebuilt)
+                    continue
+                }
+            }
             // Archive endpoints do not prove usable data throughout a night.
             // An empty/partial detector result is not evidence that a previously
             // complete recorded session vanished after a recipe upgrade.

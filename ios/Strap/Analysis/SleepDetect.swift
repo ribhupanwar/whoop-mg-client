@@ -314,9 +314,11 @@ enum SleepDetect {
             }
             // Validate a discordant awake lead after the legacy boundary proposals.
             // A proposal or a late firmware hint cannot override observed settling.
-            if let settled = qualifiedAwakeLeadOnset(in: run, awakeHR: activeMedian,
-                                                    proposed: verifiedStart, traceSink: traceSink) {
-                verifiedStart = settled
+            switch qualifiedAwakeLeadOnset(in: run, awakeHR: activeMedian,
+                                          proposed: verifiedStart, traceSink: traceSink) {
+            case .settled(let onset): verifiedStart = onset
+            case .unresolved where verifiedStart == run[0].unix: continue
+            case .unresolved, .unchallenged: break
             }
 
             // A trimmed onset must still leave a real sleep-length window.
@@ -581,6 +583,12 @@ enum SleepDetect {
 
     private static let onsetWindowS = 10 * 60
 
+    private enum OnsetQualification {
+        case unchallenged
+        case unresolved
+        case settled(Int)
+    }
+
     private struct OnsetEvidence {
         let worn: [V18Sample]
         let measured: [V18Sample]
@@ -622,9 +630,9 @@ enum SleepDetect {
     /// Search forward from the actual candidate, so lagging firmware neither
     /// sets the boundary nor determines the size of the search.
     private static func qualifiedAwakeLeadOnset(in run: [V18Sample], awakeHR: Double,
-                                                proposed: Int, traceSink: TraceSink?) -> Int? {
+                                                proposed: Int, traceSink: TraceSink?) -> OnsetQualification {
         guard let first = run.first?.unix, let last = run.last?.unix,
-              last - first >= onsetWindowS * 2 else { return nil }
+              last - first >= onsetWindowS * 2 else { return .unchallenged }
         let rows = Dictionary(uniqueKeysWithValues: run.map { ($0.unix, $0) })
         func evidence(at start: Int, seconds: Int) -> OnsetEvidence {
             OnsetEvidence((start..<(start + seconds)).compactMap { rows[$0] })
@@ -632,7 +640,9 @@ enum SleepDetect {
         let lead = evidence(at: first, seconds: onsetWindowS)
         guard lead.measured.count >= onsetWindowS * 9 / 10,
               lead.states["1", default: 0] + lead.states["2", default: 0] <= onsetWindowS / 5,
-              lead.moving >= onsetWindowS / 10 || lead.quiet < onsetWindowS * 3 / 4 else { return nil }
+              lead.moving >= onsetWindowS / 10 || lead.quiet < onsetWindowS * 3 / 4 else {
+            return .unchallenged
+        }
         var rejected: [Int] = []
         for onset in stride(from: first + onsetWindowS, through: last - onsetWindowS + 1, by: 60) {
             let initial = evidence(at: onset, seconds: 60)
@@ -655,32 +665,42 @@ enum SleepDetect {
                         "states": settled.states, "rrSeconds": settled.worn.filter { !$0.rrIntervalsMS.isEmpty }.count,
                         "backtrackSeconds": max(0, proposed - onset), "rejected": rejected,
                         "reason": "localHRAndMotionSettling", "confidence": "corroborated"])
-            return onset
+            return .settled(onset)
         }
         traceSink?(["gate": "qualifiedOnset", "verdict": "unresolved", "version": onsetRecipe,
                     "candidate": first, "proposed": proposed, "awakeHR": awakeHR,
                     "leadHR": lead.hr, "rejected": rejected, "confidence": "insufficient"])
-        return nil
+        return .unresolved
     }
 
-    /// The broad actigraphy run is a candidate. If firmware has not
-    /// corroborated it, publish the onset only after a local, measured
-    /// transition from higher HR to dense stillness at its left boundary.
+    /// Confirm an onset based on a measured local transition. A broad
+    /// actigraphy run alone must not activate publication without firmware
+    /// corroboration or this independent physiological evidence.
     static func hasObservedSleepOnset(at onset: Int, samples: [V18Sample]) -> Bool {
-        let window = 5 * 60
-        guard onset >= window, onset <= Int.max - window else { return false }
-        let nearby = samples.filter { onset - window <= $0.unix && $0.unix < onset + window }
-        let observed = HistoricalCaptureRecovery.merged(nearby).values.filter {
-            $0.wearing && (35...220).contains($0.heartRate)
+        let fiveMinutes = 5 * 60
+        guard onset >= onsetWindowS, onset <= Int.max - onsetWindowS else { return false }
+        let nearby = samples.filter {
+            onset - onsetWindowS <= $0.unix && $0.unix < onset + onsetWindowS
         }
-        let before = observed.filter { $0.unix < onset }
+        let observed = HistoricalCaptureRecovery.merged(nearby).values
+            .filter { $0.wearing && (35...220).contains($0.heartRate) }
+            .sorted { $0.unix < $1.unix }
+        let before = observed.filter { onset - fiveMinutes <= $0.unix && $0.unix < onset }
         let settled = observed.filter { row in
-            row.unix >= onset && row.sleepState != 3
+            onset <= row.unix && row.unix < onset + fiveMinutes && row.sleepState != 3
                 && (row.dynamicAccelG.map { (0...0.02).contains($0) } ?? false)
         }
-        guard before.count >= 270, settled.count >= 270 else { return false }
-        return Stats.median(before.map { Double($0.heartRate) })
-            >= Stats.median(settled.map { Double($0.heartRate) }) + 8
+        if before.count >= 270, settled.count >= 270,
+           Stats.median(before.map(\.heartRate)) >= Stats.median(settled.map(\.heartRate)) + 8 {
+            return true
+        }
+        let lead = OnsetEvidence(observed.filter { $0.unix < onset })
+        let after = OnsetEvidence(observed.filter { $0.unix >= onset })
+        return lead.measured.count >= onsetWindowS * 9 / 10
+            && lead.moving >= onsetWindowS / 10
+            && after.isSettled(seconds: onsetWindowS)
+            && lead.hr >= after.hr + 4
+            && lead.moving >= after.moving * 2
     }
 
     /// Confirm the detector's chosen boundary from observed post-wake

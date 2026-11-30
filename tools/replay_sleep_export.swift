@@ -49,6 +49,8 @@ do {
         let stages = SleepStager.stage(samples: samples, period: window)
         emit(["kind": "sleep", "onset": date(window.startUnix), "wake": date(window.endUnix + 1),
               "durationSeconds": window.durationS, "wakeEvents": window.wakeEvents,
+              "observedOnset": SleepDetect.hasObservedSleepOnset(at: window.startUnix, samples: samples),
+              "observedFinalWake": SleepDetect.hasObservedFinalWake(after: window.endUnix + 1, samples: samples),
               "lightMinutes": stages.lightMinutes, "deepMinutes": stages.deepMinutes,
               "remMinutes": stages.remMinutes, "awakeMinutes": stages.wakeMinutes])
     }
