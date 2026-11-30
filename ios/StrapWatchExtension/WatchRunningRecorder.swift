@@ -50,9 +50,17 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     
     // For crash-state restoration
     private var crashStateTimer: Timer?
+    private let defaults: UserDefaults
+    private let hardwareEnabled: Bool
     
-    override init() {
+    init(testDefaults: UserDefaults? = nil) {
+        let defaults = testDefaults ?? .standard
+        self.defaults = defaults
+        self.hardwareEnabled = testDefaults == nil
         super.init()
+        
+        guard hardwareEnabled else { return }
+        
         locationManager.delegate = self
         locationManager.activityType = .fitness
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -100,6 +108,18 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         startTime = Date()
         activeSince = nil
         status = "Starting HealthKit…"
+
+        if !hardwareEnabled {
+            // Test mode: bypass HealthKit and go directly to recording
+            activeSince = Date()
+            phase = .recording
+            status = "Recording · Test mode"
+            crashStateTimer?.invalidate()
+            crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                self?.persistCrashState()
+            }
+            return
+        }
 
         // GPS may start acquiring, but recording must await successful
         // HealthKit collection startup.
@@ -171,8 +191,10 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         accumulated += Date().timeIntervalSince(activeSince ?? Date())
         activeSince = nil
         phase = .paused
-        locationManager.stopUpdatingLocation()
-        workoutSession?.pause()
+        if hardwareEnabled {
+            locationManager.stopUpdatingLocation()
+            workoutSession?.pause()
+        }
         status = "Paused"
         breakEnergyInterval()
         persistCrashState()
@@ -183,8 +205,10 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         phase = .recording
         breakEnergyInterval()
         activeSince = Date()
-        locationManager.startUpdatingLocation()
-        workoutSession?.resume()
+        if hardwareEnabled {
+            locationManager.startUpdatingLocation()
+            workoutSession?.resume()
+        }
         status = "Recording"
     }
     
@@ -197,13 +221,22 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         phase = save ? .saving : .discarded
         activeSince = nil
         lastFix = nil
-        locationManager.stopUpdatingLocation()
+        if hardwareEnabled {
+            locationManager.stopUpdatingLocation()
+        }
         crashStateTimer?.invalidate()
         crashStateTimer = nil
         
         if save {
-            Task {
-                await finishWorkoutSession()
+            if hardwareEnabled {
+                Task {
+                    await finishWorkoutSession()
+                }
+            } else {
+                // Test mode: transition directly to saved
+                clearCrashState()
+                phase = .saved
+                status = "Saved · Test mode"
             }
         } else {
             clearCrashState()
@@ -438,12 +471,12 @@ if delta >= 1 {
             timestamp: Date()
         )
         if let data = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(data, forKey: "watch.crash.state")
+            defaults.set(data, forKey: "watch.crash.state")
         }
     }
     
     private func restoreCrashState() {
-        guard let data = UserDefaults.standard.data(forKey: "watch.crash.state"),
+        guard let data = defaults.data(forKey: "watch.crash.state"),
               let state = try? JSONDecoder().decode(WatchRecorderCrashState.self, from: data) else { return }
         
         // Only restore if the crash was recent (within 1 hour)
@@ -473,7 +506,7 @@ if delta >= 1 {
     }
     
     private func clearCrashState() {
-        UserDefaults.standard.removeObject(forKey: "watch.crash.state")
+        defaults.removeObject(forKey: "watch.crash.state")
     }
 }
 

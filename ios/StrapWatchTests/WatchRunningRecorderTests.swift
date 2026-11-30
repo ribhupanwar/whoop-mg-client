@@ -10,29 +10,13 @@ final class WatchRunningRecorderTests: XCTestCase {
         super.setUp()
         testSuite = "watch-running-tests-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: testSuite)!
-        recorder = WatchRunningRecorder.shared
-        resetRecorderFully()
+        recorder = WatchRunningRecorder(testDefaults: defaults)
     }
     
     override func tearDown() {
-        resetRecorderFully()
+        recorder = nil
         defaults.removePersistentDomain(forName: testSuite)
         super.tearDown()
-    }
-    
-    private func resetRecorderFully() {
-        if recorder.phase != .idle && recorder.phase != .saved && recorder.phase != .discarded {
-            recorder.stop(save: false)
-        }
-        if recorder.phase == .saved || recorder.phase == .discarded {
-            recorder.start()
-            recorder.stop(save: false)
-        }
-        let expectation = XCTestExpectation(description: "State reset")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            expectation.fulfill()
-        }
-        wait(for: [expectation], timeout: 1.0)
     }
     
     // MARK: - Session Transitions
