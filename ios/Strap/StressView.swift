@@ -124,6 +124,44 @@ struct StressView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    private func v3ResearchPanel(now: Date) -> some View {
+        let report = store.band.summary?.stressEngineV3
+        let stamp = Int(now.timeIntervalSince1970)
+        let points = (report?.points ?? []).filter {
+            $0.unix <= stamp && $0.unix >= stamp - StressEngineV3.horizon &&
+                $0.index.isFinite && (0...3).contains($0.index)
+        }.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.index) }
+        let live = store.band.liveStressV3Estimate.flatMap { point -> StressEngineV3.Point? in
+            guard store.band.liveStressConnected,
+                  (0...90).contains(stamp - point.unix),
+                  point.index.isFinite, (0...3).contains(point.index) else { return nil }
+            return point
+        }
+        return Panel {
+            SectionTitle("Stress V3 · research only")
+            if let live {
+                Text(String(format: "%.1f", live.index) + " · provisional live estimate")
+                    .font(StrapTypography.body(12))
+                Hint("Motion unverified; not included in historical estimates.")
+            }
+            if !points.isEmpty {
+                StressDayChart(points: points, height: 130,
+                    cadenceSeconds: StressEngineV3.cadence, rolling24Hours: true)
+                HStack {
+                    Text("24h ago")
+                    Spacer()
+                    Text("Now")
+                }
+                .font(StrapTypography.body(10))
+                .foregroundStyle(Color.appMuted)
+                Hint("Historical research estimates; missing intervals remain gaps.")
+            } else {
+                EmptyState(title: "No V3 historical estimates", detail: report?.reason ?? "Waiting for eligible reference and motion evidence.")
+            }
+            Hint("Independent research candidate. V2 remains the production stress score.")
+        }
+    }
+
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
         Panel {
             ZStack {
