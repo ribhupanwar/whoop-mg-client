@@ -1015,8 +1015,19 @@ enum SleepDetect {
                     $0.wearing && (35...220).contains($0.heartRate)
                         && (($0.dynamicAccelG ?? 0) >= 0.12 || $0.sleepState == 0)
                 }.map(\.unix)).count
-                let validWaso = isWasoGap && validGapSeconds * 5 >= gap * 3
-                    && activeGapSeconds < 5 * 60
+                // The 30–60 minute case must preserve the strict resumption
+                // gate; quiet wear alone is not evidence of falling asleep again.
+                // Longer WASO candidates also need independent state-2 quiet
+                // evidence immediately after resumption.
+                let resumedQuietSeconds = Set(samples.lazy.filter {
+                    next.startUnix <= $0.unix && $0.unix < next.startUnix + 15 * 60
+                        && $0.wearing && (35...220).contains($0.heartRate)
+                        && $0.sleepState == 2
+                        && $0.dynamicAccelG.map { $0.isFinite && (0...0.015).contains($0) } == true
+                }.map(\.unix)).count
+                let validWaso = gap > 60 * 60 && isWasoGap
+                    && validGapSeconds * 5 >= gap * 3
+                    && activeGapSeconds < 5 * 60 && resumedQuietSeconds >= 10 * 60
                 guard maxAwakeningGapS == 30 * 60, (confirmedExtended || validWaso) else {
                     merged.append(current)
                     current = next
