@@ -2,6 +2,11 @@ import XCTest
 @testable import Strap
 
 final class StressEngineV2Tests: XCTestCase {
+    private var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
 
     // MARK: - Helpers
 
@@ -19,7 +24,7 @@ final class StressEngineV2Tests: XCTestCase {
             V18Sample(
                 header: makeHeader(unix: unix + offset),
                 heartRate: 60,
-                rrIntervalsMS: [rrMS],
+                rrIntervalsMS: [rrMS + (offset.isMultiple(of: 2) ? -20 : 20)],
                 dynamicAccelG: 0.01,
                 gravityXG: nil, gravityYG: nil, gravityZG: nil,
                 stepCounter: nil, stepCadence: nil, activityClass: 0,
@@ -34,7 +39,7 @@ final class StressEngineV2Tests: XCTestCase {
         }
     }
 
-    /// N consecutive days of quiet-awake data, starting at midnight UTC.
+    /// N consecutive days of quiet-awake data, starting at noon UTC.
     /// Each day has `quietMinutesPerDay` minutes with valid RR and HR.
     private func quietAwakeDays(
         dayCount: Int, quietMinutesPerDay: Int = 60, startUnix: Int = 1_700_049_600,
@@ -52,7 +57,7 @@ final class StressEngineV2Tests: XCTestCase {
                         V18Sample(
                             header: makeHeader(unix: unix),
                             heartRate: hr,
-                            rrIntervalsMS: [rrMS],
+                            rrIntervalsMS: [rrMS + (offset.isMultiple(of: 2) ? -20 : 20)],
                             dynamicAccelG: motion,
                             gravityXG: nil, gravityYG: nil, gravityZG: nil,
                             stepCounter: nil, stepCadence: nil, activityClass: 0,
@@ -76,21 +81,22 @@ final class StressEngineV2Tests: XCTestCase {
     func testInsufficientCalibrationDaysReturnsUnavailable() {
         // Only 2 days of quiet data, below the 3-day minimum.
         let samples = quietAwakeDays(dayCount: 2, quietMinutesPerDay: 60)
-        let result = StressEngineV2.build(samples: samples, nowUnix: 1_700_049_600 + 172_800)
+        let result = StressEngineV2.build(samples: samples, nowUnix: 1_700_049_600 + 172_800, calendar: utc)
         XCTAssertNil(result.reference)
         XCTAssertNotNil(result.reason)
-        XCTAssertTrue(result.reason!.contains("days"))
-        XCTAssertEqual(result.latest?.method, .unavailable)
-        XCTAssertEqual(result.latest?.confidence, StressEngineV2.Confidence.none)
+        XCTAssertTrue(result.reason?.contains("days") == true)
+        XCTAssertNil(result.latest)
+        XCTAssertNil(result.live)
+        XCTAssertTrue(result.minutes.isEmpty)
     }
 
     func testThreeCalibrationDaysProducesReferenceAndScores() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
         let now = 1_700_049_600 + 3 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertNotNil(result.reference)
         XCTAssertNil(result.reason)
-        XCTAssertEqual(result.reference!.calibrationDays, 3)
+        XCTAssertEqual(result.reference?.calibrationDays, 3)
         XCTAssertFalse(result.minutes.isEmpty)
         // Every scored minute should have HRV method with high confidence.
         for m in result.minutes where m.method != .unavailable {
@@ -104,18 +110,18 @@ final class StressEngineV2Tests: XCTestCase {
         // 20 days of data; only the most recent 14 should be used.
         let samples = quietAwakeDays(dayCount: 20, quietMinutesPerDay: 60)
         let now = 1_700_049_600 + 20 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
-        XCTAssertEqual(result.reference!.calibrationDays, 14)
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        XCTAssertEqual(result.reference?.calibrationDays, 14)
     }
 
     // MARK: - HR-only fallback
 
     func testHROnlyFallbackWhenRRMissing() {
-        // 3 days of data with HR but no RR intervals.
-        var samples: [V18Sample] = []
+        // Establish three qualified HRV calibration days before testing HR-only scoring.
+        var samples = quietAwakeDays(dayCount: 3)
         let daySeconds = 86_400
         let start = 1_700_049_600
-        for day in 0..<3 {
+        for day in 3..<4 {
             let dayStart = start + day * daySeconds
             for minute in 0..<60 {
                 let minuteStart = dayStart + minute * 60
@@ -140,8 +146,8 @@ final class StressEngineV2Tests: XCTestCase {
                 }
             }
         }
-        let now = start + 3 * daySeconds
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let now = start + 3 * daySeconds + 3_600
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertNotNil(result.reference)
         let hrOnlyMinutes = result.minutes.filter { $0.method == .hrOnly }
         XCTAssertFalse(hrOnlyMinutes.isEmpty)
@@ -160,15 +166,15 @@ final class StressEngineV2Tests: XCTestCase {
         let start = 1_700_049_600
         for day in 0..<3 {
             let dayStart = start + day * daySeconds
-            for minute in 0..<60 {
+            for minute in 0..<120 {
                 let minuteStart = dayStart + minute * 60
-                let motion: Double = minute % 2 == 0 ? 0.01 : 0.5 // alternate quiet/moving
+                let motion: Double = minute < 60 ? 0.01 : 0.5 // one hour quiet, then one hour moving
                 for offset in 0..<60 {
                     samples.append(
                         V18Sample(
                             header: makeHeader(unix: minuteStart + offset),
                             heartRate: 60,
-                            rrIntervalsMS: [1000],
+                            rrIntervalsMS: [1000 + (offset.isMultiple(of: 2) ? -20 : 20)],
                             dynamicAccelG: motion,
                             gravityXG: nil, gravityYG: nil, gravityZG: nil,
                             stepCounter: nil, stepCadence: nil, activityClass: 0,
@@ -185,17 +191,17 @@ final class StressEngineV2Tests: XCTestCase {
             }
         }
         let now = start + 3 * daySeconds
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertNotNil(result.reference)
-        // Quiet minutes should score via HRV; moving minutes should not.
-        let quietMinutes = result.minutes.filter { m in
-            m.method == .hrv || m.method == .hrOnly
-        }
-        let movingMinutes = result.minutes.filter { m in
-            m.method == .unavailable && m.provenance.contains("motion")
-        }
-        XCTAssertGreaterThan(quietMinutes.count, 0)
-        XCTAssertGreaterThan(movingMinutes.count, 0)
+        // High motion must never be scored with the HRV method.
+        let movingMinutes = result.minutes.filter { ($0.unix - start) % daySeconds >= 3_600 }
+        let quietMinutes = result.minutes.filter { ($0.unix - start) % daySeconds < 3_600 }
+        XCTAssertFalse(quietMinutes.isEmpty)
+        XCTAssertFalse(movingMinutes.isEmpty)
+        XCTAssertTrue(quietMinutes.allSatisfy { $0.method == .hrv })
+        XCTAssertTrue(movingMinutes.allSatisfy {
+            $0.method == .unavailable || ($0.method == .hrOnly && $0.confidence == .low)
+        })
     }
 
     // MARK: - EMA smoothing
@@ -209,23 +215,25 @@ final class StressEngineV2Tests: XCTestCase {
         samples.append(contentsOf: quietAwakeDays(dayCount: 1, quietMinutesPerDay: 60, startUnix: start))
         // Gap: skip day 2
         // Day 3: quiet
-        samples.append(contentsOf: quietAwakeDays(dayCount: 1, quietMinutesPerDay: 60, startUnix: start + 2 * daySeconds))
-        let now = start + 3 * daySeconds
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        samples.append(contentsOf: quietAwakeDays(dayCount: 2, quietMinutesPerDay: 60, startUnix: start + 2 * daySeconds))
+        let now = start + 4 * daySeconds
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertNotNil(result.reference)
         // Minutes after the gap should not be EMA-contaminated by pre-gap values.
         // The first post-gap minute should have estimated == false (fresh EMA seed).
         let postGap = result.minutes.first { $0.unix >= start + 2 * daySeconds }
         XCTAssertNotNil(postGap)
-        XCTAssertFalse(postGap!.estimated)
+        XCTAssertEqual(postGap?.estimated, false)
     }
 
     // MARK: - Day splits
 
     func testAwakeSplitHasDistribution() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_049_600 + 3 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        // Splits represent the current calendar day, not all retained history.
+        // Keep now within the third sample day instead of the following day.
+        let now = 1_700_049_600 + 2 * 86_400 + 3_600
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertNotNil(result.awakeSplit.lowPct)
         XCTAssertNotNil(result.awakeSplit.mediumPct)
         XCTAssertNotNil(result.awakeSplit.highPct)
@@ -238,7 +246,7 @@ final class StressEngineV2Tests: XCTestCase {
     func testSleepSplitWithNoSleepWindowsIsEmpty() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
         let now = 1_700_049_600 + 3 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertNil(result.sleepSplit.lowPct)
         XCTAssertEqual(result.sleepSplit.windows, 0)
         XCTAssertNotNil(result.sleepSplit.reason)
@@ -248,8 +256,8 @@ final class StressEngineV2Tests: XCTestCase {
 
     func testLiveMinuteWithinFreshnessGate() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_049_600 + 3 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let now = 1_700_049_600 + 2 * 86_400 + 3_600
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         // The last minute should be within the 10-minute freshness gate.
         XCTAssertNotNil(result.live)
         XCTAssertEqual(result.live?.unix, result.latest?.unix)
@@ -257,8 +265,8 @@ final class StressEngineV2Tests: XCTestCase {
 
     func testLastMeasuredMayBeStale() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_049_600 + 3 * 86_400 + 20 * 60 // 20 minutes after last data
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let now = 1_700_049_600 + 2 * 86_400 + 3_600 + 20 * 60 // 20 minutes after last data
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         // Live should be nil (stale), but lastMeasured should still be available.
         XCTAssertNil(result.live)
         XCTAssertNotNil(result.lastMeasured)
@@ -268,8 +276,8 @@ final class StressEngineV2Tests: XCTestCase {
 
     func testDiagnosticsReportsCalibrationAndSources() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_049_600 + 3 * 86_400
-        let result = StressEngineV2.build(samples: samples, nowUnix: now)
+        let now = 1_700_049_600 + 2 * 86_400 + 3_600
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertTrue(result.diagnostics.baselineAdmission)
         XCTAssertTrue(result.diagnostics.rrCoverage)
         XCTAssertTrue(result.diagnostics.motionEligibility)
@@ -284,8 +292,8 @@ final class StressEngineV2Tests: XCTestCase {
     func testSameInputProducesSameResult() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
         let now = 1_700_049_600 + 3 * 86_400
-        let first = StressEngineV2.build(samples: samples, nowUnix: now)
-        let second = StressEngineV2.build(samples: samples, nowUnix: now)
+        let first = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        let second = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
         XCTAssertEqual(first.minutes, second.minutes)
         XCTAssertEqual(first.awakeSplit, second.awakeSplit)
         XCTAssertEqual(first.reference, second.reference)
@@ -295,31 +303,36 @@ final class StressEngineV2Tests: XCTestCase {
 
     func testLiveRRSourceNotDoubleCountedWithHistorical() {
         let historical = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
-        let now = 1_700_049_600 + 3 * 86_400
-        // Add a live Type-40 record overlapping the last historical minute.
-        let lastMinute = (now / 60) * 60
+        let now = 1_700_049_600 + 2 * 86_400 + 3_600
+        // Add live records overlapping the last historical minute.
+        let lastMinute = now - 60
         let liveRecord = LiveRRRecord.received(
-            LiveSample(unix: lastMinute, heartRate: 60, rrIntervalsMS: [1000, 1000]),
+            LiveSample(unix: lastMinute, heartRate: 60, rrIntervalsMS: [980, 1020, 980]),
             source: "WHOOP Type-40"
         )
+        let duplicate = LiveRRRecord.received(
+            LiveSample(unix: lastMinute, heartRate: 60, rrIntervalsMS: [980, 1020]),
+            source: "Bluetooth 2A37"
+        )
         let result = StressEngineV2.build(
-            samples: historical, liveRecords: [liveRecord], nowUnix: now
+            samples: historical, liveRecords: [liveRecord, duplicate], nowUnix: now, calendar: utc
         )
         XCTAssertNotNil(result.reference)
         // The overlapping minute should prefer the live source (Type-40).
         let liveMinute = result.minutes.first { $0.unix == lastMinute }
         XCTAssertNotNil(liveMinute)
         XCTAssertEqual(liveMinute?.source, .type40)
+        XCTAssertEqual(liveMinute?.rrBeats, 3)
     }
 
     // MARK: - HRV deviation produces expected stress index
 
     func testLowerHRVThanBaselineProducesPositiveStress() {
-        // Calibrate with RR=1000ms (lnRMSSD ~ ln(1000/sqrt(2)) ≈ 6.2)
-        // Then score with RR=500ms (lower HRV → higher stress).
+        // Calibrate with alternating 980/1020ms RR (RMSSD 40ms).
+        // Then score with alternating 995/1005ms RR (RMSSD 10ms).
         // Build 3 days at RR=1000 for calibration.
         let calibrationSamples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, rrMS: 1000, hr: 60)
-        // Add a scoring window at RR=500 (lower HRV → higher stress index).
+        // Add a scoring window with smaller beat-to-beat RR variation.
         var scoringSamples = calibrationSamples
         let scoringStart = 1_700_049_600 + 3 * 86_400
         for offset in 0..<300 {
@@ -327,7 +340,7 @@ final class StressEngineV2Tests: XCTestCase {
                 V18Sample(
                     header: makeHeader(unix: scoringStart + offset),
                     heartRate: 60,
-                    rrIntervalsMS: [500],
+                    rrIntervalsMS: [1000 + (offset.isMultiple(of: 2) ? -5 : 5)],
                     dynamicAccelG: 0.01,
                     gravityXG: nil, gravityYG: nil, gravityZG: nil,
                     stepCounter: nil, stepCadence: nil, activityClass: 0,
@@ -342,17 +355,18 @@ final class StressEngineV2Tests: XCTestCase {
             )
         }
         let now = scoringStart + 300
-        let result = StressEngineV2.build(samples: scoringSamples, nowUnix: now)
+        let result = StressEngineV2.build(samples: scoringSamples, nowUnix: now, calendar: utc)
         // The low-HRV minute should score above 0 (stress detected).
         let scoringMinute = result.minutes.first { $0.unix == scoringStart }
         XCTAssertNotNil(scoringMinute)
-        XCTAssertGreaterThan(scoringMinute!.index, 0)
+        XCTAssertEqual(scoringMinute?.method, .hrv)
+        XCTAssertGreaterThan(scoringMinute?.index ?? 0, 0)
     }
 
     // MARK: - Empty input
 
     func testEmptyInputReturnsEmptyResult() {
-        let result = StressEngineV2.build(samples: [], nowUnix: 1_700_049_600)
+        let result = StressEngineV2.build(samples: [], nowUnix: 1_700_049_600, calendar: utc)
         XCTAssertTrue(result.minutes.isEmpty)
         XCTAssertNotNil(result.reason)
         XCTAssertEqual(result.reason, "no retained sensor history")
