@@ -373,6 +373,9 @@ jobs:
             UDID=$(watch_device) || true
           fi
           if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available watchOS | grep -oE '[A-F0-9-]{36}' | head -1) || true
+          fi
+          if [ -z "$UDID" ]; then
             xcrun simctl list runtimes > watch-runtimes.log
             for log in watch-destinations.log watch-runtimes.log watch-runtime.log; do
               if [ -f "$log" ]; then
