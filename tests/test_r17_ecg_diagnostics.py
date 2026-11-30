@@ -119,6 +119,12 @@ class R17VariabilityTests(unittest.TestCase):
         self.assertAlmostEqual(cand.candidate_value, 20.0, places=6)
         self.assertTrue(cand.matches)
 
+    def test_partial_callback_window_abstains(self):
+        p = parse_r17(build_r17_inner(samples=[0, 10], variability=20))
+        result = variability_candidate(p)
+        self.assertIsNone(result.candidate_value)
+        self.assertFalse(result.matches)
+
     def test_candidate_mismatch_is_reported_not_forced(self):
         inner = build_r17_inner(samples=[0, 10] * 15, variability=999)
         cand = variability_candidate(parse_r17(inner))

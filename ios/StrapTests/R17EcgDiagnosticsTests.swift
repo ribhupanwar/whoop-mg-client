@@ -56,6 +56,15 @@ final class R17EcgDiagnosticsTests: XCTestCase {
         XCTAssertEqual(zero.status?.variabilityRaw, 0)
     }
 
+    func testIncompleteOrInvalidVariabilityWindowAbstains() throws {
+        let packet = try XCTUnwrap(MGEcgPacket.decodeVerifiedInner(inner(samples: [0, 10], variability: 20)))
+        XCTAssertNil(packet.variabilityCandidate().candidateValue)
+        XCTAssertFalse(packet.variabilityCandidate().matches)
+        XCTAssertNil(packet.variabilityCandidate(window: -1).candidateValue)
+        XCTAssertNil(packet.variabilityCandidate(window: 2, scale: .infinity).candidateValue)
+        XCTAssertTrue(packet.variabilityCandidate(window: 2).matches)
+    }
+
     func testFlatlineHasZeroSuccessiveDifference() throws {
         let packet = try XCTUnwrap(MGEcgPacket.decodeVerifiedInner(inner(samples: [Int16](repeating: 5, count: 30), variability: 0)))
         XCTAssertEqual(packet.rmsSuccessiveDifference ?? -1, 0.0, accuracy: 1e-9)
