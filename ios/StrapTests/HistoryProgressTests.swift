@@ -48,7 +48,7 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: false, sealedAndAcknowledged: true, newestInserted: 8000, previous: 7000, attempts: 0, now: now))
         XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 8000, previous: 8000, attempts: 0, now: now))
         XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: nil, previous: 7000, attempts: 0, now: now))
-        XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 8000, previous: 7000, attempts: 3, now: now))
+        XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 8000, previous: 7000, attempts: HistorySyncPolicy.maximumContinuationAttempts, now: now))
         XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 9900, previous: 7000, attempts: 0, now: now))
         XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 11_000, previous: 7000, attempts: 0, now: now))
     }
@@ -71,6 +71,14 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(gate.permitsHistory(on: first))
         XCTAssertNotEqual(gate.revision, originalRevision, "Old continuation work stays invalid after RTC recovery")
     }
+    func testContinuationBeyondOldThreePassLimitStillRequiresProgress() {
+        let now = Date(timeIntervalSince1970: 50_000)
+        XCTAssertTrue(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true,
+            newestInserted: 8_000, previous: 7_000, attempts: 3, now: now))
+        XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true,
+            newestInserted: 8_000, previous: 8_000, attempts: 3, now: now))
+    }
+
     func testContinuationRequiresASealedAndAcknowledgedPass() {
         let now = Date(timeIntervalSince1970: 50_000)
         XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: false,
@@ -80,13 +88,13 @@ final class HistoryProgressTests: XCTestCase {
     func testContinuationBudgetRemainsBoundedWhileDurableRowsAdvance() {
         let now = Date(timeIntervalSince1970: 50_000)
         var frontier: Int? = 1_000
-        for attempt in 0..<3 {
+        for attempt in 0..<HistorySyncPolicy.maximumContinuationAttempts {
             let committed = 2_000 + attempt * 1_000
             XCTAssertTrue(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: committed,
                 previous: frontier, attempts: attempt, now: now))
             frontier = committed
         }
-        XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 5_000,
-            previous: frontier, attempts: 3, now: now))
+        XCTAssertFalse(HistorySyncPolicy.shouldContinue(timedOut: true, sealedAndAcknowledged: true, newestInserted: 2_000 + HistorySyncPolicy.maximumContinuationAttempts * 1_000,
+            previous: frontier, attempts: HistorySyncPolicy.maximumContinuationAttempts, now: now))
     }
 }

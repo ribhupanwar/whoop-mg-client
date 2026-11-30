@@ -1157,22 +1157,65 @@ enum SleepDetect {
             let combinedSpan = combinedEnd - current.startUnix + 1
 
             let isNocturnal = isNocturnalPeriod(current) && isNocturnalPeriod(next)
+            let gapSamples = samples.filter { current.endUnix < $0.unix && $0.unix < next.startUnix }
 
-            // Preserve the ordinary 30-minute rule. A modestly longer
-            // overnight interruption can be joined only with substantially
-            // stronger observed evidence on both sides and during the gap.
-            let extendedLimit = 45 * 60
+            // Telemetry discontinuity protection: an unobserved gap > 15 minutes splits the night
+            if gap > 15 * 60 && gapSamples.isEmpty {
+                merged.append(current)
+                current = next
+                continue
+            }
+
+            // Exclude short morning lie-in doze from wake boundary
+            let nextStartHour = Calendar.current.component(
+                .hour, from: Date(timeIntervalSince1970: TimeInterval(next.startUnix))
+            )
+            if nextStartHour >= 6 && nextStartHour < 12 && current.durationS >= 3 * 3600
+                && Double(next.durationS) < 0.5 * Double(current.durationS) {
+                // Short morning doze / lie-in (< 0.5x main sleep): exclude from main night wake
+                merged.append(current)
+                current = next
+                continue
+            }
+
+            // Backward WASO merge (up to 120 min) and forward comparable merge (up to 60 min)
+            let isWasoGap = gap <= 120 * 60 && next.durationS >= 60 * 60
+                && Calendar.current.component(.hour, from: Date(timeIntervalSince1970: Double(current.endUnix))) < 6
+            let extendedLimit = isWasoGap ? 120 * 60 : 60 * 60
             guard isNocturnal, combinedSpan <= maxCombinedSleepS,
                   gap <= max(maxAwakeningGapS, extendedLimit) else {
                 merged.append(current)
                 current = next
                 continue
             }
-            let gapSamples = samples.filter { current.endUnix < $0.unix && $0.unix < next.startUnix }
             if gap > maxAwakeningGapS {
-                guard maxAwakeningGapS == 30 * 60,
-                      confirmedExtendedNocturnalResumption(current, next, gapSamples: gapSamples,
-                                                           samples: samples, quietAccelG: quietAccelG) else {
+                let confirmedExtended = confirmedExtendedNocturnalResumption(
+                    current, next, gapSamples: gapSamples, samples: samples, quietAccelG: quietAccelG
+                )
+                // Wear coverage alone cannot establish an in-bed awakening.
+                // Count distinct observed seconds and veto sustained active gaps.
+                let validGapSeconds = Set(gapSamples.lazy.filter {
+                    $0.wearing && (35...220).contains($0.heartRate)
+                        && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
+                }.map(\.unix)).count
+                let activeGapSeconds = Set(gapSamples.lazy.filter {
+                    $0.wearing && (35...220).contains($0.heartRate)
+                        && (($0.dynamicAccelG ?? 0) >= 0.12 || $0.sleepState == 0)
+                }.map(\.unix)).count
+                // The 30–60 minute case must preserve the strict resumption
+                // gate; quiet wear alone is not evidence of falling asleep again.
+                // Longer WASO candidates also need independent state-2 quiet
+                // evidence immediately after resumption.
+                let resumedQuietSeconds = Set(samples.lazy.filter {
+                    next.startUnix <= $0.unix && $0.unix < next.startUnix + 15 * 60
+                        && $0.wearing && (35...220).contains($0.heartRate)
+                        && $0.sleepState == 2
+                        && $0.dynamicAccelG.map { $0.isFinite && (0...0.015).contains($0) } == true
+                }.map(\.unix)).count
+                let validWaso = gap > 60 * 60 && isWasoGap
+                    && validGapSeconds * 5 >= gap * 3
+                    && activeGapSeconds < 5 * 60 && resumedQuietSeconds >= 10 * 60
+                guard maxAwakeningGapS == 30 * 60, (confirmedExtended || validWaso) else {
                     merged.append(current)
                     current = next
                     continue
@@ -1222,8 +1265,8 @@ enum SleepDetect {
         gapSamples: [V18Sample], samples: [V18Sample], quietAccelG: Double
     ) -> Bool {
         let gap = next.startUnix - previous.endUnix - 1
-        guard gap > 30 * 60, gap <= 45 * 60,
-              previous.durationS >= 60 * 60, next.durationS >= 60 * 60 else { return false }
+        guard gap > 30 * 60, gap <= 60 * 60,
+              previous.durationS >= 45 * 60, next.durationS >= 45 * 60 else { return false }
         let calendar = Calendar.current
         let wake = Date(timeIntervalSince1970: Double(previous.endUnix))
         let resume = Date(timeIntervalSince1970: Double(next.startUnix))

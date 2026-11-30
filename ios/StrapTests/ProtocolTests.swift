@@ -539,6 +539,28 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(sample?.heartRate, 94)
     }
 
+    func testNativeRespiratoryRateDecoding() {
+        var inner = bytes(realV18Hex)
+        // Default in realV18Hex is 241 (out of range 8...50), so nativeRespRateRPM is nil
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+
+        // Valid physiological respiratory rate: 14 rpm
+        inner[35] = 14
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 14)
+
+        // Boundary checks
+        inner[35] = 8
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 8)
+        inner[35] = 50
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 50)
+
+        // Out of bounds
+        inner[35] = 7
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        inner[35] = 51
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+    }
+
     func testHistoricalRecordSelectionPrefersValidHR() {
         let baseHeader = BandRecordHeader(version: 18, flags: 0, recordIndex: 100, unix: 1700000000, subsecQ15: 0)
         let sampleBradycardia = V18Sample(

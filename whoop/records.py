@@ -175,6 +175,8 @@ class V18Sample:
     # Signed optical pSNR (dB); -128 means unavailable, not low quality or sample rejection.
     psnr_b: int | None = None
     psnr_a: int | None = None
+    # Native respiratory rate in breaths per minute (inner[35]), where supported by band firmware.
+    native_resp_rate_rpm: int | None = None
 
     @property
     def unix(self) -> int:
@@ -300,6 +302,9 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         val = inner[offset]
         return val - 256 if val >= 128 else val
 
+    resp_raw = inner[35] if len(inner) > 35 else None
+    native_resp = resp_raw if resp_raw is not None and 8 <= resp_raw <= 50 else None
+
     return V18Sample(
         header=header,
         heart_rate=hr,
@@ -323,6 +328,7 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         signal_quality_log_variance=round(quality, 4) if quality is not None else None,
         psnr_b=signed_byte(100),
         psnr_a=signed_byte(101),
+        native_resp_rate_rpm=native_resp,
     )
 
 

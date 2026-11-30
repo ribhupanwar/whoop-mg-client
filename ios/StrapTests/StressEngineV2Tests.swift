@@ -332,7 +332,7 @@ final class StressEngineV2Tests: XCTestCase {
         // Then score with alternating 995/1005ms RR (RMSSD 10ms).
         // Build 3 days at RR=1000 for calibration.
         let calibrationSamples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, rrMS: 1000, hr: 60)
-        // Add a scoring window at RR=500 (lower HRV → higher stress index).
+        // Add a scoring window with smaller beat-to-beat RR variation.
         var scoringSamples = calibrationSamples
         let scoringStart = 1_700_049_600 + 3 * 86_400
         for offset in 0..<300 {

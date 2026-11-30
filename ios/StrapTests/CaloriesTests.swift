@@ -124,4 +124,44 @@ final class CaloriesTests: XCTestCase {
             weightKg: 0, heightCm: height, age: age, sex: .male
         ))
     }
+
+    func testKatchMcArdleBMR() {
+        let bmr = Calories.katchMcArdleBMR(weightKg: 70.0, bodyFatPct: 15.0)
+        // LBM = 70 * 0.85 = 59.5 kg -> 370 + 21.6 * 59.5 = 1655.2 kcal
+        XCTAssertEqual(bmr ?? 0, 1655.2, accuracy: 0.01)
+
+        XCTAssertNil(Calories.katchMcArdleBMR(weightKg: 20.0, bodyFatPct: 15.0))
+        XCTAssertNil(Calories.katchMcArdleBMR(weightKg: 70.0, bodyFatPct: 1.0))
+        XCTAssertNil(Calories.katchMcArdleBMR(weightKg: 70.0, bodyFatPct: 65.0))
+    }
+
+    func testEffectiveBMRWithAndWithoutBodyComposition() {
+        let withBF = Calories.effectiveBMRKcalPerDay(
+            weightKg: weight, heightCm: height, age: age, sex: .male, bodyFatPct: 15.0
+        )
+        XCTAssertEqual(withBF ?? 0, 1655.2, accuracy: 0.01)
+
+        let withoutBF = Calories.effectiveBMRKcalPerDay(
+            weightKg: weight, heightCm: height, age: age, sex: .male, bodyFatPct: nil
+        )
+        XCTAssertEqual(withoutBF ?? 0, 1648.75, accuracy: 0.01)
+    }
+
+    func testActivitySpecificCaloriesWeightliftingBlend() {
+        // High HR during weightlifting would overestimate purely aerobic Keytel calories.
+        // Blended MET (5.5) + Keytel (140 bpm) balances anaerobic exertion.
+        let pureKeytel = Calories.sessionActiveKcal(
+            meanHR: 140, steps: 500, minutes: 45, restingHR: resting, maxHR: maximum,
+            weightKg: weight, heightCm: height, age: age, sex: .male
+        ) ?? 0
+
+        let blendedWeightlifting = Calories.sessionActiveKcal(
+            meanHR: 140, steps: 500, minutes: 45, restingHR: resting, maxHR: maximum,
+            weightKg: weight, heightCm: height, age: age, sex: .male,
+            activity: "weightlifting"
+        ) ?? 0
+
+        XCTAssertGreaterThan(pureKeytel, blendedWeightlifting)
+        XCTAssertGreaterThan(blendedWeightlifting, 100.0)
+    }
 }

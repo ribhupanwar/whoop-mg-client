@@ -32,6 +32,24 @@ final class SleepSelectionAndStageEvidenceTests: XCTestCase {
         XCTAssertNil(day.restingHR)
     }
 
+    func testQualifiedLongMorningSleepCanReplaceShortOvernightFragment() throws {
+        let night = try session(hour: 2, hours: 1)
+        let candidate = try session(hour: 8, hours: 5)
+        let morning = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: candidate.startUnix, startUnix: candidate.startUnix, endUnix: candidate.endUnix,
+            staging: SleepStaging(segments: [
+                SleepStageSegment(startUnix: candidate.startUnix, endUnix: candidate.endUnix, stage: .light)
+            ], deepMinutes: 0, lightMinutes: 300, remMinutes: 0, wakeMinutes: 0,
+                epochs: 600, hrCoverage: 1, reason: nil),
+            heartRate: [], movementBouts: 0, isEdited: false,
+            bandSleepConfirmed: true, timezoneIdentifier: "GMT")
+        XCTAssertTrue(morning.isComplete)
+        XCTAssertEqual(DailyAnalysis.primaryNight([night, morning]), morning)
+        XCTAssertEqual(DailyAnalysis.primaryNight([morning, night]), morning)
+        XCTAssertEqual(DailyAnalysis.primaryNight([night, candidate]), night,
+                       "Incomplete staging must not displace the overnight fragment")
+    }
+
     private func row(_ unix: Int) -> V18Sample {
         V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
             recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),

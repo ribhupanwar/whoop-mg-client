@@ -96,7 +96,8 @@ struct CaptureSummary: Codable, Equatable {
         guard let lastEnd = overnight.map(\.endUnix).max() else { return nil }
         let calendar = Calendar.current
         let lastWake = Date(timeIntervalSince1970: Double(lastEnd - 1))
-        let sameDay = overnight.filter {
+        let sameDay = sessions.filter {
+            $0.endUnix > $0.startUnix &&
             calendar.isDate(Date(timeIntervalSince1970: Double($0.endUnix - 1)), inSameDayAs: lastWake)
         }
         return DailyAnalysis.primaryNight(sameDay)
@@ -261,10 +262,36 @@ enum DailyAnalysis {
     static func primaryNight(_ sessions: [SleepSession]) -> SleepSession? {
         let valid = sessions.filter { $0.endUnix > $0.startUnix }
         let overnight = valid.filter { $0.classification == .overnight }
-        return (overnight.isEmpty ? valid : overnight).max {
-            if $0.timeInBedHours != $1.timeInBedHours { return $0.timeInBedHours < $1.timeInBedHours }
-            return $0.startUnix > $1.startUnix
+        func longest(_ candidates: [SleepSession]) -> SleepSession? {
+            candidates.max {
+                if $0.timeInBedHours != $1.timeInBedHours { return $0.timeInBedHours < $1.timeInBedHours }
+                return $0.startUnix > $1.startUnix
+            }
         }
+        guard let night = longest(overnight) else { return longest(valid) }
+        // A short automatic overnight fragment must not hide a substantially
+        // longer, independently band-confirmed morning sleep on the same wake day.
+        // Ordinary afternoon naps, incomplete staging and manual edits retain
+        // their established priority. This is a conservative selection rule,
+        // not a claim that two distinct periods were continuously asleep.
+        guard !night.isEdited, night.timeInBedHours <= 2 else { return night }
+        let morning = valid.filter { candidate in
+            guard candidate.classification == .nap, !candidate.isEdited,
+                  candidate.bandSleepConfirmed == true, candidate.isComplete,
+                  candidate.classifiedAsleepHours >= 4,
+                  candidate.classifiedAsleepHours >= 2 * night.timeInBedHours,
+                  candidate.startUnix >= night.endUnix else { return false }
+            var calendar = Calendar.current
+            if let identifier = night.timezoneIdentifier, let zone = TimeZone(identifier: identifier) {
+                calendar.timeZone = zone
+            }
+            let start = Date(timeIntervalSince1970: Double(candidate.startUnix))
+            let end = Date(timeIntervalSince1970: Double(candidate.endUnix - 1))
+            let nightEnd = Date(timeIntervalSince1970: Double(night.endUnix - 1))
+            return calendar.component(.hour, from: start) < 12
+                && calendar.isDate(end, inSameDayAs: nightEnd)
+        }
+        return longest(morning) ?? night
     }
     /// Inclusive range in the chronologically sorted archive. Preserve all
     /// records at either boundary, including replayed seconds.
@@ -398,7 +425,7 @@ enum DailyAnalysis {
                 }
                 let context = DayContext(key: key, sex: sex, maxHR: maxHR,
                                          calendar: String(describing: calendar.identifier),
-                                         zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 1,
+                                         zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 2,
                                          excludedSleepIDs: related.map(\.lifecycleID).filter { excluded.contains($0) }.sorted())
                 return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: inputs, context: context)
             }
