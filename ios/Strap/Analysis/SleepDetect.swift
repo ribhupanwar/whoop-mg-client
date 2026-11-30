@@ -644,7 +644,7 @@ enum SleepDetect {
         let lead = evidence(at: first, seconds: onsetWindowS)
         guard lead.measured.count >= onsetWindowS * 9 / 10,
               lead.states["1", default: 0] + lead.states["2", default: 0] <= onsetWindowS / 5,
-              lead.moving >= onsetWindowS / 10 || lead.quiet < onsetWindowS * 3 / 4 else {
+              lead.moving >= onsetWindowS / 10 else {
             return .unchallenged
         }
         var rejected: [Int] = []
@@ -708,7 +708,11 @@ enum SleepDetect {
         }
         let lead = OnsetEvidence(observed.filter { $0.unix < onset })
         let after = OnsetEvidence(observed.filter { $0.unix >= onset })
+        // A drop from activity to sedentary rest can be immediate. The
+        // modest-drop route needs a mixed, already-inactive lead with
+        // intermittent wrist motion, as opposed to a sustained active block.
         return lead.measured.count >= onsetWindowS * 9 / 10
+            && lead.quiet >= onsetWindowS * 3 / 10
             && lead.moving >= onsetWindowS / 10
             && after.isSettled(seconds: onsetWindowS)
             && lead.hr >= after.hr + 4
