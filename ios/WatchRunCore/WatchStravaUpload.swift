@@ -136,7 +136,7 @@ final class WatchStravaUploadQueue {
         try? FileManager.default.removeItem(at: queueDir.appendingPathComponent(id + ".json"))
         var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
         accepted.removeValue(forKey: id)
-        try? files.write(accepted, to: acceptedURL)
+        try files.write(accepted, to: acceptedURL)
     }
 
     func enqueue(_ run: WatchRun) throws {
@@ -185,7 +185,9 @@ final class WatchStravaUploadQueue {
                 } else {
                     uploadId = try await upload(run: run, accessToken: activeCreds.accessToken)
                     accepted[id] = uploadId
-                    try? files.write(accepted, to: acceptedURL)
+                    // Do not proceed to confirmation until the accepted upload ID is durable.
+                    // A failed write must surface as a failure, never a silent retryable success.
+                    try files.write(accepted, to: acceptedURL)
                 }
                 guard try await confirmUpload(id: uploadId, accessToken: activeCreds.accessToken) else {
                     return .queued(pendingCount: pendingRuns().count)
@@ -230,9 +232,9 @@ final class WatchStravaUploadQueue {
     }
 
     private func confirmUpload(id: Int, accessToken: String) async throws -> Bool {
-        if id == -1 {
-            // 409 Duplicate: already accepted and processed on Strava
-            return true
+        guard id > 0 else {
+            // A conflict without a usable upload ID cannot prove processing completed.
+            throw URLError(.badServerResponse)
         }
         var request = URLRequest(url: URL(string: "https://www.strava.com/api/v3/uploads/\(id)")!)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
@@ -286,7 +288,7 @@ final class WatchStravaUploadQueue {
                let id = accepted.id {
                 return id
             }
-            return -1
+            throw NSError(domain: "STRAP.Strava", code: 409, userInfo: [NSLocalizedDescriptionKey: "Strava reports a duplicate without an upload ID; manual reconciliation required before retry"])
         }
         guard (200...299).contains(http.statusCode) else {
             throw URLError(.cannotLoadFromNetwork)
