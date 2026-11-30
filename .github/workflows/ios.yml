@@ -361,10 +361,13 @@ jobs:
             awk '/Ineligible destinations/ {exit} /platform:watchOS Simulator/ && /id:/ {print}' watch-destinations.log \
               | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p'
           }
-          UDID=$(watch_device)
+          UDID=$(watch_device) || true
           if [ -z "$UDID" ]; then
             xcodebuild -downloadPlatform watchOS 2>&1 | tee watch-runtime.log || true
-            UDID=$(watch_device)
+            UDID=$(watch_device) || true
+          fi
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available watchOS | grep -oE '[A-F0-9-]{36}' | head -1) || true
           fi
           if [ -z "$UDID" ]; then
             xcrun simctl list runtimes > watch-runtimes.log
@@ -375,9 +378,12 @@ jobs:
             done
             exit 1
           fi
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
           xcodebuild -project ios/Strap.xcodeproj -scheme StrapWatch \
             -destination "platform=watchOS Simulator,id=$UDID" \
             -resultBundlePath "$RUNNER_TEMP/WatchTestResults.xcresult" \
+            -parallel-testing-enabled NO \
             CODE_SIGNING_ALLOWED=NO test 2>&1 | tee watch-test.log
       - name: Report Watch build or test errors
         if: failure()
