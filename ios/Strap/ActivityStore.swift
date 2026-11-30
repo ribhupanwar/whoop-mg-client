@@ -131,6 +131,58 @@ struct WhoopWorkout: Codable, Equatable, Identifiable {
     }
 }
 
+/// A WHOOP sleep/stress export snapshot for local comparison. Not a proprietary
+/// format — just a Codable mirror of the fields we care about for accuracy diffs.
+struct WhoopComparisonSnapshot: Codable, Equatable {
+    let sleep: WhoopSleepSnapshot?
+    let stress: WhoopStressSnapshot?
+    let recovery: WhoopRecoverySnapshot?
+    let exportDate: Date
+    let userID: String
+
+    static func decode(_ data: Data) throws -> WhoopComparisonSnapshot {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(WhoopComparisonSnapshot.self, from: data)
+    }
+
+    func validate() -> Bool {
+        // Basic sanity: must have at least one component and a recent export date.
+        guard (sleep != nil || stress != nil || recovery != nil),
+              exportDate > Date().addingTimeInterval(-86400 * 30) else { return false }
+        return true
+    }
+}
+
+struct WhoopSleepSnapshot: Codable, Equatable {
+    let dateKey: String
+    let score: Int?
+    let hours: Double?
+    let stages: [WhoopSleepStage]?
+    let consistency: Double?
+}
+
+struct WhoopSleepStage: Codable, Equatable {
+    let stage: String // "wake", "light", "deep", "rem"
+    let minutes: Double
+    let startUnix: Int
+    let endUnix: Int
+}
+
+struct WhoopStressSnapshot: Codable, Equatable {
+    let dateKey: String
+    let dayStress: Double?
+    let maxStress: Double?
+    let stressEvents: Int?
+}
+
+struct WhoopRecoverySnapshot: Codable, Equatable {
+    let dateKey: String
+    let score: Int?
+    let hrv: Double?
+    let rhr: Double?
+}
+
 enum WhoopWorkoutImport {
     private struct Page: Decodable {
         let records: [Record]
