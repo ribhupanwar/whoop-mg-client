@@ -17,7 +17,7 @@ extract_type() {
     sed -n "/^$1 {/,/^}/p" "$2"
 }
 {
-    extract_type 'enum Sex: String, Codable, CaseIterable, Identifiable' ios/Strap/Models.swift
+    extract_type 'enum Sex: String, Codable, Equatable, CaseIterable, Identifiable' ios/Shared/ActivityKind.swift
     extract_type 'struct LiveSample: Codable, Equatable, Identifiable' ios/Strap/Band/BandLink.swift
     extract_type 'enum WristContactState: String, Equatable, Codable, CaseIterable' ios/Strap/Band/BandHardwareEventDecoder.swift
 } > "$scratch/SupportingTypes.swift"

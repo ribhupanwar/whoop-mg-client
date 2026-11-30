@@ -123,6 +123,24 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
         XCTAssertEqual(SleepDetect.detect(withoutFirmwareSleep).first?.startUnix, night.startUnix)
     }
 
+    func testFinalWakeBeforeLaggingFirmwareUpPreservesEarlierBathroomResumption() throws {
+        let (sleep, onset) = capture(startHour: 2, startMinute: 0, totalMinutes: 120)
+        let bathroom = onset + 90 * 60
+        let wake = onset + 120 * 60
+        let records = sleep.map { sample in
+            guard bathroom <= sample.unix, sample.unix < bathroom + 3 * 60 else { return sample }
+            return row(sample.unix, seconds: Int(sample.header.recordIndex), sleeping: false,
+                       sleepState: 2, heartRate: 79, dynamicAccelG: 0.05)
+        } + (0..<(13 * 60)).map { second in
+            row(wake + second, seconds: 900 + 120 * 60 + second, sleeping: false,
+                sleepState: second < 7 * 60 ? 2 : 3, heartRate: 81, dynamicAccelG: 0.05)
+        }
+        let nights = SleepDetect.detect(records)
+        XCTAssertEqual(nights.count, 1)
+        XCTAssertEqual(nights.first?.startUnix, onset)
+        XCTAssertEqual(nights.first?.endUnix, wake - 1)
+    }
+
     func testMotionlessLaptopUseBeforeSleepDoesNotSetOvernightOnset() throws {
         let (rows, _, start) = laptopThenSleep(totalMinutes: 130, sleepStateDelay: 14 * 60)
         let night = try XCTUnwrap(SleepDetect.detect(rows).first)
