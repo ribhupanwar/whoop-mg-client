@@ -376,8 +376,13 @@ final class SleepBathroomBreakMergingTests: XCTestCase {
         let gapSamples = (end1..<start2).map {
             makeV18Sample(unix: $0, hr: 65, accel: 0.04)
         }
+        // Provide corroborated quiet state-2 evidence for the first 15 minutes of the resumed period
+        let resumedSamples = (start2..<start2 + 15 * 60).map {
+            makeV18Sample(unix: $0, hr: 55, accel: 0.01, state: 2)
+        }
+        let allSamples = gapSamples + resumedSamples
 
-        let merged = SleepDetect.mergeNocturnalPeriods([p1, p2], samples: gapSamples)
+        let merged = SleepDetect.mergeNocturnalPeriods([p1, p2], samples: allSamples)
         XCTAssertEqual(merged.count, 1, "90-minute WASO with valid on-wrist coverage must merge")
         XCTAssertEqual(merged.first?.startUnix, start1)
         XCTAssertEqual(merged.first?.endUnix, end2)
