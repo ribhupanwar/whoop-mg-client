@@ -2,6 +2,7 @@ import Foundation
 
 /// Karvonen heart-rate-reserve zones. Pure Swift, unit-testable, no UI imports.
 /// Zone bpm = RHR + pct × (HRmax − RHR).
+/// HRR zones per WHOOP 5.0: Z1=40-60%, Z2=60-70%, Z3=70-80%, Z4=80-90%, Z5=90-100%
 struct HRZone: Equatable {
     let index: Int
     let name: String
@@ -14,7 +15,7 @@ struct HRZone: Equatable {
 
 enum Karvonen {
     static let bounds: [(Double, Double)] = [
-        (0.50, 0.60),
+        (0.40, 0.60),
         (0.60, 0.70),
         (0.70, 0.80),
         (0.80, 0.90),
@@ -23,7 +24,7 @@ enum Karvonen {
 
     static let uses = ["Recovery", "Easy aerobic", "Tempo", "Threshold", "VO2 max"]
 
-    /// Zone 0 is below 50% HR reserve. The configured maximum belongs to Z5;
+    /// Zone 0 is below 40% HR reserve. The configured maximum belongs to Z5;
     /// an above-maximum reading is not silently mislabeled as Zone 0.
     static func zoneIndex(heartRate: Double, zones: [HRZone]) -> Int? {
         guard heartRate.isFinite, heartRate > 0, let first = zones.first,

@@ -4,17 +4,20 @@ import XCTest
 final class KarvonenTests: XCTestCase {
 
     func testZoneMathReferenceExample() {
-        // RHR 60, max 190 → reserve 130 → Z2 lower = 60 + 0.6 × 130 = 138.
+        // RHR 60, max 190 → reserve 130 → Z1 lower = 60 + 0.40 × 130 = 112.
+        // Z2 lower = 60 + 0.60 × 130 = 138.
         let zones = Karvonen.zones(restingHR: 60, maxHR: 190)
         XCTAssertNotNil(zones)
         guard let zones = zones else { return }
 
         XCTAssertEqual(zones.count, 5)
+        XCTAssertEqual(zones[0].name, "Z1")
+        XCTAssertEqual(zones[0].lowerBPM, 112.0, accuracy: 0.0001)
+        XCTAssertEqual(zones[0].upperBPM, 138.0, accuracy: 0.0001)
         XCTAssertEqual(zones[1].name, "Z2")
         XCTAssertEqual(zones[1].lowerBPM, 138.0, accuracy: 0.0001)
         XCTAssertEqual(zones[1].upperBPM, 151.0, accuracy: 0.0001)
-        XCTAssertEqual(zones[0].lowerBPM, 125.0, accuracy: 0.0001)
-        XCTAssertEqual(zones[0].upperBPM, 138.0, accuracy: 0.0001)
+        XCTAssertEqual(zones[4].name, "Z5")
         XCTAssertEqual(zones[4].lowerBPM, 177.0, accuracy: 0.0001)
         XCTAssertEqual(zones[4].upperBPM, 190.0, accuracy: 0.0001)
     }
@@ -26,7 +29,7 @@ final class KarvonenTests: XCTestCase {
         for index in 0..<(zones.count - 1) {
             XCTAssertEqual(zones[index].upperBPM, zones[index + 1].lowerBPM, accuracy: 0.0001)
         }
-        XCTAssertEqual(zones.first?.lowerFraction, 0.50)
+        XCTAssertEqual(zones.first?.lowerFraction, 0.40)
         XCTAssertEqual(zones.last?.upperFraction, 1.00)
     }
 
@@ -46,9 +49,15 @@ final class KarvonenTests: XCTestCase {
     }
     func testZoneZeroAndMaximumHaveExplicitBoundaries() throws {
         let zones = try XCTUnwrap(Karvonen.zones(restingHR: 60, maxHR: 190))
+        // Below Z1 (40%) -> Zone 0
         XCTAssertEqual(Karvonen.zoneIndex(heartRate: 80, zones: zones), 0)
+        // Z1: 40-60% -> 112-138
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 112, zones: zones), 1)
         XCTAssertEqual(Karvonen.zoneIndex(heartRate: 125, zones: zones), 1)
+        // Z2: 60-70% -> 138-151
         XCTAssertEqual(Karvonen.zoneIndex(heartRate: 138, zones: zones), 2)
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 144, zones: zones), 2)
+        // Z5 upper bound
         XCTAssertEqual(Karvonen.zoneIndex(heartRate: 190, zones: zones), 5)
         XCTAssertNil(Karvonen.zoneIndex(heartRate: 200, zones: zones))
         XCTAssertNil(Karvonen.zoneIndex(heartRate: .nan, zones: zones))
@@ -60,15 +69,20 @@ final class KarvonenTests: XCTestCase {
         let rhr = 60.0
         let maxHR = 190.0
 
-        // HR 125 -> (125 - 60)/130 = 65/130 = 0.50
+        // HR 112 -> (112 - 60)/130 = 52/130 = 0.40 (Z1 lower bound)
+        let reserve40 = Karvonen.getReserveWithHeartRate(heartRate: 112.0, restingHeartRate: rhr, maximumHeartRate: maxHR)
+        XCTAssertNotNil(reserve40)
+        XCTAssertEqual(reserve40!, 0.40, accuracy: 0.0001)
+
+        // HR 125 -> (125 - 60)/130 = 65/130 = 0.50 (middle of Z1)
         let reserve50 = Karvonen.getReserveWithHeartRate(heartRate: 125.0, restingHeartRate: rhr, maximumHeartRate: maxHR)
         XCTAssertNotNil(reserve50)
         XCTAssertEqual(reserve50!, 0.50, accuracy: 0.0001)
 
-        // Inverse: reserve 0.50 -> 60 + 0.50 * 130 = 125 BPM
-        let hrCalculated = Karvonen.getHeartRateForReserve(reserve: 0.50, restingHeartRate: rhr, maximumHeartRate: maxHR)
+        // Inverse: reserve 0.40 -> 60 + 0.40 * 130 = 112 BPM
+        let hrCalculated = Karvonen.getHeartRateForReserve(reserve: 0.40, restingHeartRate: rhr, maximumHeartRate: maxHR)
         XCTAssertNotNil(hrCalculated)
-        XCTAssertEqual(hrCalculated!, 125.0, accuracy: 0.0001)
+        XCTAssertEqual(hrCalculated!, 112.0, accuracy: 0.0001)
 
         // Boundary clipping
         let belowRest = Karvonen.getReserveWithHeartRate(heartRate: 50.0, restingHeartRate: rhr, maximumHeartRate: maxHR)
