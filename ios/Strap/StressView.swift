@@ -11,9 +11,11 @@ struct StressMonitorPresentation {
     let method: StressEngineV2.StressMethod?
     let confidence: StressEngineV2.Confidence?
     let reason: String?
+    let isProvisionalLive: Bool
 
     init(v2: StressEngineV2.Result?, legacy: StressResult, legacySeries: [StressPoint],
-         now: Date, calendar: Calendar = .current) {
+         now: Date, calendar: Calendar = .current,
+         provisionalLive: StressEngineV2.StressMinute? = nil) {
         let stamp = Int(now.timeIntervalSince1970)
         let valid = (v2?.minutes ?? []).filter {
             $0.method != .unavailable && $0.confidence != .none
@@ -29,14 +31,24 @@ struct StressMonitorPresentation {
             else { return nil }
             return minute
         }
+        let live = provisionalLive.flatMap { point -> StressEngineV2.StressMinute? in
+            guard point.method != .unavailable, point.confidence == .low,
+                  point.index.isFinite, (0...3).contains(point.index),
+                  (0...90).contains(stamp - point.unix) else { return nil }
+            return point
+        }
+        let selectedLive = live.flatMap { point in
+            fresh.map { $0.unix > point.unix } == true ? nil : point
+        }
+        isProvisionalLive = selectedLive != nil
         // Use one engine for the entire awake presentation, not a V1 gauge
         // beside a V2 graph. A stale V2 estimate remains explicitly historical.
-        usesV2 = fresh != nil || !today.isEmpty
+        usesV2 = selectedLive != nil || fresh != nil || !today.isEmpty
         if usesV2 {
-            let point = fresh ?? today.last
+            let point = selectedLive ?? fresh ?? today.last
             series = today.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.unclampedScore) }
             index = point?.index
-            isRecent = fresh != nil
+            isRecent = selectedLive != nil || fresh != nil
             lastUnix = point?.unix
             method = point?.method
             confidence = point?.confidence
@@ -56,6 +68,7 @@ struct StressMonitorPresentation {
     var band: String {
         guard let index else { return "UNAVAILABLE" }
         if !isRecent { return "LAST ESTIMATE" }
+        if isProvisionalLive { return "LIVE ESTIMATE" }
         let medium = usesV2 ? StressEngineV2.lowBandMax : Recovery.stressElevatedSD
         let high = usesV2 ? StressEngineV2.mediumBandMax : Recovery.stressHighSD
         return index < medium ? "LOW" : (index < high ? "MEDIUM" : "HIGH")
@@ -63,6 +76,7 @@ struct StressMonitorPresentation {
 
     var status: String {
         guard index != nil else { return reason ?? "No qualifying stress estimate yet." }
+        if isProvisionalLive { return "Live RR · low confidence · motion unverified" }
         let source = usesV2 ? "V2 · \(confidence?.rawValue.capitalized ?? "Unknown") confidence" : "Legacy R-R fallback"
         let evidence = method.map { " · \($0.rawValue)" } ?? ""
         if let lastUnix {
@@ -81,7 +95,8 @@ struct StressView: View {
         TimelineView(.periodic(from: Date(), by: 30)) { context in
             let v2 = store.band.stressEngineV2
             let display = StressMonitorPresentation(v2: v2, legacy: store.band.stress,
-                legacySeries: store.band.summary?.stressSeries ?? [], now: context.date)
+                legacySeries: store.band.summary?.stressSeries ?? [], now: context.date,
+                provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
             Screen {
                 VStack(alignment: .leading, spacing: 0) {
                     gaugePanel(display)

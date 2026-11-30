@@ -180,7 +180,8 @@ enum StressEngineV2 {
         sleepWindows: [(start: Int, end: Int)] = [],
         workoutWindows: [(start: Int, end: Int)] = [],
         nowUnix: Int = Int(Date().timeIntervalSince1970),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        reuseCalibration: Bool = false
     ) -> Result {
         // 1. Deduplicate samples by second, preferring richer RR payloads.
         let ordered = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
@@ -208,13 +209,15 @@ enum StressEngineV2 {
         }
 
         // 4. Build or recover the personal quiet-awake reference (14-day calibration).
-        let calibration = loadCalibration()
-        let reference = buildReference(
+        let calibration = reuseCalibration ? loadCalibration() : nil
+        let freshReference = buildReference(
             from: evidence.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
             existing: calibration?.reference,
             nowUnix: nowUnix,
             calendar: calendar
         )
+
+        let reference = freshReference ?? calibration?.reference.flatMap { validReference($0, nowUnix: nowUnix) ? $0 : nil }
 
         // 5. Score each minute with the selected method.
         let scored = scoreMinutes(evidence, reference: reference, nowUnix: nowUnix)
@@ -264,8 +267,9 @@ enum StressEngineV2 {
         )
 
         // Persist calibration if we have a new reference.
-        if let reference, calibration?.reference == nil || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
-            persistCalibration(reference: reference, eligibleDays: reference.calibrationDays)
+        if reuseCalibration, let freshReference,
+           calibration?.reference == nil || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
+            persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays)
         }
 
         return Result(
@@ -281,6 +285,49 @@ enum StressEngineV2 {
             reason: reference == nil ? "needs at least \(Self.minCalibrationDays) days of qualified awake-quiet history" : nil,
             diagnostics: diagnostics
         )
+    }
+
+    /// Only reuse a real, recent personal calibration, never a default zero.
+    static func validReference(_ r: QuietAwakeReference, nowUnix: Int) -> Bool {
+        r.calibrationDays >= minCalibrationDays
+            && r.dateRangeStart <= r.dateRangeEnd && r.dateRangeEnd <= nowUnix
+            && Double(nowUnix) - Double(r.dateRangeEnd) <= Double(calibrationDays * 86_400)
+            && r.hrMean.isFinite && (40...130).contains(r.hrMean)
+            && r.hrMAD.isFinite && r.hrMAD >= 0
+            && r.lnRMSSDMedian.isFinite && r.lnRMSSDMAD.isFinite && r.lnRMSSDMAD >= 0
+    }
+
+    /// A provisional live HRV-based activation estimate, not a full V2
+    /// historical minute. Motion is unverified; never claim high confidence.
+    /// Do not bridge receipt gaps, combine transports, or score a known workout.
+    static func estimateLive(windows: LiveRRSourceWindows, reference: QuietAwakeReference,
+                             nowUnix: Int, onWrist: Bool, workoutActive: Bool) -> StressMinute? {
+        guard onWrist, !workoutActive, validReference(reference, nowUnix: nowUnix) else { return nil }
+        let bySource = windows.samplesBySource(at: nowUnix)
+        let coverage = windows.coverage(at: nowUnix).filter {
+            $0.observedSeconds >= 120 && $0.longestContiguousSeconds >= 60
+                && $0.beatDurationSeconds >= 90
+                && $0.beatDurationSeconds <= Double($0.spanSeconds) * 1.05
+                && (0...10).contains(nowUnix - $0.latestUnix)
+        }.sorted {
+            if $0.observedSeconds != $1.observedSeconds { return $0.observedSeconds > $1.observedSeconds }
+            return $0.source < $1.source
+        }
+        for item in coverage {
+            guard let source = StressSource(rawValue: item.source),
+                  let samples = bySource[item.source] else { continue }
+            let result = Hrv.fromLiveSamples(samples)
+            guard result.nnBeats >= 60, let ln = result.lnRMSSD, ln.isFinite else { continue }
+            let z = (reference.lnRMSSDMedian - ln) / max(reference.lnRMSSDMAD, 0.01)
+            guard z.isFinite else { continue }
+            return StressMinute(unix: item.latestUnix / scoringCadenceSeconds * scoringCadenceSeconds,
+                index: Stats.rounded(max(0, min(3, z)), 2),
+                unclampedScore: z, method: .hrv, confidence: .low, source: source,
+                rrBeats: result.nnBeats, hr: samples.last?.heartRate,
+                measuredDurationSeconds: 0, estimated: true,
+                provenance: "Live RR rolling window; motion unverified; low confidence")
+        }
+        return nil
     }
 
     // MARK: - Minute evidence construction

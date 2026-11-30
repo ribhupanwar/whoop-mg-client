@@ -53,6 +53,15 @@ struct LiveRRSourceWindows: Equatable {
         bySource[row.source] = rows
     }
 
+    /// Receipt-time samples stay source-separated and bounded to the live horizon.
+    func samplesBySource(at nowUnix: Int) -> [String: [LiveSample]] {
+        bySource.mapValues { rows in
+            rows.values.filter {
+                $0.unix <= nowUnix && $0.unix >= nowUnix - Self.horizonSeconds + 1
+            }.sorted { $0.unix < $1.unix }
+        }
+    }
+
     func coverage(at nowUnix: Int) -> [Coverage] {
         bySource.keys.sorted().compactMap { source in
             guard let rows = bySource[source] else { return nil }

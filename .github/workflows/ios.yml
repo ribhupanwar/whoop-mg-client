@@ -382,30 +382,7 @@ jobs:
             echo "::notice::No available watch simulator; checking installed runtimes and device types"
             if xcrun simctl list -j runtimes > watch-runtime-catalog.json 2> watch-simctl-error.log &&
                xcrun simctl list -j devicetypes > watch-device-types.json 2>> watch-simctl-error.log; then
-              python3 - <<'PY' > watch-simulator-candidate.txt
-          import json
-          import re
-
-          with open("watch-runtime-catalog.json") as f:
-              runtimes = json.load(f).get("runtimes", [])
-          with open("watch-device-types.json") as f:
-              device_types = json.load(f).get("devicetypes", [])
-
-          watch_runtimes = [
-              runtime for runtime in runtimes
-              if runtime.get("isAvailable")
-              and "watchOS" in runtime.get("identifier", "")
-          ]
-          watch_types = [
-              device_type for device_type in device_types
-              if "Apple Watch" in device_type.get("name", "")
-          ]
-          if watch_runtimes and watch_types:
-              version_key = lambda item: tuple(int(n) for n in re.findall(r"\d+", item.get("version", "0")))
-              runtime = max(watch_runtimes, key=version_key)
-              print(runtime["identifier"])
-              print(watch_types[0]["identifier"])
-          PY
+              python3 scripts/select_watch_simulator.py watch-runtime-catalog.json watch-device-types.json > watch-simulator-candidate.txt
               runtime_id=$(sed -n '1p' watch-simulator-candidate.txt)
               device_type=$(sed -n '2p' watch-simulator-candidate.txt)
               if [ -n "$runtime_id" ] && [ -n "$device_type" ]; then
