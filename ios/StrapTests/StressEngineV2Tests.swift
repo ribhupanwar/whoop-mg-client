@@ -464,4 +464,50 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(StressStore.replay(database: database, modelVersion: 1,
                                           from: minute.unix, through: minute.unix).count, 1)
     }
+
+    // MARK: - Production monitor source selection
+
+    func testMonitorSelectsV2AndExpiresWithoutRebuild() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = samples.last!.unix
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        let legacy = StressResult(index: 2.9, reason: nil, diagnostics: nil)
+        let legacyPoints = [StressPoint(unix: now, index: 2.9)]
+        let recent = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: legacyPoints,
+            now: Date(timeIntervalSince1970: Double(now)), calendar: utc)
+        XCTAssertTrue(recent.usesV2)
+        XCTAssertEqual(recent.index, result.live?.index)
+        XCTAssertTrue(recent.isRecent)
+        XCTAssertFalse(recent.series.isEmpty)
+        XCTAssertNotEqual(recent.series, legacyPoints)
+        let later = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: legacyPoints,
+            now: Date(timeIntervalSince1970: Double(now + StressEngineV2.freshnessSeconds + 60)), calendar: utc)
+        XCTAssertTrue(later.usesV2)
+        XCTAssertFalse(later.isRecent)
+        XCTAssertEqual(later.band, "LAST ESTIMATE")
+    }
+
+    func testMonitorFallsBackWhenV2HasNoEvidence() {
+        let now = 1_700_049_600
+        let result = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc)
+        let legacy = StressResult(index: 1.4, reason: nil, diagnostics: nil)
+        let points = [StressPoint(unix: now, index: 1.4)]
+        let monitor = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: points,
+            now: Date(timeIntervalSince1970: Double(now)), calendar: utc)
+        XCTAssertFalse(monitor.usesV2)
+        XCTAssertEqual(monitor.index, 1.4)
+        XCTAssertEqual(monitor.series, points)
+    }
+
+    func testMonitorDoesNotShowFutureV2AsCurrent() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = samples.last!.unix
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        let legacy = StressResult(index: nil, reason: "unavailable", diagnostics: nil)
+        let monitor = StressMonitorPresentation(v2: result, legacy: legacy, legacySeries: [],
+            now: Date(timeIntervalSince1970: Double(samples.first!.unix - 60)), calendar: utc)
+        XCTAssertFalse(monitor.usesV2)
+        XCTAssertNil(monitor.index)
+        XCTAssertFalse(monitor.isRecent)
+    }
 }
