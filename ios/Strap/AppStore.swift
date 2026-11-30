@@ -326,11 +326,19 @@ final class AppStore: ObservableObject {
             if boundariesPending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
                 if isOngoing {
+                    // Ongoing sleep stays in .detected (CONFIRMED_SLEEP); do not
+                    // advance to .provisionalWake (PENDING_WAKE) while the night
+                    // is still in progress. resume() is idempotent from .detected.
                     self.sleepLifecycle.resume(sessionID: sessionID)
                 } else {
                     self.sleepLifecycle.observeProvisionalWake(sessionID: sessionID)
                 }
             } else if !boundariesPending, self.sleepLifecycle.sessionID == sessionID {
+                // Only finalize when boundaries are settled. An ongoing night must
+                // remain in .detected/.provisionalWake until the user ends it or
+                // the band confirms a wake boundary, preventing premature
+                // finalization before all data has arrived.
+                guard !isOngoing else { return }
                 self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
                 self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
             }
@@ -771,12 +779,15 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
     /// Only a detector-confirmed session can start a pending sleep card.
     mutating func confirm(sessionID: String, startUnix: Int) {
         guard !sessionID.isEmpty, startUnix > 0 else { return }
-        guard phase == .idle || phase == .completed else { return }
+        guard phase == .idle || phase == .completed || phase == .provisionalWake else { return }
         // A replayed or re-analyzed finalized session must not bring back the
         // Sleep Detected card or overwrite the last acknowledged journal.
-        if phase == .completed {
-            guard self.sessionID != sessionID,
-                  let previousEnd = endedAtUnix,
+        if phase == .completed || phase == .provisionalWake {
+            // A provisional wake has not set endedAtUnix yet.
+            let observedEnd = self.sessionID?.split(separator: "-").last.flatMap { Int($0) }
+            let previousEnd = endedAtUnix ?? (phase == .provisionalWake ? observedEnd : nil)
+            guard self.sessionID != sessionID, let previousEnd,
+                  let previousStart = confirmedStartUnix, previousEnd > previousStart,
                   startUnix >= previousEnd else { return }
         }
         self.sessionID = sessionID
@@ -836,7 +847,7 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
     }
 
     mutating func resume(sessionID: String) {
-        guard phase == .provisionalWake, self.sessionID == sessionID else { return }
+        guard (phase == .provisionalWake || phase == .detected), self.sessionID == sessionID else { return }
         phase = .detected
     }
 
