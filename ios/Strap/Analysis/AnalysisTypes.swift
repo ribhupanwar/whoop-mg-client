@@ -216,6 +216,9 @@ struct SleepAnalysis: Codable, Equatable {
     let consistencyNights: Int
     let stress: StressSplit
     let performancePct: Double?
+    /// Nocturnal (in-bed) stress split from Stress Engine V2, computed alongside
+    /// the protected sleep stress path. Nil when V2 has not produced a result.
+    var nocturnalStressV2: StressEngineV2.StressSplitV2? = nil
     var sleepNeedBreakdown: SleepNeedBreakdown? = nil
 }
 

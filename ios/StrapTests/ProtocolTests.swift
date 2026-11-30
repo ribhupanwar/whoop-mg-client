@@ -303,6 +303,41 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(V18Decoder.decode(inner)?.rrIntervalsMS, [820])
     }
 
+    /// Gen5 carries the same V18 per-second biometric record, so its R-R words
+    /// are milliseconds in the 200..3000 range. Pin that unit contract through a
+    /// Gen5 frame round-trip: a value that would be a different unit (e.g.
+    /// seconds or a raw ADC count) must not survive as a plausible interval.
+    func testGen5RRIntervalsAreMilliseconds() {
+        // 1000 ms is a plausible beat; 0x03E8 little-endian.
+        var inner = bytes(realV18Hex)
+        inner[15] = 1
+        inner[16] = 0xE8
+        inner[17] = 0x03
+        let frame = Gen5Frame.build(inner)
+        let parsed = Gen5Frame.parse(frame)
+        XCTAssertEqual(parsed?[16], 0xE8)
+        XCTAssertEqual(parsed?[17], 0x03)
+        let decoded = V18Decoder.decode(parsed ?? [])
+        XCTAssertEqual(decoded?.rrIntervalsMS, [1000],
+                       "Gen5 R-R word 0x03E8 must decode as 1000 ms, not a raw count")
+
+        // A sub-200 value is not a valid beat interval in any unit and is dropped.
+        var tooSmall = bytes(realV18Hex)
+        tooSmall[15] = 1
+        tooSmall[16] = 0x0A
+        tooSmall[17] = 0x00  // 10
+        XCTAssertEqual(V18Decoder.decode(tooSmall)?.rrIntervalsMS, [],
+                       "10 is below the 200 ms floor and must not be treated as 10 s")
+
+        // A value above 3000 ms is likewise out of the plausible beat range.
+        var tooLarge = bytes(realV18Hex)
+        tooLarge[15] = 1
+        tooLarge[16] = 0xC0
+        tooLarge[17] = 0x0F  // 4032
+        XCTAssertEqual(V18Decoder.decode(tooLarge)?.rrIntervalsMS, [],
+                       "4032 exceeds the 3000 ms ceiling and must be dropped")
+    }
+
     func testV18OpticalPSNRDecodesSignedValuesWithoutQualityAssumptions() {
         var inner = bytes(realV18Hex)
         inner[100] = 0x80 // -128 is the unavailable sentinel.
@@ -502,6 +537,28 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(sample?.psnrA, -128)
         XCTAssertEqual(sample?.rrIntervalsMS, [800])
         XCTAssertEqual(sample?.heartRate, 94)
+    }
+
+    func testNativeRespiratoryRateDecoding() {
+        var inner = bytes(realV18Hex)
+        // Default in realV18Hex is 241 (out of range 8...50), so nativeRespRateRPM is nil
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+
+        // Valid physiological respiratory rate: 14 rpm
+        inner[35] = 14
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 14)
+
+        // Boundary checks
+        inner[35] = 8
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 8)
+        inner[35] = 50
+        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 50)
+
+        // Out of bounds
+        inner[35] = 7
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        inner[35] = 51
+        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
     }
 
     func testHistoricalRecordSelectionPrefersValidHR() {

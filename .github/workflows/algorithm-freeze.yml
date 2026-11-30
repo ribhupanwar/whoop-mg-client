@@ -59,8 +59,42 @@ jobs:
               raise SystemExit("Policy migration contains non-policy changes")
           subprocess.run(["python3", "scripts/check_algorithm_freeze.py"], check=True)
           PYTHON
+      - name: Verify owner-authorized schema-2 policy migration
+        if: github.event.pull_request.number == 374 && github.event.pull_request.author_association == 'OWNER' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          base = os.environ["BASE_SHA"]
+          path = "docs/algorithm-freeze.json"
+          previous = json.loads(git("show", f"{base}:{path}"))
+          proposed = json.loads(git("show", f"HEAD:{path}"))
+          assert previous["schema"] == 1 and proposed["schema"] == 2
+          assert proposed["behavioral_regression_validation"] is True
+          assert proposed["source_hash_enforcement"] is False
+          tests = set(proposed["protected_regression_tests"])
+          old_tests = {p for p in previous["protected_blobs"] if p.startswith(("ios/StrapTests/", "tests/"))}
+          assert old_tests <= tests, "Must retain every previously pinned regression test"
+          assert set(previous["shared_review_paths"]) <= set(proposed["shared_review_paths"])
+          allowed = {path, "AGENTS.md", "docs/ALGORITHM_FREEZE.md",
+                     "scripts/check_algorithm_freeze.py", ".github/workflows/algorithm-freeze.yml",
+                     "RECONCILIATION_ANALYSIS.md"}
+          assert set(git("diff", "--name-only", base, "HEAD").splitlines()) <= allowed, "Migration must be policy-only"
+          for name, sha in previous["protected_blobs"].items():
+              assert git("rev-parse", f"HEAD:{name}") == sha, f"Migration modifies protected blob: {name}"
+          for name in tests:
+              git("cat-file", "-e", f"HEAD:{name}")
+          subprocess.run(["python3", "scripts/check_algorithm_freeze.py"], check=True)
+          PYTHON
       - name: Check protected source and regression tests
-        if: github.event.pull_request.number != 355 || github.event.pull_request.author_association != 'OWNER'
+        if: (github.event.pull_request.number != 355 || github.event.pull_request.author_association != 'OWNER') && (github.event.pull_request.number != 374 || github.event.pull_request.author_association != 'OWNER' || github.event.pull_request.head.repo.full_name != github.repository)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |

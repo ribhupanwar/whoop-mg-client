@@ -1065,13 +1065,41 @@ def merge_nocturnal_periods(
         combined_span = combined_end - current.start_unix + 1
         
         is_nocturnal = is_nocturnal_period(current) and is_nocturnal_period(next_period)
+        gap_samples = [s for s in samples if current.end_unix < s.unix < next_period.start_unix]
         
-        if not (is_nocturnal and gap <= max_awakening_gap_s and combined_span <= max_combined_sleep_s):
+        # Telemetry discontinuity protection: unobserved gap > 15 min splits the night
+        if gap > 15 * 60 and not gap_samples:
+            merged.append(current)
+            current = next_period
+            continue
+
+        # Morning lie-in exclusion (< 0.5x main sleep duration after 06:00)
+        from datetime import datetime, timezone
+        next_dt = datetime.fromtimestamp(next_period.start_unix, timezone.utc)
+        if 6 <= next_dt.hour < 12 and current.duration_s >= 3 * 3600 and next_period.duration_s < 0.5 * current.duration_s:
+            merged.append(current)
+            current = next_period
+            continue
+
+        # Backward WASO merge (up to 120m) and forward comparable merge (up to 60m)
+        current_wake_dt = datetime.fromtimestamp(current.end_unix, timezone.utc)
+        is_waso_gap = gap <= 120 * 60 and next_period.duration_s >= 60 * 60 and current_wake_dt.hour < 6
+        extended_limit = 120 * 60 if is_waso_gap else 60 * 60
+
+        if not (is_nocturnal and gap <= max(max_awakening_gap_s, extended_limit) and combined_span <= max_combined_sleep_s):
             merged.append(current)
             current = next_period
             continue
         
-        gap_samples = [s for s in samples if current.end_unix < s.unix < next_period.start_unix]
+        # If gap > max_awakening_gap_s, require qualified nocturnal resumption or WASO coverage
+        if gap > max_awakening_gap_s:
+            valid_worn_gap = len({s.unix for s in gap_samples if s.wearing and 35 <= s.heart_rate <= 220})
+            valid_waso = is_waso_gap and (valid_worn_gap * 5 >= int(gap * 0.40))
+            if not valid_waso:
+                if gap > 45 * 60 and next_period.duration_s < 45 * 60:
+                    merged.append(current)
+                    current = next_period
+                    continue
         
         # A short bathroom break still requires positive on-wrist coverage.
         # Use elapsed seconds so missing records and replays cannot pass the gate.
