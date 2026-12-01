@@ -1383,6 +1383,7 @@ final class BandLink: NSObject, ObservableObject {
         let sleepAnalysis = lastSleepAnalysis
         let sync = lastHistorySyncAt
         let revision = Bundle.main.object(forInfoDictionaryKey: "StrapBuildRevision") as? String
+        let opticalEvidence = nativeDeepTelemetry.respiratoryEvidence
         let archived = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[V18Sample], Error>) in
             archiveWriter.samples(from: session.startUnix, through: session.endUnix - 1) {
                 continuation.resume(with: $0)
@@ -1402,6 +1403,7 @@ final class BandLink: NSObject, ObservableObject {
                 decisionSink: { stageEvidence = $0 })
             let assessmentBreakdown = RecoveryDiagnostics.Breakdown(assessment: assessment)
             let legacyBreakdown = RecoveryDiagnostics.Breakdown(assessment: legacy)
+            let hrvEvidence = RecoveryDiagnostics.hrvWindowEvidence(samples: samples, session: session)
             let report = RecoveryDiagnostics.Report(
                 buildRevision: revision, timezone: calendar.timeZone.identifier,
                 lastCompletedHistorySync: sync, assessment: assessment,
@@ -1418,7 +1420,7 @@ final class BandLink: NSObject, ObservableObject {
                 recomputedRHR: Hrv.restingHeartRate(samples, windowS: 300),
                 shadowHrvCandidates: Hrv.shadowCandidateSummaries(samples: samples, deepEpochs: deep,
                     sleepBounds: session.isComplete ? session.startUnix..<session.endUnix : nil),
-                hrvWindowEvidence: RecoveryDiagnostics.hrvWindowEvidence(samples: samples, session: session),
+                hrvWindowEvidence: hrvEvidence,
                 sleepAnalysis: sleepAnalysis,
                 upcomingSleepPlan: upcomingSleepPlan,
                 respiratoryRate: assessment.day?.respiratoryRate,
@@ -1432,7 +1434,9 @@ final class BandLink: NSObject, ObservableObject {
                 oxygenCandidateSummary: Recovery.spo2Summary(samples),
                 stageDecisionEvidence: stageEvidence,
                 shadowSpectralRespiration: OpenStrapAdoptionResearch.respiratoryReport(
-                    samples: samples, startUnix: session.startUnix, endUnix: session.endUnix))
+                    samples: samples, startUnix: session.startUnix, endUnix: session.endUnix),
+                vitalAccuracyV3: VitalAccuracyV3.evaluate(samples: samples, session: session,
+                    optical: opticalEvidence, hrvWindows: hrvEvidence))
             return try RecoveryDiagnostics.write(report, to: directory)
         }.value
     }

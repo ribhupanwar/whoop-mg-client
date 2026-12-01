@@ -182,10 +182,15 @@ struct V26RespiratoryEvidence: Equatable {
         let breathsPerMinute: Double
         let intensityConcentration: Double
         let amplitudeConcentration: Double
+        var morphology: V26PulseMorphologySummary? = nil
     }
     private var last: Gen5V26Record?
     private var intensity: [Double] = []
     private var amplitude: [Double] = []
+    private var burstWaveform: [Double] = []
+    private(set) var observedSeconds: Set<UInt32> = []
+    private(set) var usableSeconds: Set<UInt32> = []
+    private(set) var coverageTruncated = false
     private(set) var candidate: Candidate?
     private(set) var lastAccepted: Candidate?
     private(set) var acceptedBursts: [Candidate] = []
@@ -194,10 +199,13 @@ struct V26RespiratoryEvidence: Equatable {
         last = nil
         intensity.removeAll()
         amplitude.removeAll()
+        burstWaveform.removeAll()
         candidate = nil
     }
 
     mutating func ingest(_ record: Gen5V26Record) {
+        if observedSeconds.count < 86400 { observedSeconds.insert(record.header.unix) }
+        else if !observedSeconds.contains(record.header.unix) { coverageTruncated = true }
         if let last, record.header.unix <= last.header.unix { return }
         let reconstruction = record.reconstruction
         guard record.header.ppgSampleRateHz == 25, reconstruction.codes.count == 25,
@@ -225,16 +233,20 @@ struct V26RespiratoryEvidence: Equatable {
             variance += delta * delta
         }
         guard variance > 0 else { reset(); return }
+        if usableSeconds.count < 86400 { usableSeconds.insert(record.header.unix) }
+        else if !usableSeconds.contains(record.header.unix) { coverageTruncated = true }
         intensity.append(mean)
         amplitude.append(sqrt(variance / Double(codes.count)))
+        burstWaveform.append(contentsOf: codes)
         guard intensity.count == 40 else { return }
-        defer { intensity.removeAll(); amplitude.removeAll() }
+        defer { intensity.removeAll(); amplitude.removeAll(); burstWaveform.removeAll() }
         guard let a = Self.peak(intensity), let b = Self.peak(amplitude),
               a.bin == b.bin else { candidate = nil; return }
         candidate = Candidate(endUnix: record.header.unix,
                               breathsPerMinute: Double(a.bin) * 60.0 / 40.0,
                               intensityConcentration: a.concentration,
-                              amplitudeConcentration: b.concentration)
+                              amplitudeConcentration: b.concentration,
+                              morphology: V26PulseMorphologySummary.measure(burstWaveform))
         lastAccepted = candidate
         if let candidate, acceptedBursts.last.map({ candidate.endUnix > $0.endUnix }) ?? true {
             acceptedBursts.append(candidate)
@@ -278,5 +290,45 @@ struct V26RespiratoryEvidence: Equatable {
         let concentration = (power[bin - 1] + power[bin] + power[bin + 1]) / total
         guard concentration >= 0.65 else { return nil }
         return (bin, concentration)
+    }
+}
+
+/// Exploratory pulse shape from an uninterrupted 25 Hz optical burst. ADC
+/// units are relative; pulse polarity and timing are not clinically calibrated.
+struct V26PulseMorphologySummary: Codable, Equatable {
+    let pulseCount: Int
+    let medianAmplitudeADC: Double
+    let medianRiseSlopeADCPerSecond: Double
+    let medianHalfWidthSeconds: Double
+
+    static func measure(_ waveform: [Double]) -> Self? {
+        guard waveform.count == 1000, waveform.allSatisfy({ $0.isFinite }) else { return nil }
+        let centered = waveform.map { $0 - Stats.mean(waveform) }
+        let scale = Stats.populationStdev(centered)
+        guard scale > 0 else { return nil }
+        let peaks = Respiration.findPeaks(centered, minDistance: 8).filter { centered[$0] >= 0.4 * scale }
+        guard peaks.count >= 16 else { return nil }
+        let gaps = zip(peaks.dropFirst(), peaks).map { $0.0 - $0.1 }
+        guard gaps.allSatisfy({ (8...50).contains($0) }),
+              Double(gaps.filter { abs(Double($0) - Stats.median(gaps.map(Double.init))) <= 0.25 * Stats.median(gaps.map(Double.init)) }.count) >= 0.8 * Double(gaps.count)
+        else { return nil }
+        var amplitude: [Double] = [], slope: [Double] = [], width: [Double] = []
+        for i in 1..<(peaks.count - 1) {
+            let p = peaks[i], left = peaks[i - 1], right = peaks[i + 1]
+            guard let trough = (left..<p).min(by: { centered[$0] < centered[$1] }), trough < p else { continue }
+            let a = centered[p] - centered[trough]
+            guard a > scale * 0.5 else { continue }
+            let half = centered[trough] + a / 2
+            var lo = p, hi = p
+            while lo > trough && centered[lo - 1] >= half { lo -= 1 }
+            while hi < right - 1 && centered[hi + 1] >= half { hi += 1 }
+            guard lo > trough, hi < right - 1 else { continue }
+            amplitude.append(a)
+            slope.append(a * 25 / Double(p - trough))
+            width.append(Double(hi - lo + 1) / 25)
+        }
+        guard amplitude.count >= 12 else { return nil }
+        return Self(pulseCount: amplitude.count, medianAmplitudeADC: Stats.median(amplitude),
+                    medianRiseSlopeADCPerSecond: Stats.median(slope), medianHalfWidthSeconds: Stats.median(width))
     }
 }
