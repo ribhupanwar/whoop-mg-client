@@ -131,9 +131,12 @@ enum Hrv {
     /// Choose one RR payload per timestamp after history/live retransmission.
     /// An extra invalid/padding word must not outrank a shorter, valid payload.
     /// Ties retain the first observation for deterministic replay behavior.
-    static func preferRetransmittedRR(_ candidate: [Int], over existing: [Int]) -> Bool {
+    static func preferRetransmittedRR(
+        _ candidate: [Int], over existing: [Int],
+        rrRange: ClosedRange<Int> = V18Decoder.minRRMS...V18Decoder.maxRRMS
+    ) -> Bool {
         func validCount(_ rr: [Int]) -> Int {
-            rr.filter { (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0) }.count
+            rr.filter { rrRange.contains($0) && (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0) }.count
         }
         let candidateValid = validCount(candidate)
         let existingValid = validCount(existing)
@@ -154,11 +157,11 @@ enum Hrv {
 
     static func fromSamples(_ samples: [V18Sample], rrRange: ClosedRange<Int>) -> HrvResult {
         // Offload may replay a second after reconnect. Count its R-R beats once.
-        // Prefer the copy with more beat intervals rather than duplicating data.
+        // Rank each copy against the same RR gate used by the calculation.
         var uniqueBySecond: [Int: V18Sample] = [:]
         for sample in samples {
             if let previous = uniqueBySecond[sample.unix],
-               !preferRetransmittedRR(sample.rrIntervalsMS, over: previous.rrIntervalsMS) {
+               !preferRetransmittedRR(sample.rrIntervalsMS, over: previous.rrIntervalsMS, rrRange: rrRange) {
                 continue
             }
             uniqueBySecond[sample.unix] = sample
