@@ -30,6 +30,17 @@ extension NativeECGStatus {
     var presence: Bool { (stateBits & 0x08) != 0 }
     /// Reading complete.
     var isTerminal: Bool { progressRaw == 100 || classifierState == 2 }
+    /// Progress completion is not itself proof of a valid rhythm verdict.
+    /// Keep this separate from isTerminal so future session controllers cannot
+    /// accidentally treat a progress-only packet as a diagnostic result.
+    var hasCompletedProgress: Bool { progressRaw == 100 }
+    /// Conservative classification gate: terminal classifier state, a
+    /// nonzero/non-sentinel result code, and no explicit unreadable flags.
+    /// Result-code semantics remain firmware-dependent; research-only.
+    var hasCandidateRhythmVerdict: Bool {
+        classifierState == 2 && classifierCode != 0 && classifierCode != 0xFF
+            && flagsRaw == 0 && progressRaw != 255
+    }
     /// Reading invalid or aborted.
     var isInvalid: Bool { progressRaw == 255 }
 
