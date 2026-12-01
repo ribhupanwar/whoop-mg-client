@@ -208,6 +208,7 @@ final class BandLink: NSObject, ObservableObject {
     private var pendingLiveRRRecords: [LiveRRRecord] = []
     private var liveRRSourceWindows = LiveRRSourceWindows()
     @Published private(set) var liveStressEstimate: StressEngineV2.StressMinute?
+    @Published private(set) var liveStressV3Estimate: StressEngineV3.Point?
     private var lastLiveStressAttemptUnix: Int?
     private var liveRRFlushWork: DispatchWorkItem?
     private var liveRRMigrationComplete = false
@@ -1049,6 +1050,11 @@ final class BandLink: NSObject, ObservableObject {
             )
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
+            // V3 research uses the retained, corrected sleep sessions, not preliminary capture windows.
+            fresh.stressEngineV3 = StressEngineV3.build(samples: samples, sleep: sleepWindows,
+                workouts: fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) },
+                nowUnix: Int(Date().timeIntervalSince1970), calendar: calendar)
+            guard !cancellation.isCancelled else { return }
             // Stress Engine V2 result is computed in CaptureAnalysis.make()
             // and persisted on fresh.stressEngineV2; no duplicate build here.
             // Durable stress persistence: store the freshly scored minutes so the
@@ -1778,6 +1784,7 @@ final class BandLink: NSObject, ObservableObject {
         } else {
             liveRRSourceWindows = LiveRRSourceWindows()
             liveStressEstimate = nil
+            liveStressV3Estimate = nil
         }
         if liveRRFlushWork == nil {
             let work = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
@@ -1793,12 +1800,17 @@ final class BandLink: NSObject, ObservableObject {
         persistLiveRRArchive()
     }
     private func refreshLiveStressIfNeeded(unix: Int) {
-        guard liveStressConnected,
-              let reference = summary?.stressEngineV2?.reference else { return }
+        guard liveStressConnected else { return }
         if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
         lastLiveStressAttemptUnix = unix
-        liveStressEstimate = StressEngineV2.estimateLive(windows: liveRRSourceWindows,
-            reference: reference, nowUnix: unix, onWrist: true, workoutActive: false)
+        liveStressEstimate = summary?.stressEngineV2?.reference.flatMap {
+            StressEngineV2.estimateLive(windows: liveRRSourceWindows,
+                reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)
+        }
+        liveStressV3Estimate = summary?.stressEngineV3?.reference.flatMap {
+            StressEngineV3.live(windows: liveRRSourceWindows, reference: $0,
+                nowUnix: unix, onWrist: true, workoutActive: false)
+        }
     }
 
     var liveStressConnected: Bool {
@@ -2054,6 +2066,12 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func reconcileWorkoutStepStream(sessionID: UUID?, recording: Bool) {
+        if workoutStepRecordingRequested != recording {
+            liveRRSourceWindows = LiveRRSourceWindows()
+            lastLiveStressAttemptUnix = nil
+            liveStressEstimate = nil
+            liveStressV3Estimate = nil
+        }
         workoutStepRecordingRequested = recording
         if liveWorkoutStepSession != sessionID {
             liveWorkoutStepSession = sessionID
@@ -2083,6 +2101,7 @@ final class BandLink: NSObject, ObservableObject {
         liveRRSourceWindows = LiveRRSourceWindows()
         lastLiveStressAttemptUnix = nil
         liveStressEstimate = nil
+        liveStressV3Estimate = nil
         liveIMUTelemetry = nil
         workoutIMURequested = false
         workoutIMULastSent = nil
@@ -3266,6 +3285,7 @@ final class BandLink: NSObject, ObservableObject {
             liveRRSourceWindows = LiveRRSourceWindows()
             lastLiveStressAttemptUnix = nil
             liveStressEstimate = nil
+            liveStressV3Estimate = nil
             refreshNativeSensorSnapshot()
             reconcileWorkoutStepStream(sessionID: liveWorkoutStepSession, recording: workoutStepRecordingRequested)
         }

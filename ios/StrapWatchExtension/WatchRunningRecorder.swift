@@ -5,7 +5,6 @@ import CoreLocation
 
 // MARK: - Watch Running Types
 
-
 enum WatchRunningPage: Int, CaseIterable, Hashable {
     case pace = 0
     case heartRate = 1
@@ -38,6 +37,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
     private var lastFix: CLLocation?
+    private var routeBuilder: HKWorkoutRouteBuilder?
     private var nextSplitMeters: Double = 1000
     private var lastSplitElapsed: Int = 0
     private var heartRateSamples: [Int] = []
@@ -51,21 +51,33 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     
     // For crash-state restoration
     private var crashStateTimer: Timer?
+    private let defaults: UserDefaults
+    private let hardwareEnabled: Bool
+    private var startupTask: Task<Void, Never>?
+    private var startupGeneration = 0
+    // Test hook exercises delayed HealthKit startup without using a real HealthKit session.
+    var startupGateForTesting: (() async throws -> Void)?
     
-    override init() {
+    init(testDefaults: UserDefaults? = nil) {
+        let defaults = testDefaults ?? .standard
+        self.defaults = defaults
+        self.hardwareEnabled = testDefaults == nil
         super.init()
+        
+        guard hardwareEnabled else { return }
+        
         locationManager.delegate = self
         locationManager.activityType = .fitness
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = 2
         locationManager.pausesLocationUpdatesAutomatically = false
+        #if !targetEnvironment(simulator)
         locationManager.allowsBackgroundLocationUpdates = true
-        locationManager.showsBackgroundLocationIndicator = true
+        #endif
         
         // Restore crash state if any
         restoreCrashState()
     }
-    
     
     func updateProfile(
         weightKg: Double?,
@@ -100,65 +112,132 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         cadenceSamples = []
         
         startTime = Date()
-        activeSince = Date()
-        
-        // Request HealthKit authorization and start workout session
-        Task {
-            await startWorkoutSession(activityType: .running)
+        activeSince = nil
+        status = "Starting HealthKit…"
+
+        if !hardwareEnabled && startupGateForTesting == nil {
+            // Test mode: bypass HealthKit and go directly to recording
+            activeSince = Date()
+            phase = .recording
+            status = "Recording · Test mode"
+            crashStateTimer?.invalidate()
+            crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                self?.persistCrashState()
+            }
+            return
         }
-        
-        status = "Starting…"
-        
+
+        // GPS may start acquiring, but recording must await successful
+        // HealthKit collection startup.
+        startupGeneration &+= 1
+        let generation = startupGeneration
+        startupTask = Task { [weak self] in
+            await self?.startWorkoutSession(activityType: .running, generation: generation)
+        }
+
+        guard hardwareEnabled else { return }
         // Start location updates
         if CLLocationManager.locationServicesEnabled() {
             locationManager.requestWhenInUseAuthorization()
             if locationManager.authorizationStatus == .authorizedWhenInUse ||
                locationManager.authorizationStatus == .authorizedAlways {
                 locationManager.startUpdatingLocation()
-                status = "Recording · GPS active"
+                status = "Starting HealthKit · GPS acquiring"
             } else {
-                status = "Recording · No GPS permission"
+                status = "Starting HealthKit · GPS permission pending"
             }
         } else {
-            status = "Recording · Location services off"
+            status = "Starting HealthKit · Location services off"
         }
         
-        phase = .recording
-        
-        // Start crash-state persistence timer
-        crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
-            self.persistCrashState()
-        }
+        // Recording and crash persistence start only after HealthKit confirms
+        // collection startup in startWorkoutSession.
     }
     
-    private func startWorkoutSession(activityType: HKWorkoutActivityType) async {
+    private func startWorkoutSession(activityType: HKWorkoutActivityType, generation: Int) async {
+        // A delayed completion from an abandoned session must never mutate a restarted run.
+        guard phase == .preparing, startupGeneration == generation, !Task.isCancelled else { return }
+        if let gate = startupGateForTesting {
+            do {
+                try await gate()
+                guard phase == .preparing, startupGeneration == generation, !Task.isCancelled else { return }
+                activeSince = Date()
+                phase = .recording
+                status = "Recording · Simulated HealthKit active"
+            } catch {
+                guard startupGeneration == generation else { return }
+                phase = .idle
+                status = "HealthKit error: \\(error.localizedDescription)"
+            }
+            return
+        }
+
         let configuration = HKWorkoutConfiguration()
         configuration.activityType = activityType
         configuration.locationType = .outdoor
-        
+
+        var session: HKWorkoutSession?
+        var builder: HKLiveWorkoutBuilder?
         do {
-            workoutSession = try HKWorkoutSession(healthStore: healthStore, configuration: configuration)
-            workoutBuilder = workoutSession?.associatedWorkoutBuilder()
-            workoutBuilder?.dataSource = HKLiveWorkoutDataSource(healthStore: healthStore, workoutConfiguration: configuration)
-            
-            workoutSession?.delegate = self
-            workoutBuilder?.delegate = self
-            
-            try await workoutSession?.startActivity(at: startTime ?? Date())
-            try await workoutBuilder?.beginCollection(at: startTime ?? Date())
+            let newSession = try HKWorkoutSession(healthStore: healthStore, configuration: configuration)
+            session = newSession
+            let newBuilder = newSession.associatedWorkoutBuilder()
+            builder = newBuilder
+            newBuilder.dataSource = HKLiveWorkoutDataSource(healthStore: healthStore, workoutConfiguration: configuration)
+            newSession.delegate = self
+            newBuilder.delegate = self
+            guard startupGeneration == generation, phase == .preparing, !Task.isCancelled else {
+                newSession.end()
+                return
+            }
+            workoutSession = newSession
+            workoutBuilder = newBuilder
+            routeBuilder = HKWorkoutRouteBuilder(healthStore: healthStore, device: nil)
+            newSession.startActivity(with: startTime ?? Date())
+            try await newBuilder.beginCollection(at: startTime ?? Date())
+            guard startupGeneration == generation, phase == .preparing, !Task.isCancelled else {
+                newSession.end()
+                try? await newBuilder.endCollection(at: Date())
+                if workoutSession === newSession {
+                    workoutSession = nil
+                    workoutBuilder = nil
+                    routeBuilder = nil
+                }
+                return
+            }
+            activeSince = Date()
+            phase = .recording
+            status = "Recording · HealthKit active"
+            startupTask = nil
+            crashStateTimer?.invalidate()
+            crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                self?.persistCrashState()
+            }
         } catch {
-            status = "HealthKit error: \(error.localizedDescription)"
+            session?.end()
+            if let builder { try? await builder.endCollection(at: Date()) }
+            guard startupGeneration == generation else { return }
+            workoutSession = nil
+            workoutBuilder = nil
+            routeBuilder = nil
+            startupTask = nil
+            locationManager.stopUpdatingLocation()
+            activeSince = nil
+            phase = .idle
+            status = "HealthKit error: \\(error.localizedDescription)"
         }
     }
-    
+
     func pause() {
         guard phase == .recording else { return }
         refreshElapsed()
         accumulated += Date().timeIntervalSince(activeSince ?? Date())
         activeSince = nil
         phase = .paused
-        locationManager.stopUpdatingLocation()
-        workoutSession?.pause()
+        if hardwareEnabled {
+            locationManager.stopUpdatingLocation()
+            workoutSession?.pause()
+        }
         status = "Paused"
         breakEnergyInterval()
         persistCrashState()
@@ -169,13 +248,32 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         phase = .recording
         breakEnergyInterval()
         activeSince = Date()
-        locationManager.startUpdatingLocation()
-        workoutSession?.resume()
+        if hardwareEnabled {
+            locationManager.startUpdatingLocation()
+            workoutSession?.resume()
+        }
         status = "Recording"
     }
     
     func stop(save: Bool = true) {
-        guard phase == .recording || phase == .paused else { return }
+        guard phase == .preparing || phase == .recording || phase == .paused else { return }
+        if phase == .preparing {
+            startupGeneration &+= 1
+            startupTask?.cancel()
+            startupTask = nil
+            workoutSession?.end()
+            workoutSession = nil
+            workoutBuilder = nil
+            routeBuilder = nil
+            locationManager.stopUpdatingLocation()
+            crashStateTimer?.invalidate()
+            crashStateTimer = nil
+            activeSince = nil
+            clearCrashState()
+            phase = .discarded
+            status = "Startup cancelled"
+            return
+        }
         refreshElapsed()
         if phase == .recording {
             accumulated += Date().timeIntervalSince(activeSince ?? Date())
@@ -183,13 +281,22 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         phase = save ? .saving : .discarded
         activeSince = nil
         lastFix = nil
-        locationManager.stopUpdatingLocation()
+        if hardwareEnabled {
+            locationManager.stopUpdatingLocation()
+        }
         crashStateTimer?.invalidate()
         crashStateTimer = nil
         
         if save {
-            Task {
-                await finishWorkoutSession()
+            if hardwareEnabled {
+                Task {
+                    await finishWorkoutSession()
+                }
+            } else {
+                // Test mode: transition directly to saved
+                clearCrashState()
+                phase = .saved
+                status = "Saved · Test mode"
             }
         } else {
             clearCrashState()
@@ -200,10 +307,19 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     
     private func finishWorkoutSession() async {
         do {
-            try await workoutSession?.end()
+            workoutSession?.end()
             try await workoutBuilder?.endCollection(at: Date())
             let workout = try await workoutBuilder?.finishWorkout()
-            // Workout saved to HealthKit
+            // HealthKit route locations are saved through the route builder,
+            // never through HKLiveWorkoutBuilder (which has no route API).
+            if let workout {
+                routeBuilder?.finishRoute(with: workout, metadata: nil) { _, error in
+                    if let error {
+                        NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
+                    }
+                }
+            }
+            routeBuilder = nil
             clearCrashState()
             phase = .saved
             if let workout {
@@ -237,15 +353,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         hrSampleCount += 1
         
         metrics.currentHR = hr
-        metrics.avgHR = heartRateSamples.isEmpty ? nil : heartRateSamples.reduce(0, +) / heartRateSamples.count
-        metrics.maxHR = max(metrics.maxHR ?? 0, hr)
+        metrics.averageHeartRate = heartRateSamples.isEmpty ? nil : heartRateSamples.reduce(0, +) / heartRateSamples.count
+        metrics.maximumHeartRate = max(metrics.maximumHeartRate ?? 0, hr)
         
-        // Send to HealthKit
-        if let builder = workoutBuilder {
-            let quantity = HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: Double(hr))
-            let sample = HKQuantitySample(type: HKQuantityType(.heartRate), quantity: quantity, start: observedAt, end: observedAt)
-            try? await builder.add([sample])
-        }
+        // HKLiveWorkoutDataSource already records actual sensor heart rate
+        // into HealthKit. Adding the same sample manually would double-count it.
         
         // Calorie and strain calculation (same as iOS)
         if let previous = lastEnergySample {
@@ -346,7 +458,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         guard phase == .recording else { return }
         for fix in locations {
             guard fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 30,
-                  abs(fix.timestamp.timeIntervalSinceNow) <= 10,
+                  (hardwareEnabled == false || abs(fix.timestamp.timeIntervalSinceNow) <= 10),
                   fix.coordinate.latitude.isFinite, fix.coordinate.longitude.isFinite else { continue }
             
             metrics.gpsAccuracy = fix.horizontalAccuracy
@@ -357,11 +469,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
                 let seconds = fix.timestamp.timeIntervalSince(previous.timestamp)
                 guard seconds > 0 else { continue }
                 // Ignore GPS teleportation (8.5 m/s ≈ 30.6 km/h)
-                guard delta / seconds <= 8.5 else {
+                if delta / seconds > 8.5 {
                     lastFix = fix
                     continue
                 }
-if delta >= 1 {
+                if delta >= 1 {
                 metrics.distanceMeters += delta
                 refreshElapsed()
                 while metrics.distanceMeters >= nextSplitMeters {
@@ -386,10 +498,10 @@ if delta >= 1 {
                 metrics.currentPace = String(format: "%d:%02d /km", Int(pace) / 60, Int(pace) % 60)
             }
             
-            // Send location to HealthKit
-            if let builder = workoutBuilder {
-                let location = HKWorkoutRouteLocation(location: fix, time: fix.timestamp)
-                try? await builder.addRouteLocations([location])
+            routeBuilder?.insertRouteData([fix]) { _, error in
+                if let error {
+                    NSLog("STRAP watch: route point failed: %@", error.localizedDescription)
+                }
             }
         }
     }
@@ -419,12 +531,12 @@ if delta >= 1 {
             timestamp: Date()
         )
         if let data = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(data, forKey: "watch.crash.state")
+            defaults.set(data, forKey: "watch.crash.state")
         }
     }
     
     private func restoreCrashState() {
-        guard let data = UserDefaults.standard.data(forKey: "watch.crash.state"),
+        guard let data = defaults.data(forKey: "watch.crash.state"),
               let state = try? JSONDecoder().decode(WatchCrashState.self, from: data) else { return }
         
         // Only restore if the crash was recent (within 1 hour)
@@ -454,7 +566,7 @@ if delta >= 1 {
     }
     
     private func clearCrashState() {
-        UserDefaults.standard.removeObject(forKey: "watch.crash.state")
+        defaults.removeObject(forKey: "watch.crash.state")
     }
 }
 
@@ -517,7 +629,14 @@ extension WatchRunningRecorder: HKWorkoutSessionDelegate {
 
 extension WatchRunningRecorder: HKLiveWorkoutBuilderDelegate {
     func workoutBuilder(_ workoutBuilder: HKLiveWorkoutBuilder, didCollectDataOf collectedTypes: Set<HKSampleType>) {
-        // Handle collected data
+        let type = HKQuantityType.quantityType(forIdentifier: .heartRate)!
+        guard collectedTypes.contains(type),
+              let statistics = workoutBuilder.statistics(for: type),
+              let quantity = statistics.mostRecentQuantity() else { return }
+        let bpm = Int(quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute())).rounded())
+        DispatchQueue.main.async { [weak self] in
+            self?.addHeartRateSample(bpm)
+        }
     }
     
     func workoutBuilderDidCollectEvent(_ workoutBuilder: HKLiveWorkoutBuilder) {

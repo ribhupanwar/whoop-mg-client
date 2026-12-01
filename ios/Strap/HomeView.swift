@@ -130,10 +130,11 @@ struct HomeView: View {
                 if showProvisionalSleepNotice { provisionalSleepNotice }
                 monitorDuo
                 myDayOutlook
-                if store.band.summary?.latestSleepOnsetPending != true,
-                   store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing {
-                    sleepDetectedCard
-                }
+if store.band.summary?.latestSleepOnsetPending != true,
+                   dayOffset == 0 && !showProvisionalSleepNotice &&
+                   (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
+                     sleepDetectedCard
+                 }
                 activitiesCard
                 if dayOffset == 0 { tonightCard }
                 journalCard
@@ -569,7 +570,7 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .frame(height: 108)
-            if !demo {
+            if !demo && dayOffset == 0 {
                 if let reference = store.whoopComparison, reference.validate() {
                     // The latest published night can be from yesterday after a missed sync.
                     let alignedNight = reference.nightIsAligned(endUnixExclusive: store.band.latestSleepSession?.endUnix)
@@ -582,7 +583,8 @@ struct HomeView: View {
                 }
                 HStack(spacing: 12) {
                     Button("Import WHOOP reference") { showWhoopImport = true }
-                    if store.whoopComparison != nil { Button("Clear") { store.whoopComparison = nil } }
+                        .accessibilityIdentifier("whoop.comparison.import")
+                    if store.whoopComparison != nil { Button("Clear") { store.whoopComparison = nil }.accessibilityIdentifier("whoop.comparison.clear") }
                 }
                 .font(StrapTypography.body(10)).buttonStyle(.plain).foregroundStyle(Color.appMuted)
                 .padding(.top, 5)
@@ -907,8 +909,28 @@ struct HomeView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("home.sleep.provisionalWake")
 
-                if store.band.summary?.latestSleepOnsetPending != true,
+                if store.band.summary?.latestSleepOnsetPending == true,
                    let session = store.band.latestSleepSession, !session.isEdited {
+                    Button {
+                        endSleepSessionID = session.lifecycleID
+                        confirmHomeEndSleep = true
+                    } label: {
+                        Text("END SLEEP")
+                            .font(StrapTypography.body(11, weight: .bold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.appSleep, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(Color.black)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("home.sleep.pendingEndSleep")
+                    .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("End Sleep", role: .destructive) {
+                            store.endSleepNow(expectedSessionID: endSleepSessionID)
+                        }
+                    } message: {
+                        Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
+                    }
                     HStack(spacing: 10) {
                         Button {
                             continuingSleepSessionID = nil
@@ -1019,6 +1041,7 @@ struct HomeView: View {
                                 .foregroundStyle(Color.black)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.sleep.endSleep")
                         .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
                             Button("Cancel", role: .cancel) {}
                             Button("End Sleep", role: .destructive) { store.endSleepNow(expectedSessionID: endSleepSessionID) }

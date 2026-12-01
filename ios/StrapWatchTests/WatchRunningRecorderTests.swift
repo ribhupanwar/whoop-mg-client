@@ -11,49 +11,72 @@ final class WatchRunningRecorderTests: XCTestCase {
         super.setUp()
         testSuite = "watch-running-tests-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: testSuite)!
-        recorder = WatchRunningRecorder.shared
-        resetRecorderFully()
+        recorder = WatchRunningRecorder(testDefaults: defaults)
     }
     
     override func tearDown() {
-        resetRecorderFully()
+        recorder = nil
         defaults.removePersistentDomain(forName: testSuite)
         super.tearDown()
     }
     
-    private func resetRecorderFully() {
-        if recorder.phase != .idle && recorder.phase != .saved && recorder.phase != .discarded {
-            recorder.stop(save: false)
+    func testCancelledDelayedStartupCannotResurrectOrOverwriteRestart() async {
+        let first = expectation(description: "First HealthKit startup suspended")
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        recorder.startupGateForTesting = {
+            await withCheckedContinuation { continuation in
+                releaseFirst = continuation
+                first.fulfill()
+            }
         }
-        if recorder.phase == .saved || recorder.phase == .discarded {
-            recorder.start()
-            recorder.stop(save: false)
+        recorder.start()
+        await fulfillment(of: [first], timeout: 3)
+        XCTAssertEqual(recorder.phase, .preparing)
+        recorder.stop(save: false)
+        XCTAssertEqual(recorder.phase, .discarded)
+        recorder.startupGateForTesting = { }
+        recorder.start()
+        for _ in 0..<50 where recorder.phase != .recording {
+            await Task.yield()
         }
-        let expectation = XCTestExpectation(description: "State reset")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            expectation.fulfill()
-        }
-        wait(for: [expectation], timeout: 1.0)
+        XCTAssertEqual(recorder.phase, .recording)
+        releaseFirst?.resume()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(recorder.phase, .recording, "Late completion must not overwrite new run")
     }
-    
+
+    func testCancelledDelayedStartupStaysDiscarded() async {
+        let entered = expectation(description: "HealthKit startup suspended")
+        var release: CheckedContinuation<Void, Never>?
+        recorder.startupGateForTesting = {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                entered.fulfill()
+            }
+        }
+        recorder.start()
+        await fulfillment(of: [entered], timeout: 3)
+        recorder.stop(save: false)
+        release?.resume()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(recorder.phase, .discarded)
+    }
+
     // MARK: - Session Transitions
     
     func testStartFromIdleTransitionsToRecording() {
-        resetRecorderFully()
         recorder.start()
         XCTAssertEqual(recorder.phase, .recording)
         XCTAssertEqual(recorder.metrics.elapsedSeconds, 0)
     }
     
     func testPauseFromRecordingTransitionsToPaused() {
-        resetRecorderFully()
         recorder.start()
         recorder.pause()
         XCTAssertEqual(recorder.phase, .paused)
     }
     
     func testResumeFromPausedTransitionsToRecording() {
-        resetRecorderFully()
         recorder.start()
         recorder.pause()
         recorder.resume()
@@ -61,7 +84,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testStopSaveTransitionsToSaved() {
-        resetRecorderFully()
         recorder.start()
         recorder.addHeartRateSample(140)
         recorder.addHeartRateSample(150)
@@ -70,7 +92,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testStopDiscardTransitionsToDiscarded() {
-        resetRecorderFully()
         recorder.start()
         recorder.stop(save: false)
         XCTAssertEqual(recorder.phase, .discarded)
@@ -79,7 +100,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Heart Rate & Metrics
     
     func testHeartRateSampleUpdatesMetrics() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         recorder.addHeartRateSample(140)
@@ -92,7 +112,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testCaloriesRequiresProfileData() {
-        resetRecorderFully()
         // No profile data set
         recorder.start()
         recorder.addHeartRateSample(140)
@@ -101,7 +120,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testCaloriesWithProfileDataReturnsValue() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         
@@ -116,7 +134,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testActivityStrainRequiresProfileData() {
-        resetRecorderFully()
         recorder.start()
         recorder.addHeartRateSample(140)
         recorder.stop(save: true)
@@ -124,7 +141,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testActivityStrainWithProfileDataReturnsValue() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         
@@ -141,7 +157,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - GPS & Distance
     
     func testGPSLocationUpdatesDistance() {
-        resetRecorderFully()
         recorder.start()
         
         // Simulate location updates
@@ -155,7 +170,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testGPSTeleportationIgnored() {
-        resetRecorderFully()
         recorder.start()
         
         let loc1 = CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date())
@@ -169,19 +183,21 @@ final class WatchRunningRecorderTests: XCTestCase {
     }
     
     func testSplitRecording() {
-        resetRecorderFully()
         recorder.start()
         
         // Simulate running 1.5km
         var currentLat = 37.7749
         var currentLon = -122.4194
-        let startTime = Date()
+        let now = Date()
         
         for i in 0..<150 {
-            let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: startTime.addingTimeInterval(Double(i * 10)))
+            // Use realistic GPS update intervals (2s) - timestamp filter bypassed in test mode
+            // Diagonal movement ~13m per step at 2s = 6.5 m/s, under 8.5 m/s teleportation threshold
+            let timestamp = now.addingTimeInterval(Double(i) * 2.0)
+            let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: currentLat, longitude: currentLon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: timestamp)
             recorder.locationManager(CLLocationManager(), didUpdateLocations: [loc])
             
-            // Move ~10m per step
+            // Move ~10m per step (diagonal ~13m)
             currentLat += 0.00009
             currentLon += 0.00009
         }
@@ -196,7 +212,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Cadence
     
     func testCadenceSampleUpdatesMetrics() {
-        resetRecorderFully()
         recorder.start()
         recorder.addCadenceSample(170)
         recorder.addCadenceSample(172)
@@ -215,7 +230,6 @@ final class WatchRunningRecorderTests: XCTestCase {
     // MARK: - Crash State
     
     func testCrashStatePersistence() {
-        resetRecorderFully()
         recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60, sex: .male, age: 30)
         recorder.start()
         recorder.addHeartRateSample(140)
