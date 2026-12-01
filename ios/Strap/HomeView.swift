@@ -730,6 +730,20 @@ if store.band.summary?.latestSleepOnsetPending != true,
     // MARK: Monitor duo
 
     private var monitorDuo: some View {
+        TimelineView(.periodic(from: Date(), by: 30)) { context in
+            monitorDuoContent(now: context.date)
+        }
+        .task(id: scenePhase) {
+            guard !demo, scenePhase == .active else { return }
+            while !Task.isCancelled {
+                store.band.refreshStressHistoryIfNeeded()
+                do { try await Task.sleep(for: .seconds(30)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func monitorDuoContent(now: Date) -> some View {
         let health = store.healthMonitor
         let outside = health.readings.filter { $0.status == .outsideRange }.count
         let within = health.withinCount
@@ -751,7 +765,7 @@ if store.band.summary?.latestSleepOnsetPending != true,
 
         let stress = StressMonitorPresentation(v2: store.band.stressEngineV2,
             legacy: store.band.stress, legacySeries: store.band.summary?.stressSeries ?? [],
-            now: Date(), provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
+            now: now, provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
         let stressColor: Color
         switch demo ? "LOW" : stress.band {
         case "LOW": stressColor = .appSleep
