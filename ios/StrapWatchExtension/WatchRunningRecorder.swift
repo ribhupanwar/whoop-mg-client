@@ -53,6 +53,10 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     private var crashStateTimer: Timer?
     private let defaults: UserDefaults
     private let hardwareEnabled: Bool
+    private var startupTask: Task<Void, Never>?
+    private var startupGeneration = 0
+    // Test hook exercises delayed HealthKit startup without using a real HealthKit session.
+    var startupGateForTesting: (() async throws -> Void)?
     
     init(testDefaults: UserDefaults? = nil) {
         let defaults = testDefaults ?? .standard
@@ -111,7 +115,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         activeSince = nil
         status = "Starting HealthKit…"
 
-        if !hardwareEnabled {
+        if !hardwareEnabled && startupGateForTesting == nil {
             // Test mode: bypass HealthKit and go directly to recording
             activeSince = Date()
             phase = .recording
@@ -125,10 +129,13 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
 
         // GPS may start acquiring, but recording must await successful
         // HealthKit collection startup.
-        Task {
-            await startWorkoutSession(activityType: .running)
+        startupGeneration &+= 1
+        let generation = startupGeneration
+        startupTask = Task { [weak self] in
+            await self?.startWorkoutSession(activityType: .running, generation: generation)
         }
 
+        guard hardwareEnabled else { return }
         // Start location updates
         if CLLocationManager.locationServicesEnabled() {
             locationManager.requestWhenInUseAuthorization()
@@ -147,46 +154,80 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         // collection startup in startWorkoutSession.
     }
     
-    private func startWorkoutSession(activityType: HKWorkoutActivityType) async {
+    private func startWorkoutSession(activityType: HKWorkoutActivityType, generation: Int) async {
+        // A delayed completion from an abandoned session must never mutate a restarted run.
+        guard phase == .preparing, startupGeneration == generation, !Task.isCancelled else { return }
+        if let gate = startupGateForTesting {
+            do {
+                try await gate()
+                guard phase == .preparing, startupGeneration == generation, !Task.isCancelled else { return }
+                activeSince = Date()
+                phase = .recording
+                status = "Recording · Simulated HealthKit active"
+            } catch {
+                guard startupGeneration == generation else { return }
+                phase = .idle
+                status = "HealthKit error: \\(error.localizedDescription)"
+            }
+            return
+        }
+
         let configuration = HKWorkoutConfiguration()
         configuration.activityType = activityType
         configuration.locationType = .outdoor
-        
+
+        var session: HKWorkoutSession?
+        var builder: HKLiveWorkoutBuilder?
         do {
-            workoutSession = try HKWorkoutSession(healthStore: healthStore, configuration: configuration)
-            workoutBuilder = workoutSession?.associatedWorkoutBuilder()
-            workoutBuilder?.dataSource = HKLiveWorkoutDataSource(healthStore: healthStore, workoutConfiguration: configuration)
-            routeBuilder = HKWorkoutRouteBuilder(healthStore: healthStore, device: nil)
-            
-            workoutSession?.delegate = self
-            workoutBuilder?.delegate = self
-            
-            workoutSession?.startActivity(with: startTime ?? Date())
-            guard let builder = workoutBuilder else {
-                throw NSError(domain: "STRAP.WatchRunning", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "HealthKit builder unavailable"])
+            let newSession = try HKWorkoutSession(healthStore: healthStore, configuration: configuration)
+            session = newSession
+            let newBuilder = newSession.associatedWorkoutBuilder()
+            builder = newBuilder
+            newBuilder.dataSource = HKLiveWorkoutDataSource(healthStore: healthStore, workoutConfiguration: configuration)
+            newSession.delegate = self
+            newBuilder.delegate = self
+            guard startupGeneration == generation, phase == .preparing, !Task.isCancelled else {
+                newSession.end()
+                return
             }
-            try await builder.beginCollection(at: startTime ?? Date())
-            guard phase == .preparing else { return }
+            workoutSession = newSession
+            workoutBuilder = newBuilder
+            routeBuilder = HKWorkoutRouteBuilder(healthStore: healthStore, device: nil)
+            newSession.startActivity(with: startTime ?? Date())
+            try await newBuilder.beginCollection(at: startTime ?? Date())
+            guard startupGeneration == generation, phase == .preparing, !Task.isCancelled else {
+                newSession.end()
+                try? await newBuilder.endCollection(at: Date())
+                if workoutSession === newSession {
+                    workoutSession = nil
+                    workoutBuilder = nil
+                    routeBuilder = nil
+                }
+                return
+            }
             activeSince = Date()
             phase = .recording
             status = "Recording · HealthKit active"
+            startupTask = nil
             crashStateTimer?.invalidate()
             crashStateTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                 self?.persistCrashState()
             }
         } catch {
-            workoutSession?.end()
+            session?.end()
+            if let builder { try? await builder.endCollection(at: Date()) }
+            guard startupGeneration == generation else { return }
             workoutSession = nil
             workoutBuilder = nil
             routeBuilder = nil
+            startupTask = nil
             locationManager.stopUpdatingLocation()
             activeSince = nil
             phase = .idle
-            status = "HealthKit error: \(error.localizedDescription)"
+            status = "HealthKit error: \\(error.localizedDescription)"
         }
     }
-    
+
     func pause() {
         guard phase == .recording else { return }
         refreshElapsed()
@@ -215,7 +256,24 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     }
     
     func stop(save: Bool = true) {
-        guard phase == .recording || phase == .paused else { return }
+        guard phase == .preparing || phase == .recording || phase == .paused else { return }
+        if phase == .preparing {
+            startupGeneration &+= 1
+            startupTask?.cancel()
+            startupTask = nil
+            workoutSession?.end()
+            workoutSession = nil
+            workoutBuilder = nil
+            routeBuilder = nil
+            locationManager.stopUpdatingLocation()
+            crashStateTimer?.invalidate()
+            crashStateTimer = nil
+            activeSince = nil
+            clearCrashState()
+            phase = .discarded
+            status = "Startup cancelled"
+            return
+        }
         refreshElapsed()
         if phase == .recording {
             accumulated += Date().timeIntervalSince(activeSince ?? Date())

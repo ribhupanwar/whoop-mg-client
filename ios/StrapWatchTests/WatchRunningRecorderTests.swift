@@ -20,6 +20,48 @@ final class WatchRunningRecorderTests: XCTestCase {
         super.tearDown()
     }
     
+    func testCancelledDelayedStartupCannotResurrectOrOverwriteRestart() async {
+        let first = expectation(description: "First HealthKit startup suspended")
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        recorder.startupGateForTesting = {
+            await withCheckedContinuation { continuation in
+                releaseFirst = continuation
+                first.fulfill()
+            }
+        }
+        recorder.start()
+        await fulfillment(of: [first], timeout: 3)
+        XCTAssertEqual(recorder.phase, .preparing)
+        recorder.stop(save: false)
+        XCTAssertEqual(recorder.phase, .discarded)
+        recorder.startupGateForTesting = { }
+        recorder.start()
+        for _ in 0..<50 where recorder.phase != .recording {
+            await Task.yield()
+        }
+        XCTAssertEqual(recorder.phase, .recording)
+        releaseFirst?.resume()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(recorder.phase, .recording, "Late completion must not overwrite new run")
+    }
+
+    func testCancelledDelayedStartupStaysDiscarded() async {
+        let entered = expectation(description: "HealthKit startup suspended")
+        var release: CheckedContinuation<Void, Never>?
+        recorder.startupGateForTesting = {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                entered.fulfill()
+            }
+        }
+        recorder.start()
+        await fulfillment(of: [entered], timeout: 3)
+        recorder.stop(save: false)
+        release?.resume()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(recorder.phase, .discarded)
+    }
+
     // MARK: - Session Transitions
     
     func testStartFromIdleTransitionsToRecording() {
