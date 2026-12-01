@@ -184,14 +184,14 @@ enum StressEngineV2 {
         reuseCalibration: Bool = false
     ) -> Result {
         // 1. Deduplicate samples by second, preferring richer RR payloads.
-        let ordered = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else {
             return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix)
         }
 
         // 2. Ingest live RR records into source-separated minute buckets.
         var liveByMinute: [Int: [LiveRRRecord]] = [:]
-        for record in liveRecords {
+        for record in liveRecords where record.sample.unix <= nowUnix {
             let minute = record.sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
             liveByMinute[minute, default: []].append(record)
         }
@@ -260,7 +260,7 @@ enum StressEngineV2 {
             liveRRConsumer: liveRecords.contains { $0.source == StressSource.type40.rawValue || $0.source == StressSource.standard2A37.rawValue },
             eligibleCalibrationDays: reference?.calibrationDays ?? 0,
             totalCalibrationDays: reference?.calibrationDays ?? 0,
-            rejectedMinutes: evidence.count - smoothed.count,
+            rejectedMinutes: evidence.count - smoothed.filter { $0.method != .unavailable }.count,
             totalMinutes: evidence.count,
             sources: Array(Set(evidence.map { $0.source })).sorted { $0.rawValue < $1.rawValue },
             modelVersion: Self.modelVersion
@@ -893,7 +893,7 @@ extension StressEngineV2.Result {
     /// carries the last measured timestamp for historical display.
     func legacyStressResult(now: Date = Date()) -> StressResult {
         let nowUnix = Int(now.timeIntervalSince1970)
-        if let live, nowUnix - live.unix <= StressEngineV2.freshnessSeconds {
+        if let live, (0...StressEngineV2.freshnessSeconds).contains(nowUnix - live.unix) {
             let diag = StressDiagnostics(
                 baselineMean: reference?.hrMean,
                 baselineSD: reference?.hrMAD,
