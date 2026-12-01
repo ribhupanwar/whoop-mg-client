@@ -1803,9 +1803,26 @@ final class BandLink: NSObject, ObservableObject {
         guard liveStressConnected else { return }
         if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
         lastLiveStressAttemptUnix = unix
-        liveStressEstimate = summary?.stressEngineV2?.reference.flatMap {
-            StressEngineV2.estimateLive(windows: liveRRSourceWindows,
-                reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)
+        liveStressEstimate = summary?.stressEngineV2?.reference.flatMap { reference in
+            if let rr = StressEngineV2.estimateLive(
+                windows: liveRRSourceWindows, reference: reference,
+                nowUnix: unix, onWrist: true, workoutActive: false
+            ) {
+                return rr
+            }
+            guard let latestHR = recentLiveHR.last else { return nil }
+            // IMU packets may arrive late. Only use motion whose own band
+            // timestamp corroborates this HR observation.
+            let motion = liveIMUTelemetry.flatMap { imu -> Double? in
+                guard imu.accelerationSamples > 0,
+                      abs(Int(imu.unix) - latestHR.unix) <= 10 else { return nil }
+                return imu.centeredAccelerationRMSG
+            }
+            return StressEngineV2.estimateLiveHeartRate(
+                hr: latestHR.heartRate, observedUnix: latestHR.unix,
+                reference: reference, nowUnix: unix,
+                onWrist: true, workoutActive: false, motionG: motion
+            )
         }
         liveStressV3Estimate = summary?.stressEngineV3?.reference.flatMap {
             StressEngineV3.live(windows: liveRRSourceWindows, reference: $0,
@@ -1854,6 +1871,9 @@ final class BandLink: NSObject, ObservableObject {
         }
         recentLiveHR.removeAll { $0.unix < now - 1800 }
         accumulateLiveStrain(bpm: bpm, unix: now)
+        // HR-only Type-40 / 0x2A37 packets must also refresh the gauge.
+        // RR-derived stress still takes precedence when its quality gates pass.
+        refreshLiveStressIfNeeded(unix: now)
     }
 
     private func effectiveRestingHR(for dayKey: String) -> Double? {
