@@ -76,7 +76,11 @@ struct StressMonitorPresentation {
 
     var status: String {
         guard index != nil else { return reason ?? "No qualifying stress estimate yet." }
-        if isProvisionalLive { return "Live RR · low confidence · motion unverified" }
+        if isProvisionalLive {
+            return method == .hrOnly
+                ? "Live HR · provisional low confidence · motion unverified"
+                : "Live RR · provisional low confidence · motion unverified"
+        }
         let source = usesV2 ? "V2 · \(confidence?.rawValue.capitalized ?? "Unknown") confidence" : "Legacy R-R fallback"
         let evidence = method.map { " · \($0.rawValue)" } ?? ""
         if let lastUnix {
@@ -109,7 +113,7 @@ struct StressView: View {
                         demoFractions: [0.30, 0.40, 0.30])
                     nocturnalStressPanel(v2?.sleepSplit)
                     if !demo { v3ResearchPanel(now: context.date) }
-                    if !demo { sleepStressPanel; stressDiagnosticsPanel }
+                    if !demo { sleepStressPanel; stressDiagnosticsPanel(display: display) }
                 }
             }
         }
@@ -306,20 +310,33 @@ struct StressView: View {
         }
     }
 
-    private var stressDiagnosticsPanel: some View {
+    private func stressDiagnosticsPanel(display: StressMonitorPresentation) -> some View {
         Panel {
             SectionTitle("Stress data status")
-            let result = store.band.stress
-            let baseline = result.diagnostics?.baselineDays ?? 0
-            Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
-                .font(StrapTypography.body(12))
-            Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
-                .font(StrapTypography.body(12))
+            if display.usesV2 {
+                let result = store.band.stressEngineV2
+                Text("V2 personal baseline: \(result?.reference?.calibrationDays ?? 0) / \(StressEngineV2.minCalibrationDays) minimum days")
+                    .font(StrapTypography.body(12))
+                Text("V2 scored minutes: \(result?.minutes.filter { $0.method != .unavailable }.count ?? 0)")
+                    .font(StrapTypography.body(12))
+                if display.isProvisionalLive, let live = store.band.liveStressEstimate {
+                    Hint("Current: " + live.provenance)
+                } else if let reason = result?.reason {
+                    Hint("V2: " + reason)
+                }
+            } else {
+                let result = store.band.stress
+                let baseline = result.diagnostics?.baselineDays ?? 0
+                Text("Legacy awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
+                    .font(StrapTypography.body(12))
+                Text("Legacy scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
+                    .font(StrapTypography.body(12))
+                if let reason = result.reason { Hint("Legacy: " + reason) }
+            }
             if let sync = store.band.lastHistorySyncAt {
                 Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
             }
             Hint(store.band.liveRRQualityDiagnostic)
-            if let reason = result.reason { Hint(reason) }
             Button("Refresh band history") { store.band.retryHistorySync() }
                 .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
         }
