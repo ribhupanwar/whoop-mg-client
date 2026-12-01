@@ -25,7 +25,7 @@ class Gen5FrameValidationTests(unittest.TestCase):
     def test_length_rejected(self):
         raw = encode_frame(Frame(0x0100, bytes.fromhex("23009101")))
         with self.assertRaisesRegex(ValueError, "length"):
-            decode_frame(raw + b"\\x00")
+            decode_frame(raw + bytes((0,)))
 
 
 if __name__ == "__main__":
