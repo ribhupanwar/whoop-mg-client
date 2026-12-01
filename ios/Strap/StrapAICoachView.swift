@@ -332,10 +332,25 @@ struct StrapAICoachView: View {
     private func send(_ input: String) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy else { return }
-        busy = true
         question = ""
         composerFocused = false
         messages.append(CoachMessage(text: text, fromUser: true))
+
+        // Known educational questions never need a model, network, or
+        // biometric snapshot. Publish their answer in the same UI action so
+        // simulator/model startup cannot leave the coach awaiting a reply.
+        if let educationalAnswer = CoachKnowledge.answer(text) {
+            let scope = CoachConversationContext.Scope(
+                engine: selectedEngine, sharesHealth: shareHealthWithCloud
+            )
+            notice = nil
+            elapsedSeconds = 0
+            messages.append(CoachMessage(text: educationalAnswer, fromUser: false))
+            conversationContext.record(question: text, answer: educationalAnswer, for: scope)
+            return
+        }
+
+        busy = true
         activeTask = Task { await respond(to: text) }
     }
 
