@@ -230,6 +230,58 @@ class TestSleepDetection(unittest.TestCase):
         self.assertEqual(periods[0].duration_s, 3600)
         self.assertEqual(periods[1].duration_s, 3600)
 
+    def test_is_nocturnal_period_uses_local_time(self):
+        """Nocturnality must be read in the wearer's local time, not UTC.
+
+        2026-11-18 22:00 IST is 16:30 UTC: nocturnal in IST, afternoon in UTC.
+        A UTC-only check misclassifies the evening sleep and blocks bathroom merging.
+        """
+        from datetime import datetime, timedelta, timezone
+
+        from whoop.health import SleepPeriod, is_nocturnal_period
+
+        IST = timezone(timedelta(hours=5, minutes=30))
+        start = int(datetime(2026, 11, 18, 22, 0, 0, tzinfo=IST).timestamp())
+        period = SleepPeriod(
+            start_unix=start, end_unix=start + 3600, quiet_fraction=1.0, mean_hr=55.0
+        )
+        self.assertFalse(is_nocturnal_period(period))  # UTC default: 16:30 not nocturnal
+        self.assertTrue(
+            is_nocturnal_period(period, tz_offset=timedelta(hours=5, minutes=30))
+        )  # IST: 22:00 nocturnal
+
+    def test_bathroom_break_merges_with_local_timezone(self):
+        """Reproduces the real IST capture: a short nocturnal bathroom break merges in local time."""
+        from datetime import datetime, timedelta, timezone
+
+        from whoop.health import SleepPeriod, merge_nocturnal_periods
+
+        IST = timezone(timedelta(hours=5, minutes=30))
+        start = int(datetime(2026, 11, 18, 22, 0, 0, tzinfo=IST).timestamp())  # 22:00 IST = 16:30 UTC
+        p1 = SleepPeriod(
+            start_unix=start, end_unix=start + 3599, quiet_fraction=1.0, mean_hr=55.0, wake_events=0
+        )
+        p2 = SleepPeriod(
+            start_unix=start + 3660, end_unix=start + 7259, quiet_fraction=1.0, mean_hr=55.0, wake_events=0
+        )
+        samples = []
+        for t in range(start, start + 3600):
+            samples.append(sample(t, 55, 0.01))  # sleep
+        for t in range(start + 3600, start + 3660):
+            samples.append(sample(t, 85, 0.15))  # 1 min bathroom break
+        for t in range(start + 3660, start + 7260):
+            samples.append(sample(t, 55, 0.01))  # sleep
+
+        # UTC default reads 22:00 IST as 16:30 UTC (afternoon) -> not nocturnal -> no merge
+        merged_utc = merge_nocturnal_periods([p1, p2], samples)
+        self.assertEqual(len(merged_utc), 2)
+        # IST offset: nocturnal -> bathroom break merges into one session
+        merged_ist = merge_nocturnal_periods(
+            [p1, p2], samples, tz_offset=timedelta(hours=5, minutes=30)
+        )
+        self.assertEqual(len(merged_ist), 1)
+        self.assertEqual(merged_ist[0].duration_s, 7260)
+
     def test_rtc_corruption_25_hour_timestamps_isolated(self):
         """RTC corruption with 25-hour jump should be isolated, not bridge HRV."""
         base = 1000
