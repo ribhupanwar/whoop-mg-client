@@ -132,6 +132,57 @@ enum SleepReport {
         )
     }
 
+    // MARK: - Experimental score (shadow only)
+    /// User-approved exploratory regression fitted on WHOOP-derived inputs.
+    /// Not a proprietary WHOOP formula. Never feeds Home, Recovery, or history.
+    /// Percent inputs must be on a 0...100 scale; missing stress is not zero.
+    static func experimentalPerformance(
+        sufficiency: Double, consistency: Double?, efficiency: Double, highStress: Double?
+    ) -> Double? {
+        guard let consistency, let highStress else { return nil }
+        let inputs = [sufficiency, consistency, efficiency, highStress]
+        guard inputs.allSatisfy({ $0.isFinite && (0...100).contains($0) }) else { return nil }
+        let score = -9.4046 + 0.7941 * sufficiency + 0.3061 * consistency
+            + 0.1019 * efficiency - 0.4326 * highStress
+        return min(100, max(0, score))
+    }
+
+    /// Independent stress proxy for the shadow score only. Keep the existing
+    /// production split unchanged. Count observed seconds, not nominal buckets,
+    /// and use gap-aware RR analysis. Unknown time is not low stress.
+    static func experimentalHighSleepStress(
+        samples: [V18Sample], period: SleepPeriod, baseline: Baseline?
+    ) -> Double? {
+        guard let baseline, baseline.days >= Recovery.minBaselineDays,
+              period.endUnix >= period.startUnix else { return nil }
+        var buckets: [Int: [V18Sample]] = [:]
+        for row in HistoricalCaptureRecovery.merged(samples).values {
+            guard row.wearing, row.unix >= period.startUnix, row.unix <= period.endUnix,
+                  row.rrIntervalsMS.contains(where: { (300...2000).contains($0) }) else { continue }
+            buckets[(row.unix - period.startUnix) / stressWindowS, default: []].append(row)
+        }
+        var scoredSeconds = 0
+        var highSeconds = 0
+        for rows in buckets.values {
+            let ordered = rows.sorted { $0.unix < $1.unix }
+            guard let first = ordered.first, let last = ordered.last else { continue }
+            let rrSeconds = ordered.flatMap(\.rrIntervalsMS).filter { (300...2000).contains($0) }
+                .reduce(0.0) { $0 + Double($1) / 1000 }
+            guard ordered.count >= StressWindows.minimumCoveredSeconds,
+                  rrSeconds >= StressWindows.minimumRRDurationSeconds,
+                  rrSeconds <= Double(last.unix - first.unix + 1) * 1.05 else { continue }
+            guard let index = Recovery.stressIndex(
+                lnRMSSD: Hrv.fromSamples(ordered, rrRange: 300...2000).lnRMSSD,
+                baseline: baseline).index else { continue }
+            scoredSeconds += ordered.count
+            if index >= Recovery.stressHighSD { highSeconds += ordered.count }
+        }
+        let expected = period.endUnix - period.startUnix + 1
+        guard expected > 0, scoredSeconds > 0,
+              Double(scoredSeconds) / Double(expected) >= 0.8 else { return nil }
+        return 100 * Double(highSeconds) / Double(scoredSeconds)
+    }
+
     // MARK: - Canonical session report
 
     /// Production reports use the exact same staged session as Home and Recovery.
@@ -155,6 +206,10 @@ enum SleepReport {
         var components = [hoursPct, efficiency]
         if let pct = consistencyResult.pct { components.append(pct) }
         if let high = stress.highPct { components.append(100 - high) }
+        let experimental = consistencyResult.nights >= 4 ? experimentalPerformance(
+            sufficiency: hoursPct, consistency: consistencyResult.pct, efficiency: efficiency,
+            highStress: experimentalHighSleepStress(samples: samples, period: period, baseline: sleepBaseline)
+        ) : nil
         let legacy = Stats.mean(components)
         let decision = SleepPerformanceSPC2.select(
             asleepHours: asleep, needHours: needHours,
@@ -166,8 +221,8 @@ enum SleepReport {
             wakeEvents: session.movementBouts,
             consistencyPct: consistencyResult.pct, consistencyNights: consistencyResult.nights,
             stress: stress, performancePct: decision.score, nocturnalStressV2: nocturnalStressV2,
-            sleepNeedBreakdown: sleepNeedBreakdown, performanceModel: decision.model,
-            legacyPerformancePct: legacy
+            sleepNeedBreakdown: sleepNeedBreakdown, experimentalPerformancePct: experimental,
+            performanceModel: decision.model, legacyPerformancePct: legacy
         )
     }
 

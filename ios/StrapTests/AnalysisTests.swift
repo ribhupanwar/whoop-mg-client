@@ -2051,6 +2051,26 @@ final class HealthspanCoverageBoundaryRegressionTests: XCTestCase {
                        Hrv.fromSamples(clean).rmssdMS)
     }
 
+    func testRestrictedRRRangeReplayDoesNotReplaceUsableBeats() {
+        let clean = pacedRRStretch(91_000, 40, hr: 60, accel: 0.01, rr: [970, 1030])
+        let replay = clean.map {
+            makeSample($0.unix, hr: 60, accel: 0.01, rr: [2100, 2200])
+        }
+        let range = 300...2000
+        let expected = Hrv.fromSamples(clean, rrRange: range)
+        XCTAssertNotNil(expected.rmssdMS)
+        for samples in [replay + clean, clean + replay] {
+            let actual = Hrv.fromSamples(samples, rrRange: range)
+            XCTAssertEqual(actual.beats, expected.beats)
+            XCTAssertEqual(actual.nnBeats, expected.nnBeats)
+            XCTAssertEqual(actual.rmssdMS, expected.rmssdMS)
+        }
+        XCTAssertTrue(Hrv.preferRetransmittedRR([970], over: [2100], rrRange: range))
+        XCTAssertFalse(Hrv.preferRetransmittedRR([2100], over: [970], rrRange: range))
+        // The default historical/live selection contract is unchanged.
+        XCTAssertTrue(Hrv.preferRetransmittedRR([2100, 2200], over: [970]))
+    }
+
     func testRecentRetransmissionPrefersValidRRNotPadding() {
         XCTAssertTrue(Hrv.preferRetransmittedRR([800, 810], over: [800, 810, 0]))
         XCTAssertFalse(Hrv.preferRetransmittedRR([800, 810, 0], over: [800, 810]))
