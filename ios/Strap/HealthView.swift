@@ -47,8 +47,8 @@ struct HealthView: View {
             // Explicitly named research estimate, never a measured oxygen value.
             let oxygen = monitor[.oxygen]
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
-                         value: oxygen.nightlyOxygenCandidate.map { String(format: "≈%.0f", $0) } ?? "—",
-                         unit: "%", reading: oxygen)
+                         value: "—",
+                         unit: nil, reading: oxygen)
             healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
             healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
