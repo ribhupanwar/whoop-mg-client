@@ -127,10 +127,11 @@ struct HomeView: View {
                 if showProvisionalSleepNotice { provisionalSleepNotice }
                 monitorDuo
                 myDayOutlook
-                if dayOffset == 0 && !showProvisionalSleepNotice &&
+if store.band.summary?.latestSleepOnsetPending != true,
+                   dayOffset == 0 && !showProvisionalSleepNotice &&
                    (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
-                    sleepDetectedCard
-                }
+                     sleepDetectedCard
+                 }
                 activitiesCard
                 if dayOffset == 0 { tonightCard }
                 journalCard
@@ -862,7 +863,8 @@ struct HomeView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("home.sleep.provisionalWake")
 
-                if let session = store.band.latestSleepSession, !session.isEdited {
+                if store.band.summary?.latestSleepOnsetPending == true,
+                   let session = store.band.latestSleepSession, !session.isEdited {
                     Button {
                         endSleepSessionID = session.lifecycleID
                         confirmHomeEndSleep = true
@@ -883,7 +885,6 @@ struct HomeView: View {
                     } message: {
                         Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
                     }
-                    if store.band.summary?.latestSleepOnsetPending != true {
                     HStack(spacing: 10) {
                         Button {
                             continuingSleepSessionID = nil
@@ -915,11 +916,11 @@ struct HomeView: View {
                         .accessibilityHint("Keep automatic sleep detection and do not save a manual wake time")
                     }
                     }
-                    if currentSleepEditorSnapshot == nil && store.band.summary?.latestSleepOnsetPending != true {
+                    if currentSleepEditorSnapshot == nil {
                         Text("Sleep history is updating. Wake-time editing is available when the current window is ready.")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
-                    } else if store.band.summary?.latestSleepOnsetPending != true && continuingSleepSessionID == session.lifecycleID {
+                    } else if continuingSleepSessionID == session.lifecycleID {
                         Text("Automatic detection continues. No manual wake time was saved.")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
