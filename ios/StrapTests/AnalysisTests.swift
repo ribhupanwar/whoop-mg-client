@@ -2211,11 +2211,10 @@ final class HrvObservationOnlyDiagnosticsTests: XCTestCase {
     /// A continuous series remains eligible under the stricter gap gate.
     func testMedianOfWindowedRmssdAcceptsAdjacentSeconds() {
         let nn = (0..<21).map { $0.isMultiple(of: 2) ? 800.0 : 810.0 }
-        XCTAssertEqual(
-            Hrv.medianOfWindowedRMSSD(nn, timestamps: Array(0..<21)),
-            10.0,
-            accuracy: 0.001
-        )
+        guard let value = Hrv.medianOfWindowedRMSSD(nn, timestamps: Array(0..<21)) else {
+            return XCTFail("Expected contiguous shadow HRV window")
+        }
+        XCTAssertEqual(value, 10.0, accuracy: 0.001)
     }
 
     /// Median-of-windowed RMSSD with mismatched lengths returns nil
