@@ -11,6 +11,6 @@ def test_health_monitor_never_renders_unverified_oxygen_as_percentage():
     end = source.index('healthMetric("RHR"', start)
     oxygen_tile = source[start:end]
     assert 'value: "—"' in oxygen_tile
-    assert 'unit: nil' in oxygen_tile
+    assert 'unit: ""' in oxygen_tile
     assert 'nightlyOxygenCandidate.map' not in oxygen_tile
     assert 'unit: "%"' not in oxygen_tile
