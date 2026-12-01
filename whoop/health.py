@@ -38,6 +38,7 @@ from the strap alone. What is here instead:
 
 import math
 import statistics
+from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 
@@ -1031,11 +1032,11 @@ def detect_sleep(
     return periods
 
 
-def is_nocturnal_period(period: SleepPeriod) -> bool:
-    """Check if a sleep period is nocturnal (starts 20:00-07:59 or ends <= 12:00)."""
-    from datetime import datetime, timezone
-    start_dt = datetime.fromtimestamp(period.start_unix, tz=timezone.utc)
-    end_dt = datetime.fromtimestamp(period.end_unix, tz=timezone.utc)
+def is_nocturnal_period(period: SleepPeriod, tz_offset: timedelta = timedelta(0)) -> bool:
+    """Check if a sleep period is nocturnal (starts 20:00-07:59 or ends <= 12:00) in local time."""
+    tz = timezone(tz_offset)
+    start_dt = datetime.fromtimestamp(period.start_unix, tz=tz)
+    end_dt = datetime.fromtimestamp(period.end_unix, tz=tz)
     start_hour = start_dt.hour
     end_hour = end_dt.hour
     return start_hour >= 20 or start_hour < 8 or end_hour <= 12
@@ -1047,11 +1048,14 @@ def merge_nocturnal_periods(
     quiet_accel_g: float = QUIET_ACCEL_G,
     max_awakening_gap_s: int = 30 * 60,
     max_combined_sleep_s: int = 18 * 3600,
+    tz_offset: timedelta = timedelta(0),
 ) -> list[SleepPeriod]:
     """Merge consecutive nocturnal sleep candidates separated by brief awakenings (≤30 min).
     
     Merges bathroom breaks, hydration, or restless wakefulness into a single overnight
     sleep session, preserving awakenings as in-bed awake time for downstream staging.
+    `tz_offset` shifts UTC sample timestamps into the wearer's local time so nocturnal
+    bathroom breaks merge correctly for timezones away from UTC.
     """
     if len(periods) <= 1:
         return periods
@@ -1064,7 +1068,7 @@ def merge_nocturnal_periods(
         combined_end = max(current.end_unix, next_period.end_unix)
         combined_span = combined_end - current.start_unix + 1
         
-        is_nocturnal = is_nocturnal_period(current) and is_nocturnal_period(next_period)
+        is_nocturnal = is_nocturnal_period(current, tz_offset) and is_nocturnal_period(next_period, tz_offset)
         gap_samples = [s for s in samples if current.end_unix < s.unix < next_period.start_unix]
         
         # Telemetry discontinuity protection: unobserved gap > 15 min splits the night
