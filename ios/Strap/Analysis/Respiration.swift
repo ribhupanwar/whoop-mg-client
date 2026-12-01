@@ -157,7 +157,7 @@ enum Respiration {
         _ detrended: [Double], medianRRSeconds: Double
     ) -> [Double] {
         let length = Int(60 * resampleHz)
-        guard length > 0, medianRRSeconds > 0 else { return [] }
+        guard length > 0, medianRRSeconds.isFinite, medianRRSeconds > 0 else { return [] }
         let ceiling = min(0.50, 0.5 / medianRRSeconds)
         guard ceiling >= plausibleMinBPM / 60.0 else { return [] }
         var results: [Double] = []
@@ -172,7 +172,8 @@ enum Respiration {
             var powers: [(frequency: Double, power: Double)] = []
             for bin in 10...50 {
                 let frequency = Double(bin) / 100.0
-                guard frequency <= ceiling else { break }
+                // Inspect the entire search band before applying the beat-rate ceiling.
+                // Truncating here can promote leakage from an unsupported dominant peak.
                 let omega = 2 * Double.pi * frequency / resampleHz
                 let coefficient = 2 * cos(omega)
                 var s1 = 0.0
@@ -187,11 +188,11 @@ enum Respiration {
                 let weightedPower = frequency * frequency * (re * re + im * im)
                 powers.append((frequency, weightedPower))
             }
-            guard !powers.isEmpty else { continue }
-            let best = powers.max { $0.power < $1.power }!
+            guard let best = powers.max(by: { $0.power < $1.power }),
+                  best.frequency <= ceiling else { continue }
             let average = powers.reduce(0.0) { $0 + $1.power } / Double(powers.count)
             let rpm = best.frequency * 60
-            guard average > 0, best.power / average >= 2,
+            guard average.isFinite, average > 0, best.power / average >= 2,
                   (plausibleMinBPM...plausibleMaxBPM).contains(rpm) else { continue }
             results.append(Stats.rounded(rpm, 1))
         }

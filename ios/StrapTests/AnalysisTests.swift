@@ -2353,6 +2353,17 @@ final class RespirationSixtySecondShadowTests: XCTestCase {
         ).isEmpty)
     }
 
+    func testSupportedPeakBelowBeatNyquistRemainsAvailable() {
+        let grid = (0..<480).map { index -> Double in
+            let time = Double(index) / Respiration.resampleHz
+            return sin(2 * .pi * 0.20 * time)
+        }
+        let rates = Respiration.shadowSixtySecondSpectralRates(grid, medianRRSeconds: 2.0)
+        XCTAssertEqual(rates.count, 2)
+        for rate in rates { XCTAssertEqual(rate, 12, accuracy: 0.6) }
+        XCTAssertTrue(Respiration.shadowSixtySecondSpectralRates(grid, medianRRSeconds: .infinity).isEmpty)
+    }
+
     func testMotionAndMissingRRCannotGenerateShadowCandidate() {
         let moving = pacedRRStretch(10_000, 360, hr: 60, accel: 0.25, rr: [900, 1100])
         let missing = stretch(11_000, 360, hr: 60, accel: 0.01)
