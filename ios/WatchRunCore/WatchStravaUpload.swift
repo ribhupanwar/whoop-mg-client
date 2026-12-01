@@ -129,12 +129,18 @@ final class WatchStravaUploadQueue {
         (try? files.read([String].self, at: uploadedLedgerURL)).map(Set.init) ?? []
     }
 
+    private func readAccepted() throws -> [String: Int] {
+        // An unreadable ledger must never be treated as empty.
+        guard FileManager.default.fileExists(atPath: acceptedURL.path) else { return [:] }
+        return try files.read([String: Int].self, at: acceptedURL)
+    }
+
     private func markUploaded(_ id: String) throws {
         var ids = uploadedIDs()
         ids.insert(id)
         try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
         try? FileManager.default.removeItem(at: queueDir.appendingPathComponent(id + ".json"))
-        var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
+        var accepted = try readAccepted()
         accepted.removeValue(forKey: id)
         try files.write(accepted, to: acceptedURL)
     }
@@ -178,7 +184,7 @@ final class WatchStravaUploadQueue {
         for run in pending {
             do {
                 let id = run.id.uuidString
-                var accepted = (try? files.read([String: Int].self, at: acceptedURL)) ?? [:]
+                var accepted = try readAccepted()
                 let uploadId: Int
                 if let existing = accepted[id] {
                     uploadId = existing
@@ -229,6 +235,7 @@ final class WatchStravaUploadQueue {
     }
 
     private func confirmUpload(id: Int, accessToken: String) async throws -> Bool {
+        guard id > 0 else { throw URLError(.badServerResponse) }
         var request = URLRequest(url: URL(string: "https://www.strava.com/api/v3/uploads/\(id)")!)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
@@ -236,10 +243,11 @@ final class WatchStravaUploadQueue {
             throw URLError(.badServerResponse)
         }
         let status = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
+        if let activityID = status.activity_id, activityID > 0 { return true }
         if let error = status.error, !error.isEmpty {
             throw NSError(domain: "STRAP.Strava", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
         }
-        return status.activity_id != nil
+        return false
     }
 
     private func upload(run: WatchRun, accessToken: String) async throws -> Int {
@@ -273,7 +281,7 @@ final class WatchStravaUploadQueue {
             throw URLError(.cannotLoadFromNetwork)
         }
         let accepted = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
-        guard let id = accepted.id else { throw URLError(.badServerResponse) }
+        guard let id = accepted.id, id > 0 else { throw URLError(.badServerResponse) }
         return id
     }
 }

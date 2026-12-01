@@ -171,4 +171,81 @@ final class WatchEliteNavigationTests: XCTestCase {
         let state = await queue.flush(credentials: nil)
         XCTAssertEqual(state, .queued(pendingCount: 1))
     }
+
+    func testWatchRunCadenceAndQualifiedStrainSerialization() throws {
+        var run = StrapWatch.WatchRun(at: start)
+        run.cadenceSpm = 176.5
+        run.qualifiedStrain = 14.8
+        run.heartRate = 162
+        run.calories = 420
+        run.healthSaved = true
+
+        let encoded = try JSONEncoder().encode(run)
+        let decoded = try JSONDecoder().decode(StrapWatch.WatchRun.self, from: encoded)
+        XCTAssertEqual(decoded.cadenceSpm, 176.5)
+        XCTAssertEqual(decoded.qualifiedStrain, 14.8)
+        XCTAssertEqual(decoded.heartRate, 162)
+        XCTAssertEqual(decoded.calories, 420)
+        XCTAssertTrue(decoded.healthSaved)
+    }
+
+    func testStravaUploadQueueDuplicateSuppressionAndLedgerPersistence() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = StrapWatch.WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+
+        var run = StrapWatch.WatchRun(at: start)
+        run.finish(at: start.addingTimeInterval(60))
+
+        try queue.enqueue(run)
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+
+        // Simulating marking as uploaded in ledger
+        let uploadedLedgerURL = dir.appendingPathComponent("strava_uploaded.json")
+        try files.write([run.id.uuidString], to: uploadedLedgerURL)
+
+        // Once uploaded, enqueuing again is a no-op
+        try queue.enqueue(run)
+        XCTAssertEqual(queue.uploadedIDs(), Set([run.id.uuidString]))
+        XCTAssertTrue(queue.pendingRuns().isEmpty)
+    }
+
+    func testStravaUnreadableAcceptedLedgerFailsClosed() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = StrapWatch.WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+        var run = StrapWatch.WatchRun(at: start)
+        run.finish(at: start.addingTimeInterval(60))
+        try queue.enqueue(run)
+        let ledger = dir.appendingPathComponent("strava_accepted.json")
+        try Data("not-json".utf8).write(to: ledger)
+        let creds = WatchStravaCredentials(clientId: "test", clientSecret: "",
+                                           accessToken: "test", refreshToken: "",
+                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600)
+        let state = await queue.flush(credentials: creds)
+        guard case .failed = state else { return XCTFail("Unreadable ledger must fail closed") }
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+        XCTAssertTrue(queue.uploadedIDs().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: ledger), Data("not-json".utf8))
+    }
+
+    func testStravaInvalidAcceptedIDDoesNotMarkUploaded() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = StrapWatch.WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+        var run = StrapWatch.WatchRun(at: start)
+        run.finish(at: start.addingTimeInterval(60))
+        try queue.enqueue(run)
+        try files.write([run.id.uuidString: -1], to: dir.appendingPathComponent("strava_accepted.json"))
+        let creds = WatchStravaCredentials(clientId: "test", clientSecret: "",
+                                           accessToken: "test", refreshToken: "",
+                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600)
+        let state = await queue.flush(credentials: creds)
+        guard case .failed = state else { return XCTFail("Invalid upload ID must fail closed") }
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+        XCTAssertTrue(queue.uploadedIDs().isEmpty)
+    }
 }
