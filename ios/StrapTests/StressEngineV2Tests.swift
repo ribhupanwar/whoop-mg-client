@@ -272,6 +272,27 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertNotNil(result.lastMeasured)
     }
 
+    func testFutureSamplesCannotPublishStressMinutes() {
+        let start = 1_700_049_600
+        let samples = quietAwakeDays(dayCount: 4, startUnix: start)
+        let now = start + 2 * 86_400 + 3_600
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        XCTAssertNotNil(result.live)
+        XCTAssertTrue(result.minutes.allSatisfy { $0.unix <= now })
+        XCTAssertLessThanOrEqual(result.latest?.unix ?? Int.max, now)
+        XCTAssertNil(result.legacyStressResult(now: Date(timeIntervalSince1970:
+            Double((result.live?.unix ?? now) - 1))).index)
+    }
+
+    func testRejectedDiagnosticsMatchUnavailableMinutes() {
+        let samples = quietAwakeDays(dayCount: 2)
+        let now = 1_700_049_600 + 2 * 86_400
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        XCTAssertEqual(result.diagnostics.rejectedMinutes, result.diagnostics.totalMinutes)
+        XCTAssertEqual(result.diagnostics.rejectedMinutes,
+                       result.diagnostics.totalMinutes - result.minutes.filter { $0.method != .unavailable }.count)
+    }
+
     // MARK: - Diagnostics
 
     func testDiagnosticsReportsCalibrationAndSources() {

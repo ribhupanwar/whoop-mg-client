@@ -16,6 +16,11 @@ STAGES = ("awake", "light", "deep", "rem")
 FEATURES = ("hr", "rmssd", "motion", "band_asleep_fraction",
             "resp_rate", "breath_rmssd", "pulse_amplitude_cv")
 VERSION = 1
+PROFILE_FEATURES = FEATURES + ("skin_temp_c",) + tuple(
+    f"{name}_{suffix}" for name in ("hr", "rmssd", "motion", "skin_temp_c")
+    for suffix in ("night_delta", "recent_delta", "long_delta")
+) + ("atypical_hr",)
+PROFILE_VERSION = 2
 
 
 def _number(value):
@@ -68,7 +73,7 @@ def _features(row):
     return row[3]
 
 
-def fit(nights, *, iterations=160, learning_rate=0.08):
+def fit(nights, *, iterations=160, learning_rate=0.08, feature_names=FEATURES):
     """Fit regularized softmax and empirical transition probabilities.
     
     Only training nights may enter this function. The trained artifact is small,
@@ -79,12 +84,18 @@ def fit(nights, *, iterations=160, learning_rate=0.08):
     rows = [r for night in nights for r in night if _features(r)[0] is not None]
     if set(r[1] for r in rows) != set(STAGES):
         raise ValueError("training must contain all four stages with valid HR")
+    feature_names = tuple(feature_names)
+    if feature_names not in (FEATURES, PROFILE_FEATURES):
+        raise ValueError("unsupported feature schema")
+    if any(len(_features(r)) != len(feature_names) for night in nights for r in night):
+        raise ValueError("feature width mismatch")
     columns = [[_features(r)[j] for r in rows if _features(r)[j] is not None]
-               for j in range(len(FEATURES))]
+               for j in range(len(feature_names))]
     centers = [mean(c) if c else 0.0 for c in columns]
     scales = [max(pstdev(c), 1e-6) if c else 1.0 for c in columns]
     available = [bool(c) for c in columns]
-    model = {"version": VERSION, "features": list(FEATURES),
+    model = {"version": VERSION if feature_names == FEATURES else PROFILE_VERSION,
+             "features": list(feature_names),
              "stages": list(STAGES), "centers": centers, "scales": scales,
              "available": available}
     xs = [_vector(r, model) for r in rows]
@@ -148,8 +159,11 @@ def _vector(row, model):
 
 def predict(night, model):
     """Viterbi decoding within contiguous observed spans; gaps stay unknown."""
-    if model["version"] != VERSION or model["features"] != list(FEATURES):
+    schemas = {VERSION: list(FEATURES), PROFILE_VERSION: list(PROFILE_FEATURES)}
+    if schemas.get(model["version"]) != model["features"]:
         raise ValueError("incompatible model")
+    if any(len(_features(r)) != len(model["features"]) for r in night):
+        raise ValueError("feature width mismatch")
     result = [None] * len(night)
     span = []
     for i, row in enumerate(night):
