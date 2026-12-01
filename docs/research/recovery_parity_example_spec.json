@@ -1,0 +1,36 @@
+{
+  "_comment": "Deterministic Recovery Parity Lab example spec. Night 2026-11-24 uses the ONLY genuine WHOOP reference values committed in this repo (docs/research/SLEEP_PARITY_MATRIX_2026-11-24.csv: recovery 61%, HRV 29 ms, RHR 77 bpm). All other nights are SYNTHETIC sensitivity fixtures (reference_* omitted) and are never treated as accuracy evidence. No private captures are included.",
+  "nights": [
+    {
+      "date_key": "2026-11-24",
+      "ln_rmssd": 3.367,
+      "rhr": 77.0,
+      "sleep_hours": 6.35,
+      "sleep_need_hours": 8.0,
+      "sleep_performance": 79.0,
+      "reference_recovery": 61.0,
+      "reference_hrv": 29.0,
+      "reference_rhr": 77.0,
+      "history_ln_rmssd": [3.30, 3.34, 3.31, 3.36, 3.33, 3.35, 3.32, 3.34, 3.36, 3.33, 3.35, 3.34, 3.36, 3.35],
+      "history_rhr": [78.0, 77.5, 78.2, 77.1, 77.8, 77.3, 78.0, 77.6, 77.2, 77.9, 77.4, 77.7, 77.3, 77.5]
+    },
+    {
+      "date_key": "SYNTH-rest-1",
+      "ln_rmssd": 4.10,
+      "rhr": 56.0,
+      "sleep_hours": 7.5,
+      "sleep_need_hours": 8.0,
+      "history_ln_rmssd": [4.0, 4.02, 3.98, 4.05, 4.01, 4.03, 4.0, 4.04, 4.02, 4.06, 4.01, 4.03, 4.05, 4.02, 4.04, 4.03, 4.05, 4.02, 4.04, 4.06, 4.03, 4.05, 4.02, 4.04, 4.05, 4.03, 4.06, 4.04, 4.05, 4.03],
+      "history_rhr": [58.0, 57.8, 58.2, 57.6, 57.9, 58.1, 57.7, 58.0, 57.8, 57.6, 58.1, 57.9, 58.0, 57.7, 57.8, 58.2, 57.6, 57.9, 58.0, 57.8, 57.7, 58.1, 57.9, 58.0, 57.8, 57.6, 57.9, 58.0, 57.8, 57.7]
+    },
+    {
+      "date_key": "SYNTH-strain-1",
+      "ln_rmssd": 3.70,
+      "rhr": 62.0,
+      "sleep_hours": 6.0,
+      "sleep_need_hours": 8.0,
+      "history_ln_rmssd": [4.0, 4.02, 3.98, 4.05, 4.01, 4.03, 4.0, 4.04, 4.02, 4.06, 4.01, 4.03, 4.05, 4.02, 4.04, 4.03, 4.05, 4.02, 4.04, 4.06, 4.03, 4.05, 4.02, 4.04, 4.05, 4.03, 4.06, 4.04, 4.05, 4.03],
+      "history_rhr": [58.0, 57.8, 58.2, 57.6, 57.9, 58.1, 57.7, 58.0, 57.8, 57.6, 58.1, 57.9, 58.0, 57.7, 57.8, 58.2, 57.6, 57.9, 58.0, 57.8, 57.7, 58.1, 57.9, 58.0, 57.8, 57.6, 57.9, 58.0, 57.8, 57.7]
+    }
+  ]
+}

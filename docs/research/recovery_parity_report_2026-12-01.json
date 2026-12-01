@@ -1,0 +1,347 @@
+{
+  "attribution": [
+    {
+      "date_key": "2026-11-24",
+      "dominant_driver": "hrv",
+      "hrv_error_contribution": -0.1619,
+      "production_score": 81.9,
+      "reference_recovery": 61.0,
+      "rhr_error_contribution": 0.0036,
+      "sleep_error_contribution": null,
+      "total_error": 20.9
+    }
+  ],
+  "baseline_investigation": {
+    "max_abs_all_minus_d28": 0.0,
+    "max_abs_all_minus_d7": 0.008571,
+    "points": [
+      {
+        "all_mean": 0.0,
+        "all_minus_d28": null,
+        "all_minus_d7": null,
+        "d28_mean": null,
+        "d7_mean": null,
+        "days_available": 1,
+        "index": 0
+      },
+      {
+        "all_mean": 3.32,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": 0.0,
+        "d28_mean": 3.32,
+        "d7_mean": 3.32,
+        "days_available": 2,
+        "index": 1
+      },
+      {
+        "all_mean": 3.316667,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": 0.0,
+        "d28_mean": 3.316667,
+        "d7_mean": 3.316667,
+        "days_available": 3,
+        "index": 2
+      },
+      {
+        "all_mean": 3.3275,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": 0.0,
+        "d28_mean": 3.3275,
+        "d7_mean": 3.3275,
+        "days_available": 4,
+        "index": 3
+      },
+      {
+        "all_mean": 3.328,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": 0.0,
+        "d28_mean": 3.328,
+        "d7_mean": 3.328,
+        "days_available": 5,
+        "index": 4
+      },
+      {
+        "all_mean": 3.331667,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": 0.0,
+        "d28_mean": 3.331667,
+        "d7_mean": 3.331667,
+        "days_available": 6,
+        "index": 5
+      },
+      {
+        "all_mean": 3.33,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": 0.0,
+        "d28_mean": 3.33,
+        "d7_mean": 3.33,
+        "days_available": 7,
+        "index": 6
+      },
+      {
+        "all_mean": 3.33125,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.004464,
+        "d28_mean": 3.33125,
+        "d7_mean": 3.335714,
+        "days_available": 8,
+        "index": 7
+      },
+      {
+        "all_mean": 3.334444,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.004127,
+        "d28_mean": 3.334444,
+        "d7_mean": 3.338571,
+        "days_available": 9,
+        "index": 8
+      },
+      {
+        "all_mean": 3.334,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.007429,
+        "d28_mean": 3.334,
+        "d7_mean": 3.341429,
+        "days_available": 10,
+        "index": 9
+      },
+      {
+        "all_mean": 3.335455,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.004545,
+        "d28_mean": 3.335455,
+        "d7_mean": 3.34,
+        "days_available": 11,
+        "index": 10
+      },
+      {
+        "all_mean": 3.335833,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.005595,
+        "d28_mean": 3.335833,
+        "d7_mean": 3.341429,
+        "days_available": 12,
+        "index": 11
+      },
+      {
+        "all_mean": 3.337692,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.005165,
+        "d28_mean": 3.337692,
+        "d7_mean": 3.342857,
+        "days_available": 13,
+        "index": 12
+      },
+      {
+        "all_mean": 3.338571,
+        "all_minus_d28": 0.0,
+        "all_minus_d7": -0.008571,
+        "d28_mean": 3.338571,
+        "d7_mean": 3.347143,
+        "days_available": 14,
+        "index": 13
+      }
+    ],
+    "unbounded_matches_from_daily": true
+  },
+  "lab_version": "2026.12.01-recovery-parity-r1",
+  "nights": [
+    {
+      "_baseline_28": 81.9,
+      "_baseline_7": 84.4,
+      "_baseline_all": 81.9,
+      "baseline_sensitivity": {
+        "28": {
+          "days_used": 14,
+          "ln_rmssd_mean": 3.338571,
+          "score": 81.9
+        },
+        "7": {
+          "days_used": 7,
+          "ln_rmssd_mean": 3.347143,
+          "score": 84.4
+        },
+        "all": {
+          "days_used": 14,
+          "ln_rmssd_mean": 3.338571,
+          "score": 81.9
+        }
+      },
+      "date_key": "2026-11-24",
+      "hrv_component": 82.0,
+      "hrv_windows": {
+        "1_production_longest_deep": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "5_pooled_sws_rmssd": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "8_temporally_distributed_sws": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "9_stage_independent_quiet_pooled": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        }
+      },
+      "production_band": "green",
+      "production_level": "HIGH_RECOVERY",
+      "production_score": 81.9,
+      "provenance": {
+        "source": "read-only recovery parity lab",
+        "validated": false,
+        "version": "2026.12.01-recovery-parity-r1"
+      },
+      "recovery_abs_error": 20.900000000000006,
+      "recovery_error": 20.900000000000006,
+      "reference_available": true,
+      "reference_recovery": 61.0,
+      "rhr_component": 85.9,
+      "rr_quality": null,
+      "sleep_component": 79.0
+    },
+    {
+      "_baseline_28": 96.6,
+      "_baseline_7": 97.8,
+      "_baseline_all": 96.6,
+      "baseline_sensitivity": {
+        "28": {
+          "days_used": 28,
+          "ln_rmssd_mean": 4.033571,
+          "score": 96.6
+        },
+        "7": {
+          "days_used": 7,
+          "ln_rmssd_mean": 4.042857,
+          "score": 97.8
+        },
+        "all": {
+          "days_used": 30,
+          "ln_rmssd_mean": 4.032,
+          "score": 96.6
+        }
+      },
+      "date_key": "SYNTH-rest-1",
+      "hrv_component": 97.0,
+      "hrv_windows": {
+        "1_production_longest_deep": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "5_pooled_sws_rmssd": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "8_temporally_distributed_sws": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "9_stage_independent_quiet_pooled": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        }
+      },
+      "production_band": "green",
+      "production_level": "HIGH_RECOVERY",
+      "production_score": 96.6,
+      "provenance": {
+        "source": "read-only recovery parity lab",
+        "validated": false,
+        "version": "2026.12.01-recovery-parity-r1"
+      },
+      "recovery_abs_error": null,
+      "recovery_error": null,
+      "reference_available": false,
+      "reference_recovery": null,
+      "rhr_component": 100.0,
+      "rr_quality": null,
+      "sleep_component": 93.8
+    },
+    {
+      "_baseline_28": 22.5,
+      "_baseline_7": 22.5,
+      "_baseline_all": 22.5,
+      "baseline_sensitivity": {
+        "28": {
+          "days_used": 28,
+          "ln_rmssd_mean": 4.033571,
+          "score": 22.5
+        },
+        "7": {
+          "days_used": 7,
+          "ln_rmssd_mean": 4.042857,
+          "score": 22.5
+        },
+        "all": {
+          "days_used": 30,
+          "ln_rmssd_mean": 4.032,
+          "score": 22.5
+        }
+      },
+      "date_key": "SYNTH-strain-1",
+      "hrv_component": 0.0,
+      "hrv_windows": {
+        "1_production_longest_deep": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "5_pooled_sws_rmssd": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "8_temporally_distributed_sws": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        },
+        "9_stage_independent_quiet_pooled": {
+          "ln_rmssd": null,
+          "rmssd_ms": null,
+          "windows_used": 0
+        }
+      },
+      "production_band": "red",
+      "production_level": "LOW_RECOVERY",
+      "production_score": 22.5,
+      "provenance": {
+        "source": "read-only recovery parity lab",
+        "validated": false,
+        "version": "2026.12.01-recovery-parity-r1"
+      },
+      "recovery_abs_error": null,
+      "recovery_error": null,
+      "reference_available": false,
+      "reference_recovery": null,
+      "rhr_component": 0.0,
+      "rr_quality": null,
+      "sleep_component": 75.0
+    }
+  ],
+  "read_only": true,
+  "summary": {
+    "accuracy_established": true,
+    "aligned_nights": 1,
+    "coverage_pct": 33.33,
+    "nights": 3,
+    "note": "Benchmarked 1 aligned nights (MAE 20.900, bias +20.900).",
+    "reference_nights": 1,
+    "stats": {
+      "bias": 20.900000000000006,
+      "mae": 20.900000000000006,
+      "rmse": 20.900000000000006
+    }
+  }
+}
