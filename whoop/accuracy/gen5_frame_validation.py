@@ -24,7 +24,7 @@ def crc16_modbus(data: bytes) -> int:
 
 
 def decode_frame(data: bytes) -> Frame:
-    if len(data) < 12 or data[0:2] != b"\\xaa\\x01":
+    if len(data) < 12 or data[0:2] != bytes((0xAA, 0x01)):
         raise ValueError("invalid Gen5 start/version or truncated envelope")
     length = int.from_bytes(data[2:4], "little")
     if len(data) != length + 8:
@@ -45,6 +45,6 @@ def encode_frame(frame: Frame) -> bytes:
     length = len(frame.inner) + 4
     if length > 65535:
         raise ValueError("frame too large")
-    prefix = b"\\xaa\\x01" + length.to_bytes(2, "little") + frame.field.to_bytes(2, "little")
+    prefix = bytes((0xAA, 0x01)) + length.to_bytes(2, "little") + frame.field.to_bytes(2, "little")
     return (prefix + crc16_modbus(prefix).to_bytes(2, "little") +
             frame.inner + binascii.crc32(frame.inner).to_bytes(4, "little"))
