@@ -2766,12 +2766,12 @@ final class BandLink: NSObject, ObservableObject {
                 metricsRefreshPending = false
                 recalculateRetainedMetrics()
             }
-            if completed && historicalRecordFrames == 0 {
-                lastMessage = "History sync completed. No new stored sensor records."
-            } else if isStrapStuck {
+            if isStrapStuck {
                 lastMessage = "Strap transfer stopped: band reported records (\(lastDataRangeResponse?.pagesBehind ?? 0) pages behind) but offload was stuck. Re-initiating historical drain."
             } else if historicalRecordFrames == 0 && liveHRNotificationCount == 0 && firmwareRevision?.hasPrefix("50.43.") == true {
                 lastMessage = "Connected, but no history records or live HR arrived. Firmware 50.43.x has reported data-access restrictions; this is not proof of a token issue. Check firmware and retry after verifying band access."
+            } else if completed && historicalRecordFrames == 0 {
+                lastMessage = "History sync completed. No new stored sensor records."
             } else if historicalRecordFrames > 0 {
                 lastMessage = "Received \(historicalRecordFrames) history frames but decoded no samples. Check record version and decoder compatibility; do not discard the raw capture."
             } else {
