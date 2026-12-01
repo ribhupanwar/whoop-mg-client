@@ -53,4 +53,31 @@ final class GPSRunHistoryTests: XCTestCase {
                                splitSeconds: [], route: [])
         XCTAssertNil(run.paceSecondsPerKM)
     }
+
+    func testWatchMetricsCadenceAndQualifiedStrainSerialization() throws {
+        let metrics = GPSRunRecord.WatchMetrics(
+            lastHeartRate: 162.0,
+            activeEnergyKcal: 420.0,
+            savedToAppleHealth: true,
+            cadenceSpm: 176.5,
+            qualifiedStrain: 14.8
+        )
+
+        let encoded = try JSONEncoder().encode(metrics)
+        let decoded = try JSONDecoder().decode(GPSRunRecord.WatchMetrics.self, from: encoded)
+        XCTAssertEqual(decoded.cadenceSpm, 176.5)
+        XCTAssertEqual(decoded.qualifiedStrain, 14.8)
+        XCTAssertEqual(decoded.lastHeartRate, 162.0)
+        XCTAssertEqual(decoded.activeEnergyKcal, 420.0)
+        XCTAssertTrue(decoded.savedToAppleHealth)
+
+        // Backward compatibility: JSON without cadence/strain decodes cleanly with nil
+        let legacyJSON = """
+        {"lastHeartRate": 150.0, "activeEnergyKcal": 300.0, "savedToAppleHealth": false}
+        """.data(using: .utf8)!
+        let legacyDecoded = try JSONDecoder().decode(GPSRunRecord.WatchMetrics.self, from: legacyJSON)
+        XCTAssertEqual(legacyDecoded.lastHeartRate, 150.0)
+        XCTAssertNil(legacyDecoded.cadenceSpm)
+        XCTAssertNil(legacyDecoded.qualifiedStrain)
+    }
 }

@@ -68,6 +68,43 @@ enum StressWindows {
         return (buckets, coveredSeconds)
     }
 
+    /// Stress-only fallback calibration. Use the same validated RR/motion
+    /// windows as the stress series, rather than requiring a separate
+    /// uninterrupted 300-second daily RHR/HRV window. One vote per prior day.
+    /// This never changes the nightly HRV, RHR or Recovery baseline.
+    static func calibration(
+        samples: [V18Sample], excluded: [(start: Int, end: Int)],
+        now: Date, calendar: Calendar = .current
+    ) -> Baseline? {
+        let today = calendar.startOfDay(for: now)
+        guard let start = calendar.date(byAdding: .day, value: -14, to: today) else { return nil }
+        let from = Int(start.timeIntervalSince1970)
+        let until = Int(today.timeIntervalSince1970)
+        let eligible = samples.filter { $0.unix >= from && $0.unix < until }
+        let (buckets, _) = bucketedRR(samples: eligible, excluded: excluded)
+        var byDay: [Date: [(Double, Double)]] = [:]
+        for rows in buckets.values {
+            guard let first = rows.first, let last = rows.last,
+                  calendar.isDate(Date(timeIntervalSince1970: Double(first.unix)),
+                                  inSameDayAs: Date(timeIntervalSince1970: Double(last.unix))),
+                  let ln = Hrv.fromSamples(rows, rrRange: 300...2000).lnRMSSD,
+                  ln.isFinite else { continue }
+            let hrs = rows.map { Double($0.heartRate) }.filter { (35...220).contains($0) }
+            guard hrs.count == rows.count, !hrs.isEmpty else { continue }
+            let day = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(first.unix)))
+            byDay[day, default: []].append((ln, Stats.mean(hrs)))
+        }
+        // Require multiple independent qualifying windows per day, seven prior days.
+        let daily = byDay.keys.sorted().compactMap { day -> (Double, Double)? in
+            guard let rows = byDay[day], rows.count >= 2 else { return nil }
+            return (Stats.mean(rows.map { $0.0 }), Stats.mean(rows.map { $0.1 }))
+        }
+        guard daily.count >= Recovery.minBaselineDays,
+              let baseline = Baseline.fromDaily(lnRMSSD: daily.map { $0.0 }, rhr: daily.map { $0.1 }),
+              baseline.lnRMSSDSD.isFinite, baseline.lnRMSSDSD > 0 else { return nil }
+        return baseline
+    }
+
     /// Share of awake windows in each stress band. `excluded` drops windows
     /// inside sleep periods (for the awake split) and detected workouts (for
     /// the outside-workouts split).
