@@ -108,6 +108,14 @@ struct StressView: View {
                         v2: v2?.outsideWorkoutSplit, legacy: store.band.summary?.outsideWorkoutStress,
                         demoFractions: [0.30, 0.40, 0.30])
                     nocturnalStressPanel(v2?.sleepSplit)
+                    if !demo, let reference = store.whoopComparison, reference.validate(now: context.date), let timestamp = reference.stressTimestamp, let score = reference.stress {
+                        Panel {
+                            SectionTitle("WHOOP reference · stress")
+                            WhoopComparisonCell(label: "Stress", reference: score,
+                                local: reference.stressIsAligned(localUnix: display.lastUnix) ? display.index : nil, unit: "")
+                            Hint("Reference at " + timestamp.formatted(date: .omitted, time: .shortened) + " · differences only for estimates within 60 seconds.")
+                        }
+                    }
                     if !demo { v3ResearchPanel(now: context.date) }
                     if !demo { sleepStressPanel; stressDiagnosticsPanel }
                 }

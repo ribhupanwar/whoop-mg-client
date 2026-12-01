@@ -99,6 +99,15 @@ struct MetricDetailView: View {
                     Hint("WHOOP imported · original source value for this date")
                 }
                 summary(current, history: history)
+                if recoveryMode, !store.isPreview, let reference = store.whoopComparison,
+                   reference.validate(), selectedKey == reference.date {
+                    Panel {
+                        SectionTitle("WHOOP reference · recovery")
+                        WhoopComparisonCell(label: "Recovery", reference: reference.recovery, local: current?.usesWHOOP(.recovery) == false ? current?.value(.recovery) : nil, unit: "pts")
+                        WhoopComparisonCell(label: "HRV", reference: reference.hrvMs, local: current?.usesWHOOP(.hrv) == false ? current?.value(.hrv) : nil, unit: "ms")
+                        WhoopComparisonCell(label: "RHR", reference: reference.rhrBpm, local: current?.usesWHOOP(.rhr) == false ? current?.value(.rhr) : nil, unit: "bpm")
+                    }
+                }
                 if recoveryMode { behaviorCard } else { activities }
                 Text("Weekly Trends").font(StrapTypography.body(19, weight: .semibold)).padding(.vertical, 18)
                 ForEach(metrics) { metric in

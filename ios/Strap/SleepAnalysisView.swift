@@ -88,6 +88,17 @@ struct SleepAnalysisView: View {
             VStack(alignment: .leading, spacing: 0) {
                 performancePanel
                 componentsPanel
+                if !demo, !sleepPending, let reference = store.whoopComparison, reference.validate(),
+                   let session, reference.nightIsAligned(endUnixExclusive: session.endUnix) {
+                    Panel {
+                        SectionTitle("WHOOP reference · sleep")
+                        WhoopComparisonCell(label: "Sleep performance", reference: reference.sleepPerformance, local: analysis?.performancePct, unit: "pts")
+                        if let start = reference.sleepStart, let end = reference.sleepEnd {
+                            Text("Start difference: " + String(format: "%+.1f min", (Double(session.startUnix) - start.timeIntervalSince1970) / 60))
+                            Text("End difference: " + String(format: "%+.1f min", (Double(session.endUnix) - end.timeIntervalSince1970) / 60))
+                        }
+                    }
+                }
                 if !demo { experimentalScorePanel }
                 if sleepPending {
                     Text("Waiting for band history to confirm sleep.")
