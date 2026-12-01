@@ -915,7 +915,6 @@ if store.band.summary?.latestSleepOnsetPending != true,
                         .accessibilityIdentifier("home.sleep.continue")
                         .accessibilityHint("Keep automatic sleep detection and do not save a manual wake time")
                     }
-                    }
                     if currentSleepEditorSnapshot == nil {
                         Text("Sleep history is updating. Wake-time editing is available when the current window is ready.")
                             .font(StrapTypography.body(11))
