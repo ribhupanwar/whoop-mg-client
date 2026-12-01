@@ -779,14 +779,26 @@ enum SleepDetect {
             return nil
         }
         let resting = Stats.median(reference.map { Double($0.heartRate) })
-        let interruption = (wake..<(wake + 3 * 60)).compactMap { rows[$0] }
-        guard interruption.filter({
-            observed($0) && Double($0.heartRate) >= resting + 10
-                && ($0.dynamicAccelG ?? 0) >= 0.08
-        }).count >= 30 else {
+        let interruption = (wake..<(wake + 3 * 60)).compactMap { rows[$0] }.filter(observed)
+        let elevated = interruption.filter { Double($0.heartRate) >= resting + 10 }
+        let strongMotion = elevated.filter { ($0.dynamicAccelG ?? 0) >= 0.08 }.count
+        let moderateMotion = elevated.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
+        // A brief awakening can raise HR while the band still declares sleep
+        // and the wrist moves only moderately. Do not simply lower the original
+        // high-motion gate: the alternate route requires dense observations and
+        // later five consecutive minutes of positively declared, quiet sleep.
+        let strongInterruption = strongMotion >= 30
+        let moderateInterruption = interruption.count >= 150 && elevated.count >= 30
+            && moderateMotion >= 10 && interruption.filter { $0.sleepState == 2 }.count >= 120
+        guard strongInterruption || moderateInterruption else {
             traceSink?(["gate": "shortResumption", "verdict": "noObservedInterruption", "wake": wake])
             return nil
         }
+        let requiresDeclaredResumption = !strongInterruption
+        traceSink?(["gate": "shortResumption", "verdict": requiresDeclaredResumption
+                    ? "moderateInterruption" : "strongInterruption", "wake": wake,
+                    "observed": interruption.count, "elevated": elevated.count,
+                    "strongMotion": strongMotion, "moderateMotion": moderateMotion])
 
         func stableAngle(_ quiet: [V18Sample]) -> Bool {
             let vectors = quiet.compactMap { row -> (Double, Double, Double)? in
@@ -808,6 +820,7 @@ enum SleepDetect {
         var firstQuiet: Int?
         var quietMinutes = 0
         var declaredMinutes = 0
+        var consecutiveDeclaredMinutes = 0
         var nearBaselineMinutes = 0
         var rejectedMinutes = 0
         var lastQuietEnd: Int?
@@ -825,6 +838,20 @@ enum SleepDetect {
             let settled = window.count >= 50 && quiet.count >= 38 && quietHR <= resting + 6
             let declared = settled && quiet.filter { $0.sleepState == 2 }.count >= 38
             let returned = settled && stableAngle(quiet.filter { $0.sleepState == 3 })
+            // Once the weaker route has independently confirmed sleep, stop
+            // at corroborated activity in a band-up minute. Do not bridge that
+            // wake into a later quiet sitting interval with the same up state.
+            if requiresDeclaredResumption, confirmed,
+               window.filter({ $0.sleepState == 3 }).count >= 38 {
+                let activeHR = window.filter { Double($0.heartRate) >= resting + 10 }
+                if activeHR.count >= 15,
+                   activeHR.filter({ ($0.dynamicAccelG ?? 0) >= 0.015 }).count >= 10 {
+                    traceSink?(["gate": "resumptionMinute", "verdict": "corroboratedFinalWake",
+                                "start": minute])
+                    break
+                }
+            }
+            consecutiveDeclaredMinutes = declared ? consecutiveDeclaredMinutes + 1 : 0
             let decision = declared ? "bandSleepAndSettled" : returned ? "latchedUpAndSettled" : "rejected"
             if let traceSink {
                 var event: [String: Any] = ["gate": "resumptionMinute", "verdict": decision, "start": minute,
@@ -846,7 +873,9 @@ enum SleepDetect {
                 // Stable wrist angle alone cannot distinguish sleep from resting
                 // after getting up. With a latched up state, require most quiet
                 // minutes to return to the preceding sleep HR.
-                if declaredMinutes >= 5 || (quietMinutes >= 6 && nearBaselineMinutes >= 4) {
+                if requiresDeclaredResumption {
+                    if consecutiveDeclaredMinutes >= 5 { confirmed = true }
+                } else if declaredMinutes >= 5 || (quietMinutes >= 6 && nearBaselineMinutes >= 4) {
                     confirmed = true
                 }
             } else if firstQuiet != nil {

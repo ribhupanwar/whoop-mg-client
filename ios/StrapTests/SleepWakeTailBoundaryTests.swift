@@ -288,6 +288,52 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         }) + awake).first?.endUnix, interruption - 1)
     }
 
+    // Synthetic regression for a dense low-motion bathroom interruption:
+    // strong joint evidence is below the legacy threshold, but later state=2
+    // with resting HR independently confirms return to sleep.
+    func testModerateMorningInterruptionRequiresDeclaredResumptionAndStopsAtFinalWake() throws {
+        let start = try XCTUnwrap(Calendar.current.date(from: DateComponents(
+            year: 2026, month: 11, day: 18, hour: 0, minute: 0)))
+        let onset = Int(start.timeIntervalSince1970)
+        let wake = onset + 6 * 3600
+        let period = SleepPeriod(startUnix: onset, endUnix: wake - 1,
+                                 quietFraction: 0.99, meanHR: 60, wakeEvents: 0)
+        let before = (onset..<wake).map { row($0, hr: 60, accel: 0.008, state: 2) }
+        func replay(motion: Bool, declared: Bool, sparse: Bool = false) -> [V18Sample] {
+            var rows = before
+            for offset in 0..<(38 * 60) {
+                let minute = offset / 60
+                let second = offset % 60
+                if sparse && minute < 3 && second.isMultiple(of: 2) { continue }
+                let up = minute >= 16
+                let active = (minute == 0 && second < 40)
+                    || (minute == 1 && second < 20) || (minute == 3 && second < 40)
+                    || (minute == 18 && second < 20) || minute >= 27
+                var accel = 0.008
+                if minute == 0 && motion && second < 12 {
+                    accel = second < 6 ? 0.10 : 0.025
+                } else if minute == 18 && second < 12 {
+                    accel = 0.025
+                } else if minute >= 27 {
+                    accel = 0.15
+                }
+                rows.append(row(wake + offset, hr: active ? 75 : 60, accel: accel,
+                                state: (up || (!declared && minute >= 2)) ? 3 : 2))
+            }
+            return rows
+        }
+        let horizon = wake + 38 * 60
+        let valid = replay(motion: true, declared: true)
+        XCTAssertEqual(SleepDetect.observedShortResumption(after: period, samples: valid,
+                                                            before: horizon), wake + 18 * 60 - 1)
+        XCTAssertNil(SleepDetect.observedShortResumption(after: period,
+            samples: replay(motion: false, declared: true), before: horizon))
+        XCTAssertNil(SleepDetect.observedShortResumption(after: period,
+            samples: replay(motion: true, declared: false), before: horizon))
+        XCTAssertNil(SleepDetect.observedShortResumption(after: period,
+            samples: replay(motion: true, declared: true, sparse: true), before: horizon))
+    }
+
     func testStableWristAfterFinalWakeDoesNotImplyResumption() throws {
         let (early, wake, _) = capture(upSeconds: 0)
         let movementEnd = wake + 3 * 60
