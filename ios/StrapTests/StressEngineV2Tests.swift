@@ -555,6 +555,43 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(later.band, "LAST ESTIMATE")
     }
 
+    func testMonitorLabelsProvisionalLiveHROnlyAndDoesNotInventHistory() {
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)
+        let now = samples.last!.unix + 20
+        let result = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc)
+        guard let reference = result.reference else {
+            XCTFail("Expected personal reference")
+            return
+        }
+        let provisional = StressEngineV2.estimateLiveHeartRate(
+            hr: 75, observedUnix: now - 1, reference: reference,
+            nowUnix: now, onWrist: true, workoutActive: false
+        )
+        let legacy = StressResult(index: 2.9, reason: nil, diagnostics: nil)
+        let monitor = StressMonitorPresentation(
+            v2: result, legacy: legacy, legacySeries: [],
+            now: Date(timeIntervalSince1970: Double(now)),
+            calendar: utc, provisionalLive: provisional
+        )
+        XCTAssertTrue(monitor.isProvisionalLive)
+        XCTAssertEqual(monitor.index, provisional?.index)
+        XCTAssertEqual(monitor.method, .hrOnly)
+        XCTAssertEqual(monitor.confidence, .low)
+        XCTAssertTrue(monitor.status.contains("Live HR"))
+        // Live HR fallback must not be backfilled as historical observations.
+        XCTAssertEqual(monitor.series.count,
+                       result.minutes.filter {
+                           utc.isDate(Date(timeIntervalSince1970: Double($0.unix)),
+                                      inSameDayAs: Date(timeIntervalSince1970: Double(now)))
+                       }.count)
+        let stale = StressMonitorPresentation(
+            v2: result, legacy: legacy, legacySeries: [],
+            now: Date(timeIntervalSince1970: Double(now + 91)),
+            calendar: utc, provisionalLive: provisional
+        )
+        XCTAssertFalse(stale.isProvisionalLive)
+    }
+
     func testMonitorFallsBackWhenV2HasNoEvidence() {
         let now = 1_700_049_600
         let result = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc)
