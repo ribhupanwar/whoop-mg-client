@@ -3,6 +3,22 @@ from whoop.accuracy.gen5_frame_validation import Frame, decode_frame, encode_fra
 
 
 class Gen5FrameValidationTests(unittest.TestCase):
+    def test_captured_client_hello_vector(self):
+        # Public WHOOP 5/MG captured hello; checks full wire layout and both CRCs.
+        raw = bytes.fromhex("AA 01 08 00 00 01 E6 71 23 01 91 01 36 3E 5C 8D")
+        frame = decode_frame(raw)
+        self.assertEqual(frame.field, 0x0100)
+        self.assertEqual(frame.inner, bytes.fromhex("23 01 91 01"))
+        self.assertEqual(encode_frame(frame), raw)
+
+    def test_unaligned_payload_rejected(self):
+        with self.assertRaisesRegex(ValueError, "aligned"):
+            encode_frame(Frame(0x0100, bytes.fromhex("23 01 91")))
+
+    def test_short_frame_rejected(self):
+        with self.assertRaises(ValueError):
+            decode_frame(bytes.fromhex("AA 01 04 00 00 01"))
+
     def test_crc16_standard_vector(self):
         self.assertEqual(crc16_modbus(b"123456789"), 0x4B37)
 
