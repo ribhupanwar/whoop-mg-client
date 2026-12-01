@@ -2337,3 +2337,53 @@ struct SeededRandom: RandomNumberGenerator {
         return state
     }
 }
+
+ 
+// MARK: - 60-second RSA shadow estimator (not production)
+final class RespirationSixtySecondShadowTests: XCTestCase {
+    func testFourteenBreathsPerMinuteSyntheticRSA() throws {
+        let grid = (0..<960).map { index -> Double in
+            let time = Double(index) / Respiration.resampleHz
+            return 30 * sin(2 * .pi * (14.0 / 60.0) * time)
+        }
+        let rates = Respiration.shadowSixtySecondSpectralRates(grid, medianRRSeconds: 0.9)
+        XCTAssertEqual(rates.count, 4)
+        for rate in rates { XCTAssertEqual(rate, 14, accuracy: 0.6) }
+    }
+
+    func testFlatAndShortWindowsDoNotProduceRate() {
+        XCTAssertTrue(Respiration.shadowSixtySecondSpectralRates(
+            Array(repeating: 0, count: 960), medianRRSeconds: 0.9
+        ).isEmpty)
+        XCTAssertTrue(Respiration.shadowSixtySecondSpectralRates(
+            Array(repeating: 10, count: 239), medianRRSeconds: 0.9
+        ).isEmpty)
+    }
+
+    func testBeatNyquistPreventsUnsupportedRespiration() {
+        let grid = (0..<480).map { index -> Double in
+            let time = Double(index) / Respiration.resampleHz
+            return sin(2 * .pi * 0.3 * time)
+        }
+        XCTAssertTrue(Respiration.shadowSixtySecondSpectralRates(
+            grid, medianRRSeconds: 2.0
+        ).isEmpty)
+    }
+
+    func testSupportedPeakBelowBeatNyquistRemainsAvailable() {
+        let grid = (0..<480).map { index -> Double in
+            let time = Double(index) / Respiration.resampleHz
+            return sin(2 * .pi * 0.20 * time)
+        }
+        let rates = Respiration.shadowSixtySecondSpectralRates(grid, medianRRSeconds: 2.0)
+        XCTAssertEqual(rates.count, 2)
+        for rate in rates { XCTAssertEqual(rate, 12, accuracy: 0.6) }
+        XCTAssertTrue(Respiration.shadowSixtySecondSpectralRates(grid, medianRRSeconds: .infinity).isEmpty)
+    }
+
+    func testMotionAndMissingRRCannotGenerateShadowCandidate() {
+        let moving = pacedRRStretch(10_000, 360, hr: 60, accel: 0.25, rr: [900, 1100])
+        let missing = stretch(11_000, 360, hr: 60, accel: 0.01)
+        XCTAssertTrue(Respiration.shadowSixtySecondRates(moving + missing).isEmpty)
+    }
+}
