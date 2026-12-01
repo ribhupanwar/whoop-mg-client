@@ -1079,8 +1079,14 @@ def merge_nocturnal_periods(
 
         # Morning lie-in exclusion (< 0.5x main sleep duration after 06:00)
         from datetime import datetime, timezone
-        next_dt = datetime.fromtimestamp(next_period.start_unix, timezone.utc)
-        if 6 <= next_dt.hour < 12 and current.duration_s >= 3 * 3600 and next_period.duration_s < 0.5 * current.duration_s:
+        next_dt = datetime.fromtimestamp(next_period.start_unix, timezone.utc) + tz_offset
+        # A short, well-observed bathroom-scale gap followed by <1h of resumed
+        # sleep is not a separate morning lie-in. The normal nocturnal, worn
+        # coverage and activity gates below still decide whether it can merge.
+        short_resumption = gap >= 0 and gap <= 30 * 60 and next_period.duration_s < 60 * 60
+        if (6 <= next_dt.hour < 12 and current.duration_s >= 3 * 3600
+                and next_period.duration_s < 0.5 * current.duration_s
+                and not short_resumption):
             merged.append(current)
             current = next_period
             continue
