@@ -76,8 +76,14 @@ extension MGEcgPacket {
     /// last `window` samples. Research-only; never a production HRV value.
     func variabilityCandidate(window: Int = 30, scale: Double = 2.0) -> R17VariabilityCandidate {
         let raw = status?.variabilityRaw
+        // The documented comparison needs a complete requested window;
+        // a short packet is not evidence of a matching callback statistic.
+        guard window >= 2, scale.isFinite, scale > 0 else {
+            return R17VariabilityCandidate(variabilityRaw: raw, window: 0,
+                                           candidateValue: nil, matches: false)
+        }
         let tail = Array(samples.suffix(window))
-        guard raw != nil, tail.count >= 2 else {
+        guard raw != nil, tail.count == window else {
             return R17VariabilityCandidate(variabilityRaw: raw, window: tail.count,
                                            candidateValue: nil, matches: false)
         }

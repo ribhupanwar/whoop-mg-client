@@ -209,7 +209,7 @@ def variability_candidate(packet: R17Packet) -> VariabilityCandidate:
     raw = packet.status.variability_raw
     window = packet.samples[-CANDIDATE_WINDOW:]
     rsd = rms_successive_difference(window)
-    if raw is None or rsd is None:
+    if raw is None or len(window) != CANDIDATE_WINDOW or rsd is None:
         return VariabilityCandidate(raw, len(window), None, False)
     candidate = CANDIDATE_SCALE * rsd
     return VariabilityCandidate(raw, len(window), candidate, round(candidate) == raw)
