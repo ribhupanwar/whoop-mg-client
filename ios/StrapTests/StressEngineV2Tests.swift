@@ -158,6 +158,53 @@ final class StressEngineV2Tests: XCTestCase {
         }
     }
 
+    func testProvisionalLiveHROnlyUsesPersonalCalibrationWithoutInventedRR() {
+        let now = 1_700_400_000
+        let reference = StressEngineV2.QuietAwakeReference(
+            hrMean: 60, hrMAD: 5, lnRMSSDMedian: 3.7, lnRMSSDMAD: 0.25,
+            calibrationDays: 3, dateRangeStart: now - 3 * 86_400,
+            dateRangeEnd: now - 60
+        )
+        let point = StressEngineV2.estimateLiveHeartRate(
+            hr: 75, observedUnix: now - 1, reference: reference,
+            nowUnix: now, onWrist: true, workoutActive: false
+        )
+        XCTAssertEqual(point?.method, .hrOnly)
+        XCTAssertEqual(point?.confidence, .low)
+        XCTAssertEqual(point?.source, .none)
+        XCTAssertEqual(point?.index, 3)
+        XCTAssertEqual(point?.rrBeats, 0)
+        XCTAssertEqual(point?.measuredDurationSeconds, 0)
+        XCTAssertEqual(point?.estimated, true)
+        XCTAssertTrue(point?.provenance.contains("motion unverified") == true)
+    }
+
+    func testProvisionalLiveHRRejectsStaleOffWristWorkoutAndMotion() {
+        let now = 1_700_400_000
+        let reference = StressEngineV2.QuietAwakeReference(
+            hrMean: 60, hrMAD: 5, lnRMSSDMedian: 3.7, lnRMSSDMAD: 0.25,
+            calibrationDays: 3, dateRangeStart: now - 3 * 86_400,
+            dateRangeEnd: now - 60
+        )
+        func point(
+            _ timestamp: Int = now, _ wrist: Bool = true,
+            _ workout: Bool = false, _ motion: Double? = nil
+        ) -> StressEngineV2.StressMinute? {
+            StressEngineV2.estimateLiveHeartRate(
+                hr: 75, observedUnix: timestamp, reference: reference,
+                nowUnix: now, onWrist: wrist, workoutActive: workout,
+                motionG: motion
+            )
+        }
+        XCTAssertNil(point(now - 11))
+        XCTAssertNil(point(now + 1))
+        XCTAssertNil(point(now, false))
+        XCTAssertNil(point(now, true, true))
+        XCTAssertNil(point(now, true, false, 0.4))
+        XCTAssertNil(point(now, true, false, .nan))
+        XCTAssertNotNil(point(now, true, false, 0.01))
+    }
+
     // MARK: - Motion gating
 
     func testHighMotionDisqualifiesHRVScoring() {
