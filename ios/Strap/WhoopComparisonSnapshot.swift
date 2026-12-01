@@ -36,6 +36,14 @@ struct WhoopComparisonSnapshot: Codable, Equatable {
         return true
     }
 
+    /// Sleep sessions have an exclusive end; use the last recorded second,
+    /// consistent with DatedRecovery, rather than the next day at midnight.
+    func nightIsAligned(endUnixExclusive: Int?, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard let end = endUnixExclusive, end > 0,
+              Double(end - 1) <= now.timeIntervalSince1970 else { return false }
+        return Self.dayString(Date(timeIntervalSince1970: Double(end - 1)), calendar: calendar) == date
+    }
+
     func stressIsAligned(localUnix: Int?) -> Bool {
         guard let timestamp = stressTimestamp, let localUnix else { return false }
         return abs(timestamp.timeIntervalSince1970 - Double(localUnix)) <= 60

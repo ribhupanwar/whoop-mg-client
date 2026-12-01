@@ -571,9 +571,12 @@ struct HomeView: View {
             .frame(height: 108)
             if !demo {
                 if let reference = store.whoopComparison, reference.validate() {
+                    // The latest published night can be from yesterday after a missed sync.
+                    let alignedNight = reference.nightIsAligned(endUnixExclusive: store.band.latestSleepSession?.endUnix)
+                        && store.band.summary?.latestSleepPublicationPending != true
                     HStack(spacing: AppLayout.ringGap) {
-                        WhoopComparisonCell(label: "Sleep", reference: reference.sleepPerformance, local: sleepPercent.map(Double.init), unit: "pts")
-                        WhoopComparisonCell(label: "Recovery", reference: reference.recovery, local: recoveryScore, unit: "pts")
+                        WhoopComparisonCell(label: "Sleep", reference: reference.sleepPerformance, local: alignedNight ? sleepPercent.map(Double.init) : nil, unit: "pts")
+                        WhoopComparisonCell(label: "Recovery", reference: reference.recovery, local: alignedNight ? recoveryScore : nil, unit: "pts")
                         WhoopComparisonCell(label: "Strain", reference: reference.strain, local: strain, unit: "")
                     }
                 }

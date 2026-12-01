@@ -18,6 +18,16 @@ final class WhoopComparisonSnapshotTests: XCTestCase {
         XCTAssertTrue(s.validate(now: now, calendar: utc))
         XCTAssertFalse(s.validate(now: now.addingTimeInterval(86400), calendar: utc))
     }
+    func testNightAlignmentRejectsMissingStaleAndFutureSessions() throws {
+        let s = try snapshot("\"recovery\":70")
+        let today = Int(utc.startOfDay(for: now).timeIntervalSince1970)
+        XCTAssertTrue(s.nightIsAligned(endUnixExclusive: Int(now.timeIntervalSince1970), now: now, calendar: utc))
+        XCTAssertFalse(s.nightIsAligned(endUnixExclusive: nil, now: now, calendar: utc))
+        XCTAssertFalse(s.nightIsAligned(endUnixExclusive: 0, now: now, calendar: utc))
+        XCTAssertFalse(s.nightIsAligned(endUnixExclusive: today, now: now, calendar: utc))
+        XCTAssertTrue(s.nightIsAligned(endUnixExclusive: today + 1, now: now, calendar: utc))
+        XCTAssertFalse(s.nightIsAligned(endUnixExclusive: Int(now.timeIntervalSince1970) + 60, now: now, calendar: utc))
+    }
     func testRejectsOutOfRangeAndUnpairedFields() throws {
         XCTAssertFalse(try snapshot("\"recovery\":101").validate(now: now, calendar: utc))
         XCTAssertFalse(try snapshot("\"stress\":1.5").validate(now: now, calendar: utc))

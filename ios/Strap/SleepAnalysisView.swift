@@ -88,8 +88,8 @@ struct SleepAnalysisView: View {
             VStack(alignment: .leading, spacing: 0) {
                 performancePanel
                 componentsPanel
-                if !demo, let reference = store.whoopComparison, reference.validate(),
-                   let session, WhoopComparisonSnapshot.dayString(Date(timeIntervalSince1970: Double(session.endUnix))) == reference.date {
+                if !demo, !sleepPending, let reference = store.whoopComparison, reference.validate(),
+                   let session, reference.nightIsAligned(endUnixExclusive: session.endUnix) {
                     Panel {
                         SectionTitle("WHOOP reference · sleep")
                         WhoopComparisonCell(label: "Sleep performance", reference: reference.sleepPerformance, local: analysis?.performancePct, unit: "pts")
