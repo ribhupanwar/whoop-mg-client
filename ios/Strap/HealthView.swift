@@ -492,7 +492,7 @@ struct HealthView: View {
             }
             if let oxygen = store.band.oxygenWindowEvidence {
                 let value = oxygen.candidateMean.map { String(format: "%.1f", $0) } ?? "—"
-                Text("Oxygen burst candidate: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) windows · last capture only, uncalibrated")
+                Text("Oxygen burst median: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) qualifying/observed bursts · \(oxygen.acceptedSeconds) accepted seconds · latest sync, uncalibrated; separate from nightly mean above")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
