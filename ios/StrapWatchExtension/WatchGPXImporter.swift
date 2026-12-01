@@ -174,7 +174,19 @@ private class GPXParserDelegate: NSObject, XMLParserDelegate {
                 }
             }
         case "hr":
-            // Garmin heart rate extension
+            // Garmin heart rate extension (both plain <hr> and <gpxtpx:hr>)
+            if var point = currentTrackPoint,
+               let hr = Int(currentText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                currentTrackPoint = GPXTrackPoint(
+                    latitude: point.latitude,
+                    longitude: point.longitude,
+                    elevation: point.elevation,
+                    time: point.time,
+                    heartRate: hr
+                )
+            }
+        case "gpxtpx:hr":
+            // Garmin TrackPointExtension heart rate (namespace-prefixed)
             if var point = currentTrackPoint,
                let hr = Int(currentText.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 currentTrackPoint = GPXTrackPoint(
