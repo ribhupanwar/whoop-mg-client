@@ -1167,7 +1167,7 @@ extension Hrv {
             var pairs = 0
             for j in 1..<nn.count {
                 // Only count successive differences within the same contiguous run
-                if ts[j] - ts[j - 1] <= 2 { // allow 1-2s gap tolerance
+                if (0...1).contains(ts[j] - ts[j - 1]) { // same-second or adjacent-second only; never bridge missing seconds
                     let d = nn[j] - nn[j - 1]
                     sqDiff += d * d
                     pairs += 1

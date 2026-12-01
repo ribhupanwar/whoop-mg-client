@@ -2200,6 +2200,23 @@ final class HrvObservationOnlyDiagnosticsTests: XCTestCase {
         XCTAssertNil(Hrv.medianOfWindowedRMSSD(nn, timestamps: timestamps))
     }
 
+    /// A missing second must break the shadow RMSSD successive-pair chain.
+    /// Twenty-one beats spaced two seconds apart provide zero clean pairs.
+    func testMedianOfWindowedRmssdNeverBridgesMissingSeconds() {
+        let nn = (0..<21).map { $0.isMultiple(of: 2) ? 800.0 : 810.0 }
+        let timestamps = (0..<21).map { $0 * 2 }
+        XCTAssertNil(Hrv.medianOfWindowedRMSSD(nn, timestamps: timestamps))
+    }
+
+    /// A continuous series remains eligible under the stricter gap gate.
+    func testMedianOfWindowedRmssdAcceptsAdjacentSeconds() {
+        let nn = (0..<21).map { $0.isMultiple(of: 2) ? 800.0 : 810.0 }
+        guard let value = Hrv.medianOfWindowedRMSSD(nn, timestamps: Array(0..<21)) else {
+            return XCTFail("Expected contiguous shadow HRV window")
+        }
+        XCTAssertEqual(value, 10.0, accuracy: 0.001)
+    }
+
     /// Median-of-windowed RMSSD with mismatched lengths returns nil
     func testMedianOfWindowedRmssdMismatchedLengths() {
         XCTAssertNil(Hrv.medianOfWindowedRMSSD([800, 810], timestamps: [0]))
