@@ -330,6 +330,33 @@ enum StressEngineV2 {
         return nil
     }
 
+    /// Provisional HR-only stress when live RR is too sparse for an NN window.
+    /// This is NOT a WHOOP-equivalent score or a durable scored minute.
+    /// Require a fresh, on-wrist HR reading and a real personal calibration;
+    /// unknown motion lowers confidence rather than pretending it is quiet.
+    static func estimateLiveHeartRate(
+        hr: Int, observedUnix: Int, reference: QuietAwakeReference,
+        nowUnix: Int, onWrist: Bool, workoutActive: Bool,
+        motionG: Double? = nil
+    ) -> StressMinute? {
+        guard onWrist, !workoutActive, validReference(reference, nowUnix: nowUnix),
+              (35...220).contains(hr), (0...10).contains(nowUnix - observedUnix) else {
+            return nil
+        }
+        if let motionG {
+            guard motionG.isFinite, (0...0.10).contains(motionG) else { return nil }
+        }
+        let score = hrOnlyScore(hr: hr, reference: reference)
+        return StressMinute(
+            unix: observedUnix, index: score.index, unclampedScore: score.unclamped,
+            method: .hrOnly, confidence: .low, source: .none,
+            rrBeats: 0, hr: hr, measuredDurationSeconds: 0, estimated: true,
+            provenance: motionG == nil
+                ? "Provisional live HR; motion unverified; personal awake baseline"
+                : "Provisional live HR; quiet IMU motion; personal awake baseline"
+        )
+    }
+
     // MARK: - Minute evidence construction
 
     private static func buildMinuteEvidence(
