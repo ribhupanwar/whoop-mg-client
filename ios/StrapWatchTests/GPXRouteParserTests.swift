@@ -1,5 +1,6 @@
 import XCTest
 @testable import StrapWatchExtension
+import CoreLocation
 
 final class GPXRouteParserTests: XCTestCase {
     
@@ -88,7 +89,7 @@ final class GPXRouteParserTests: XCTestCase {
         for i in 0..<100 {
             let lat = 37.7749 + Double(i) * 0.00001
             let lon = -122.4194 + Double(i) * 0.00001
-            let loc = CLLocation(latitude: lat, longitude: lon, timestamp: start.addingTimeInterval(Double(i)))
+            let loc = CLLocation(coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: start.addingTimeInterval(Double(i)))
             route.append(loc)
         }
         
@@ -96,16 +97,16 @@ final class GPXRouteParserTests: XCTestCase {
         
         // Should keep start, end, and maybe a few intermediate points
         XCTAssertLessThan(simplified.count, route.count)
-        XCTAssertEqual(simplified.first?.coordinate.latitude, route.first?.coordinate.latitude, accuracy: 0.0001)
-        XCTAssertEqual(simplified.last?.coordinate.latitude, route.last?.coordinate.latitude, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(simplified.first?.coordinate.latitude), try XCTUnwrap(route.first?.coordinate.latitude), accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(simplified.last?.coordinate.latitude), try XCTUnwrap(route.last?.coordinate.latitude), accuracy: 0.0001)
     }
     
     func testRouteDistance() throws {
         var route: [CLLocation] = []
         
         // ~100m segments
-        route.append(CLLocation(latitude: 37.7749, longitude: -122.4194, timestamp: Date()))
-        route.append(CLLocation(latitude: 37.7758, longitude: -122.4194, timestamp: Date())) // ~100m north
+        route.append(CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date()))
+        route.append(CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7758, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date())) // ~100m north
         
         let distance = GPXRouteParser.routeDistance(route)
         
@@ -116,16 +117,16 @@ final class GPXRouteParserTests: XCTestCase {
     func testRouteBounds() throws {
         var route: [CLLocation] = []
         
-        route.append(CLLocation(latitude: 37.7749, longitude: -122.4194, timestamp: Date()))
-        route.append(CLLocation(latitude: 37.7759, longitude: -122.4184, timestamp: Date()))
-        route.append(CLLocation(latitude: 37.7739, longitude: -122.4204, timestamp: Date()))
+        route.append(CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date()))
+        route.append(CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7759, longitude: -122.4184), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date()))
+        route.append(CLLocation(coordinate: CLLocationCoordinate2D(latitude: 37.7739, longitude: -122.4204), altitude: 0, horizontalAccuracy: 5, verticalAccuracy: 5, timestamp: Date()))
         
         let bounds = GPXRouteParser.routeBounds(route)
         
         XCTAssertNotNil(bounds)
-        XCTAssertEqual(bounds?.minLat, 37.7739, accuracy: 0.0001)
-        XCTAssertEqual(bounds?.maxLat, 37.7759, accuracy: 0.0001)
-        XCTAssertEqual(bounds?.minLon, -122.4204, accuracy: 0.0001)
-        XCTAssertEqual(bounds?.maxLon, -122.4184, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(bounds?.minLat), 37.7739, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(bounds?.maxLat), 37.7759, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(bounds?.minLon), -122.4204, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(bounds?.maxLon), -122.4184, accuracy: 0.0001)
     }
 }

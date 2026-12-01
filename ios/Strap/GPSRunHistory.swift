@@ -12,6 +12,8 @@ struct GPSRunRecord: Codable, Identifiable, Equatable {
         let lastHeartRate: Double?
         let activeEnergyKcal: Double?
         let savedToAppleHealth: Bool
+        var cadenceSpm: Double? = nil
+        var qualifiedStrain: Double? = nil
     }
 
     var id: UUID

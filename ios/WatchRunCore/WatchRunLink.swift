@@ -45,7 +45,9 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
                                     unix: $0.date.timeIntervalSince1970, accuracyMeters: $0.accuracy)
                     }
                 }, watchMetrics: .init(lastHeartRate: run.heartRate, activeEnergyKcal: run.calories,
-                                       savedToAppleHealth: run.healthSaved))
+                                       savedToAppleHealth: run.healthSaved,
+                                       cadenceSpm: run.cadenceSpm,
+                                       qualifiedStrain: run.qualifiedStrain))
                 guard GPSRunRecorder.shared.acceptWatchRun(record) else { return }
                 try self.files.write(true, to: receipt)
                 session.transferUserInfo(["receipt": id])
