@@ -125,6 +125,79 @@ enum Respiration {
         )
     }
 
+    // MARK: - Experimental 60-second spectral respiration (research only)
+    /// Independent candidate from public 60-second f²-weighted RSA research.
+    /// Never feeds the production RespRate; a candidate is not a calibrated measurement.
+    /// Uses the same quiet/worn, gap, replay and beat-coverage gates as estimate(_:).
+    static func shadowSixtySecondRates(_ samples: [V18Sample]) -> [Double] {
+        var output: [Double] = []
+        for segment in beatSegments(samples) {
+            guard segment.count >= minBeats,
+                  let first = segment.first, let last = segment.last else { continue }
+            let span = Double(last.unix - first.unix + 1)
+            let duration = segment.reduce(0.0) { $0 + Double($1.rr) / 1000.0 }
+            guard duration <= span * 1.05, duration >= span * minimumBeatCoverage else { continue }
+            var elapsed = 0.0
+            let times = segment.map { beat -> Double in
+                elapsed += Double(beat.rr) / 1000.0
+                return elapsed
+            }
+            guard elapsed >= 60.0, times.count >= 2 else { continue }
+            let grid = detrend(resampleBeatTimes(times, values: segment.map { $0.rr }))
+            let medianRR = Stats.median(segment.map { Double($0.rr) / 1000.0 })
+            output += shadowSixtySecondSpectralRates(grid, medianRRSeconds: medianRR)
+        }
+        return output
+    }
+
+    /// Hann-windowed Goertzel DFT; score each 0.1–0.5 Hz bin by f²·power.
+    /// Explicit beat-Nyquist limit, spectral prominence and physiological gates.
+    /// No overlapping partial windows: short fragments cannot create false evidence.
+    static func shadowSixtySecondSpectralRates(
+        _ detrended: [Double], medianRRSeconds: Double
+    ) -> [Double] {
+        let length = Int(60 * resampleHz)
+        guard length > 0, medianRRSeconds > 0 else { return [] }
+        let ceiling = min(0.50, 0.5 / medianRRSeconds)
+        guard ceiling >= plausibleMinBPM / 60.0 else { return [] }
+        var results: [Double] = []
+        for start in stride(from: 0, through: max(0, detrended.count - length), by: length) {
+            guard start + length <= detrended.count else { break }
+            let n = length
+            let mean = Stats.mean(Array(detrended[start..<(start + n)]))
+            let window = (0..<n).map { i -> Double in
+                let hann = 0.5 * (1 - cos(2 * Double.pi * Double(i) / Double(n - 1)))
+                return (detrended[start + i] - mean) * hann
+            }
+            var powers: [(frequency: Double, power: Double)] = []
+            for bin in 10...50 {
+                let frequency = Double(bin) / 100.0
+                guard frequency <= ceiling else { break }
+                let omega = 2 * Double.pi * frequency / resampleHz
+                let coefficient = 2 * cos(omega)
+                var s1 = 0.0
+                var s2 = 0.0
+                for sample in window {
+                    let s0 = sample + coefficient * s1 - s2
+                    s2 = s1
+                    s1 = s0
+                }
+                let re = s1 - s2 * cos(omega)
+                let im = s2 * sin(omega)
+                let weightedPower = frequency * frequency * (re * re + im * im)
+                powers.append((frequency, weightedPower))
+            }
+            guard !powers.isEmpty else { continue }
+            let best = powers.max { $0.power < $1.power }!
+            let average = powers.reduce(0.0) { $0 + $1.power } / Double(powers.count)
+            let rpm = best.frequency * 60
+            guard average > 0, best.power / average >= 2,
+                  (plausibleMinBPM...plausibleMaxBPM).contains(rpm) else { continue }
+            results.append(Stats.rounded(rpm, 1))
+        }
+        return results
+    }
+
     // MARK: - Beat train
 
     /// Split the beat stream wherever R-R is missing or the record clock jumps.
