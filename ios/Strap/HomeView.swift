@@ -127,11 +127,11 @@ struct HomeView: View {
                 if showProvisionalSleepNotice { provisionalSleepNotice }
                 monitorDuo
                 myDayOutlook
-if store.band.summary?.latestSleepOnsetPending != true,
+                if store.band.summary?.latestSleepOnsetPending != true &&
                    dayOffset == 0 && !showProvisionalSleepNotice &&
                    (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
-                     sleepDetectedCard
-                 }
+                    sleepDetectedCard
+                }
                 activitiesCard
                 if dayOffset == 0 { tonightCard }
                 journalCard
@@ -914,7 +914,6 @@ if store.band.summary?.latestSleepOnsetPending != true,
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("home.sleep.continue")
                         .accessibilityHint("Keep automatic sleep detection and do not save a manual wake time")
-                    }
                     }
                     if currentSleepEditorSnapshot == nil {
                         Text("Sleep history is updating. Wake-time editing is available when the current window is ready.")
