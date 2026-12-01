@@ -96,10 +96,14 @@ class WhoopUIParityTests(unittest.TestCase):
 
     def test_health_monitor_display_only_polish(self):
         health_src = (IOS_DIR / "HealthView.swift").read_text(encoding="utf-8")
-        self.assertIn('String(format: "≈%.0f", $0)', health_src)
+        # The raw oxygen candidate must never be rendered as a measured percentage.
+        self.assertNotIn('String(format: "≈%.0f", $0)', health_src)
+        self.assertIn('healthMetric("BLOOD OXYGEN (SpO₂)"', health_src)
+        self.assertIn('value: "—",', health_src)
+        self.assertIn('unit: "", reading: oxygen', health_src)
+        self.assertNotIn("nightlyOxygenCandidate", health_src)
         self.assertIn("reading.verifiedWithinRange || reading.monitorShowsPositiveDirection", health_src)
         self.assertIn("positive ? Color.healthMonitorGood :", health_src)
-        self.assertIn("nightlyOxygenCandidate", health_src)
 
     def test_ring_geometry_constants(self):
         theme_src = (IOS_DIR / "Theme.swift").read_text(encoding="utf-8")
