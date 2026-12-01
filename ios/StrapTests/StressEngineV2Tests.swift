@@ -187,11 +187,11 @@ final class StressEngineV2Tests: XCTestCase {
             dateRangeEnd: now - 60
         )
         func point(
-            _ timestamp: Int = now, _ wrist: Bool = true,
+            _ timestamp: Int? = nil, _ wrist: Bool = true,
             _ workout: Bool = false, _ motion: Double? = nil
         ) -> StressEngineV2.StressMinute? {
             StressEngineV2.estimateLiveHeartRate(
-                hr: 75, observedUnix: timestamp, reference: reference,
+                hr: 75, observedUnix: timestamp ?? now, reference: reference,
                 nowUnix: now, onWrist: wrist, workoutActive: workout,
                 motionG: motion
             )
