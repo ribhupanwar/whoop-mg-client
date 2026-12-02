@@ -39,7 +39,8 @@ final class MGR17HardwareFixtureTests: XCTestCase {
             XCTAssertEqual(packet.samples.first, fixture.first)
             XCTAssertEqual(packet.samples.last, fixture.last)
             XCTAssertEqual(packet.status?.progressRaw, fixture.progress)
-            XCTAssertEqual(packet.status?.flagsRaw, fixture.flags)
+            // Fixture flags are S2 contact/state bits at inner[14], not the unreadable-reason mask at inner[18].
+            XCTAssertEqual(packet.status?.stateBits, fixture.flags)
             XCTAssertEqual(packet.status?.hrvRelatedRaw, UInt16.max)
             XCTAssertNil(packet.status?.variabilityRaw, "0xFFFF is unavailable, never zero HRV")
         }
