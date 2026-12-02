@@ -53,7 +53,7 @@ struct V18Sample: Equatable, Codable {
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool
-    /// Native respiratory rate in breaths per minute (inner[35]), where supported by band firmware.
+    /// Native respiratory rate only when independently mapped on hardware.\n    /// V18 inner[35] overlaps dynamic acceleration float inner[33...36];\n    /// treating it as breaths/minute creates false physiological readings.
     let nativeRespRateRPM: Int?
 
     init(
@@ -288,8 +288,10 @@ enum V18Decoder {
         // inner[74] is frame byte 82 (8-byte Format-1 header + 74).
         let spo2Raw = inner.count > 74 ? Int(inner[74]) : nil
         let spo2 = spo2Candidate(raw: spo2Raw)
-        let respRaw = inner.count > 35 ? Int(inner[35]) : nil
-        let nativeResp = respRaw.flatMap { (8...50).contains($0) ? $0 : nil }
+        // No independently verified native respiration field on V18. The old
+        // inner[35] heuristic aliases the dynamic-acceleration IEEE754 float.
+        // Leave native rate absent; the separate RR/RSA estimator is unaffected.
+        let nativeResp: Int? = nil
 
         return V18Sample(
             header: header,
