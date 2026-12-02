@@ -629,5 +629,192 @@ class TestV22(unittest.TestCase):
         self.assertIsNone(decode_v22(bytes(buf)))
 
 
+class TestType5152(unittest.TestCase):
+    """Tests for Type 51/52 IMU streaming frame decoder.
+
+    WARNING: These tests use synthetic frames. The Type 51/52 format has NOT been
+    verified against real WHOOP 5/MG hardware captures. The decoder should be
+    considered experimental until validated with actual device data.
+    """
+
+    ACCEL_X_OFFSET = 20
+    ACCEL_Y_OFFSET = 220
+    ACCEL_Z_OFFSET = 420
+    GYRO_X_OFFSET = 632
+    GYRO_Y_OFFSET = 832
+    GYRO_Z_OFFSET = 1032
+    ACCEL_COUNT_OFFSET = 16
+    GYRO_COUNT_OFFSET = 622
+
+    def _make_frame(
+        self,
+        inner_type: int = 0x2B,
+        revision: int = 51,
+        accel_count: int = 2,
+        gyro_count: int = 2,
+    ) -> bytes:
+        """Build a synthetic, structurally valid Type 51/52 IMU frame."""
+        inner_len = 13 + 6 * 200
+        declared = inner_len + 4  # inner padded length + trailing CRC32
+        frame_len = 8 + declared
+        frame = bytearray(frame_len)
+        frame[0] = 0xAA
+        frame[1] = 0x01
+        frame[2] = declared & 0xFF
+        frame[3] = (declared >> 8) & 0xFF
+        frame[6] = 0xFF
+        frame[7] = 0xFF
+
+        inner = 8
+
+        def put_u16(value: int, offset: int) -> None:
+            if offset + 1 >= inner_len:
+                return
+            frame[inner + offset] = value & 0xFF
+            frame[inner + offset + 1] = (value >> 8) & 0xFF
+
+        def put_i16(value: int, offset: int) -> None:
+            put_u16(value & 0xFFFF, offset)
+
+        frame[inner + 0] = inner_type
+        frame[inner + 1] = revision
+        frame[inner + 2] = 0x00
+        record_index = 5001
+        for i in range(4):
+            frame[inner + 3 + i] = (record_index >> (8 * i)) & 0xFF
+        epoch = 1_700_000_000
+        for i in range(4):
+            frame[inner + 7 + i] = (epoch >> (8 * i)) & 0xFF
+        put_u16(16384, 11)  # sub-second Q15
+        put_u16(accel_count, self.ACCEL_COUNT_OFFSET)
+        put_u16(gyro_count, self.GYRO_COUNT_OFFSET)
+
+        for i in range(max(accel_count, gyro_count)):
+            put_i16(4096 + i, self.ACCEL_X_OFFSET + 2 * i)
+            put_i16(-2048 + i, self.ACCEL_Y_OFFSET + 2 * i)
+            put_i16(8192 + i, self.ACCEL_Z_OFFSET + 2 * i)
+            put_i16(16384 + i, self.GYRO_X_OFFSET + 2 * i)
+            put_i16(-8192 + i, self.GYRO_Y_OFFSET + 2 * i)
+            put_i16(32767 - i, self.GYRO_Z_OFFSET + 2 * i)
+
+        return bytes(frame)
+
+    def test_decodes_type51_realtime(self):
+        from whoop.type51_52 import decode_type51_frame
+
+        frame = self._make_frame(inner_type=0x2B, revision=51, accel_count=2, gyro_count=2)
+        result = decode_type51_frame(frame)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.revision, 51)
+        self.assertEqual(result.header_type, 0x2B)
+        self.assertEqual(result.accel_count, 2)
+        self.assertEqual(result.gyro_count, 2)
+        self.assertEqual(len(result.samples), 2)
+        self.assertAlmostEqual(result.samples[0].accel_g[0], 1.0, places=4)
+        self.assertAlmostEqual(result.samples[0].gyro_dps[0], 1000.0, places=2)
+
+    def test_decodes_type52_historical(self):
+        from whoop.type51_52 import decode_type52_frame
+
+        frame = self._make_frame(inner_type=0x2F, revision=52, accel_count=2, gyro_count=2)
+        result = decode_type52_frame(frame)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.revision, 52)
+        self.assertEqual(result.header_type, 0x2F)
+
+    def test_type51_rejects_wrong_inner_type(self):
+        from whoop.type51_52 import decode_type51_frame
+
+        frame = self._make_frame(inner_type=0x2F, revision=51)
+        self.assertIsNone(decode_type51_frame(frame))
+
+    def test_type52_rejects_wrong_revision(self):
+        from whoop.type51_52 import decode_type52_frame
+
+        frame = self._make_frame(inner_type=0x2F, revision=51)
+        self.assertIsNone(decode_type52_frame(frame))
+
+    def test_rejects_invalid_counts(self):
+        from whoop.type51_52 import decode_type51_frame
+
+        for accel, gyro in ((0, 3), (3, 0), (101, 3), (3, 101)):
+            with self.subTest(accel=accel, gyro=gyro):
+                frame = self._make_frame(accel_count=accel, gyro_count=gyro)
+                self.assertIsNone(decode_type51_frame(frame))
+
+    def test_rejects_invalid_packet_type(self):
+        from whoop.type51_52 import decode_type51_frame
+
+        self.assertIsNone(decode_type51_frame(b"\x00" * 100))
+
+    def test_rejects_truncated_frame(self):
+        from whoop.type51_52 import decode_type51_frame
+
+        self.assertIsNone(decode_type51_frame(self._make_frame()[:50]))
+
+    def test_pairs_only_common_count(self):
+        from whoop.type51_52 import decode_type51_frame
+
+        result = decode_type51_frame(self._make_frame(accel_count=1, gyro_count=3))
+        self.assertIsNotNone(result)
+        self.assertEqual(len(result.samples), 1)
+
+        result = decode_type51_frame(self._make_frame(accel_count=3, gyro_count=1))
+        self.assertIsNotNone(result)
+        self.assertEqual(len(result.samples), 1)
+
+    def test_rejects_v21_frame_format(self):
+        """Type 51/52 decoder must reject V21 1232-byte frames."""
+        from whoop.type51_52 import decode_type51_52, PacketTypeRealtimeRaw
+        from whoop.records import decode_v21
+
+        v21_frame = bytearray(1232)
+        v21_frame[0] = 0x2B
+        v21_frame[1] = 21
+        v21_frame[16] = 100
+        v21_frame[622] = 100
+
+        self.assertIsNone(decode_type51_52(bytes(v21_frame)),
+                          "Type 51/52 decoder must reject V21 fixed-length frame")
+        v21_result = decode_v21(bytes(v21_frame))
+        self.assertIsNotNone(v21_result, "V21 decoder should accept this frame")
+
+    def test_rejects_0x33_imu_stream_format(self):
+        """Type 51/52 decoder must reject 0x33 IMU stream format."""
+        from whoop.type51_52 import decode_type51_52
+
+        imu_stream_frame = bytearray(84)
+        imu_stream_frame[0] = 0xAA
+        imu_stream_frame[1] = 0x01
+        imu_stream_frame[2] = 76
+        ts = 1_700_000_000
+        for i in range(4):
+            imu_stream_frame[3 + i] = (ts >> (8 * i)) & 0xFF
+        idx = 0
+        for i in range(2):
+            imu_stream_frame[7 + i] = (idx >> (8 * i)) & 0xFF
+        for i in range(10):
+            for axis in range(3):
+                val = 4096 + i
+                off = 24 + 2 * (axis * 10 + i)
+                imu_stream_frame[off] = val & 0xFF
+                imu_stream_frame[off + 1] = (val >> 8) & 0xFF
+
+        self.assertIsNone(decode_type51_52(bytes(imu_stream_frame)),
+                          "Type 51/52 decoder must reject 0x33 IMU stream format")
+
+    def test_treats_type43_and_type47_as_v21(self):
+        """Inner[0]=0x2B/0x2F with revision!=51/52 should go to V21 decoder."""
+        from whoop.type51_52 import decode_type51_52
+
+        frame_43 = self._make_frame(inner_type=0x2B, revision=43)
+        frame_47 = self._make_frame(inner_type=0x2F, revision=47)
+
+        self.assertIsNone(decode_type51_52(frame_43),
+                          "Type 51/52 rejects revision 43 (Type 43)")
+        self.assertIsNone(decode_type51_52(frame_47),
+                          "Type 51/52 rejects revision 47 (Type 47)")
+
+
 if __name__ == "__main__":
     unittest.main()

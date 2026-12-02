@@ -108,9 +108,10 @@ async def connect_band(address: str, attempts: int = 3, timeout: float = 45.0):
 
 
 class Session:
-    def __init__(self, client: BleakClient, log_path: Path) -> None:
+    def __init__(self, client: BleakClient, log_path: Path, *, raw_capture: bool = False) -> None:
         self.client = client
         self.log_path = log_path
+        self.raw_capture = raw_capture
         self.reassemblers = {
             uuid: FrameReassembler(GEN5_PROFILE) for uuid in GEN5.notifiable
         }
@@ -126,10 +127,27 @@ class Session:
         def handler(_char, data: bytearray) -> None:
             chunk = bytes(data)
             elapsed = round(time.monotonic() - self._t0, 4)
-            self._log.write(
-                json.dumps({"t": elapsed, "uuid": uuid, "chunk": chunk.hex()}) + "\n"
-            )
-            self._log.flush()
+            if self.raw_capture:
+                # Opt-in: preserve original bytes before reassembly/decoding.
+                self._log.write(
+                    json.dumps(
+                        {
+                            "type": "notification",
+                            "t": elapsed,
+                            "wall": time.time(),
+                            "uuid": uuid,
+                            "len": len(chunk),
+                            "hex": chunk.hex(),
+                        }
+                    )
+                    + "\n"
+                )
+                self._log.flush()
+            else:
+                self._log.write(
+                    json.dumps({"t": elapsed, "uuid": uuid, "chunk": chunk.hex()}) + "\n"
+                )
+                self._log.flush()
             for inner in self.reassemblers[uuid].feed(chunk):
                 record = {
                     "t": elapsed,
@@ -254,6 +272,11 @@ async def main() -> int:
         action="store_true",
         help="enable the live HR stream (0x0E + 0x03 + 2A37) and collect live beats; no history drain",
     )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="opt-in: log every raw notification chunk (original bytes) before decoding",
+    )
     args = parser.parse_args()
 
     address = await find_band(args.scan_timeout, args.address)
@@ -261,7 +284,7 @@ async def main() -> int:
 
     async with connect_band(address) as client:
         print(f"Connected. MTU={client.mtu_size}\n")
-        session = Session(client, Path(args.out))
+        session = Session(client, Path(args.out), raw_capture=args.raw)
         ack_task: asyncio.Task | None = None
         try:
             print("=== Step 1: subscribe before any command ===")

@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def test_health_monitor_never_renders_unverified_oxygen_as_percentage():
-    source = (Path(__file__).resolve().parents[1] / "ios/Strap/HealthView.swift").read_text()
+    source = (Path(__file__).resolve().parents[1] / "ios/Strap/HealthView.swift").read_text(encoding="utf-8")
     start = source.index('healthMetric("BLOOD OXYGEN (SpO₂)"')
     end = source.index('healthMetric("RHR"', start)
     oxygen_tile = source[start:end]
