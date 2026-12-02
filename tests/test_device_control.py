@@ -47,8 +47,9 @@ class TestDeviceControlCommands(unittest.TestCase):
         self.assertEqual(HardwareEvent.PAIRING_MODE, 18)
         self.assertEqual(HardwareEvent.BATTERY_PACK_CONNECTED, 21)
         self.assertEqual(HardwareEvent.BATTERY_PACK_REMOVED, 22)
-        self.assertEqual(HardwareEvent.BLE_BONDED, 23)
+        self.assertEqual(HardwareEvent.BLE_BONDED, 31)
         self.assertEqual(HardwareEvent.BLE_HR_PROFILE_ENABLE, 24)
+        self.assertEqual(HardwareEvent.TEMPERATURE_LEVEL, 111)
 
     def test_whoop_5802_model_identifiers(self):
         # Verified from WhoopRegulatoryInfo_WhoopRegulatoryInfo.bundle

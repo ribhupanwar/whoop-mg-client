@@ -61,6 +61,7 @@ struct BandHelloExchange {
     let sequence: UInt8
     var writeCompleted = false
     private(set) var responseReceived = false
+    private(set) var helloInfo: Gen5HelloInfo?
 
     init(sequence: UInt8) { self.sequence = sequence }
 
@@ -72,6 +73,9 @@ struct BandHelloExchange {
               frame[2] == BandCommand.clientHello.rawValue,
               frame[3] == sequence, frame[4] == 1 else { return }
         responseReceived = true
+        if let info = Gen5HelloInfo.decodeFromCommandResponse(frame) {
+            helloInfo = info
+        }
     }
 }
 
@@ -189,6 +193,13 @@ final class BandLink: NSObject, ObservableObject {
     private var pendingNativeDeepTelemetry = NativeDeepTelemetry()
     private var lastStatusPacket: WhoopStatusPacket?
     private var lastStatusObservedAt: Date?
+    @Published private(set) var gen5HelloInfo: Gen5HelloInfo?
+    @Published private(set) var lastClockDriftObservation: ClockDriftObservation?
+    @Published private(set) var lastPuffinPackEvent: PuffinPackEvent?
+    @Published private(set) var ingestQuarantined: Bool = false
+    private var clockDriftDetector = ClockDriftDetector()
+    private var dataRangeCrcGate = DataRangeCrcGate()
+    private var ingestQuarantineLedger = IngestQuarantineLedger()
     private var backgroundSyncCompletion: ((Bool) -> Void)?
     private var backgroundSyncEnabled = false
     private var wristOffDebounceTask: Task<Void, Never>?
@@ -2461,11 +2472,44 @@ final class BandLink: NSObject, ObservableObject {
               subscribed.contains(BandUUID.commandFrom),
               subscribed.contains(BandUUID.data), let peripheral,
               peripheral.state == .connected else { return }
+        let decodedHello = helloExchange?.helloInfo
         handshakeDeadline?.cancel()
         handshakeDeadline = nil
         helloExchange = nil
         hrBondConfirmed = true
         handshakeFailures = 0
+        if let hello = decodedHello {
+            gen5HelloInfo = hello
+            if !hello.serial.isEmpty { serialNumber = hello.serial }
+            firmwareRevision = hello.firmwareVersion
+            if hello.isMaverick {
+                currentBandModel = "WHOOP MG"
+            } else if hello.isWhoop5 {
+                currentBandModel = "WHOOP 5.0"
+            }
+            if let pct = hello.batteryPercent {
+                batteryPercent = Int(round(pct))
+                batteryObservedAt = Date()
+            }
+            isCharging = hello.isCharging
+            if wristState == .unknown {
+                applyWearingStateTransition(hello.wristOn ? .onWrist : .offWrist, source: "CLIENT_HELLO 0x91")
+            }
+            if hello.tsSeconds >= 1_700_000_000 {
+                let obs = clockDriftDetector.observe(
+                    phoneUnix: Int(Date().timeIntervalSince1970),
+                    strapUnix: Int(hello.tsSeconds),
+                    isOffloadActive: false
+                )
+                lastClockDriftObservation = obs
+                if !obs.isCrystalDriftPlausible {
+                    BLEDiagnosticLog.shared.log("CLIENT_HELLO anomalous clock drift=\(obs.driftSeconds)s")
+                }
+            }
+            BLEDiagnosticLog.shared.log(
+                "CLIENT_HELLO decoded fw=\(hello.firmwareVersion) disc=\(hello.opticalDiscriminator) mg=\(hello.isMaverick)"
+            )
+        }
         BLEDiagnosticLog.shared.log("CLIENT_HELLO confirmed gen=\(linkGeneration)")
         // Renew a standard HR subscription that was opened before pairing.
         if hrSubscribedBeforeBond, let hr = hrCharacteristic, hr.isNotifying {
@@ -2957,6 +3001,8 @@ final class BandLink: NSObject, ObservableObject {
         let sealedAndAcknowledged = !historyPersistenceStalled && pendingHistoryFlushes == 0
             && historyUndecodableFrames == 0 && lastChunkCount == samples.count && drainAcks > 0
         emptySyncStreak = samples.isEmpty ? min(10, emptySyncStreak + 1) : 0
+        ingestQuarantineLedger.notePassCompleted(validRecordCount: samples.count)
+        ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
         if !completed {
             historySyncError = "History sync stopped (\(reason)). Saved data is safe; retry to fetch the remaining records."
         }
@@ -2992,7 +3038,11 @@ final class BandLink: NSObject, ObservableObject {
             } else if completed && historicalRecordFrames == 0 {
                 lastMessage = "History sync completed. No new stored sensor records."
             } else if historicalRecordFrames > 0 {
-                lastMessage = "Received \(historicalRecordFrames) history frames but decoded no samples. Check record version and decoder compatibility; do not discard the raw capture."
+                let versionSummary = historyVersionCounts
+                    .sorted { $0.key < $1.key }
+                    .map { "v\($0.key)=\($0.value)" }
+                    .joined(separator: ", ")
+                lastMessage = "Received \(historicalRecordFrames) history frames (\(versionSummary.isEmpty ? "unknown" : versionSummary)) with no 1 Hz V18 biometric records; raw capture preserved."
             } else {
                 lastMessage = "No historical records arrived (\(drainFrames) history/metadata frames, \(drainAcks) ACKs). Check sync, clock, firmware access and retry."
             }
@@ -3257,6 +3307,8 @@ final class BandLink: NSObject, ObservableObject {
             // Preserve the capture and withhold the trim ACK for replay.
             historyPersistenceStalled = true
             historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
+            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
+            ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
             BLEDiagnosticLog.shared.log("history frame integrity failed gen=\(linkGeneration)")
         }
         for inner in frames {
@@ -3339,11 +3391,14 @@ final class BandLink: NSObject, ObservableObject {
         }
 
         if uuid == BandUUID.events {
-            if let statusPacket = WhoopStatusPacket.decode(inner) {
+            if let puffin = PuffinPackEvent.decode(inner) {
+                pendingPipelineDiagnostics.recordDecoded("puffin_event")
+                lastPuffinPackEvent = puffin
+                BLEDiagnosticLog.shared.log("puffinEvent sub=0x\(String(format: "%04X", puffin.subEventID)) soc=\(puffin.batteryPercent.map { String(format: "%.1f%%", $0) } ?? "nil") serial=\(puffin.serial ?? "nil")")
+            } else if let statusPacket = WhoopStatusPacket.decode(inner) {
                 pendingPipelineDiagnostics.recordDecoded("status_event")
                 handleStatusPacket(statusPacket)
-            }
-            else if let packet = BandHardwareEventPacket.decode(inner) {
+            } else if let packet = BandHardwareEventPacket.decode(inner) {
                 pendingPipelineDiagnostics.recordDecoded("hardware_event")
                 pendingNativeRoutes.recordEvent(packet, at: Date())
                 publishNativeRoutes()
@@ -3371,18 +3426,25 @@ final class BandLink: NSObject, ObservableObject {
             lastFrameAt = Date()
         }
         if type == BandPacket.realtimeData {
-            guard let reading = Type40HeartRate.parse(inner) else {
+            guard let env = Type40HeartRate.parseEnvelope(inner) else {
                 pendingPipelineDiagnostics.recordRejected("type40_invalid")
                 return
             }
             pendingPipelineDiagnostics.recordDecoded("type40")
-            let bpm = reading.bpm
-            let rrMS = reading.rrMS
             lastType40HRAt = Date()
             type40HRPackets += 1
+            if env.wearing == false {
+                applyWearingStateTransition(.offWrist, source: "Type-40 wearing=0")
+                return
+            }
+            guard env.hasValidHR else { return }
+            let bpm = env.bpm
+            let rrMS = env.rrMS
             staleHRReconnects = 0
             liveHeartRate = bpm
-            applyWearingStateTransition(.onWrist, source: "Type-40 live HR")
+            if env.wearing != false {
+                applyWearingStateTransition(.onWrist, source: "Type-40 live HR")
+            }
             if case .connected = status {
                 status = .streaming(bpm: bpm)
             } else if case .ready = status {
@@ -3444,6 +3506,8 @@ final class BandLink: NSObject, ObservableObject {
             }
             guard let sample = V18Decoder.decode(inner) else {
                 pendingHistoryUndecodableFrames += 1
+                ingestQuarantineLedger.recordUndecodedFrame(reason: .invalidVersion)
+                ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
                 let histVer = inner.count > 1 ? Int(inner[1]) : -1
                 pendingPipelineDiagnostics.recordRejected("v\(histVer)_undecodable")
                 return
@@ -3469,6 +3533,19 @@ final class BandLink: NSObject, ObservableObject {
         } else if type == BandPacket.metadata, inner.count >= 3 {
             pendingPipelineDiagnostics.recordDecoded("history_meta")
             if inner[2] == BandPacket.historyEnd, inner.count >= 21 {
+                let strapClockUnix = Int(
+                    UInt32(inner[3])
+                        | (UInt32(inner[4]) << 8)
+                        | (UInt32(inner[5]) << 16)
+                        | (UInt32(inner[6]) << 24)
+                )
+                if strapClockUnix >= 1_700_000_000 {
+                    lastClockDriftObservation = clockDriftDetector.observe(
+                        phoneUnix: Int(Date().timeIntervalSince1970),
+                        strapUnix: strapClockUnix,
+                        isOffloadActive: true
+                    )
+                }
                 // WHOOP 5: eight-byte end_data token at absolute frame[21:29].
                 // Keep the complete token: a truncated ACK can stall backfill.
                 let token = Array(inner[13..<21])
@@ -3516,10 +3593,16 @@ final class BandLink: NSObject, ObservableObject {
             )
             if cmdResult.commandOpcode == BandCommand.getDataRange.rawValue {
                 let body = Array(inner.dropFirst(5))
-                if let response = DataRangeResponse.decode(body) {
+                if cmdResult.isSuccess, let response = DataRangeResponse.decode(body) {
+                    _ = dataRangeCrcGate.recordSuccess()
                     lastDataRangeResponse = response
                     BLEDiagnosticLog.shared.log("getDataRange decoded: write=\(response.writePage) trim=\(response.trimPage) behind=\(response.pagesBehind) newest=\(response.newestUnix ?? 0)")
                     if let newest = response.newestUnix {
+                        lastClockDriftObservation = clockDriftDetector.observe(
+                            phoneUnix: Int(Date().timeIntervalSince1970),
+                            strapUnix: newest,
+                            isOffloadActive: true
+                        )
                         // Ignore a future-dated / implausible band clock instead of
                         // trusting its range. A future strap newest would otherwise
                         // make StuckStrapDetector report a false "stuck strap" and
@@ -3532,6 +3615,8 @@ final class BandLink: NSObject, ObservableObject {
                             BLEDiagnosticLog.shared.log("getDataRange ignored future/implausible strap clock newest=\(newest)")
                         }
                     }
+                } else {
+                    _ = dataRangeCrcGate.recordFailure()
                 }
             } else if cmdResult.commandOpcode == BandCommand.rebootStrap.rawValue {
                 if cmdResult.isSuccess {
@@ -3628,39 +3713,47 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func handleHardwareEventPacket(_ packet: BandHardwareEventPacket, innerType: UInt8) {
-        BLEDiagnosticLog.shared.log("hwEvent opcode=0x\(String(format: "%02X", packet.rawOpcode)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
-        switch packet.rawOpcode {
-        case BandHardwareEvent.rtcLost.rawValue where innerType == 0x30:
+        BLEDiagnosticLog.shared.log("hwEvent id=0x\(String(format: "%04X", packet.rawEventID)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
+        switch packet.rawEventID {
+        case UInt16(BandHardwareEvent.chargingOn.rawValue):
+            isCharging = true
+        case UInt16(BandHardwareEvent.chargingOff.rawValue):
+            isCharging = false
+        case UInt16(BandHardwareEvent.rtcLost.rawValue) where innerType == 0x30:
             handleHistoryClockLoss()
-        case BandHardwareEvent.setRTC.rawValue where innerType == 0x30:
+        case UInt16(BandHardwareEvent.setRTC.rawValue) where innerType == 0x30:
             if let peer = peripheral?.identifier { historyClock.noteSynchronization(on: peer) }
-        case BandHardwareEvent.wristOn.rawValue:
+        case UInt16(BandHardwareEvent.wristOn.rawValue):
             applyWearingStateTransition(.onWrist, source: "hardware event 0x09")
-        case BandHardwareEvent.wristOff.rawValue:
+        case UInt16(BandHardwareEvent.wristOff.rawValue):
             applyWearingStateTransition(.offWrist, source: "hardware event 0x0A")
-        case BandHardwareEvent.doubleTap.rawValue:
+        case UInt16(BandHardwareEvent.doubleTap.rawValue):
             lastDoubleTapAt = Date()
             BLEDiagnosticLog.shared.log("doubleTap registered (hardware event 0x0E)")
-        case BandHardwareEvent.batteryPackConnected.rawValue:
+        case UInt16(BandHardwareEvent.batteryPackConnected.rawValue):
             isCharging = true
             if rawIMUCaptureActive {
                 stopBoundedRawIMUCapture(reason: "charger_attached")
             }
             reconcileIMUProducer()
             BLEDiagnosticLog.shared.log("batteryPack connected (hardware event 0x15)")
-        case BandHardwareEvent.batteryPackRemoved.rawValue:
+        case UInt16(BandHardwareEvent.batteryPackRemoved.rawValue):
             isCharging = false
             reconcileIMUProducer()
             BLEDiagnosticLog.shared.log("batteryPack removed (hardware event 0x16)")
-        case BandHardwareEvent.bleBonded.rawValue:
-            // A firmware bond event is not proof that CLIENT_HELLO was acknowledged.
+        case UInt16(BandHardwareEvent.bleBonded.rawValue):
+            // A firmware bond event (0x1F) is not proof that CLIENT_HELLO was acknowledged.
             // Keep the transport readiness gate tied to the verified HELLO response.
             isBonded = true
-            BLEDiagnosticLog.shared.log("bleBonded observed (hardware event 0x17); CLIENT_HELLO confirmation remains independent")
-        case BandHardwareEvent.bleHRProfileEnable.rawValue:
+            BLEDiagnosticLog.shared.log("bleBonded observed (hardware event 0x1F); CLIENT_HELLO confirmation remains independent")
+        case UInt16(BandHardwareEvent.bleHRProfileEnable.rawValue):
             isBroadcastingHR = true
+        case UInt16(BandHardwareEvent.bleRealtimeHROn.rawValue):
+            BLEDiagnosticLog.shared.log("realtimeHR confirmed active (hardware event 0x21)")
+        case UInt16(BandHardwareEvent.bleRealtimeHROff.rawValue):
+            BLEDiagnosticLog.shared.log("realtimeHR confirmed off (hardware event 0x22)")
         default:
-            BLEDiagnosticLog.shared.log("hwEvent unhandled/unknown opcode=0x\(String(format: "%02X", packet.rawOpcode))")
+            BLEDiagnosticLog.shared.log("hwEvent unhandled/unknown id=0x\(String(format: "%04X", packet.rawEventID))")
         }
     }
 

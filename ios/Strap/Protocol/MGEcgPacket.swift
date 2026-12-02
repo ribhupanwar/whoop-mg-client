@@ -5,29 +5,73 @@ import Foundation
 struct MGEcgPacket: Equatable {
     let samples: [Int16]
     let status: NativeECGStatus?
+    let packetType: UInt8
+    let headerSecondary: UInt8
+    let sequence: UInt32
+    let strapSeconds: UInt32
+    let subseconds: UInt16
+    let tail: [UInt8]
 
-    init(samples: [Int16], status: NativeECGStatus? = nil) {
+    init(
+        samples: [Int16],
+        status: NativeECGStatus? = nil,
+        packetType: UInt8 = 43,
+        headerSecondary: UInt8 = 0,
+        sequence: UInt32 = 0,
+        strapSeconds: UInt32 = 0,
+        subseconds: UInt16 = 0,
+        tail: [UInt8] = []
+    ) {
         self.samples = samples
         self.status = status
+        self.packetType = packetType
+        self.headerSecondary = headerSecondary
+        self.sequence = sequence
+        self.strapSeconds = strapSeconds
+        self.subseconds = subseconds
+        self.tail = tail
     }
 
     static func isMG(model: String?) -> Bool {
         model?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "MG"
     }
 
-    /// Input must come from the Gen5 reassembler after both CRC checks.
+    /// Strict 228-byte verified inner decoder retaining compatibility invariants.
     static func decodeVerifiedInner(_ bytes: [UInt8]) -> Self? {
         guard bytes.count == 228, bytes[1] == 17,
               bytes[0] == 43 || bytes[0] == 47,
               bytes[226] == 0, bytes[227] == 0 else { return nil }
-        let count = Int(bytes[24]) | Int(bytes[25]) << 8
-        guard count <= 100 else { return nil }
+        return decodeFlexibleInner(bytes, allowStored: true)
+    }
 
+    /// Variable-length R17 inner decoder preserving header metadata and trailing bytes.
+    static func decodeFlexibleInner(_ bytes: [UInt8], allowStored: Bool = false) -> Self? {
+        guard bytes.count >= 26, bytes[1] == 17,
+              bytes[0] == 43 || (allowStored && bytes[0] == 47) else { return nil }
+        let count = Int(bytes[24]) | Int(bytes[25]) << 8
+        let end = 26 + count * 2
+        guard count <= 100, bytes.count >= end else { return nil }
+
+        func u32(_ offset: Int) -> UInt32 {
+            UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+        }
         let samples = (0..<count).map { index -> Int16 in
             let offset = 26 + index * 2
             return Int16(bitPattern: UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8)
         }
-        return Self(samples: samples, status: NativeECGStatus(inner: bytes))
+        return Self(
+            samples: samples,
+            status: NativeECGStatus(inner: bytes),
+            packetType: bytes[0],
+            headerSecondary: bytes[2],
+            sequence: u32(3),
+            strapSeconds: u32(7),
+            subseconds: UInt16(bytes[11]) | (UInt16(bytes[12]) << 8),
+            tail: Array(bytes[end...])
+        )
     }
 }
 
@@ -44,6 +88,7 @@ struct NativeECGStatus: Equatable {
     let hrRelatedRaw: UInt8
     let additionalHRRaw: UInt8
     let hrvRelatedRaw: UInt16
+    let reserved: UInt8
     /// OpenStrap Labrador R17 reserves 0xFFFF for unavailable variability.
     /// Non-sentinel values remain raw, not RMSSD or milliseconds.
     var variabilityRaw: UInt16? {
@@ -60,6 +105,7 @@ struct NativeECGStatus: Equatable {
         hrRelatedRaw = inner[19]
         additionalHRRaw = inner[20]
         hrvRelatedRaw = UInt16(inner[21]) | UInt16(inner[22]) << 8
+        reserved = inner[23]
     }
 }
 
@@ -74,12 +120,54 @@ struct MGRawECGPacket: Equatable {
     let samples: [Sample]
     let leadI: [Int16]
     let leadQ: [Int16]
+    let packetType: UInt8
+    let headerSecondary: UInt8
+    let sequence: UInt32
+    let strapSeconds: UInt32
+    let subseconds: UInt16
+    let tail: [UInt8]
+
+    init(
+        status: NativeECGStatus,
+        samples: [Sample],
+        leadI: [Int16],
+        leadQ: [Int16],
+        packetType: UInt8 = 43,
+        headerSecondary: UInt8 = 0,
+        sequence: UInt32 = 0,
+        strapSeconds: UInt32 = 0,
+        subseconds: UInt16 = 0,
+        tail: [UInt8] = []
+    ) {
+        self.status = status
+        self.samples = samples
+        self.leadI = leadI
+        self.leadQ = leadQ
+        self.packetType = packetType
+        self.headerSecondary = headerSecondary
+        self.sequence = sequence
+        self.strapSeconds = strapSeconds
+        self.subseconds = subseconds
+        self.tail = tail
+    }
 
     static func decodeVerifiedInner(_ b: [UInt8]) -> Self? {
         guard b.count == 1572, b[1] == 16,
               b[0] == 43 || b[0] == 47, b[1571] == 0 else { return nil }
+        return decodeFlexibleInner(b, allowStored: true)
+    }
+
+    static func decodeFlexibleInner(_ b: [UInt8], allowStored: Bool = false) -> Self? {
+        guard b.count >= 1571, b[1] == 16,
+              b[0] == 43 || (allowStored && b[0] == 47) else { return nil }
         func word(_ index: Int) -> UInt16 {
             UInt16(b[index]) | UInt16(b[index + 1]) << 8
+        }
+        func u32(_ offset: Int) -> UInt32 {
+            UInt32(b[offset])
+                | (UInt32(b[offset + 1]) << 8)
+                | (UInt32(b[offset + 2]) << 16)
+                | (UInt32(b[offset + 3]) << 24)
         }
         let count = Int(word(24))
         let leadCount = Int(b[1526])
@@ -96,6 +184,17 @@ struct MGRawECGPacket: Equatable {
         }
         let iWords = (0..<leadCount).map { Int16(bitPattern: word(1527 + 2 * $0)) }
         let qWords = (0..<leadCount).map { Int16(bitPattern: word(1549 + 2 * $0)) }
-        return Self(status: NativeECGStatus(inner: b), samples: samples, leadI: iWords, leadQ: qWords)
+        return Self(
+            status: NativeECGStatus(inner: b),
+            samples: samples,
+            leadI: iWords,
+            leadQ: qWords,
+            packetType: b[0],
+            headerSecondary: b[2],
+            sequence: u32(3),
+            strapSeconds: u32(7),
+            subseconds: word(11),
+            tail: Array(b[1571...])
+        )
     }
 }

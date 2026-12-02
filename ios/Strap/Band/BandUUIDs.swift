@@ -63,20 +63,31 @@ enum BandCommand: UInt8 {
 
 /// Hardware event notification codes notified asynchronously on fd4b0004.
 enum BandHardwareEvent: UInt8 {
-    case wristOn = 0x09               // 9: Optical PPG / capacitive on-wrist (green LEDs on)
-    case wristOff = 0x0A              // 10: Optical PPG off-wrist (green LEDs off)
-    case bleConnectionUp = 0x0B       // 11: BLE connected
-    case bleConnectionDown = 0x0C     // 12: BLE disconnected
-    case rtcLost = 0x0D               // 13: RTC desynchronized
-    case doubleTap = 0x0E             // 14: Accelerometer double-tap detected
-    case boot = 0x0F                  // 15: Power-on / reboot
-    case setRTC = 0x10                // 16: Time synchronized
-    case temperatureLevel = 0x11      // 17: Skin temperature update
-    case pairingMode = 0x12           // 18: Pairing mode activated (pulsing blue LED)
-    case batteryPackConnected = 0x15  // 21: Charger attached
-    case batteryPackRemoved = 0x16    // 22: Charger detached
-    case bleBonded = 0x17             // 23: BLE pairing/bonding completed
-    case bleHRProfileEnable = 0x18    // 24: Standard 0x180D HR broadcast active
+    case chargingOn = 0x07                 // 7: Charger / battery pack charging active
+    case chargingOff = 0x08                // 8: Charger / battery pack charging stopped
+    case wristOn = 0x09                    // 9: Optical PPG / capacitive on-wrist (green LEDs on)
+    case wristOff = 0x0A                   // 10: Optical PPG off-wrist (green LEDs off)
+    case bleConnectionUp = 0x0B            // 11: BLE connected
+    case bleConnectionDown = 0x0C          // 12: BLE disconnected
+    case rtcLost = 0x0D                    // 13: RTC desynchronized
+    case doubleTap = 0x0E                  // 14: Accelerometer double-tap detected
+    case boot = 0x0F                       // 15: Power-on / reboot
+    case setRTC = 0x10                     // 16: Time synchronized
+    case pairingMode = 0x12                // 18: Pairing mode activated (pulsing blue LED)
+    case batteryPackConnected = 0x15       // 21: Charger attached
+    case batteryPackRemoved = 0x16         // 22: Charger detached
+    case flashInitComplete = 0x1C          // 28: Flash init complete
+    case strapConditionReport = 0x1D       // 29: Live backlog / battery / wear condition
+    case bleBonded = 0x1F                  // 31: BLE pairing/bonding completed (Gen5; not 23)
+    case bleRealtimeHROn = 0x21            // 33: Realtime HR stream enabled
+    case bleRealtimeHROff = 0x22           // 34: Realtime HR stream disabled
+    case bleHRProfileEnable = 0x18         // 24: Standard 0x180D HR broadcast active
+    case hapticsFired = 0x3C               // 60: Haptics pattern fired
+    case extendedBatteryInformation = 0x3F // 63: Extended battery telemetry
+    case hapticsTerminated = 0x64          // 100: Haptics pattern terminated
+    case batteryPackInfo = 0x6D            // 109: Puffin battery pack info event
+    case temperatureLevel = 0x6F           // 111: Skin temperature level update (Gen5; not 17)
+    case genericFirmwareEvent = 0x7B       // 123: Generic firmware event (u16 sub-id at body[1])
 }
 
 enum BandPacket {
@@ -89,5 +100,6 @@ enum BandPacket {
     static let metadata: UInt8 = 0x31
     static let realtimeImuStream: UInt8 = 0x33
     static let historicalImuStream: UInt8 = 0x34
+    static let puffinEventsFromStrap: UInt8 = 0x36
     static let historyEnd: UInt8 = 0x02
 }

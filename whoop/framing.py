@@ -75,10 +75,16 @@ def parse_frame(frame: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes | No
     """
     if len(frame) < profile.header_len or frame[0] != SOF:
         return None
+    if profile.name == "gen5" and frame[1] != 0x01:
+        return None
     if not profile.header_valid(frame):
         return None
     declared = profile.declared_len(frame)
-    if declared < 4 or len(frame) < profile.total_len(declared):
+    if declared < 4:
+        return None
+    if profile.name == "gen5" and (declared < 8 or declared % 4 != 0):
+        return None
+    if len(frame) != profile.total_len(declared):
         return None
     body = frame[profile.header_len : profile.total_len(declared)]
     inner, tail = body[:-4], body[-4:]

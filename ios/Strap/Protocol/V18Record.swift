@@ -53,8 +53,14 @@ struct V18Sample: Equatable, Codable {
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool
-    /// Native respiratory rate only when independently mapped on hardware.\n    /// V18 inner[35] overlaps dynamic acceleration float inner[33...36];\n    /// treating it as breaths/minute creates false physiological readings.
+    /// Native respiratory rate only when independently mapped on hardware.
+    /// V18 inner[35] overlaps dynamic acceleration float inner[33...36];
+    /// treating it as breaths/minute creates false physiological readings.
     let nativeRespRateRPM: Int?
+    let heartRateAlt: Int?
+    let statusWord: Int?
+    let statusWord1: Int?
+    let statusWord2: Int?
 
     init(
         header: BandRecordHeader,
@@ -81,7 +87,11 @@ struct V18Sample: Equatable, Codable {
         psnrB: Int? = nil,
         psnrA: Int? = nil,
         rrPaddingValid: Bool = true,
-        nativeRespRateRPM: Int? = nil
+        nativeRespRateRPM: Int? = nil,
+        heartRateAlt: Int? = nil,
+        statusWord: Int? = nil,
+        statusWord1: Int? = nil,
+        statusWord2: Int? = nil
     ) {
         self.header = header
         self.heartRate = heartRate
@@ -108,6 +118,10 @@ struct V18Sample: Equatable, Codable {
         self.psnrA = psnrA
         self.rrPaddingValid = rrPaddingValid
         self.nativeRespRateRPM = nativeRespRateRPM
+        self.heartRateAlt = heartRateAlt
+        self.statusWord = statusWord
+        self.statusWord1 = statusWord1
+        self.statusWord2 = statusWord2
     }
 
     init(from decoder: Decoder) throws {
@@ -137,6 +151,10 @@ struct V18Sample: Equatable, Codable {
         self.psnrA = try container.decodeIfPresent(Int.self, forKey: .psnrA)
         self.rrPaddingValid = try container.decodeIfPresent(Bool.self, forKey: .rrPaddingValid) ?? true
         self.nativeRespRateRPM = try container.decodeIfPresent(Int.self, forKey: .nativeRespRateRPM)
+        self.heartRateAlt = try container.decodeIfPresent(Int.self, forKey: .heartRateAlt)
+        self.statusWord = try container.decodeIfPresent(Int.self, forKey: .statusWord)
+        self.statusWord1 = try container.decodeIfPresent(Int.self, forKey: .statusWord1)
+        self.statusWord2 = try container.decodeIfPresent(Int.self, forKey: .statusWord2)
     }
 
     var unix: Int { Int(header.unix) }
@@ -153,6 +171,18 @@ struct V18Sample: Equatable, Codable {
     var hrQualityCounter: Int? {
         guard let flags = hrQualityFlags else { return nil }
         return flags & 0x0F
+    }
+    var opticalSaturated: Bool? {
+        guard let word2 = statusWord2 else { return nil }
+        return ((word2 >> 12) & 0x0F) != 0
+    }
+    var strapFitStateRaw: Int? {
+        guard let byte = sleepStateByte else { return nil }
+        return (byte >> 2) & 0x03
+    }
+    var primaryFlagsRaw: Int? {
+        guard let byte = sleepStateByte else { return nil }
+        return byte & 0x03
     }
 
     var wearing: Bool {
@@ -288,9 +318,8 @@ enum V18Decoder {
         // inner[74] is frame byte 82 (8-byte Format-1 header + 74).
         let spo2Raw = inner.count > 74 ? Int(inner[74]) : nil
         let spo2 = spo2Candidate(raw: spo2Raw)
-        // No independently verified native respiration field on V18. The old
-        // inner[35] heuristic aliases the dynamic-acceleration IEEE754 float.
-        // Leave native rate absent; the separate RR/RSA estimator is unaffected.
+        // Byte 35 is exponent/mantissa byte 2 of f32 dynamicAccelG at inner[33..<37]
+        // (134,016/775,385 false positives on real captures); never emit as respiration.
         let nativeResp: Int? = nil
 
         return V18Sample(
@@ -318,7 +347,11 @@ enum V18Decoder {
             psnrB: signedByte(inner, 100),
             psnrA: signedByte(inner, 101),
             rrPaddingValid: paddingValid,
-            nativeRespRateRPM: nativeResp
+            nativeRespRateRPM: nativeResp,
+            heartRateAlt: inner.count > 29 ? Int(inner[29]) : nil,
+            statusWord: u16(inner, 67),
+            statusWord1: u16(inner, 69),
+            statusWord2: u16(inner, 71)
         )
     }
 

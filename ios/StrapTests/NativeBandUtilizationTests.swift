@@ -18,22 +18,29 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(nack?.isSuccess ?? true)
     }
 
-    func testWhoopStatusPacketDecodesWristContactBitfield() {
-        // inner[0]=0x30, inner[2]=0x03, inner[13..14]=850 (85.0%), inner[15]=0x00, inner[16..17]=0x0007
-        var inner = [UInt8](repeating: 0, count: 18)
-        inner[0] = 0x30
-        inner[2] = 0x03
-        inner[13] = 0x52
-        inner[14] = 0x03 // 850 tenths = 85.0%
-        inner[15] = 0x00
-        inner[16] = 0x07 // cap + optical + placement
-        inner[17] = 0x00
+    func testWhoopStatusPacketDecodesRealBatteryLevelAndConditionReport() {
+        // Real hardware BATTERY_LEVEL (eid=3, len=32): 33.7%, 3776 mV, not charging.
+        let hexBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let batteryBytes = stride(from: 0, to: hexBattery.count, by: 2).map {
+            UInt8(hexBattery[hexBattery.index(hexBattery.startIndex, offsetBy: $0)..<hexBattery.index(hexBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        let batteryPacket = WhoopStatusPacket.decode(batteryBytes)
+        XCTAssertEqual(batteryPacket?.batteryPercent, 33.7)
+        XCTAssertEqual(batteryPacket?.batteryMV, 3776)
+        XCTAssertEqual(batteryPacket?.isCharging, false)
+        XCTAssertNil(batteryPacket?.wristStateRaw)
+        XCTAssertEqual(batteryPacket?.contactState, .unknown)
 
-        let packet = WhoopStatusPacket.decode(inner)
-        XCTAssertEqual(packet?.batteryPercent, 85.0)
-        XCTAssertEqual(packet?.isCharging, false)
-        XCTAssertEqual(packet?.contactState, .onWrist)
-        XCTAssertEqual(packet?.wristStateRaw, 0x0007)
+        // Real hardware STRAP_CONDITION_REPORT (eid=29, len=24): 7 pages behind, 34.0%, wrist=1.
+        let hexCond = "30021d005b39fb6ab85e0c0007000000000054010b000100"
+        let condBytes = stride(from: 0, to: hexCond.count, by: 2).map {
+            UInt8(hexCond[hexCond.index(hexCond.startIndex, offsetBy: $0)..<hexCond.index(hexCond.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        let condPacket = WhoopStatusPacket.decode(condBytes)
+        XCTAssertEqual(condPacket?.conditionPagesBehind, 7)
+        XCTAssertEqual(condPacket?.batteryPercent, 34.0)
+        XCTAssertEqual(condPacket?.isCharging, false)
+        XCTAssertEqual(condPacket?.conditionWristStateRaw, 1)
     }
 
     func testNativeSensorSnapshotTreatsMinus128PSNRAsUnavailableAndEnforcesFreshness() {
