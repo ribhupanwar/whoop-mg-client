@@ -462,6 +462,25 @@ class IMUBuffer:
         return self.header.timestamp + index / V21_SAMPLE_RATE_HZ
 
 
+def v21_rejection_reason(inner: bytes) -> str | None:
+    """Explain a V21 structural rejection without discarding its raw bytes.
+
+    Return None when the record passes the same shape/count checks as
+    decode_v21. This is a diagnostic, not a new validity or scoring policy.
+    """
+    if len(inner) != V21_INNER_LEN:
+        return "unexpected_length"
+    if inner[0] not in (0x2F, 0x2B):
+        return "unexpected_packet_type"
+    accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
+    gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
+    if not (1 <= accel_count <= V21_MAX_SAMPLES):
+        return "invalid_accel_count"
+    if not (1 <= gyro_count <= V21_MAX_SAMPLES):
+        return "invalid_gyro_count"
+    return None
+
+
 def decode_v21(inner: bytes) -> IMUBuffer | None:
     """Decode a v21 six-axis IMU buffer (100 Hz, up to 100 samples per axis).
 
@@ -479,10 +498,10 @@ def decode_v21(inner: bytes) -> IMUBuffer | None:
     only what each block declares, because the rest of the capacity holds stale
     bytes that would otherwise decode as motion.
 
-    No capture from this device has contained a v21 record yet, so this is
-    wired to diagnostics, never to a scored metric.
+    Real WHOOP 5.0 captures now contain historical and live V21 records.
+    The axis scale and orientation remain diagnostic-only pending validation.
     """
-    if len(inner) != V21_INNER_LEN or inner[0] not in (0x2F, 0x2B):
+    if v21_rejection_reason(inner) is not None:
         return None
     accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
     gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
