@@ -124,6 +124,31 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(V18Decoder.decode(bytes))
     }
 
+    func testGen5V22KnownTagWithUnsupportedSubversionRemainsOpaque() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[13] = 3 // Known tag, but an unverified subversion.
+        bytes[14] = 1
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        XCTAssertEqual(record.tag, 3)
+        XCTAssertNil(record.taggedFields)
+        XCTAssertNil(record.queuedOptical)
+        XCTAssertFalse(record.hasKnownLayout)
+        // The original body is retained for future capture-backed decoding.
+        XCTAssertEqual(record.rawBody.count, 163)
+    }
+
+    func testGen5V22UnknownTagRemainsOpaque() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[13] = 0xFE
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        XCTAssertFalse(record.hasKnownLayout)
+        XCTAssertEqual(record.tag, 0xFE)
+    }
+
     func testGen5V22RejectsInvalidLengthOrVersion() {
         var bytes = [UInt8](repeating: 0, count: 176)
         bytes[0] = 0x2F
