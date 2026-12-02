@@ -9,12 +9,21 @@ final class CaptureWriter {
     private let handle: FileHandle
     private let started = Date()
     private let queue = DispatchQueue(label: "com.ribhupanwar.strap.capture")
+    private let stateLock = NSLock()
     private var isClosed = false
     private var writeFailed = false
     private var buffer = Data()
     private static let bufferLimit = 64 * 1024
 
-    init?(directory: URL? = nil) {
+    /// Non-blocking snapshot indicating whether the writer can still accept
+    /// queued records (false after `close()` or an I/O write error).
+    var acceptsWrites: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !isClosed && !writeFailed
+    }
+
+    init?(directory: URL? = nil, prefix: String = "capture") {
         let manager = FileManager.default
         guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first
         else { return nil }
@@ -26,7 +35,7 @@ final class CaptureWriter {
         formatter.timeZone = TimeZone.current
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let url = directory.appendingPathComponent(
-            "capture-\(formatter.string(from: Date()))-\(UUID().uuidString).jsonl"
+            "\(prefix)-\(formatter.string(from: Date()))-\(UUID().uuidString).jsonl"
         )
         guard manager.createFile(atPath: url.path, contents: nil),
               let handle = try? FileHandle(forWritingTo: url) else { return nil }
@@ -57,6 +66,18 @@ final class CaptureWriter {
         }
     }
 
+    /// Write an anonymized protocol/capture marker row (never identifying data).
+    func marker(_ label: String, metadata: [String: Any] = [:]) {
+        let time = elapsed
+        queue.async {
+            var payload: [String: Any] = ["t": time, "marker": label]
+            for (k, v) in metadata where k != "t" && k != "marker" {
+                payload[k] = v
+            }
+            self.record(payload)
+        }
+    }
+
     /// Drain queued writes and sync the raw capture before acknowledging a
     /// HISTORY_END trim cursor. A failed sync must not release strap history.
     func flushToDisk(completion: @escaping (Bool) -> Void) {
@@ -68,7 +89,9 @@ final class CaptureWriter {
                     try self.handle.synchronize()
                     saved = true
                 } catch {
+                    self.stateLock.lock()
                     self.writeFailed = true
+                    self.stateLock.unlock()
                 }
             }
             let result = saved
@@ -77,13 +100,20 @@ final class CaptureWriter {
     }
 
     func close() {
+        stateLock.lock()
+        isClosed = true
+        stateLock.unlock()
         queue.async {
-            guard !self.isClosed else { return }
-            do {
-                try self.writeBuffer()
-                try self.handle.synchronize()
-            } catch { self.writeFailed = true }
-            self.isClosed = true
+            if !self.writeFailed {
+                do {
+                    try self.writeBuffer()
+                    try self.handle.synchronize()
+                } catch {
+                    self.stateLock.lock()
+                    self.writeFailed = true
+                    self.stateLock.unlock()
+                }
+            }
             try? self.handle.close()
         }
     }
@@ -95,13 +125,17 @@ final class CaptureWriter {
     private func record(_ object: [String: Any]) {
         // Only the serial writer touches encoding, the buffer or the file.
         // BLE callbacks enqueue raw values and return immediately.
-        guard !isClosed, !writeFailed else { writeFailed = true; return }
+        guard !writeFailed else { return }
         do {
             let data = try JSONSerialization.data(withJSONObject: object)
             buffer.append(data)
             buffer.append(0x0A)
             if buffer.count >= Self.bufferLimit { try writeBuffer() }
-        } catch { writeFailed = true }
+        } catch {
+            stateLock.lock()
+            writeFailed = true
+            stateLock.unlock()
+        }
     }
 
     private func writeBuffer() throws {

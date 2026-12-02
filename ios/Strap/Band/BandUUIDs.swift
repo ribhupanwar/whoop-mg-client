@@ -55,7 +55,9 @@ enum BandCommand: UInt8 {
     case rebootStrap = 0x1D            // 29: Verified warm MCU reboot
     case powerCycleStrap = 0x20        // 32: Quarantined cold power cycle
     case getDataRange = 0x22
-    case setIMUStream = 0x6A
+    case startRawData = 0x51           // 81: volatile raw-producer enable (must precede 0x6A [1,1] on WHOOP 5/MG)
+    case stopRawData = 0x52            // 82: volatile raw-producer disable (paired with 0x6A [1,0])
+    case setIMUStream = 0x6A           // 106: TOGGLE_IMU_MODE (Gen5 selector: [0x01, 0x01/0x00])
     case clientHello = 0x91
 }
 
@@ -82,7 +84,10 @@ enum BandPacket {
     static let commandResponse: UInt8 = 0x24
     static let puffinCommandResponse: UInt8 = 0x26
     static let realtimeData: UInt8 = 0x28
+    static let realtimeRawData: UInt8 = 0x2B
     static let historicalData: UInt8 = 0x2F
     static let metadata: UInt8 = 0x31
+    static let realtimeImuStream: UInt8 = 0x33
+    static let historicalImuStream: UInt8 = 0x34
     static let historyEnd: UInt8 = 0x02
 }

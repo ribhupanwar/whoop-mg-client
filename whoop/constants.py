@@ -44,6 +44,9 @@ class Command(IntEnum):
     POWER_CYCLE_STRAP = 0x20  # command 32 (0x20): cold SoC power-cycle, quarantined
     GET_DATA_RANGE = 0x22
     GET_HELLO_HARVARD = 0x23  # gen4
+    START_RAW_DATA = 0x51  # 81: volatile raw-data producer enable
+    STOP_RAW_DATA = 0x52  # 82: volatile raw-data producer disable
+    TOGGLE_IMU_MODE = 0x6A  # 106: IMU stream selector ([0x01, 0x01/0x00] on Gen5)
     HELLO_GEN5 = 0x91  # gen5 CLIENT_HELLO; write-with-response triggers just-works bond
 
     # Backwards compatibility alias
@@ -91,6 +94,27 @@ def build_broadcast_hr_command(enable: bool, seq: int = 0) -> bytes:
 def build_reboot_command(seq: int = 0) -> bytes:
     """Build verified Command 29 (0x1D) to warm-reboot the WHOOP strap without flash data loss."""
     return build_command(Command.REBOOT_STRAP, body=b"", seq=seq)
+
+
+def build_raw_imu_start_sequence(seq: int = 0) -> list[bytes]:
+    """Build hardware-verified WHOOP 5/MG raw IMU start inner packets.
+
+    TOGGLE_IMU_MODE (0x6A / 106) alone acknowledges SUCCESS without starting
+    the IMU producer on WHOOP 5/MG; START_RAW_DATA (0x51 / 81) [0x01] must
+    precede TOGGLE_IMU_MODE [0x01, 0x01].
+    """
+    return [
+        build_command(Command.START_RAW_DATA, body=b"\x01", seq=seq),
+        build_command(Command.TOGGLE_IMU_MODE, body=b"\x01\x01", seq=(seq + 1) & 0xFF),
+    ]
+
+
+def build_raw_imu_stop_sequence(seq: int = 0) -> list[bytes]:
+    """Build hardware-verified WHOOP 5/MG raw IMU stop inner packets."""
+    return [
+        build_command(Command.STOP_RAW_DATA, body=b"\x01", seq=seq),
+        build_command(Command.TOGGLE_IMU_MODE, body=b"\x01\x00", seq=(seq + 1) & 0xFF),
+    ]
 
 
 def parse_command_response_result(frame: bytes, family: str = "whoop5") -> int | None:
