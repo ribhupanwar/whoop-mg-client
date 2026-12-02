@@ -53,7 +53,9 @@ struct V18Sample: Equatable, Codable {
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool
-    /// Native respiratory rate in breaths per minute (inner[35]), where supported by band firmware.
+    /// Native respiratory rate only when independently mapped on hardware.
+    /// V18 inner[35] overlaps dynamic acceleration float inner[33...36];
+    /// treating it as breaths/minute creates false physiological readings.
     let nativeRespRateRPM: Int?
     let heartRateAlt: Int?
     let statusWord: Int?
