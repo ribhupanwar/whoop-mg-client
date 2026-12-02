@@ -606,6 +606,28 @@ def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
     return V20OpticalBuffer(header, inner[13:], rate or None, blocks)
 
 
+def v20_group3_alignment_candidates(inner: bytes) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None:
+    """Diagnostic-only comparison of disputed Group 3 detector offsets.
+
+    Capture notes propose 1304/1504, while the existing five-block
+    parser uses 1305/1505. Return both 25-sample little-endian
+    unsigned interpretations; do not choose a winner without raw
+    frame replay and independent channel/ADC validation.
+    """
+    if len(inner) != V20_INNER_LEN or inner[0] != 0x2F or inner[1] != V20:
+        return None
+    return {
+        "existing_1305_1505": (
+            struct.unpack_from("<25I", inner, 1305),
+            struct.unpack_from("<25I", inner, 1505),
+        ),
+        "capture_candidate_1304_1504": (
+            struct.unpack_from("<25I", inner, 1304),
+            struct.unpack_from("<25I", inner, 1504),
+        ),
+    }
+
+
 @dataclass
 class V20DrainQuality:
     """Tracks aggregate sample quality metrics across decoded V20 optical frames."""
