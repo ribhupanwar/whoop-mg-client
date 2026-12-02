@@ -130,8 +130,7 @@ struct HomeView: View {
                 if showProvisionalSleepNotice { provisionalSleepNotice }
                 monitorDuo
                 myDayOutlook
-if store.band.summary?.latestSleepOnsetPending != true,
-                   dayOffset == 0 && !showProvisionalSleepNotice &&
+if dayOffset == 0 && !showProvisionalSleepNotice &&
                    (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
                      sleepDetectedCard
                  }
@@ -1023,7 +1022,8 @@ if store.band.summary?.latestSleepOnsetPending != true,
                             .foregroundStyle(Color.appMuted)
                     }
                     .padding(.vertical, 4)
-                } else {
+                }
+                if true {
                     let startUnix = store.sleepLifecycle.confirmedStartUnix ?? store.band.latestSleepSession?.startUnix ?? 0
                     let elapsedSeconds = max(0, Int(Date().timeIntervalSince1970) - startUnix)
                     let hours = elapsedSeconds / 3600
@@ -1044,7 +1044,7 @@ if store.band.summary?.latestSleepOnsetPending != true,
                     HStack(spacing: 10) {
                         Button {
                             endSleepSessionID = store.band.latestSleepSession?.lifecycleID
-                            confirmHomeEndSleep = endSleepSessionID != nil
+                            confirmHomeEndSleep = true
                         } label: {
                             Text("END SLEEP")
                                 .font(StrapTypography.body(11, weight: .bold))
