@@ -920,6 +920,9 @@ final class BandLink: NSObject, ObservableObject {
         let daysSnapshot = days
         let sessionsSnapshot = summary?.sleepSessions ?? []
         let wakeConfirmation = summary?.confirmedWakeSessionID
+        // User-confirmed wake is separate from sensor-confirmed wake. Retain the
+        // confirmation across analysis passes without inventing sensor evidence.
+        let manuallyEndedSleepID = UserDefaults.standard.string(forKey: "strap.manuallyEndedSleepSessionID")
         let onsetConfirmation = summary?.confirmedOnsetSessionID
         let previousPendingSleepIDs = summary?.unscoredSleepSessionIDs ?? []
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
@@ -973,6 +976,11 @@ final class BandLink: NSObject, ObservableObject {
                 samples: samples, overrides: corrections, cache: cache
             )
             rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
+            if let session = rebuilt.latestSleepSession,
+               session.lifecycleID == manuallyEndedSleepID,
+               !session.isEdited {
+                rebuilt.confirmedWakeSessionID = session.lifecycleID
+            }
             rebuilt.retainPendingSleepHistory(from: previousPendingSleepIDs, samples: samples)
             rebuilt.sleepStaging = rebuilt.latestSleepSession?.staging
             var fresh = rebuilt
@@ -1332,6 +1340,18 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Returning from the lock screen must use the data already received,
     /// rather than relying on startup recovery after a force-quit.
+    /// A user's explicit END SLEEP confirms the wake for publication, not
+    /// the sensor-derived sleep boundary. Re-analysis may refine the latter.
+    func confirmManualSleepEnd(sessionID: String) {
+        guard latestSleepSession?.lifecycleID == sessionID else { return }
+        UserDefaults.standard.set(sessionID, forKey: "strap.manuallyEndedSleepSessionID")
+        if var fresh = summary {
+            fresh.confirmedWakeSessionID = sessionID
+            summary = fresh
+        }
+        BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\\(sessionID)")
+    }
+
     func resumeHistoryProcessing() {
         if drainStartedAt != nil {
             tickDrain(forceCheckpoint: true)
