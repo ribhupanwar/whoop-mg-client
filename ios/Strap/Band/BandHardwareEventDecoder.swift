@@ -52,8 +52,8 @@ struct BandHardwareEventPacket: Equatable {
             let eventID: UInt16 = inner.count >= 4
                 ? (UInt16(inner[2]) | (UInt16(inner[3]) << 8))
                 : UInt16(inner[2])
-            let opcode = UInt8(truncatingIfNeeded: eventID)
-            let resolvedEvent = eventID <= UInt16(UInt8.max) ? BandHardwareEvent(rawValue: opcode) : nil
+            let opcode = inner[2]
+            let resolvedEvent = BandHardwareEvent(rawValue: opcode)
             var ts: UInt32? = nil
             if inner.count >= 8 {
                 ts = UInt32(inner[4])
@@ -65,7 +65,7 @@ struct BandHardwareEventPacket: Equatable {
                 ? (UInt16(inner[8]) | (UInt16(inner[9]) << 8))
                 : nil
             let payload: [UInt8]
-            if inner.count >= 12 {
+            if inner.count > 12 {
                 let declaredBodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
                 let bodyEnd = min(inner.count, 12 + declaredBodyLen)
                 payload = Array(inner[12..<bodyEnd])
