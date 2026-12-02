@@ -19,15 +19,16 @@ final class AICoachNavigationTests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 5))
         send.tap()
 
-        // The composer may keep the software keyboard open on CI simulators.
-        // Dismiss it before querying the newly inserted response in the scroll view.
-        if app.keyboards.firstMatch.exists {
-            app.swipeDown()
-        }
-        let answer = app.descendants(matching: .any)["coach.answer"].firstMatch
+        // Avoid app-wide .any queries and app.swipeDown(): on Xcode 26
+        // simulators these can stall accessibility snapshots and may scroll
+        // the answer offscreen. CoachKnowledge publishes the VO2 explanation
+        // synchronously when Send is tapped.
+        let answer = app.staticTexts.matching(identifier: "coach.answer").firstMatch
         XCTAssertTrue(answer.waitForExistence(timeout: 20), "Offline educational answer did not appear")
         XCTAssertTrue(answer.label.contains("mL/kg/min"))
-        app.buttons["coach.settings"].tap()
+        let settings = app.buttons["coach.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
         XCTAssertTrue(app.navigationBars["Coach AI"].waitForExistence(timeout: 5))
         let model = app.descendants(matching: .any)["coach.model"].firstMatch
         XCTAssertTrue(model.waitForExistence(timeout: 5))
