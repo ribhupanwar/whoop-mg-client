@@ -21,7 +21,7 @@ from whoop.framing import GEN5_PROFILE, build_frame
 from whoop.gatt import GEN5
 from whoop.windows_bridge import (
     BridgeState, PrivateJsonlWriter, WhoopWindowsBridgeSession,
-    _find_whoop_target, _select_write_response, resolve_non_clobber_out_path,
+    _find_whoop_target, _select_write_response,
     CMD_STOP_RAW_DATA,
 )
 
@@ -51,7 +51,9 @@ async def experimental_afe_ack(session: WhoopWindowsBridgeSession):
 async def capture(address: str, seconds: int, out: str) -> int:
     from bleak import BleakClient
 
-    path = resolve_non_clobber_out_path(out)
+    path = Path(out)
+    if path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing capture: {path}")
     writer = PrivateJsonlWriter(path)
     state = BridgeState(writer=writer)
     client = None
