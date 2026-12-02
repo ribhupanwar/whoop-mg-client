@@ -3041,7 +3041,9 @@ final class BandLink: NSObject, ObservableObject {
         guard let type = inner.first else { return }
         if uuid == BandUUID.data {
             pendingNativeRoutes.recordDataType(type)
-            if type == 0x2B || type == 0x34 { publishNativeRoutes() }
+            // Surface both dedicated IMU packet types (51=0x33, 52=0x34)
+            // in the live diagnostics; raw capture remains unchanged.
+            if type == 0x2B || type == 0x33 || type == 0x34 { publishNativeRoutes() }
         }
         // Observe the exact R10 candidate passively. Do not divert existing
         // Type-40 processing on the strength of an unverified layout.
