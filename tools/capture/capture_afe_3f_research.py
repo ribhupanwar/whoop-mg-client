@@ -9,8 +9,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import json
+import sys
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from whoop.constants import build_command
 from whoop.framing import GEN5_PROFILE, build_frame
@@ -97,7 +101,6 @@ async def capture(address: str, seconds: int, out: str) -> int:
         if client is not None:
             with contextlib.suppress(Exception):
                 await client.disconnect()
-        state.marker("experimental_afe_probe_end", counters=state.summary_dict())
         writer.close()
         print(f"Capture saved: {path}")
 
