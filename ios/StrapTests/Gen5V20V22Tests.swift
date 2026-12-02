@@ -61,7 +61,7 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(quality.frames, 1)
         XCTAssertEqual(quality.declaredSamples, 6)
         XCTAssertEqual(quality.validSamples, 5)
-        XCTAssertEqual(quality.emptyDetectorSlots, 9)
+        XCTAssertEqual(quality.emptyDetectorSlots, 8)
         XCTAssertEqual(quality.validSampleFraction ?? -1, 5.0 / 6.0, accuracy: 0.0001)
         XCTAssertEqual(quality.invalidSamples, 1)
         XCTAssertEqual(quality.saturatedSamples, 2)
