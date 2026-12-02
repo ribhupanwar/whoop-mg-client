@@ -1023,7 +1023,7 @@ if dayOffset == 0 && !showProvisionalSleepNotice &&
                     }
                     .padding(.vertical, 4)
                 }
-                if true {
+                do {
                     let startUnix = store.sleepLifecycle.confirmedStartUnix ?? store.band.latestSleepSession?.startUnix ?? 0
                     let elapsedSeconds = max(0, Int(Date().timeIntervalSince1970) - startUnix)
                     let hours = elapsedSeconds / 3600
