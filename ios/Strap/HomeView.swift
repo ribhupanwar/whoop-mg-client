@@ -923,8 +923,7 @@ if store.band.summary?.latestSleepOnsetPending != true,
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("home.sleep.provisionalWake")
 
-                if store.band.summary?.latestSleepOnsetPending == true,
-                   let session = store.band.latestSleepSession, !session.isEdited {
+                if let session = store.band.latestSleepSession, !session.isEdited {
                     Button {
                         endSleepSessionID = session.lifecycleID
                         confirmHomeEndSleep = true
