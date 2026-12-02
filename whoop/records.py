@@ -609,10 +609,11 @@ def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
 def v20_group3_alignment_candidates(inner: bytes) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None:
     """Diagnostic-only comparison of disputed Group 3 detector offsets.
 
-    Capture notes propose 1304/1504, while the existing five-block
-    parser uses 1305/1505. Return both 25-sample little-endian
-    unsigned interpretations; do not choose a winner without raw
-    frame replay and independent channel/ADC validation.
+    Real capture replay (31 complete V20 frames) confirms that the existing
+    five-block parser starts Group 3 at 1305/1505. The 1304/1504
+    interpretation is shifted one byte and yields values divisible by 256.
+    Return both interpretations to preserve the forensic comparison.
+    Optical channel identity and ADC calibration remain unverified.
     """
     if len(inner) != V20_INNER_LEN or inner[0] != 0x2F or inner[1] != V20:
         return None
