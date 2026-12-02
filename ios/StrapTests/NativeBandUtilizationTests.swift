@@ -406,6 +406,50 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(inner))
     }
 
+    func testDedicatedIMUType51And52FullFrameOffset28CRCMalformedCountsAndCrossType() throws {
+        for pktType: UInt8 in [0x33, 0x34] {
+            var inner = [UInt8](repeating: 0, count: 40) // 20 + 6*2 + 6*1 = 38 -> 40 aligned
+            inner[0] = pktType
+            inner[16] = 2; inner[17] = 0 // accel_count = 2 at full-frame offset 24
+            inner[18] = 1; inner[19] = 0 // gyro_count = 1 at full-frame offset 26
+            // Write raw u16 words incl. 0x8000 and 0xFFFF starting at inner[20] (full-frame offset 28)
+            let rawWords: [UInt16] = [0x0001, 0x8000, 0x7FFF, 0xFFFF, 0x1234, 0xABCD, 0x8000, 0x0010, 0xFFFF]
+            for (idx, w) in rawWords.enumerated() {
+                inner[20 + 2 * idx] = UInt8(truncatingIfNeeded: w)
+                inner[20 + 2 * idx + 1] = UInt8(truncatingIfNeeded: w >> 8)
+            }
+
+            let frame = Gen5Frame.build(inner)
+            // Verify wire offsets 24/26 (counts) and 28 (raw u16 payload)
+            XCTAssertEqual(UInt16(frame[24]) | (UInt16(frame[25]) << 8), 2)
+            XCTAssertEqual(UInt16(frame[26]) | (UInt16(frame[27]) << 8), 1)
+            XCTAssertEqual(UInt16(frame[28]) | (UInt16(frame[29]) << 8), 0x0001)
+
+            let record = try XCTUnwrap(DedicatedIMURawRecord.decodeVerifiedFrame(frame))
+            XCTAssertEqual(record.packetType, pktType)
+            XCTAssertEqual(record.accelerometer, [[0x0001, 0x8000], [0x7FFF, 0xFFFF], [0x1234, 0xABCD]])
+            XCTAssertEqual(record.gyroscope, [[0x8000], [0x0010], [0xFFFF]])
+
+            // Truncated full frame and CRC16/CRC32 corruption rejected
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(Array(frame.dropLast())))
+            var badCRC32 = frame; badCRC32[badCRC32.count - 1] ^= 0x01
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(badCRC32))
+            var badCRC16 = frame; badCRC16[6] ^= 0x01
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(badCRC16))
+
+            // Huge malformed count (0xFFFF) and zero/zero count rejected
+            var huge = inner; huge[16] = 0xFF; huge[17] = 0xFF
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(huge))
+            var zero = inner; zero[16] = 0; zero[18] = 0
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(zero))
+
+            // Cross-type rejection: 1232-byte 0x33/0x34 never decodes as R21
+            var v21Shaped = [UInt8](repeating: 0, count: 1232)
+            v21Shaped[0] = pktType; v21Shaped[1] = 21; v21Shaped[16] = 1; v21Shaped[622] = 1
+            XCTAssertNil(Gen5IMUBuffer.decode(v21Shaped))
+        }
+    }
+
     func testOxygenWindowMediansHaveEqualWeightAndIgnoreSentinels() {
         func row(_ unix: UInt32, _ raw: Int) -> V18Sample {
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: unix, unix: unix, subsecQ15: 0),

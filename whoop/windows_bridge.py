@@ -61,16 +61,14 @@ from .records import (
     V21_ACCEL_G_PER_LSB,
     V21_ACCEL_OFFSET,
     V21_AXIS_STRIDE_BYTES,
-    V21_GYRO_COUNT_OFFSET,
     V21_GYRO_DPS_PER_LSB,
     V21_GYRO_OFFSET,
-    V21_INNER_LEN,
-    V21_MAX_SAMPLES,
     decode_v18,
     decode_v20,
     decode_v21,
     decode_v22,
     decode_v26,
+    diagnose_v21_rejection,
 )
 
 # Verified Gen5 / WG50 command opcodes (safe, non-destructive subset only).
@@ -394,20 +392,12 @@ def resolve_non_clobber_out_path(path: str | Path) -> Path:
 
 def diagnose_type43_rejection(inner: bytes) -> str | None:
     """Return exact rejection reason if a 0x2B / 0x2F v21 buffer fails decode_v21."""
-    if not inner or inner[0] not in (PacketType.REALTIME_RAW_DATA, PacketType.HISTORICAL_DATA):
-        pkt = f"0x{inner[0]:02X}" if inner else "empty"
-        return f"type43_wrong_packet_type_{pkt}"
-    if len(inner) != V21_INNER_LEN:
-        return f"type43_bad_length_{len(inner)}"
-    accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
-    gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
-    if accel_count > V21_MAX_SAMPLES:
-        return f"type43_accel_count_gt_{V21_MAX_SAMPLES}_{accel_count}"
-    if gyro_count > V21_MAX_SAMPLES:
-        return f"type43_gyro_count_gt_{V21_MAX_SAMPLES}_{gyro_count}"
-    if accel_count == 0 and gyro_count == 0:
-        return "type43_both_counts_zero"
-    return None
+    reason = diagnose_v21_rejection(inner)
+    if reason is None:
+        return None
+    if reason.startswith("v21_"):
+        return f"type43_{reason[4:]}"
+    return reason
 
 
 def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:

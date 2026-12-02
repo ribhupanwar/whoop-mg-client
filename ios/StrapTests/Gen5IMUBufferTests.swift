@@ -181,4 +181,27 @@ final class Gen5IMUBufferTests: XCTestCase {
         XCTAssertEqual(totalAccel, 299)
         XCTAssertEqual(totalGyro, 199)
     }
+
+    func testDecodeWithReasonInstrumentsRejectionsAndCrossTypeRoutes() throws {
+        var bytes = [UInt8](repeating: 0, count: 1232)
+        bytes[0] = 0x33
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_wrong_packet_type_0x33")
+        bytes[0] = 0x34
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_wrong_packet_type_0x34")
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(Array(bytes.dropLast())).reason, "v21_wrong_packet_type_0x34")
+
+        bytes[0] = 0x2B
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(Array(bytes.dropLast())).reason, "v21_bad_length_1231")
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_both_counts_zero")
+
+        bytes[16] = 101; bytes[622] = 1
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_accel_count_gt_100_101")
+        bytes[16] = 1; bytes[622] = 101
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_gyro_count_gt_100_101")
+
+        bytes[16] = 100; bytes[622] = 0
+        let startup = Gen5IMUBuffer.decodeWithReason(bytes)
+        XCTAssertNotNil(startup.record)
+        XCTAssertNil(startup.reason)
+    }
 }

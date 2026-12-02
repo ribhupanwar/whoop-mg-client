@@ -74,26 +74,46 @@ struct Gen5IMUBuffer: Equatable {
                              meanAngularSpeedDPS: g.reduce(0, +) / Double(g.count))
     }
 
-    static func decode(_ bytes: [UInt8]) -> Gen5IMUBuffer? {
-        // Only packet routes verified by the reference. Type 0x34 has no
-        // established framing here and must remain a retained raw frame.
-        guard bytes.count == 1232, bytes[0] == 0x2F || bytes[0] == 0x2B else { return nil }
+    static func decodeWithReason(_ bytes: [UInt8]) -> (record: Gen5IMUBuffer?, reason: String?) {
+        // Only packet routes verified by the reference. Type 0x33/0x34 have
+        // separate array-span framing and must not be forced into R21.
+        guard let pkt = bytes.first, pkt == 0x2F || pkt == 0x2B else {
+            let hex = bytes.first.map { String(format: "0x%02X", $0) } ?? "empty"
+            return (nil, "v21_wrong_packet_type_\(hex)")
+        }
+        guard bytes.count == 1232 else {
+            return (nil, "v21_bad_length_\(bytes.count)")
+        }
         func word(_ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
         func dword(_ offset: Int) -> UInt32 { UInt32(word(offset)) | UInt32(word(offset + 2)) << 16 }
         let accelCount = Int(word(16)), gyroCount = Int(word(622))
         // Real WHOOP 5.0 firmware (50.43.1.0) startup frames can carry accel=100, gyro=0
         // before gyroscope warmup completes. Accept 0...100 per block if at least one block is populated.
-        guard (0...100).contains(accelCount), (0...100).contains(gyroCount),
-              (accelCount > 0 || gyroCount > 0) else { return nil }
+        guard (0...100).contains(accelCount) else {
+            return (nil, "v21_accel_count_gt_100_\(accelCount)")
+        }
+        guard (0...100).contains(gyroCount) else {
+            return (nil, "v21_gyro_count_gt_100_\(gyroCount)")
+        }
+        guard accelCount > 0 || gyroCount > 0 else {
+            return (nil, "v21_both_counts_zero")
+        }
         func axes(_ offsets: [Int], count: Int, scale: Double) -> [[Double]] {
             offsets.map { offset in
                 (0..<count).map { index in Double(Int16(bitPattern: word(offset + index * 2))) * scale }
             }
         }
-        return Gen5IMUBuffer(version: bytes[1], recordIndex: dword(3), unix: dword(7),
+        let rec = Gen5IMUBuffer(
+            version: bytes[1], recordIndex: dword(3), unix: dword(7),
             rawSubsecond: word(11), accelerationG: axes([20, 220, 420], count: accelCount, scale: 1.0 / 4096),
             angularVelocityDPS: axes([632, 832, 1032], count: gyroCount, scale: 2000.0 / 32768),
-            rawMetadata: RawMetadata(accelPrefix: Array(bytes[13..<20]), gyroPrefix: Array(bytes[620..<632])))
+            rawMetadata: RawMetadata(accelPrefix: Array(bytes[13..<20]), gyroPrefix: Array(bytes[620..<632]))
+        )
+        return (rec, nil)
+    }
+
+    static func decode(_ bytes: [UInt8]) -> Gen5IMUBuffer? {
+        decodeWithReason(bytes).record
     }
 }
 
@@ -185,6 +205,8 @@ struct DedicatedIMURawRecord: Equatable {
         // Complete-frame offsets 24/26/28 -> inner 16/18/20.
         let a = Int(word(16)), g = Int(word(18))
         guard a > 0 || g > 0 else { return nil }
+        let payloadWordBytes = bytes.count - 20
+        guard a <= payloadWordBytes / 6, g <= (payloadWordBytes - 6 * a) / 6 else { return nil }
         let gyroStart = 20 + 6 * a
         let end = gyroStart + 6 * g
         let aligned = (end + 3) / 4 * 4
@@ -196,6 +218,12 @@ struct DedicatedIMURawRecord: Equatable {
         }
         return Self(packetType: bytes[0], accelerometer: axes(20, a),
                     gyroscope: axes(gyroStart, g), alignmentBytes: Array(bytes[end..<aligned]))
+    }
+
+    /// Validate full Gen5 Puffin wire framing (CRC16 + CRC32) before slicing offset 28+.
+    static func decodeVerifiedFrame(_ frame: [UInt8]) -> Self? {
+        guard let inner = Gen5Frame.parse(frame) else { return nil }
+        return decodeVerifiedInner(inner)
     }
 }
 

@@ -11,6 +11,7 @@ from whoop.constants import (
 from whoop.framing import GEN5_PROFILE, build_frame
 from whoop.raw_pipeline_diagnostics import (
     audit_capture_lines,
+    decode_dedicated_imu_frame,
     decode_dedicated_imu_raw,
     short_characteristic_name,
 )
@@ -136,10 +137,62 @@ class RawPipelineDiagnosticsTests(unittest.TestCase):
             self.assertEqual(rec.gyroscope, [[100], [101], [102]])
             self.assertEqual(rec.alignment_bytes, b"\xAB\x00")
 
-        # Reject non-51/52, zero counts, and count/length mismatch
+        # Reject non-51/52, zero counts, malformed counts, truncated, bad CRC, and count/length mismatch
         self.assertIsNone(decode_dedicated_imu_raw(_make_dedicated_imu_inner(0x2B, a=2, g=1)))
+        self.assertIsNone(decode_dedicated_imu_raw(_make_dedicated_imu_inner(0x2F, a=2, g=1)))
         self.assertIsNone(decode_dedicated_imu_raw(bytes([0x33]) + bytes(19)))
+        self.assertIsNone(decode_dedicated_imu_raw(bytes([0x33]) + bytes(18)))
         self.assertIsNone(decode_dedicated_imu_raw(_make_dedicated_imu_inner(0x33, a=2, g=1) + b"\x00\x00\x00\x00"))
+        # Malformed huge overflow count (0xFFFF) rejected cleanly
+        huge_cnt = bytearray(40)
+        huge_cnt[0] = 0x33
+        struct.pack_into("<HH", huge_cnt, 16, 0xFFFF, 1)
+        self.assertIsNone(decode_dedicated_imu_raw(bytes(huge_cnt)))
+
+    def test_type51_52_full_frame_offset28_crc_raw_words_and_cross_type(self):
+        # Build synthetic 0x33 / 0x34 Gen5 frame: full wire offset 28 == inner[20],
+        # preserving raw u16 values (incl. 0x8000 / 0xFFFF) without R21 scaling.
+        for pkt_type in (0x33, 0x34):
+            a, g = 2, 1
+            inner = bytearray(20 + 6 * a + 6 * g + 2)  # 40 bytes (4-byte aligned)
+            inner[0] = pkt_type
+            struct.pack_into("<HH", inner, 16, a, g)
+            accel_words = [0x0001, 0x8000, 0x7FFF, 0xFFFF, 0x1234, 0xABCD]
+            for idx, word in enumerate(accel_words):
+                struct.pack_into("<H", inner, 20 + 2 * idx, word)
+            gyro_words = [0x8000, 0x0010, 0xFFFF]
+            for idx, word in enumerate(gyro_words):
+                struct.pack_into("<H", inner, 32 + 2 * idx, word)
+
+            frame = build_frame(bytes(inner), GEN5_PROFILE)
+            # Confirm sensor payload sits at full-frame offset 28 (8B header + 20B inner prefix)
+            self.assertEqual(struct.unpack_from("<HH", frame, 24), (a, g))
+            self.assertEqual(struct.unpack_from("<H", frame, 28)[0], 0x0001)
+
+            decoded = decode_dedicated_imu_frame(frame)
+            self.assertIsNotNone(decoded)
+            self.assertEqual(decoded.packet_type, pkt_type)
+            self.assertEqual(decoded.accelerometer, [[0x0001, 0x8000], [0x7FFF, 0xFFFF], [0x1234, 0xABCD]])
+            self.assertEqual(decoded.gyroscope, [[0x8000], [0x0010], [0xFFFF]])
+
+            # Truncated full frame and CRC corruption rejected
+            self.assertIsNone(decode_dedicated_imu_frame(frame[:-1]))
+            bad_crc32 = bytearray(frame)
+            bad_crc32[-1] ^= 0x01
+            self.assertIsNone(decode_dedicated_imu_frame(bytes(bad_crc32)))
+            bad_crc16 = bytearray(frame)
+            bad_crc16[6] ^= 0x01
+            self.assertIsNone(decode_dedicated_imu_frame(bytes(bad_crc16)))
+
+            # Cross-type: 1232-byte 0x33/0x34 payload must not decode as V21/Type-43
+            from whoop.records import decode_v21_with_reason
+
+            v21_like = bytearray(V21_INNER_LEN)
+            v21_like[0] = pkt_type
+            v21_like[1] = 21
+            struct.pack_into("<H", v21_like, 16, 1)
+            struct.pack_into("<H", v21_like, 622, 1)
+            self.assertEqual(decode_v21_with_reason(bytes(v21_like)), (None, f"v21_wrong_packet_type_0x{pkt_type:02X}"))
 
     def test_passive_audit_counts_all_layers_and_versions_18_20_21_22_26_and_51_52(self):
         lines = [json.dumps({"t": 0.0, "marker": "raw_imu_start", "firmware": "50.40.1.0"})]

@@ -18,6 +18,7 @@ from whoop.records import (
     decode_v18,
     decode_v20,
     decode_v21,
+    decode_v21_with_reason,
     decode_v22,
     decode_v26,
     parse_header,
@@ -546,6 +547,18 @@ class TestV21(unittest.TestCase):
 
     def test_unverified_packet_type_rejected(self):
         self.assertIsNone(decode_v21(imu_inner(packet_type=0x34)))
+        rec, reason = decode_v21_with_reason(imu_inner(packet_type=0x33))
+        self.assertIsNone(rec)
+        self.assertEqual(reason, "v21_wrong_packet_type_0x33")
+
+    def test_decode_v21_rejection_reasons_instrumented(self):
+        self.assertEqual(decode_v21_with_reason(imu_inner()[:1231]), (None, "v21_bad_length_1231"))
+        self.assertEqual(decode_v21_with_reason(imu_inner(0, 0)), (None, "v21_both_counts_zero"))
+        self.assertEqual(decode_v21_with_reason(imu_inner(101, 1)), (None, "v21_accel_count_gt_100_101"))
+        self.assertEqual(decode_v21_with_reason(imu_inner(1, 101)), (None, "v21_gyro_count_gt_100_101"))
+        rec, reason = decode_v21_with_reason(imu_inner(100, 0))
+        self.assertIsNotNone(rec)
+        self.assertIsNone(reason)
 
     def test_v21_is_not_mixed_into_the_per_second_stream(self):
         self.assertIsNone(decode_record(imu_inner()))
