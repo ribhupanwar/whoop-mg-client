@@ -22,6 +22,9 @@ struct BandCommandResult: Equatable, Codable {
         case 0x22: return "GET_DATA_RANGE"
         case 0x42: return "SET_ALARM"
         case 0x45: return "DISABLE_ALARM"
+        case 0x51: return "START_RAW_DATA"
+        case 0x52: return "STOP_RAW_DATA"
+        case 0x6A: return "SET_IMU_STREAM"
         case 0x91: return "CLIENT_HELLO"
         default: return String(format: "CMD_0x%02X", commandOpcode)
         }

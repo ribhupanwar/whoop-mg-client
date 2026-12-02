@@ -309,8 +309,12 @@ struct HealthView: View {
         Panel {
             SectionTitle("R–R signal diagnostics")
             let routes = store.band.remainingNativeRoutes
-            Text("Connection-local native routes · 0x2B: \(routes.type43Frames) · 0x34: \(routes.type52Frames)")
+            Text("Connection-local native routes · 0x2B: \(routes.type43Frames) · 0x33: \(routes.type51Frames) · 0x34: \(routes.type52Frames)")
                 .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+            let pipeline = store.band.rawPipelineDiagnostics
+            Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
+                .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)
             Text("Memfault notifications: \(routes.memfaultChunks) · bytes: \(routes.memfaultBytes) (not biometric data)")
                 .font(StrapTypography.body(12))

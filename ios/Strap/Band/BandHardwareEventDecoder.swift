@@ -156,6 +156,7 @@ struct RemainingNativeRoutes: Equatable {
     private(set) var memfaultChunks = 0
     private(set) var memfaultBytes = 0
     private(set) var type43Frames = 0
+    private(set) var type51Frames = 0
     private(set) var type52Frames = 0
     private(set) var ecgPackets = 0
     private(set) var lastECGSampleCount: Int?
@@ -176,6 +177,7 @@ struct RemainingNativeRoutes: Equatable {
 
     mutating func recordDataType(_ type: UInt8) {
         if type == 0x2B { type43Frames += 1 }
+        if type == 0x33 { type51Frames += 1 }
         if type == 0x34 { type52Frames += 1 }
     }
 
