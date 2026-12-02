@@ -149,6 +149,8 @@ struct RootView: View {
             }
                 store.band.resumeHistoryProcessing()
                 store.band.autoConnectIfNeeded()
+                store.band.refreshStepsOnForeground()
+                store.refreshHealthWidget()
             }
             else { store.band.persistLiveRRArchive(force: true) }
         }

@@ -6,6 +6,8 @@ struct StepWidgetSnapshot: Codable, Hashable {
     static let appGroup = "group.com.ribhupanwar.strap"
     static let storageKey = "strap.steps.widget.snapshot.v1"
     static let widgetKind = "StrapStepsHomeWidget"
+    static let capturedActivityStorageKey = "strap.steps.widget.captured-activity.v1"
+    static let workoutStorageKey = "strap.steps.widget.workout.v1"
 
     let recordedDayKey: String
     let recordedMinimum: Int?
@@ -13,6 +15,15 @@ struct StepWidgetSnapshot: Codable, Hashable {
     let lastIncreaseAt: Date?
     let connectedAtWrite: Bool
     let writtenAt: Date
+
+    func hasSameReading(as previous: Self?) -> Bool {
+        guard let previous else { return false }
+        return recordedDayKey == previous.recordedDayKey
+            && recordedMinimum == previous.recordedMinimum
+            && lastObservedAt == previous.lastObservedAt
+            && lastIncreaseAt == previous.lastIncreaseAt
+            && connectedAtWrite == previous.connectedAtWrite
+    }
 
     var isForToday: Bool {
         let formatter = DateFormatter()
