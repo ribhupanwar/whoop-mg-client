@@ -12,6 +12,14 @@ struct Gen5IMUBuffer: Equatable {
     // Metadata is diagnostic only. Existing scales and acceptance gates stay fixed.
     var rawMetadata: RawMetadata? = nil
 
+    var timestampSeconds: Double {
+        Double(unix) + Double(rawSubsecond) / 32_768.0
+    }
+
+    func sampleTimestamp(at index: Int) -> Double {
+        timestampSeconds + Double(index) / 100.0
+    }
+
     struct RawMetadata: Equatable {
         // Preserve exact unclassified header bytes. Do not label them as ODR,
         // sensor range or bias until the parser load widths/offsets are verified.
@@ -73,7 +81,10 @@ struct Gen5IMUBuffer: Equatable {
         func word(_ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
         func dword(_ offset: Int) -> UInt32 { UInt32(word(offset)) | UInt32(word(offset + 2)) << 16 }
         let accelCount = Int(word(16)), gyroCount = Int(word(622))
-        guard (1...100).contains(accelCount), (1...100).contains(gyroCount) else { return nil }
+        // Real WHOOP 5.0 firmware (50.43.1.0) startup frames can carry accel=100, gyro=0
+        // before gyroscope warmup completes. Accept 0...100 per block if at least one block is populated.
+        guard (0...100).contains(accelCount), (0...100).contains(gyroCount),
+              (accelCount > 0 || gyroCount > 0) else { return nil }
         func axes(_ offsets: [Int], count: Int, scale: Double) -> [[Double]] {
             offsets.map { offset in
                 (0..<count).map { index in Double(Int16(bitPattern: word(offset + index * 2))) * scale }

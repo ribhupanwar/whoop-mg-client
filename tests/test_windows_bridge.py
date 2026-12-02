@@ -17,7 +17,11 @@ from whoop.gatt import BATTERY_SERVICE, DEVICE_INFO_SERVICE, GEN5
 from whoop.records import V21_INNER_LEN
 from whoop.windows_bridge import (
     BATTERY_LEVEL_UUID,
+    CMD_ABORT_HISTORICAL,
+    CMD_GET_CLOCK,
+    CMD_GET_DATA_RANGE,
     CMD_HELLO_GEN5,
+    CMD_SEND_HISTORICAL,
     CMD_START_RAW_DATA,
     CMD_STOP_RAW_DATA,
     CMD_TOGGLE_IMU_MODE,
@@ -32,6 +36,8 @@ from whoop.windows_bridge import (
     build_raw_imu_stop_frames,
     build_toggle_realtime_hr_frame,
     build_verified_command_frame,
+    diagnose_type43_rejection,
+    resolve_non_clobber_out_path,
 )
 import windows_bridge as bridge_cli
 
@@ -232,6 +238,23 @@ class FakeBleakClient:
         elif op == CMD_STOP_RAW_DATA:
             ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_STOP_RAW_DATA, seq, CommandResult.SUCCESS])
             self._emit_puffin(GEN5.cmd_from, ack)
+        elif op == CMD_GET_CLOCK:
+            payload = struct.pack("<IH5s", 1796206895, 32440, b"\x00" * 5)
+            ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_GET_CLOCK, seq, CommandResult.SUCCESS]) + payload
+            self._emit_puffin(GEN5.cmd_from, ack)
+        elif op == CMD_GET_DATA_RANGE:
+            body = bytearray(65)
+            body[0] = 1
+            struct.pack_into("<8I", body, 1, 84480, 84225, 84425, 84225, 3, 131072, 2461, 1963080)
+            struct.pack_into("<8I", body, 33, 1793930728, 0, 1796203374, 0, 1796203374, 0, 1796206894, 0)
+            ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_GET_DATA_RANGE, seq, CommandResult.SUCCESS]) + bytes(body)
+            self._emit_puffin(GEN5.cmd_from, ack)
+        elif op == CMD_SEND_HISTORICAL:
+            ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_SEND_HISTORICAL, seq, CommandResult.SUCCESS])
+            self._emit_puffin(GEN5.cmd_from, ack)
+        elif op == CMD_ABORT_HISTORICAL:
+            ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_ABORT_HISTORICAL, seq, CommandResult.SUCCESS])
+            self._emit_puffin(GEN5.cmd_from, ack)
 
 
 class TestFramingAndCommands(unittest.TestCase):
@@ -312,6 +335,58 @@ class TestDiagnosticsAndMemfault(unittest.TestCase):
         ack_inner[0] = PacketType.PUFFIN_COMMAND_RESPONSE
         state.ingest_notification(GEN5.cmd_from, _build_inbound_gen5_frame(bytes(ack_inner)))
         self.assertEqual(state.command_acks_by_op_result["CLIENT_HELLO:SUCCESS"], 1)
+
+    def test_type43_startup_accel_only_gyro_rail_and_rejections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "diag.jsonl"
+            # Non-clobber check: existing file produces a distinct suffixed path
+            existing = Path(tmp) / "existing.jsonl"
+            existing.write_text("keep\n", encoding="utf-8")
+            alt = resolve_non_clobber_out_path(existing)
+            self.assertNotEqual(alt, existing)
+            self.assertFalse(alt.exists())
+
+            writer = PrivateJsonlWriter(out)
+            state = BridgeState(writer=writer)
+            try:
+                # 1. Startup frame: accel=100, gyro=0 (allowed, counted as accel-only)
+                f1 = bytearray(_make_v21_type43_inner(unix_ts=1800000000, count=100))
+                struct.pack_into("<H", f1, 622, 0)
+                state.ingest_notification(GEN5.data, _build_inbound_gen5_frame(bytes(f1)))
+
+                # 2. Warmup rail frame: accel=99, gyro=99 with Int16.min on sample 0
+                f2 = bytearray(_make_v21_type43_inner(unix_ts=1800000001, count=99))
+                struct.pack_into("<h", f2, 632, -32768)
+                state.ingest_notification(GEN5.data, _build_inbound_gen5_frame(bytes(f2)))
+
+                # 3. Rejected malformed Type-43 (bad length & zero/zero counts)
+                bad_len = bytes([PacketType.REALTIME_RAW_DATA]) + bytes(39)
+                self.assertEqual(diagnose_type43_rejection(bad_len), "type43_bad_length_40")
+                state.ingest_notification(GEN5.data, _build_inbound_gen5_frame(bad_len))
+
+                zero_cnt = bytearray(_make_v21_type43_inner(unix_ts=1800000002, count=0))
+                self.assertEqual(diagnose_type43_rejection(bytes(zero_cnt)), "type43_both_counts_zero")
+                state.ingest_notification(GEN5.data, _build_inbound_gen5_frame(bytes(zero_cnt)))
+            finally:
+                writer.close()
+
+            s = state.summary_dict()
+            self.assertEqual(s["imu_type43_raw_frames"], 4)
+            self.assertEqual(s["imu_type43_frames"], 2)
+            self.assertEqual(s["imu_type43_rejected_frames"], 2)
+            self.assertEqual(s["imu_type43_accel_only_frames"], 1)
+            self.assertEqual(s["imu_type43_legacy_partial_frames"], 1)
+            self.assertEqual(s["imu_type43_samples"], 199)
+            self.assertEqual(s["imu_type43_gyro_samples"], 99)
+            self.assertEqual(s["imu_type43_gyro_rail_samples"], 1)
+            self.assertEqual(s["imu_type43_raw_verify_mismatches"], 0)
+            self.assertEqual(
+                s["rejected_frames_by_reason"],
+                {"type43_bad_length_40": 1, "type43_both_counts_zero": 1},
+            )
+            rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+            rejected_rows = [r for r in rows if r.get("type") == "rejected"]
+            self.assertEqual(len(rejected_rows), 2)
 
 
 class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
@@ -411,6 +486,32 @@ class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
         # Did not proceed to TOGGLE_IMU_MODE when START_RAW_DATA failed
         self.assertEqual([op for op, _, _ in client.written_opcodes], [CMD_HELLO_GEN5, CMD_START_RAW_DATA])
         self.assertEqual(state.diagnose_imu(), "command_rejected")
+
+    async def test_read_only_probe_and_history_peek_never_send_trim_ack(self) -> None:
+        client = FakeBleakClient(require_bond_first=False)
+        state = BridgeState()
+        session = WhoopWindowsBridgeSession(client, state, ack_timeout=1.0, command_spacing=0.01)
+        try:
+            await session.initialize()
+            await session.probe_read_only_modes()
+            await session.run_bounded_history_peek(0.05)
+        finally:
+            await session.cleanup()
+
+        sent_ops = [op for op, _, _ in client.written_opcodes]
+        self.assertEqual(
+            sent_ops,
+            [
+                CMD_HELLO_GEN5,
+                CMD_GET_CLOCK,
+                CMD_GET_DATA_RANGE,
+                CMD_SEND_HISTORICAL,
+                CMD_ABORT_HISTORICAL,
+            ],
+        )
+        self.assertEqual(state.strap_clock_info["strap_unix"], 1796206895)
+        self.assertEqual(state.data_range_info["pages_behind"], 200)
+        self.assertNotIn(int(Command.HISTORICAL_DATA_RESULT), sent_ops)
 
 
 class TestCliArgs(unittest.TestCase):

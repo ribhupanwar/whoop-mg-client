@@ -448,8 +448,10 @@ def decode_v21(inner: bytes) -> IMUBuffer | None:
     """Decode a v21 six-axis IMU buffer (100 Hz, up to 100 samples per axis).
 
     Identified by shape, not by hist_version: the buffer is the only 1232-byte
-    record and its two blocks must each declare 1..100 samples. It arrives both
-    as a historical record (0x2F) and as a live realtime frame (0x2B), with an
+    record and each axis block declares 0..100 samples (at least one block must
+    be non-empty: real WHOOP 5.0 firmware 50.43.1.0 captures emit accel=100,
+    gyro=0 in the startup frame before gyro samples arrive). It arrives both as
+    a historical record (0x2F) and as a live realtime frame (0x2B), with an
     identical header, so this decoder never looks at the packet type.
 
     Layout, from byte-level cross-project verification: an accelerometer block
@@ -460,17 +462,14 @@ def decode_v21(inner: bytes) -> IMUBuffer | None:
     count is the second word, not the capacity. Counts are independent: read
     only what each block declares, because the rest of the capacity holds stale
     bytes that would otherwise decode as motion.
-
-    No capture from this device has contained a v21 record yet, so this is
-    wired to diagnostics, never to a scored metric.
     """
     if len(inner) != V21_INNER_LEN or inner[0] not in (0x2F, 0x2B):
         return None
     accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
     gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
-    if not (1 <= accel_count <= V21_MAX_SAMPLES):
+    if not (0 <= accel_count <= V21_MAX_SAMPLES) or not (0 <= gyro_count <= V21_MAX_SAMPLES):
         return None
-    if not (1 <= gyro_count <= V21_MAX_SAMPLES):
+    if accel_count == 0 and gyro_count == 0:
         return None
     header = _header_fields(inner)
 

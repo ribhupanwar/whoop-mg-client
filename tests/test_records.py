@@ -479,9 +479,66 @@ class TestV21(unittest.TestCase):
         self.assertEqual(buffer.accel_count, 3)
 
     def test_implausible_counts_rejected(self):
-        for accel, gyro in ((0, 3), (3, 0), (101, 3), (3, 101), (0xFFFF, 3)):
+        for accel, gyro in ((0, 0), (101, 3), (3, 101), (0xFFFF, 3)):
             with self.subTest(accel=accel, gyro=gyro):
                 self.assertIsNone(decode_v21(imu_inner(accel, gyro)))
+
+    def test_accel_only_or_gyro_only_block_decoded(self):
+        accel_only = decode_v21(imu_inner(accel_count=3, gyro_count=0))
+        self.assertIsNotNone(accel_only)
+        self.assertEqual(accel_only.accel_count, 3)
+        self.assertEqual(accel_only.gyro_count, 0)
+        self.assertAlmostEqual(accel_only.duration_s, 0.03, places=6)
+
+        gyro_only = decode_v21(imu_inner(accel_count=0, gyro_count=3))
+        self.assertIsNotNone(gyro_only)
+        self.assertEqual(gyro_only.accel_count, 0)
+        self.assertEqual(gyro_only.gyro_count, 3)
+        self.assertAlmostEqual(gyro_only.duration_s, 0.03, places=6)
+
+    def test_real_whoop5043_sanitized_type43_imu_fixture(self):
+        import base64
+        import json
+        import math
+        from pathlib import Path
+        from whoop.framing import GEN5_PROFILE, FrameReassembler
+
+        fixture_path = Path(__file__).parent / "fixtures" / "whoop5_type43_imu_sanitized.json"
+        data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        decoded_frames = []
+        for entry in data["frames"]:
+            raw_frame = base64.b64decode(entry["frame_base64"])
+            reasm = FrameReassembler(GEN5_PROFILE)
+            inners = reasm.feed(raw_frame)
+            self.assertEqual(len(inners), 1)
+            self.assertEqual(reasm.dropped_bytes, 0)
+            self.assertEqual(reasm.bad_frames, 0)
+            inner = inners[0]
+            self.assertEqual(inner[13:20].hex(), entry["accel_prefix_hex"])
+            self.assertEqual(inner[620:632].hex(), entry["gyro_prefix_hex"])
+            rec = decode_v21(inner)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.header.record_index, entry["record_index"])
+            self.assertEqual(rec.header.unix, entry["unix"])
+            self.assertEqual(rec.header.subsec_q15, entry["subsec_q15"])
+            self.assertEqual(rec.accel_count, entry["accel_count"])
+            self.assertEqual(rec.gyro_count, entry["gyro_count"])
+            self.assertEqual(rec.accel_g[0][0], entry["first_accel_x_g"])
+            if entry["first_gyro_x_dps"] is not None:
+                self.assertEqual(rec.gyro_dps[0][0], entry["first_gyro_x_dps"])
+            if entry["sample3_gyro_x_dps"] is not None:
+                self.assertEqual(rec.gyro_dps[3][0], entry["sample3_gyro_x_dps"])
+            for ax, ay, az in rec.accel_g:
+                mag = math.sqrt(ax * ax + ay * ay + az * az)
+                self.assertGreater(mag, 0.85)
+                self.assertLess(mag, 1.25)
+            decoded_frames.append(rec)
+
+        self.assertEqual(len(decoded_frames), 3)
+        self.assertEqual(sum(f.accel_count for f in decoded_frames), 299)
+        self.assertEqual(sum(f.gyro_count for f in decoded_frames), 199)
+        # Frame 2 contains the 3 Int16.min gyro warmup samples (-2000.0 dps)
+        self.assertEqual(decoded_frames[1].gyro_dps[0], (-2000.0, -2000.0, -2000.0))
 
     def test_wrong_length_rejected(self):
         self.assertIsNone(decode_v21(imu_inner()[:1231]))
