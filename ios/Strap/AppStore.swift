@@ -357,9 +357,19 @@ final class AppStore: ObservableObject {
 
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
-        guard let session = band.latestSleepSession,
-              sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) else { return }
-        sleepLifecyclePersistence.save(sleepLifecycle)
+        guard let summary = band.summary, let session = summary.latestSleepSession,
+              !session.isEdited, session.lifecycleID == expectedSessionID else { return }
+
+        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) {
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        } else {
+            // Wake can be confirmed independently while onset evidence is still pending
+            // or when the current session has already entered processing.
+            guard summary.latestSleepWakePending,
+                  summary.latestSleepOnsetPending ||
+                    (sleepLifecycle.phase == .processing && sleepLifecycle.sessionID == session.lifecycleID)
+            else { return }
+        }
         band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
         band.resumeHistoryProcessing()
