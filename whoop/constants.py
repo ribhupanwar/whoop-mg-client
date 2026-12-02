@@ -25,6 +25,8 @@ class PacketType(IntEnum):
     CONSOLE_LOGS = 0x32
     REALTIME_IMU_STREAM = 0x33
     HISTORICAL_IMU_STREAM = 0x34
+    PUFFIN_EVENTS = 0x36
+    PUFFIN_METADATA = 0x38
 
 
 class Command(IntEnum):
@@ -42,12 +44,16 @@ class Command(IntEnum):
     FORCE_TRIM = 0x19  # command 25: destructive on-band flash sector trim, quarantined
     REBOOT_STRAP = 0x1D  # command 29 (0x1D): verified non-destructive warm MCU reboot
     POWER_CYCLE_STRAP = 0x20  # command 32 (0x20): cold SoC power-cycle, quarantined
+    GET_BATTERY_LEVEL = 0x1A
     GET_DATA_RANGE = 0x22
     GET_HELLO_HARVARD = 0x23  # gen4
     START_RAW_DATA = 0x51  # 81: volatile raw-data producer enable
     STOP_RAW_DATA = 0x52  # 82: volatile raw-data producer disable
+    GET_BODY_LOCATION_AND_STATUS = 0x54
     TOGGLE_IMU_MODE = 0x6A  # 106: IMU stream selector ([0x01, 0x01/0x00] on Gen5)
     HELLO_GEN5 = 0x91  # gen5 CLIENT_HELLO; write-with-response triggers just-works bond
+    GET_CLOCK_GEN5 = 0x93
+    GET_BATTERY_PACK_INFO = 0x97
 
     # Backwards compatibility alias
     REBOOT = POWER_CYCLE_STRAP
@@ -62,17 +68,30 @@ class CommandResult(IntEnum):
 
 class HardwareEvent(IntEnum):
     """Event opcodes emitted asynchronously on characteristic fd4b0004."""
+    CHARGING_ON = 0x07
+    CHARGING_OFF = 0x08
     WRIST_ON = 0x09               # Optical/capacitive sensor on-wrist
     WRIST_OFF = 0x0A              # Optical sensor off-wrist
     BLE_CONNECTION_UP = 0x0B      # Link connected
     BLE_CONNECTION_DOWN = 0x0C    # Link dropped
+    RTC_LOST = 0x0D               # RTC desynchronized
     DOUBLE_TAP = 0x0E             # Accelerometer registered double-tap gesture
     BOOT = 0x0F                   # Power-on / reset
+    SET_RTC = 0x10                # RTC synchronized
     PAIRING_MODE = 0x12           # Entered pairing mode (pulsing blue LED)
     BATTERY_PACK_CONNECTED = 0x15 # Charger / power pack attached
     BATTERY_PACK_REMOVED = 0x16   # Charger / power pack detached
-    BLE_BONDED = 0x17             # BLE security bonding completed
+    STRAP_CONDITION_REPORT = 0x1D # Backlog + SoC + wrist condition
+    BLE_BONDED = 0x1F             # BLE security bonding completed (Gen5 verified; not 23)
+    BLE_REALTIME_HR_ON = 0x21
+    BLE_REALTIME_HR_OFF = 0x22
     BLE_HR_PROFILE_ENABLE = 0x18  # 0x180D broadcast enabled
+    HAPTICS_FIRED = 0x3C
+    EXTENDED_BATTERY_INFORMATION = 0x3F
+    HAPTICS_TERMINATED = 0x64
+    BATTERY_PACK_INFO = 0x6D
+    TEMPERATURE_LEVEL = 0x6F      # Skin temperature update (not 17)
+    GENERIC_FIRMWARE_EVENT = 0x7B
 
 
 # Never transmit these. FORGET_BONDS drops link; FORCE_TRIM deletes on-band records;

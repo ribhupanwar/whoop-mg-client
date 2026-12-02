@@ -101,8 +101,9 @@ final class DeviceControlTests: XCTestCase {
         XCTAssertEqual(BandHardwareEvent.doubleTap.rawValue, 0x0E)            // 14
         XCTAssertEqual(BandHardwareEvent.boot.rawValue, 0x0F)                 // 15
         XCTAssertEqual(BandHardwareEvent.pairingMode.rawValue, 0x12)          // 18
-        XCTAssertEqual(BandHardwareEvent.bleBonded.rawValue, 0x17)            // 23
+        XCTAssertEqual(BandHardwareEvent.bleBonded.rawValue, 0x1F)            // 31
         XCTAssertEqual(BandHardwareEvent.bleHRProfileEnable.rawValue, 0x18)   // 24
+        XCTAssertEqual(BandHardwareEvent.temperatureLevel.rawValue, 0x6F)     // 111
     }
 
     // MARK: - Device Info Cache Invariant Tests
