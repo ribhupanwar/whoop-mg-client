@@ -444,34 +444,31 @@ class IMUBuffer:
         return self.header.timestamp + index / V21_SAMPLE_RATE_HZ
 
 
-def decode_v21(inner: bytes) -> IMUBuffer | None:
-    """Decode a v21 six-axis IMU buffer (100 Hz, up to 100 samples per axis).
-
-    Identified by shape, not by hist_version: the buffer is the only 1232-byte
-    record and its two blocks must each declare 1..100 samples. It arrives both
-    as a historical record (0x2F) and as a live realtime frame (0x2B), with an
-    identical header, so this decoder never looks at the packet type.
-
-    Layout, from byte-level cross-project verification: an accelerometer block
-    whose sample count is the u16 at inner[16], then x/y/z int16 blocks of 200
-    bytes each from inner[20]; a gyroscope block whose count is the u16 at
-    inner[622], then x/y/z int16 blocks of 200 bytes each from inner[632]. Each
-    block is prefixed by [u16 capacity][u16 count][u8 sensor][u8 flags], so the
-    count is the second word, not the capacity. Counts are independent: read
-    only what each block declares, because the rest of the capacity holds stale
-    bytes that would otherwise decode as motion.
-
-    No capture from this device has contained a v21 record yet, so this is
-    wired to diagnostics, never to a scored metric.
-    """
-    if len(inner) != V21_INNER_LEN or inner[0] not in (0x2F, 0x2B):
-        return None
+def diagnose_v21_rejection(inner: bytes) -> str | None:
+    """Return exact rejection reason when a 0x2F v21 / 0x2B buffer fails decode_v21."""
+    if not inner or inner[0] not in (0x2F, 0x2B):
+        pkt = f"0x{inner[0]:02X}" if inner else "empty"
+        return f"v21_wrong_packet_type_{pkt}"
+    if len(inner) != V21_INNER_LEN:
+        return f"v21_bad_length_{len(inner)}"
     accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
     gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
-    if not (1 <= accel_count <= V21_MAX_SAMPLES):
-        return None
-    if not (1 <= gyro_count <= V21_MAX_SAMPLES):
-        return None
+    if accel_count > V21_MAX_SAMPLES:
+        return f"v21_accel_count_gt_{V21_MAX_SAMPLES}_{accel_count}"
+    if gyro_count > V21_MAX_SAMPLES:
+        return f"v21_gyro_count_gt_{V21_MAX_SAMPLES}_{gyro_count}"
+    if accel_count == 0 and gyro_count == 0:
+        return "v21_both_counts_zero"
+    return None
+
+
+def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
+    """Decode a v21 six-axis IMU buffer, returning ``(buffer, None)`` or ``(None, reason)``."""
+    reason = diagnose_v21_rejection(inner)
+    if reason is not None:
+        return None, reason
+    accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
+    gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
     header = _header_fields(inner)
 
     def block(
@@ -491,11 +488,37 @@ def decode_v21(inner: bytes) -> IMUBuffer | None:
             for i in range(count)
         ]
 
-    return IMUBuffer(
-        header=header,
-        accel_g=block(V21_ACCEL_OFFSET, accel_count, V21_ACCEL_G_PER_LSB, 4),
-        gyro_dps=block(V21_GYRO_OFFSET, gyro_count, V21_GYRO_DPS_PER_LSB, 2),
+    return (
+        IMUBuffer(
+            header=header,
+            accel_g=block(V21_ACCEL_OFFSET, accel_count, V21_ACCEL_G_PER_LSB, 4),
+            gyro_dps=block(V21_GYRO_OFFSET, gyro_count, V21_GYRO_DPS_PER_LSB, 2),
+        ),
+        None,
     )
+
+
+def decode_v21(inner: bytes) -> IMUBuffer | None:
+    """Decode a v21 six-axis IMU buffer (100 Hz, up to 100 samples per axis).
+
+    Identified by shape, not by hist_version: the buffer is the only 1232-byte
+    record and each axis block declares 0..100 samples (at least one block must
+    be non-empty: real WHOOP 5.0 firmware 50.43.1.0 captures emit accel=100,
+    gyro=0 in the startup frame before gyro samples arrive). It arrives both as
+    a historical record (0x2F) and as a live realtime frame (0x2B), with an
+    identical header, so this decoder never looks at the packet type.
+
+    Layout, from byte-level cross-project verification: an accelerometer block
+    whose sample count is the u16 at inner[16], then x/y/z int16 blocks of 200
+    bytes each from inner[20]; a gyroscope block whose count is the u16 at
+    inner[622], then x/y/z int16 blocks of 200 bytes each from inner[632]. Each
+    block is prefixed by [u16 capacity][u16 count][u8 sensor][u8 flags], so the
+    count is the second word, not the capacity. Counts are independent: read
+    only what each block declares, because the rest of the capacity holds stale
+    bytes that would otherwise decode as motion.
+    """
+    buf, _ = decode_v21_with_reason(inner)
+    return buf
 
 
 @dataclass

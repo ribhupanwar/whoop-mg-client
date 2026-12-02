@@ -25,6 +25,7 @@ from .records import (
     decode_v18,
     decode_v20,
     decode_v21,
+    decode_v21_with_reason,
     decode_v22,
     decode_v26,
 )
@@ -62,10 +63,19 @@ class DedicatedIMURawRecord:
 
 
 def decode_dedicated_imu_raw(inner: bytes) -> DedicatedIMURawRecord | None:
+    """Decode Type 51 (0x33) / Type 52 (0x34) inner payload preserving raw u16 words.
+
+    Per eugenehp/whoop-rs and OpenStrap/protocol, a Puffin Gen5 frame carries an
+    8-byte header before the inner packet, so inner[16:18], inner[18:20], and
+    inner[20:] correspond to full-frame offsets 24, 26, and 28.
+    """
     if len(inner) < 20 or len(inner) > 65520 or inner[0] not in (51, 52):
         return None
     a, g = struct.unpack_from("<HH", inner, 16)
     if a == 0 and g == 0:
+        return None
+    payload_words_bytes = len(inner) - 20
+    if a > payload_words_bytes // 6 or g > (payload_words_bytes - 6 * a) // 6:
         return None
     gyro_start = 20 + 6 * a
     end = gyro_start + 6 * g
@@ -88,6 +98,14 @@ def decode_dedicated_imu_raw(inner: bytes) -> DedicatedIMURawRecord | None:
         gyroscope=axes(gyro_start, g),
         alignment_bytes=bytes(inner[end:aligned]),
     )
+
+
+def decode_dedicated_imu_frame(frame: bytes) -> DedicatedIMURawRecord | None:
+    """Validate Gen5 Puffin CRC16/CRC32 framing and decode Type 51/52 from wire offset 28."""
+    inner = parse_frame(frame, GEN5_PROFILE)
+    if inner is None:
+        return None
+    return decode_dedicated_imu_raw(inner)
 
 
 @dataclass
@@ -127,9 +145,10 @@ class RawPipelineAudit:
                 return ("type51_raw" if pkt == 0x33 else "type52_raw"), None
             return None, ("type51_invalid" if pkt == 0x33 else "type52_invalid")
         if pkt == 0x2B:
-            if decode_v21(inner) is not None:
+            buf, reason = decode_v21_with_reason(inner)
+            if buf is not None:
                 return "type43_imu", None
-            return None, "type43_unrecognized"
+            return None, f"type43_{reason[4:]}" if reason and reason.startswith("v21_") else "type43_unrecognized"
         if pkt == 0x2F:
             if len(inner) < 2:
                 return None, "historical_truncated"
@@ -139,7 +158,10 @@ class RawPipelineAudit:
             if ver == V20:
                 return ("v20", None) if decode_v20(inner) is not None else (None, "v20_invalid")
             if ver == V21:
-                return ("v21_hist", None) if decode_v21(inner) is not None else (None, "v21_invalid")
+                buf, reason = decode_v21_with_reason(inner)
+                if buf is not None:
+                    return "v21_hist", None
+                return None, reason or "v21_invalid"
             if ver == V22:
                 rec = decode_v22(inner)
                 if rec is None:

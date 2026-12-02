@@ -57,6 +57,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run DIS read + CLIENT_HELLO (0x91) ACK verification only, then exit",
     )
+    parser.add_argument(
+        "--probe-modes",
+        action="store_true",
+        help="Send read-only GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) control queries",
+    )
+    parser.add_argument(
+        "--history-peek-seconds",
+        type=float,
+        default=0.0,
+        help="Optional non-destructive SEND_HISTORICAL_DATA (22) peek seconds followed by ABORT (20)",
+    )
     parser.add_argument("--verbose", action="store_true", help="Log every command/ACK line")
     return parser.parse_args(argv)
 
@@ -75,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
                 ack_timeout=args.ack_timeout,
                 out_path=args.out,
                 hello_only=args.hello_only,
+                probe_modes=args.probe_modes,
+                history_peek_seconds=args.history_peek_seconds,
                 verbose=args.verbose,
             )
         )

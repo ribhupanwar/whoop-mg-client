@@ -46,6 +46,7 @@ from .constants import (
     build_command,
     parse_inner_command_response,
 )
+from .data_range import DataRangeResponse, decode_data_range_response
 from .framing import GEN5_PROFILE, FrameReassembler, build_frame, pad_inner, parse_frame
 from .gatt import BATTERY_SERVICE, DEVICE_INFO_SERVICE, GEN5, HEART_RATE_SERVICE
 from .records import (
@@ -56,15 +57,26 @@ from .records import (
     V21,
     V22,
     V26,
+    V21_ACCEL_COUNT_OFFSET,
+    V21_ACCEL_G_PER_LSB,
+    V21_ACCEL_OFFSET,
+    V21_AXIS_STRIDE_BYTES,
+    V21_GYRO_DPS_PER_LSB,
+    V21_GYRO_OFFSET,
     decode_v18,
     decode_v20,
     decode_v21,
     decode_v22,
     decode_v26,
+    diagnose_v21_rejection,
 )
 
 # Verified Gen5 / WG50 command opcodes (safe, non-destructive subset only).
 CMD_TOGGLE_REALTIME_HR = int(Command.TOGGLE_REALTIME_HR)  # 0x03 (3)
+CMD_GET_CLOCK = int(Command.GET_CLOCK)  # 0x0B (11)
+CMD_ABORT_HISTORICAL = int(Command.ABORT_HISTORICAL_TRANSMITS)  # 0x14 (20)
+CMD_SEND_HISTORICAL = int(Command.SEND_HISTORICAL_DATA)  # 0x16 (22)
+CMD_GET_DATA_RANGE = int(Command.GET_DATA_RANGE)  # 0x22 (34)
 CMD_START_RAW_DATA = int(getattr(Command, "START_RAW_DATA", 0x51))  # 0x51 (81)
 CMD_STOP_RAW_DATA = int(getattr(Command, "STOP_RAW_DATA", 0x52))  # 0x52 (82)
 CMD_TOGGLE_IMU_MODE = int(getattr(Command, "TOGGLE_IMU_MODE", 0x6A))  # 0x6A (106)
@@ -73,6 +85,10 @@ CMD_HELLO_GEN5 = int(Command.HELLO_GEN5)  # 0x91 (145)
 VERIFIED_BRIDGE_COMMANDS = frozenset(
     {
         CMD_TOGGLE_REALTIME_HR,
+        CMD_GET_CLOCK,
+        CMD_ABORT_HISTORICAL,
+        CMD_SEND_HISTORICAL,
+        CMD_GET_DATA_RANGE,
         CMD_START_RAW_DATA,
         CMD_STOP_RAW_DATA,
         CMD_TOGGLE_IMU_MODE,
@@ -111,6 +127,10 @@ CHAR_SHORT_NAMES = {
 
 COMMAND_NAMES = {
     CMD_TOGGLE_REALTIME_HR: "TOGGLE_REALTIME_HR",
+    CMD_GET_CLOCK: "GET_CLOCK",
+    CMD_ABORT_HISTORICAL: "ABORT_HISTORICAL_TRANSMITS",
+    CMD_SEND_HISTORICAL: "SEND_HISTORICAL_DATA",
+    CMD_GET_DATA_RANGE: "GET_DATA_RANGE",
     CMD_START_RAW_DATA: "START_RAW_DATA",
     CMD_STOP_RAW_DATA: "STOP_RAW_DATA",
     CMD_TOGGLE_IMU_MODE: "TOGGLE_IMU_MODE",
@@ -354,6 +374,94 @@ def decode_dedicated_imu_summary(inner: bytes) -> dict[str, Any] | None:
     }
 
 
+def resolve_non_clobber_out_path(path: str | Path) -> Path:
+    """Return a non-existing output path so existing capture files are never overwritten."""
+    target = Path(path)
+    if not target.exists():
+        return target
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    stem = target.stem
+    suffix = target.suffix or ".jsonl"
+    candidate = target.with_name(f"{stem}_{stamp}{suffix}")
+    idx = 1
+    while candidate.exists():
+        candidate = target.with_name(f"{stem}_{stamp}_{idx}{suffix}")
+        idx += 1
+    return candidate
+
+
+def diagnose_type43_rejection(inner: bytes) -> str | None:
+    """Return exact rejection reason if a 0x2B / 0x2F v21 buffer fails decode_v21."""
+    reason = diagnose_v21_rejection(inner)
+    if reason is None:
+        return None
+    if reason.startswith("v21_"):
+        return f"type43_{reason[4:]}"
+    return reason
+
+
+def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
+    """Verify decoded IMUBuffer values directly against raw <hhh int16 bytes."""
+    import math
+
+    mismatches = 0
+    for idx, decoded_triple in enumerate(imu.accel_g):
+        expected = tuple(
+            round(
+                struct.unpack_from(
+                    "<h", inner, V21_ACCEL_OFFSET + axis * V21_AXIS_STRIDE_BYTES + 2 * idx
+                )[0]
+                * V21_ACCEL_G_PER_LSB,
+                4,
+            )
+            for axis in range(3)
+        )
+        if decoded_triple != expected:
+            mismatches += 1
+
+    gyro_rail_samples = 0
+    for idx, decoded_triple in enumerate(imu.gyro_dps):
+        raw_axes = [
+            struct.unpack_from(
+                "<h", inner, V21_GYRO_OFFSET + axis * V21_AXIS_STRIDE_BYTES + 2 * idx
+            )[0]
+            for axis in range(3)
+        ]
+        if any(val == -32768 for val in raw_axes):
+            gyro_rail_samples += 1
+        expected = tuple(round(val * V21_GYRO_DPS_PER_LSB, 2) for val in raw_axes)
+        if decoded_triple != expected:
+            mismatches += 1
+
+    mags = [round(math.sqrt(x * x + y * y + z * z), 4) for x, y, z in imu.accel_g]
+    raw_a0 = (
+        [
+            struct.unpack_from("<h", inner, V21_ACCEL_OFFSET + axis * V21_AXIS_STRIDE_BYTES)[0]
+            for axis in range(3)
+        ]
+        if imu.accel_count > 0
+        else None
+    )
+    raw_g0 = (
+        [
+            struct.unpack_from("<h", inner, V21_GYRO_OFFSET + axis * V21_AXIS_STRIDE_BYTES)[0]
+            for axis in range(3)
+        ]
+        if imu.gyro_count > 0
+        else None
+    )
+    return {
+        "raw_verify_mismatches": mismatches,
+        "gyro_rail_samples": gyro_rail_samples,
+        "accel_mag_min_g": min(mags) if mags else None,
+        "accel_mag_max_g": max(mags) if mags else None,
+        "raw_a0": raw_a0,
+        "accel0_g": list(imu.accel_g[0]) if imu.accel_count > 0 else None,
+        "raw_g0": raw_g0,
+        "gyro0_dps": list(imu.gyro_dps[0]) if imu.gyro_count > 0 else None,
+    }
+
+
 def extract_memfault_preview(data: bytes, max_chars: int = 96) -> str:
     """Extract printable ASCII summary from an unframed Memfault (0007) chunk."""
     printable = "".join(chr(b) if 0x20 <= b < 0x7F else " " for b in data)
@@ -516,11 +624,25 @@ class BridgeState:
     hr_2a37_valid_bpm_packets: int = 0
     hr_2a37_rr_beats: int = 0
 
+    imu_type43_raw_frames: int = 0
     imu_type43_frames: int = 0
+    imu_type43_rejected_frames: int = 0
+    imu_type43_accel_only_frames: int = 0
+    imu_type43_legacy_partial_frames: int = 0
     imu_type43_samples: int = 0
+    imu_type43_gyro_samples: int = 0
+    imu_type43_gyro_rail_samples: int = 0
+    imu_type43_raw_verify_mismatches: int = 0
+    imu_type43_accel_mag_min_g: float | None = None
+    imu_type43_accel_mag_max_g: float | None = None
     imu_type51_frames: int = 0
     imu_type52_frames: int = 0
     imu_v21_hist_frames: int = 0
+    historical_frames_total: int = 0
+    historical_metadata_frames: int = 0
+    rejected_frames_by_reason: Counter[str] = field(default_factory=Counter)
+    data_range_info: dict[str, Any] | None = None
+    strap_clock_info: dict[str, Any] | None = None
     imu_first_unix: int | None = None
     imu_last_unix: int | None = None
 
@@ -666,6 +788,36 @@ class BridgeState:
                     self.hello_info = ack.hello_info
                     self.wrist_on = ack.hello_info["wrist_on"]
                     self.charging = ack.hello_info["charging"]
+                extra_ack: dict[str, Any] = {}
+                if ack.opcode == CMD_GET_DATA_RANGE and ack.is_success:
+                    dr = decode_data_range_response(ack.payload)
+                    if dr is not None:
+                        self.data_range_info = {
+                            "revision": dr.revision,
+                            "raw_old_page": dr.raw_old_page,
+                            "read_page": dr.read_page,
+                            "write_page": dr.write_page,
+                            "trim_page": dr.trim_page,
+                            "wrap_count": dr.wrap_count,
+                            "total_pages": dr.total_pages,
+                            "pages_behind": dr.pages_behind,
+                            "used_records": dr.used_records,
+                            "free_records": dr.free_records,
+                            "oldest_unix": dr.oldest_unix,
+                            "trim_unix": dr.trim_unix,
+                            "current_read_unix": dr.current_read_unix,
+                            "newest_unix": dr.newest_unix,
+                            "is_empty": dr.is_empty,
+                        }
+                        extra_ack["data_range"] = self.data_range_info
+                elif ack.opcode == CMD_GET_CLOCK and ack.is_success and len(ack.payload) >= 4:
+                    clock_unix = struct.unpack_from("<I", ack.payload, 0)[0]
+                    self.strap_clock_info = {
+                        "strap_unix": clock_unix,
+                        "payload_len": len(ack.payload),
+                        "payload_hex": ack.payload.hex(),
+                    }
+                    extra_ack["clock"] = self.strap_clock_info
                 self._write(
                     {
                         "type": "decoded",
@@ -678,8 +830,11 @@ class BridgeState:
                         "result": ack.result,
                         "result_name": ack.result_name,
                         "hello": ack.hello_info,
+                        **extra_ack,
                     }
                 )
+            else:
+                self._record_rejection(char_key, type_hex, len(inner), "command_response_malformed", t)
             return
 
         # 2. Live Type-40 HR/RR (0x28)
@@ -698,6 +853,8 @@ class BridgeState:
                 self._write({"type": "decoded", "kind": "type40", "t": t, **t40})
                 if self.on_hr_reading is not None:
                     self.on_hr_reading({"source": "type40", "t": t, **t40})
+            else:
+                self._record_rejection(char_key, type_hex, len(inner), "type40_invalid", t)
             return
 
         # 3. Hardware events (0x30)
@@ -711,14 +868,39 @@ class BridgeState:
                 self._write({"type": "decoded", "kind": "event", "t": t, **evt})
                 if self.on_event_reading is not None:
                     self.on_event_reading({"t": t, **evt})
+            else:
+                self._record_rejection(char_key, type_hex, len(inner), "event_invalid", t)
             return
 
         # 4. Raw IMU streams: 0x2B (realtime V21), 0x33/0x34 (dedicated raw), 0x2F v21
         if pkt_type == PacketType.REALTIME_RAW_DATA:
+            self.imu_type43_raw_frames += 1
             imu = decode_v21(inner)
             if imu is not None:
                 self.imu_type43_frames += 1
                 self.imu_type43_samples += imu.accel_count
+                self.imu_type43_gyro_samples += imu.gyro_count
+                if imu.gyro_count == 0 and imu.accel_count > 0:
+                    self.imu_type43_accel_only_frames += 1
+                if imu.accel_count == 0 or imu.gyro_count == 0:
+                    self.imu_type43_legacy_partial_frames += 1
+                raw_check = verify_v21_raw_bytes(inner, imu)
+                self.imu_type43_raw_verify_mismatches += raw_check["raw_verify_mismatches"]
+                self.imu_type43_gyro_rail_samples += raw_check["gyro_rail_samples"]
+                mag_min = raw_check["accel_mag_min_g"]
+                mag_max = raw_check["accel_mag_max_g"]
+                if mag_min is not None:
+                    self.imu_type43_accel_mag_min_g = (
+                        mag_min
+                        if self.imu_type43_accel_mag_min_g is None
+                        else min(self.imu_type43_accel_mag_min_g, mag_min)
+                    )
+                if mag_max is not None:
+                    self.imu_type43_accel_mag_max_g = (
+                        mag_max
+                        if self.imu_type43_accel_mag_max_g is None
+                        else max(self.imu_type43_accel_mag_max_g, mag_max)
+                    )
                 self._update_imu_window(imu.header.timestamp)
                 info = {
                     "kind": "type43_v21",
@@ -726,10 +908,15 @@ class BridgeState:
                     "strap_unix": imu.header.timestamp,
                     "accel_count": imu.accel_count,
                     "gyro_count": imu.gyro_count,
+                    **raw_check,
                 }
                 self._write({"type": "decoded", **info})
                 if self.on_imu_reading is not None:
                     self.on_imu_reading(info)
+            else:
+                reason = diagnose_type43_rejection(inner) or "type43_rejected"
+                self.imu_type43_rejected_frames += 1
+                self._record_rejection(char_key, type_hex, len(inner), reason, t)
             return
 
         if pkt_type in (PacketType.REALTIME_IMU_STREAM, PacketType.HISTORICAL_IMU_STREAM):
@@ -742,23 +929,62 @@ class BridgeState:
                 self._write({"type": "decoded", "kind": f"type{pkt_type}", "t": t, **ded})
                 if self.on_imu_reading is not None:
                     self.on_imu_reading({"kind": f"type{pkt_type}", "t": t, **ded})
+            else:
+                reason = "type51_invalid" if pkt_type == PacketType.REALTIME_IMU_STREAM else "type52_invalid"
+                self._record_rejection(char_key, type_hex, len(inner), reason, t)
             return
 
-        if pkt_type == PacketType.HISTORICAL_DATA and ver == V21:
-            imu = decode_v21(inner)
-            if imu is not None:
-                self.imu_v21_hist_frames += 1
-                self._update_imu_window(imu.header.timestamp)
-                self._write(
-                    {
-                        "type": "decoded",
-                        "kind": "v21_hist",
-                        "t": t,
-                        "strap_unix": imu.header.timestamp,
-                        "accel_count": imu.accel_count,
-                        "gyro_count": imu.gyro_count,
-                    }
-                )
+        if pkt_type == PacketType.HISTORICAL_DATA:
+            self.historical_frames_total += 1
+            if ver == V21:
+                imu = decode_v21(inner)
+                if imu is not None:
+                    self.imu_v21_hist_frames += 1
+                    self._update_imu_window(imu.header.timestamp)
+                    self._write(
+                        {
+                            "type": "decoded",
+                            "kind": "v21_hist",
+                            "t": t,
+                            "strap_unix": imu.header.timestamp,
+                            "accel_count": imu.accel_count,
+                            "gyro_count": imu.gyro_count,
+                        }
+                    )
+                else:
+                    reason = diagnose_type43_rejection(inner) or "v21_hist_invalid"
+                    self._record_rejection(char_key, type_hex, len(inner), f"hist_{reason}", t)
+            elif ver == V18 and decode_v18(inner) is None:
+                self._record_rejection(char_key, type_hex, len(inner), "hist_v18_invalid", t)
+            elif ver == V20 and decode_v20(inner) is None:
+                self._record_rejection(char_key, type_hex, len(inner), "hist_v20_invalid", t)
+            elif ver == V22 and decode_v22(inner) is None:
+                self._record_rejection(char_key, type_hex, len(inner), "hist_v22_invalid", t)
+            elif ver == V26 and decode_v26(inner) is None:
+                self._record_rejection(char_key, type_hex, len(inner), "hist_v26_invalid", t)
+            return
+
+        if pkt_type == PacketType.METADATA:
+            self.historical_metadata_frames += 1
+            return
+
+        if pkt_type not in (PacketType.CONSOLE_LOGS, PacketType.METADATA):
+            self._record_rejection(char_key, type_hex, len(inner), f"unknown_packet_type_{type_hex}", t)
+
+    def _record_rejection(
+        self, char_key: str, type_hex: str, length: int, reason: str, t: float
+    ) -> None:
+        self.rejected_frames_by_reason[reason] += 1
+        self._write(
+            {
+                "type": "rejected",
+                "t": t,
+                "char": char_key,
+                "packet_type": type_hex,
+                "len": length,
+                "reason": reason,
+            }
+        )
 
     def _update_imu_window(self, unix_ts: int) -> None:
         if unix_ts <= 0:
@@ -839,11 +1065,25 @@ class BridgeState:
             "bpm_min": self.bpm_min,
             "bpm_max": self.bpm_max,
             "bpm_mean": round(self.bpm_sum / self.bpm_count, 1) if self.bpm_count else None,
+            "imu_type43_raw_frames": self.imu_type43_raw_frames,
             "imu_type43_frames": self.imu_type43_frames,
+            "imu_type43_rejected_frames": self.imu_type43_rejected_frames,
+            "imu_type43_accel_only_frames": self.imu_type43_accel_only_frames,
+            "imu_type43_legacy_partial_frames": self.imu_type43_legacy_partial_frames,
             "imu_type43_samples": self.imu_type43_samples,
+            "imu_type43_gyro_samples": self.imu_type43_gyro_samples,
+            "imu_type43_gyro_rail_samples": self.imu_type43_gyro_rail_samples,
+            "imu_type43_raw_verify_mismatches": self.imu_type43_raw_verify_mismatches,
+            "imu_type43_accel_mag_min_g": self.imu_type43_accel_mag_min_g,
+            "imu_type43_accel_mag_max_g": self.imu_type43_accel_mag_max_g,
             "imu_type51_frames": self.imu_type51_frames,
             "imu_type52_frames": self.imu_type52_frames,
             "imu_v21_hist_frames": self.imu_v21_hist_frames,
+            "historical_frames_total": self.historical_frames_total,
+            "historical_metadata_frames": self.historical_metadata_frames,
+            "rejected_frames_by_reason": dict(self.rejected_frames_by_reason),
+            "data_range": self.data_range_info,
+            "strap_clock": self.strap_clock_info,
             "imu_first_unix": self.imu_first_unix,
             "imu_last_unix": self.imu_last_unix,
             "jsonl_records_written": self.writer.records_written if self.writer else 0,
@@ -1116,6 +1356,52 @@ class WhoopWindowsBridgeSession:
         await self._renew_standard_hr_after_hello()
         return ack
 
+    async def probe_read_only_modes(self) -> None:
+        """Issue verified read-only control-plane queries (GET_CLOCK 0x0B, GET_DATA_RANGE 0x22)."""
+        print("\n=== Control Probe: GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) ===")
+        self.state.marker("control_probe_start")
+        clock_ack = await self.send_command_and_await_ack(CMD_GET_CLOCK, body=b"", await_ack=True)
+        print(f"  GET_CLOCK(11) ACK: {clock_ack.result_name if clock_ack else 'timeout'}")
+        if self.state.strap_clock_info:
+            print(f"  strap clock: {self.state.strap_clock_info}")
+
+        range_ack = await self.send_command_and_await_ack(
+            CMD_GET_DATA_RANGE, body=b"", await_ack=True
+        )
+        print(f"  GET_DATA_RANGE(34) ACK: {range_ack.result_name if range_ack else 'timeout'}")
+        if self.state.data_range_info:
+            dr = self.state.data_range_info
+            print(
+                f"  data range: pages_behind={dr['pages_behind']} write={dr['write_page']} "
+                f"trim={dr['trim_page']} used={dr['used_records']} newest_unix={dr['newest_unix']}"
+            )
+        self.state.marker("control_probe_end")
+
+    async def run_bounded_history_peek(self, seconds: float) -> None:
+        """Peek historical packet modes cleanly without trimming strap flash (no 0x17 ACK)."""
+        if seconds <= 0:
+            return
+        print(f"\n=== Phase 3: Non-Destructive Historical Packet Peek ({seconds:.1f}s) ===")
+        self.state.marker("history_peek_start", duration_s=seconds)
+        ack = await self.send_command_and_await_ack(
+            CMD_SEND_HISTORICAL, body=b"", await_ack=True
+        )
+        print(f"  SEND_HISTORICAL_DATA(22) ACK: {ack.result_name if ack else 'timeout'}")
+        if ack is None or ack.is_success or ack.result == CommandResult.PENDING:
+            await asyncio.sleep(seconds)
+            abort_ack = await self.send_command_and_await_ack(
+                CMD_ABORT_HISTORICAL, body=b"", await_ack=True
+            )
+            print(
+                f"  ABORT_HISTORICAL_TRANSMITS(20) ACK: {abort_ack.result_name if abort_ack else 'timeout'}"
+            )
+        print(
+            f"  [HIST] total_0x2F={self.state.historical_frames_total} "
+            f"versions={dict(self.state.parsed_historical_versions)} "
+            f"meta={self.state.historical_metadata_frames} type52={self.state.imu_type52_frames}"
+        )
+        self.state.marker("history_peek_end")
+
     async def run_bounded_hr(self, seconds: float) -> None:
         if seconds <= 0:
             return
@@ -1194,8 +1480,12 @@ class WhoopWindowsBridgeSession:
                 )
             else:
                 print(
-                    f"  [IMU] type43={self.state.imu_type43_frames} "
-                    f"({self.state.imu_type43_samples} samples) "
+                    f"  [IMU] raw43={self.state.imu_type43_raw_frames} "
+                    f"decoded43={self.state.imu_type43_frames} "
+                    f"rej43={self.state.imu_type43_rejected_frames} "
+                    f"accel_only={self.state.imu_type43_accel_only_frames} "
+                    f"(accel={self.state.imu_type43_samples}, gyro={self.state.imu_type43_gyro_samples}, "
+                    f"rail={self.state.imu_type43_gyro_rail_samples}, mismatches={self.state.imu_type43_raw_verify_mismatches}) "
                     f"type51={self.state.imu_type51_frames} type52={self.state.imu_type52_frames} "
                     f"v21_hist={self.state.imu_v21_hist_frames}"
                 )
@@ -1256,6 +1546,8 @@ async def run_windows_bridge(
     ack_timeout: float = 5.0,
     out_path: str | Path = "whoop5_bridge_capture.jsonl",
     hello_only: bool = False,
+    probe_modes: bool = False,
+    history_peek_seconds: float = 0.0,
     verbose: bool = False,
     connect_timeout: float = 45.0,
     connect_attempts: int = 3,
@@ -1264,7 +1556,10 @@ async def run_windows_bridge(
     from bleak import BleakClient
     from bleak.exc import BleakError
 
-    writer = PrivateJsonlWriter(Path(out_path))
+    resolved_out = resolve_non_clobber_out_path(out_path)
+    if resolved_out != Path(out_path):
+        print(f"Existing capture preserved; writing live output to {resolved_out}")
+    writer = PrivateJsonlWriter(resolved_out)
     state = BridgeState(writer=writer)
     exit_code = 0
     last_exc: Exception | None = None
@@ -1300,8 +1595,12 @@ async def run_windows_bridge(
                         )
                         exit_code = 1
                     elif not hello_only:
+                        if probe_modes:
+                            await session.probe_read_only_modes()
                         await session.run_bounded_hr(hr_seconds)
                         await session.run_bounded_imu(imu_seconds)
+                        if history_peek_seconds > 0:
+                            await session.run_bounded_history_peek(history_peek_seconds)
                 finally:
                     await session.cleanup()
             finally:
@@ -1316,7 +1615,7 @@ async def run_windows_bridge(
         writer.close()
 
     summary = state.summary_dict()
-    summary["out_path"] = str(Path(out_path))
+    summary["out_path"] = str(resolved_out)
     summary["exit_code"] = exit_code
     print("\n=== Bridge Summary ===")
     print(json.dumps(summary, indent=2, sort_keys=True))
