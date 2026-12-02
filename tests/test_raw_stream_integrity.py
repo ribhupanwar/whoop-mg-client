@@ -49,6 +49,23 @@ class RawStreamIntegrityTests(unittest.TestCase):
         self.assertLess(len(decoded.accel_g), 100)
         self.assertLess(len(decoded.gyro_dps), 100)
 
+    def test_v21_rejects_out_of_range_independent_counts(self):
+        for accel_count, gyro_count in ((0, 1), (1, 0), (101, 1), (1, 101)):
+            with self.subTest(accel_count=accel_count, gyro_count=gyro_count):
+                data = inner(21, 1232, 210, 1800000000, 0)
+                struct.pack_into("<H", data, 16, accel_count)
+                struct.pack_into("<H", data, 622, gyro_count)
+                self.assertIsNone(decode_v21(bytes(data)))
+
+    def test_tick_key_rejects_invalid_subsecond(self):
+        data = inner(21, 1232, 211, 1800000000, 32768)
+        struct.pack_into("<H", data, 16, 1)
+        struct.pack_into("<H", data, 622, 1)
+        decoded = decode_v21(bytes(data))
+        self.assertIsNotNone(decoded)
+        with self.assertRaises(ValueError):
+            tick_key(decoded)
+
     def test_v26_large_valid_deltas_accumulate_without_wrap(self):
         data = inner(26, 76, 300, 1800000000, 0)
         struct.pack_into("<i", data, 15, 500000)
