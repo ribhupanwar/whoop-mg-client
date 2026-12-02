@@ -437,6 +437,24 @@ class IMUBuffer:
         return len(self.gyro_dps)
 
     @property
+    def gyro_warmup_sentinel_count(self) -> int:
+        """Diagnostic-only count of gyro samples at the signed int16 minimum.
+
+        A real WHOOP 5.0 capture showed -32768 in early gyro-X slots.
+        Do not silently discard or change scoring until the wire semantics
+        have been independently verified on additional hardware captures.
+        """
+        return sum(
+            component == -2000.0
+            for sample in self.gyro_dps
+            for component in sample
+        )
+
+    @property
+    def gyro_has_warmup_sentinel_candidate(self) -> bool:
+        return self.gyro_warmup_sentinel_count > 0
+
+    @property
     def duration_s(self) -> float:
         return max(self.accel_count, self.gyro_count) / V21_SAMPLE_RATE_HZ
 
