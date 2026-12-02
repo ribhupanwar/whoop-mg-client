@@ -55,6 +55,49 @@ final class CaptureWriterTests: XCTestCase {
         wait(for: [closed], timeout: 10)
     }
 
+    func testInterleavedHighRateOpticalIMUAndECGFramesSurviveCheckpoint() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory))
+        let types: [UInt8] = [20, 21, 26, 16, 17, 22]
+        let cycles = 120
+        var expected: [String] = []
+        for cycle in 0..<cycles {
+            for version in types {
+                // Synthetic reassembled historical frames; the capture writer must
+                // preserve unknown and known versions equally, without metric routing.
+                var bytes = [UInt8](repeating: version, count: version == 21 ? 1232 : 76)
+                bytes[0] = 0x2f
+                bytes[1] = version
+                bytes[2] = UInt8(truncatingIfNeeded: cycle)
+                let data = Data(bytes)
+                writer.chunk(data, uuid: "history")
+                writer.frame(bytes, uuid: "history")
+                expected.append(bytes.map { String(format: "%02x", $0) }.joined())
+            }
+        }
+        let checkpoint = expectation(description: "High-rate interleaved raw frames durable before trim")
+        writer.flushToDisk { success in
+            XCTAssertTrue(success)
+            do {
+                let lines = try Data(contentsOf: writer.url).split(separator: 0x0a)
+                XCTAssertEqual(lines.count, expected.count * 2)
+                for index in expected.indices {
+                    let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[2 * index])) as? [String: Any])
+                    let wrapped = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[2 * index + 1])) as? [String: Any])
+                    let frame = try XCTUnwrap(wrapped["frame"] as? [String: Any])
+                    XCTAssertEqual(raw["chunk"] as? String, expected[index])
+                    XCTAssertEqual(frame["inner"] as? String, expected[index])
+                }
+            } catch {
+                XCTFail("Interleaved raw capture was not readable: \(error)")
+            }
+            checkpoint.fulfill()
+        }
+        wait(for: [checkpoint], timeout: 30)
+        writer.close()
+    }
+
     func testCaptureContinuesAfterCheckpoint() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
