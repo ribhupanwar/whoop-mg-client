@@ -23,3 +23,11 @@ Status: **code-path inspection, not device validation**. Baseline main `c52be43d
 - Verify a misclocked but CRC-valid record remains in raw capture with an explicit rejection reason in derived metrics.
 - Run new Python regression tests, algorithm-freeze, all six protocol matrix jobs, native iOS IPA and watchOS checks. Record exact head SHA and artifact evidence before merging.
 - Keep #432 draft until its original 30,388-row CSV and awake-in-bed negative control meet functional acceptance.
+
+## Additional targeted findings (same audit)
+
+6. `BandLink.handleChunk` monitors `FrameReassembler.droppedBytes` during active history drain; when bytes are dropped, it sets `historyPersistenceStalled` and prevents later history trim ACK. This protects against acknowledging corrupt offload sections, but needs a deliberately corrupted-frame integration test to prove the behavior across queued callbacks.
+7. `decode_v26` reads a 32-bit little-endian anchor and applies a 20-bit sign conversion when the numeric value is >= 2^19. This assumes the upper 12 bits are unused/zero and does **not** independently validate upper bits. A signed-extended or malformed anchor may be misinterpreted; investigate real firmware fixtures before changing production interpretation. Distinguish the signed 20-bit logical range from its 32-bit wire representation.
+8. `decode_v20` currently rejects any detector int32 sample outside the signed 20-bit ADC range by replacing it with `None`. This is conservative, but saturation/bit-packing behavior requires real V20 frames to verify that an out-of-range value is truly invalid and not an alternative encoding.
+
+Next tests: inject dropped bytes during active history drain and assert ACK suppression; replay valid CRC fixtures with V26 upper bits zero vs sign-extended; compare V20 detector rails and WHOOP candidate signal quality across real paired windows. None of these are verified device defects yet.
