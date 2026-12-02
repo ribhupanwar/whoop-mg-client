@@ -45,9 +45,9 @@ class RawStreamIntegrityTests(unittest.TestCase):
         struct.pack_into("<H", data, 622, 2)
         decoded = decode_v21(bytes(data))
         self.assertIsNotNone(decoded)
-        self.assertEqual((decoded.accel_count, decoded.gyro_count), (5, 2))
-        self.assertLess(decoded.accel_count, 100)
-        self.assertLess(decoded.gyro_count, 100)
+        self.assertEqual((len(decoded.accel_g), len(decoded.gyro_dps)), (5, 2))
+        self.assertLess(len(decoded.accel_g), 100)
+        self.assertLess(len(decoded.gyro_dps), 100)
 
     def test_v26_large_valid_deltas_accumulate_without_wrap(self):
         data = inner(26, 76, 300, 1800000000, 0)
