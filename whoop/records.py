@@ -387,9 +387,14 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     if header is None:
         return None
 
-    anchor = struct.unpack_from("<i", inner, V26_ANCHOR_OFFSET)[0]
-    if anchor >= 1 << (ANCHOR_BITS - 1):
-        anchor -= 1 << ANCHOR_BITS
+    raw_anchor = struct.unpack_from("<I", inner, V26_ANCHOR_OFFSET)[0]
+    # Real STRAP captures use canonical sign extension of the signed 20-bit ADC.
+    # Reject unknown upper-bit layouts instead of silently inventing a waveform.
+    low20 = raw_anchor & 0xFFFFF
+    expected = low20 | (0xFFF00000 if low20 & 0x80000 else 0)
+    if raw_anchor != expected:
+        return None
+    anchor = low20 - (1 << ANCHOR_BITS) if low20 & (1 << (ANCHOR_BITS - 1)) else low20
 
     samples = [anchor]
     saturated = False
