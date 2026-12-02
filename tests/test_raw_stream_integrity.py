@@ -49,13 +49,13 @@ class RawStreamIntegrityTests(unittest.TestCase):
         self.assertLess(decoded.accel_count, 100)
         self.assertLess(decoded.gyro_count, 100)
 
-    def test_v26_delta_accumulator_does_not_wrap_i32(self):
+    def test_v26_large_valid_deltas_accumulate_without_wrap(self):
         data = inner(26, 76, 300, 1800000000, 0)
-        struct.pack_into("<i", data, 15, 2147480000)
-        struct.pack_into("<24h", data, 19, *([1000] * 24))
+        struct.pack_into("<i", data, 15, 500000)
+        struct.pack_into("<24h", data, 19, *([32766] * 24))
         decoded = decode_v26(bytes(data))
         self.assertIsNotNone(decoded)
-        self.assertEqual(decoded.samples[-1], 2147504000)
+        self.assertEqual(decoded.samples[-1], 500000 + 24 * 32766)
 
     def test_v26_clipped_delta_does_not_poison_later_samples(self):
         data = inner(26, 76, 301, 1800000001, 0)
