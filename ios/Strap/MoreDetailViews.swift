@@ -1156,9 +1156,12 @@ struct DiagnosticsSupportView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
     @State private var activityDecisionURL: URL?
+    @State private var pipelineDiagnosticsURL: URL?
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var anonymizeDiagnostics = true
+    @State private var rawCaptureDurationSeconds: Double = 60
+    @State private var rawCaptureLabel: String = "rest"
 
     var body: some View {
         Screen {
@@ -1199,6 +1202,80 @@ struct DiagnosticsSupportView: View {
                     infoRow("Live RR Packets Processed", value: "\(store.band.type40RRPackets + store.band.standardRRPackets)")
                     Divider().background(Color.appLine)
                     infoRow("History Records With R-R Data", value: "\(store.band.historyRRRecords)")
+                    Divider().background(Color.appLine)
+                    let pipeline = store.band.rawPipelineDiagnostics
+                    infoRow("Raw IMU Missing Stage", value: pipeline.diagnoseRawIMUPipeline().rawValue)
+                    Divider().background(Color.appLine)
+                    infoRow("BLE Chunks / Frames / Drops", value: "\(pipeline.totalDataNotifications) / \(pipeline.reassembledFramesByCharacteristic["fd4b0005_data", default: 0]) / \(pipeline.totalDataReassemblyDrops)")
+                    Divider().background(Color.appLine)
+                    infoRow("0x2B / 0x33 / 0x34 Frames", value: "\(store.band.remainingNativeRoutes.type43Frames) / \(store.band.remainingNativeRoutes.type51Frames) / \(store.band.remainingNativeRoutes.type52Frames)")
+                }
+
+                // Section 3b: Experimental Bounded Raw IMU Capture (WHOOP 5/MG)
+                Panel {
+                    SectionTitle("EXPERIMENTAL RAW IMU CAPTURE")
+                    Toggle(isOn: Binding(
+                        get: { store.band.rawIMUCaptureFeatureEnabled },
+                        set: { store.band.setRawIMUCaptureFeatureEnabled($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enable Bounded Raw IMU Research Capture")
+                                .font(StrapTypography.body(13, weight: .medium))
+                                .foregroundStyle(Color.appFG)
+                            Text("Off by default. Uses verified 0x51 + 0x6A sequence; does not affect sleep/HRV/Recovery scoring.")
+                                .font(StrapTypography.body(10.5))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                    }
+                    .tint(Color.appSleep)
+                    .padding(.vertical, 4)
+
+                    if store.band.rawIMUCaptureFeatureEnabled {
+                        Picker("Activity Label", selection: $rawCaptureLabel) {
+                            Text("Rest").tag("rest")
+                            Text("Walk").tag("walk")
+                            Text("Run").tag("run")
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: rawCaptureLabel) { _, label in
+                            store.band.markBoundedRawIMUCapture(label)
+                        }
+
+                        Picker("Duration Limit", selection: $rawCaptureDurationSeconds) {
+                            Text("30s").tag(30.0)
+                            Text("60s").tag(60.0)
+                            Text("120s").tag(120.0)
+                            Text("300s").tag(300.0)
+                        }
+                        .pickerStyle(.segmented)
+
+                        HStack(spacing: 10) {
+                            if store.band.rawIMUCaptureActive {
+                                Button("Stop Raw Capture") {
+                                    store.band.stopBoundedRawIMUCapture(reason: "user_stopped")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.appWarn)
+                            } else {
+                                Button("Start Bounded Capture") {
+                                    store.band.startBoundedRawIMUCapture(
+                                        durationSeconds: rawCaptureDurationSeconds,
+                                        label: rawCaptureLabel
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.appAccent)
+                                .disabled(!store.band.isConnected || !store.band.hrBondConfirmed)
+                            }
+                        }
+                        .padding(.top, 4)
+
+                        if let status = store.band.rawIMUCaptureStatus {
+                            Text(status)
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                    }
                 }
 
                 // Section 4: Sensor Feeds
@@ -1273,6 +1350,21 @@ struct DiagnosticsSupportView: View {
                     .disabled(preparingExport)
                     if let activityDecisionURL {
                         ShareLink("Share Activity Decision JSON", item: activityDecisionURL)
+                    }
+
+                    Button("Generate Raw Pipeline Diagnostics JSON") {
+                        exportError = nil
+                        pipelineDiagnosticsURL = nil
+                        do { pipelineDiagnosticsURL = try store.band.exportPipelineDiagnostics() }
+                        catch { exportError = error.localizedDescription }
+                    }
+                    if let pipelineDiagnosticsURL {
+                        ShareLink("Share Pipeline Diagnostics JSON", item: pipelineDiagnosticsURL)
+                    }
+
+                    if let rawPath = store.band.lastRawCapturePath ?? store.band.lastCapturePath,
+                       FileManager.default.fileExists(atPath: rawPath) {
+                        ShareLink("Share Latest Raw Capture JSONL", item: URL(fileURLWithPath: rawPath))
                     }
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
