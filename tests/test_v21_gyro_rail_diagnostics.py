@@ -4,7 +4,7 @@ No physiological metric or sensor sample is changed by this test.
 """
 import unittest
 
-from whoop.records import IMUBuffer, RecordHeader
+from whoop.records import IMUBuffer, RecordHeader, decode_v21, v21_rejection_reason
 
 
 class TestV21GyroRailDiagnostics(unittest.TestCase):
@@ -19,6 +19,34 @@ class TestV21GyroRailDiagnostics(unittest.TestCase):
         self.assertEqual(buf.gyro_warmup_sentinel_count, 3)
         self.assertTrue(buf.gyro_has_warmup_sentinel_candidate)
         self.assertEqual(buf.gyro_dps[0][0], -2000.0)
+
+    def test_structural_rejection_reasons_match_decoder(self):
+        import struct
+
+        valid = bytearray(1232)
+        valid[0] = 0x2F
+        struct.pack_into("<H", valid, 16, 100)
+        struct.pack_into("<H", valid, 622, 99)
+        self.assertIsNone(v21_rejection_reason(valid))
+        self.assertIsNotNone(decode_v21(valid))
+
+        cases = [
+            (b"", "unexpected_length"),
+            (bytes([0x30]) + bytes(valid[1:]), "unexpected_packet_type"),
+        ]
+        for data, reason in cases:
+            self.assertEqual(v21_rejection_reason(data), reason)
+            self.assertIsNone(decode_v21(data))
+
+        bad_accel = bytearray(valid)
+        struct.pack_into("<H", bad_accel, 16, 0)
+        self.assertEqual(v21_rejection_reason(bad_accel), "invalid_accel_count")
+        self.assertIsNone(decode_v21(bad_accel))
+
+        bad_gyro = bytearray(valid)
+        struct.pack_into("<H", bad_gyro, 622, 101)
+        self.assertEqual(v21_rejection_reason(bad_gyro), "invalid_gyro_count")
+        self.assertIsNone(decode_v21(bad_gyro))
 
     def test_no_rail_does_not_raise_candidate(self):
         buf = IMUBuffer(
