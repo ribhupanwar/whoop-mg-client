@@ -1349,7 +1349,7 @@ final class BandLink: NSObject, ObservableObject {
             fresh.confirmedWakeSessionID = sessionID
             summary = fresh
         }
-        BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\\(sessionID)")
+        BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\(sessionID)")
     }
 
     func resumeHistoryProcessing() {
