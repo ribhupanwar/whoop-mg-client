@@ -360,6 +360,7 @@ final class AppStore: ObservableObject {
         guard let session = band.latestSleepSession,
               sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) else { return }
         sleepLifecyclePersistence.save(sleepLifecycle)
+        band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
         band.resumeHistoryProcessing()
         band.recalculateRetainedMetrics()
