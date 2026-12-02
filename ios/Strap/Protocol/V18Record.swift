@@ -47,9 +47,14 @@ struct V18Sample: Equatable, Codable {
     let spo2CandidatePct: Int?
     let spo2CandidateKind: Spo2CandidateKind
     let signalQualityLogVariance: Double?
-    /// Signed optical pSNR (dB); -128 means unavailable, not low quality or sample rejection.
+    /// Legacy signed views of the optical diagnostic bytes.
     let psnrB: Int?
     let psnrA: Int?
+
+    /// Unsigned diagnostic bytes at inner offsets 100/101 (frame offsets 108/109).
+    var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
+    var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
+
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool

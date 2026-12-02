@@ -535,7 +535,19 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNotNil(sample)
         XCTAssertEqual(sample?.psnrB, -128)
         XCTAssertEqual(sample?.psnrA, -128)
+        XCTAssertEqual(sample?.opticalRawB, 128)
+        XCTAssertEqual(sample?.opticalRawA, 128)
         XCTAssertEqual(sample?.rrIntervalsMS, [800])
+
+        inner[100] = 0x1E
+        inner[101] = 0xF6
+        let distinct = V18Decoder.decode(inner)
+        XCTAssertEqual(distinct?.psnrB, 30)
+        XCTAssertEqual(distinct?.psnrA, -10)
+        XCTAssertEqual(distinct?.opticalRawB, 30)
+        XCTAssertEqual(distinct?.opticalRawA, 246)
+        XCTAssertEqual(distinct?.rrIntervalsMS, [800])
+
         XCTAssertEqual(sample?.heartRate, 94)
     }
 

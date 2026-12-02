@@ -386,11 +386,11 @@ struct HealthView: View {
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
-                let psnrA = sensor.psnrA.map { "\($0) dB" } ?? "unavailable"
-                let psnrB = sensor.psnrB.map { "\($0) dB" } ?? "unavailable"
+                let opticalA = sensor.opticalRawA.map(String.init) ?? "unavailable"
+                let opticalB = sensor.opticalRawB.map(String.init) ?? "unavailable"
                 let logVar = sensor.signalQualityLogVariance.map { String(format: "%.2f", $0) } ?? "—"
                 let qualityFresh = store.band.isConnected && sensor.isSampleFresh(at: clock) ? "FRESH" : "STALE"
-                Text("Optical pSNR A/B: \(psnrA) / \(psnrB) · logVar: \(logVar) · \(qualityFresh)")
+                Text("Optical bytes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
