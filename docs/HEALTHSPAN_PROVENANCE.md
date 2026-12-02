@@ -33,14 +33,35 @@ Because the algorithm runs entirely in WHOOP's cloud infrastructure, any claim t
 
 ---
 
+## 2.3 Public WHOOP Healthspan inputs — evidence correction (2026-12-01)
+
+WHOOP publishes nine inputs: sleep duration, sleep consistency, daily steps,
+heart-rate zones 1–3, heart-rate zones 4–5, strength activity time,
+VO2 max, resting heart rate, and lean body mass.
+
+WHOOP Age and Pace of Aging are OUTPUTS, not input pillars. Skin temperature
+is not one of the published nine inputs. WHOOP Age uses approximately six
+months of data; Pace of Aging is updated weekly. WHOOP describes
+literature-derived mortality hazard ratios and overlap correction, but does
+not publish all cloud coefficients and implementation details.
+
+Sources:
+- https://www.whoop.com/us/en/thelocker/how-healthspan-on-whoop-helps-you-optimize-longevity/
+- https://www.whoop.com/us/en/thelocker/Healthspan-Data-Meets-Longevity/
+
+Client-side API DTOs do not establish exact server-side weights, feature
+windows, or algorithmic equivalence. Keep these claims evidence-qualified.
+
+---
+
 ## 3. STRAP Fitness Age Implementation (`FitnessAgeModel.swift`)
 
 ### 3.1 Transparent Local Baseline
-To provide users with an offline, transparent, and non-proprietary fitness age metric without network dependencies, STRAP implements the published **HUNT 2011 non-exercise fitness model** (Nes et al., 2011, *Medicine & Science in Sports & Exercise*):
+STRAP uses an exploratory age transformation informed by coefficients from the HUNT 2011 non-exercise fitness model (Nes et al., 2011). The original HUNT model predicts cardiorespiratory fitness/VO2peak, not this derived age score. The equation below is STRAP-derived and is neither the published HUNT prediction equation nor WHOOP Age:
 
 $$\text{Estimated Age} = \text{Age} + \frac{c_{\text{RHR}} \times (\text{RHR} - \text{RHR}_{\text{ref}}) - c_{\text{PA}} \times (\text{PA} - \text{PA}_{\text{ref}})}{c_{\text{Age}}}$$
 
-### 3.2 Published HUNT Model Coefficients
+### 3.2 HUNT-derived coefficients used in STRAP's exploratory transformation
 Derived from 37,000+ healthy participants in the Nord-Trøndelag Health Study:
 
 | Parameter | Male | Female |
@@ -84,4 +105,4 @@ STRAP explicitly avoids mislabeling its fitness age estimate:
    The KDM biological age algorithm similarly requires multiple clinical biomarkers with population-level regression slopes.
 
 3. **Not WHOOP Proprietary Cloud Score:**
-   STRAP's UI clearly labels this metric as **"Fitness Age (HUNT 2011)"**, stating that it is an independent, non-clinical fitness estimate and not a medical or biological diagnosis.
+   The UI label should be audited to avoid presenting the derived age transformation as an exact HUNT 2011 model or WHOOP Age. It remains an independent, exploratory, non-clinical estimate.
