@@ -470,6 +470,7 @@ class StrapSwiftNativeStatus:
     hr_related_raw: int
     additional_hr_raw: int
     hrv_related_raw: int
+    reserved: int = 0
 
     @property
     def variability_raw(self) -> int | None:
@@ -498,10 +499,16 @@ class StrapSwiftNativeStatus:
 
 @dataclass(frozen=True)
 class StrapSwiftMGEcgPacket:
-    """Mirror of ``MGEcgPacket`` (ios/Strap/Protocol/MGEcgPacket.swift:5-32)."""
+    """Mirror of ``MGEcgPacket`` (ios/Strap/Protocol/MGEcgPacket.swift)."""
 
     samples: tuple[int, ...]
     status: StrapSwiftNativeStatus
+    packet_type: int = 43
+    header_secondary: int = 0
+    sequence: int = 0
+    strap_seconds: int = 0
+    subseconds: int = 0
+    tail: bytes = b""
 
 
 def decode_strap_gen5_frame(frame: bytes) -> bytes | None:
@@ -553,8 +560,19 @@ def decode_strap_mg_ecg_inner(inner: bytes) -> StrapSwiftMGEcgPacket | None:
         hr_related_raw=inner[19],
         additional_hr_raw=inner[20],
         hrv_related_raw=inner[21] | (inner[22] << 8),
+        reserved=inner[23],
     )
-    return StrapSwiftMGEcgPacket(samples=tuple(samples), status=status)
+    end = 26 + count * 2
+    return StrapSwiftMGEcgPacket(
+        samples=tuple(samples),
+        status=status,
+        packet_type=inner[0],
+        header_secondary=inner[2],
+        sequence=struct.unpack_from("<I", inner, 3)[0],
+        strap_seconds=struct.unpack_from("<I", inner, 7)[0],
+        subseconds=struct.unpack_from("<H", inner, 11)[0],
+        tail=bytes(inner[end:]),
+    )
 
 
 def decode_strap_mg_ecg_frame(frame: bytes) -> StrapSwiftMGEcgPacket | None:

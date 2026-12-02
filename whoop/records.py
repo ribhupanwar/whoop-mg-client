@@ -177,6 +177,10 @@ class V18Sample:
     psnr_a: int | None = None
     # Native respiratory rate in breaths per minute (inner[35]), where supported by band firmware.
     native_resp_rate_rpm: int | None = None
+    heart_rate_alt: int | None = None
+    status_word: int | None = None
+    status_word_1: int | None = None
+    status_word_2: int | None = None
 
     @property
     def unix(self) -> int:
@@ -192,6 +196,27 @@ class V18Sample:
     def step_counter(self) -> int | None:
         """Alias for step_motion_counter to match Swift V18Sample property naming."""
         return self.step_motion_counter
+
+    @property
+    def optical_saturated(self) -> bool | None:
+        """True when high nibble of inner[71:73] status_word_2 indicates optical saturation."""
+        if self.status_word_2 is None:
+            return None
+        return ((self.status_word_2 >> 12) & 0x0F) != 0
+
+    @property
+    def strap_fit_state_raw(self) -> int | None:
+        """Bits 2-3 of inner[73] (diagnostic strap-fit indicator)."""
+        if self.sleep_state_byte is None:
+            return None
+        return (self.sleep_state_byte >> 2) & 0x03
+
+    @property
+    def primary_flags_raw(self) -> int | None:
+        """Bits 0-1 of inner[73], observed identical to v26 inner[73]."""
+        if self.sleep_state_byte is None:
+            return None
+        return self.sleep_state_byte & 0x03
 
     @property
     def ir_source_selected(self) -> bool | None:
@@ -302,8 +327,9 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         val = inner[offset]
         return val - 256 if val >= 128 else val
 
-    resp_raw = inner[35] if len(inner) > 35 else None
-    native_resp = resp_raw if resp_raw is not None and 8 <= resp_raw <= 50 else None
+    # Byte 35 is byte 2 of the f32 dynamic_accel_g at inner[33:37]
+    # (134,016/775,385 false positives on real captures); never emit as respiration.
+    native_resp = None
 
     return V18Sample(
         header=header,
@@ -329,6 +355,10 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         psnr_b=signed_byte(100),
         psnr_a=signed_byte(101),
         native_resp_rate_rpm=native_resp,
+        heart_rate_alt=inner[29] if len(inner) > 29 else None,
+        status_word=_u16(inner, 67),
+        status_word_1=_u16(inner, 69),
+        status_word_2=_u16(inner, 71),
     )
 
 
@@ -354,6 +384,9 @@ class V26Waveform:
     dynamic_accel_g: float | None
     channel_state: int
     morphology_pass: int
+    burst_seq: int = 0
+    primary_flags_byte: int = 0
+    aligned_tail_byte: int = 0
 
     @property
     def unix(self) -> int:
@@ -387,9 +420,15 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     if header is None:
         return None
 
-    anchor = struct.unpack_from("<i", inner, V26_ANCHOR_OFFSET)[0]
-    if anchor >= 1 << (ANCHOR_BITS - 1):
-        anchor -= 1 << ANCHOR_BITS
+    raw_anchor = struct.unpack_from("<I", inner, V26_ANCHOR_OFFSET)[0]
+    upper12 = raw_anchor >> ANCHOR_BITS
+    low20 = raw_anchor & ((1 << ANCHOR_BITS) - 1)
+    if upper12 == 0x000:
+        anchor = low20 - (1 << ANCHOR_BITS) if low20 >= (1 << (ANCHOR_BITS - 1)) else low20
+    elif upper12 == 0xFFF and low20 >= (1 << (ANCHOR_BITS - 1)):
+        anchor = low20 - (1 << ANCHOR_BITS)
+    else:
+        return None
 
     samples = [anchor]
     saturated = False
@@ -411,6 +450,9 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
         dynamic_accel_g=accel,
         channel_state=struct.unpack_from("<H", inner, V26_CHANNEL_STATE_OFFSET)[0],
         morphology_pass=inner[V26_MORPHOLOGY_OFFSET],
+        burst_seq=struct.unpack_from("<H", inner, 13)[0],
+        primary_flags_byte=inner[73],
+        aligned_tail_byte=inner[75],
     )
 
 
@@ -588,6 +630,52 @@ class V20DrainQuality:
 
 
 @dataclass
+class V22QueuedOptical:
+    """R22 version 9/subversion 0: numeric channel identity, modulo 2^32 deltas."""
+    channel: int
+    sample_bits: list[int]
+    first_ambiguous_index: int | None
+    packed_metadata: int
+
+    @property
+    def is_retained_channel(self) -> bool:
+        return self.channel != 0
+
+
+@dataclass
+class V22OpticalWindow:
+    inner_offset: int
+    first_adc: int
+    deltas: list[int]
+
+    @property
+    def first_ambiguous_index(self) -> int | None:
+        for i, delta in enumerate(self.deltas):
+            if delta in DELTA_RAILS:
+                return i + 1
+        return None
+
+    @property
+    def approximate_codes(self) -> list[int]:
+        code = self.first_adc
+        out = [code]
+        for delta in self.deltas:
+            code += delta
+            out.append(code)
+        return out
+
+
+@dataclass
+class V22TaggedFields:
+    windows: list[V22OpticalWindow]
+    embedded_unix: int | None
+    motion_delta_raw: float | None
+    channel_state_raw: int | None
+    primary_flags_raw: int | None
+    acceleration_axes_g: list[list[float]]
+
+
+@dataclass
 class V22ResearchRecord:
     header: RecordHeader
     tag: int
@@ -598,8 +686,102 @@ class V22ResearchRecord:
         return self.header.unix
 
     @property
+    def queued_optical(self) -> V22QueuedOptical | None:
+        """Decode R22 v9/sub0 queued optical stream when present."""
+        if len(self.raw_body) != 163 or self.raw_body[0] != 9 or self.raw_body[1] != 0:
+            return None
+        if self.raw_body[120] > 5:
+            return None
+        value = struct.unpack_from("<I", self.raw_body, 10)[0]
+        samples = [value]
+        ambiguous: int | None = None
+        for i in range(49):
+            d = struct.unpack_from("<h", self.raw_body, 14 + i * 2)[0]
+            if ambiguous is None and d in DELTA_RAILS:
+                ambiguous = i + 1
+            value = (value + d) & 0xFFFFFFFF
+            samples.append(value)
+        return V22QueuedOptical(
+            channel=self.raw_body[120],
+            sample_bits=samples,
+            first_ambiguous_index=ambiguous,
+            packed_metadata=struct.unpack_from("<H", self.raw_body, 116)[0],
+        )
+
+    @property
+    def tagged_fields(self) -> V22TaggedFields | None:
+        """Decode OpenStrap capture-backed R22 tags 1..6 (requires subversion == 0)."""
+        if len(self.raw_body) != 163 or self.raw_body[1] != 0 or self.tag not in V22_KNOWN_TAGS:
+            return None
+
+        def byte(inner_off: int) -> int:
+            return self.raw_body[inner_off - V22_TAG_OFFSET]
+
+        def u16(inner_off: int) -> int:
+            return struct.unpack_from("<H", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
+
+        def i16(inner_off: int) -> int:
+            return struct.unpack_from("<h", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
+
+        def u32(inner_off: int) -> int:
+            return struct.unpack_from("<I", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
+
+        def i32(inner_off: int) -> int:
+            return struct.unpack_from("<i", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
+
+        def f32(inner_off: int) -> float | None:
+            val = struct.unpack_from("<f", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
+            return val if math.isfinite(val) else None
+
+        def window(offset: int, count: int) -> V22OpticalWindow:
+            deltas = [i16(offset + 4 + 2 * i) for i in range(count)]
+            return V22OpticalWindow(offset, i32(offset), deltas)
+
+        if self.tag in (1, 2, 4):
+            return V22TaggedFields(
+                windows=[window(15, 49)],
+                embedded_unix=None,
+                motion_delta_raw=f32(121),
+                channel_state_raw=u16(137),
+                primary_flags_raw=byte(143),
+                acceleration_axes_g=[],
+            )
+        if self.tag == 3:
+            return V22TaggedFields(
+                windows=[window(15, 24), window(67, 24)],
+                embedded_unix=None,
+                motion_delta_raw=f32(123),
+                channel_state_raw=u16(139),
+                primary_flags_raw=byte(145),
+                acceleration_axes_g=[],
+            )
+        if self.tag == 5:
+            return V22TaggedFields(
+                windows=[window(23, 24)],
+                embedded_unix=u32(15),
+                motion_delta_raw=f32(75),
+                channel_state_raw=u16(79),
+                primary_flags_raw=byte(81),
+                acceleration_axes_g=[],
+            )
+        if self.tag == 6:
+            axes = [
+                [i16(start + 2 * i) / 4096.0 for i in range(25)]
+                for start in (18, 68, 118)
+            ]
+            return V22TaggedFields(
+                windows=[],
+                embedded_unix=None,
+                motion_delta_raw=None,
+                channel_state_raw=None,
+                primary_flags_raw=None,
+                acceleration_axes_g=axes,
+            )
+        return None
+
+    @property
     def has_known_layout(self) -> bool:
-        return self.tag in V22_KNOWN_TAGS
+        return self.tag in V22_KNOWN_TAGS or self.queued_optical is not None
 
 
 def decode_v22(inner: bytes) -> V22ResearchRecord | None:
@@ -615,3 +797,184 @@ def decode_v22(inner: bytes) -> V22ResearchRecord | None:
         return None
     tag = inner[V22_TAG_OFFSET]
     return V22ResearchRecord(header=header, tag=tag, raw_body=inner[V22_TAG_OFFSET:])
+
+
+R16 = 16
+R16_MIN_INNER_LEN = 1571
+R16_MAX_SAMPLES = 500
+R16_MAX_LEADS = 11
+R17 = 17
+R17_FIXED_LEN = 26
+R17_MAX_SAMPLES = 100
+
+
+@dataclass(frozen=True)
+class ECGStatus:
+    """Uncalibrated ECG status block at inner[13:24] (R16 and R17)."""
+    quality_code: int
+    state_bits: int
+    classifier_code: int
+    classifier_state: int
+    progress_raw: int
+    flags_raw: int
+    hr_related_raw: int
+    additional_hr_raw: int
+    hrv_related_raw: int
+    reserved: int
+
+    @property
+    def variability_raw(self) -> int | None:
+        return None if self.hrv_related_raw == 0xFFFF else self.hrv_related_raw
+
+
+def _parse_ecg_status(inner: bytes) -> ECGStatus:
+    return ECGStatus(
+        quality_code=inner[13],
+        state_bits=inner[14],
+        classifier_code=inner[15],
+        classifier_state=inner[16],
+        progress_raw=inner[17],
+        flags_raw=inner[18],
+        hr_related_raw=inner[19],
+        additional_hr_raw=inner[20],
+        hrv_related_raw=_u16(inner, 21) or 0,
+        reserved=inner[23],
+    )
+
+
+@dataclass(frozen=True)
+class R17Packet:
+    packet_type: int
+    header: RecordHeader
+    status: ECGStatus
+    samples: tuple[int, ...]
+    tail: bytes
+
+    @property
+    def unix(self) -> int:
+        return self.header.unix
+
+    @property
+    def is_live(self) -> bool:
+        return self.packet_type == 0x2B
+
+
+def decode_r17(inner: bytes, *, allow_stored: bool = True) -> R17Packet | None:
+    """Decode filtered ECG revision 17 from live Type 43 (0x2B) or historical Type 47 (0x2F)."""
+    if len(inner) < R17_FIXED_LEN or inner[1] != R17:
+        return None
+    pt = inner[0]
+    if pt != 0x2B and not (allow_stored and pt == 0x2F):
+        return None
+    count = _u16(inner, 24)
+    if count is None or count > R17_MAX_SAMPLES:
+        return None
+    end = R17_FIXED_LEN + 2 * count
+    if len(inner) < end:
+        return None
+    header = _header_fields(inner)
+    samples = struct.unpack_from(f"<{count}h", inner, R17_FIXED_LEN) if count else ()
+    return R17Packet(
+        packet_type=pt,
+        header=header,
+        status=_parse_ecg_status(inner),
+        samples=samples,
+        tail=bytes(inner[end:]),
+    )
+
+
+@dataclass(frozen=True)
+class R16Sample:
+    code: int
+    flags_and_reserved: int
+
+
+@dataclass(frozen=True)
+class R16Packet:
+    packet_type: int
+    header: RecordHeader
+    status: ECGStatus
+    samples: tuple[R16Sample, ...]
+    lead_i: tuple[int, ...]
+    lead_q: tuple[int, ...]
+    tail: bytes
+
+    @property
+    def unix(self) -> int:
+        return self.header.unix
+
+    @property
+    def is_live(self) -> bool:
+        return self.packet_type == 0x2B
+
+
+def decode_r16(inner: bytes, *, allow_stored: bool = True) -> R16Packet | None:
+    """Decode raw 18-bit ECG + lead IQ revision 16 from live (0x2B) or stored (0x2F)."""
+    if len(inner) < R16_MIN_INNER_LEN or inner[1] != R16:
+        return None
+    pt = inner[0]
+    if pt != 0x2B and not (allow_stored and pt == 0x2F):
+        return None
+    count = _u16(inner, 24)
+    lead_count = inner[1526]
+    if count is None or count > R16_MAX_SAMPLES or lead_count > R16_MAX_LEADS:
+        return None
+    samples = []
+    for index in range(count):
+        i = 26 + 3 * index
+        raw = ((inner[i] & 0x03) << 16) | (inner[i + 1] << 8) | inner[i + 2]
+        signed = raw - 262_144 if raw >= 131_072 else raw
+        samples.append(R16Sample(code=signed, flags_and_reserved=inner[i] & 0xFC))
+    lead_i = struct.unpack_from(f"<{lead_count}h", inner, 1527) if lead_count else ()
+    lead_q = struct.unpack_from(f"<{lead_count}h", inner, 1549) if lead_count else ()
+    return R16Packet(
+        packet_type=pt,
+        header=_header_fields(inner),
+        status=_parse_ecg_status(inner),
+        samples=tuple(samples),
+        lead_i=lead_i,
+        lead_q=lead_q,
+        tail=bytes(inner[R16_MIN_INNER_LEN:]),
+    )
+
+
+def decode_historical_telemetry(
+    inner: bytes,
+) -> tuple[str, V18Sample | V20OpticalBuffer | IMUBuffer | V22ResearchRecord | V26Waveform | R16Packet | R17Packet] | None:
+    """Dispatch any supported Type 47 (or Type 43 live raw/ECG) inner payload to its decoder."""
+    if len(inner) < 2:
+        return None
+    pt, ver = inner[0], inner[1]
+    if pt == 0x2F:
+        if ver == V18:
+            rec = decode_v18(inner)
+            return ("v18", rec) if rec is not None else None
+        if ver == V26:
+            rec = decode_v26(inner)
+            return ("v26", rec) if rec is not None else None
+        if ver == V20:
+            rec = decode_v20(inner)
+            return ("v20", rec) if rec is not None else None
+        if ver == V21 and len(inner) == V21_INNER_LEN:
+            rec = decode_v21(inner)
+            return ("v21", rec) if rec is not None else None
+        if ver == V22:
+            rec = decode_v22(inner)
+            return ("v22", rec) if rec is not None else None
+        if ver == R17:
+            rec = decode_r17(inner, allow_stored=True)
+            return ("r17", rec) if rec is not None else None
+        if ver == R16:
+            rec = decode_r16(inner, allow_stored=True)
+            return ("r16", rec) if rec is not None else None
+    elif pt == 0x2B:
+        if len(inner) == V21_INNER_LEN:
+            rec = decode_v21(inner)
+            return ("v21", rec) if rec is not None else None
+        if ver == R17:
+            rec = decode_r17(inner, allow_stored=False)
+            return ("r17", rec) if rec is not None else None
+        if ver == R16:
+            rec = decode_r16(inner, allow_stored=False)
+            return ("r16", rec) if rec is not None else None
+    return None

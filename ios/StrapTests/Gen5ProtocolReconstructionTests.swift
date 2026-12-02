@@ -1,0 +1,142 @@
+import Foundation
+import XCTest
+@testable import Strap
+
+final class Gen5ProtocolReconstructionTests: XCTestCase {
+    private func realV18Inner() -> [UInt8] {
+        var inner = [UInt8](repeating: 0, count: 112)
+        inner[0] = 0x2F
+        inner[1] = 18
+        inner[2] = 0x80
+        // recordIndex = 100, unix = 1780000000
+        inner[3] = 100
+        let unix: UInt32 = 1_780_000_000
+        inner[7] = UInt8(unix & 0xFF)
+        inner[8] = UInt8((unix >> 8) & 0xFF)
+        inner[9] = UInt8((unix >> 16) & 0xFF)
+        inner[10] = UInt8((unix >> 24) & 0xFF)
+        inner[14] = 84       // heartRate
+        inner[29] = 81       // heartRateAlt
+        inner[15] = 1
+        inner[16] = 0x20     // RR 800 ms = 0x0320
+        inner[17] = 0x03
+        // dynamicAccelG f32 at 33..36 where byte 35 == 0x1E (30) must NOT emit respiration
+        let dynBits = Float(0.0001).bitPattern
+        for i in 0..<4 { inner[33 + i] = UInt8((dynBits >> (8 * i)) & 0xFF) }
+        // statusWord (0x0B40), statusWord1 (0x0C01), statusWord2 (0x2C06 -> saturated)
+        inner[67] = 0x40; inner[68] = 0x0B
+        inner[69] = 0x01; inner[70] = 0x0C
+        inner[71] = 0x06; inner[72] = 0x2C
+        inner[73] = 0b00_10_01_10
+        return inner
+    }
+
+    func testV18ExtendedStatusAndFitFields() {
+        let sample = V18Decoder.decode(realV18Inner())
+        XCTAssertNotNil(sample)
+        XCTAssertEqual(sample?.heartRateAlt, 81)
+        XCTAssertEqual(sample?.statusWord, 0x0B40)
+        XCTAssertEqual(sample?.statusWord1, 0x0C01)
+        XCTAssertEqual(sample?.statusWord2, 0x2C06)
+        XCTAssertEqual(sample?.opticalSaturated, true)
+        XCTAssertEqual(sample?.strapFitStateRaw, 1)
+        XCTAssertEqual(sample?.primaryFlagsRaw, 2)
+        XCTAssertNil(sample?.nativeRespRateRPM)
+    }
+
+    func testV26SignExtendsBoth20BitMaskedAnd32BitFirmwareNegativesAndRejectsCorruptUpperBits() {
+        func baseV26(_ anchorBits: UInt32) -> [UInt8] {
+            var b = [UInt8](repeating: 0, count: 76)
+            b[0] = 0x2F; b[1] = 26; b[2] = 0x80
+            let u: UInt32 = 1_780_000_000
+            for i in 0..<4 { b[7 + i] = UInt8((u >> (8 * i)) & 0xFF) }
+            for i in 0..<4 { b[15 + i] = UInt8((anchorBits >> (8 * i)) & 0xFF) }
+            return b
+        }
+
+        let masked20 = Gen5V26Record.decode(baseV26((1 << 20) - 1))
+        XCTAssertEqual(masked20?.firstSampleADC, -1)
+
+        let fw32 = Gen5V26Record.decode(baseV26(UInt32(bitPattern: Int32(-12345))))
+        XCTAssertEqual(fw32?.firstSampleADC, -12345)
+
+        XCTAssertNil(Gen5V26Record.decode(baseV26(0x1230_0001)))
+    }
+
+    func testMGEcgPacketRetainsHeaderTailAndSupportsFlexibleLength() {
+        var r17 = [UInt8](repeating: 0, count: 124)
+        r17[0] = 0x2F
+        r17[1] = 17
+        r17[2] = 0x80
+        // sequence = 0x01020304
+        r17[3] = 0x04; r17[4] = 0x03; r17[5] = 0x02; r17[6] = 0x01
+        r17[23] = 7
+        r17[24] = 49; r17[25] = 0
+
+        // Strict decodeVerifiedInner rejects compact/stored rules outside 228B,
+        // while decodeFlexibleInner decodes with allowStored: true and retains metadata.
+        XCTAssertNil(MGEcgPacket.decodeVerifiedInner(r17))
+        XCTAssertNil(MGEcgPacket.decodeFlexibleInner(r17, allowStored: false))
+        let flex = MGEcgPacket.decodeFlexibleInner(r17, allowStored: true)
+        XCTAssertNotNil(flex)
+        XCTAssertEqual(flex?.sequence, 0x01020304)
+        XCTAssertEqual(flex?.headerSecondary, 0x80)
+        XCTAssertEqual(flex?.status?.reserved, 7)
+        XCTAssertEqual(flex?.samples.count, 49)
+    }
+
+    func testGen5HelloType40EnvelopeAndPuffinPackEvents() {
+        var hello = [UInt8](repeating: 0, count: 109)
+        hello[0] = 0x24; hello[2] = 0x91; hello[4] = 0x01
+        hello[5] = 1 // rev
+        // 845 tenths = 0x034D
+        hello[6] = 0x4D; hello[7] = 0x03
+        hello[10] = 0x01 // charging
+        for (i, byte) in "5AG0240135".utf8.enumerated() { hello[19 + i] = byte }
+        hello[92] = 10 // opticalDiscriminator (< 38 => Maverick)
+        hello[107] = 1 // wristOn
+
+        let parsedHello = Gen5HelloInfo.decodeFromCommandResponse(hello)
+        XCTAssertEqual(parsedHello?.serial, "5AG0240135")
+        XCTAssertEqual(parsedHello?.batteryPercent, 84.5)
+        XCTAssertEqual(parsedHello?.isMaverick, true)
+        XCTAssertEqual(parsedHello?.isWhoop5, false)
+        XCTAssertEqual(parsedHello?.wristOn, true)
+
+        let type40Off: [UInt8] = [0x28, 0x02, 0x53, 0xFD, 0xFB, 0x6A, 0x00, 0x20, 0, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00]
+        let env = Type40HeartRate.parseEnvelope(type40Off)
+        XCTAssertEqual(env?.bpm, 0)
+        XCTAssertEqual(env?.wearing, false)
+        XCTAssertEqual(env?.hasValidHR, false)
+
+        // PacketType 0x36 Puffin sub=2 (44.9%)
+        let puffin: [UInt8] = [0x36, 0x00, 0x02, 0x00, 0x50, 0xBE, 0xFB, 0x6A, 0xA3, 0x70, 0x04, 0x00, 0x01, 0xC1, 0x01, 0x00]
+        XCTAssertNil(BandHardwareEventPacket.decode(puffin))
+        let pack = PuffinPackEvent.decode(puffin)
+        XCTAssertEqual(pack?.subEventID, 2)
+        XCTAssertEqual(pack?.batteryPercent, 44.9)
+    }
+
+    func testHistoricalCaptureRecoveryAcceptsFramesLargerThan4096HexChars() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strap-recovery-v20-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var v20 = [UInt8](repeating: 0, count: 2128)
+        v20[0] = 0x2F; v20[1] = 20
+        let combinedChunk = Gen5Frame.build(v20) + Gen5Frame.build(realV18Inner())
+        let chunkHex = combinedChunk.map { String(format: "%02x", $0) }.joined()
+        XCTAssertGreaterThan(chunkHex.count, 4096)
+
+        let jsonl = "{\"uuid\":\"fd4b0004\",\"chunk\":\"\(chunkHex)\"}\n"
+        let file = dir.appendingPathComponent("capture.jsonl")
+        try jsonl.write(to: file, atomically: true, encoding: .utf8)
+
+        let recovered = HistoricalCaptureRecovery.read(directory: dir, now: Date())
+        XCTAssertEqual(recovered.count, 1)
+        XCTAssertEqual(recovered.first?.unix, 1_780_000_000)
+        XCTAssertEqual(recovered.first?.heartRate, 84)
+    }
+}

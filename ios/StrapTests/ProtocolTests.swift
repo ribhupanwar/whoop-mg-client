@@ -541,24 +541,12 @@ final class ProtocolTests: XCTestCase {
 
     func testNativeRespiratoryRateDecoding() {
         var inner = bytes(realV18Hex)
-        // Default in realV18Hex is 241 (out of range 8...50), so nativeRespRateRPM is nil
+        // Byte 35 belongs to f32 dynamicAccelG (inner[33..<37]); must stay nil regardless of byte value.
         XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
-
-        // Valid physiological respiratory rate: 14 rpm
-        inner[35] = 14
-        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 14)
-
-        // Boundary checks
-        inner[35] = 8
-        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 8)
-        inner[35] = 50
-        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 50)
-
-        // Out of bounds
-        inner[35] = 7
-        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
-        inner[35] = 51
-        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        for candidate: UInt8 in [7, 8, 14, 50, 51] {
+            inner[35] = candidate
+            XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        }
     }
 
     func testHistoricalRecordSelectionPrefersValidHR() {
@@ -750,8 +738,8 @@ final class RemainingNativeRoutesTests: XCTestCase {
         XCTAssertTrue(routes.advertised08)
         XCTAssertFalse(routes.advertised09)
         let date = Date(timeIntervalSince1970: 100)
-        let known = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0x11]))
-        let unknown = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0xFF]))
+        let known = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0x6F, 0]))
+        let unknown = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0xFF, 0]))
         routes.recordEvent(known, at: date)
         routes.recordEvent(unknown, at: date)
         XCTAssertEqual(routes.hardwareEvents, 2)

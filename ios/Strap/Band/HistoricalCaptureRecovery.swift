@@ -22,7 +22,8 @@ enum HistoricalCaptureRecovery {
     }
 
     private static func decodeHex(_ hex: String) -> [UInt8]? {
-        guard hex.count <= 4096, hex.count.isMultiple(of: 2) else { return nil }
+        // V20 optical buffers are 2,128 bytes (4,256 hex chars); 8,192 allows all known Gen5 records safely.
+        guard hex.count <= 8192, hex.count.isMultiple(of: 2) else { return nil }
         let chars = Array(hex.utf8)
         var bytes: [UInt8] = []
         for index in stride(from: 0, to: chars.count, by: 2) {
