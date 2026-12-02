@@ -14,7 +14,9 @@ struct Gen5V22Record: Equatable {
     let tag: UInt8
     let rawBody: [UInt8]
 
-    var hasKnownLayout: Bool { Self.knownTags.contains(tag) || queuedOptical != nil }
+    // A known tag alone does not establish a decodable layout: nonzero
+    // subversions must remain opaque until independently validated.
+    var hasKnownLayout: Bool { taggedFields != nil || queuedOptical != nil }
 
     /// R22 version 9/subversion 0: numeric channel identity, not wavelength.
     /// Reconstruction wraps modulo 2^32; rail deltas make the suffix ambiguous.
