@@ -172,7 +172,7 @@ class V18Sample:
     # The band's own log-variance quality weight; lower is cleaner. Unlike the
     # accelerometer fields it has no physical bound, so only NaN/inf are dropped.
     signal_quality_log_variance: float | None = None
-    # Signed optical pSNR (dB); -128 means unavailable, not low quality or sample rejection.
+    # Legacy signed views of the optical diagnostic bytes.
     psnr_b: int | None = None
     psnr_a: int | None = None
     # Native respiratory rate in breaths per minute (inner[35]), where supported by band firmware.
@@ -181,6 +181,16 @@ class V18Sample:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def optical_raw_b(self) -> int | None:
+        """Unsigned optical diagnostic at inner offset 100 (frame offset 108)."""
+        return None if self.psnr_b is None else self.psnr_b & 0xFF
+
+    @property
+    def optical_raw_a(self) -> int | None:
+        """Unsigned optical diagnostic at inner offset 101 (frame offset 109)."""
+        return None if self.psnr_a is None else self.psnr_a & 0xFF
 
     # The optical-source diagnostics below are non-destructive bitfield views of
     # the already-decoded inner[28] quality byte. They never move the decode

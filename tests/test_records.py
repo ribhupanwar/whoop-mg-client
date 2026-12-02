@@ -292,12 +292,14 @@ class TestV18(unittest.TestCase):
         self.assertEqual(sample.psnr_b, -128)
         self.assertEqual(sample.psnr_a, -128)
 
-        # Positive dB values decode as signed int8
-        record[100] = 0x1E  # +30 dB
-        record[101] = 0x1E  # +30 dB
+        self.assertEqual((sample.optical_raw_b, sample.optical_raw_a), (128, 128))
+
+        record[100] = 0x1E
+        record[101] = 0xF6
         sample_valid = decode_v18(bytes(record))
-        self.assertEqual(sample_valid.psnr_b, 30)
-        self.assertEqual(sample_valid.psnr_a, 30)
+        self.assertEqual((sample_valid.psnr_b, sample_valid.psnr_a), (30, -10))
+        self.assertEqual((sample_valid.optical_raw_b, sample_valid.optical_raw_a), (30, 246))
+        self.assertEqual(sample_valid.rr_intervals_ms, sample.rr_intervals_ms)
 
     def test_tabletop_stillness_and_cold_temp_rejected_as_off_wrist(self):
         # Spurious optical HR (45 bpm) on cold tabletop (21.5C) with 0 motion must not be wearing

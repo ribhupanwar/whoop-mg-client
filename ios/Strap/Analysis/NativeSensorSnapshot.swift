@@ -14,7 +14,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let source: String
     let wristContact: WristContactState
     let wristStateRaw: UInt16?
-    /// Optical pSNR in dB; `nil` when absent or `-128` (unavailable sentinel).
+    /// Legacy signed diagnostic values, with the unavailable sentinel omitted.
     let psnrA: Int?
     let psnrB: Int?
     let signalQualityLogVariance: Double?
@@ -24,6 +24,9 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let skinTempC: Double?
     let spo2CandidateRaw: Int?
     let spo2CandidateKind: Spo2CandidateKind
+
+    var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
+    var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
 
     var capacitiveTouch: Bool? {
         wristStateRaw.map { ($0 & 0x0001) != 0 }
