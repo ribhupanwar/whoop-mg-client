@@ -17,7 +17,7 @@ struct SleepSession: Codable, Equatable {
     // v10: distinguish missing motion from observed stillness during staging.
     // v11: include observed short nocturnal resumptions.
     // v13: corroborate low-motion overnight interruption with consecutive band-sleep evidence.
-    static let algorithmVersion = 13
+    static let algorithmVersion = 14
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int

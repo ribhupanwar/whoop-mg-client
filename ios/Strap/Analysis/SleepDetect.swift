@@ -48,6 +48,7 @@ enum SleepDetect {
         minSleepS: Int = SleepDetect.minSleepS,
         gapToleranceS: Int = SleepDetect.gapToleranceS,
         hrDropBPM: Double = SleepDetect.hrDropBPM,
+        calendar: Calendar = .current,
         traceSink: TraceSink? = nil
     ) -> [SleepPeriod] {
         // Replayed records must not increase the duration of evidence or bias HR.
@@ -118,7 +119,7 @@ enum SleepDetect {
             // sleep by actigraphy plus HR drop. Require substantially longer
             // evidence for daytime/evening sleep candidates. Overnight
             // sessions retain the original minimum for fragmented sleep.
-            let startHour = Calendar.current.component(
+            let startHour = calendar.component(
                 .hour, from: Date(timeIntervalSince1970: TimeInterval(run[0].unix))
             )
             let daytime = (8..<22).contains(startHour)
@@ -242,7 +243,7 @@ enum SleepDetect {
                     && Stats.median(earlier.map { Double($0.heartRate) }) >= confirmedHR + 6
                 if verifiedStart - cursor >= 5 * 60 && transitionObserved {
                     verifiedStart = cursor
-                } else if Calendar.current.component(.hour, from: Date(timeIntervalSince1970: Double(verifiedStart))) >= 22,
+                } else if calendar.component(.hour, from: Date(timeIntervalSince1970: Double(verifiedStart))) >= 22,
                           let onset = settledEveningOnset(in: run, before: verifiedStart, anchorHR: confirmedHR,
                                                          traceSink: traceSink) {
                     verifiedStart = onset
@@ -509,11 +510,11 @@ enum SleepDetect {
             )
             }
         }
-        let merged = mergeNocturnalPeriods(periods, samples: ordered, quietAccelG: quietAccelG)
+        let merged = mergeNocturnalPeriods(periods, samples: ordered, quietAccelG: quietAccelG, calendar: calendar)
         return merged.enumerated().map { index, period in
             let nextStart = index + 1 < merged.count ? merged[index + 1].startUnix : Int.max
             guard let end = observedShortResumption(after: period, samples: ordered,
-                                                    before: nextStart, traceSink: traceSink) else {
+                                                    before: nextStart, calendar: calendar, traceSink: traceSink) else {
                 return period
             }
             traceSink?(["gate": "shortResumption", "verdict": "passed",
@@ -758,13 +759,16 @@ enum SleepDetect {
     /// the preceding night's HR. When state 3 persists, stable wrist angle
     /// corroborates resettling even if the wearer changed sleeping position.
     static func observedShortResumption(after period: SleepPeriod, samples: [V18Sample],
-                                        before upperBound: Int, traceSink: TraceSink? = nil) -> Int? {
+                                        before upperBound: Int, calendar: Calendar = .current,
+                                        traceSink: TraceSink? = nil) -> Int? {
         let wake = period.endUnix + 1
-        guard period.durationS >= 3600, isNocturnalPeriod(period),
-              Calendar.current.component(.hour, from: Date(timeIntervalSince1970: Double(wake))) < 8,
+        guard period.durationS >= 3600, isNocturnalPeriod(period, calendar: calendar),
+              calendar.component(.hour, from: Date(timeIntervalSince1970: Double(wake))) < 8,
               upperBound - wake >= 6 * 60 else { return nil }
 
-        let horizon = min(upperBound, wake + wakeObservationWindowS)
+        // A detected night can resume for 45 minutes after an observed gap.
+        let searchWindow = period.durationS >= 3 * 3600 ? 70 * 60 : wakeObservationWindowS
+        let horizon = min(upperBound, wake + searchWindow)
         let nearby = samples.filter { wake - 20 * 60 <= $0.unix && $0.unix < horizon }
         let rows = HistoricalCaptureRecovery.merged(nearby)
         func observed(_ row: V18Sample) -> Bool {
@@ -837,11 +841,13 @@ enum SleepDetect {
             let quietHR = Stats.median(quiet.map { Double($0.heartRate) })
             let settled = window.count >= 50 && quiet.count >= 38 && quietHR <= resting + 6
             let declared = settled && quiet.filter { $0.sleepState == 2 }.count >= 38
-            let returned = settled && stableAngle(quiet.filter { $0.sleepState == 3 })
-            // Once the weaker route has independently confirmed sleep, stop
-            // at corroborated activity in a band-up minute. Do not bridge that
-            // wake into a later quiet sitting interval with the same up state.
-            if requiresDeclaredResumption, confirmed,
+            // Preserve the existing horizon for latched-up evidence. Only positively
+            // declared sleep can extend beyond the normal final-wake observation window.
+            let returned = minute < wake + wakeObservationWindowS
+                && settled && stableAngle(quiet.filter { $0.sleepState == 3 })
+            // Stop at corroborated activity after positively declared sleep,
+            // before a later quiet sitting interval can resemble resettling.
+            if declaredMinutes >= 5, confirmed,
                window.filter({ $0.sleepState == 3 }).count >= 38 {
                 let activeHR = window.filter { Double($0.heartRate) >= resting + 10 }
                 if activeHR.count >= 15,
@@ -862,13 +868,18 @@ enum SleepDetect {
             if declared || returned {
                 if firstQuiet == nil {
                     let gap = minute - wake
-                    guard gapCoverage * 5 >= gap * 4 else { return nil }
+                    let interruption = (wake..<minute).compactMap { rows[$0] }
+                    guard gapCoverage * 5 >= gap * 4,
+                          interruption.allSatisfy(\.wearing),
+                          interruption.filter({
+                              $0.heartRate >= 90 && ($0.dynamicAccelG ?? 0) >= 0.15
+                          }).count < 180 else { return nil }
                     firstQuiet = minute
                 }
                 quietMinutes += 1
                 if declared { declaredMinutes += 1 }
                 if quietHR <= resting + 2 { nearBaselineMinutes += 1 }
-                lastQuietEnd = window.last?.unix
+                lastQuietEnd = quiet.last?.unix
                 rejectedMinutes = 0
                 // Stable wrist angle alone cannot distinguish sleep from resting
                 // after getting up. With a latched up state, require most quiet
@@ -1153,11 +1164,11 @@ enum SleepDetect {
         return candidates
     }
 
-    private static func isNocturnalPeriod(_ period: SleepPeriod) -> Bool {
-        let startHour = Calendar.current.component(
+    private static func isNocturnalPeriod(_ period: SleepPeriod, calendar: Calendar) -> Bool {
+        let startHour = calendar.component(
             .hour, from: Date(timeIntervalSince1970: TimeInterval(period.startUnix))
         )
-        let endHour = Calendar.current.component(
+        let endHour = calendar.component(
             .hour, from: Date(timeIntervalSince1970: TimeInterval(period.endUnix))
         )
         // Nocturnal sleep starts in the evening (>= 20) or overnight/early morning (< 8),
@@ -1174,7 +1185,8 @@ enum SleepDetect {
         samples: [V18Sample],
         quietAccelG: Double = SleepDetect.quietAccelG,
         maxAwakeningGapS: Int = 30 * 60,
-        maxCombinedSleepS: Int = 18 * 3600
+        maxCombinedSleepS: Int = 18 * 3600,
+        calendar: Calendar = .current
     ) -> [SleepPeriod] {
         guard periods.count > 1 else { return periods }
         var merged: [SleepPeriod] = []
@@ -1185,7 +1197,8 @@ enum SleepDetect {
             let combinedEnd = max(current.endUnix, next.endUnix)
             let combinedSpan = combinedEnd - current.startUnix + 1
 
-            let isNocturnal = isNocturnalPeriod(current) && isNocturnalPeriod(next)
+            let isNocturnal = isNocturnalPeriod(current, calendar: calendar)
+                && isNocturnalPeriod(next, calendar: calendar)
             let gapSamples = samples.filter { current.endUnix < $0.unix && $0.unix < next.startUnix }
 
             // Telemetry discontinuity protection: an unobserved gap > 15 minutes splits the night
@@ -1196,10 +1209,11 @@ enum SleepDetect {
             }
 
             // Exclude short morning lie-in doze from wake boundary
-            let nextStartHour = Calendar.current.component(
+            let nextStartHour = calendar.component(
                 .hour, from: Date(timeIntervalSince1970: TimeInterval(next.startUnix))
             )
-            if nextStartHour >= 6 && nextStartHour < 12 && current.durationS >= 3 * 3600
+            let shortResumption = (0...30 * 60).contains(gap) && next.durationS < 60 * 60
+            if !shortResumption && nextStartHour >= 6 && nextStartHour < 12 && current.durationS >= 3 * 3600
                 && Double(next.durationS) < 0.5 * Double(current.durationS) {
                 // Short morning doze / lie-in (< 0.5x main sleep): exclude from main night wake
                 merged.append(current)
@@ -1209,7 +1223,7 @@ enum SleepDetect {
 
             // Backward WASO merge (up to 120 min) and forward comparable merge (up to 60 min)
             let isWasoGap = gap <= 120 * 60 && next.durationS >= 60 * 60
-                && Calendar.current.component(.hour, from: Date(timeIntervalSince1970: Double(current.endUnix))) < 6
+                && calendar.component(.hour, from: Date(timeIntervalSince1970: Double(current.endUnix))) < 6
             let extendedLimit = isWasoGap ? 120 * 60 : 60 * 60
             guard isNocturnal, combinedSpan <= maxCombinedSleepS,
                   gap <= max(maxAwakeningGapS, extendedLimit) else {
