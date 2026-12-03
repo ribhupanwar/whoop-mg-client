@@ -89,6 +89,13 @@ struct PersonalAICoreView: View {
                 Text("A held-out improvement validates only this advisory boundary model, not sleep staging, HRV or Recovery.")
                     .font(.footnote)
             }
+            Section("ACCURACY LAB") {
+                NavigationLink("Import WHOOP ZIP & compare accuracy") {
+                    ReferenceAccuracyView()
+                }
+                Text("Compare retained official source values with qualified local band observations. No manual JSON required.")
+                    .font(.footnote)
+            }
             Section("HYBRID INTELLIGENCE") {
                 NavigationLink("Optional AI provider & advisory review") {
                     HybridAISettingsView(snapshot: snapshot)

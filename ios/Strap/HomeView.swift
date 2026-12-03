@@ -22,8 +22,6 @@ struct HomeView: View {
 
     @State private var appStreak = AppOpenStreak.stored().current
     @State private var compactScores = false
-    @State private var showWhoopImport = false
-    @State private var whoopImportError: String?
     @State private var pullProgress: CGFloat = 0
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
@@ -265,30 +263,6 @@ struct HomeView: View {
             syncSuccessDismissal = nil
             syncSuccessAt = nil
         }
-        .fileImporter(isPresented: $showWhoopImport, allowedContentTypes: [.json]) { result in
-            do {
-                let url = try result.get()
-                guard url.startAccessingSecurityScopedResource() else {
-                    whoopImportError = "Unable to access selected file."
-                    return
-                }
-                defer { url.stopAccessingSecurityScopedResource() }
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                let data = try handle.read(upToCount: WhoopComparisonSnapshot.maxBytes + 1) ?? Data()
-                let snapshot = try WhoopComparisonSnapshot.decode(data)
-                guard snapshot.validate() else {
-                    whoopImportError = "Invalid reference or wrong local date."
-                    return
-                }
-                store.whoopComparison = snapshot
-            } catch {
-                whoopImportError = "Invalid or oversized WHOOP reference JSON."
-            }
-        }
-        .alert("WHOOP comparison", isPresented: Binding(
-            get: { whoopImportError != nil }, set: { if !$0 { whoopImportError = nil } }
-        )) { Button("OK") { whoopImportError = nil } } message: { Text(whoopImportError ?? "") }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showLogger) {
             ActivityLoggerView()
@@ -570,25 +544,6 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .frame(height: 108)
-            if !demo && dayOffset == 0 {
-                if let reference = store.whoopComparison, reference.validate() {
-                    // The latest published night can be from yesterday after a missed sync.
-                    let alignedNight = reference.nightIsAligned(endUnixExclusive: store.band.latestSleepSession?.endUnix)
-                        && store.band.summary?.latestSleepPublicationPending != true
-                    HStack(spacing: AppLayout.ringGap) {
-                        WhoopComparisonCell(label: "Sleep", reference: reference.sleepPerformance, local: alignedNight ? sleepPercent.map(Double.init) : nil, unit: "pts")
-                        WhoopComparisonCell(label: "Recovery", reference: reference.recovery, local: alignedNight ? recoveryScore : nil, unit: "pts")
-                        WhoopComparisonCell(label: "Strain", reference: reference.strain, local: strain, unit: "")
-                    }
-                }
-                HStack(spacing: 12) {
-                    Button("Import WHOOP reference") { showWhoopImport = true }
-                        .accessibilityIdentifier("whoop.comparison.import")
-                    if store.whoopComparison != nil { Button("Clear") { store.whoopComparison = nil }.accessibilityIdentifier("whoop.comparison.clear") }
-                }
-                .font(StrapTypography.body(10)).buttonStyle(.plain).foregroundStyle(Color.appMuted)
-                .padding(.top, 5)
-            }
         }
         .padding(.bottom, 18)
     }
