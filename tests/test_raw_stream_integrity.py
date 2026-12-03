@@ -49,8 +49,18 @@ class RawStreamIntegrityTests(unittest.TestCase):
         self.assertLess(len(decoded.accel_g), 100)
         self.assertLess(len(decoded.gyro_dps), 100)
 
-    def test_v21_rejects_out_of_range_independent_counts(self):
-        for accel_count, gyro_count in ((0, 1), (1, 0), (101, 1), (1, 101)):
+    def test_v21_accepts_single_axis_and_rejects_invalid_counts(self):
+        # Hardware startup may report one axis before the other; retain valid samples.
+        for accel_count, gyro_count in ((0, 1), (1, 0), (100, 0), (0, 100)):
+            with self.subTest(accel_count=accel_count, gyro_count=gyro_count):
+                data = inner(21, 1232, 210, 1800000000, 0)
+                struct.pack_into("<H", data, 16, accel_count)
+                struct.pack_into("<H", data, 622, gyro_count)
+                decoded = decode_v21(bytes(data))
+                self.assertIsNotNone(decoded)
+                self.assertEqual(len(decoded.accel_g), accel_count)
+                self.assertEqual(len(decoded.gyro_dps), gyro_count)
+        for accel_count, gyro_count in ((0, 0), (101, 1), (1, 101)):
             with self.subTest(accel_count=accel_count, gyro_count=gyro_count):
                 data = inner(21, 1232, 210, 1800000000, 0)
                 struct.pack_into("<H", data, 16, accel_count)
