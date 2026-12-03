@@ -28,6 +28,30 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertTrue(link.isWearing)
     }
 
+    func testExplicitOffBodyCannotBeOverriddenByUnconfirmedHR() {
+        let link = BandLink(restoreIdentifier: nil)
+        link.applyWearingStateTransition(.onWrist, source: "hardware on", explicit: true)
+        link.applyWearingStateTransition(.offWrist, source: "hardware off", explicit: true)
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+        link.applyWearingStateTransition(.onWrist, source: "unconfirmed HR")
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertFalse(link.isWearing)
+        link.applyWearingStateTransition(.onWrist, source: "hardware on", explicit: true)
+        XCTAssertTrue(link.acceptsUnconfirmedWearHR)
+        XCTAssertTrue(link.isWearing)
+    }
+
+    func testChargingTransitionUpdatesPublishedState() {
+        let link = BandLink(restoreIdentifier: nil)
+        XCTAssertFalse(link.isCharging)
+        link.applyChargingState(true, source: "test charging event")
+        XCTAssertTrue(link.isCharging)
+        link.applyChargingState(true, source: "duplicate charging event")
+        XCTAssertTrue(link.isCharging)
+        link.applyChargingState(false, source: "test disconnect")
+        XCTAssertFalse(link.isCharging)
+    }
+
     // MARK: - Fixture 2: Brief HR signal loss while wearing (uncertain debounce)
 
     func testBriefHRSignalLossWhileWearingEntersUncertainState() {

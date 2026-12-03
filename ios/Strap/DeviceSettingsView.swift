@@ -256,7 +256,12 @@ struct DeviceSettingsView: View {
 
                     Spacer()
 
-                    if let battery = store.band.batteryPercent, battery < 20 {
+                    if store.band.isConnected && store.band.isCharging {
+                        Label("CHARGING", systemImage: "bolt.fill")
+                            .font(StrapTypography.metric(10, weight: .bold))
+                            .foregroundStyle(Color.appGood)
+                            .accessibilityIdentifier("deviceSettings.charging")
+                    } else if let battery = store.band.batteryPercent, battery < 20 {
                         HStack(spacing: 4) {
                             Image("device_battery_critical")
                                 .resizable()
@@ -441,6 +446,17 @@ struct DeviceSettingsView: View {
             .accessibilityIdentifier("deviceSettings.firmwareLab")
 
             Divider().overlay(Color.appLine)
+            NavigationLink {
+                ResearchBridgeDiagnosticsView(band: store.band)
+            } label: {
+                MoreSettingsDetailRow(title: "RESEARCH BRIDGE", icon: "desktopcomputer",
+                    subtitle: "Inspect live contact and power, export diagnostics, and test a secure PC collector.",
+                    accessory: .navigation)
+            }
+            .buttonStyle(MoreSettingsPressStyle())
+            .accessibilityIdentifier("deviceSettings.researchBridge")
+
+            Divider().overlay(Color.appLine)
             Button {
                 showRebootConfirmation = true
             } label: {
@@ -567,5 +583,92 @@ struct DeviceSettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 9)
+    }
+}
+
+
+/// Research-only panel. No background or automatic physiological data upload.
+private struct ResearchBridgeDiagnosticsView: View {
+    @ObservedObject var band: BandLink
+    @State private var endpoint = ""
+    @State private var token = ""
+    @State private var result = "Not tested"
+    @State private var testing = false
+
+    private var diagnosticSummary: String {
+        [
+            "STRAP research snapshot",
+            "Connected: \(band.isConnected)",
+            "Contact: \(band.wristState.rawValue)",
+            "Charging: \(band.isConnected ? String(band.isCharging) : "unknown")",
+            "Battery percent: \(band.batteryPercent.map { String($0) } ?? "unknown")",
+            "Live HR notifications: \(band.liveHRNotificationCount)"
+        ].joined(separator: "\n")
+    }
+
+    var body: some View {
+        Screen {
+            VStack(alignment: .leading, spacing: 16) {
+                Panel {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("LIVE BAND DIAGNOSTICS").font(StrapTypography.metric(12, weight: .bold))
+                        Text(diagnosticSummary).font(StrapTypography.body(13))
+                            .accessibilityIdentifier("researchBridge.liveDiagnostics")
+                        ShareLink(item: diagnosticSummary) {
+                            Label("SHARE DIAGNOSTIC SNAPSHOT", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Panel {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("SECURE PC COLLECTOR").font(StrapTypography.metric(12, weight: .bold))
+                        TextField("https://collector.example", text: $endpoint)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("Pairing token", text: $token)
+                            .textFieldStyle(.roundedBorder)
+                        Button(testing ? "TESTING…" : "TEST CONNECTION") {
+                            testConnection()
+                        }
+                        .disabled(testing || endpoint.isEmpty || token.isEmpty)
+                        Text(result).font(StrapTypography.body(12))
+                        Text("Sends a synthetic probe only. Live HR, RR, IMU and optical streaming are not enabled. The collector must use trusted HTTPS; the old HTTP prototype is not supported.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .navigationTitle("RESEARCH BRIDGE")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func testConnection() {
+        guard let url = URL(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme == "https", url.host != nil, url.user == nil,
+              url.password == nil, url.query == nil, url.fragment == nil else {
+            result = "Enter a trusted HTTPS collector URL."
+            return
+        }
+        testing = true
+        result = "Testing synthetic probe…"
+        let pairingToken = token
+        Task { @MainActor in
+            defer { testing = false }
+            do {
+                // Never upload live physiological data from this diagnostics screen.
+                let sender = try ResearchBridgeSender(endpoint: url, token: pairingToken, deviceID: "strap-research-probe")
+                let event = ResearchBridgeSender.Event(timestamp_ms: Int64(Date().timeIntervalSince1970 * 1000),
+                    type: "bridge_probe", heart_rate_bpm: nil, rr_intervals_ms: nil)
+                _ = try await sender.send([event])
+                result = "HTTPS probe accepted."
+            } catch {
+                result = "Probe failed. Check TLS trust, collector support and token."
+            }
+        }
     }
 }

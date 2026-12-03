@@ -203,6 +203,9 @@ final class BandLink: NSObject, ObservableObject {
     private var backgroundSyncCompletion: ((Bool) -> Void)?
     private var backgroundSyncEnabled = false
     private var wristOffDebounceTask: Task<Void, Never>?
+    // Explicit firmware contact evidence is stronger than an HR-only packet.
+    private var explicitOffBody = false
+    var acceptsUnconfirmedWearHR: Bool { !explicitOffBody }
     static let wristOffDebounceInterval: TimeInterval = 45.0
     @Published private(set) var isRebooting = false
     @Published private(set) var rebootMessage: String?
@@ -2398,6 +2401,7 @@ final class BandLink: NSObject, ObservableObject {
         wristOffDebounceTask = nil
         wristState = .unknown
         isWearing = false
+        explicitOffBody = false
         isCharging = false
         lastStatusPacket = nil
         lastStatusObservedAt = nil
@@ -2501,9 +2505,9 @@ final class BandLink: NSObject, ObservableObject {
                 batteryPercent = Int(round(pct))
                 batteryObservedAt = Date()
             }
-            isCharging = hello.isCharging
+            applyChargingState(hello.isCharging, source: "CLIENT_HELLO 0x91")
             if wristState == .unknown {
-                applyWearingStateTransition(hello.wristOn ? .onWrist : .offWrist, source: "CLIENT_HELLO 0x91")
+                applyWearingStateTransition(hello.wristOn ? .onWrist : .offWrist, source: "CLIENT_HELLO 0x91", explicit: true)
             }
             if hello.tsSeconds >= 1_700_000_000 {
                 let obs = clockDriftDetector.observe(
@@ -3456,10 +3460,13 @@ final class BandLink: NSObject, ObservableObject {
             lastType40HRAt = Date()
             type40HRPackets += 1
             if env.wearing == false {
-                applyWearingStateTransition(.offWrist, source: "Type-40 wearing=0")
+                applyWearingStateTransition(.offWrist, source: "Type-40 wearing=0", explicit: true)
                 return
             }
-            guard env.hasValidHR else { return }
+            if env.wearing == true {
+                applyWearingStateTransition(.onWrist, source: "Type-40 wearing=1", explicit: true)
+            }
+            guard acceptsUnconfirmedWearHR, env.hasValidHR else { return }
             let bpm = env.bpm
             let rrMS = env.rrMS
             staleHRReconnects = 0
@@ -3685,11 +3692,7 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("statusPacket battery=\(pct)% tenths=\(packet.rawBatteryTenths ?? 0)")
         }
         if let charging = packet.isCharging {
-            isCharging = charging
-            if charging && rawIMUCaptureActive {
-                stopBoundedRawIMUCapture(reason: "charger_attached")
-            }
-            reconcileIMUProducer()
+            applyChargingState(charging, source: "status packet")
         }
         if packet.contactState != .unknown {
             applyWearingStateTransition(packet.contactState, source: "statusPacket (raw=0x\(String(format: "%04X", packet.wristStateRaw ?? 0)))")
@@ -3697,7 +3700,22 @@ final class BandLink: NSObject, ObservableObject {
         refreshNativeSensorSnapshot()
     }
 
-    func applyWearingStateTransition(_ newState: WristContactState, source: String) {
+    func applyChargingState(_ charging: Bool, source: String) {
+        guard isCharging != charging else { return }
+        isCharging = charging
+        BLEDiagnosticLog.shared.log("charging=\(charging) (\(source))")
+        if charging && rawIMUCaptureActive {
+            stopBoundedRawIMUCapture(reason: "charger_attached")
+        }
+        reconcileWorkoutStepStream(sessionID: liveWorkoutStepSession, recording: workoutStepRecordingRequested)
+        reconcileIMUProducer()
+        refreshNativeSensorSnapshot()
+    }
+
+    func applyWearingStateTransition(_ newState: WristContactState, source: String, explicit: Bool = false) {
+        if explicit && newState == .offWrist { explicitOffBody = true }
+        if explicit && newState == .onWrist { explicitOffBody = false }
+        guard !explicitOffBody || newState != .onWrist else { return }
         let previousState = wristState
         wristOffDebounceTask?.cancel()
         wristOffDebounceTask = nil
@@ -3750,30 +3768,25 @@ final class BandLink: NSObject, ObservableObject {
         BLEDiagnosticLog.shared.log("hwEvent id=0x\(String(format: "%04X", packet.rawEventID)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
         switch packet.rawEventID {
         case UInt16(BandHardwareEvent.chargingOn.rawValue):
-            isCharging = true
+            applyChargingState(true, source: "hardware event 0x07")
         case UInt16(BandHardwareEvent.chargingOff.rawValue):
-            isCharging = false
+            applyChargingState(false, source: "hardware event 0x08")
         case UInt16(BandHardwareEvent.rtcLost.rawValue) where innerType == 0x30:
             handleHistoryClockLoss()
         case UInt16(BandHardwareEvent.setRTC.rawValue) where innerType == 0x30:
             if let peer = peripheral?.identifier { historyClock.noteSynchronization(on: peer) }
         case UInt16(BandHardwareEvent.wristOn.rawValue):
-            applyWearingStateTransition(.onWrist, source: "hardware event 0x09")
+            applyWearingStateTransition(.onWrist, source: "hardware event 0x09", explicit: true)
         case UInt16(BandHardwareEvent.wristOff.rawValue):
-            applyWearingStateTransition(.offWrist, source: "hardware event 0x0A")
+            applyWearingStateTransition(.offWrist, source: "hardware event 0x0A", explicit: true)
         case UInt16(BandHardwareEvent.doubleTap.rawValue):
             lastDoubleTapAt = Date()
             BLEDiagnosticLog.shared.log("doubleTap registered (hardware event 0x0E)")
         case UInt16(BandHardwareEvent.batteryPackConnected.rawValue):
-            isCharging = true
-            if rawIMUCaptureActive {
-                stopBoundedRawIMUCapture(reason: "charger_attached")
-            }
-            reconcileIMUProducer()
+            applyChargingState(true, source: "hardware event 0x15")
             BLEDiagnosticLog.shared.log("batteryPack connected (hardware event 0x15)")
         case UInt16(BandHardwareEvent.batteryPackRemoved.rawValue):
-            isCharging = false
-            reconcileIMUProducer()
+            applyChargingState(false, source: "hardware event 0x16")
             BLEDiagnosticLog.shared.log("batteryPack removed (hardware event 0x16)")
         case UInt16(BandHardwareEvent.bleBonded.rawValue):
             // A firmware bond event (0x1F) is not proof that CLIENT_HELLO was acknowledged.
@@ -3796,6 +3809,7 @@ final class BandLink: NSObject, ObservableObject {
               let reading = StandardHeartRate.parse(value),
               (25...230).contains(reading.heartRate) else { return }
         standardHRPackets += 1
+        guard acceptsUnconfirmedWearHR else { return }
         // Retain valid standard 0x2A37 R-R intervals even while Type-40 HR
         // remains fresh for display. Only HR display is suppressed below.
         if !reading.rrMS.isEmpty {
