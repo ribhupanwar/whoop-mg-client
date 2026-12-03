@@ -18,22 +18,29 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(nack?.isSuccess ?? true)
     }
 
-    func testWhoopStatusPacketDecodesWristContactBitfield() {
-        // inner[0]=0x30, inner[2]=0x03, inner[13..14]=850 (85.0%), inner[15]=0x00, inner[16..17]=0x0007
-        var inner = [UInt8](repeating: 0, count: 18)
-        inner[0] = 0x30
-        inner[2] = 0x03
-        inner[13] = 0x52
-        inner[14] = 0x03 // 850 tenths = 85.0%
-        inner[15] = 0x00
-        inner[16] = 0x07 // cap + optical + placement
-        inner[17] = 0x00
+    func testWhoopStatusPacketDecodesRealBatteryLevelAndConditionReport() {
+        // Real hardware BATTERY_LEVEL (eid=3, len=32): 33.7%, 3776 mV, not charging.
+        let hexBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let batteryBytes = stride(from: 0, to: hexBattery.count, by: 2).map {
+            UInt8(hexBattery[hexBattery.index(hexBattery.startIndex, offsetBy: $0)..<hexBattery.index(hexBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        let batteryPacket = WhoopStatusPacket.decode(batteryBytes)
+        XCTAssertEqual(batteryPacket?.batteryPercent, 33.7)
+        XCTAssertEqual(batteryPacket?.batteryMV, 3776)
+        XCTAssertEqual(batteryPacket?.isCharging, false)
+        XCTAssertNil(batteryPacket?.wristStateRaw)
+        XCTAssertEqual(batteryPacket?.contactState, .unknown)
 
-        let packet = WhoopStatusPacket.decode(inner)
-        XCTAssertEqual(packet?.batteryPercent, 85.0)
-        XCTAssertEqual(packet?.isCharging, false)
-        XCTAssertEqual(packet?.contactState, .onWrist)
-        XCTAssertEqual(packet?.wristStateRaw, 0x0007)
+        // Real hardware STRAP_CONDITION_REPORT (eid=29, len=24): 7 pages behind, 34.0%, wrist=1.
+        let hexCond = "30021d005b39fb6ab85e0c0007000000000054010b000100"
+        let condBytes = stride(from: 0, to: hexCond.count, by: 2).map {
+            UInt8(hexCond[hexCond.index(hexCond.startIndex, offsetBy: $0)..<hexCond.index(hexCond.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        let condPacket = WhoopStatusPacket.decode(condBytes)
+        XCTAssertEqual(condPacket?.conditionPagesBehind, 7)
+        XCTAssertEqual(condPacket?.batteryPercent, 34.0)
+        XCTAssertEqual(condPacket?.isCharging, false)
+        XCTAssertEqual(condPacket?.conditionWristStateRaw, 1)
     }
 
     func testNativeSensorSnapshotTreatsMinus128PSNRAsUnavailableAndEnforcesFreshness() {
@@ -404,6 +411,50 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(inner))
         inner[16] = 2; inner[0] = 43
         XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(inner))
+    }
+
+    func testDedicatedIMUType51And52FullFrameOffset28CRCMalformedCountsAndCrossType() throws {
+        for pktType: UInt8 in [0x33, 0x34] {
+            var inner = [UInt8](repeating: 0, count: 40) // 20 + 6*2 + 6*1 = 38 -> 40 aligned
+            inner[0] = pktType
+            inner[16] = 2; inner[17] = 0 // accel_count = 2 at full-frame offset 24
+            inner[18] = 1; inner[19] = 0 // gyro_count = 1 at full-frame offset 26
+            // Write raw u16 words incl. 0x8000 and 0xFFFF starting at inner[20] (full-frame offset 28)
+            let rawWords: [UInt16] = [0x0001, 0x8000, 0x7FFF, 0xFFFF, 0x1234, 0xABCD, 0x8000, 0x0010, 0xFFFF]
+            for (idx, w) in rawWords.enumerated() {
+                inner[20 + 2 * idx] = UInt8(truncatingIfNeeded: w)
+                inner[20 + 2 * idx + 1] = UInt8(truncatingIfNeeded: w >> 8)
+            }
+
+            let frame = Gen5Frame.build(inner)
+            // Verify wire offsets 24/26 (counts) and 28 (raw u16 payload)
+            XCTAssertEqual(UInt16(frame[24]) | (UInt16(frame[25]) << 8), 2)
+            XCTAssertEqual(UInt16(frame[26]) | (UInt16(frame[27]) << 8), 1)
+            XCTAssertEqual(UInt16(frame[28]) | (UInt16(frame[29]) << 8), 0x0001)
+
+            let record = try XCTUnwrap(DedicatedIMURawRecord.decodeVerifiedFrame(frame))
+            XCTAssertEqual(record.packetType, pktType)
+            XCTAssertEqual(record.accelerometer, [[0x0001, 0x8000], [0x7FFF, 0xFFFF], [0x1234, 0xABCD]])
+            XCTAssertEqual(record.gyroscope, [[0x8000], [0x0010], [0xFFFF]])
+
+            // Truncated full frame and CRC16/CRC32 corruption rejected
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(Array(frame.dropLast())))
+            var badCRC32 = frame; badCRC32[badCRC32.count - 1] ^= 0x01
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(badCRC32))
+            var badCRC16 = frame; badCRC16[6] ^= 0x01
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(badCRC16))
+
+            // Huge malformed count (0xFFFF) and zero/zero count rejected
+            var huge = inner; huge[16] = 0xFF; huge[17] = 0xFF
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(huge))
+            var zero = inner; zero[16] = 0; zero[18] = 0
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(zero))
+
+            // Cross-type rejection: 1232-byte 0x33/0x34 never decodes as R21
+            var v21Shaped = [UInt8](repeating: 0, count: 1232)
+            v21Shaped[0] = pktType; v21Shaped[1] = 21; v21Shaped[16] = 1; v21Shaped[622] = 1
+            XCTAssertNil(Gen5IMUBuffer.decode(v21Shaped))
+        }
     }
 
     func testOxygenWindowMediansHaveEqualWeightAndIgnoreSentinels() {

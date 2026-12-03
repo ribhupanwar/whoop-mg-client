@@ -3,6 +3,22 @@ import XCTest
 @testable import Strap
 
 final class RespirationQualityRegressionTests: XCTestCase {
+    func testV18AccelerationByteCannotMasqueradeAsNativeRespiration() throws {
+        var inner = [UInt8](repeating: 0, count: 112)
+        inner[0] = 0x2F
+        inner[1] = 18
+        inner[14] = 60
+        // Float32 little-endian 0x3D100000 = 0.03515625 g.
+        // Its third byte looks like 16 rpm but is only acceleration.
+        inner[35] = 16
+        inner[36] = 0x3D
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertNil(decoded.nativeRespRateRPM)
+        XCTAssertEqual(decoded.dynamicAccelG ?? -1, 0.0352, accuracy: 0.0001)
+        XCTAssertEqual(decoded.spo2CandidateKind, .absent)
+        XCTAssertNil(decoded.spo2CandidatePct)
+    }
+
     private func row(_ unix: Int, rr: [Int], hr: Int = 60, motion: Double? = 0.01) -> V18Sample {
         V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
             recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),

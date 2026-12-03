@@ -74,13 +74,16 @@ struct Gen5V26Record: Equatable {
             accel = V18Decoder.round4(f)
         }
         let rawAnchor = u32(15)
-        // Observed Gen5 frames use canonical 20-bit sign extension. Unknown
-        // upper-bit layouts must not become plausible physiological signals.
-        let low20 = rawAnchor & 0x000F_FFFF
-        let expected = low20 | ((low20 & 0x0008_0000) != 0 ? 0xFFF0_0000 : 0)
-        guard rawAnchor == expected else { return nil }
-        let anchor = (low20 & 0x0008_0000) != 0
-            ? Int32(low20) - 1_048_576 : Int32(low20)
+        let upper12 = rawAnchor >> 20
+        let low20 = rawAnchor & 0xF_FFFF
+        let anchor: Int32
+        if upper12 == 0x000 {
+            anchor = low20 >= 524_288 ? Int32(low20) - 1_048_576 : Int32(low20)
+        } else if upper12 == 0xFFF && low20 >= 524_288 {
+            anchor = Int32(low20) - 1_048_576
+        } else {
+            return nil
+        }
         return Gen5V26Record(
             header: header, pipStateCounter: u16(13),
             firstSampleADC: anchor,
