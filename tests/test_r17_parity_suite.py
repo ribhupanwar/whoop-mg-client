@@ -343,9 +343,15 @@ class VerifiedDiscrepancyRegressionTests(unittest.TestCase):
             },
         )
         for code, (_, ok) in codes.items():
-            self.assertFalse(ok, f"Expected discrepancy {code} to reproduce")
+            if code in (
+                "D4_DROPPED_HEADER_AND_TAIL_FIELDS",
+                "D5_FRAMING_PY_ACCEPTS_REV2_AND_TRAILING_BYTES",
+            ):
+                self.assertTrue(ok, f"Expected discrepancy {code} to be resolved")
+            else:
+                self.assertFalse(ok, f"Expected discrepancy {code} to reproduce")
 
-        # CLI --repro-discrepancies exits non-zero when discrepancies are present
+        # CLI --repro-discrepancies exits non-zero while intentional compat guards (D1..D3, D6) remain
         self.assertEqual(parity_cli_main(["--repro-discrepancies"]), 1)
 
     @unittest.expectedFailure
@@ -374,14 +380,12 @@ class VerifiedDiscrepancyRegressionTests(unittest.TestCase):
             decode_strap_mg_ecg_frame(frame) is not None,
         )
 
-    @unittest.expectedFailure
     def test_repro_d4_header_sequence_and_timestamp_retained(self):
         frame = build_gen5_frame(build_r17_inner_bytes(samples=[1, 2], sequence=23940969))
         ind = decode_r17_frame(frame)
         strap = decode_strap_mg_ecg_frame(frame)
         self.assertEqual(getattr(strap, "sequence", None), ind.sequence)
 
-    @unittest.expectedFailure
     def test_repro_d5_framing_py_rejects_format_rev2_and_trailing_bytes(self):
         frame = build_gen5_frame(build_r17_inner_bytes(samples=[1]), format_byte=0x02)
         self.assertEqual(

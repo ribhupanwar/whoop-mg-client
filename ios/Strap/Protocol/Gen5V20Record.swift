@@ -79,14 +79,27 @@ struct Gen5V20Record: Equatable {
 /// Counts frame observations within a drain, including any repeated records.
 struct Gen5V20DrainQuality: Equatable {
     private(set) var frames = 0
+    private(set) var declaredSamples = 0
+    private(set) var validSamples = 0
+    private(set) var emptyDetectorSlots = 0
     private(set) var invalidSamples = 0
     private(set) var saturatedSamples = 0
     private(set) var flatlineSlots = 0
+
+    /// Quality coverage uses declared detector samples, not fixed 50-sample
+    /// capacity: padding is not a valid optical observation.
+    var validSampleFraction: Double? {
+        guard declaredSamples > 0 else { return nil }
+        return Double(validSamples) / Double(declaredSamples)
+    }
 
     mutating func record(_ frame: Gen5V20Record) {
         frames += 1
         for block in frame.blocks {
             for slot in [block.detectorA, block.detectorB] {
+                declaredSamples += slot.samples.count
+                validSamples += slot.samples.filter { $0 != nil }.count
+                if slot.samples.isEmpty { emptyDetectorSlots += 1 }
                 invalidSamples += slot.samples.filter { $0 == nil }.count
                 saturatedSamples += slot.saturatedSampleCount
                 if slot.isFlatline { flatlineSlots += 1 }

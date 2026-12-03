@@ -99,39 +99,35 @@ final class SensorReliabilityTests: XCTestCase {
         // Non-status event
         XCTAssertNil(WhoopStatusPacket.decode([0x30, 0x01, 0x09]))
 
-        // Valid SoC (854 = 85.4%), charging=1, contact on-wrist (0x0001)
-        var validStatus: [UInt8] = [0x30, 0x01, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        // Bytes 13..14: SoC = 854 (0x0356)
-        validStatus.append(0x56)
-        validStatus.append(0x03)
-        // Byte 15: charging = 1
-        validStatus.append(0x01)
-        // Bytes 16..17: wristState = 0x0001
-        validStatus.append(0x01)
-        validStatus.append(0x00)
+        // Real hardware BATTERY_LEVEL (eid=3) 32-byte layout:
+        // inner[12]=2, inner[13..16]=SoC tenths u32 LE (337 = 33.7%),
+        // inner[17..20]=voltage mV u32 LE (3776 = 0x0EC0), inner[21]=charging (0 or 1).
+        let hexRealBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let validStatus = stride(from: 0, to: hexRealBattery.count, by: 2).map {
+            UInt8(hexRealBattery[hexRealBattery.index(hexRealBattery.startIndex, offsetBy: $0)..<hexRealBattery.index(hexRealBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
 
         let status = WhoopStatusPacket.decode(validStatus)
         XCTAssertNotNil(status)
-        XCTAssertEqual(status?.rawBatteryTenths, 854)
-        XCTAssertEqual(status?.batteryPercent, 85.4)
-        XCTAssertEqual(status?.isCharging, true)
-        XCTAssertEqual(status?.wristStateRaw, 0x0001)
-        XCTAssertEqual(status?.contactState, .onWrist)
+        XCTAssertEqual(status?.rawBatteryTenths, 337)
+        XCTAssertEqual(status?.batteryPercent, 33.7)
+        XCTAssertEqual(status?.batteryMV, 3776)
+        XCTAssertEqual(status?.isCharging, false)
+        // Must NEVER synthesize wristState from battery voltage LSB (0xC0) or SoC high bytes.
+        XCTAssertNil(status?.wristStateRaw)
+        XCTAssertEqual(status?.contactState, .unknown)
 
-        // Off-wrist status packet (wristState = 0x0000)
-        var offWristStatus = validStatus
-        offWristStatus[16] = 0x00
-        offWristStatus[17] = 0x00
-        let statusOff = WhoopStatusPacket.decode(offWristStatus)
-        XCTAssertNotNil(statusOff)
-        XCTAssertEqual(statusOff?.wristStateRaw, 0x0000)
-        XCTAssertEqual(statusOff?.contactState, .offWrist)
+        var chargingStatus = validStatus
+        chargingStatus[21] = 0x01
+        let statusCharging = WhoopStatusPacket.decode(chargingStatus)
+        XCTAssertEqual(statusCharging?.isCharging, true)
 
-        // Truncated at byte 15 (valid battery but missing wristState)
-        let truncated = Array(validStatus.prefix(15))
+        // Truncated before voltage & charging fields (valid SoC u32 still decodes)
+        let truncated = Array(validStatus.prefix(17))
         let statusTruncated = WhoopStatusPacket.decode(truncated)
         XCTAssertNotNil(statusTruncated)
-        XCTAssertEqual(statusTruncated?.batteryPercent, 85.4)
+        XCTAssertEqual(statusTruncated?.batteryPercent, 33.7)
+        XCTAssertNil(statusTruncated?.isCharging)
         XCTAssertEqual(statusTruncated?.contactState, .unknown)
     }
 

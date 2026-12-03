@@ -42,8 +42,23 @@ final class Gen5IMUBufferTests: XCTestCase {
         }
     }
 
-    func testMalformedCountsLengthsAndUnverifiedPacketRoutesRejected() {
-        for count in [UInt8(0), 101, 255] {
+    func testMalformedCountsLengthsAndUnverifiedPacketRoutesRejected() throws {
+        var zeroBoth = fixture(); zeroBoth[16] = 0; zeroBoth[622] = 0
+        XCTAssertNil(Gen5IMUBuffer.decode(zeroBoth))
+
+        var accelOnlyBytes = fixture(); accelOnlyBytes[622] = 0
+        let accelOnly = try XCTUnwrap(Gen5IMUBuffer.decode(accelOnlyBytes))
+        XCTAssertEqual(accelOnly.accelerationG[0].count, 2)
+        XCTAssertEqual(accelOnly.angularVelocityDPS[0].count, 0)
+        XCTAssertNil(accelOnly.blockFeatures)
+
+        var gyroOnlyBytes = fixture(); gyroOnlyBytes[16] = 0
+        let gyroOnly = try XCTUnwrap(Gen5IMUBuffer.decode(gyroOnlyBytes))
+        XCTAssertEqual(gyroOnly.accelerationG[0].count, 0)
+        XCTAssertEqual(gyroOnly.angularVelocityDPS[0].count, 1)
+        XCTAssertNil(gyroOnly.blockFeatures)
+
+        for count in [UInt8(101), 255] {
             var bytes = fixture(); bytes[16] = count
             XCTAssertNil(Gen5IMUBuffer.decode(bytes))
             bytes = fixture(); bytes[622] = count
@@ -110,5 +125,83 @@ final class Gen5IMUBufferTests: XCTestCase {
 
         // Duplicate timestamp returns nil
         XCTAssertNil(accumulator.ingest(b1, at: now.addingTimeInterval(2)))
+    }
+
+    func testRealWhoop5043SanitizedType43HardwareFixtures() throws {
+        // Sanitized real WHOOP 5.0 (WG50_r45, fw 50.43.1.0) Type-43 (0x2B) v21 frames:
+        // recordIndex/unix anonymized (1001..1003, 1800000000..1800000002), exact sensor payloads & CRC32.
+        let frames: [(rec: UInt32, unix: UInt32, ac: Int, gc: Int, firstAx: Double, firstGx: Double?, b64: String)] = [
+            (
+                1001, 1_800_000_000, 100, 0, -2462.0 / 4096.0, nil,
+                "qgHUBAABnCArFYDpAwAAANJJa/UIBGQAZAADAGL2dvZr9jv28fXV9bX1rPXf9fb1APYH9u311/U+9kr20fXD9ZD1y/Xh9RT2NfY/9jv2G/b89fX1BPYN9iP2DvYi9h/2GfYM9ir2IvY29jT2I/Y69kn2X/Zr9mD2SvZF9l72YfZv9mj2VvZG9kn2XfZ/9oL2evZm9mH2bvZz9nL2XPZm9ob2ivZ19n72aPZi9m/2ffZ99m72YvZo9oH2h/Zt9mb2XfZk9mr2fPZ69nn2W/ZK9lf2ZfZl9m72avaS9ov2fPZw9lz2SwrGCl8LPgu4CoQKbwpOCgwKDwofCn4KlQuLCm8J6wmZCbIJ9AmyClMLgQt/C5ILkAt9CzgL9ArQCqkKmAqNCnwKfAq7CrsKxgqiCqMK2AoZCy8LNgtOCyML7ArNCucKEAs7C1sLTQsnCxgL4QrfCugK7QoYCygLEQvwCugK/AoxCz8LQgs9CzILKgsgCzcLLQsqCysLJAv/CgILBQs+C0oLVAtZCzoLEwvqCucKDwtBC2MLZwtRCzkLQQs3C1ELVws/C0ALNwv+B1AIOwjsB24HEAfCBqMGYwYoBiMGQwY6BnMGgAZoBloGIQYgBiQGKwY0Bj0GRAZOBigGLQZOBlAGgAaiBqAGggZaBiIGFAb6BR4GMgZABksGOAY3BkYGcgZzBnIGfwaCBrsGqgalBoYGXgY9BjkGQgZHBkoGbgaDBoMGiAanBqEGlQaUBnkGYQZRBj4GNQYwBlYGZQZ7BoUGXwZaBm4GXAY3BiQGDAb/BQYGCQYfBhMGLwY9BjwGLwZEBkoGVgZeBogGfAaWBmQAAAAFAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGKOTnY="
+            ),
+            (
+                1002, 1_800_000_001, 99, 99, -2459.0 / 4096.0, -2000.0,
+                "qgHUBAABnCArFYDqAwAAAdJJa/UIBGQAYwADAGX2ZPZm9l/2WvZi9lj2UfZd9lz2S/ZL9kT2QPY59hj2FfYT9i72KPYx9lT2W/ZA9kD2MvY89k72WfZi9nr2kPax9rP2sPaf9of2jPaH9pr2jfZ99m32T/Zm9oL2oPat9qX2j/Z89on2k/aM9n/2ZfZw9nz2Y/ZZ9kf2ZvZP9k/2Y/Za9k32IfYL9iP2J/Ym9i/2LPZR9lT2a/Z99oL2mvaZ9n32jvaR9qP2m/an9pX2kvah9sP22PbN9qv2nPaI9oH2hPaW9gAARgtYC0sLSQsvCyULIgs4C00LKgsTCyELCQv/CgML+wrmCssKgApyCtgKDwvbCnQKOwpACnEKpAqrCrcKpQqvCt4KAAsDC/8KJQspC/oK5QrACq8Krwr5CkULdwuqC7oLpAuCC2gLNwsZCxILEQsYCwULBQvsCqwKbApnCmYKgAqYCrwKqQqyCuIKFQsUC0QLjwspC+4K5gqYCkwKBgr7CTIKlwrUCuYKBwsVC8cKlgqOCrEK0wryCjELKgvzCrEKkwqcCpkKAABKBi8GIgYDBvgFAAYRBhAGLgYSBhEGBQb4Be4F0QWfBWgFaAWPBasFxgX4BfQFDgY/BnoG8QYcBx0HFgcLB/cGBAc2B0wHZAdZB14HQgcwBx4HGAcGB/AG6AbXBrAGpgadBoYGeAaEBmEGYAZkBmMGZgZRBk4GPwYnBvkF+gX3BeUFpwVnBUQFOwWSBdkF5QUDBi0GdgaHBowGvwbeBjMHnQcWCEgISggqCPcHugeLB3IHgQd6B2gHRAc5ByoHCgcLB+0G8QYAAGQAYwAFAgAAAAAAAACAAIAAgM//2//o/wAAFwAcABAAAQD8//H/5//n/+r/2f+0/9P/7f/L/5n/XP9P/2D/fv+O/6T/vv/u/yIARABOADYAIQAJANv/t/+N/3//i/+i/8P/4/8FABYAFQAIAPf/7//o/+n/7v/x//b/AQAOAAoAAAD6//b/+P8DAAIABQAdAFQAdgCRAHUAZQApACoAXABRAE8ANgA8AGEAXABRAFYARQAvAA0ABAD//yUAUgBZAFYARwAtABQA6v/H/7f/sP+z/wAAAIAAgACAIAAXABEAEAAIAAMAAQABAP7/9f/q/9f/xv+w/6X/qf+U/4P/gv+T/6T/pf+X/43/g/+B/4j/lP+U/6T/uv/W/+T/9/8JAAcADQAWACUAKwAoACoAJwAsADkARQBGAD8AMwAlAB4AHgATAAwAEQAZABAA+f/s/+r/1//E/8T/xf+y/33/Vv8l/w3/4v7A/qL+if6X/pn+n/6w/tH+8P4H/wz/HP8m/z7/Tv9Y/1D/Rf9L/2T/eP+N/5z/o/+n/6X/AAAAgACAAIDU/9j/1//a/93/4f/h/9z/2f/P/8f/xf+9/8n/xv/G/8f/4//w/wYACQAMAAkACgATAA0ABgD//wIAAwAEAA0AGgAtAEMAVgBsAIQAfgCIAH0AZgBSADQAFgD//+7/6v/k/+L/4v/a/9X/x//E/77/uv/B/73/uf+w/6T/kP+F/4P/jP+D/4P/Xf+A/6H/qv+3/6v/vP/R/9f/1f/Y/9n/0f/P/8//wP/O/9n/7f/6//3/CQAEAPv/AQAOACEAMgAAAD3kPmQ="
+            ),
+            (
+                1003, 1_800_000_002, 100, 100, -2389.0 / 4096.0, -93.0 * (2000.0 / 32768.0),
+                "qgHUBAABnCArFYDrAwAAAtJJa/UIBGQAZAADAKv2t/bN9tv25fbO9tn2x/bJ9sX28fYR9wn3CPcU9y73MPcY9/P2/vYG9xD3HPcU9wf3//b19tL2zPbj9ub2Aff49sD2kfZP9hX2CvYX9nD2wfbn9tj2wfbW9gH32PbQ9hH3Jfdc97H3w/e99+b3JPi69wj3tvY89234Ofl0+d34fPi39x73DvdM91H3lve896/3hvdI9732XfYV9iP2RPZf9oT2bfZd9vf14vUu9lr2hvZ/9mP2Fvbl9cv16vUb9ln2T/ZM9kv2sAq7Cs8K3wrECqwKlwqPCnkKeQq4Ct4K5grTCrkKzQreCr4KtgrFCt8K/woTC+wKxwrJCrwKdQpHCi0KKgpkCqEK/QpOC18LFguaCooKGgt4C4sLeAtkC+QKcgndCL8JLQt5DPcMOgs8CpEHiQbXByYK4QsGDEMMcAxbCyQKkgmkCO4HgQhNCFwHxgYHB5YHFQjQB2wHCgffBroG1AaYBqkGvgZ2BkMGYQYpB7QHlghZCTUJnAjiB0gHIQeUBwAI6AdLB6UGpQYJBy4HSAeHB4oHlgeCB24HbQeUB9AH3QcXCE0IUAhVCFAIXQhXCF0IVwg9CCcIEQjkB8EHtgeeB4AHqAe7B8YHjAc9B9IGKQaoBUMFXwV9Bd4FUQagBuYGIAe4ByIIoAgtCXIJaQvhCjMKXQqCC2UMWQzRCzELNQtHCzcLKQv9CugKCQsfCyULRwt9C0oLJgvBCmwKDgqsCYEJnwk8CR4J6whFCBsILgjQCDMJjgnTCc8JkQlhCc8JCwoCCisK7QlQCfgIywhECWQAZAAFAgAAAAAAAKP/h/9e/z7/H/8i/0H/c/+w/+H//v8RAAcACQAIABEAFAAgAC4AOQA6ADMAJAAdABIAEAATACIAPgBZAG0AXgBJAAAAwv+c/8D/4v80AHsA4AAGAeAAewAIADEAawBqAEEAd/9B/y7/3P2x/fb9R/+2/y//WP4P/Vv8zPtH+9r6s/pL+jj6JfrX+WX5+vhg+OL3Zvfd9mD2Eva29Xr1d/WN9fP1WvaA9mz2f/bK9tn2+fZQ97f3CviB+PX4kfkb+pT6BPtv+4v7qf+a/5X/mP+V/5j/pv+h/6z/sf+u/6//v//E/7z/uv/A/8z/2P/i/+n/8v8GACEAMwA9AEgATABFAEQAIQABAOz/2f+8/7D/mf9g/wD/ov5x/m/+WP5P/gL+HP48/gf+Af5F/oj+0v6n/t7+fv+7////cgB0ANr/1v9ZAEcBbQJBA7ADVgRRBG0EegR7BJ0EzQQRBU8FZgU9BfQEegQ0BCIEMgRPBGgEVwT2A4EDSAMqAyIDMQM7A/sCcQLTAW4BOwEbAeUAcQBBAEoATABKAE8ATABFAFIAPgA5AD8ASgBHAEAAMQAiABoABQAGAAYACgAKAAcAAwD9/wIA/v/z/+3/AQALAP///v/u/9L/t/+S/2T/Uv8x/w//BP8N/xv/Hf89/yr/+v7X/vD+PP+b/yoArQCUAFgAPQAlADYAIADy/9z/yv+k/8P/DwAGAEAA9QCkAQACUQKlAvICQwOEA8EDBARJBIoExgQOBVsFrQUHBh4GMQZDBjsGJAYFBuQFvAWVBU8F9wSuBHoEUgQZBGS1ZcI="
+            ),
+        ]
+
+        var totalAccel = 0
+        var totalGyro = 0
+        for item in frames {
+            let raw = try XCTUnwrap(Data(base64Encoded: item.b64)).map { $0 }
+            let reassembler = FrameReassembler()
+            XCTAssertTrue(reassembler.feed(Array(raw.prefix(40))).isEmpty)
+            let inner = try XCTUnwrap(reassembler.feed(Array(raw.dropFirst(40))).first)
+            XCTAssertEqual(reassembler.droppedBytes, 0)
+            XCTAssertEqual(reassembler.badFrames, 0)
+            let decoded = try XCTUnwrap(Gen5IMUBuffer.decode(inner))
+            XCTAssertEqual(decoded.version, 21)
+            XCTAssertEqual(decoded.recordIndex, item.rec)
+            XCTAssertEqual(decoded.unix, item.unix)
+            XCTAssertEqual(decoded.rawSubsecond, 2293)
+            XCTAssertEqual(decoded.timestampSeconds, Double(item.unix) + 2293.0 / 32_768.0, accuracy: 1e-9)
+            XCTAssertEqual(decoded.sampleTimestamp(at: 1), decoded.timestampSeconds + 0.01, accuracy: 1e-9)
+            XCTAssertEqual(decoded.accelerationG[0].count, item.ac)
+            XCTAssertEqual(decoded.angularVelocityDPS[0].count, item.gc)
+            XCTAssertEqual(decoded.accelerationG[0][0], item.firstAx, accuracy: 1e-12)
+            if let expectedGx = item.firstGx {
+                XCTAssertEqual(decoded.angularVelocityDPS[0][0], expectedGx, accuracy: 1e-9)
+            }
+            for i in 0..<item.ac {
+                let x = decoded.accelerationG[0][i]
+                let y = decoded.accelerationG[1][i]
+                let z = decoded.accelerationG[2][i]
+                let mag = sqrt(x * x + y * y + z * z)
+                XCTAssertGreaterThan(mag, 0.85)
+                XCTAssertLessThan(mag, 1.25)
+            }
+            totalAccel += item.ac
+            totalGyro += item.gc
+        }
+        XCTAssertEqual(totalAccel, 299)
+        XCTAssertEqual(totalGyro, 199)
+    }
+
+    func testDecodeWithReasonInstrumentsRejectionsAndCrossTypeRoutes() throws {
+        var bytes = [UInt8](repeating: 0, count: 1232)
+        bytes[0] = 0x33
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_wrong_packet_type_0x33")
+        bytes[0] = 0x34
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_wrong_packet_type_0x34")
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(Array(bytes.dropLast())).reason, "v21_wrong_packet_type_0x34")
+
+        bytes[0] = 0x2B
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(Array(bytes.dropLast())).reason, "v21_bad_length_1231")
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_both_counts_zero")
+
+        bytes[16] = 101; bytes[622] = 1
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_accel_count_gt_100_101")
+        bytes[16] = 1; bytes[622] = 101
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_gyro_count_gt_100_101")
+
+        bytes[16] = 100; bytes[622] = 0
+        let startup = Gen5IMUBuffer.decodeWithReason(bytes)
+        XCTAssertNotNil(startup.record)
+        XCTAssertNil(startup.reason)
     }
 }

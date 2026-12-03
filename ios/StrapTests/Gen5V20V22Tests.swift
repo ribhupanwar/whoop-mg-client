@@ -59,6 +59,10 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertTrue(deep.ingest(bytes))
         let quality = deep.opticalQuality
         XCTAssertEqual(quality.frames, 1)
+        XCTAssertEqual(quality.declaredSamples, 6)
+        XCTAssertEqual(quality.validSamples, 5)
+        XCTAssertEqual(quality.emptyDetectorSlots, 8)
+        XCTAssertEqual(quality.validSampleFraction ?? -1, 5.0 / 6.0, accuracy: 0.0001)
         XCTAssertEqual(quality.invalidSamples, 1)
         XCTAssertEqual(quality.saturatedSamples, 2)
         XCTAssertEqual(quality.flatlineSlots, 1)
@@ -122,6 +126,31 @@ final class Gen5V20V22Tests: XCTestCase {
 
         // Must not decode as V18 biometric summary
         XCTAssertNil(V18Decoder.decode(bytes))
+    }
+
+    func testGen5V22KnownTagWithUnsupportedSubversionRemainsOpaque() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[13] = 3 // Known tag, but an unverified subversion.
+        bytes[14] = 1
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        XCTAssertEqual(record.tag, 3)
+        XCTAssertNil(record.taggedFields)
+        XCTAssertNil(record.queuedOptical)
+        XCTAssertFalse(record.hasKnownLayout)
+        // The original body is retained for future capture-backed decoding.
+        XCTAssertEqual(record.rawBody.count, 163)
+    }
+
+    func testGen5V22UnknownTagRemainsOpaque() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[13] = 0xFE
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        XCTAssertFalse(record.hasKnownLayout)
+        XCTAssertEqual(record.tag, 0xFE)
     }
 
     func testGen5V22RejectsInvalidLengthOrVersion() {

@@ -1,0 +1,148 @@
+"""Read-only WHOOP 5/MG wire evidence, never a physiological estimator.
+
+References: NOOP PROTOCOL_SENSORS.md, PROTOCOL_TRANSPORT.md, issue #103.
+Format-1 paths require the existing length and CRC validator. Format-2 is
+only a documented prefix candidate; no envelope/trailer validation is claimed.
+No BLE writes, no activation, no production routing.
+"""
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+
+from .framing import parse_frame
+
+
+def _u16(data: bytes, offset: int) -> int:
+    return int.from_bytes(data[offset:offset + 2], "little")
+
+
+def _u32(data: bytes, offset: int) -> int:
+    return int.from_bytes(data[offset:offset + 4], "little")
+
+
+@dataclass(frozen=True)
+class V18WireEvidence:
+    raw_frame: bytes
+    cardiac_flags_raw: int
+    hr_quality_raw: int
+    alternate_hr_raw: int
+    rr_adjacent_word_raw: int
+    status_words_raw: tuple[int, int, int]
+    optical_baseline_bytes: bytes
+    optical_baseline_u16_candidate: int
+    optical_channel_bytes: bytes
+    optical_invalid_channels: tuple[bool, bool]
+    unknown_float_bits: int
+    unknown_finite_float: float | None
+
+    @property
+    def source_selection_bit(self) -> bool:
+        return bool(self.hr_quality_raw & 0x10)
+
+    @property
+    def hold_state_bit(self) -> bool:
+        return bool(self.hr_quality_raw & 0x20)
+
+
+def v18_wire_evidence(frame: bytes) -> V18WireEvidence | None:
+    if len(frame) != 124 or parse_frame(frame) is None or frame[8:10] != b"\x2f\x12":
+        return None
+    f = struct.unpack_from("<f", frame, 113)[0]
+    return V18WireEvidence(
+        bytes(frame), frame[33], frame[36], frame[37], _u16(frame, 38),
+        tuple(_u16(frame, i) for i in (75, 77, 79)),
+        frame[106:108], _u16(frame, 106), frame[108:110],
+        (frame[108] == 128, frame[109] == 128),
+        _u32(frame, 113), f if math.isfinite(f) else None,
+    )
+
+
+@dataclass(frozen=True)
+class V22MetadataEvidence:
+    raw_frame: bytes
+    channel_id_raw: int
+    packed_word_raw: int
+    group_raw: int
+    bit2_raw: int
+    bit3_raw: int
+    bits4_5_raw: int
+    bits6_7_raw: int
+    bits8_11_raw: int
+    upper_nibble_raw: int
+    flag_raw: int
+    opaque_tail: bytes
+
+    @property
+    def expected_group(self) -> int:
+        return (0, 0, 0, 1, 1, 2)[self.channel_id_raw]
+
+
+def v22_metadata_evidence(frame: bytes) -> V22MetadataEvidence | None:
+    if len(frame) != 188 or parse_frame(frame) is None or frame[8:10] != b"\x2f\x16":
+        return None
+    if frame[21:23] != b"\x09\x00" or frame[141] > 5:
+        return None
+    w = _u16(frame, 137)
+    return V22MetadataEvidence(
+        bytes(frame), frame[141], w, w & 3, (w >> 2) & 1, (w >> 3) & 1,
+        (w >> 4) & 3, (w >> 6) & 3, (w >> 8) & 15, (w >> 12) & 15,
+        frame[139], frame[142:184],
+    )
+
+
+@dataclass(frozen=True)
+class DedicatedIMUSpanCandidate:
+    raw_frame: bytes
+    packet_type: int
+    accel_count: int
+    gyro_count: int
+    axis_words_raw: tuple[tuple[int, ...], ...]
+    opaque_suffix: bytes
+
+
+def dedicated_imu_span_candidate(frame: bytes) -> DedicatedIMUSpanCandidate | None:
+    # Candidate format-1 boundary only; no hardware-validated stream yet.
+    if len(frame) < 32 or parse_frame(frame) is None or frame[8] not in (51, 52):
+        return None
+    a, g = _u16(frame, 24), _u16(frame, 26)
+    end = 28 + 6 * a + 6 * g
+    if end > len(frame) - 4:
+        return None
+    cursor = 28
+    axes = []
+    for count in (a, a, a, g, g, g):
+        axes.append(tuple(_u16(frame, i) for i in range(cursor, cursor + 2 * count, 2)))
+        cursor += 2 * count
+    return DedicatedIMUSpanCandidate(bytes(frame), frame[8], a, g, tuple(axes), frame[end:-4])
+
+
+@dataclass(frozen=True)
+class Format2ReplyPrefixCandidate:
+    raw_capture: bytes
+    seconds_raw: int
+    fractional_ticks_raw: int
+    generated_sequence_raw: int
+    command_raw: int
+    originating_sequence_raw: int
+    result_raw: int
+    unverified_remainder: bytes
+
+
+def format2_reply_prefix_candidate(data: bytes) -> Format2ReplyPrefixCandidate | None:
+    """Recognize a documented prefix, not a validated wire frame.
+
+    The remainder may contain payload, padding or trailer. Never route the
+    result as a command acknowledgement or infer session availability.
+    """
+    if not 40 <= len(data) <= 255 or data[:2] != b"\xaa\x02":
+        return None
+    if data[8:10] != b"\x40\x01" or data[25:28] != b"\x08\x00\x01":
+        return None
+    if data[34] != 3 or data[39] != 1:
+        return None
+    return Format2ReplyPrefixCandidate(
+        bytes(data), _u32(data, 11), _u16(data, 15), _u32(data, 17),
+        _u16(data, 28), _u32(data, 30), _u32(data, 35), data[40:],
+    )

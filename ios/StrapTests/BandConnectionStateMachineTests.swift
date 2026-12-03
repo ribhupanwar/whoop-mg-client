@@ -478,6 +478,8 @@ final class BandConnectionStateMachineTests: XCTestCase {
     // MARK: - Hardware Event and Wear State Tests
 
     func testHardwareEventConstants() {
+        XCTAssertEqual(BandHardwareEvent.chargingOn.rawValue, 0x07)
+        XCTAssertEqual(BandHardwareEvent.chargingOff.rawValue, 0x08)
         XCTAssertEqual(BandHardwareEvent.wristOn.rawValue, 0x09)
         XCTAssertEqual(BandHardwareEvent.wristOff.rawValue, 0x0A)
         XCTAssertEqual(BandHardwareEvent.bleConnectionUp.rawValue, 0x0B)
@@ -486,12 +488,13 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(BandHardwareEvent.doubleTap.rawValue, 0x0E)
         XCTAssertEqual(BandHardwareEvent.boot.rawValue, 0x0F)
         XCTAssertEqual(BandHardwareEvent.setRTC.rawValue, 0x10)
-        XCTAssertEqual(BandHardwareEvent.temperatureLevel.rawValue, 0x11)
         XCTAssertEqual(BandHardwareEvent.pairingMode.rawValue, 0x12)
         XCTAssertEqual(BandHardwareEvent.batteryPackConnected.rawValue, 0x15)
         XCTAssertEqual(BandHardwareEvent.batteryPackRemoved.rawValue, 0x16)
-        XCTAssertEqual(BandHardwareEvent.bleBonded.rawValue, 0x17)
+        XCTAssertEqual(BandHardwareEvent.strapConditionReport.rawValue, 0x1D)
+        XCTAssertEqual(BandHardwareEvent.bleBonded.rawValue, 0x1F)
         XCTAssertEqual(BandHardwareEvent.bleHRProfileEnable.rawValue, 0x18)
+        XCTAssertEqual(BandHardwareEvent.temperatureLevel.rawValue, 0x6F)
     }
 
     func testHardwareEventOpcodeExtraction() {
@@ -520,8 +523,8 @@ final class BandConnectionStateMachineTests: XCTestCase {
         let opcode5 = (doubleTapFrame.count >= 3 && doubleTapFrame[0] == 0x30) ? doubleTapFrame[2] : (doubleTapFrame.first ?? 0)
         XCTAssertEqual(BandHardwareEvent(rawValue: opcode5), .doubleTap)
 
-        // BLE bonded frame
-        let bleBondedFrame: [UInt8] = [0x17]
+        // BLE bonded frame (Gen5 event ID 31 = 0x1F)
+        let bleBondedFrame: [UInt8] = [0x1F]
         let opcode6 = (bleBondedFrame.count >= 3 && bleBondedFrame[0] == 0x30) ? bleBondedFrame[2] : (bleBondedFrame.first ?? 0)
         XCTAssertEqual(BandHardwareEvent(rawValue: opcode6), .bleBonded)
 
@@ -536,7 +539,7 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(BandHardwareEvent(rawValue: opcode8), .bleConnectionDown)
 
         // Temperature level frame
-        let tempLevelFrame: [UInt8] = [0x11]
+        let tempLevelFrame: [UInt8] = [0x6F]
         let opcode9 = (tempLevelFrame.count >= 3 && tempLevelFrame[0] == 0x30) ? tempLevelFrame[2] : (tempLevelFrame.first ?? 0)
         XCTAssertEqual(BandHardwareEvent(rawValue: opcode9), .temperatureLevel)
 
@@ -667,16 +670,16 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(pChargerOff?.rawOpcode, 0x16)
         XCTAssertEqual(pChargerOff?.event, .batteryPackRemoved)
 
-        // Synthetic BLE_BONDED(23 / 0x17)
-        let bleBondedInner: [UInt8] = [0x30, 0x03, 0x17, 0x01]
+        // Gen5 BLE_BONDED(31 / 0x1F)
+        let bleBondedInner: [UInt8] = [0x30, 0x03, 0x1F, 0x00]
         let pBleBonded = BandHardwareEventPacket.decode(bleBondedInner)
         XCTAssertNotNil(pBleBonded)
-        XCTAssertEqual(pBleBonded?.rawOpcode, 0x17)
+        XCTAssertEqual(pBleBonded?.rawOpcode, 0x1F)
         XCTAssertEqual(pBleBonded?.event, .bleBonded)
 
         // Legacy/direct single-byte opcode
-        let directBonded = BandHardwareEventPacket.decode([0x17])
-        XCTAssertEqual(directBonded?.rawOpcode, 0x17)
+        let directBonded = BandHardwareEventPacket.decode([0x1F])
+        XCTAssertEqual(directBonded?.rawOpcode, 0x1F)
         XCTAssertEqual(directBonded?.event, .bleBonded)
 
         // Malformed / empty packet
