@@ -25,11 +25,20 @@ enum HistoricalCaptureRecovery {
         // V20 optical buffers are 2,128 bytes (4,256 hex chars); 8,192 allows all known Gen5 records safely.
         guard hex.count <= 8192, hex.count.isMultiple(of: 2) else { return nil }
         let chars = Array(hex.utf8)
+        guard chars.count.isMultiple(of: 2), chars.count <= 8192 else { return nil }
+        func nibble(_ value: UInt8) -> UInt8? {
+            switch value {
+            case 48...57: return value - 48
+            case 65...70: return value - 55
+            case 97...102: return value - 87
+            default: return nil
+            }
+        }
         var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
         for index in stride(from: 0, to: chars.count, by: 2) {
-            guard let value = UInt8(String(bytes: chars[index..<(index + 2)], encoding: .utf8) ?? "", radix: 16)
-            else { return nil }
-            bytes.append(value)
+            guard let high = nibble(chars[index]), let low = nibble(chars[index + 1]) else { return nil }
+            bytes.append(high << 4 | low)
         }
         return bytes
     }
@@ -61,14 +70,18 @@ enum HistoricalCaptureRecovery {
             var reassemblers: [String: FrameReassembler] = [:]
             while let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
                 pending.append(chunk)
-                while let newline = pending.firstIndex(of: 0x0A) {
-                    let line = Data(pending[..<newline])
-                    pending.removeSubrange(...newline)
+                // Scan each buffer once and compact only once, rather than
+                // shifting the unread suffix for every JSONL record.
+                var start = pending.startIndex
+                for index in pending.indices where pending[index] == 0x0A {
+                    let line = Data(pending[start..<index])
+                    start = pending.index(after: index)
                     for sample in samples(in: line, reassemblers: &reassemblers) {
                         if let old = records[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
                         records[sample.unix] = sample
                     }
                 }
+                if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
                 // A truncated/malformed giant row must not grow memory forever.
                 if pending.count > 1024 * 1024 { pending.removeAll() }
             }

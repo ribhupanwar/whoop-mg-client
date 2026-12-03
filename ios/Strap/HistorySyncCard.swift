@@ -49,7 +49,8 @@ struct HistorySyncCard: View {
         if band.status == .authenticating { return "Bluetooth connected; waiting for band acknowledgement before requesting history." }
         if let progress = band.historyProgress { return progress.detail(now: now) }
         if band.status == .draining {
-            return "\(band.drainStats.frames) frames · \(band.drainStats.samples) records · \(band.drainStats.acks) chunks acknowledged"
+            let speed = String(format: "%.1f KB/s", band.historyTransferBytesPerSecond / 1024)
+            return "\(band.drainStats.frames) frames · \(band.drainStats.samples) records · \(band.drainStats.acks) ACKs\n\(band.historyDurableRecords) durably saved · \(speed) history RX"
         }
         return "Your results update here automatically."
     }

@@ -13,7 +13,8 @@ final class CaptureWriter {
     private var isClosed = false
     private var writeFailed = false
     private var buffer = Data()
-    private static let bufferLimit = 64 * 1024
+    private static let bufferLimit = 256 * 1024
+    private static let hexDigits = Array("0123456789abcdef".utf8)
 
     /// Non-blocking snapshot indicating whether the writer can still accept
     /// queued records (false after `close()` or an I/O write error).
@@ -145,7 +146,7 @@ final class CaptureWriter {
     }
 
     private static func hex(_ bytes: [UInt8]) -> String {
-        let digits = Array("0123456789abcdef".utf8)
+        let digits = hexDigits
         var result: [UInt8] = []
         result.reserveCapacity(bytes.count * 2)
         for byte in bytes {
