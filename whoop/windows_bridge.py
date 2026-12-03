@@ -344,6 +344,12 @@ def decode_hardware_event_inner(inner: bytes) -> dict[str, Any] | None:
             name = f"EVENT_{eid}"
     strap_unix = struct.unpack_from("<I", inner, 4)[0] if len(inner) >= 8 else None
     out: dict[str, Any] = {"event_id": eid, "name": name, "strap_unix": strap_unix}
+    from .binary_evidence_5810 import event_label
+    evidence = event_label(eid)
+    if evidence is not None:
+        out["static_binary_label"] = evidence.label
+        out["static_binary_label_offset"] = evidence.file_offset
+        out["static_binary_label_wire_verified"] = False
     if eid in (7, 8):
         out["charging"] = eid == 7
     elif eid in (9, 10):
