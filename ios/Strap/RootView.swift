@@ -182,6 +182,7 @@ struct RootView: View {
         .tint(.appAccent)
         .font(StrapTypography.body(15))
         .environmentObject(store)
+        .modifier(PersonalAICoreLifecycle(store: store))
         .onChange(of: healthWidgetEnabled) { _, _ in store.refreshHealthWidget() }
         .task(id: "\(journalReminderEnabled):\(journalReminderMinutes):\(scenePhase)") {
             if scenePhase == .active {
