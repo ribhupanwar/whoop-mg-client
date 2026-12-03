@@ -89,6 +89,13 @@ struct PersonalAICoreView: View {
                 Text("A held-out improvement validates only this advisory boundary model, not sleep staging, HRV or Recovery.")
                     .font(.footnote)
             }
+            Section("HYBRID INTELLIGENCE") {
+                NavigationLink("Optional AI provider & advisory review") {
+                    HybridAISettingsView(snapshot: snapshot)
+                }
+                Text("Local learning never needs an API key. External review is optional and cannot modify models.")
+                    .font(.footnote)
+            }
             Section("CONTROLS") {
                 Button("Refresh learning status") { Task { await load() } }
                 Button("Pause and reset learned model", role: .destructive) { confirmReset = true }
