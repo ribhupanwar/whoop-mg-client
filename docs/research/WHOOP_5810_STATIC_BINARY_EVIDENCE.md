@@ -35,3 +35,15 @@ Use the original executable only; do not distribute it. For each known label, se
 file_offset minus 8, read 24 bytes, verify the LE UInt64 ID, and compare the
 ASCII bytes at positions 8 through 8+(last byte & 15). The last byte is an
 observed Swift small-string tag (0xE0 plus ASCII length). Verify SHA-256 first.
+
+## Follow-up integration (same PR)
+- Separate connection-local battery-pack attachment from charging; attachment does not establish current flow. Explicit charging events and decoded status/HELLO remain authoritative. Test on actual hardware before release because previous app behavior inferred charging from pack attachment.
+- Full 16-bit event IDs required for framed events; a three-byte partial header is rejected and a zero-length body no longer includes header bytes. Correct synthetic fixtures that previously encoded 0x01 as the event ID high byte.
+- Windows bridge uses the same Gen5 bond mapping as the main decoder and reports attachment separately.
+- History persistence callbacks check both capture writer identity and drain generation. HISTORY_END packet-count comparison logs declared count vs observed 0x2F frames; not used for ACK gating because retransmission/other-route count semantics are unknown.
+- Thermal and memory pressure are diagnostic-only; no unsafe buffer eviction.
+- HealthKit workout sync identifiers/version and BLE restoration already exist; no duplicate implementation.
+
+## Further evidence / explicitly not production decoding
+The earlier residual-symbol analysis reported HistoricalPullAccumulator and Watermarks(stored:uploaded:), HistoryEndEventPacket(numberOfPacketsSent, flashTrimPage, flashWrapCount, padding), Rev21 gyro bias/range/ODR, Rev20 five optical channel objects, Labrador heartKeyHRV/heartKeyStressScore, RR count/padding, FrameEnvelopePacketRev2 fields. The compressed third-pass archive could not be reopened in the current analysis environment; treat these reported signatures as research leads until independently revalidated. Swift object field order is not proof of wire offsets. No guessed units, offsets, CRC parameters, optical wavelengths, ML thresholds or proprietary formulas are enabled.
+Original extracted symbol inventory confirms vDSP FFT/mean-square/clipping imports, SQLite backup/busy/interrupt, HealthKit anchored-query identifiers and streaming compression imports. These are API references, not proof of a particular physiological or sync algorithm. Existing raw optical/IMU/ECG and respiration research paths should be evaluated with paired captures, not duplicated.
