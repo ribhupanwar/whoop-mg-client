@@ -48,6 +48,23 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertTrue(exchange.isConfirmed)
     }
 
+    func testStaticBinaryLabelsRemainSeparateFromHardwareState() {
+        XCTAssertEqual(Whoop5810BinaryEvidence.eventLabels.count, 38)
+        XCTAssertEqual(Whoop5810BinaryEvidence.commandLabels.count, 31)
+        let packet = BandHardwareEventPacket.decode([0x30, 0, 103, 0])
+        XCTAssertEqual(packet?.staticBinaryLabel?.text, "Wrist On Event")
+        XCTAssertEqual(packet?.staticBinaryLabel?.fileOffset, 0xB560670)
+        XCTAssertNil(packet?.event)
+        XCTAssertEqual(packet?.isKnown, false)
+        let highID = BandHardwareEventPacket.decode([0x30, 0, 9, 1])
+        XCTAssertEqual(highID?.rawEventID, 265)
+        XCTAssertNil(highID?.event)
+        XCTAssertNil(highID?.staticBinaryLabel)
+        XCTAssertEqual(BandHardwareEventPacket.decode([0x30, 0, 9, 0])?.event, .wristOn)
+        XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0, 23, 0])?.event)
+        XCTAssertEqual(BandHardwareEventPacket.decode([0x30, 0, 31, 0])?.event, .bleBonded)
+    }
+
     // MARK: - State Machine Lifecycle Tests
 
     func testLifecycleStatesForwardAndReverse() {
