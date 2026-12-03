@@ -22,6 +22,32 @@ public enum ReconnectBackoffPolicy {
         return delays[index]
     }
 
+    /// A working link that drops should immediately leave a pending OS request.
+    /// Fast failures need a cooldown to avoid repeated radio/bond attempts.
+    public static func reconnectDelay(wasAuthenticated: Bool, fastFailure: Bool,
+                                      attempt: Int) -> TimeInterval {
+        if fastFailure && !wasAuthenticated { return 30 }
+        // A saved peripheral's long-lived pending request is the reconnect
+        // mechanism, including after a non-fast failed connection.
+        return 0
+    }
+
+    /// Suppress HR-only healing when the band has explicitly reported that
+    /// it is off-body or charging, or an authenticated transfer owns the link.
+    public static func permitsStreamHealing(authenticated: Bool, explicitlyOffBody: Bool,
+                                            charging: Bool, linkBusy: Bool) -> Bool {
+        authenticated && !explicitlyOffBody && !charging && !linkBusy
+    }
+
+    public static func permitsSignalRead(now: Date, lastRequest: Date?) -> Bool {
+        lastRequest.map { now.timeIntervalSince($0) >= 60 } ?? true
+    }
+
+    /// A paused handshake is eligible for one foreground recovery attempt per floor.
+    public static func permitsRecovery(secondsSincePause: TimeInterval) -> Bool {
+        secondsSincePause >= 600
+    }
+
     /// Returns the delay with up to ±10% jitter applied to prevent connection storming.
     public static func jitteredDelay(forAttempt attempt: Int, jitterFraction: Double = 0.10) -> TimeInterval {
         let base = delay(forAttempt: attempt)

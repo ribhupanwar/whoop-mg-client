@@ -428,6 +428,16 @@ final class BandLink: NSObject, ObservableObject {
     private var helloBondProbeAttempted = false
     private var handshakeDeadline: DispatchWorkItem?
     private var handshakeFailures = 0
+    private var bondRecoveryPausedAt: Date?
+    @Published private(set) var pendingPairID: String?
+    @Published private(set) var connectionRSSI: Int?
+    @Published private(set) var lastConnectionRepair: String?
+    private var lastRSSIRequestAt: Date?
+    private var reconnectNotBefore: Date?
+    private var explicitlyDisconnected = false
+    private var pendingPairDeadline: DispatchWorkItem?
+    @Published private(set) var lastPairingModeEventAt: Date?
+    private var lastConnectionRequestAt: Date?
 
     /// Public read-only stage helps distinguish GATT connection from an
     /// authenticated Gen5 stream when the live packet counter stays at zero.
@@ -1606,6 +1616,10 @@ final class BandLink: NSObject, ObservableObject {
     // MARK: - Connection
 
     func connect(sex: Sex, maxHR: Double?, restingHR: Double? = nil, needHours: Double) {
+        guard pendingPairID == nil else { return }
+        explicitlyDisconnected = false
+        reconnectNotBefore = nil
+        bondRecoveryPausedAt = nil
         handshakeFailures = 0
         staleHRReconnects = 0
         hrRecoveryAttempts = 0
@@ -1665,9 +1679,17 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Connect to a strap the picker found and remember it for next launch.
     func connect(to band: DiscoveredBand) {
-        handshakeFailures = 0
-        guard central.state == .poweredOn else {
+        guard pendingPairID == nil, central.state == .poweredOn else {
             lastMessage = status.title
+            return
+        }
+        explicitlyDisconnected = false
+        reconnectNotBefore = nil
+        bondRecoveryPausedAt = nil
+        handshakeFailures = 0
+        if band.id != preferredBandID,
+           drainStartedAt != nil || isSavingHistory || isAnalyzingHistory {
+            lastMessage = "History sync is finishing. Select the other band again after it completes."
             return
         }
         let target = discoveredPeripherals[band.id]
@@ -1685,18 +1707,17 @@ final class BandLink: NSObject, ObservableObject {
         central.stopScan()
 
         wantsConnection = true
-        preferredBandID = band.id
-        preferredBandName = band.name
-        UserDefaults.standard.set(band.id, forKey: Keys.preferredBandID)
-        UserDefaults.standard.set(band.name, forKey: Keys.preferredBandName)
 
-        // Already talking to this strap: keep the live link and its drain.
+        // Keep the existing verified association until the selected candidate
+        // completes its own matching CLIENT_HELLO exchange.
         if let current = peripheral, current.identifier == target.identifier,
-           current.state == .connected {
-            bandName = band.name
-            discoveredBands = []
-            discoveredPeripherals = [:]
-            status = liveHeartRate != nil ? .streaming(bpm: liveHeartRate!) : .connected(band.name)
+           current.state == .connected, hrBondConfirmed {
+            return
+        }
+        pendingPairID = band.id
+        if let current = peripheral, current.identifier == target.identifier,
+           current.state == .connected || current.state == .connecting {
+            armPendingPairDeadline()
             return
         }
 
@@ -1708,13 +1729,68 @@ final class BandLink: NSObject, ObservableObject {
         reconnectWork = nil
         reconnectAttempt = 0
         resetLink()
+        if preferredBandID != band.id {
+            serialNumber = nil
+            firmwareRevision = nil
+            hardwareRevision = nil
+            modelNumber = nil
+            batteryPercent = nil
+        }
         bandName = band.name
         target.delegate = self
         peripheral = target
         discoveredBands = []
         discoveredPeripherals = [:]
         status = .connecting(band.name)
+        requestConnection(target)
+        armPendingPairDeadline()
+    }
+
+    private func requestConnection(_ target: CBPeripheral) {
+        lastConnectionRequestAt = Date()
         central.connect(target, options: nil)
+    }
+
+    private func armPendingPairDeadline() {
+        pendingPairDeadline?.cancel()
+        let candidate = pendingPairID
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingPairID == candidate, candidate != nil,
+                  self.peripheral?.state != .connected else { return }
+            self.abortPendingPair("Connection timed out. Put the band in pairing mode and search again.")
+        }
+        pendingPairDeadline = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
+    }
+
+    private func abortPendingPair(_ message: String, restorePrevious: Bool = true) {
+        guard pendingPairID != nil else { return }
+        pendingPairDeadline?.cancel()
+        pendingPairDeadline = nil
+        pendingPairID = nil
+        bondRecoveryPausedAt = nil
+        let failed = peripheral
+        peripheral = nil
+        wantsConnection = false
+        resetLink()
+        if let failed { central.cancelPeripheralConnection(failed) }
+        firmwareRevision = UserDefaults.standard.string(forKey: Keys.cachedFirmware)
+        hardwareRevision = UserDefaults.standard.string(forKey: Keys.cachedHardware)
+        serialNumber = UserDefaults.standard.string(forKey: Keys.cachedSerial)
+        modelNumber = UserDefaults.standard.string(forKey: Keys.cachedModel)
+        bandName = preferredBandName
+        batteryPercent = nil
+        status = .failed(message)
+        lastMessage = message
+        if restorePrevious, preferredBandID != nil, !explicitlyDisconnected {
+            // The old association was never overwritten. Re-arm it now, not
+            // only when the user closes the picker.
+            stopPicker()
+            wantsConnection = true
+            lastConnectionRepair = "Restoring previous saved band after failed selection"
+            reconnectSavedPeripheralOrScan()
+            lastMessage = message
+        }
     }
 
     /// Drop the saved choice without touching the current link; the next
@@ -1760,6 +1836,10 @@ final class BandLink: NSObject, ObservableObject {
     /// Explicit unpair clears the saved association, terminates any active connection,
     /// and completely disables automatic reconnection until a new device is paired.
     func unpair() {
+        explicitlyDisconnected = true
+        reconnectNotBefore = nil
+        abortPendingPair("Pairing cancelled.", restorePrevious: false)
+        bondRecoveryPausedAt = nil
         wantsConnection = false
         forgetPreferredBand()
         reconnectWork?.cancel()
@@ -1776,6 +1856,14 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Automatically restore and maintain connection to the saved WHOOP band without manual taps.
     func autoConnectIfNeeded() {
+        guard !explicitlyDisconnected, !pickerMode, pendingPairID == nil else { return }
+        if let notBefore = reconnectNotBefore, Date() < notBefore { return }
+        if let paused = bondRecoveryPausedAt {
+            guard ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: Date().timeIntervalSince(paused)) else { return }
+            bondRecoveryPausedAt = nil
+            handshakeFailures = 2 // one bounded retry before pausing again
+            lastConnectionRepair = "Bounded bond recovery probe"
+        }
         guard let id = preferredBandID, !id.isEmpty else {
             if peripheral == nil && status != .scanning {
                 status = .unpaired
@@ -1786,6 +1874,7 @@ final class BandLink: NSObject, ObservableObject {
 
         // 1. If already connected, refresh telemetry, ensure streams, and prevent duplicate sessions
         if let peripheral, peripheral.state == .connected {
+            guard hrBondConfirmed else { return }
             refreshBattery()
             ensureHeartRateStream()
             if status != .draining && status != .authenticating {
@@ -1822,13 +1911,22 @@ final class BandLink: NSObject, ObservableObject {
             lastMessage = status.title
             return
         }
+        guard pendingPairID == nil else { return }
         stopPicker()
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        scanTimeout?.cancel()
+        scanTimeout = nil
+        if let current = peripheral, current.state == .connecting {
+            peripheral = nil
+            central.cancelPeripheralConnection(current)
+        }
         pickerMode = true
         isFindingBands = true
-        wantsConnection = true
         discoveredBands = []
         discoveredPeripherals = [:]
-        status = .scanning
+        lastMessage = nil
+        if !isConnected { status = .scanning }
         central.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
@@ -1836,20 +1934,24 @@ final class BandLink: NSObject, ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isFindingBands else { return }
             self.isFindingBands = false
-            self.pickerMode = false
+            // Keep selection mode active until the user selects or closes.
             self.central.stopScan()
             if self.discoveredBands.isEmpty {
-                self.lastMessage = "No WHOOP bands found. Double-tap your band until the side LED blinks blue to enter pairing mode."
+                self.lastMessage = "No WHOOP bands found. Tap until the side LED blinks blue, then search again."
             }
         }
         pickerTimeout = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
     }
 
     func stopPairingScan() {
+        let wasSelecting = pickerMode || pendingPairID != nil
+        abortPendingPair("Pairing cancelled.")
         stopPicker()
         if !isConnected && preferredBandID == nil {
             status = .unpaired
+        } else if wasSelecting, !isConnected, preferredBandID != nil, !explicitlyDisconnected {
+            autoConnectIfNeeded()
         }
     }
 
@@ -1864,6 +1966,10 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func disconnect() {
+        explicitlyDisconnected = true
+        reconnectNotBefore = nil
+        bondRecoveryPausedAt = nil
+        abortPendingPair("Pairing cancelled.", restorePrevious: false)
         wantsConnection = false
         reconnectWork?.cancel()
         reconnectWork = nil
@@ -2077,7 +2183,7 @@ final class BandLink: NSObject, ObservableObject {
     // MARK: - Scan and connect
 
     private func beginScan() {
-        guard central.state == .poweredOn else { return }
+        guard central.state == .poweredOn, !pickerMode, pendingPairID == nil else { return }
         switch status {
         case .ready, .connected, .streaming, .draining, .authenticating: return
         default: break
@@ -2091,7 +2197,7 @@ final class BandLink: NSObject, ObservableObject {
         // the iOS Bluetooth controller to filter packets in hardware and wake the app
         // reliably during background execution without scanning unrelated devices.
         central.scanForPeripherals(
-            withServices: [BandUUID.service, BandUUID.heartRateService],
+            withServices: [BandUUID.service, CBUUID(string: "FD4B"), BandUUID.heartRateService],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
         scanTimeout?.cancel()
@@ -2106,7 +2212,7 @@ final class BandLink: NSObject, ObservableObject {
                 saved.delegate = self
                 self.peripheral = saved
                 self.status = .connecting(self.preferredBandName ?? saved.name ?? "Saved WHOOP")
-                self.central.connect(saved, options: nil)
+                self.requestConnection(saved)
             } else if self.wantsConnection && self.preferredBandID != nil {
                 self.scheduleReconnect()
             } else {
@@ -2122,7 +2228,8 @@ final class BandLink: NSObject, ObservableObject {
     /// Tier 2: Check known peripherals by identifier via retrievePeripherals(withIdentifiers:)
     /// Tier 3: Hardware-filtered BLE scan matching WHOOP transport service UUIDs.
     private func reconnectSavedPeripheralOrScan() {
-        guard wantsConnection, central.state == .poweredOn else { return }
+        guard wantsConnection, !explicitlyDisconnected, central.state == .poweredOn, !pickerMode, pendingPairID == nil else { return }
+        if let notBefore = reconnectNotBefore, Date() < notBefore { return }
         if let peripheral, peripheral.state == .connected || peripheral.state == .connecting {
             return
         }
@@ -2134,13 +2241,7 @@ final class BandLink: NSObject, ObservableObject {
             matched.delegate = self
             peripheral = matched
             status = .connecting(preferredBandName ?? matched.name ?? "Saved WHOOP")
-            central.connect(matched, options: nil)
-            return
-        } else if preferredBandID == nil, let first = connected.first {
-            first.delegate = self
-            peripheral = first
-            status = .connecting(first.name ?? "Connected WHOOP")
-            central.connect(first, options: nil)
+            requestConnection(matched)
             return
         }
 
@@ -2150,7 +2251,7 @@ final class BandLink: NSObject, ObservableObject {
             saved.delegate = self
             peripheral = saved
             status = .connecting(preferredBandName ?? saved.name ?? "Saved WHOOP")
-            central.connect(saved, options: nil)
+            requestConnection(saved)
             return
         }
 
@@ -2158,24 +2259,27 @@ final class BandLink: NSObject, ObservableObject {
         beginScan()
     }
 
-    private func scheduleReconnect() {
-        guard wantsConnection, central.state == .poweredOn else { return }
+    private func scheduleReconnect(wasAuthenticated: Bool = false, fastFailure: Bool = false) {
+        guard wantsConnection, central.state == .poweredOn, !pickerMode,
+              pendingPairID == nil, preferredBandID != nil else { return }
         reconnectWork?.cancel()
+        reconnectWork = nil
         reconnectAttempt = min(reconnectAttempt + 1, ReconnectBackoffPolicy.maximumAttempts)
         status = .reconnecting(attempt: reconnectAttempt)
-        if reconnectAttempt >= 3 {
-            let target = peripheral ?? (preferredBandID.flatMap { UUID(uuidString: $0) }.flatMap { central.retrievePeripherals(withIdentifiers: [$0]).first })
-            if let target, target.state == .disconnected {
-                self.peripheral = target
-                target.delegate = self
-                status = .connecting(preferredBandName ?? target.name ?? "Saved WHOOP")
-                central.connect(target, options: nil)
-                return
-            }
+        let delay = ReconnectBackoffPolicy.reconnectDelay(
+            wasAuthenticated: wasAuthenticated, fastFailure: fastFailure, attempt: reconnectAttempt)
+        if delay == 0 {
+            reconnectNotBefore = nil
+            lastConnectionRepair = "Waiting for saved band via CoreBluetooth"
+            // CoreBluetooth keeps the request pending even when iOS suspends us.
+            reconnectSavedPeripheralOrScan()
+            return
         }
-        let delay = ReconnectBackoffPolicy.delay(forAttempt: reconnectAttempt)
+        reconnectNotBefore = Date().addingTimeInterval(delay)
+        lastConnectionRepair = "Fast failure cooldown"
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsConnection, self.central.state == .poweredOn else { return }
+            self.reconnectNotBefore = nil
             self.reconnectSavedPeripheralOrScan()
         }
         reconnectWork = work
@@ -2395,6 +2499,9 @@ final class BandLink: NSObject, ObservableObject {
         hrSubscriptionConfirmedAt = nil
         hrConnectedAt = nil
         lastLiveHRAt = nil
+        lastPacketReceivedAt = nil
+        connectionRSSI = nil
+        lastRSSIRequestAt = nil
         liveHeartRate = nil
         batteryObservedAt = nil
         wristOffDebounceTask?.cancel()
@@ -2411,6 +2518,7 @@ final class BandLink: NSObject, ObservableObject {
         refreshNativeSensorSnapshot()
         isBonded = false
         lastDoubleTapAt = nil
+        lastPairingModeEventAt = nil
         recentLiveHR.removeAll(keepingCapacity: true)
         liveRRIntervalsMS = []
         liveHRNotificationCount = 0
@@ -2471,7 +2579,7 @@ final class BandLink: NSObject, ObservableObject {
             guard let self, self.linkGeneration == generation, !self.hrBondConfirmed,
                   let peripheral = self.peripheral else { return }
             self.handshakeFailures += 1
-            if self.handshakeFailures >= 3 { self.wantsConnection = false }
+            if self.handshakeFailures >= 3 { self.wantsConnection = false; self.bondRecoveryPausedAt = Date() }
             let message = "WHOOP handshake timed out waiting for notification readiness or CLIENT_HELLO acknowledgement."
             self.historySyncError = message
             self.lastMessage = message
@@ -2492,6 +2600,22 @@ final class BandLink: NSObject, ObservableObject {
         helloExchange = nil
         hrBondConfirmed = true
         handshakeFailures = 0
+        bondRecoveryPausedAt = nil
+        reconnectNotBefore = nil
+        pendingPairDeadline?.cancel()
+        pendingPairDeadline = nil
+        if pendingPairID == peripheral.identifier.uuidString || preferredBandID == nil {
+            preferredBandID = peripheral.identifier.uuidString
+            preferredBandName = bandName ?? peripheral.name ?? "WHOOP"
+            UserDefaults.standard.set(preferredBandID, forKey: Keys.preferredBandID)
+            UserDefaults.standard.set(preferredBandName, forKey: Keys.preferredBandName)
+            pendingPairID = nil
+            // Remove any metadata belonging to the old association.
+            UserDefaults.standard.set(firmwareRevision, forKey: Keys.cachedFirmware)
+            UserDefaults.standard.set(hardwareRevision, forKey: Keys.cachedHardware)
+            UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
+            UserDefaults.standard.set(modelNumber, forKey: Keys.cachedModel)
+        }
         if let hello = decodedHello {
             gen5HelloInfo = hello
             if !hello.serial.isEmpty { serialNumber = hello.serial }
@@ -2524,6 +2648,8 @@ final class BandLink: NSObject, ObservableObject {
                 "CLIENT_HELLO decoded fw=\(hello.firmwareVersion) disc=\(hello.opticalDiscriminator) mg=\(hello.isMaverick)"
             )
         }
+        UserDefaults.standard.set(firmwareRevision, forKey: Keys.cachedFirmware)
+        UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
         BLEDiagnosticLog.shared.log("CLIENT_HELLO confirmed gen=\(linkGeneration)")
         // Renew a standard HR subscription that was opened before pairing.
         if hrSubscribedBeforeBond, let hr = hrCharacteristic, hr.isNotifying {
@@ -2696,9 +2822,21 @@ final class BandLink: NSObject, ObservableObject {
             self.syncWakeAlarm()
             let now = Date()
             self.publishNativeRoutes(at: now, force: true)
+            let linkBusy = self.drainStartedAt != nil || self.isSavingHistory
+                || self.isAnalyzingHistory || self.commandInFlight
+            if self.hrBondConfirmed, !linkBusy, !self.pickerMode,
+               ReconnectBackoffPolicy.permitsSignalRead(now: now, lastRequest: self.lastRSSIRequestAt) {
+                self.lastRSSIRequestAt = now
+                self.peripheral?.readRSSI()
+            }
             if let last = self.lastLiveHRAt, now.timeIntervalSince(last) < 10 { return }
             // Never present an old sample as today's live pulse.
             self.liveHeartRate = nil
+            // Off-body/charging silence is expected, not a transport failure.
+            guard ReconnectBackoffPolicy.permitsStreamHealing(
+                authenticated: self.hrBondConfirmed, explicitlyOffBody: self.explicitOffBody,
+                charging: self.isCharging, linkBusy: linkBusy || self.pickerMode
+                    || self.status == .authenticating) else { return }
             if self.wristState == .onWrist && self.wristOffDebounceTask == nil {
                 self.wristState = .uncertain
                 self.lastWristStateChangeAt = Date()
@@ -2721,6 +2859,7 @@ final class BandLink: NSObject, ObservableObject {
                 protectsHistoryLink: historyInProgress || self.status == .authenticating)
             if action == .reconnect, let peripheral = self.peripheral {
                 self.staleHRReconnects += 1
+                self.lastConnectionRepair = "Reconnecting after bounded live-stream recovery"
                 self.lastMessage = "HR stream stayed silent after re-arming; reconnecting the strap."
                 self.central.cancelPeripheralConnection(peripheral)
                 return
@@ -2732,6 +2871,8 @@ final class BandLink: NSObject, ObservableObject {
             guard action == .rearm else { return }
             self.lastHRRecoveryAt = now
             self.hrRecoveryAttempts += 1
+            self.lastConnectionRepair = "Re-arming live notifications (attempt \(self.hrRecoveryAttempts))"
+            self.resubscribeNotifyCharacteristics()
             self.hrResubscribePending = false // A missing CCCD callback cannot lock recovery forever.
 
             if let hr = self.hrCharacteristic {
@@ -2796,7 +2937,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.commandWriteTimedOut = true
                 if next.opcode == BandCommand.clientHello.rawValue {
                     self.handshakeFailures += 1
-                    if self.handshakeFailures >= 3 { self.wantsConnection = false }
+                    if self.handshakeFailures >= 3 { self.wantsConnection = false; self.bondRecoveryPausedAt = Date() }
                     self.handshakeDeadline?.cancel()
                 } else if isHistoryAck {
                     // History ACK write timed out. Retry the ACK instead of disconnecting,
@@ -3782,6 +3923,10 @@ final class BandLink: NSObject, ObservableObject {
         case UInt16(BandHardwareEvent.doubleTap.rawValue):
             lastDoubleTapAt = Date()
             BLEDiagnosticLog.shared.log("doubleTap registered (hardware event 0x0E)")
+        case UInt16(BandHardwareEvent.pairingMode.rawValue):
+            // An observed protocol event, not a direct measurement of LED light.
+            lastPairingModeEventAt = Date()
+            BLEDiagnosticLog.shared.log("pairingMode event observed (0x12)")
         case UInt16(BandHardwareEvent.batteryPackConnected.rawValue):
             applyChargingState(true, source: "hardware event 0x15")
             BLEDiagnosticLog.shared.log("batteryPack connected (hardware event 0x15)")
@@ -3856,8 +4001,8 @@ final class BandLink: NSObject, ObservableObject {
 
 extension BandLink: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        guard let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first(where: {
-            preferredBandID == nil || $0.identifier.uuidString == preferredBandID
+        guard !explicitlyDisconnected, let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first(where: {
+            $0.identifier.uuidString == preferredBandID
         }) else { return }
         wantsConnection = true
         peripheral = restored
@@ -3870,7 +4015,7 @@ extension BandLink: CBCentralManagerDelegate {
         if restored.state == .connected {
             centralManager(central, didConnect: restored)
         } else if restored.state == .disconnected, central.state == .poweredOn {
-            central.connect(restored, options: nil)
+            requestConnection(restored)
         }
         // If the central is still initializing, its state callback retries the saved link.
     }
@@ -3878,7 +4023,8 @@ extension BandLink: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            if wantsConnection || preferredBandID != nil {
+            if !explicitlyDisconnected, !pickerMode, pendingPairID == nil, bondRecoveryPausedAt == nil,
+               wantsConnection || preferredBandID != nil {
                 wantsConnection = true
                 reconnectSavedPeripheralOrScan()
             } else {
@@ -3920,17 +4066,15 @@ extension BandLink: CBCentralManagerDelegate {
         // WHOOP 5.0 and MG use the same fd4b Gen5 transport. Some
         // advertisements omit a local name or put fd4b in overflow/service
         // data, so accepting only the visible UUID or "WHOOP" name misses them.
-        let hasGen5Service = services.contains(BandUUID.service)
-            || overflowServices.contains(BandUUID.service)
-            || serviceData.keys.contains(BandUUID.service)
-        let hasStandardHR = services.contains(BandUUID.heartRateService)
-            || overflowServices.contains(BandUUID.heartRateService)
         let advertisedName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
-        let named = (peripheral.name ?? "").lowercased().contains("whoop")
-            || advertisedName.lowercased().contains("whoop")
-        guard hasGen5Service || hasStandardHR || named else { return }
-
         let identifier = peripheral.identifier.uuidString
+        let serviceIDs = (services + overflowServices + Array(serviceData.keys)).map { $0.uuidString }
+        guard BandDiscovery.isWhoopAdvertisement(
+            serviceIDs: serviceIDs, names: [advertisedName, peripheral.name ?? ""],
+            isKnownBand: identifier == preferredBandID,
+            isConnectable: (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
+        ) else { return }
+
         let name = !advertisedName.isEmpty ? advertisedName
             : (peripheral.name ?? "WHOOP 5.0 / MG")
         discoveredPeripherals[identifier] = peripheral
@@ -3947,9 +4091,10 @@ extension BandLink: CBCentralManagerDelegate {
 
         // The picker/pairing flow only lists sightings; the user taps the band to connect.
         if pickerMode {
-            status = .deviceFound(name)
+            if !isConnected { status = .deviceFound(name) }
             return
         }
+        guard wantsConnection, pendingPairID == nil else { return }
         // With a saved band, ignore the other strap even if it advertises first.
         if let preferredBandID, identifier != preferredBandID { return }
         // A duplicate advertisement can arrive after connect was requested.
@@ -3964,7 +4109,7 @@ extension BandLink: CBCentralManagerDelegate {
         peripheral.delegate = self
         self.peripheral = peripheral
         status = .connecting(name)
-        central.connect(peripheral, options: nil)
+        requestConnection(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -3978,6 +4123,8 @@ extension BandLink: CBCentralManagerDelegate {
         reconnectWork?.cancel()
         reconnectWork = nil
         reconnectAttempt = 0
+        pendingPairDeadline?.cancel()
+        pendingPairDeadline = nil
         // A restored/standing connection is a fresh GATT session. Rebuild
         // subscriptions and protocol state instead of reusing stale handles.
         resetLink()
@@ -4007,20 +4154,26 @@ extension BandLink: CBCentralManagerDelegate {
         // Switching bands cancels the old link; its callback must not wipe the
         // new one.
         guard peripheral === self.peripheral else { return }
+        if pendingPairID != nil {
+            abortPendingPair(error?.localizedDescription ?? "Could not pair selected band.")
+            return
+        }
         let pairingLost = error.map { isPairingInformationLost($0) } ?? false
+        let fastFailure = lastConnectionRequestAt.map { Date().timeIntervalSince($0) < 2 } ?? false
         resetLink()
         if pairingLost {
-            // A stale iOS/strap bond cannot be repaired by repeatedly
-            // reconnecting to the same remembered peripheral identifier.
+            // Retain the known identity; stop active retries and permit only
+            // a bounded recovery probe. A true stale OS bond may need user action.
             wantsConnection = false
             reconnectWork?.cancel()
             reconnectWork = nil
-            forgetPreferredBand()
-            status = .failed("Bluetooth pairing was removed. In iPhone Settings → Bluetooth, forget the WHOOP strap if listed; restart Bluetooth, put the strap in pairing mode, then search for it again in Strap.")
+            bondRecoveryPausedAt = Date()
+            lastConnectionRepair = "Bond recovery paused"
+            status = .failed("Bluetooth pairing was removed. If recovery fails, forget the WHOOP in iPhone Bluetooth settings and use Search Other Band.")
             return
         }
         status = .failed(error.map { "Could not connect: \($0.localizedDescription)" } ?? "Could not connect")
-        scheduleReconnect()
+        scheduleReconnect(fastFailure: fastFailure)
     }
 
     func centralManager(
@@ -4029,6 +4182,20 @@ extension BandLink: CBCentralManagerDelegate {
         error: Error?
     ) {
         guard peripheral === self.peripheral else { return }
+        if pendingPairID != nil {
+            abortPendingPair(lastMessage ?? error?.localizedDescription ?? "Selected band disconnected before pairing completed.")
+            return
+        }
+        let wasAuthenticated = hrBondConfirmed
+        if wasAuthenticated, wantsConnection, preferredBandID == peripheral.identifier.uuidString {
+            // Existing authenticated history drain fetches retained backlog on
+            // the next HELLO; never mark a dropped link as a completed sync.
+            hasIncompleteHistory = true
+            UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+            lastConnectionRepair = "Link lost; retained history will be requested on reconnect"
+        }
+        let fastFailure = lastConnectionRequestAt.map { Date().timeIntervalSince($0) < 2 } ?? false
+        let wasPicking = pickerMode
         resetLink()
         isLiveSession = false
         sessionStartedUnix = nil
@@ -4044,8 +4211,10 @@ extension BandLink: CBCentralManagerDelegate {
             error.map { $0.localizedDescription } ?? "Strap disconnected"
         )
         refreshRecordedTodaySteps()
-        if wantsConnection || preferredBandID != nil {
-            scheduleReconnect()
+        if wasPicking {
+            startPairingScan()
+        } else if wantsConnection {
+            scheduleReconnect(wasAuthenticated: wasAuthenticated, fastFailure: fastFailure)
         }
     }
 }
@@ -4053,6 +4222,12 @@ extension BandLink: CBCentralManagerDelegate {
 // MARK: - CBPeripheralDelegate
 
 extension BandLink: CBPeripheralDelegate {
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard error == nil, peripheral === self.peripheral, hrBondConfirmed,
+              peripheral.state == .connected, (-127...0).contains(RSSI.intValue) else { return }
+        connectionRSSI = RSSI.intValue
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard peripheral === self.peripheral else { return }
         if let error {
@@ -4209,7 +4384,7 @@ extension BandLink: CBPeripheralDelegate {
         case BandUUID.firmwareRevision:
             if let version = decodeDISString(characteristic.value) {
                 firmwareRevision = version
-                UserDefaults.standard.set(version, forKey: Keys.cachedFirmware)
+                if pendingPairID == nil { UserDefaults.standard.set(version, forKey: Keys.cachedFirmware) }
                 pendingPipelineDiagnostics.updateDeviceMetadata(
                     firmwareRevision: version,
                     hardwareRevision: hardwareRevision,
@@ -4220,7 +4395,7 @@ extension BandLink: CBPeripheralDelegate {
         case BandUUID.hardwareRevision:
             if let hw = decodeDISString(characteristic.value) {
                 hardwareRevision = hw
-                UserDefaults.standard.set(hw, forKey: Keys.cachedHardware)
+                if pendingPairID == nil { UserDefaults.standard.set(hw, forKey: Keys.cachedHardware) }
                 pendingPipelineDiagnostics.updateDeviceMetadata(
                     firmwareRevision: firmwareRevision,
                     hardwareRevision: hw,
@@ -4231,13 +4406,13 @@ extension BandLink: CBPeripheralDelegate {
         case BandUUID.serialNumber:
             if let serial = decodeDISString(characteristic.value) {
                 serialNumber = serial
-                UserDefaults.standard.set(serial, forKey: Keys.cachedSerial)
+                if pendingPairID == nil { UserDefaults.standard.set(serial, forKey: Keys.cachedSerial) }
             }
         case BandUUID.modelNumber:
             if let model = decodeDISString(characteristic.value) {
                 modelNumber = model
                 currentBandModel = model
-                UserDefaults.standard.set(model, forKey: Keys.cachedModel)
+                if pendingPairID == nil { UserDefaults.standard.set(model, forKey: Keys.cachedModel) }
                 pendingPipelineDiagnostics.updateDeviceMetadata(
                     firmwareRevision: firmwareRevision,
                     hardwareRevision: hardwareRevision,
@@ -4294,7 +4469,11 @@ extension BandLink: CBPeripheralDelegate {
             status = .failed(failure)
             // Repeated authentication rejection needs a new user-initiated
             // pairing attempt, rather than an endless background reconnect.
-            if isAuthenticationError(error) { wantsConnection = false }
+            if isAuthenticationError(error) {
+                wantsConnection = false
+                bondRecoveryPausedAt = Date()
+                lastConnectionRepair = "Authentication recovery paused"
+            }
             // End the failed ATT link before retrying. A reconnect attempt
             // against an already-connected peripheral cannot restart bonding.
             central.cancelPeripheralConnection(peripheral)

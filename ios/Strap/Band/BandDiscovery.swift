@@ -13,6 +13,17 @@ struct DiscoveredBand: Identifiable, Equatable {
 }
 
 enum BandDiscovery {
+    /// A generic heart-rate service alone is not evidence of WHOOP identity.
+    static func isWhoopAdvertisement(serviceIDs: [String], names: [String],
+                                     isKnownBand: Bool, isConnectable: Bool?) -> Bool {
+        guard isConnectable != false else { return false }
+        let ids = serviceIDs.map { $0.lowercased() }
+        return isKnownBand || ids.contains("fd4b")
+            || ids.contains("0000fd4b-0000-1000-8000-00805f9b34fb")
+            || ids.contains("fd4b0001-cce1-4033-93ce-002d5875f58a")
+            || names.contains { $0.lowercased().hasPrefix("whoop") }
+    }
+
     /// Fold a fresh sighting into the list: same identifier replaces the old
     /// row (name and signal move), and only the `limit` strongest survive so a
     /// crowded room cannot grow the picker without bound.

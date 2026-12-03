@@ -413,8 +413,8 @@ struct DeviceSettingsView: View {
             Button {
                 showPairingSheet = true
             } label: {
-                MoreSettingsDetailRow(title: "PAIR A DEVICE", icon: "link",
-                    subtitle: "Pair a band with STRAP. This replaces the existing STRAP pairing.",
+                MoreSettingsDetailRow(title: store.band.preferredBandID == nil ? "PAIR A DEVICE" : "SEARCH OTHER BAND", icon: "link",
+                    subtitle: "Find your own nearby WHOOP. The saved band changes only after successful pairing.",
                     accessory: .navigation)
             }
             .buttonStyle(MoreSettingsPressStyle())
@@ -524,6 +524,24 @@ struct DeviceSettingsView: View {
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appWarn)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Text(store.band.hrBondConfirmed ? "Handshake: confirmed" : "Handshake: pending")
+                    Spacer()
+                    Text(store.band.connectionRSSI.map { "\($0) dBm" } ?? "RSSI unavailable")
+                }
+                .font(StrapTypography.body(10))
+                .foregroundStyle(Color.appMuted)
+                if let packet = store.band.lastPacketReceivedAt {
+                    Text("Last BLE packet: \(packet.formatted(date: .omitted, time: .standard))")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let repair = store.band.lastConnectionRepair {
+                    Text(repair)
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
                 }
 
                 HStack {
