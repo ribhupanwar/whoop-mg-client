@@ -18,7 +18,7 @@ class PowerOpcodeQuarantineTests(unittest.TestCase):
                     build_command(opcode)
 
     def test_known_hr_command_is_unaffected(self):
-        self.assertEqual(build_broadcast_hr_command(True), b"\\x23\\x00\\x0e\\x01")
+        self.assertEqual(build_broadcast_hr_command(True), bytes((0x23, 0x00, 0x0E, 0x01)))
 
 
 if __name__ == "__main__":
