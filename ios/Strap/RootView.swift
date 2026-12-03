@@ -147,6 +147,7 @@ struct RootView: View {
                     await DailyLocalBackup.shared.runIfDue(preferences: preferences)
                 }
             }
+                store.band.historyForegroundDidBecomeActive()
                 store.band.resumeHistoryProcessing()
                 store.band.autoConnectIfNeeded()
                 store.band.refreshStepsOnForeground()
@@ -155,6 +156,7 @@ struct RootView: View {
             else { store.band.persistLiveRRArchive(force: true) }
         }
         .onAppear {
+            if scenePhase == .active { store.band.historyForegroundDidBecomeActive() }
             store.refreshHealthWidget()
             AppOpenDayTracker.recordOpen()
             if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {

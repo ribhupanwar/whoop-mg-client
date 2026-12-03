@@ -264,6 +264,13 @@ jobs:
           name: Strap-HealthKit-signing-entitlements
           path: ${{ runner.temp }}/ipa/Strap-signing-entitlements.plist
 
+      - name: Upload crash symbol files for exact build
+        uses: actions/upload-artifact@v4
+        with:
+          name: STRAP-dSYM
+          path: ${{ runner.temp }}/Strap.xcarchive/dSYMs/
+          if-no-files-found: warn
+
       - name: Upload unsigned IPA and signing entitlement
         uses: actions/upload-artifact@v4
         with:

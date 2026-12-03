@@ -34,6 +34,15 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    /// Persist without loading the analysis window, especially in background.
+    func persistRecordsReportingProgress(_ incoming: [V18Sample],
+        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
+        queue.async {
+            let result = Result { try self.commit(incoming, token: nil) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     /// A chunk commit does not load the analysis window or launch new analysis.
     func persistChunk(_ incoming: [V18Sample], token: String,
                       completion: @escaping (Result<Int, Error>) -> Void) {

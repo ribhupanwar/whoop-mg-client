@@ -84,6 +84,80 @@ enum HistoricalCaptureRecovery {
         }
     }
 
+    /// Production recovery streams bounded batches into SQLite. A stable
+    /// file fingerprint is checkpointed only after all rows have committed.
+    /// Cancellation leaves prior commits intact and the file eligible for retry.
+    @discardableResult
+    static func replayInto(directory: URL, database: HistoryDatabase,
+                           now: Date = Date(), batchSize: Int = 1024,
+                           shouldContinue: () -> Bool = { true }) throws -> Bool {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: directory.path) else { return true }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
+        let files = try manager.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        let limit = min(4096, max(1, batchSize))
+        func signature(_ values: URLResourceValues) -> String? {
+            guard let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
+            return "\(size):\(modified.timeIntervalSince1970)"
+        }
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
+            guard shouldContinue() else { return false }
+            let values = try file.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true, let modified = values.contentModificationDate,
+                  modified >= now.addingTimeInterval(-7 * 86400), let fingerprint = signature(values) else { continue }
+            let key = "raw-replay-v1:" + file.lastPathComponent
+            if try database.metadata(key) == fingerprint { continue }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var pending = Data()
+            var reassemblers: [String: FrameReassembler] = [:]
+            var batch: [V18Sample] = []
+            batch.reserveCapacity(limit)
+            func accept(_ rows: [V18Sample]) throws {
+                for sample in rows {
+                    batch.append(sample)
+                    if batch.count >= limit {
+                        _ = try database.commit(batch)
+                        batch.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
+            while shouldContinue() {
+                let block = try autoreleasepool { () throws -> Data in
+                    try handle.read(upToCount: 64 * 1024) ?? Data()
+                }
+                if block.isEmpty { break }
+                try autoreleasepool {
+                    pending.append(block)
+                    var start = pending.startIndex
+                    for index in pending.indices where pending[index] == 0x0A {
+                        let line = Data(pending[start..<index])
+                        start = pending.index(after: index)
+                        try accept(samples(in: line, reassemblers: &reassemblers))
+                    }
+                    if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
+                    if pending.count > 1024 * 1024 { pending.removeAll(keepingCapacity: false) }
+                }
+            }
+            // Never mark a cancelled or changing file complete. Committed rows
+            // remain idempotent and raw data is never removed.
+            guard shouldContinue() else { return false }
+            try autoreleasepool {
+                try accept(samples(in: pending, reassemblers: &reassemblers))
+                if !batch.isEmpty { _ = try database.commit(batch) }
+            }
+            // Re-read attributes without the directory enumeration's cached values.
+            var fresh = file
+            fresh.removeAllCachedResourceValues()
+            let after = try fresh.resourceValues(forKeys: keys)
+            if signature(after) == fingerprint {
+                try database.markRawReplayComplete(key: key, fingerprint: fingerprint)
+            }
+        }
+        return true
+    }
+
     static func read(directory: URL, now: Date = Date()) -> [V18Sample] {
         let manager = FileManager.default
         let files = (try? manager.contentsOfDirectory(
