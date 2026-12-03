@@ -651,7 +651,7 @@ final class BandLink: NSObject, ObservableObject {
             lastIncreaseAt: captured.lastIncreaseAt,
             connectedAtWrite: isConnected, writtenAt: now
         )
-        if snapshot.save() {
+        if !snapshot.hasSameReading(as: StepWidgetSnapshot.load()), snapshot.save() {
             stepWidgetCoalescer.requestReload {
                 WidgetCenter.shared.reloadTimelines(ofKind: StepWidgetSnapshot.widgetKind)
             }
@@ -1226,7 +1226,7 @@ final class BandLink: NSObject, ObservableObject {
             submittedResult = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request else { return }
-                guard self.sleepCorrectionRevision == correctionRevision,
+                guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil else {
                     // Never publish/persist a calculation begun before a new edit.
                     self.isAnalyzingHistory = false
@@ -1423,13 +1423,23 @@ final class BandLink: NSObject, ObservableObject {
     /// A user's explicit END SLEEP confirms the wake for publication, not
     /// the sensor-derived sleep boundary. Re-analysis may refine the latter.
     func confirmManualSleepEnd(sessionID: String) {
-        guard latestSleepSession?.lifecycleID == sessionID else { return }
+        guard var fresh = summary, fresh.latestSleepSession?.lifecycleID == sessionID else { return }
         UserDefaults.standard.set(sessionID, forKey: "strap.manuallyEndedSleepSessionID")
-        if var fresh = summary {
+        if fresh.latestSleepWakePending {
+            // In-flight analysis may have captured the old wake state.
+            analysisCancellation?.cancel()
             fresh.confirmedWakeSessionID = sessionID
             summary = fresh
         }
         BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\(sessionID)")
+        // Score from retained history as soon as both boundaries can be used.
+        // An active transfer still checkpoints normally, and missing evidence
+        // can still trigger the existing history recovery path.
+        if drainStartedAt != nil || hasUnsavedArchiveRecords ||
+            retainedHistoricalSamples.isEmpty || fresh.latestSleepOnsetPending {
+            resumeHistoryProcessing()
+        }
+        recalculateRetainedMetrics()
     }
 
     func resumeHistoryProcessing() {
@@ -2548,14 +2558,15 @@ final class BandLink: NSObject, ObservableObject {
         readHistory()
     }
 
-    /// While a verified run/walk is recording, opportunistically request
-    /// recent band history on eligible BLE events. This is not a live step
-    /// sensor or a background timer; use the authenticated normal drain.
+    /// Request recent band history for a walk/run or when the app resumes,
+    /// using the authenticated normal drain on the current BLE connection.
     /// Keep the 90-second minimum and empty-response backoff to avoid
     /// competing transfers, repeated empty reads or unnecessary battery use.
     func refreshWorkoutStepHistoryIfNeeded(now: Date = Date()) {
-        guard status.isReady, isConnected, hrBondConfirmed,
-              drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory else { return }
+        guard status.isReady, let peripheral, peripheral.state == .connected,
+              hrBondConfirmed, commandCharacteristic != nil, drainStartedAt == nil,
+              !isSavingHistory, !isAnalyzingHistory,
+              historyClock.permitsHistory(on: peripheral.identifier) else { return }
         let backoff = min(4.0, pow(2, Double(max(0, min(emptySyncStreak - 2, 2)))))
         let interval = HistorySyncPolicy.foregroundSeconds * backoff
         if let lastSyncAttempt, now.timeIntervalSince(lastSyncAttempt) < interval { return }
@@ -2576,14 +2587,25 @@ final class BandLink: NSObject, ObservableObject {
         readHistory()
     }
 
+    func refreshStepsOnForeground() {
+        refreshRecordedTodaySteps()
+        refreshWorkoutStepHistoryIfNeeded()
+    }
+
+    private func refreshAutomaticHistoryIfDue() {
+        guard status.isReady, let peripheral, peripheral.state == .connected,
+              hrBondConfirmed, commandCharacteristic != nil, drainStartedAt == nil,
+              !isSavingHistory, !isAnalyzingHistory,
+              historyClock.permitsHistory(on: peripheral.identifier),
+              HistorySyncPolicy.shouldSync(now: Date(), lastAttempt: lastSyncAttempt,
+                                           emptyStreak: emptySyncStreak) else { return }
+        readHistory()
+    }
+
     private func armAutomaticSync() {
         guard automaticSyncTimer == nil else { return }
         let timer = Timer(timeInterval: HistorySyncPolicy.periodicSeconds, repeats: true) { [weak self] _ in
-            guard let self, self.status.isReady, self.isConnected,
-                  !self.isSavingHistory, !self.isAnalyzingHistory,
-                  HistorySyncPolicy.shouldSync(now: Date(), lastAttempt: self.lastSyncAttempt,
-                                               emptyStreak: self.emptySyncStreak) else { return }
-            self.readHistory()
+            self?.refreshAutomaticHistoryIfDue()
         }
         automaticSyncTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -3482,6 +3504,18 @@ final class BandLink: NSObject, ObservableObject {
                     liveSamples.append(sample)
                 }
             }
+            // A BLE notification can wake the app while its periodic timer is suspended.
+            // Use the same backoff and authenticated drain as the periodic sync.
+            if !workoutStepRecordingRequested {
+                let now = Date()
+                if let increase = capturedTodayIncreaseAt,
+                   (0...240).contains(now.timeIntervalSince(increase)) {
+                    // Keep an already-detected walk on the walking history cadence.
+                    refreshWorkoutStepHistoryIfNeeded(now: now)
+                } else {
+                    refreshAutomaticHistoryIfDue()
+                }
+            }
         } else if type == BandPacket.historicalData {
             if inner.count > 1 {
                 pendingHistoryVersionCounts[Int(inner[1]), default: 0] += 1
@@ -3821,9 +3855,10 @@ extension BandLink: CBCentralManagerDelegate {
         // delivering didConnect again. Rebuild GATT and restart history sync.
         if restored.state == .connected {
             centralManager(central, didConnect: restored)
-        } else if restored.state == .disconnected {
+        } else if restored.state == .disconnected, central.state == .poweredOn {
             central.connect(restored, options: nil)
         }
+        // If the central is still initializing, its state callback retries the saved link.
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {

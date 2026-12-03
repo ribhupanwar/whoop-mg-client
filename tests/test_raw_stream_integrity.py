@@ -49,8 +49,9 @@ class RawStreamIntegrityTests(unittest.TestCase):
         self.assertLess(len(decoded.accel_g), 100)
         self.assertLess(len(decoded.gyro_dps), 100)
 
-    def test_v21_accepts_single_axis_and_rejects_invalid_counts(self):
-        # Hardware startup may report one axis before the other; retain valid samples.
+    def test_v21_accepts_independent_single_axis_counts(self):
+        # Hardware startup frames may contain accel data before gyro arrives.
+        # A single populated sensor block is valid; do not discard its samples.
         for accel_count, gyro_count in ((0, 1), (1, 0), (100, 0), (0, 100)):
             with self.subTest(accel_count=accel_count, gyro_count=gyro_count):
                 data = inner(21, 1232, 210, 1800000000, 0)
@@ -60,6 +61,8 @@ class RawStreamIntegrityTests(unittest.TestCase):
                 self.assertIsNotNone(decoded)
                 self.assertEqual(len(decoded.accel_g), accel_count)
                 self.assertEqual(len(decoded.gyro_dps), gyro_count)
+
+    def test_v21_rejects_empty_or_out_of_range_counts(self):
         for accel_count, gyro_count in ((0, 0), (101, 1), (1, 101)):
             with self.subTest(accel_count=accel_count, gyro_count=gyro_count):
                 data = inner(21, 1232, 210, 1800000000, 0)

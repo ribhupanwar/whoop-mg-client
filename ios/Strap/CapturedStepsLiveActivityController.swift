@@ -10,6 +10,7 @@ final class CapturedStepsLiveActivityController {
     private var activity: Activity<CapturedStepsActivityAttributes>?
     private var lastState: CapturedStepsActivityAttributes.ContentState?
     private var lastUpdate = Date.distantPast
+    private let activityUpdates = WidgetReloadCoalescer(minimumInterval: 1.25)
     private var pendingTask: Task<Void, Never>?
     private init() {}
 
@@ -56,10 +57,8 @@ final class CapturedStepsLiveActivityController {
         )
         if let active = activity {
             guard state != lastState || now.timeIntervalSince(lastUpdate) >= 60 else { return }
-            lastState = state
-            lastUpdate = now
-            enqueue {
-                await active.update(ActivityContent(state: state, staleDate: observedAt.addingTimeInterval(120)))
+            activityUpdates.requestReload { [weak self] in
+                self?.publish(state, to: active)
             }
         } else if UIApplication.shared.applicationState == .active {
             do {
@@ -69,8 +68,7 @@ final class CapturedStepsLiveActivityController {
                     pushType: nil
                 )
                 activity = created
-                lastState = state
-                lastUpdate = now
+                saveState(state)
             } catch {
                 // User/iOS can decline a Live Activity. Home and widgets still work.
             }
@@ -84,19 +82,36 @@ final class CapturedStepsLiveActivityController {
         guard state.heartRate != heartRate || state.estimatedStrain != estimatedStrain else { return }
         state.heartRate = heartRate
         state.estimatedStrain = estimatedStrain
-        lastState = state
-        lastUpdate = Date()
+        publish(state, to: active)
+    }
+
+    private func publish(_ state: CapturedStepsActivityAttributes.ContentState,
+                         to active: Activity<CapturedStepsActivityAttributes>) {
+        saveState(state)
         enqueue {
             await active.update(ActivityContent(state: state,
                                staleDate: state.lastObservedAt.addingTimeInterval(120)))
         }
     }
 
+    private func saveState(_ state: CapturedStepsActivityAttributes.ContentState) {
+        lastState = state
+        lastUpdate = Date()
+        if let data = try? JSONEncoder().encode(state) {
+            UserDefaults(suiteName: StepWidgetSnapshot.appGroup)?
+                .set(data, forKey: StepWidgetSnapshot.capturedActivityStorageKey)
+        }
+    }
+
     func end() {
+        activityUpdates.cancel()
         activity = nil
         lastState = nil
+        UserDefaults(suiteName: StepWidgetSnapshot.appGroup)?
+            .removeObject(forKey: StepWidgetSnapshot.capturedActivityStorageKey)
+        let cards = Activity<CapturedStepsActivityAttributes>.activities
+        guard !cards.isEmpty else { return }
         enqueue {
-            let cards = Activity<CapturedStepsActivityAttributes>.activities
             for card in cards { await card.end(nil, dismissalPolicy: .immediate) }
         }
     }

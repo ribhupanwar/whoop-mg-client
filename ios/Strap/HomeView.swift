@@ -127,14 +127,14 @@ struct HomeView: View {
                         }
                     }
                 HistorySyncCard()
-                if showProvisionalSleepNotice { provisionalSleepNotice }
+                if showProvisionalSleepNotice {
+                    provisionalSleepNotice
+                } else if dayOffset == 0 && !demo &&
+                            (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
+                    sleepDetectedCard
+                }
                 monitorDuo
                 myDayOutlook
-if store.band.summary?.latestSleepOnsetPending != true,
-                   dayOffset == 0 && !showProvisionalSleepNotice &&
-                   (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
-                     sleepDetectedCard
-                 }
                 activitiesCard
                 if dayOffset == 0 { tonightCard }
                 journalCard
@@ -914,7 +914,9 @@ if store.band.summary?.latestSleepOnsetPending != true,
                              ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
                             .font(StrapTypography.body(12, weight: .bold))
                             .foregroundStyle(Color.appSleep)
-                        Text("Waiting for more band history to confirm this sleep session.")
+                        Text(store.band.summary?.latestSleepWakePending == false
+                             ? "Wake confirmed. Waiting for band history to verify when sleep started."
+                             : "Waiting for more band history to confirm this sleep session.")
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                     }
@@ -924,26 +926,8 @@ if store.band.summary?.latestSleepOnsetPending != true,
                 .accessibilityIdentifier("home.sleep.provisionalWake")
 
                 if let session = store.band.latestSleepSession, !session.isEdited {
-                    Button {
-                        endSleepSessionID = session.lifecycleID
-                        confirmHomeEndSleep = true
-                    } label: {
-                        Text("END SLEEP")
-                            .font(StrapTypography.body(11, weight: .bold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Color.appSleep, in: RoundedRectangle(cornerRadius: 10))
-                            .foregroundStyle(Color.black)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("home.sleep.pendingEndSleep")
-                    .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
-                        Button("Cancel", role: .cancel) {}
-                        Button("End Sleep", role: .destructive) {
-                            store.endSleepNow(expectedSessionID: endSleepSessionID)
-                        }
-                    } message: {
-                        Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
-                    }
+                    endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ? session.lifecycleID : nil,
+                                   identifier: "home.sleep.pendingEndSleep")
                     HStack(spacing: 10) {
                         Button {
                             continuingSleepSessionID = nil
@@ -1023,60 +1007,70 @@ if store.band.summary?.latestSleepOnsetPending != true,
                             .foregroundStyle(Color.appMuted)
                     }
                     .padding(.vertical, 4)
-                } else {
-                    let startUnix = store.sleepLifecycle.confirmedStartUnix ?? store.band.latestSleepSession?.startUnix ?? 0
+                }
+                if let startUnix = store.sleepLifecycle.confirmedStartUnix ?? store.band.latestSleepSession?.startUnix {
                     let elapsedSeconds = max(0, Int(Date().timeIntervalSince1970) - startUnix)
                     let hours = elapsedSeconds / 3600
                     let minutes = (elapsedSeconds % 3600) / 60
 
-                    HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Started \(Self.sleepClock(startUnix, includeDay: false))")
-                                .font(StrapTypography.body(12))
-                                .foregroundStyle(Color.appMuted)
-                            Text("\(hours)h \(minutes)m in bed")
-                                .font(StrapTypography.metric(20, weight: .bold))
-                                .foregroundStyle(Color.appFG)
-                        }
-                        Spacer()
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            endSleepSessionID = store.band.latestSleepSession?.lifecycleID
-                            confirmHomeEndSleep = endSleepSessionID != nil
-                        } label: {
-                            Text("END SLEEP")
-                                .font(StrapTypography.body(11, weight: .bold))
-                                .tracking(0.7)
-                                .frame(maxWidth: .infinity, minHeight: 38)
-                                .background(Color.appSleep, in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(Color.black)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("home.sleep.endSleep")
-                        .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
-                            Button("Cancel", role: .cancel) {}
-                            Button("End Sleep", role: .destructive) { store.endSleepNow(expectedSessionID: endSleepSessionID) }
-                        } message: {
-                            Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
-                        }
-
-                        Button {
-                            store.processSleepNow()
-                        } label: {
-                            Text("PROCESS SLEEP")
-                                .font(StrapTypography.body(11, weight: .bold))
-                                .tracking(0.7)
-                                .frame(maxWidth: .infinity, minHeight: 38)
-                                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 10))
-                                .foregroundStyle(Color.appFG)
-                        }
-                        .buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Started \(Self.sleepClock(startUnix, includeDay: false))")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                        Text("\(hours)h \(minutes)m in bed")
+                            .font(StrapTypography.metric(20, weight: .bold))
+                            .foregroundStyle(Color.appFG)
                     }
                 }
+
+                Button {
+                    store.processSleepNow()
+                } label: {
+                    Text("PROCESS SLEEP")
+                        .font(StrapTypography.body(11, weight: .bold))
+                        .tracking(0.7)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(Color.appFG)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.sleepLifecycle.phase == .processing || store.band.latestSleepSession == nil)
+
+                endSleepButton(sessionID: store.band.latestSleepSession?.lifecycleID,
+                               identifier: "home.sleep.endSleep")
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private func endSleepButton(sessionID: String?, identifier: String) -> some View {
+        Button {
+            guard let sessionID else { return }
+            endSleepSessionID = sessionID
+            confirmHomeEndSleep = true
+        } label: {
+            HStack(spacing: 7) {
+                Text("END SLEEP")
+                    .font(StrapTypography.body(11, weight: .bold))
+                    .tracking(0.7)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(sessionID == nil ? Color.appMuted : Color.appSleep)
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(sessionID == nil)
+        .accessibilityIdentifier(identifier)
+        .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
+            Button("Cancel", role: .cancel) {}
+            Button("End Sleep", role: .destructive) {
+                store.endSleepNow(expectedSessionID: endSleepSessionID)
+            }
+        } message: {
+            Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
         }
     }
 
