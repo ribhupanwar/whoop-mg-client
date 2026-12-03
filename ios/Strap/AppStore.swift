@@ -372,8 +372,6 @@ final class AppStore: ObservableObject {
         }
         band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
-        band.resumeHistoryProcessing()
-        band.recalculateRetainedMetrics()
     }
 
     /// Manually trigger immediate final processing for a detected sleep window.

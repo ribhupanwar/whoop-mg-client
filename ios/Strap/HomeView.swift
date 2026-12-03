@@ -914,7 +914,9 @@ struct HomeView: View {
                              ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
                             .font(StrapTypography.body(12, weight: .bold))
                             .foregroundStyle(Color.appSleep)
-                        Text("Waiting for more band history to confirm this sleep session.")
+                        Text(store.band.summary?.latestSleepWakePending == false
+                             ? "Wake confirmed. Waiting for band history to verify when sleep started."
+                             : "Waiting for more band history to confirm this sleep session.")
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                     }
