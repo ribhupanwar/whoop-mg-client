@@ -3,6 +3,14 @@ import XCTest
 
 final class ReconnectBackoffPolicyTests: XCTestCase {
 
+    func testFirstAuthenticatedDropAndFastFailurePolicy() {
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: false, attempt: 1), 0)
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: true, attempt: 1), 30)
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: false, attempt: 1), 1)
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: 599))
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: 600))
+    }
+
     func testDelaysFollowBoundedExponentialSchedule() {
         XCTAssertEqual(ReconnectBackoffPolicy.delays, [1, 2, 4, 8, 16, 30])
         XCTAssertEqual(ReconnectBackoffPolicy.maximumAttempts, 6)

@@ -10,7 +10,7 @@ struct PairDeviceView: View {
     @State private var pulseLed = false
     @State private var radarRotation = 0.0
     @State private var selectedBandId: String?
-    @State private var autoPairTriggered = false
+    @State private var hasAttemptedPair = false
 
     var body: some View {
         NavigationStack {
@@ -51,10 +51,12 @@ struct PairDeviceView: View {
     }
 
     private var isConnected: Bool {
-        store.band.isConnected && !isConnecting
+        hasAttemptedPair && store.band.hrBondConfirmed
+            && store.band.isConnected && store.band.preferredBandID == selectedBandId
     }
 
     private var isConnecting: Bool {
+        guard hasAttemptedPair else { return false }
         switch store.band.status {
         case .connecting, .authenticating:
             return true
@@ -72,13 +74,13 @@ struct PairDeviceView: View {
 
             // Primary Instruction
             VStack(spacing: 6) {
-                Text("Double-tap your WHOOP band to enter pairing mode.")
+                Text("Tap your WHOOP band until its side LED flashes blue.")
                     .font(StrapTypography.body(16, weight: .bold))
                     .foregroundStyle(Color.appFG)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("A pulsing blue LED confirms your band's firmware has entered pairing mode.")
+                Text("The blue light on the band indicates pairing mode. This illustration is a guide, not a live LED reading.")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                     .multilineTextAlignment(.center)
@@ -92,15 +94,15 @@ struct PairDeviceView: View {
                 stepRow(
                     number: "1",
                     title: "Take band off wrist",
-                    detail: "Wait ~10 seconds for the green optical sensors on the underside to turn off."
+                    detail: "Wait until the green optical sensors turn off (up to 15 seconds)."
                 )
 
                 Divider().background(Color.appLine)
 
                 stepRow(
                     number: "2",
-                    title: "Firmly double-tap top",
-                    detail: "Hold the sensor by its sides and firmly double-tap the top surface with two fingers."
+                    title: "Tap the top firmly",
+                    detail: "Hold the sensor by its sides and repeat firm taps until the blue light flashes."
                 )
 
                 Divider().background(Color.appLine)
@@ -108,12 +110,28 @@ struct PairDeviceView: View {
                 stepRow(
                     number: "3",
                     title: "Check for blue LED",
-                    detail: "The side LED will blink blue when hardware pairing mode is active. STRAP detects it automatically."
+                    detail: "When the side LED blinks blue, choose your own band from the nearby devices."
                 )
             }
 
+            if let message = store.band.lastMessage, !store.band.isFindingBands {
+                Text(message)
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .multilineTextAlignment(.center)
+            }
             // Discovered Devices or Radar Pulse
             devicesListOrRadar
+            Button {
+                hasAttemptedPair = false
+                selectedBandId = nil
+                store.band.startPairingScan()
+            } label: {
+                Text("Search Again")
+                    .font(StrapTypography.body(14, weight: .semibold))
+                    .foregroundStyle(Color.appAccent)
+            }
+            .disabled(store.band.isFindingBands)
         }
     }
 
@@ -217,7 +235,7 @@ struct PairDeviceView: View {
                         .foregroundStyle(Color.appAccent)
                         .padding(.top, 4)
 
-                    Text("Scanning for nearby WHOOP bands…")
+                    Text(store.band.isFindingBands ? "Scanning for nearby WHOOP bands…" : "No nearby bands found")
                         .font(StrapTypography.body(12, weight: .medium))
                         .foregroundStyle(Color.appMuted)
 
@@ -244,7 +262,7 @@ struct PairDeviceView: View {
                     } label: {
                         HStack {
                             Image(systemName: "checkmark.circle.fill")
-                            Text("Pair Verified \(single.name)")
+                            Text("Select \(single.name)")
                         }
                         .font(StrapTypography.body(13, weight: .bold))
                         .foregroundStyle(Color.white)
@@ -267,7 +285,7 @@ struct PairDeviceView: View {
                 .frame(width: 32)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(band.name)
+                Text(band.id == store.band.preferredBandID ? "\(band.name) · Saved" : band.name)
                     .font(StrapTypography.body(13, weight: .bold))
                     .foregroundStyle(Color.appFG)
 
@@ -318,6 +336,7 @@ struct PairDeviceView: View {
 
     private func pairWith(_ band: DiscoveredBand) {
         selectedBandId = band.id
+        hasAttemptedPair = true
         store.band.connect(to: band)
     }
 
@@ -384,7 +403,7 @@ struct PairDeviceView: View {
                     .font(StrapTypography.body(18, weight: .bold))
                     .foregroundStyle(Color.appFG)
 
-                Text("STRAP will automatically reconnect to this band whenever the app is opened.")
+                Text("STRAP will maintain and restore its connection when iOS and Bluetooth permit.")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                     .multilineTextAlignment(.center)

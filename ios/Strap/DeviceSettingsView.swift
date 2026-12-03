@@ -413,8 +413,8 @@ struct DeviceSettingsView: View {
             Button {
                 showPairingSheet = true
             } label: {
-                MoreSettingsDetailRow(title: "PAIR A DEVICE", icon: "link",
-                    subtitle: "Pair a band with STRAP. This replaces the existing STRAP pairing.",
+                MoreSettingsDetailRow(title: store.band.preferredBandID == nil ? "PAIR A DEVICE" : "SEARCH OTHER BAND", icon: "link",
+                    subtitle: "Find your own nearby WHOOP. The saved band changes only after successful pairing.",
                     accessory: .navigation)
             }
             .buttonStyle(MoreSettingsPressStyle())

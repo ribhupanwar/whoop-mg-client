@@ -22,6 +22,20 @@ public enum ReconnectBackoffPolicy {
         return delays[index]
     }
 
+    /// A working link that drops should immediately leave a pending OS request.
+    /// Fast failures need a cooldown to avoid repeated radio/bond attempts.
+    public static func reconnectDelay(wasAuthenticated: Bool, fastFailure: Bool,
+                                      attempt: Int) -> TimeInterval {
+        if wasAuthenticated { return 0 }
+        if fastFailure { return 30 }
+        return delay(forAttempt: attempt)
+    }
+
+    /// A paused handshake is eligible for one foreground recovery attempt per floor.
+    public static func permitsRecovery(secondsSincePause: TimeInterval) -> Bool {
+        secondsSincePause >= 600
+    }
+
     /// Returns the delay with up to ±10% jitter applied to prevent connection storming.
     public static func jitteredDelay(forAttempt attempt: Int, jitterFraction: Double = 0.10) -> TimeInterval {
         let base = delay(forAttempt: attempt)
