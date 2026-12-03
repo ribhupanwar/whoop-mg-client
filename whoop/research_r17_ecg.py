@@ -162,6 +162,36 @@ def parse_r17(inner: bytes, *, allow_stored: bool = False) -> R17Packet | None:
     )
 
 
+def r17_ecg_quality(packet: R17Packet) -> dict:
+    """Research-only ECG signal availability; never a clinical ECG/HRV verdict.
+
+    A CRC-valid packet can contain only a header and zero samples. Such packets
+    must not be treated as measured ECG or as zero-millisecond HRV. Native
+    variability has unknown units even when present.
+    """
+    if packet.sample_count == 0:
+        reason = "no_ecg_samples"
+    elif packet.status.is_invalid:
+        reason = "invalid_ecg_status"
+    elif packet.status.unreadable_raw:
+        reason = "unreadable_ecg_status"
+    elif not any(packet.samples):
+        reason = "flatline_ecg_samples"
+    else:
+        reason = "signal_present_unvalidated"
+    return {
+        "has_usable_waveform_candidate": reason == "signal_present_unvalidated",
+        "reason": reason,
+        "sample_count": packet.sample_count,
+        "quality_raw": packet.status.quality,
+        "progress": packet.status.progress,
+        "unreadable_reasons": packet.status.unreadable_reasons,
+        "native_variability_raw": packet.status.variability_raw,
+        "native_variability_unit_verified": False,
+        "hrv_rmssd_ms": None,
+    }
+
+
 def rms_successive_difference(samples: list[int] | tuple[int, ...]) -> float | None:
     """RMS of successive sample differences (the OpenStrap candidate basis).
 
