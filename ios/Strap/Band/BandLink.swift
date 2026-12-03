@@ -272,9 +272,19 @@ final class BandLink: NSObject, ObservableObject {
     private var metricsRefreshPending = false
     private var sleepCorrectionRevision = 0
     private var lastCheckpointCount = 0
+    private var durableChunkPrefix = 0
+    private var transferStartedAt: Date?
+    private var transferBytes = 0
+    @Published private(set) var historyTransferBytesPerSecond: Double = 0
+    @Published private(set) var historyDurableRecords = 0
     private var lastCheckpointAt = Date.distantPast
     private lazy var archiveWriter = HistoricalArchiveWriter(url: historicalArchiveURL)
     private var analysisCancellation: HistoryAnalysisCancellation?
+    private var recoveryCancellation: HistoryAnalysisCancellation?
+    private var historyForegroundActive = false
+    private var historyRecoveryPending = true
+    private var historyRecoveryRunning = false
+    private var historyNeedsHydration = false
     private let analysisQueue = DispatchQueue(label: "strap.history.analysis", qos: .userInitiated)
 
     var latestSleepSession: SleepSession? {
@@ -732,6 +742,34 @@ final class BandLink: NSObject, ObservableObject {
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
+        if !historyForegroundActive {
+            // Commit decoded records without hydrating the 72-hour analysis
+            // window while iOS has a background CPU budget.
+            historyNeedsHydration = true
+            archiveWriter.persistRecordsReportingProgress(incoming) { [weak self] result in
+                guard let self else { return }
+                self.pendingArchiveWrites -= 1
+                self.isSavingHistory = self.pendingArchiveWrites > 0
+                switch result {
+                case .success(let progress):
+                    self.hasUnsavedArchiveRecords = false
+                    self.ingestDurableStepSamples(incoming)
+                    if historyGeneration == self.historySyncGeneration { self.noteInsertedHistory(progress) }
+                    completion()
+                    if self.historyForegroundActive { self.recalculateRetainedMetrics() }
+                case .failure(let error):
+                    self.hasUnsavedArchiveRecords = true
+                    self.historySyncError = "History save failed; raw records retained: " + error.localizedDescription
+                    if retriesRemaining > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                            self?.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
+                                historyGeneration: historyGeneration, completion: completion)
+                        }
+                    }
+                }
+            }
+            return
+        }
         archiveWriter.mergeReportingProgress(incoming) { [weak self] result in
             guard let self else { return }
             self.pendingArchiveWrites -= 1
@@ -862,7 +900,8 @@ final class BandLink: NSObject, ObservableObject {
         } else {
             central = CBCentralManager(delegate: self, queue: nil)
         }
-        recoverSavedCaptures()
+        // A CoreBluetooth background restoration must not launch a full raw
+        // replay or allocate an entire recent history window.
         refreshRecordedTodaySteps()
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name("UIApplicationDidEnterBackgroundNotification"),
@@ -912,16 +951,54 @@ final class BandLink: NSObject, ObservableObject {
     /// Raw chunks are saved before the strap's trim ACK. Recover them after
     /// an app interruption or a decoder update, before relying on old summaries.
     private func recoverSavedCaptures() {
+        guard historyForegroundActive, historyRecoveryPending, !historyRecoveryRunning,
+              drainStartedAt == nil, !isAnalyzingHistory else { return }
+        historyRecoveryPending = false
+        historyRecoveryRunning = true
+        let cancellation = HistoryAnalysisCancellation()
+        recoveryCancellation = cancellation
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("captures", isDirectory: true)
-        analysisQueue.async { [weak self] in
-            let recovered = HistoricalCaptureRecovery.read(directory: directory)
+        let databaseURL = archiveWriter.databaseURL
+        analysisQueue.async(qos: .utility) { [weak self] in
+            let result = Result {
+                let database = try HistoryDatabase(url: databaseURL)
+                return try HistoricalCaptureRecovery.replayInto(
+                    directory: directory, database: database,
+                    shouldContinue: { !cancellation.isCancelled })
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.mergeHistoricalArchive(recovered) { [weak self] in
+                self.historyRecoveryRunning = false
+                self.recoveryCancellation = nil
+                self.historyNeedsHydration = true
+                switch result {
+                case .success(let complete):
+                    self.historyRecoveryPending = self.historyRecoveryPending || !complete
+                case .failure(let error):
+                    self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
+                    // Retry at the next foreground entry, not in a tight loop.
+                }
+                guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
+                if self.historyRecoveryPending, cancellation.isCancelled {
+                    self.recoverSavedCaptures()
+                    return
+                }
+                self.historyNeedsHydration = false
+                self.mergeHistoricalArchive([]) { [weak self] in
                     self?.recalculateRetainedMetrics()
                 }
             }
+        }
+    }
+
+    /// Called only by the active UI lifecycle, not BLE background restoration.
+    func historyForegroundDidBecomeActive() {
+        historyForegroundActive = true
+        historyRecoveryPending = true
+        if drainStartedAt == nil {
+            if historyRecoveryPending { recoverSavedCaptures() }
+            else if historyNeedsHydration || metricsRefreshPending { recalculateRetainedMetrics() }
         }
     }
 
@@ -975,6 +1052,23 @@ final class BandLink: NSObject, ObservableObject {
     var isDetectedActivityDeleted: (ActivitySession) -> Bool = { _ in false }
 
     func recalculateRetainedMetrics() {
+        guard historyForegroundActive else {
+            metricsRefreshPending = true
+            return
+        }
+        if historyRecoveryRunning {
+            metricsRefreshPending = true
+            return
+        }
+        if historyRecoveryPending, drainStartedAt == nil, !isAnalyzingHistory {
+            recoverSavedCaptures()
+            return
+        }
+        if historyNeedsHydration, drainStartedAt == nil, !isSavingHistory {
+            historyNeedsHydration = false
+            mergeHistoricalArchive([]) { [weak self] in self?.recalculateRetainedMetrics() }
+            return
+        }
         guard drainStartedAt == nil else {
             metricsRefreshPending = true
             BLEDiagnosticLog.shared.log("analysis deferred: active historical drain in progress")
@@ -1022,7 +1116,7 @@ final class BandLink: NSObject, ObservableObject {
             as? [String: [Int]] ?? [:]
         let cancellation = HistoryAnalysisCancellation()
         analysisCancellation = cancellation
-        analysisQueue.async { [weak self] in
+        analysisQueue.async(qos: .utility) { [weak self] in
             var submittedResult = false
             defer {
                 if cancellation.isCancelled && !submittedResult {
@@ -2411,6 +2505,15 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func handleApplicationDidEnterBackground() {
+        historyForegroundActive = false
+        if historyRecoveryRunning {
+            historyRecoveryPending = true
+            recoveryCancellation?.cancel()
+        }
+        if isAnalyzingHistory {
+            metricsRefreshPending = true
+            analysisCancellation?.cancel()
+        }
         if rawIMUCaptureActive {
             stopBoundedRawIMUCapture(reason: "app_backgrounded")
         }
@@ -2757,6 +2860,10 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         analysisCancellation?.cancel()
+        if historyRecoveryRunning {
+            historyRecoveryPending = true
+            recoveryCancellation?.cancel()
+        }
         hasIncompleteHistory = true
         UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
         historyCompletionReceived = false
@@ -3024,6 +3131,11 @@ final class BandLink: NSObject, ObservableObject {
         lastChunkCount = 0
         newestInsertedThisPass = nil
         lastCheckpointCount = 0
+        durableChunkPrefix = 0
+        transferBytes = 0
+        transferStartedAt = Date()
+        historyTransferBytesPerSecond = 0
+        historyDurableRecords = 0
         lastCheckpointAt = Date()
         drainFrames = 0
         drainAcks = 0
@@ -3062,9 +3174,17 @@ final class BandLink: NSObject, ObservableObject {
         let now = Date()
         let idle = now.timeIntervalSince(lastFrameAt ?? started)
         let elapsed = now.timeIntervalSince(started)
+        if captureWriter?.acceptsWrites != true, !historyPersistenceStalled {
+            historyPersistenceStalled = true
+            historySyncError = "Raw capture storage unavailable or overloaded. Unacknowledged history stays on the band for retry."
+        }
         drainStats = DrainStats(
             frames: drainFrames, samples: capturedSamples.count, acks: drainAcks
         )
+        historyDurableRecords = durableChunkPrefix
+        if let began = transferStartedAt {
+            historyTransferBytesPerSecond = Double(transferBytes) / max(1, now.timeIntervalSince(began))
+        }
         if let strapNewest = strapReportedNewestUnix {
             let frontier = newestInsertedThisPass ?? continuationFrontier ?? retainedHistoricalSamples.last?.unix
             let stuck = stuckDetector.observe(strapNewestTs: strapNewest, ourFrontierTs: frontier, now: now.timeIntervalSince1970)
@@ -3091,12 +3211,15 @@ final class BandLink: NSObject, ObservableObject {
         // A band can keep sending metadata without completing its offload.
         // Analyze durable checkpoints while it is still connected; reopening
         // the app must not be required to discover the night's saved records.
-        if capturedSamples.count > lastCheckpointCount,
+        // Do not enqueue a full 72-hour reload ahead of an ACK transaction.
+        // Normal sealed chunks are already durable. Only an unsealed tail
+        // needs a periodic checkpoint; explicit foreground requests may reload.
+        let checkpointPrefix = max(lastCheckpointCount, durableChunkPrefix)
+        if pendingHistoryFlushes == 0,
+           (capturedSamples.count > checkpointPrefix || (forceCheckpoint && capturedSamples.count > lastCheckpointCount)),
            (forceCheckpoint || now.timeIntervalSince(lastCheckpointAt) >= 60),
            !isAnalyzingHistory, !isSavingHistory {
-            // The archive writer already owns earlier checkpoints. Submit only
-            // new packets instead of copying/re-merging the entire drain again.
-            let incoming = Array(capturedSamples.dropFirst(lastCheckpointCount))
+            let incoming = Array(capturedSamples.dropFirst(checkpointPrefix))
             lastCheckpointCount = capturedSamples.count
             lastCheckpointAt = now
             mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration) {}
@@ -3123,12 +3246,17 @@ final class BandLink: NSObject, ObservableObject {
         drainTimer?.invalidate()
         drainTimer = nil
         drainStartedAt = nil
+        if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
         captureWriter?.close()
         captureWriter = nil
 
         // Ordering belongs to the archive worker. Release the completed drain
         // buffer instead of holding a second raw-history copy until the next sync.
         let samples = capturedSamples
+        // Commit only the tail not already confirmed durable by SQLite.
+        // On failure the prefix cannot advance across an uncommitted chunk.
+        let remaining = Array(samples.dropFirst(min(durableChunkPrefix, samples.count)))
+        historyDurableRecords = durableChunkPrefix
         capturedSamples = []
         drainStats = DrainStats(frames: drainFrames, samples: samples.count, acks: drainAcks)
         backgroundSyncCompletion?(restoreConnectedState)
@@ -3215,7 +3343,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
-        mergeHistoricalArchive(samples, historyGeneration: generation) { [weak self] in
+        mergeHistoricalArchive(remaining, historyGeneration: generation) { [weak self] in
             guard let self else { return }
             UserDefaults.standard.set(self.lastHistoryRecordCount, forKey: Keys.retainedHistoryCount)
             if completed, self.historySyncGeneration == generation { self.recordCompletedHistorySync() }
@@ -3262,8 +3390,10 @@ final class BandLink: NSObject, ObservableObject {
     private func persistHistoryChunk(token: [UInt8], writer: CaptureWriter) {
         BLEDiagnosticLog.shared.log("historyChunk start token=\(token.map { String(format: "%02x", $0) }.joined()) gen=\(linkGeneration)")
         guard !historyPersistenceStalled else { return }
-        let incoming = Array(capturedSamples.dropFirst(lastChunkCount))
-        lastChunkCount = capturedSamples.count
+        let chunkStart = lastChunkCount
+        let chunkEnd = capturedSamples.count
+        let incoming = Array(capturedSamples.dropFirst(chunkStart))
+        lastChunkCount = chunkEnd
         let checkpoint = token.map { String(format: "%02x", $0) }.joined()
         pendingHistoryFlushes += 1
         writer.flushToDisk { [weak self] saved in
@@ -3280,9 +3410,13 @@ final class BandLink: NSObject, ObservableObject {
                 switch result {
                 case .success(let progress):
                     self.noteInsertedHistory(progress)
+                    if !self.historyPersistenceStalled, self.durableChunkPrefix == chunkStart {
+                        self.durableChunkPrefix = chunkEnd
+                    }
                     // Saved and committed to SQLite; now safe for Home steps.
                     self.ingestDurableStepSamples(incoming)
-                    guard !self.historyPersistenceStalled else {
+                    guard !self.historyPersistenceStalled, writer.acceptsWrites else {
+                        self.historyPersistenceStalled = true
                         self.pendingHistoryFlushes -= 1
                         self.finishCompletedDrainIfReady()
                         return
@@ -3429,6 +3563,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func handleChunk(_ value: Data, uuid: CBUUID) {
         let charID = uuid.uuidString.lowercased()
+        if drainStartedAt != nil, uuid == BandUUID.data { transferBytes += value.count }
         var wroteChunk = false
         if let writer = captureWriter, writer.acceptsWrites {
             writer.chunk(value, uuid: charID)

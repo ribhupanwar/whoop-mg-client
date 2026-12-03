@@ -25,23 +25,137 @@ enum HistoricalCaptureRecovery {
         // V20 optical buffers are 2,128 bytes (4,256 hex chars); 8,192 allows all known Gen5 records safely.
         guard hex.count <= 8192, hex.count.isMultiple(of: 2) else { return nil }
         let chars = Array(hex.utf8)
+        guard chars.count.isMultiple(of: 2), chars.count <= 8192 else { return nil }
+        func nibble(_ value: UInt8) -> UInt8? {
+            switch value {
+            case 48...57: return value - 48
+            case 65...70: return value - 55
+            case 97...102: return value - 87
+            default: return nil
+            }
+        }
         var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
         for index in stride(from: 0, to: chars.count, by: 2) {
-            guard let value = UInt8(String(bytes: chars[index..<(index + 2)], encoding: .utf8) ?? "", radix: 16)
-            else { return nil }
-            bytes.append(value)
+            guard let high = nibble(chars[index]), let low = nibble(chars[index + 1]) else { return nil }
+            bytes.append(high << 4 | low)
         }
         return bytes
     }
 
     private static func samples(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [V18Sample] {
-        if let decoded = decodeLine(line) { return [decoded] }
-        guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
+        guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
+        if let frame = row["frame"] as? [String: Any], let hex = frame["inner"] as? String,
+           let bytes = decodeHex(hex), let decoded = V18Decoder.decode(bytes) { return [decoded] }
+        guard let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
               let uuid = row["uuid"] as? String else { return [] }
         let reassembler = reassemblers[uuid] ?? FrameReassembler()
         reassemblers[uuid] = reassembler
         return reassembler.feed(bytes).compactMap { V18Decoder.decode($0) }
+    }
+
+    /// The old replay returned only the latest 72 hours; enforce that same
+    /// result during ingestion, not after accumulating a week of unique rows.
+    /// A slack interval amortizes pruning. Out-of-order old records can never
+    /// become eligible again because the frontier only moves forward.
+    struct ReplayWindow {
+        let windowSeconds: Int
+        let pruneSlack: Int
+        private(set) var records: [Int: V18Sample] = [:]
+        private(set) var latest: Int?
+        init(windowSeconds: Int = 72 * 3600, pruneSlack: Int = 4096) {
+            self.windowSeconds = max(0, windowSeconds)
+            self.pruneSlack = max(1, pruneSlack)
+        }
+        mutating func insert(_ sample: V18Sample) {
+            let frontier = max(latest ?? sample.unix, sample.unix)
+            latest = frontier
+            guard sample.unix >= frontier - windowSeconds else { return }
+            if let old = records[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { return }
+            records[sample.unix] = sample
+            if records.count > windowSeconds + 1 + pruneSlack {
+                let cutoff = frontier - windowSeconds
+                records = records.filter { $0.key >= cutoff }
+            }
+        }
+        var result: [V18Sample] {
+            guard let latest else { return [] }
+            return records.values.filter { $0.unix >= latest - windowSeconds }.sorted { $0.unix < $1.unix }
+        }
+    }
+
+    /// Production recovery streams bounded batches into SQLite. A stable
+    /// file fingerprint is checkpointed only after all rows have committed.
+    /// Cancellation leaves prior commits intact and the file eligible for retry.
+    @discardableResult
+    static func replayInto(directory: URL, database: HistoryDatabase,
+                           now: Date = Date(), batchSize: Int = 1024,
+                           shouldContinue: () -> Bool = { true }) throws -> Bool {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: directory.path) else { return true }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
+        let files = try manager.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        let limit = min(4096, max(1, batchSize))
+        func signature(_ values: URLResourceValues) -> String? {
+            guard let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
+            return "\(size):\(modified.timeIntervalSince1970)"
+        }
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
+            guard shouldContinue() else { return false }
+            let values = try file.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true, let modified = values.contentModificationDate,
+                  modified >= now.addingTimeInterval(-7 * 86400), let fingerprint = signature(values) else { continue }
+            let key = "raw-replay-v1:" + file.lastPathComponent
+            if try database.metadata(key) == fingerprint { continue }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var pending = Data()
+            var reassemblers: [String: FrameReassembler] = [:]
+            var batch: [V18Sample] = []
+            batch.reserveCapacity(limit)
+            func accept(_ rows: [V18Sample]) throws {
+                for sample in rows {
+                    batch.append(sample)
+                    if batch.count >= limit {
+                        _ = try database.commit(batch)
+                        batch.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
+            while shouldContinue() {
+                let block = try autoreleasepool { () throws -> Data in
+                    try handle.read(upToCount: 64 * 1024) ?? Data()
+                }
+                if block.isEmpty { break }
+                try autoreleasepool {
+                    pending.append(block)
+                    var start = pending.startIndex
+                    for index in pending.indices where pending[index] == 0x0A {
+                        let line = Data(pending[start..<index])
+                        start = pending.index(after: index)
+                        try accept(samples(in: line, reassemblers: &reassemblers))
+                    }
+                    if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
+                    if pending.count > 1024 * 1024 { pending.removeAll(keepingCapacity: false) }
+                }
+            }
+            // Never mark a cancelled or changing file complete. Committed rows
+            // remain idempotent and raw data is never removed.
+            guard shouldContinue() else { return false }
+            try autoreleasepool {
+                try accept(samples(in: pending, reassemblers: &reassemblers))
+                if !batch.isEmpty { _ = try database.commit(batch) }
+            }
+            // Re-read attributes without the directory enumeration's cached values.
+            var fresh = file
+            fresh.removeAllCachedResourceValues()
+            let after = try fresh.resourceValues(forKeys: keys)
+            if signature(after) == fingerprint {
+                try database.markRawReplayComplete(key: key, fingerprint: fingerprint)
+            }
+        }
+        return true
     }
 
     static func read(directory: URL, now: Date = Date()) -> [V18Sample] {
@@ -49,7 +163,7 @@ enum HistoricalCaptureRecovery {
         let files = (try? manager.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         )) ?? []
-        var records: [Int: V18Sample] = [:]
+        var window = ReplayWindow()
         // Retention is 72 hours; inspect a week of captures to include long
         // interrupted syncs, while keeping startup work bounded to recent files.
         for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
@@ -61,25 +175,25 @@ enum HistoricalCaptureRecovery {
             var reassemblers: [String: FrameReassembler] = [:]
             while let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
                 pending.append(chunk)
-                while let newline = pending.firstIndex(of: 0x0A) {
-                    let line = Data(pending[..<newline])
-                    pending.removeSubrange(...newline)
+                // Scan each buffer once and compact only once, rather than
+                // shifting the unread suffix for every JSONL record.
+                var start = pending.startIndex
+                for index in pending.indices where pending[index] == 0x0A {
+                    let line = Data(pending[start..<index])
+                    start = pending.index(after: index)
                     for sample in samples(in: line, reassemblers: &reassemblers) {
-                        if let old = records[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
-                        records[sample.unix] = sample
+                        window.insert(sample)
                     }
                 }
+                if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
                 // A truncated/malformed giant row must not grow memory forever.
                 if pending.count > 1024 * 1024 { pending.removeAll() }
             }
             // A crash can truncate the final line; only complete frame rows survive.
             for sample in samples(in: pending, reassemblers: &reassemblers) {
-                if let old = records[sample.unix] {
-                    if HistoricalRecordSelection.prefers(sample, over: old) { records[sample.unix] = sample }
-                } else { records[sample.unix] = sample }
+                window.insert(sample)
             }
         }
-        guard let latest = records.keys.max() else { return [] }
-        return records.values.filter { $0.unix >= latest - 72 * 3600 }.sorted { $0.unix < $1.unix }
+        return window.result
     }
 }

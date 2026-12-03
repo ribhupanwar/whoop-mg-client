@@ -2,10 +2,10 @@ import XCTest
 @testable import Strap
 
 final class HistoricalCaptureRecoveryTests: XCTestCase {
-    private func row(hr: UInt8 = 67, rr: Int = 900, count: UInt8 = 1) throws -> Data {
+    private func row(hr: UInt8 = 67, rr: Int = 900, count: UInt8 = 1, unix: UInt32 = 100) throws -> Data {
         var bytes = [UInt8](repeating: 0, count: 112)
         bytes[0] = 0x2F; bytes[1] = 18
-        bytes[7] = 100
+        for i in 0..<4 { bytes[7+i] = UInt8(truncatingIfNeeded: unix >> (8*i)) }
         bytes[14] = hr; bytes[15] = count
         if count >= 1 {
             bytes[16] = UInt8(rr & 255); bytes[17] = UInt8(rr >> 8)
@@ -58,6 +58,43 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         let invalid = try XCTUnwrap(HistoricalCaptureRecovery.decodeLine(row(hr: 0, count: 2)))
         XCTAssertEqual(HistoricalCaptureRecovery.merged([valid, invalid])[100]?.heartRate, 67)
         XCTAssertEqual(HistoricalCaptureRecovery.merged([invalid, valid])[100]?.heartRate, 67)
+    }
+
+    func testBoundedReplayMatchesFullMergeWithOutOfOrderDuplicates() throws {
+        var window = HistoricalCaptureRecovery.ReplayWindow(windowSeconds: 60, pruneSlack: 8)
+        var full: [V18Sample] = []
+        for unix in Array(100...1000) + [999, 940, 100, 950, 1000] {
+            let sample = try XCTUnwrap(HistoricalCaptureRecovery.decodeLine(row(unix: UInt32(unix))))
+            full.append(sample)
+            window.insert(sample)
+            XCTAssertLessThanOrEqual(window.records.count, 69)
+        }
+        let expected = HistoricalCaptureRecovery.merged(full).values.filter { $0.unix >= 940 }.sorted { $0.unix < $1.unix }
+        XCTAssertEqual(window.result.map(\.unix), expected.map(\.unix))
+        XCTAssertEqual(window.result.map(\.heartRate), expected.map(\.heartRate))
+    }
+
+    func testStreamingRecoveryResumesAfterCancellationAndCheckpointsStableFile() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("stream.jsonl")
+        var data = Data()
+        for unix in 100..<600 {
+            data.append(try row(unix: UInt32(unix)))
+            data.append(0x0a)
+        }
+        try data.write(to: file)
+        let database = try HistoryDatabase(url: directory.appendingPathComponent("history.sqlite"))
+        var checks = 0
+        XCTAssertFalse(try HistoricalCaptureRecovery.replayInto(directory: directory, database: database,
+            batchSize: 16, shouldContinue: { checks += 1; return checks < 3 }))
+        XCTAssertNil(try database.metadata("raw-replay-v1:stream.jsonl"))
+        XCTAssertTrue(try HistoricalCaptureRecovery.replayInto(directory: directory, database: database, batchSize: 16))
+        XCTAssertEqual(try database.samples(from: 100, through: 599).count, 500)
+        XCTAssertNotNil(try database.metadata("raw-replay-v1:stream.jsonl"))
+        XCTAssertTrue(try HistoricalCaptureRecovery.replayInto(directory: directory, database: database, batchSize: 16))
+        XCTAssertEqual(try database.samples(from: 100, through: 599).count, 500)
     }
 
     func testMalformedRowsNeverInventSamples() {

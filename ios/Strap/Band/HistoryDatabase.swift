@@ -175,7 +175,7 @@ final class HistoryDatabase {
         defer { sqlite3_finalize(update) }
         var progress = CommitProgress()
         for row in rows {
-            let data = try encoder.encode(row)
+            let data = try autoreleasepool { try encoder.encode(row) }
             sqlite3_reset(tryInsert); sqlite3_clear_bindings(tryInsert)
             sqlite3_bind_int64(tryInsert, 1, Int64(row.unix))
             bind(data, to: tryInsert, column: 2)
@@ -318,9 +318,15 @@ final class HistoryDatabase {
             let status = sqlite3_step(s)
             if status == SQLITE_DONE { return rows }
             guard status == SQLITE_ROW else { throw failure() }
-            rows.append(try decoder.decode(V18Sample.self, from: blob(s, column: 0)))
+            let row = try autoreleasepool { try decoder.decode(V18Sample.self, from: blob(s, column: 0)) }
+            rows.append(row)
         }
     }
+    /// Called only after every batch of a stable raw capture has committed.
+    func markRawReplayComplete(key: String, fingerprint: String) throws {
+        try transaction { try setMetadata(key, value: fingerprint) }
+    }
+
     private func setMetadata(_ key: String, value: String) throws {
         let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         defer { sqlite3_finalize(s) }
