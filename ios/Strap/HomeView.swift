@@ -1047,12 +1047,17 @@ struct HomeView: View {
             endSleepSessionID = sessionID
             confirmHomeEndSleep = true
         } label: {
-            Text("END SLEEP")
-                .font(StrapTypography.body(11, weight: .bold))
-                .tracking(0.7)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Color.appSleep, in: RoundedRectangle(cornerRadius: 10))
-                .foregroundStyle(Color.black)
+            HStack(spacing: 7) {
+                Text("END SLEEP")
+                    .font(StrapTypography.body(11, weight: .bold))
+                    .tracking(0.7)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(sessionID == nil ? Color.appMuted : Color.appSleep)
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(sessionID == nil)
