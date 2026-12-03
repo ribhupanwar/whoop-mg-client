@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import Strap
 
@@ -6,9 +7,24 @@ final class ReconnectBackoffPolicyTests: XCTestCase {
     func testFirstAuthenticatedDropAndFastFailurePolicy() {
         XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: false, attempt: 1), 0)
         XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: true, attempt: 1), 30)
-        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: false, attempt: 1), 1)
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: false, attempt: 1), 0)
         XCTAssertFalse(ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: 599))
         XCTAssertTrue(ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: 600))
+    }
+
+    func testHealingProtectsOffBodyChargingAndBusyLink() {
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: true, explicitlyOffBody: false, charging: false, linkBusy: false))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: true, explicitlyOffBody: true, charging: false, linkBusy: false))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: true, explicitlyOffBody: false, charging: true, linkBusy: false))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: true, explicitlyOffBody: false, charging: false, linkBusy: true))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: false, explicitlyOffBody: false, charging: false, linkBusy: false))
+    }
+
+    func testSignalReadIsRateLimited() {
+        let now = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsSignalRead(now: now, lastRequest: nil))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsSignalRead(now: now, lastRequest: now.addingTimeInterval(-59)))
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsSignalRead(now: now, lastRequest: now.addingTimeInterval(-60)))
     }
 
     func testDelaysFollowBoundedExponentialSchedule() {

@@ -527,6 +527,24 @@ struct DeviceSettingsView: View {
                 }
 
                 HStack {
+                    Text(store.band.hrBondConfirmed ? "Handshake: confirmed" : "Handshake: pending")
+                    Spacer()
+                    Text(store.band.connectionRSSI.map { "\($0) dBm" } ?? "RSSI unavailable")
+                }
+                .font(StrapTypography.body(10))
+                .foregroundStyle(Color.appMuted)
+                if let packet = store.band.lastPacketReceivedAt {
+                    Text("Last BLE packet: \(packet.formatted(date: .omitted, time: .standard))")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let repair = store.band.lastConnectionRepair {
+                    Text(repair)
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
+
+                HStack {
                     Text("Type-40 Packets: \(store.band.type40HRPackets)")
                     Spacer()
                     Text("Standard HR: \(store.band.standardHRPackets)")

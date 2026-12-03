@@ -56,7 +56,8 @@ struct PairDeviceView: View {
     }
 
     private var isConnecting: Bool {
-        guard hasAttemptedPair else { return false }
+        guard hasAttemptedPair, store.band.pendingPairID == selectedBandId,
+              selectedBandId != nil else { return false }
         switch store.band.status {
         case .connecting, .authenticating:
             return true
