@@ -161,6 +161,37 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(Gen5V22Record.decode(bytes))
     }
 
+    func testV22FullWireEnvelope188BytesCRCAndOffsets() throws {
+        var inner = [UInt8](repeating: 0, count: 176)
+        inner[0] = 0x2F
+        inner[1] = 22
+        inner[13] = 9
+        inner[14] = 0
+        inner[133] = 2 // queued optical retained channel, inner = wire - 8
+        let wire = Gen5Frame.build(inner)
+        XCTAssertEqual(wire.count, 188)
+        XCTAssertEqual(Gen5Frame.declaredLength(wire), 180)
+        XCTAssertEqual(wire[21], inner[13])
+        XCTAssertEqual(wire[141], inner[133])
+        let parsed = try XCTUnwrap(Gen5Frame.parse(wire))
+        XCTAssertEqual(parsed, inner)
+        let record = try XCTUnwrap(Gen5V22Record.decode(parsed))
+        XCTAssertEqual(record.queuedOptical?.channel, 2)
+        XCTAssertEqual(record.queuedOptical?.sampleBits.count, 50)
+        XCTAssertTrue(record.queuedOptical?.isRetainedChannel == true)
+
+        var damagedHeader = wire
+        damagedHeader[6] ^= 0x01
+        XCTAssertNil(Gen5Frame.parse(damagedHeader))
+        var damagedPayload = wire
+        damagedPayload[21] ^= 0x01
+        XCTAssertNil(Gen5Frame.parse(damagedPayload))
+        var damagedCRC = wire
+        damagedCRC[wire.count - 1] ^= 0x01
+        XCTAssertNil(Gen5Frame.parse(damagedCRC))
+        XCTAssertNil(Gen5Frame.parse(Array(wire.dropLast())))
+    }
+
     func testGen5V26IncludesAccelDeltaG() {
         var bytes = [UInt8](repeating: 0, count: 76)
         bytes[0] = 0x2F
