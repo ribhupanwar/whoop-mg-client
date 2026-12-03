@@ -97,10 +97,14 @@ class HardwareEvent(IntEnum):
 # Never transmit these. FORGET_BONDS drops link; FORCE_TRIM deletes on-band records;
 # POWER_CYCLE_STRAP is an unverified cold power reset.
 DESTRUCTIVE_COMMANDS = frozenset({Command.FORGET_BONDS, Command.POWER_CYCLE_STRAP, Command.FORCE_TRIM})
+# 0x21 is documented as power-cycle in the WHOOP 5.80.2 inventory while
+# 0x20 is power-cycle in the current Python command map. Block BOTH until
+# firmware-specific wire evidence resolves the ambiguity. Never probe either.
+QUARANTINED_RAW_OPCODES = frozenset({0x20, 0x21})
 
 
 def build_command(opcode: int, body: bytes = b"", seq: int = 0) -> bytes:
-    if opcode in DESTRUCTIVE_COMMANDS:
+    if opcode in DESTRUCTIVE_COMMANDS or opcode in QUARANTINED_RAW_OPCODES:
         raise ValueError(f"refusing to build destructive command 0x{opcode:02X}")
     return bytes([PacketType.COMMAND, seq & 0xFF, opcode]) + body
 
