@@ -489,6 +489,15 @@ class IMUBuffer:
         return len(self.gyro_dps)
 
     @property
+    def gyro_warmup_sentinel_count(self) -> int:
+        """Diagnostic-only count of samples at the signed-int16 gyro rail."""
+        return sum(component == -2000.0 for sample in self.gyro_dps for component in sample)
+
+    @property
+    def gyro_has_warmup_sentinel_candidate(self) -> bool:
+        return self.gyro_warmup_sentinel_count > 0
+
+    @property
     def duration_s(self) -> float:
         return max(self.accel_count, self.gyro_count) / V21_SAMPLE_RATE_HZ
 
@@ -642,6 +651,29 @@ def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
         ))
     rate, = struct.unpack_from("<H", inner, 15)
     return V20OpticalBuffer(header, inner[13:], rate or None, blocks)
+
+
+def v20_group3_alignment_candidates(inner: bytes) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None:
+    """Diagnostic-only comparison of disputed Group 3 detector offsets.
+
+    Real capture replay (31 complete V20 frames) confirms that the existing
+    five-block parser starts Group 3 at 1305/1505. The 1304/1504
+    interpretation is shifted one byte and yields values divisible by 256.
+    Return both interpretations to preserve the forensic comparison.
+    Optical channel identity and ADC calibration remain unverified.
+    """
+    if len(inner) != V20_INNER_LEN or inner[0] != 0x2F or inner[1] != V20:
+        return None
+    return {
+        "existing_1305_1505": (
+            struct.unpack_from("<25I", inner, 1305),
+            struct.unpack_from("<25I", inner, 1505),
+        ),
+        "capture_candidate_1304_1504": (
+            struct.unpack_from("<25I", inner, 1304),
+            struct.unpack_from("<25I", inner, 1504),
+        ),
+    }
 
 
 @dataclass
