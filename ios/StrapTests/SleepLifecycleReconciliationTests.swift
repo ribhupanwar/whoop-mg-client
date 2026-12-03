@@ -190,6 +190,10 @@ final class HomeProvisionalSleepNoticeTests: XCTestCase {
         XCTAssertTrue(summary.latestSleepWakePending)
         summary.confirmedWakeSessionID = partial.lifecycleID
         XCTAssertFalse(summary.latestSleepWakePending)
+        XCTAssertTrue(summary.latestSleepOnsetPending)
+        XCTAssertTrue(summary.latestSleepPublicationPending)
+        summary.confirmedOnsetSessionID = partial.lifecycleID
+        XCTAssertFalse(summary.latestSleepPublicationPending)
         let extended = SleepPeriod(startUnix: start, endUnix: end + 3600,
                                    quietFraction: 1, meanHR: 55, wakeEvents: 0)
         summary.sleepSessions = [SleepSession.make(samples: [], period: extended)]

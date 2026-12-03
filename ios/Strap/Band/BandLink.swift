@@ -1226,7 +1226,7 @@ final class BandLink: NSObject, ObservableObject {
             submittedResult = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request else { return }
-                guard self.sleepCorrectionRevision == correctionRevision,
+                guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil else {
                     // Never publish/persist a calculation begun before a new edit.
                     self.isAnalyzingHistory = false
@@ -1423,13 +1423,23 @@ final class BandLink: NSObject, ObservableObject {
     /// A user's explicit END SLEEP confirms the wake for publication, not
     /// the sensor-derived sleep boundary. Re-analysis may refine the latter.
     func confirmManualSleepEnd(sessionID: String) {
-        guard latestSleepSession?.lifecycleID == sessionID else { return }
+        guard var fresh = summary, fresh.latestSleepSession?.lifecycleID == sessionID else { return }
         UserDefaults.standard.set(sessionID, forKey: "strap.manuallyEndedSleepSessionID")
-        if var fresh = summary {
+        if fresh.latestSleepWakePending {
+            // In-flight analysis may have captured the old wake state.
+            analysisCancellation?.cancel()
             fresh.confirmedWakeSessionID = sessionID
             summary = fresh
         }
         BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\(sessionID)")
+        // Score from retained history as soon as both boundaries can be used.
+        // An active transfer still checkpoints normally, and missing evidence
+        // can still trigger the existing history recovery path.
+        if drainStartedAt != nil || hasUnsavedArchiveRecords ||
+            retainedHistoricalSamples.isEmpty || fresh.latestSleepOnsetPending {
+            resumeHistoryProcessing()
+        }
+        recalculateRetainedMetrics()
     }
 
     func resumeHistoryProcessing() {
