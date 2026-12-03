@@ -179,6 +179,7 @@ final class BandLink: NSObject, ObservableObject {
     private var rawCaptureDeadline: DispatchWorkItem?
     private var rawPipelineSessionCounter = 1
     private var backgroundObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
     @Published private(set) var liveIMUTelemetry: NativeDeepTelemetry.Motion?
     @Published private(set) var liveIMURhythm = IMURhythmWindow()
     @Published private(set) var dedicatedIMURaw: DedicatedIMURawRecord?
@@ -910,6 +911,14 @@ final class BandLink: NSObject, ObservableObject {
         ) { [weak self] _ in
             self?.handleApplicationDidEnterBackground()
         }
+        // Diagnostic only: never evict uncommitted history or ACK on memory pressure.
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name("UIApplicationDidReceiveMemoryWarningNotification"),
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            BLEDiagnosticLog.shared.log("memoryWarning drainActive=\(self.drainStartedAt != nil) captured=\(self.capturedSamples.count) retained=\(self.retainedHistoricalSamples.count) pendingFlushes=\(self.pendingHistoryFlushes)")
+        }
         if restoreIdentifier != nil {
             backgroundSyncEnabled = true
             BackgroundSyncScheduler.shared.setSyncHandler { [weak self] completion in
@@ -930,6 +939,9 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
         }
@@ -4042,6 +4054,9 @@ final class BandLink: NSObject, ObservableObject {
 
     private func handleHardwareEventPacket(_ packet: BandHardwareEventPacket, innerType: UInt8) {
         BLEDiagnosticLog.shared.log("hwEvent id=0x\(String(format: "%04X", packet.rawEventID)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
+        if innerType == 0x30, let evidence = packet.staticBinaryLabel {
+            BLEDiagnosticLog.shared.log("static5810Label=\(evidence.text) offset=0x\(String(evidence.fileOffset, radix: 16)) wireVerified=false")
+        }
         switch packet.rawEventID {
         case UInt16(BandHardwareEvent.chargingOn.rawValue):
             applyChargingState(true, source: "hardware event 0x07")
