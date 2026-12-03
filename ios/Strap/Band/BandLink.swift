@@ -2931,6 +2931,10 @@ final class BandLink: NSObject, ObservableObject {
         let now = Date()
         let idle = now.timeIntervalSince(lastFrameAt ?? started)
         let elapsed = now.timeIntervalSince(started)
+        if captureWriter?.acceptsWrites != true, !historyPersistenceStalled {
+            historyPersistenceStalled = true
+            historySyncError = "Raw capture storage unavailable or overloaded. Unacknowledged history stays on the band for retry."
+        }
         drainStats = DrainStats(
             frames: drainFrames, samples: capturedSamples.count, acks: drainAcks
         )
@@ -2999,6 +3003,7 @@ final class BandLink: NSObject, ObservableObject {
         drainTimer?.invalidate()
         drainTimer = nil
         drainStartedAt = nil
+        if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
         captureWriter?.close()
         captureWriter = nil
 
@@ -3167,7 +3172,8 @@ final class BandLink: NSObject, ObservableObject {
                     }
                     // Saved and committed to SQLite; now safe for Home steps.
                     self.ingestDurableStepSamples(incoming)
-                    guard !self.historyPersistenceStalled else {
+                    guard !self.historyPersistenceStalled, writer.acceptsWrites else {
+                        self.historyPersistenceStalled = true
                         self.pendingHistoryFlushes -= 1
                         self.finishCompletedDrainIfReady()
                         return

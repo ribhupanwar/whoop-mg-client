@@ -98,6 +98,29 @@ final class CaptureWriterTests: XCTestCase {
         writer.close()
     }
 
+    func testOversizedQueuePayloadFailsClosedWithoutLosingAcceptedPrefix() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, queueBudgetBytes: 1024))
+        writer.chunk(Data([42]), uuid: "history")
+        writer.chunk(Data(repeating: 0, count: 2048), uuid: "history")
+        XCTAssertFalse(writer.acceptsWrites)
+        writer.chunk(Data([43]), uuid: "history")
+        writer.close()
+        let checkpoint = expectation(description: "Overload never authorizes trim")
+        writer.flushToDisk { success in
+            XCTAssertFalse(success)
+            do {
+                let lines = try Data(contentsOf: writer.url).split(separator: 0x0a)
+                XCTAssertEqual(lines.count, 1)
+                let row = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lines[0])) as? [String: Any])
+                XCTAssertEqual(row["chunk"] as? String, "2a")
+            } catch { XCTFail("Accepted prefix not preserved: \(error)") }
+            checkpoint.fulfill()
+        }
+        wait(for: [checkpoint], timeout: 10)
+    }
+
     func testCaptureContinuesAfterCheckpoint() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

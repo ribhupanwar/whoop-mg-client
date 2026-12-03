@@ -12,6 +12,11 @@ final class CaptureWriter {
     private let stateLock = NSLock()
     private var isClosed = false
     private var writeFailed = false
+    private var queueOverloaded = false
+    private var queuedBytes = 0
+    private var queuedRecords = 0
+    private let queueBudgetBytes: Int
+    private static let queueRecordLimit = 32_768
     private var buffer = Data()
     private static let bufferLimit = 256 * 1024
     private static let hexDigits = Array("0123456789abcdef".utf8)
@@ -21,10 +26,11 @@ final class CaptureWriter {
     var acceptsWrites: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return !isClosed && !writeFailed
+        return !isClosed && !writeFailed && !queueOverloaded
     }
 
-    init?(directory: URL? = nil, prefix: String = "capture") {
+    init?(directory: URL? = nil, prefix: String = "capture", queueBudgetBytes: Int = 16 * 1024 * 1024) {
+        self.queueBudgetBytes = max(1, queueBudgetBytes)
         let manager = FileManager.default
         guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first
         else { return nil }
@@ -46,14 +52,14 @@ final class CaptureWriter {
 
     func chunk(_ chunk: Data, uuid: String) {
         let time = elapsed
-        queue.async {
+        enqueue(cost: chunk.count + uuid.utf8.count + 256) {
             self.record(["t": time, "uuid": uuid, "chunk": Self.hex([UInt8](chunk))])
         }
     }
 
     func frame(_ inner: [UInt8], uuid: String) {
         let time = elapsed
-        queue.async {
+        enqueue(cost: inner.count + uuid.utf8.count + 256) {
             let frame: [String: Any] = [
                 "t": time,
                 "uuid": uuid,
@@ -70,7 +76,11 @@ final class CaptureWriter {
     /// Write an anonymized protocol/capture marker row (never identifying data).
     func marker(_ label: String, metadata: [String: Any] = [:]) {
         let time = elapsed
-        queue.async {
+        // Markers are rare; serialize metadata once to charge its actual size.
+        guard let encoded = try? JSONSerialization.data(withJSONObject: metadata) else {
+            stateLock.lock(); queueOverloaded = true; stateLock.unlock(); return
+        }
+        enqueue(cost: encoded.count + label.utf8.count + 256) {
             var payload: [String: Any] = ["t": time, "marker": label]
             for (k, v) in metadata where k != "t" && k != "marker" {
                 payload[k] = v
@@ -79,16 +89,48 @@ final class CaptureWriter {
         }
     }
 
+    /// Bound queued payload bytes and closure count. Fail closed for the rest
+    /// of this capture on overload: accepted writes still drain to disk, but
+    /// no later flush may authorize a trim ACK. The band retains unacked data.
+    private func enqueue(cost: Int, _ work: @escaping () -> Void) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isClosed, !writeFailed, !queueOverloaded else { return }
+        guard cost >= 0, cost <= queueBudgetBytes - queuedBytes,
+              queuedRecords < Self.queueRecordLimit else {
+            queueOverloaded = true
+            return
+        }
+        queuedBytes += cost
+        queuedRecords += 1
+        queue.async {
+            defer {
+                self.stateLock.lock()
+                self.queuedBytes -= cost
+                self.queuedRecords -= 1
+                self.stateLock.unlock()
+            }
+            work()
+        }
+    }
+
+    private var diskFailed: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return writeFailed
+    }
+
     /// Drain queued writes and sync the raw capture before acknowledging a
     /// HISTORY_END trim cursor. A failed sync must not release strap history.
     func flushToDisk(completion: @escaping (Bool) -> Void) {
+        stateLock.lock()
         queue.async {
             var saved = false
-            if !self.isClosed && !self.writeFailed {
+            if self.acceptsWrites {
                 do {
                     try self.writeBuffer()
                     try self.handle.synchronize()
-                    saved = true
+                    // A later overload may conservatively invalidate this flush.
+                    saved = self.acceptsWrites
                 } catch {
                     self.stateLock.lock()
                     self.writeFailed = true
@@ -98,14 +140,15 @@ final class CaptureWriter {
             let result = saved
             DispatchQueue.main.async { completion(result) }
         }
+        stateLock.unlock()
     }
 
     func close() {
         stateLock.lock()
+        guard !isClosed else { stateLock.unlock(); return }
         isClosed = true
-        stateLock.unlock()
         queue.async {
-            if !self.writeFailed {
+            if !self.diskFailed {
                 do {
                     try self.writeBuffer()
                     try self.handle.synchronize()
@@ -117,6 +160,7 @@ final class CaptureWriter {
             }
             try? self.handle.close()
         }
+        stateLock.unlock()
     }
 
     private var elapsed: Double {
@@ -126,7 +170,7 @@ final class CaptureWriter {
     private func record(_ object: [String: Any]) {
         // Only the serial writer touches encoding, the buffer or the file.
         // BLE callbacks enqueue raw values and return immediately.
-        guard !writeFailed else { return }
+        guard !diskFailed else { return }
         do {
             let data = try JSONSerialization.data(withJSONObject: object)
             buffer.append(data)

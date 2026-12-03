@@ -44,13 +44,44 @@ enum HistoricalCaptureRecovery {
     }
 
     private static func samples(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [V18Sample] {
-        if let decoded = decodeLine(line) { return [decoded] }
-        guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
+        guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
+        if let frame = row["frame"] as? [String: Any], let hex = frame["inner"] as? String,
+           let bytes = decodeHex(hex), let decoded = V18Decoder.decode(bytes) { return [decoded] }
+        guard let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
               let uuid = row["uuid"] as? String else { return [] }
         let reassembler = reassemblers[uuid] ?? FrameReassembler()
         reassemblers[uuid] = reassembler
         return reassembler.feed(bytes).compactMap { V18Decoder.decode($0) }
+    }
+
+    /// The old replay returned only the latest 72 hours; enforce that same
+    /// result during ingestion, not after accumulating a week of unique rows.
+    /// A slack interval amortizes pruning. Out-of-order old records can never
+    /// become eligible again because the frontier only moves forward.
+    struct ReplayWindow {
+        let windowSeconds: Int
+        let pruneSlack: Int
+        private(set) var records: [Int: V18Sample] = [:]
+        private(set) var latest: Int?
+        init(windowSeconds: Int = 72 * 3600, pruneSlack: Int = 4096) {
+            self.windowSeconds = max(0, windowSeconds)
+            self.pruneSlack = max(1, pruneSlack)
+        }
+        mutating func insert(_ sample: V18Sample) {
+            let frontier = max(latest ?? sample.unix, sample.unix)
+            latest = frontier
+            guard sample.unix >= frontier - windowSeconds else { return }
+            if let old = records[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { return }
+            records[sample.unix] = sample
+            if records.count > windowSeconds + 1 + pruneSlack {
+                let cutoff = frontier - windowSeconds
+                records = records.filter { $0.key >= cutoff }
+            }
+        }
+        var result: [V18Sample] {
+            guard let latest else { return [] }
+            return records.values.filter { $0.unix >= latest - windowSeconds }.sorted { $0.unix < $1.unix }
+        }
     }
 
     static func read(directory: URL, now: Date = Date()) -> [V18Sample] {
@@ -58,7 +89,7 @@ enum HistoricalCaptureRecovery {
         let files = (try? manager.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         )) ?? []
-        var records: [Int: V18Sample] = [:]
+        var window = ReplayWindow()
         // Retention is 72 hours; inspect a week of captures to include long
         // interrupted syncs, while keeping startup work bounded to recent files.
         for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
@@ -77,8 +108,7 @@ enum HistoricalCaptureRecovery {
                     let line = Data(pending[start..<index])
                     start = pending.index(after: index)
                     for sample in samples(in: line, reassemblers: &reassemblers) {
-                        if let old = records[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
-                        records[sample.unix] = sample
+                        window.insert(sample)
                     }
                 }
                 if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
@@ -87,12 +117,9 @@ enum HistoricalCaptureRecovery {
             }
             // A crash can truncate the final line; only complete frame rows survive.
             for sample in samples(in: pending, reassemblers: &reassemblers) {
-                if let old = records[sample.unix] {
-                    if HistoricalRecordSelection.prefers(sample, over: old) { records[sample.unix] = sample }
-                } else { records[sample.unix] = sample }
+                window.insert(sample)
             }
         }
-        guard let latest = records.keys.max() else { return [] }
-        return records.values.filter { $0.unix >= latest - 72 * 3600 }.sorted { $0.unix < $1.unix }
+        return window.result
     }
 }
