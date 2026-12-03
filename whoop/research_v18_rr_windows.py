@@ -6,12 +6,11 @@ candidate is returned. A window result is not WHOOP HRV parity.
 """
 from __future__ import annotations
 
-import math
-from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable
 
 from .records import V18Sample
+from .metrics import hrv
 
 WINDOW_SECONDS = 300
 MIN_SECONDS_COVERAGE = 240
@@ -65,7 +64,13 @@ def analyze_v18_rr_windows(samples: Iterable[V18Sample]) -> list[RRWindowDiagnos
             reason = "insufficient_rr_intervals"
         candidate = None
         if reason is None:
-            candidate = math.sqrt(sum((b-a)**2 for a,b in zip(rr,rr[1:]))/(len(rr)-1))
+            # Reuse the production NN filter and segment-aware HRV routine.
+            # It never joins successive differences across missing seconds or
+            # empty-RR records, unlike a flat concatenation of RR words.
+            result = hrv(ordered)
+            candidate = result.rmssd_ms
+            if candidate is None:
+                reason = "insufficient_contiguous_nn_pairs"
         results.append(RRWindowDiagnostic(
             window_start_unix=start, observed_seconds=len(ordered),
             rr_count=len(rr), bad_padding_seconds=bad_padding,
