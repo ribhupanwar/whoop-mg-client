@@ -35,6 +35,20 @@ class FiveMinuteRRWindowTests(unittest.TestCase):
         self.assertEqual(result.rejection_reason, "rr_padding_untrusted")
         self.assertIsNone(result.rmssd_candidate_ms)
 
+    def test_outlier_rr_is_filtered(self):
+        rows = [row(i, rr=(800, 810)) for i in range(300)]
+        rows[120] = row(120, rr=(200, 810))
+        result = analyze_v18_rr_windows(rows)[0]
+        self.assertIsNone(result.rejection_reason)
+        self.assertIsNotNone(result.rmssd_candidate_ms)
+        self.assertLess(result.rmssd_candidate_ms, 30)
+
+    def test_missing_second_does_not_create_false_successive_pair(self):
+        rows = [row(i, rr=(800, 800) if i < 150 else (1000, 1000)) for i in range(300) if i != 150]
+        result = analyze_v18_rr_windows(rows)[0]
+        self.assertIsNone(result.rejection_reason)
+        self.assertAlmostEqual(result.rmssd_candidate_ms, 0.0)
+
     def test_duplicate_second_not_double_counted(self):
         rows = [row(i) for i in range(300)]
         rows.append(row(100))
