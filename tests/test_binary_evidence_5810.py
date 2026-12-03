@@ -32,3 +32,18 @@ class StaticBinaryEvidenceTests(unittest.TestCase):
         self.assertEqual(event_label(106).label, "IMU Cal Data")
         self.assertEqual(command_label(106).label, "Set RT IMU")
         self.assertIsNone(decode_event(bytes([0x30, 0, 9, 1])).static_binary_label)
+
+    def test_bridge_distinguishes_pack_attachment_and_charging(self):
+        from whoop.windows_bridge import decode_hardware_event_inner
+        for eid, attached in ((21, True), (22, False)):
+            result = decode_hardware_event_inner(bytes([0x30, 0, eid, 0]))
+            self.assertEqual(result["pack_connected"], attached)
+            self.assertNotIn("charging", result)
+        for eid, charging in ((7, True), (8, False)):
+            result = decode_hardware_event_inner(bytes([0x30, 0, eid, 0]))
+            self.assertEqual(result["charging"], charging)
+        result = decode_hardware_event_inner(bytes([0x30, 0, 23, 0]))
+        self.assertEqual(result["name"], "EVENT_23")
+        self.assertEqual(result["static_binary_label"], "BLE Bonded")
+        self.assertFalse(result["static_binary_label_wire_verified"])
+        self.assertEqual(decode_hardware_event_inner(bytes([0x30, 0, 31, 0]))["name"], "BLE_BONDED")
