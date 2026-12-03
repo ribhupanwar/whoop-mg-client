@@ -52,10 +52,8 @@ struct BandHardwareEventPacket: Equatable {
     static func decode(_ inner: [UInt8]) -> BandHardwareEventPacket? {
         guard !inner.isEmpty else { return nil }
         if inner[0] == 0x30 {
-            guard inner.count >= 3 else { return nil }
-            let eventID: UInt16 = inner.count >= 4
-                ? (UInt16(inner[2]) | (UInt16(inner[3]) << 8))
-                : UInt16(inner[2])
+            guard inner.count >= 4 else { return nil }
+            let eventID = UInt16(inner[2]) | (UInt16(inner[3]) << 8)
             let opcode = inner[2]
             let resolvedEvent = UInt8(exactly: eventID).flatMap { BandHardwareEvent(rawValue: $0) }
             var ts: UInt32? = nil
@@ -69,7 +67,7 @@ struct BandHardwareEventPacket: Equatable {
                 ? (UInt16(inner[8]) | (UInt16(inner[9]) << 8))
                 : nil
             let payload: [UInt8]
-            if inner.count > 12 {
+            if inner.count >= 12 {
                 let declaredBodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
                 let bodyEnd = min(inner.count, 12 + declaredBodyLen)
                 payload = Array(inner[12..<bodyEnd])
