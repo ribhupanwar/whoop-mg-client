@@ -654,7 +654,8 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(pDoubleTap?.rawOpcode, 0x0E)
         XCTAssertEqual(pDoubleTap?.event, .doubleTap)
         XCTAssertEqual(pDoubleTap?.timestamp, 1780910464) // 0x6a268980 in little-endian
-        XCTAssertEqual(pDoubleTap?.payload, [0x3D, 0x2A, 0x00, 0x00])
+        XCTAssertEqual(pDoubleTap?.subsecQ15, 0x2A3D) // timestamp fractional field, not event body
+        XCTAssertEqual(pDoubleTap?.payload, []) // declared body length at inner[10..11] is zero
 
         // Synthetic WRIST_ON(9 / 0x09) inner payload: [0x30, 0x03, 0x09, 0x00, 0x80, 0x3b, 0xb1, 0x6a, 0x00, 0x00, 0x00, 0x00]
         let wristOnInner: [UInt8] = [0x30, 0x03, 0x09, 0x00, 0x80, 0x3B, 0xB1, 0x6A, 0x00, 0x00, 0x00, 0x00]
