@@ -2,10 +2,10 @@ import XCTest
 @testable import Strap
 
 final class WhoopDerivedStrainTests: XCTestCase {
-    private func sample(_ second: Int, hr: Int, wearing: Bool = true) -> V18Sample {
+    private func sample(_ second: Int, hr: Int, wearing: Bool = true, subsec: Int = 0) -> V18Sample {
         V18Sample(
             header: BandRecordHeader(version: 18, flags: wearing ? 0x80 : 0,
-                recordIndex: UInt32(second), unix: UInt32(second), subsecQ15: 0),
+                recordIndex: UInt32(second), unix: UInt32(second), subsecQ15: subsec),
             heartRate: wearing ? hr : 0, rrIntervalsMS: [], dynamicAccelG: 0.2,
             gravityXG: nil, gravityYG: nil, gravityZG: nil,
             stepCounter: nil, stepCadence: nil, activityClass: nil,
@@ -95,5 +95,29 @@ final class WhoopDerivedStrainTests: XCTestCase {
             currentRaw: baseRaw, hr: 150, deltaSeconds: 60.0, restingHR: resting, maxHR: maxHR
         )
         XCTAssertEqual(largeGap, capped3s, accuracy: 1e-12)
+    }
+
+    func testSubsecondCandidateTimingAndCap() throws {
+        let a = sample(100, hr: 150, subsec: 16384)
+        let b = sample(101, hr: 150, subsec: 8192)
+        let w = try XCTUnwrap(WhoopDerivedStrain.intensity(hr: 150, restingHR: 60, maxHR: 180))
+        let actual = try XCTUnwrap(WhoopDerivedStrain.rawSubsecondCandidate([b, a, a], restingHR: 60, maxHR: 180))
+        XCTAssertEqual(actual, w * 0.75 / 691200.0, accuracy: 1e-12)
+        let c = sample(101, hr: 150, subsec: 8193)
+        XCTAssertEqual(try XCTUnwrap(WhoopDerivedStrain.rawSubsecondCandidate([a, c], restingHR: 60, maxHR: 180)), actual, accuracy: 1e-12)
+        let far = sample(120, hr: 150)
+        XCTAssertEqual(try XCTUnwrap(WhoopDerivedStrain.rawSubsecondCandidate([a, far], restingHR: 60, maxHR: 180)), w * 3 / 691200.0, accuracy: 1e-12)
+    }
+
+    func testSubsecondCandidateConflictsBreakContinuity() throws {
+        let a = sample(100, hr: 150)
+        let b = sample(101, hr: 150)
+        let conflicting = sample(101, hr: 170)
+        let c = sample(102, hr: 150)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([a, b, conflicting, c], restingHR: 60, maxHR: 180), 0)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([c, conflicting, b, a], restingHR: 60, maxHR: 180), 0)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([a, sample(101, hr: 150, subsec: 32768), c], restingHR: 60, maxHR: 180), 0)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([a], restingHR: 60, maxHR: 180), 0)
+        XCTAssertNil(WhoopDerivedStrain.rawSubsecondCandidate([], restingHR: 60, maxHR: 180))
     }
 }
