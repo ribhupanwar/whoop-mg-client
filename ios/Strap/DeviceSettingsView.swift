@@ -174,7 +174,8 @@ struct DeviceSettingsView: View {
     }
 
     private var deviceName: String {
-        band.bandName ?? band.preferredBandName ?? band.modelNumber ?? "Your band"
+        if band.isConnected { return band.bandName ?? band.modelNumber ?? "Your band" }
+        return band.preferredBandName ?? "Your band"
     }
 
     private var connectionFailed: Bool {

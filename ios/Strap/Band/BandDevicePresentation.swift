@@ -27,10 +27,18 @@ enum BandConnectionPresentation: Equatable {
     init(status: BandStatus, bluetooth: BandBluetoothAvailability, setup: BandDeviceSetupPhase?,
          linkConnected: Bool, handshakeConfirmed: Bool, syncActive: Bool, hasSavedBand: Bool) {
         switch bluetooth {
-        case .poweredOff: self = .bluetoothOff; return
-        case .permissionDenied: self = .permissionDenied; return
-        case .unsupported: self = .unavailable; return
-        case .initializing: self = .bluetoothStarting; return
+        case .poweredOff:
+            self = .bluetoothOff
+            return
+        case .permissionDenied:
+            self = .permissionDenied
+            return
+        case .unsupported:
+            self = .unavailable
+            return
+        case .initializing:
+            self = .bluetoothStarting
+            return
         case .available: break
         }
         if case .failed(let message) = status {
@@ -121,7 +129,9 @@ struct BandBatteryPresentation: Equatable {
         observedAt = percent == nil ? nil : currentLinkObservedAt ?? cachedObservedAt
         currentUntil = percent != nil && connected
             ? currentLinkObservedAt?.addingTimeInterval(Self.currentInterval) : nil
-        isCurrent = currentUntil.map { now < $0 } ?? false
+        isCurrent = currentUntil.map { expires in
+            now >= expires.addingTimeInterval(-Self.currentInterval) && now < expires
+        } ?? false
     }
 
     var isLow: Bool { isCurrent && percent.map { $0 < Self.lowThreshold } == true }

@@ -88,7 +88,7 @@ struct PairDeviceView: View {
                     }
                 }
 
-                if let failure = band.pairingFailure {
+                if startedScan, let failure = band.pairingFailure {
                     Label(failure, systemImage: "exclamationmark.circle")
                         .foregroundStyle(Color.appHigh)
                         .fixedSize(horizontal: false, vertical: true)
@@ -164,6 +164,11 @@ struct PairDeviceView: View {
                     .font(.body)
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if band.isBonded && band.isConnected {
+                Label("Band reported a Bluetooth bond", systemImage: "lock.shield")
+                    .font(.footnote)
+                    .foregroundStyle(Color.appMuted)
             }
             if connection.inProgress && !reduceMotion {
                 ProgressView()

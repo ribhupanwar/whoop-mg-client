@@ -84,8 +84,6 @@ struct BandBatteryReading<Content: View>: View {
                 do {
                     try await Task.sleep(for: .seconds(max(0, expires.timeIntervalSinceNow)))
                     lastExpiry = Date()
-                } catch is CancellationError {
-                    return
                 } catch {
                     return
                 }
