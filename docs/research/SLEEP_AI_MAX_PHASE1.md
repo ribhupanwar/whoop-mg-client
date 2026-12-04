@@ -37,3 +37,31 @@ paired reference data. Add multi-night validation, independent PSG evaluation,
 calibration, stage uncertainty, a Swift/Core ML shadow path, opt-in rollback
 and on-device performance before production adoption. Synthetic tests check
 plumbing only. Do not change HRV/RHR/recovery or existing sleep detection.
+
+## V16 / HRV adaptive / drift research batch (2026-12-04)
+
+Opt-in SleepStager.stage(samples:period:decisionSink:shadowV16:true) runs the
+experimental two-minute up-state/motion gate (only observed HR epochs),
+attenuated quiet-wake evidence, and Hann-windowed RSA peakedness over 0.10–0.40 Hz
+with hard splitting at rejected beats. Existing default code path remains
+unchanged. Compare candidates with aligned labels before promoting any threshold;
+Hann changes peak concentration and cannot be assumed superior. Do not infer
+sleep stage from a single HRV feature. Multi-night priors and epoch RMSSD are
+not wired into scoring in this batch.
+
+AdaptiveHRVShadow is a conservative MAD-based candidate, not an exact
+Lipponen/Tarvainen or Systole implementation. Keeps continuity breaks, never
+repairs/synthesizes beats. Caller must provide deduplicated measured intervals;
+no production invocation. Diagnostic RR coverage retains same-second genuine
+beats, corrects the seeded beat's packet timestamp, and documents that the
+coverage ratio detects overcoverage, not beat identity. No guessed timestamp
+deduplication or production HRV change.
+
+PhysiologicalDriftShadow is a deterministic frozen-baseline CUSUM experiment
+with distinct nights, robust MAD scale and latched first alert. Not persisted,
+not connected to calibration or rollback, and never an illness diagnosis.
+Parameters are provisional. No actual personal-data evaluation yet.
+
+Six synthetic native tests added. Real hardware, Xcode CI, complete
+prospective manifests, persistent model artifacts, public dataset training,
+Core ML conversion/inference and clinical/WHOOP comparison remain pending.
