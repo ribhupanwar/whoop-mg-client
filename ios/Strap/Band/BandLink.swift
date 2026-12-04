@@ -153,6 +153,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var wristState: WristContactState = .unknown
     @Published private(set) var isWearing: Bool = false
     @Published private(set) var isCharging: Bool = false
+    // Connection-local pack attachment evidence, independent of charging current.
+    @Published private(set) var batteryPackAttached: Bool?
     @Published private(set) var isBonded: Bool = false
     @Published private(set) var lastDoubleTapAt: Date?
     @Published private(set) var lastWristStateChangeAt: Date?
@@ -179,6 +181,8 @@ final class BandLink: NSObject, ObservableObject {
     private var rawCaptureDeadline: DispatchWorkItem?
     private var rawPipelineSessionCounter = 1
     private var backgroundObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
+    private var thermalWarningObserver: NSObjectProtocol?
     @Published private(set) var liveIMUTelemetry: NativeDeepTelemetry.Motion?
     @Published private(set) var liveIMURhythm = IMURhythmWindow()
     @Published private(set) var dedicatedIMURaw: DedicatedIMURawRecord?
@@ -808,6 +812,7 @@ final class BandLink: NSObject, ObservableObject {
     }
     private var drainFrames = 0
     private var historicalRecordFrames = 0
+    private var lastBurstFrameCount = 0
     private var drainAcks = 0
     private var drainStartedAt: Date?
     private var historyCompletionReceived = false
@@ -910,6 +915,21 @@ final class BandLink: NSObject, ObservableObject {
         ) { [weak self] _ in
             self?.handleApplicationDidEnterBackground()
         }
+        // Diagnostic only: never evict uncommitted history or ACK on memory pressure.
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name("UIApplicationDidReceiveMemoryWarningNotification"),
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            BLEDiagnosticLog.shared.log("memoryWarning drainActive=\(self.drainStartedAt != nil) captured=\(self.capturedSamples.count) retained=\(self.retainedHistoricalSamples.count) pendingFlushes=\(self.pendingHistoryFlushes)")
+        }
+        thermalWarningObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            BLEDiagnosticLog.shared.log("thermalState=\(ProcessInfo.processInfo.thermalState.rawValue) drainActive=\(self.drainStartedAt != nil) pendingFlushes=\(self.pendingHistoryFlushes)")
+        }
         if restoreIdentifier != nil {
             backgroundSyncEnabled = true
             BackgroundSyncScheduler.shared.setSyncHandler { [weak self] completion in
@@ -930,6 +950,12 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     deinit {
+        if let thermalWarningObserver {
+            NotificationCenter.default.removeObserver(thermalWarningObserver)
+        }
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
         }
@@ -2613,6 +2639,7 @@ final class BandLink: NSObject, ObservableObject {
         isWearing = false
         explicitOffBody = false
         isCharging = false
+        batteryPackAttached = nil
         lastStatusPacket = nil
         lastStatusObservedAt = nil
         backgroundSyncCompletion?(false)
@@ -2889,6 +2916,7 @@ final class BandLink: NSObject, ObservableObject {
         status = .draining
         drainStartedAt = Date()
         historicalRecordFrames = 0
+        lastBurstFrameCount = 0
         lastFrameAt = Date()
         drainTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -3390,6 +3418,7 @@ final class BandLink: NSObject, ObservableObject {
     private func persistHistoryChunk(token: [UInt8], writer: CaptureWriter) {
         BLEDiagnosticLog.shared.log("historyChunk start token=\(token.map { String(format: "%02x", $0) }.joined()) gen=\(linkGeneration)")
         guard !historyPersistenceStalled else { return }
+        let generation = historySyncGeneration
         let chunkStart = lastChunkCount
         let chunkEnd = capturedSamples.count
         let incoming = Array(capturedSamples.dropFirst(chunkStart))
@@ -3397,7 +3426,7 @@ final class BandLink: NSObject, ObservableObject {
         let checkpoint = token.map { String(format: "%02x", $0) }.joined()
         pendingHistoryFlushes += 1
         writer.flushToDisk { [weak self] saved in
-            guard let self, self.captureWriter === writer, self.drainStartedAt != nil else { return }
+            guard let self, self.historySyncGeneration == generation, self.captureWriter === writer, self.drainStartedAt != nil else { return }
             guard saved else {
                 self.pendingHistoryFlushes -= 1
                 self.historyPersistenceStalled = true
@@ -3406,7 +3435,7 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             self.archiveWriter.persistChunkReportingProgress(incoming, token: checkpoint) { [weak self] result in
-                guard let self, self.captureWriter === writer, self.drainStartedAt != nil else { return }
+                guard let self, self.historySyncGeneration == generation, self.captureWriter === writer, self.drainStartedAt != nil else { return }
                 switch result {
                 case .success(let progress):
                     self.noteInsertedHistory(progress)
@@ -3422,7 +3451,7 @@ final class BandLink: NSObject, ObservableObject {
                         return
                     }
                     self.enqueue(BandCommand.historicalDataResult.rawValue, body: [0x01] + token) { [weak self] in
-                        guard let self, self.captureWriter === writer, self.drainStartedAt != nil else { return }
+                        guard let self, self.historySyncGeneration == generation, self.captureWriter === writer, self.drainStartedAt != nil else { return }
                         self.pendingHistoryFlushes -= 1
                         self.drainAcks += 1
                         self.lastFrameAt = Date()
@@ -3866,6 +3895,11 @@ final class BandLink: NSObject, ObservableObject {
                 // WHOOP 5: eight-byte end_data token at absolute frame[21:29].
                 // Keep the complete token: a truncated ACK can stall backfill.
                 let token = Array(inner[13..<21])
+                let expected = UInt32(inner[9]) | (UInt32(inner[10]) << 8) | (UInt32(inner[11]) << 16) | (UInt32(inner[12]) << 24)
+                let observed = historicalRecordFrames - lastBurstFrameCount
+                lastBurstFrameCount = historicalRecordFrames
+                // Diagnostic only: retransmissions and other packet routes are not yet reconciled.
+                BLEDiagnosticLog.shared.log("historyBurst declared=\(expected) observedType2F=\(observed) generation=\(historySyncGeneration)")
                 // NOOP's safe-trim invariant: never ACK a section until its
                 // raw frames are durably saved. Otherwise the strap may trim
                 // records that the app has not actually preserved.
@@ -3976,6 +4010,11 @@ final class BandLink: NSObject, ObservableObject {
         refreshNativeSensorSnapshot()
     }
 
+    func applyBatteryPackAttachment(_ attached: Bool) {
+        batteryPackAttached = attached
+        BLEDiagnosticLog.shared.log("batteryPackAttached=\(attached) charging=\(isCharging)")
+    }
+
     func applyChargingState(_ charging: Bool, source: String) {
         guard isCharging != charging else { return }
         isCharging = charging
@@ -4042,6 +4081,9 @@ final class BandLink: NSObject, ObservableObject {
 
     private func handleHardwareEventPacket(_ packet: BandHardwareEventPacket, innerType: UInt8) {
         BLEDiagnosticLog.shared.log("hwEvent id=0x\(String(format: "%04X", packet.rawEventID)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
+        if innerType == 0x30, let evidence = packet.staticBinaryLabel {
+            BLEDiagnosticLog.shared.log("static5810Label=\(evidence.text) offset=0x\(String(evidence.fileOffset, radix: 16)) wireVerified=false")
+        }
         switch packet.rawEventID {
         case UInt16(BandHardwareEvent.chargingOn.rawValue):
             applyChargingState(true, source: "hardware event 0x07")
@@ -4063,10 +4105,10 @@ final class BandLink: NSObject, ObservableObject {
             lastPairingModeEventAt = Date()
             BLEDiagnosticLog.shared.log("pairingMode event observed (0x12)")
         case UInt16(BandHardwareEvent.batteryPackConnected.rawValue):
-            applyChargingState(true, source: "hardware event 0x15")
+            applyBatteryPackAttachment(true)
             BLEDiagnosticLog.shared.log("batteryPack connected (hardware event 0x15)")
         case UInt16(BandHardwareEvent.batteryPackRemoved.rawValue):
-            applyChargingState(false, source: "hardware event 0x16")
+            applyBatteryPackAttachment(false)
             BLEDiagnosticLog.shared.log("batteryPack removed (hardware event 0x16)")
         case UInt16(BandHardwareEvent.bleBonded.rawValue):
             // A firmware bond event (0x1F) is not proof that CLIENT_HELLO was acknowledged.

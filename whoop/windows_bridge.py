@@ -152,10 +152,9 @@ EXTRA_EVENT_NAMES = {
     18: "PAIRING_MODE",
     21: "BATTERY_PACK_CONNECTED",
     22: "BATTERY_PACK_REMOVED",
-    23: "BLE_BONDED",
     24: "BLE_HR_PROFILE_ENABLE",
     29: "STRAP_CONDITION_REPORT",
-    31: "BLE_BONDED_ALT",
+    31: "BLE_BONDED",
     33: "BLE_REALTIME_HR_ON",
     34: "BLE_REALTIME_HR_OFF",
     63: "EXTENDED_BATTERY_INFO",
@@ -344,12 +343,18 @@ def decode_hardware_event_inner(inner: bytes) -> dict[str, Any] | None:
             name = f"EVENT_{eid}"
     strap_unix = struct.unpack_from("<I", inner, 4)[0] if len(inner) >= 8 else None
     out: dict[str, Any] = {"event_id": eid, "name": name, "strap_unix": strap_unix}
+    from .binary_evidence_5810 import event_label
+    evidence = event_label(eid)
+    if evidence is not None:
+        out["static_binary_label"] = evidence.label
+        out["static_binary_label_offset"] = evidence.file_offset
+        out["static_binary_label_wire_verified"] = False
     if eid in (7, 8):
         out["charging"] = eid == 7
     elif eid in (9, 10):
         out["wrist_on"] = eid == 9
     elif eid in (21, 22):
-        out["charging"] = eid == 21
+        out["pack_connected"] = eid == 21
     elif eid in (33, 34):
         out["realtime_hr_stream"] = eid == 33
     return out

@@ -21,6 +21,7 @@ from typing import Any
 
 from .constants import Command, CommandResult, PacketType
 from .data_range import DataRangeResponse, decode_data_range_response
+from .binary_evidence_5810 import BinaryLabel, event_label
 
 MIN_PLAUSIBLE_UNIX = 1_700_000_000
 MAX_PLAUSIBLE_UNIX = 4_102_444_800
@@ -209,6 +210,10 @@ class EventInfo:
     subsec_q15: int | None
     body: bytes
     decoded: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def static_binary_label(self) -> BinaryLabel | None:
+        return event_label(self.event_id)
 
 
 def decode_event(inner: bytes) -> EventInfo | None:

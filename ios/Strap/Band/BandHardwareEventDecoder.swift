@@ -19,6 +19,10 @@ struct BandHardwareEventPacket: Equatable {
 
     var isKnown: Bool { event != nil }
 
+    var staticBinaryLabel: Whoop5810BinaryEvidence.Label? {
+        Whoop5810BinaryEvidence.eventLabels[rawEventID]
+    }
+
     init(
         rawOpcode: UInt8,
         rawEventID: UInt16? = nil,
@@ -48,12 +52,10 @@ struct BandHardwareEventPacket: Equatable {
     static func decode(_ inner: [UInt8]) -> BandHardwareEventPacket? {
         guard !inner.isEmpty else { return nil }
         if inner[0] == 0x30 {
-            guard inner.count >= 3 else { return nil }
-            let eventID: UInt16 = inner.count >= 4
-                ? (UInt16(inner[2]) | (UInt16(inner[3]) << 8))
-                : UInt16(inner[2])
+            guard inner.count >= 4 else { return nil }
+            let eventID = UInt16(inner[2]) | (UInt16(inner[3]) << 8)
             let opcode = inner[2]
-            let resolvedEvent = BandHardwareEvent(rawValue: opcode)
+            let resolvedEvent = UInt8(exactly: eventID).flatMap { BandHardwareEvent(rawValue: $0) }
             var ts: UInt32? = nil
             if inner.count >= 8 {
                 ts = UInt32(inner[4])
@@ -65,7 +67,7 @@ struct BandHardwareEventPacket: Equatable {
                 ? (UInt16(inner[8]) | (UInt16(inner[9]) << 8))
                 : nil
             let payload: [UInt8]
-            if inner.count > 12 {
+            if inner.count >= 12 {
                 let declaredBodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
                 let bodyEnd = min(inner.count, 12 + declaredBodyLen)
                 payload = Array(inner[12..<bodyEnd])
@@ -296,4 +298,87 @@ struct RemainingNativeRoutes: Equatable {
         advertised08 = advertised08 || found08
         advertised09 = advertised09 || found09
     }
+}
+
+// Exact inline strings from the original encrypted WHOOP executable.
+// Static labels are not proof of Gen5 wire semantics or command arguments.
+enum Whoop5810BinaryEvidence {
+    struct Label: Equatable {
+        let text: String
+        let fileOffset: Int
+    }
+    static let sourceSHA256 = "f241025f5fef08612f1dc21a05c0b7d6ba1680f6f272bdcc592f2f07148886b8"
+    static let eventLabels: [UInt16: Label] = [
+        1: Label(text: "Error", fileOffset: 0xb55ff50),
+        2: Label(text: "Console Event", fileOffset: 0xb55ff68),
+        3: Label(text: "Battery Level", fileOffset: 0xb55ff80),
+        4: Label(text: "System Control", fileOffset: 0xb55ff98),
+        5: Label(text: "External 5V ON", fileOffset: 0xb55ffb0),
+        6: Label(text: "External 5V OFF", fileOffset: 0xb55ffc8),
+        7: Label(text: "Charging ON", fileOffset: 0xb55ffe0),
+        8: Label(text: "Charging OFF", fileOffset: 0xb55fff8),
+        9: Label(text: "Wrist ON", fileOffset: 0xb560010),
+        10: Label(text: "Wrist OFF", fileOffset: 0xb560028),
+        11: Label(text: "BLE CONNECTED", fileOffset: 0xb560040),
+        13: Label(text: "RTC LOST", fileOffset: 0xb560070),
+        15: Label(text: "Boot Event", fileOffset: 0xb5600a0),
+        16: Label(text: "Set RTC", fileOffset: 0xb5600b8),
+        18: Label(text: "Pairing Mode", fileOffset: 0xb5600e8),
+        23: Label(text: "BLE Bonded", fileOffset: 0xb560160),
+        26: Label(text: "Trim all data", fileOffset: 0xb5601a8),
+        30: Label(text: "Boot Report", fileOffset: 0xb560208),
+        35: Label(text: "IMU Reset", fileOffset: 0xb560280),
+        36: Label(text: "AFE Reset", fileOffset: 0xb560298),
+        39: Label(text: "Shipmode Boot", fileOffset: 0xb5602e0),
+        43: Label(text: "BLE Reset", fileOffset: 0xb560340),
+        44: Label(text: "BLE System ON", fileOffset: 0xb560358),
+        48: Label(text: "Reboot CMD", fileOffset: 0xb5603b8),
+        49: Label(text: "Power Cycle CMD", fileOffset: 0xb5603d0),
+        56: Label(text: "Strap Alarm Set", fileOffset: 0xb560478),
+        61: Label(text: "Version Info", fileOffset: 0xb5604f0),
+        101: Label(text: "Capsense Reset", fileOffset: 0xb560640),
+        103: Label(text: "Wrist On Event", fileOffset: 0xb560670),
+        104: Label(text: "Wrist Off Event", fileOffset: 0xb560688),
+        105: Label(text: "Max Capacity", fileOffset: 0xb5606a0),
+        106: Label(text: "IMU Cal Data", fileOffset: 0xb5606b8),
+        109: Label(text: "BPK Info", fileOffset: 0xb560700),
+        113: Label(text: "ECG Enabled", fileOffset: 0xb560760),
+        114: Label(text: "ECG Disabled", fileOffset: 0xb560778),
+        115: Label(text: "Gyro Enabled", fileOffset: 0xb560790),
+        116: Label(text: "Gyro Disabled", fileOffset: 0xb5607a8),
+        117: Label(text: "Charging Mode", fileOffset: 0xb5607c0),
+    ]
+    static let commandLabels: [UInt16: Label] = [
+        1: Label(text: "Link Valid", fileOffset: 0xb560858),
+        10: Label(text: "Set Clock", fileOffset: 0xb5608e8),
+        11: Label(text: "Get Clock", fileOffset: 0xb560900),
+        25: Label(text: "Force Trim", fileOffset: 0xb560990),
+        29: Label(text: "Reboot Strap", fileOffset: 0xb5609a8),
+        34: Label(text: "Get Data Range", fileOffset: 0xb5609d8),
+        35: Label(text: "Hello Packet", fileOffset: 0xb5609f0),
+        36: Label(text: "Start FW Load", fileOffset: 0xb560a08),
+        37: Label(text: "Load FW Data", fileOffset: 0xb560a20),
+        63: Label(text: "Set RT Raw", fileOffset: 0xb560a80),
+        66: Label(text: "Set Alarm Time", fileOffset: 0xb560a98),
+        67: Label(text: "Get Alarm Time", fileOffset: 0xb560ab0),
+        68: Label(text: "Run Alarm", fileOffset: 0xb560ac8),
+        69: Label(text: "Disable Alarm", fileOffset: 0xb560ae0),
+        83: Label(text: "Verify FW Image", fileOffset: 0xb560af8),
+        96: Label(text: "Enter HF Hist", fileOffset: 0xb560b10),
+        97: Label(text: "Exit HF Hist", fileOffset: 0xb560b28),
+        102: Label(text: "Enable BLE UART", fileOffset: 0xb560b40),
+        106: Label(text: "Set RT IMU", fileOffset: 0xb560b70),
+        109: Label(text: "ECG Control", fileOffset: 0xb560b88),
+        116: Label(text: "Next DevConfig", fileOffset: 0xb560bd0),
+        117: Label(text: "Start FF Xchg", fileOffset: 0xb560be8),
+        120: Label(text: "FF Value Set", fileOffset: 0xb560c30),
+        126: Label(text: "RT ECG Raw", fileOffset: 0xb560c78),
+        142: Label(text: "Start FW Update", fileOffset: 0xb560c90),
+        143: Label(text: "Load Firmware", fileOffset: 0xb560ca8),
+        145: Label(text: "Get Hello", fileOffset: 0xb560cd8),
+        146: Label(text: "Set Clock", fileOffset: 0xb560cf0),
+        147: Label(text: "Get Clock", fileOffset: 0xb560d08),
+        150: Label(text: "Toggle Gyro", fileOffset: 0xb560d50),
+        159: Label(text: "Lock Strap", fileOffset: 0xb560de0),
+    ]
 }

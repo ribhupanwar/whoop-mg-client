@@ -48,6 +48,23 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertTrue(exchange.isConfirmed)
     }
 
+    func testStaticBinaryLabelsRemainSeparateFromHardwareState() {
+        XCTAssertEqual(Whoop5810BinaryEvidence.eventLabels.count, 38)
+        XCTAssertEqual(Whoop5810BinaryEvidence.commandLabels.count, 31)
+        let packet = BandHardwareEventPacket.decode([0x30, 0, 103, 0])
+        XCTAssertEqual(packet?.staticBinaryLabel?.text, "Wrist On Event")
+        XCTAssertEqual(packet?.staticBinaryLabel?.fileOffset, 0xB560670)
+        XCTAssertNil(packet?.event)
+        XCTAssertEqual(packet?.isKnown, false)
+        let highID = BandHardwareEventPacket.decode([0x30, 0, 9, 1])
+        XCTAssertEqual(highID?.rawEventID, 265)
+        XCTAssertNil(highID?.event)
+        XCTAssertNil(highID?.staticBinaryLabel)
+        XCTAssertEqual(BandHardwareEventPacket.decode([0x30, 0, 9, 0])?.event, .wristOn)
+        XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0, 23, 0])?.event)
+        XCTAssertEqual(BandHardwareEventPacket.decode([0x30, 0, 31, 0])?.event, .bleBonded)
+    }
+
     // MARK: - State Machine Lifecycle Tests
 
     func testLifecycleStatesForwardAndReverse() {
@@ -637,10 +654,11 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(pDoubleTap?.rawOpcode, 0x0E)
         XCTAssertEqual(pDoubleTap?.event, .doubleTap)
         XCTAssertEqual(pDoubleTap?.timestamp, 1780910464) // 0x6a268980 in little-endian
-        XCTAssertEqual(pDoubleTap?.payload, [0x3D, 0x2A, 0x00, 0x00])
+        XCTAssertEqual(pDoubleTap?.subsecQ15, 0x2A3D) // timestamp fractional field, not event body
+        XCTAssertEqual(pDoubleTap?.payload, []) // declared body length at inner[10..11] is zero
 
-        // Synthetic WRIST_ON(9 / 0x09) inner payload: [0x30, 0x03, 0x09, 0x01, 0x80, 0x3b, 0xb1, 0x6a, 0x00, 0x00, 0x00, 0x00]
-        let wristOnInner: [UInt8] = [0x30, 0x03, 0x09, 0x01, 0x80, 0x3B, 0xB1, 0x6A, 0x00, 0x00, 0x00, 0x00]
+        // Synthetic WRIST_ON(9 / 0x09) inner payload: [0x30, 0x03, 0x09, 0x00, 0x80, 0x3b, 0xb1, 0x6a, 0x00, 0x00, 0x00, 0x00]
+        let wristOnInner: [UInt8] = [0x30, 0x03, 0x09, 0x00, 0x80, 0x3B, 0xB1, 0x6A, 0x00, 0x00, 0x00, 0x00]
         let pWristOn = BandHardwareEventPacket.decode(wristOnInner)
         XCTAssertNotNil(pWristOn)
         XCTAssertEqual(pWristOn?.rawOpcode, 0x09)
@@ -648,7 +666,7 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(pWristOn?.timestamp, 1790000000)
 
         // Synthetic WRIST_OFF(10 / 0x0A) inner payload
-        let wristOffInner: [UInt8] = [0x30, 0x03, 0x0A, 0x01, 0x8A, 0x3B, 0xB1, 0x6A]
+        let wristOffInner: [UInt8] = [0x30, 0x03, 0x0A, 0x00, 0x8A, 0x3B, 0xB1, 0x6A]
         let pWristOff = BandHardwareEventPacket.decode(wristOffInner)
         XCTAssertNotNil(pWristOff)
         XCTAssertEqual(pWristOff?.rawOpcode, 0x0A)
@@ -656,7 +674,7 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertEqual(pWristOff?.timestamp, 1790000010)
 
         // Synthetic BATTERY_PACK_CONNECTED(21 / 0x15)
-        let chargerOnInner: [UInt8] = [0x30, 0x03, 0x15, 0x01]
+        let chargerOnInner: [UInt8] = [0x30, 0x03, 0x15, 0x00]
         let pChargerOn = BandHardwareEventPacket.decode(chargerOnInner)
         XCTAssertNotNil(pChargerOn)
         XCTAssertEqual(pChargerOn?.rawOpcode, 0x15)
@@ -664,7 +682,7 @@ final class BandConnectionStateMachineTests: XCTestCase {
         XCTAssertNil(pChargerOn?.timestamp) // No 4-byte timestamp in 4-byte inner
 
         // Synthetic BATTERY_PACK_REMOVED(22 / 0x16)
-        let chargerOffInner: [UInt8] = [0x30, 0x03, 0x16, 0x01]
+        let chargerOffInner: [UInt8] = [0x30, 0x03, 0x16, 0x00]
         let pChargerOff = BandHardwareEventPacket.decode(chargerOffInner)
         XCTAssertNotNil(pChargerOff)
         XCTAssertEqual(pChargerOff?.rawOpcode, 0x16)
@@ -684,6 +702,8 @@ final class BandConnectionStateMachineTests: XCTestCase {
 
         // Malformed / empty packet
         XCTAssertNil(BandHardwareEventPacket.decode([]))
+        XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0x01, 0x09]))
+        XCTAssertEqual(BandHardwareEventPacket.decode([0x30, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0])?.payload, [])
         XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0x01])) // Too short for type 0x30
     }
 

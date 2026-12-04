@@ -52,6 +52,21 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertFalse(link.isCharging)
     }
 
+    func testBatteryPackAttachmentDoesNotImplyCharging() {
+        let link = BandLink(restoreIdentifier: nil)
+        XCTAssertNil(link.batteryPackAttached)
+        link.applyBatteryPackAttachment(true)
+        XCTAssertEqual(link.batteryPackAttached, true)
+        XCTAssertFalse(link.isCharging)
+        link.applyChargingState(true, source: "explicit charging")
+        XCTAssertTrue(link.isCharging)
+        link.applyBatteryPackAttachment(false)
+        XCTAssertEqual(link.batteryPackAttached, false)
+        XCTAssertTrue(link.isCharging)
+        link.applyChargingState(false, source: "explicit charging off")
+        XCTAssertFalse(link.isCharging)
+    }
+
     // MARK: - Fixture 2: Brief HR signal loss while wearing (uncertain debounce)
 
     func testBriefHRSignalLossWhileWearingEntersUncertainState() {
@@ -73,7 +88,7 @@ final class SensorReliabilityTests: XCTestCase {
 
     func testBatteryPackConnectionAndRemoval() {
         // Format-1 battery pack connected (0x15)
-        let chargerOnInner: [UInt8] = [0x30, 0x03, 0x15, 0x01, 0x80, 0x3B, 0xB1, 0x6A]
+        let chargerOnInner: [UInt8] = [0x30, 0x03, 0x15, 0x00, 0x80, 0x3B, 0xB1, 0x6A]
         let pOn = BandHardwareEventPacket.decode(chargerOnInner)
         XCTAssertNotNil(pOn)
         XCTAssertEqual(pOn?.rawOpcode, 0x15)
@@ -81,7 +96,7 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertTrue(pOn?.isKnown ?? false)
 
         // Format-1 battery pack removed (0x16)
-        let chargerOffInner: [UInt8] = [0x30, 0x03, 0x16, 0x01, 0x80, 0x3B, 0xB1, 0x6A]
+        let chargerOffInner: [UInt8] = [0x30, 0x03, 0x16, 0x00, 0x80, 0x3B, 0xB1, 0x6A]
         let pOff = BandHardwareEventPacket.decode(chargerOffInner)
         XCTAssertNotNil(pOff)
         XCTAssertEqual(pOff?.rawOpcode, 0x16)
