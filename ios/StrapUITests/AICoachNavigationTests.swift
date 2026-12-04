@@ -11,7 +11,7 @@ final class AICoachNavigationTests: XCTestCase {
         XCTAssertTrue(open.waitForExistence(timeout: 15))
         open.tap()
 
-        let question = app.descendants(matching: .any)["coach.question"].firstMatch
+        let question = app.textFields["coach.question"]
         XCTAssertTrue(question.waitForExistence(timeout: 5))
         question.tap()
         question.typeText("What is VO2 max?")
@@ -23,14 +23,19 @@ final class AICoachNavigationTests: XCTestCase {
         // simulators these can stall accessibility snapshots and may scroll
         // the answer offscreen. CoachKnowledge publishes the VO2 explanation
         // synchronously when Send is tapped.
-        let answer = app.staticTexts.matching(identifier: "coach.answer").firstMatch
+        // Scope the query to the transcript and match the answer content in
+        // one assertion rather than performing another full snapshot for label.
+        let transcript = app.scrollViews["coach.transcript"]
+        let answer = transcript.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label CONTAINS %@", "coach.answer", "mL/kg/min"
+        )).firstMatch
         XCTAssertTrue(answer.waitForExistence(timeout: 20), "Offline educational answer did not appear")
-        XCTAssertTrue(answer.label.contains("mL/kg/min"))
         let settings = app.buttons["coach.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         settings.tap()
         XCTAssertTrue(app.navigationBars["Coach AI"].waitForExistence(timeout: 5))
-        let model = app.descendants(matching: .any)["coach.model"].firstMatch
-        XCTAssertTrue(model.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["AI model"].firstMatch.waitForExistence(timeout: 10))
+        let model = app.buttons["coach.model"].firstMatch
+        XCTAssertTrue(model.waitForExistence(timeout: 10))
     }
 }
