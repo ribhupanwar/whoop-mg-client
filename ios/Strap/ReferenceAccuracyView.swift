@@ -70,6 +70,10 @@ struct ReferenceAccuracyView: View {
                     LabeledContent("Later test signed bias (raw → shadow)",
                                    value: String(format: "%+.2f → %+.2f %@", base.bias, candidate.bias, metric.unit))
                 }
+                NavigationLink("Optional AI research review") {
+                    HybridAISettingsView(snapshot: .init(),
+                        physiologicalSummary: .init(metric: metric, result: shadow))
+                }
                 Text("Retrospective chronological experiment only. At least 14 training, 14 validation and 14 later test nights. Offset fitted only on training. WHOOP estimates are not clinical truth. Reopening the same data is not new independent validation. No automatic score correction or model promotion.")
                     .font(.footnote)
             }
