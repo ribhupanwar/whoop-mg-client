@@ -93,6 +93,24 @@ enum WhoopDerivedStrain {
         return output
     }
 
+    /// Score only finalized, smoothed, observed intervals; no extrapolated
+    /// terminal duration or cross-gap integration. No daily reset change.
+    static func smoothedRawCandidate(timestamps: [Double], heartRates: [Double],
+                                      restingHR: Double, maxHR: Double,
+                                      progressive: Bool = false) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite, restingHR > 0, maxHR > restingHR,
+              let smooth = smoothedHeartRatesCandidate(timestamps: timestamps,
+                  heartRates: heartRates, progressive: progressive),
+              !smooth.isEmpty else { return nil }
+        var raw = 0.0
+        for i in smooth.indices {
+            let dt = timestamps[i + 1] - timestamps[i]
+            guard dt < 30, let weight = intensity(hr: smooth[i], restingHR: restingHR, maxHR: maxHR) else { continue }
+            raw += weight * (floor(min(3, dt) * 1000) / 1000) / 691200
+        }
+        return raw
+    }
+
     /// Midpoint classification (not linear interpolation). Boundary tie
     /// behavior follows the closest table entry, with ties selecting lower.
     static func display(raw: Double) -> Double? {
