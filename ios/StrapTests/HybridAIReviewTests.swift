@@ -65,7 +65,8 @@ extension HybridAIReviewTests {
             custom: "", key: "dummy", purpose: .physiologicalReview, summary: nil)
         XCTAssertEqual(request.url?.host, "openrouter.ai")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer dummy")
-        XCTAssertTrue(String(decoding: request.httpBody!, as: UTF8.self).contains("openrouter/free"))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(payload["model"] as? String, "openrouter/free")
         XCTAssertThrowsError(try HybridAIReview.endpoint(for: .openRouterFree, model: "openai/gpt-4.1", custom: ""))
     }
 
