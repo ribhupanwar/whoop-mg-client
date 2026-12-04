@@ -4160,7 +4160,7 @@ final class BandLink: NSObject, ObservableObject {
         guard peer.uuidString == preferredBandID, pendingPairID == nil,
               let previous = UserDefaults.standard.string(forKey: Keys.cachedFirmware),
               previous != version else { return }
-        let notice = "Band firmware version changed (\\(previous) → \\(version)); verify decoder compatibility."
+        let notice = "Band firmware version changed (\(previous) → \(version)); verify decoder compatibility."
         if firmwareChangeNotice != notice {
             firmwareChangeNotice = notice
             BLEDiagnosticLog.shared.log(notice)
