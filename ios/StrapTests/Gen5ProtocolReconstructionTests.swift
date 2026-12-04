@@ -189,3 +189,43 @@ extension Gen5ProtocolReconstructionTests {
         XCTAssertNil(Gen5HelloInfo.decode(body: body))
     }
 }
+
+
+final class ConnectionTelemetryGuardianTests: XCTestCase {
+    func testBatteryPrefersFreshVendorThenExpiresToGATT() {
+        let now = Date(timeIntervalSince1970: 10000)
+        var evidence = BandBatteryEvidence()
+        evidence.record(39.2, source: .hello, at: now)
+        evidence.record(81, source: .standardGATT, at: now.addingTimeInterval(60))
+        XCTAssertNil(evidence.best(at: now.addingTimeInterval(60), authenticated: false))
+        XCTAssertEqual(evidence.best(at: now.addingTimeInterval(60), authenticated: true)?.percent, 39)
+        XCTAssertTrue(evidence.disagreement(at: now.addingTimeInterval(60), authenticated: true))
+        XCTAssertEqual(evidence.best(at: now.addingTimeInterval(901), authenticated: true)?.source, .standardGATT)
+        XCTAssertNil(evidence.best(at: now.addingTimeInterval(961), authenticated: true))
+    }
+
+    func testBatteryRejectsInvalidOutOfOrderAndFutureReadings() {
+        let now = Date(timeIntervalSince1970: 10000)
+        var evidence = BandBatteryEvidence()
+        evidence.record(47, source: .statusPacket, at: now)
+        evidence.record(12, source: .statusPacket, at: now.addingTimeInterval(-1))
+        evidence.record(101, source: .statusPacket, at: now)
+        evidence.record(.nan, source: .statusPacket, at: now)
+        XCTAssertEqual(evidence.best(at: now, authenticated: true)?.percent, 47)
+        XCTAssertNil(evidence.best(at: now.addingTimeInterval(-1), authenticated: true))
+        XCTAssertNil(BandBatteryEvidence().best(at: now, authenticated: true))
+    }
+
+    func testHelloNonSuccessIsCorrelatedAndCannotConfirm() {
+        var exchange = BandHelloExchange(sequence: 7)
+        exchange.writeCompleted = true
+        exchange.receive([0x24, 1, 0x91, 8, 2])
+        exchange.receive([0x24, 1, 0x03, 7, 2])
+        XCTAssertNil(exchange.lastNonSuccessResult)
+        exchange.receive([0x24, 1, 0x91, 7, 2])
+        XCTAssertEqual(exchange.lastNonSuccessResult, 2)
+        XCTAssertFalse(exchange.isConfirmed)
+        exchange.receive([0x24, 1, 0x91, 7, 1])
+        XCTAssertTrue(exchange.isConfirmed)
+    }
+}
