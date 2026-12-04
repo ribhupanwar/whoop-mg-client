@@ -97,3 +97,29 @@ final class WhoopDerivedStrainTests: XCTestCase {
         XCTAssertEqual(largeGap, capped3s, accuracy: 1e-12)
     }
 }
+
+
+extension WhoopDerivedStrainTests {
+    func testPhase4CenteredSmoothingAndStartup() throws {
+        let hr = (0..<31).map { Double(60 + $0 % 10) }
+        let ts = (0..<31).map { Double($0) }
+        XCTAssertEqual(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: Array(ts.prefix(30)), heartRates: Array(hr.prefix(30))), [])
+        XCTAssertEqual(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: ts, heartRates: hr), [62])
+        XCTAssertEqual(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: [0,1,2,3,4], heartRates: [80,60,70,90,100], progressive: true), [70,70])
+        XCTAssertNil(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: [0,0], heartRates: [60,70]))
+        XCTAssertNil(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: [0,1], heartRates: [.nan,70]))
+    }
+
+    func testPhase4SmoothingNeverBorrowsAcrossGap() throws {
+        let ts = (0..<20).map(Double.init) + (0..<45).map { Double(65 + $0) }
+        let hr = Array(repeating: 60.0, count: 20) + Array(repeating: 150.0, count: 45)
+        let smoothed = try XCTUnwrap(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: ts, heartRates: hr))
+        XCTAssertEqual(smoothed[0], 60)
+        XCTAssertEqual(smoothed[19], 60)
+        XCTAssertEqual(smoothed[20], 150)
+        let constant = Array(repeating: 150.0, count: 31)
+        let raw = try XCTUnwrap(WhoopDerivedStrain.smoothedRawCandidate(timestamps: (0..<31).map(Double.init), heartRates: constant, restingHR: 60, maxHR: 180))
+        let weight = try XCTUnwrap(WhoopDerivedStrain.intensity(hr: 150, restingHR: 60, maxHR: 180))
+        XCTAssertEqual(raw, weight / 691200, accuracy: 1e-14)
+    }
+}
