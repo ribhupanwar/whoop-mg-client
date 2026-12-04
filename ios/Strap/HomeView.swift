@@ -1471,7 +1471,7 @@ struct HomeView: View {
     }
 
     private var lastNightText: String {
-        store.band.lastNightHours.map(CoachFormat.duration) ?? "—"
+        store.band.latestSleepSession?.displayAsleepDuration ?? "—"
     }
 
     private var latestSleepPeriod: SleepPeriod? {
