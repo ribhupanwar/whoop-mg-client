@@ -38,3 +38,61 @@ final class VitalAccuracyV3Tests: XCTestCase {
         XCTAssertGreaterThan(shape.medianHalfWidthSeconds, 0)
     }
 }
+
+
+extension VitalAccuracyV3Tests {
+    private func hrvFixture(_ offset: Int, value: Double = 50,
+                            quiet: Int = 240) -> RecoveryDiagnostics.HRVWindowEvidence {
+        RecoveryDiagnostics.HRVWindowEvidence(startUnix: start + offset,
+            endUnixExclusive: start + offset + 300, observedSeconds: 300,
+            eligibleQuietSeconds: quiet, bandState2Seconds: 200, bandState3Seconds: 100,
+            estimatedDeepSeconds: 100, estimatedWakeSeconds: 0, rawBeats: 300,
+            cleanBeats: 250, rrDurationSeconds: 240, rrDurationCoverage: 0.8,
+            candidateRMSSD: value, productionBucketGate: "qualifies_primary_bucket")
+    }
+
+    func testHRVReplayAndOutOfNightEvidenceCannotCreateConsensus() {
+        let repeated = hrvFixture(0)
+        let report = VitalAccuracyV3.hrv([repeated, repeated, repeated, hrvFixture(-300),
+            hrvFixture(900)], start: start, end: start + 900, stageComplete: true)
+        XCTAssertEqual(report.qualifyingWindows, 1)
+        XCTAssertNil(report.medianRMSSD)
+        XCTAssertNil(report.stageLateQualityRMSSD)
+    }
+
+    func testHRVIndependentWindowsAndQuietCoverage() {
+        let report = VitalAccuracyV3.hrv([hrvFixture(0, value: 45),
+            hrvFixture(150, value: 200), hrvFixture(300, value: 50),
+            hrvFixture(600, value: 55), hrvFixture(900, quiet: 100)],
+            start: start, end: start + 1200, stageComplete: false)
+        XCTAssertEqual(report.qualifyingWindows, 3)
+        XCTAssertEqual(report.medianRMSSD, 50)
+        XCTAssertNil(report.stageLateQualityRMSSD)
+    }
+
+    func testBridgeRejectsUnsafeEndpointAndCredentials() throws {
+        for raw in ["http://example.test", "https://user:pass@example.test",
+                    "https://example.test?token=bad", "https://example.test#fragment"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertThrowsError(try ResearchBridgeSender(endpoint: url, token: "valid", deviceID: "test"))
+        }
+        let url = try XCTUnwrap(URL(string: "https://example.test"))
+        XCTAssertThrowsError(try ResearchBridgeSender(endpoint: url, token: "", deviceID: "test"))
+        XCTAssertThrowsError(try ResearchBridgeSender(endpoint: url, token: "bad\nheader", deviceID: "test"))
+    }
+
+    func testBridgeRejectsOversizedBatchBeforeNetwork() async throws {
+        let url = try XCTUnwrap(URL(string: "https://example.test"))
+        let sender = try ResearchBridgeSender(endpoint: url, token: "valid", deviceID: "test")
+        let event = ResearchBridgeSender.Event(timestamp_ms: 0, type: "bridge_probe",
+                                               heart_rate_bpm: nil, rr_intervals_ms: nil)
+        do {
+            _ = try await sender.send(Array(repeating: event, count: 257))
+            XCTFail("oversized batch accepted")
+        } catch ResearchBridgeSender.BridgeError.batchTooLarge {
+            // Expected before networking.
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+}

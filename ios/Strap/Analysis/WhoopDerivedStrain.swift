@@ -56,6 +56,56 @@ enum WhoopDerivedStrain {
         return total
     }
 
+    /// Research-only subsecond integration candidate. WHOOP 5.81.0 report
+    /// identifies Q15 timing, millisecond truncation and a 3-second cap.
+    /// This does NOT establish sample alignment, startup smoothing or cycle
+    /// reset parity. The existing production raw/score functions are unchanged.
+    static func rawSubsecondCandidate(_ samples: [V18Sample], restingHR: Double, maxHR: Double) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite, restingHR > 0,
+              maxHR > restingHR else { return nil }
+        // Select one observation per calendar-independent device second.
+        // Identical retransmissions collapse; contradictory HR, wear or
+        // fractional timestamp evidence invalidates that second. Do not
+        // synthesize a bridge across it.
+        var rows: [Int: V18Sample] = [:]
+        var conflicts = Set<Int>()
+        for sample in samples {
+            let second = sample.unix
+            guard (0..<32768).contains(sample.header.subsecQ15) else {
+                conflicts.insert(second)
+                continue
+            }
+            if let previous = rows[second] {
+                if previous.heartRate != sample.heartRate ||
+                    previous.wearing != sample.wearing ||
+                    previous.header.subsecQ15 != sample.header.subsecQ15 {
+                    conflicts.insert(second)
+                }
+            } else {
+                rows[second] = sample
+            }
+        }
+        let seconds = Set(rows.keys).union(conflicts).sorted()
+        guard !seconds.isEmpty else { return nil }
+        var total = 0.0
+        for (left, right) in zip(seconds, seconds.dropFirst()) {
+            guard !conflicts.contains(left), !conflicts.contains(right),
+                  let a = rows[left], let b = rows[right],
+                  a.wearing, b.wearing,
+                  (35...220).contains(a.heartRate), (35...220).contains(b.heartRate),
+                  let weight = intensity(hr: Double(a.heartRate), restingHR: restingHR, maxHR: maxHR)
+            else { continue }
+            // Compute from integer ticks instead of subtracting large epoch
+            // Doubles. Clip before multiplying; no terminal duration invented.
+            let ticks = Int64(right - left) * 32768
+                + Int64(b.header.subsecQ15 - a.header.subsecQ15)
+            let bounded = min(Int64(3 * 32768), max(0, ticks))
+            let milliseconds = bounded * 1000 / 32768
+            total += weight * (Double(milliseconds) / 1000) / 691200.0
+        }
+        return total
+    }
+
     /// Research-only centered percentile window recovered from WHOOP 5.81.0.
     /// No production callers; caller must compare paired sessions and preserve
     /// cycle ownership. Strict mode intentionally delays output by 30 samples.

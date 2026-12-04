@@ -201,6 +201,10 @@ struct V26RespiratoryEvidence: Equatable {
     private(set) var candidate: Candidate?
     private(set) var lastAccepted: Candidate?
     private(set) var acceptedBursts: [Candidate] = []
+    private(set) var attemptedBursts = 0
+    private(set) var morphologyBursts = 0
+    private(set) var lastMorphology: V26PulseMorphologySummary?
+    private(set) var lastMorphologyEndUnix: UInt32?
 
     private mutating func reset() {
         last = nil
@@ -247,13 +251,20 @@ struct V26RespiratoryEvidence: Equatable {
         burstWaveform.append(contentsOf: codes)
         guard intensity.count == 40 else { return }
         defer { intensity.removeAll(); amplitude.removeAll(); burstWaveform.removeAll() }
+        attemptedBursts += 1
+        let morphology = V26PulseMorphologySummary.measure(burstWaveform)
+        if let morphology {
+            morphologyBursts += 1
+            lastMorphology = morphology
+            lastMorphologyEndUnix = record.header.unix
+        }
         guard let a = Self.peak(intensity), let b = Self.peak(amplitude),
               a.bin == b.bin else { candidate = nil; return }
         candidate = Candidate(endUnix: record.header.unix,
                               breathsPerMinute: Double(a.bin) * 60.0 / 40.0,
                               intensityConcentration: a.concentration,
                               amplitudeConcentration: b.concentration,
-                              morphology: V26PulseMorphologySummary.measure(burstWaveform))
+                              morphology: morphology)
         lastAccepted = candidate
         if let candidate, acceptedBursts.last.map({ candidate.endUnix > $0.endUnix }) ?? true {
             acceptedBursts.append(candidate)
@@ -310,14 +321,16 @@ struct V26PulseMorphologySummary: Codable, Equatable {
 
     static func measure(_ waveform: [Double]) -> Self? {
         guard waveform.count == 1000, waveform.allSatisfy({ $0.isFinite }) else { return nil }
-        let centered = waveform.map { $0 - Stats.mean(waveform) }
+        let mean = Stats.mean(waveform)
+        let centered = waveform.map { $0 - mean }
         let scale = Stats.populationStdev(centered)
         guard scale > 0 else { return nil }
         let peaks = Respiration.findPeaks(centered, minDistance: 8).filter { centered[$0] >= 0.4 * scale }
         guard peaks.count >= 16 else { return nil }
         let gaps = zip(peaks.dropFirst(), peaks).map { $0.0 - $0.1 }
+        let medianGap = Stats.median(gaps.map(Double.init))
         guard gaps.allSatisfy({ (8...50).contains($0) }),
-              Double(gaps.filter { abs(Double($0) - Stats.median(gaps.map(Double.init))) <= 0.25 * Stats.median(gaps.map(Double.init)) }.count) >= 0.8 * Double(gaps.count)
+              Double(gaps.filter { abs(Double($0) - medianGap) <= 0.25 * medianGap }.count) >= 0.8 * Double(gaps.count)
         else { return nil }
         var amplitude: [Double] = [], slope: [Double] = [], width: [Double] = []
         for i in 1..<(peaks.count - 1) {

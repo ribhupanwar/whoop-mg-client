@@ -2481,27 +2481,34 @@ final class BandLink: NSObject, ObservableObject {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "rest" : label
         stopBoundedRawIMUCapture(reason: "restarted")
 
-        let writer = CaptureWriter(prefix: "raw-imu")
-        rawCaptureWriter = writer
-        lastRawCapturePath = writer?.url.path
-        if let path = lastRawCapturePath {
-            UserDefaults.standard.set(path, forKey: Keys.rawCapturePath)
+        guard let writer = CaptureWriter(prefix: "raw-imu"), writer.acceptsWrites else {
+            rawIMUCaptureStatus = "Cannot open raw capture storage. Research capture was not started."
+            return false
         }
-        writer?.marker("raw_imu_start", metadata: [
+        writer.marker("raw_imu_start", metadata: [
             "label": cleanLabel,
             "duration_s": Int(clamped),
             "firmware": firmwareRevision ?? "unknown",
             "model": currentBandModel ?? modelNumber ?? "unknown",
         ])
 
+        guard writer.acceptsWrites else {
+            writer.close()
+            rawIMUCaptureStatus = "Cannot queue raw capture metadata. Research capture was not started."
+            return false
+        }
+        rawCaptureWriter = writer
+        lastRawCapturePath = writer.url.path
+        UserDefaults.standard.set(writer.url.path, forKey: Keys.rawCapturePath)
         rawIMUCaptureLabel = cleanLabel
         rawIMUCaptureActive = true
         pendingPipelineDiagnostics.recordIMUStartRequested()
         publishPipelineDiagnostics(force: true)
         rawIMUCaptureStatus = "Armed raw IMU (\(cleanLabel), \(Int(clamped))s limit). Waiting for band frames..."
 
-        let deadline = DispatchWorkItem { [weak self] in
-            self?.stopBoundedRawIMUCapture(reason: "duration_elapsed")
+        let deadline = DispatchWorkItem { [weak self, weak writer] in
+            guard let self, let writer, self.rawCaptureWriter === writer else { return }
+            self.stopBoundedRawIMUCapture(reason: "duration_elapsed")
         }
         rawCaptureDeadline = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + clamped, execute: deadline)
@@ -3614,9 +3621,14 @@ final class BandLink: NSObject, ObservableObject {
             writer.chunk(value, uuid: charID)
             wroteChunk = true
         }
-        if let rawWriter = rawCaptureWriter, rawWriter.acceptsWrites {
-            rawWriter.chunk(value, uuid: charID)
-            wroteChunk = true
+        if let rawWriter = rawCaptureWriter {
+            if rawWriter.acceptsWrites {
+                rawWriter.chunk(value, uuid: charID)
+                wroteChunk = wroteChunk || rawWriter.acceptsWrites
+            }
+            if !rawWriter.acceptsWrites {
+                stopBoundedRawIMUCapture(reason: "capture_storage_unavailable")
+            }
         }
         pendingPipelineDiagnostics.recordNotificationChunk(
             characteristicUUID: charID,
@@ -3671,9 +3683,14 @@ final class BandLink: NSObject, ObservableObject {
             writer.frame(inner, uuid: charID)
             wroteFrame = true
         }
-        if let rawWriter = rawCaptureWriter, rawWriter.acceptsWrites {
-            rawWriter.frame(inner, uuid: charID)
-            wroteFrame = true
+        if let rawWriter = rawCaptureWriter {
+            if rawWriter.acceptsWrites {
+                rawWriter.frame(inner, uuid: charID)
+                wroteFrame = wroteFrame || rawWriter.acceptsWrites
+            }
+            if !rawWriter.acceptsWrites {
+                stopBoundedRawIMUCapture(reason: "capture_storage_unavailable")
+            }
         }
         pendingPipelineDiagnostics.recordParsedInner(
             characteristicUUID: charID,
@@ -3851,12 +3868,13 @@ final class BandLink: NSObject, ObservableObject {
             // OpenStrap: v26, v21, v20, and v22 are optical waveform, IMU, or
             // research telemetry records, NOT 1 Hz RR/HR biometric summaries.
             // Recognize them without inventing heartbeats or marking frames undecodable.
-            if let imu = Gen5IMUBuffer.decode(inner) {
+            let historicalIMU = Gen5IMUBuffer.decode(inner)
+            if let imu = historicalIMU {
                 pendingIMUClassifierEvidence.ingest(imu)
                 pendingPipelineDiagnostics.recordDecoded("v21_hist", rawIMUUnix: Int(imu.unix))
             }
             if pendingNativeDeepTelemetry.ingest(inner) || MGEcgPacket.decodeVerifiedInner(inner) != nil {
-                if inner.count > 1 && Gen5IMUBuffer.decode(inner) == nil {
+                if inner.count > 1 && historicalIMU == nil {
                     switch Int(inner[1]) {
                     case 20: pendingPipelineDiagnostics.recordDecoded("v20")
                     case 22: pendingPipelineDiagnostics.recordDecoded("v22")
