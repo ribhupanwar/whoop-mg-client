@@ -261,3 +261,7 @@ The source audit reviewed changed paths in open PRs #484 (Coach UI), #483 (respi
 | Required delivery artifacts | Exact-head job artifacts `STRAP-iPhone-Only-ipa`, `STRAP-Elite-Watch-ipa`, relevant entitlement plists and test results. Verify binary metadata and file hashes before reporting them as available. |
 
 The merge gate requires every applicable item above to pass. Native simulator success and real device acceptance are independent results. [Protocol workflow](../.github/workflows/tests.yml) · [Algorithm workflow](../.github/workflows/algorithm-freeze.yml) · [iOS and Watch workflow](../.github/workflows/ios.yml)
+
+## 2026-12-04 follow-up evidence
+
+See [version-matched resource inventory](STRAP_UI_REFERENCE_INVENTORY.md), [exact-head CI and visual evidence](STRAP_VISUAL_PARITY_REPORT.md), [physical validation checklist](STRAP_HARDWARE_VALIDATION_CHECKLIST.md), and [implementation progress](STRAP_UI_IMPLEMENTATION_PROGRESS.md). No individual visual or physical status is upgraded without measurement. The existing source-level matrix remains authoritative for the prior audit.

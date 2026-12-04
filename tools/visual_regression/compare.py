@@ -67,8 +67,10 @@ def valid_pixels(before: Capture, after: Capture, dynamic_anchors: list[str]) ->
             x, y, width, height = capture.anchors[name]
             left = max(0, int(np.floor(x * capture.scale)))
             top = max(0, int(np.floor(y * capture.scale)))
-            right = max(0, int(np.ceil((x + width) * capture.scale)))
-            bottom = max(0, int(np.ceil((y + height) * capture.scale)))
+            right = min(capture.image.width, int(np.ceil((x + width) * capture.scale)))
+            bottom = min(capture.image.height, int(np.ceil((y + height) * capture.scale)))
+            if right <= left or bottom <= top:
+                raise ValueError(f"Dynamic mask {name!r} does not intersect the viewport")
             valid[top:bottom, left:right] = False
     return valid
 
@@ -158,10 +160,12 @@ def verify(args: argparse.Namespace) -> bool:
     if not re.fullmatch("[0-9a-f]{40}", current_environment.get("source_sha", "")):
         raise ValueError("Candidate capture requires its full source SHA")
     report = {"candidate": current_environment, "thresholds": thresholds, "screens": {}}
-    captures = {name: load_capture(args.captures, name) for name in fixtures}
     if args.allow_unapproved and not args.baseline.is_dir():
         report["status"] = "captures-only"
-        for name, capture in captures.items():
+        for name, config in fixtures.items():
+            capture = load_capture(args.captures, name)
+            # Validate dynamic anchors even before a reviewed baseline exists.
+            valid_pixels(capture, capture, config.get("dynamic_anchors", []))
             report["screens"][name] = {"pixel_dimensions": capture.image.size, "display_scale": capture.scale}
     else:
         comparison = args.reference or args.baseline
@@ -176,9 +180,11 @@ def verify(args: argparse.Namespace) -> bool:
             if not approval.get("reviewed_by") or approval.get("source_sha") != reference_environment["source_sha"]:
                 raise ValueError("Baseline approval requires a named reviewer and matching source revision")
             report["approval"] = approval
-        for name, capture in captures.items():
+        # Load one fixture pair at a time instead of retaining every decoded PNG.
+        for name, config in fixtures.items():
+            capture = load_capture(args.captures, name)
             report["screens"][name] = compare_fixture(load_capture(comparison, name), capture, args.report, name,
-                                                       fixtures[name], thresholds)
+                                                       config, thresholds)
         if args.reference:
             report["status"] = "measured"
         else:

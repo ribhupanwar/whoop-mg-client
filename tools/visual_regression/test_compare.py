@@ -69,6 +69,27 @@ class VisualComparisonTests(unittest.TestCase):
         self.assertEqual(masked["masked_pixels"], 280)
         self.assertNotIn("clock", masked["geometry"])
 
+    def test_capture_only_rejects_missing_or_offscreen_mask(self):
+        self.capture(self.candidate)
+        args = Namespace(fixtures=self.fixture_list, captures=self.candidate, reference=None,
+                         baseline=self.root / "unapproved", report=self.report, allow_unapproved=True)
+        self.fixture_list.write_text(json.dumps({
+            "fixtures": {"example": {"dynamic_anchors": ["missing"]}},
+            "thresholds": self.thresholds,
+        }))
+        with self.assertRaisesRegex(ValueError, "missing its geometry anchor"):
+            verify(args)
+        self.fixture_list.write_text(json.dumps({
+            "fixtures": {"example": {"dynamic_anchors": ["clock"]}},
+            "thresholds": self.thresholds,
+        }))
+        path = self.candidate / "example.json"
+        metadata = json.loads(path.read_text())
+        metadata["anchors"]["clock"] = [-20, 0, 10, 5]
+        path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "does not intersect the viewport"):
+            verify(args)
+
     def test_strict_baseline_requires_review_and_matching_capture_profile(self):
         self.capture(self.reference)
         self.capture(self.candidate, model="other-device")
