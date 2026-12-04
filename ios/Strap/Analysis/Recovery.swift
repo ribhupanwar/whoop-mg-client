@@ -291,7 +291,7 @@ struct OxygenWindowEvidence: Equatable {
 /// Phase 5 signal-quality gate, uncalibrated V18 byte-74 candidate only.
 /// Missing motion/PSNR and conflicting replays are NOT quality evidence.
 /// No fallback to an unfiltered mean and no clinical SpO2 promotion.
-struct OxygenHighSignalEvidence: Equatable {
+struct OxygenHighSignalEvidence: Equatable, Encodable {
     let candidateMean: Double?
     let acceptedSeconds: Int
     let eligibleSeconds: Int

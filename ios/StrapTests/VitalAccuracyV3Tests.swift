@@ -139,3 +139,13 @@ extension VitalAccuracyV3Tests {
         XCTAssertNil(OxygenHighSignalEvidence.calculate(mixed + [sample(0, 99, 0.01, 40)]).candidateMean)
     }
 }
+
+extension VitalAccuracyV3Tests {
+    func testPhase5CycleCorroborationAndWrongFrequency() throws {
+        let signal = (0..<480).map { 60 * sin(2 * Double.pi * 0.25 * Double($0) / 4) }
+        let value = try XCTUnwrap(RespirationV4Evidence.cycleEvidence(signal, spectralRPM: 15))
+        XCTAssertLessThan(value, 10)
+        XCTAssertNil(RespirationV4Evidence.cycleEvidence(signal, spectralRPM: 24))
+        XCTAssertNil(RespirationV4Evidence.cycleEvidence(Array(repeating: 1000, count: 480), spectralRPM: 15))
+    }
+}
