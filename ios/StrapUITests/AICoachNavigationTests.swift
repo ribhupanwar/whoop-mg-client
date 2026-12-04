@@ -34,8 +34,9 @@ final class AICoachNavigationTests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         settings.tap()
         XCTAssertTrue(app.navigationBars["Coach AI"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["AI model"].firstMatch.waitForExistence(timeout: 10))
-        let model = app.buttons["coach.model"].firstMatch
-        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        // Section headers are not consistently exposed as StaticText on iOS 26.
+        // The actual settings control is a SwiftUI Picker, not a Button.
+        let model = app.descendants(matching: .any)["coach.model"].firstMatch
+        XCTAssertTrue(model.waitForExistence(timeout: 10), "AI model picker not visible in settings")
     }
 }
