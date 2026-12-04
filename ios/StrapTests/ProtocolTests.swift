@@ -129,6 +129,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(reassembler.feed(Array(unsupported.prefix(7))).isEmpty)
         XCTAssertEqual(reassembler.feed(Array(unsupported.dropFirst(7)) + valid), [inner])
         XCTAssertEqual(reassembler.pending, 0)
+        XCTAssertEqual(reassembler.unsupportedFormatHeaders, 1)
     }
 
     func testUnalignedLengthWithValidHeaderCRCDoesNotStallReassembly() {

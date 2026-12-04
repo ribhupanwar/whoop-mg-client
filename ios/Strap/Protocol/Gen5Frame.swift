@@ -70,14 +70,14 @@ enum Gen5Frame {
         guard frame.count == total else { return nil }
         let body = frame[(start + headerLength)..<(start + total)]
         guard body.count >= 4 else { return nil }
-        let payload = Array(body[body.startIndex..<(body.endIndex - 4)])
+        let payload = body[body.startIndex..<(body.endIndex - 4)]
         let tail = body.endIndex - 4
         let stored = UInt32(body[tail])
             | (UInt32(body[tail + 1]) << 8)
             | (UInt32(body[tail + 2]) << 16)
             | (UInt32(body[tail + 3]) << 24)
         guard BandChecksums.crc32(payload) == stored else { return nil }
-        return payload
+        return Array(payload)
     }
 }
 
@@ -86,6 +86,9 @@ final class FrameReassembler {
     private var cursor: Int = 0
     private(set) var droppedBytes = 0
     private(set) var badFrames = 0
+    // Header-CRC-valid unknown format observations only. Their length and
+    // payload semantics are deliberately not interpreted as format 1.
+    private(set) var unsupportedFormatHeaders = 0
 
     var pending: Int { buffer.count - cursor }
 
@@ -100,6 +103,10 @@ final class FrameReassembler {
                 continue
             }
             guard buffer[start + 1] == Gen5Frame.format else {
+                let checksum = UInt16(buffer[start + 6]) | (UInt16(buffer[start + 7]) << 8)
+                if BandChecksums.crc16Modbus(buffer[start..<(start + 6)]) == checksum {
+                    unsupportedFormatHeaders += 1
+                }
                 cursor += 1
                 droppedBytes += 1
                 badFrames += 1
