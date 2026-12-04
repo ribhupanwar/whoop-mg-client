@@ -5,7 +5,7 @@
     "first-launch": {},
     "health-hub": {},
     "health-monitor": {},
-    "healthspan": {},
+    "healthspan": {"dynamic_anchors": ["week-range", "countdown"]},
     "home-empty": {},
     "home-scores": {},
     "humans": {"dynamic_anchors": ["app-open-streak"]},

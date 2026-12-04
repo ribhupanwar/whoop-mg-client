@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 
 /// iOS simulator captures for the STRAP-owned visual regression baseline.
@@ -24,6 +25,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(continueButton.waitForExistence(timeout: 15))
         try capture("first-launch", in: app, anchors: ["continue": continueButton, "pair": pairButton])
         continueButton.tap()
+        XCTAssertTrue(continueButton.waitForNonExistence(timeout: 8))
         XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 10))
         try capture("home-empty", in: app, anchors: homeAnchors(in: app))
     }
@@ -87,7 +89,9 @@ final class VisualCaptureTests: XCTestCase {
         let previous = app.buttons["Previous week"]
         let next = app.buttons["Next week"]
         XCTAssertTrue(previous.waitForExistence(timeout: 8))
-        try capture("healthspan", in: app, anchors: ["previous": previous, "next": next])
+        try capture("healthspan", in: app, anchors: ["previous": previous, "next": next,
+                    "week-range": app.staticTexts["healthspan.weekRange"],
+                    "countdown": app.staticTexts["healthspan.countdown"]])
         XCTAssertFalse(next.isEnabled)
         previous.tap()
         XCTAssertTrue(next.isEnabled)

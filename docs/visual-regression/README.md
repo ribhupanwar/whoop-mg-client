@@ -4,7 +4,7 @@ The `visual-regression` workflow runs navigation and screenshot checks on iPhone
 
 The fixtures exercise welcome and entry without a band, Home with and without sample data, Sleep details and timeline selection, Recovery, Strain, Health, live Monitor, Healthspan week navigation, Stress, device status, pairing entry, Connection & Sync, Humans, More, profile, Sleep Planner, Journal, and Training Plan. Captures use a new simulator with synthetic design-preview data where appropriate. Pairing entry and empty views use the simulator's actual unavailable/disconnected state. Physical band events, charging, bonding, GPS workouts, and watchOS are outside this capture suite.
 
-The capture runner sets dark appearance and a fixed status bar, and the test selects English (US) and UTC. Capture mode requests reduced motion. Journal date and Humans streak text are the only masked regions. Their semantic anchors bound the masks independently on each render. The sampled fixture list and masks live in [fixtures.json](../../tools/visual_regression/fixtures.json).
+The capture runner sets dark appearance and a fixed status bar, and the test selects English (US) and UTC. Capture mode requests reduced motion. Journal date, Humans streak text, and Healthspan’s current week range and countdown are masked. Their semantic anchors bound the masks independently on each render. The sampled fixture list and masks live in [fixtures.json](../../tools/visual_regression/fixtures.json).
 
 ## Run locally on macOS
 
