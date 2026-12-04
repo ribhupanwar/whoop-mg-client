@@ -36,6 +36,17 @@ xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi \
     --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 \
     --batteryState discharging --batteryLevel 100
 
+# Match the native iOS CI asset preparation without changing source artwork.
+icon="ios/Strap/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+test -f "$icon"
+width=$(sips -g pixelWidth "$icon" | awk '/pixelWidth:/ {print $2}')
+height=$(sips -g pixelHeight "$icon" | awk '/pixelHeight:/ {print $2}')
+if [[ "$width" != 1024 || "$height" != 1024 ]]; then
+    sips -z 1024 1024 "$icon" >/dev/null
+fi
+test "$(sips -g pixelWidth "$icon" | awk '/pixelWidth:/ {print $2}')" = 1024
+test "$(sips -g pixelHeight "$icon" | awk '/pixelHeight:/ {print $2}')" = 1024
+
 (cd ios && xcodegen generate)
 set +e
 xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
