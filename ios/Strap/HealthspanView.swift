@@ -109,6 +109,7 @@ struct HealthspanView: View {
                 Text(selectedStart.formatted(.dateTime.month(.abbreviated).day()) + " – "
                      + selectedEnd.formatted(.dateTime.month(.abbreviated).day()))
                     .font(StrapTypography.body(17, weight: .bold))
+                    .accessibilityIdentifier("healthspan.weekRange")
                 Spacer()
                 Button { weekOffset += 1 } label: {
                     Image(systemName: "chevron.right").frame(width: 44, height: 44)
@@ -121,6 +122,7 @@ struct HealthspanView: View {
                 HStack(spacing: 4) {
                     Text("Next window in")
                     Text(next, style: .relative)
+                        .accessibilityIdentifier("healthspan.countdown")
                 }
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)

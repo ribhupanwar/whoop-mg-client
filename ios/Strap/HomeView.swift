@@ -17,7 +17,7 @@ struct HomeView: View {
     let openInsights: () -> Void
 
     private let sleepRingColor = Color.appSleep
-    private let strainRingColor = Color.appAccent
+    private let strainRingColor = Color.appStrain
     private let highRecoveryRingColor = Color.appRecoveryGreen
 
     @State private var appStreak = AppOpenStreak.stored().current
@@ -74,10 +74,10 @@ struct HomeView: View {
     }
 
     private var refreshIndicator: some View {
-        TimelineView(.animation(paused: reduceMotion || !syncIsActive)) { clock in
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || StrapMotion.capturingFixture || !syncIsActive)) { clock in
             let turn: Double = clock.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.0) / 1.0
             let angle: Double = syncIsActive
-                ? (reduceMotion ? HomeRefreshConstants.arcGapStartAngleDegrees : turn * 360.0 + HomeRefreshConstants.arcGapStartAngleDegrees)
+                ? (reduceMotion || StrapMotion.capturingFixture ? HomeRefreshConstants.arcGapStartAngleDegrees : turn * 360.0 + HomeRefreshConstants.arcGapStartAngleDegrees)
                 : Double(pullProgress) * 90.0 + HomeRefreshConstants.arcGapStartAngleDegrees
             let trimEnd: Double = syncIsActive
                 ? HomeRefreshConstants.arcTrimFraction
@@ -93,8 +93,9 @@ struct HomeView: View {
                     .stroke(indicatorColor, style: StrokeStyle(lineWidth: HomeRefreshConstants.arcStrokeWidth, lineCap: .round))
                     .rotationEffect(.degrees(angle))
 
-                WhoopWGlyph(color: indicatorColor)
-                    .equatable()
+                Image(systemName: "arrow.down")
+                    .font(.system(size: HomeRefreshConstants.glyphSize, weight: .semibold))
+                    .foregroundStyle(indicatorColor)
                     .accessibilityHidden(true)
             }
             .frame(width: HomeRefreshConstants.diameter, height: HomeRefreshConstants.diameter)
@@ -352,7 +353,14 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $showDeviceSettings) {
-            HomeBandDeviceSettingsView()
+            NavigationStack {
+                DeviceSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showDeviceSettings = false }
+                        }
+                    }
+            }
         }
         .sheet(isPresented: $showDashboardCustomize) {
             DashboardCustomizeSheet()
@@ -449,29 +457,31 @@ struct HomeView: View {
 
             Spacer()
 
-            Button {
-                showDeviceSettings = true
-            } label: {
-                HStack(spacing: 6) {
-                    Text(demo ? "\(SampleData.batteryPercent)%" : batteryText)
-                        .font(StrapTypography.metric(12, weight: .bold))
-                        .foregroundStyle(Color.appMuted)
-                        .monospacedDigit()
-                    WhoopBandBatteryIcon(
-                        charge: displayedBattery,
-                        connected: store.band.isConnected,
-                        isCharging: store.band.isCharging
-                    )
+            BandBatteryReading(band: store.band) { reading in
+                let charging = !demo && store.band.chargingPresentation == true
+                let connection = store.band.connectionPresentation
+                Button {
+                    showDeviceSettings = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(demo ? "\(SampleData.batteryPercent)%" : reading.compactText)
+                            .font(StrapTypography.metric(12, weight: .bold))
+                            .lineLimit(1)
+                        BandBatteryGlyph(battery: reading, charging: charging)
+                        Circle()
+                            .fill(connection.tint)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(Color.appMuted)
+                    .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+                    .contentShape(Rectangle())
                 }
-                .frame(minWidth: 44, minHeight: 34)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("home.deviceSettings")
+                .accessibilityLabel(demo ? "Sample band battery, device settings" : "\(reading.accessibilityText), \(connection.title), device settings")
+                .accessibilityValue(charging ? "Charging" : "")
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("home.deviceSettings")
-            .accessibilityLabel("Band battery \(demo ? "\(SampleData.batteryPercent) percent" : batteryText), device settings")
-            .accessibilityHint("Opens band status and advanced information")
-
         }
         .padding(.bottom, 10)
     }
@@ -517,6 +527,7 @@ struct HomeView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("home.score.sleep")
 
                 NavigationLink(value: Route.recovery) {
                     trioItem(
@@ -530,6 +541,7 @@ struct HomeView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("home.score.recovery")
 
                 NavigationLink(value: Route.strain) {
                     trioItem(
@@ -541,6 +553,7 @@ struct HomeView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("home.score.strain")
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .frame(height: 108)
@@ -591,15 +604,6 @@ struct HomeView: View {
             return live
         }
         return batchStrain
-    }
-
-    private var displayedBattery: Int? {
-        demo ? SampleData.batteryPercent : store.band.batteryPercent
-    }
-
-    private var batteryText: String {
-        guard let battery = store.band.batteryPercent else { return "—" }
-        return "\(battery)%"
     }
 
     private func trioItem(label: String, text: String, progress: Double?, color: Color, ringSize: CGFloat) -> some View {
@@ -1782,437 +1786,14 @@ enum AppOpenDayTracker {
     }
 }
 
-// Clean-room rendering of the supplied band-battery reference.
-private struct WhoopBandBatteryIcon: View {
-    let charge: Int?
-    let connected: Bool
-    var isCharging: Bool = false
-
-    private var strokeColor: Color {
-        if let charge = charge, charge < 20, !isCharging {
-            return Color.appWarn
-        }
-        return Color.appFG
-    }
-
-    var body: some View {
-        // Traced from the user's WHOOP battery reference. The right shoulder
-        // is intentionally interrupted by the connection dot; the central
-        // descending contour is separate from the exterior band silhouette.
-        ZStack(alignment: .topLeading) {
-            Path { p in
-                p.move(to: CGPoint(x: 8.1, y: 1.3))
-                p.addCurve(to: CGPoint(x: 17.0, y: 1.3),
-                           control1: CGPoint(x: 10.1, y: 0.8), control2: CGPoint(x: 14.6, y: 1.3))
-                p.move(to: CGPoint(x: 8.1, y: 1.3))
-                p.addCurve(to: CGPoint(x: 2.5, y: 20.8),
-                           control1: CGPoint(x: 3.5, y: 4.1), control2: CGPoint(x: 1.5, y: 15.2))
-                p.addCurve(to: CGPoint(x: 6.4, y: 26.6),
-                           control1: CGPoint(x: 3.0, y: 25.3), control2: CGPoint(x: 4.3, y: 26.6))
-                p.addLine(to: CGPoint(x: 15.0, y: 26.6))
-                p.addCurve(to: CGPoint(x: 19.4, y: 14.0),
-                           control1: CGPoint(x: 18.3, y: 26.6), control2: CGPoint(x: 19.4, y: 20.2))
-            }
-            .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
-
-            Path { p in
-                p.move(to: CGPoint(x: 16.9, y: 1.4))
-                p.addCurve(to: CGPoint(x: 13.1, y: 20.8),
-                           control1: CGPoint(x: 13.7, y: 6.8), control2: CGPoint(x: 12.2, y: 15.8))
-                p.addCurve(to: CGPoint(x: 14.5, y: 23.5),
-                           control1: CGPoint(x: 13.1, y: 22.3), control2: CGPoint(x: 13.7, y: 23.0))
-                p.move(to: CGPoint(x: 3.8, y: 20.6))
-                p.addLine(to: CGPoint(x: 9.6, y: 20.6))
-            }
-            .stroke(strokeColor, style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round))
-
-            if isCharging {
-                // Charging lightning bolt indicator centered in cavity
-                Path { p in
-                    p.move(to: CGPoint(x: 8.5, y: 4.0))
-                    p.addLine(to: CGPoint(x: 5.5, y: 11.5))
-                    p.addLine(to: CGPoint(x: 8.5, y: 11.5))
-                    p.addLine(to: CGPoint(x: 6.5, y: 19.0))
-                    p.addLine(to: CGPoint(x: 11.5, y: 10.0))
-                    p.addLine(to: CGPoint(x: 8.5, y: 10.0))
-                    p.closeSubpath()
-                }
-                .fill(Color(hex: 0x24E7A5))
-            }
-
-            if connected {
-                Circle()
-                    .fill(Color(hex: 0x24E7A5))
-                    .frame(width: 6.2, height: 6.2)
-                    .overlay(Circle().stroke(Color.appCanvasTop, lineWidth: 0.7))
-                    .offset(x: 16.8, y: 4.4)
-            }
-        }
-        .frame(width: 23, height: 28)
-        .scaleEffect(0.86)
-        .frame(width: 20, height: 24)
-        .accessibilityHidden(true)
-    }
-}
-
-
-// Clean-room Device Settings layout based on the supplied STATUS and ADVANCED screenshots.
-// Device maintenance actions are intentionally informational until independently verified.
-private struct HomeBandDeviceSettingsView: View {
-    @EnvironmentObject private var store: AppStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var advanced = false
-    private let muted = Color.appMuted
-    private let panel = Color.appRaised
-    @State private var showPairingSheet = false
-    @State private var showUnpairConfirmation = false
-    @State private var showRebootConfirmation = false
-    @State private var showRegulatoryLabels = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // HEADER BAR
-            HStack {
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Color.appFG)
-                }
-                Spacer()
-                Text("DEVICE SETTINGS")
-                    .font(StrapTypography.body(15, weight: .bold))
-                    .tracking(1.2)
-                    .foregroundStyle(Color.appFG)
-                Spacer()
-                Image(systemName: "xmark")
-                    .font(.system(size: 18))
-                    .opacity(0)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 20)
-            .padding(.bottom, 24)
-
-            // CONNECTED DEVICE STATUS & SYNC BANNER
-            HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(store.band.isConnected ? "CONNECTED TO" : "DISCONNECTED")
-                        .foregroundStyle(store.band.isConnected ? Color.appGood : muted)
-                        .font(StrapTypography.body(11, weight: .bold))
-                        .tracking(1.0)
-                    Text(store.band.preferredBandName ?? "WHOOP MG")
-                        .font(StrapTypography.body(17, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.appFG)
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("LAST HISTORY SYNC")
-                        .foregroundStyle(muted)
-                        .font(StrapTypography.body(10, weight: .bold))
-                        .tracking(0.6)
-                    Text(store.band.lastHistorySyncAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "—")
-                        .font(StrapTypography.body(13, weight: .bold))
-                        .foregroundStyle(Color.appFG)
-                }
-                Image(systemName: store.band.lastHistorySyncAt == nil ? "icloud" : "checkmark.icloud")
-                    .font(.system(size: 22))
-                    .foregroundStyle(muted)
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 20)
-
-            // SEGMENTED TABS: STATUS vs ADVANCED
-            HStack(spacing: 36) {
-                tab("STATUS", selected: !advanced) { advanced = false }
-                tab("ADVANCED", selected: advanced) { advanced = true }
-                Spacer()
-            }
-            .padding(.horizontal, 26)
-            .padding(.bottom, 6)
-
-            ScrollView {
-                if advanced {
-                    advancedContent
-                } else {
-                    statusContent
-                }
-            }
-            .scrollIndicators(.hidden)
-        }
-        .foregroundStyle(Color.appFG)
-        .sheet(isPresented: $showPairingSheet) { PairDeviceView().environmentObject(store) }
-        .sheet(isPresented: $showRegulatoryLabels) { regulatoryLabelsSheet }
-        .confirmationDialog("Unpair WHOOP Band?", isPresented: $showUnpairConfirmation, titleVisibility: .visible) {
-            Button("Unpair Device", role: .destructive) { store.unpairBand() }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Disconnects the band and clears the saved STRAP association. Historical data is retained.") }
-        .confirmationDialog("Reboot WHOOP Band?", isPresented: $showRebootConfirmation, titleVisibility: .visible) {
-            Button("Reboot Device", role: .destructive) { store.rebootBand() }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("It will take a few moments to reboot your WHOOP. Historical data stored on your band and phone is preserved.") }
-        .background {
-            LinearGradient.appCanvas
-                .ignoresSafeArea()
-        }
-    }
-
-    private func tab(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                Text(name)
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .tracking(1.0)
-                    .foregroundStyle(selected ? Color.appFG : muted)
-                Rectangle()
-                    .fill(selected ? Color.appFG : Color.clear)
-                    .frame(height: 2)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var statusContent: some View {
-        VStack(spacing: 20) {
-            // HARDWARE ARTWORK HERO & VERTICAL BATTERY GAUGE
-            HStack(alignment: .center, spacing: 18) {
-                BandIllustrationView(
-                    status: store.band.status,
-                    isConnected: store.band.isConnected,
-                    batteryPercent: store.band.batteryPercent
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 240)
-                .accessibilityLabel("WHOOP MG genuine band hardware with live indicator")
-
-                VStack(alignment: .trailing, spacing: 6) {
-                    Text(store.band.batteryPercent.map { "\($0)%" } ?? "—")
-                        .font(StrapTypography.metric(34, weight: .bold))
-                        .foregroundStyle(batteryColor)
-
-                    Text("OF CHARGE\nREMAINING")
-                        .font(StrapTypography.metric(9, weight: .bold))
-                        .tracking(0.5)
-                        .foregroundStyle(muted)
-                        .multilineTextAlignment(.trailing)
-
-                    Text(store.band.modelNumber ?? store.band.preferredBandName ?? "WHOOP MG")
-                        .font(StrapTypography.body(11, weight: .bold))
-                        .tracking(1.2)
-                        .foregroundStyle(muted)
-                }
-
-                // VERTICAL BATTERY CAPSULE GAUGE
-                Capsule().fill(Color(hex: 0x2A333A))
-                    .frame(width: 6, height: 140)
-                    .overlay(alignment: .bottom) {
-                        GeometryReader { geo in
-                            VStack {
-                                Spacer(minLength: 0)
-                                Capsule().fill(batteryColor)
-                                    .frame(height: geo.size.height * CGFloat(min(100, max(0, store.band.batteryPercent ?? 0))) / 100)
-                            }
-                        }
-                    }
-            }
-            .frame(height: 280)
-            .padding(.horizontal, 24)
-
-            // BROADCAST HEART RATE
-            deviceRow(
-                "BROADCAST HEART RATE",
-                icon: "heart.fill",
-                subtitle: "TO COMPATIBLE APPS & DEVICES",
-                enabled: store.band.isConnected,
-                isToggle: true,
-                toggleValue: store.band.isBroadcastingHR,
-                onToggle: { enabled in
-                    store.setBroadcastHeartRate(enabled: enabled)
-                }
-            )
-            Text(store.band.isConnected
-                 ? "Verified Command 14 (0x0E) enables standard BLE 0x180D heart-rate broadcast to gym equipment and apps."
-                 : "Connect your WHOOP to adjust live broadcast.")
-                .font(StrapTypography.body(11))
-                .foregroundStyle(muted)
-                .padding(.horizontal, 24)
-        }
-        .padding(.top, 16)
-        .padding(.bottom, 36)
-    }
-
-    private var batteryColor: Color {
-        guard let p = store.band.batteryPercent else { return muted }
-        if p >= 50 { return Color.appGood }
-        if p >= 20 { return Color.appWarn }
-        return Color.appHigh
-    }
-
-    private var advancedContent: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 24) {
-                metadata("DEVICE ID", value: store.band.serialNumber ?? "UNAVAILABLE", icon: StrapIcon.Device.bandSensor)
-                metadata("FIRMWARE", value: store.band.firmwareRevision ?? "UNVERIFIED", icon: "cpu")
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 36)
-            .padding(.bottom, 36)
-
-            Button { showPairingSheet = true } label: {
-                deviceRow("PAIR A DEVICE", icon: "plus.rectangle.on.rectangle", subtitle: "Scan and select a nearby WHOOP band.", enabled: true)
-            }.buttonStyle(.plain)
-
-            Button { showUnpairConfirmation = true } label: {
-                deviceRow("UNPAIR DEVICE", icon: "minus.rectangle", subtitle: "Disconnect and clear the saved STRAP association.", enabled: store.band.preferredBandID != nil || store.band.isConnected)
-            }.buttonStyle(.plain).disabled(store.band.preferredBandID == nil && !store.band.isConnected)
-
-            Button { showRegulatoryLabels = true } label: {
-                deviceRow("REGULATORY LABELS", icon: "tag",
-                          subtitle: "Manufacturer regulatory information; no unverified labels are generated.", enabled: true)
-            }.buttonStyle(.plain)
-
-            Link(destination: URL(string: "https://support.whoop.com/s/topic/0TO6Q000000gQa7WAE/regulatory-information")!) {
-                deviceRow("SAFETY & REGULATORY", icon: "tag",
-                          subtitle: "Open official WHOOP safety and regulatory information.", enabled: true)
-            }.buttonStyle(.plain)
-
-            deviceRow("FIRMWARE CHECK", icon: "cpu",
-                      subtitle: "Updates disabled. Custom firmware flashing (0x53, 0x8E–0x90) is restricted to official signed images to prevent bricking.", enabled: false)
-
-            Button {
-                showRebootConfirmation = true
-            } label: {
-                deviceRow("REBOOT DEVICE", icon: "power",
-                          subtitle: store.band.isRebooting ? "WHOOP is restarting and will reconnect automatically..." : "Verified warm restart (0x1D). Preserves circular flash history without data loss.",
-                          enabled: store.band.isConnected && !store.band.isRebooting)
-            }
-            .buttonStyle(.plain)
-            .disabled(!store.band.isConnected || store.band.isRebooting)
-
-            deviceRow("ERASE DEVICE DATA", icon: "trash",
-                      subtitle: "Unavailable: protects stored circular buffer sensor history from irreversible deletion (FORCE_TRIM 0x19 quarantined).", enabled: false)
-        }
-        .padding(.horizontal, 24)
-        .padding(.bottom, 36)
-    }
-
-    private var regulatoryLabelsSheet: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("REGULATORY LABELS").font(StrapTypography.body(17, weight: .bold))
-                Text("STRAP cannot verify manufacturer regulatory markings from the band telemetry. Open WHOOP's official regulatory information instead of displaying invented labels.")
-                    .font(StrapTypography.body(13))
-                Link("VIEW OFFICIAL WHOOP REGULATORY INFORMATION",
-                     destination: URL(string: "https://support.whoop.com/s/topic/0TO6Q000000gQa7WAE/regulatory-information")!)
-                Spacer()
-            }
-            .padding(24)
-            .navigationTitle("Regulatory Labels")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) {
-                Button("Done") { showRegulatoryLabels = false }
-            } }
-        }
-    }
-
-    private func metadata(_ title: String, value: String, icon: String) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 23)).foregroundStyle(muted)
-            Text(title).font(StrapTypography.body(11, weight: .bold)).foregroundStyle(muted)
-            Text(value).font(StrapTypography.body(11, weight: .bold))
-        }
-    }
-
-    private func deviceRow(
-        _ title: String,
-        icon: String,
-        subtitle: String,
-        enabled: Bool,
-        isToggle: Bool = false,
-        toggleValue: Bool = false,
-        onToggle: ((Bool) -> Void)? = nil
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 16) {
-                Image(systemName: icon)
-                    .font(.system(size: 20))
-                    .frame(width: 26)
-                    .foregroundStyle(muted)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(StrapTypography.body(13, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.appFG)
-                    if isToggle {
-                        Text(subtitle)
-                            .font(StrapTypography.body(10))
-                            .foregroundStyle(muted)
-                    }
-                }
-                Spacer(minLength: 8)
-                if isToggle {
-                    Toggle(title, isOn: Binding(
-                        get: { toggleValue },
-                        set: { onToggle?($0) }
-                    ))
-                    .labelsHidden()
-                    .disabled(!enabled)
-                    .tint(Color.appGood)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .frame(minHeight: 58)
-            .background(panel, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.appCardBorder.opacity(0.5), lineWidth: 0.5)
-            )
-
-            if !isToggle {
-                Text(subtitle)
-                    .font(StrapTypography.body(11))
-                    .foregroundStyle(muted)
-                    .padding(.horizontal, 10)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .padding(.bottom, 22)
-    }
-}
-
-
 enum HomeRefreshConstants {
     static let diameter: CGFloat = 30.0
     static let arcStrokeWidth: CGFloat = 1.6
     static let arcTrimFraction: CGFloat = 0.84
     static let arcGapStartAngleDegrees: Double = -150.0
-    static let glyphStrokeWidth: CGFloat = 1.6
     static let glyphSize: CGFloat = 14.0
     static let indicatorToTitleGap: CGFloat = 14.0
     static let titleToRingsGap: CGFloat = 14.0
-}
-
-struct WhoopWGlyph: View, Equatable {
-    var color: Color = Color.appMuted.opacity(0.85)
-
-    static let pathPoints: [(start: CGPoint, end: CGPoint)] = [
-        (start: CGPoint(x: 1.2, y: 0.4), end: CGPoint(x: 3.4, y: 8.2)),
-        (start: CGPoint(x: 9.4, y: 0.4), end: CGPoint(x: 5.1, y: 13.8)),
-        (start: CGPoint(x: 10.8, y: 5.6), end: CGPoint(x: 13.6, y: 11.2))
-    ]
-
-    var body: some View {
-        Path { path in
-            for stroke in Self.pathPoints {
-                path.move(to: stroke.start)
-                path.addLine(to: stroke.end)
-            }
-        }
-        .stroke(color, style: StrokeStyle(lineWidth: HomeRefreshConstants.glyphStrokeWidth, lineCap: .round, lineJoin: .round))
-        .frame(width: HomeRefreshConstants.glyphSize, height: HomeRefreshConstants.glyphSize)
-    }
 }
 
 enum HomeHistoryRefresh {

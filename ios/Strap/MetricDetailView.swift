@@ -201,6 +201,7 @@ struct MetricDetailView: View {
         .padding(.top, 24)
         .padding(.bottom, 34)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("metricDetail.score")
     }
 
     @ViewBuilder

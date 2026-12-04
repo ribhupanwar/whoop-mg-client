@@ -5,10 +5,12 @@ import SwiftUI
 /// The hypnogram is a labelled four-class estimate, never a PSG reading.
 struct SleepAnalysisView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showMetricInfo = false
     @State private var showNeedInfo = false
     @State private var coachExpanded = false
-    @State private var historyWeekOffset = 0
+    @State private var historyRange: SleepHistoryRange = .week
+    @State private var historyOffset = 0
     @State private var recoveryExportURL: URL?
     @State private var sleepExportURL: URL?
     @State private var sleepExportError: String?
@@ -37,20 +39,7 @@ struct SleepAnalysisView: View {
         demo ? [] : (store.band.summary?.sleepPeriods ?? [])
     }
 
-    private var nights: [RecordedNight] {
-        demo ? [] : store.recordedNights
-    }
-
-    private var debt: Double? {
-        demo ? nil : SleepCoach.sleepDebt(nights: SleepCoach.recentNights(nights, ending: Date()))
-    }
-
-    // RecordedNight contains daily sleep duration and need, not historical staging.
-    // Don't fabricate restorative or per-stage typical values from reference artwork.
-    private var typicalRestorativeMinutes: Double? { nil }
-
-    private var typicalHoursVsNeededPct: Double? {
-        let recorded = nights
+    private func typicalHoursVsNeededPct(_ recorded: [RecordedNight]) -> Double? {
         let calendar = Calendar.current
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -68,12 +57,7 @@ struct SleepAnalysisView: View {
         return (ratios.reduce(0, +) / Double(ratios.count)).rounded()
     }
 
-    private func typicalRange(for stage: SleepStage) -> ClosedRange<Double>? {
-        // No historical per-stage distribution is available in RecordedNight.
-        nil
-    }
-
-    private var coachSummaryText: String {
+    private func coachSummaryText(debt: Double?) -> String {
         if let pct = reconciledHoursVsNeededPct, pct >= 80 {
             return "Your recorded sleep covered at least 80% of your estimated sleep need."
         }
@@ -84,32 +68,27 @@ struct SleepAnalysisView: View {
     }
 
     var body: some View {
+        let recorded = demo ? [] : store.recordedNights
+        let debt = SleepCoach.sleepDebt(nights: SleepCoach.recentNights(recorded, ending: Date()))
         Screen {
-            VStack(alignment: .leading, spacing: 0) {
-                performancePanel
-                componentsPanel
-                if !demo, !sleepPending, let reference = store.whoopComparison, reference.validate(),
-                   let session, reference.nightIsAligned(endUnixExclusive: session.endUnix) {
-                    Panel {
-                        SectionTitle("WHOOP reference · sleep")
-                        WhoopComparisonCell(label: "Sleep performance", reference: reference.sleepPerformance, local: analysis?.performancePct, unit: "pts")
-                        if let start = reference.sleepStart, let end = reference.sleepEnd {
-                            Text("Start difference: " + String(format: "%+.1f min", (Double(session.startUnix) - start.timeIntervalSince1970) / 60))
-                            Text("End difference: " + String(format: "%+.1f min", (Double(session.endUnix) - end.timeIntervalSince1970) / 60))
-                        }
+            performancePanel
+            lastNightPanel
+            componentsPanel
+            Panel { needPanel(typical: typicalHoursVsNeededPct(recorded)) }
+            consistencyPanel
+            efficiencyPanel
+            stressDetailPanel
+            historyPanel(recorded: recorded)
+            coachInsightCard(debt: debt)
+            coachButton
+            if !demo {
+                Panel {
+                    DisclosureGroup("Sleep research and exports") {
+                        researchDetails
                     }
+                    .font(StrapTypography.body(14, weight: .medium))
+                    .foregroundStyle(Color.appFG)
                 }
-                if !demo { experimentalScorePanel }
-                if sleepPending {
-                    Text("Waiting for band history to confirm sleep.")
-                        .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                }
-                lastNightPanel
-                consistencyPanel
-                efficiencyPanel
-                stressDetailPanel
-                weeklyPanel
-                coachButton
             }
         }
         .sheet(isPresented: $showSleepEditor) {
@@ -183,7 +162,7 @@ struct SleepAnalysisView: View {
         } message: {
             Text("Set the sleep end to the selected time? Only confirm if you have finished sleeping. This creates a manual correction; later band history will not extend it automatically. You can remove it using Automatic Detection.")
         }
-        .navigationTitle("TODAY")
+        .navigationTitle("Sleep")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showMetricInfo = true } label: {
@@ -196,7 +175,7 @@ struct SleepAnalysisView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("Sleep estimates").font(StrapTypography.body(24, weight: .bold))
-                        Text(performanceCaption)
+                        Text("Sleep performance compares classified sleep to baseline sleep need. An estimated score is labeled when gaps prevent a confirmed score.")
                         Text("Sleep stages use recorded heart rate, R-R intervals and movement. They are local estimates, not PSG-validated measurements. Missing intervals remain unclassified. Personal typical ranges require enough recorded nights.")
                         Text("Consistency compares recorded bed and wake times. Sleep stress needs seven nights of baseline. Empty chart days have no recorded reading.")
                     }.font(StrapTypography.body(16)).padding(24)
@@ -217,6 +196,8 @@ struct SleepAnalysisView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: session?.lifecycleID) { _, _ in clearExportLinks() }
+        .onChange(of: session?.startUnix) { _, _ in clearExportLinks() }
     }
 
     private var shortenedSleepDescription: String? {
@@ -254,55 +235,102 @@ struct SleepAnalysisView: View {
         demo || sleepPending ? nil : store.band.estimatedSleepPerformance
     }
 
+    private var performanceScoreText: String {
+        guard let performancePct, performancePct.isFinite else { return "—" }
+        return "\(Int(performancePct.rounded()))%"
+    }
+
     private var performancePanel: some View {
-        GeometryReader { geometry in
-            let diameter = min(geometry.size.width - 110, 180.0)
-            ZStack {
-                Circle().stroke(Color.appRaised, lineWidth: 12)
-                Circle().trim(from: 0, to: CGFloat(min(1, max(0, (performancePct ?? 0) / 100))))
-                    .stroke(Color.appSleep, style: StrokeStyle(lineWidth: 12, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                VStack(spacing: 4) {
-                    Text("STRAP").font(StrapTypography.body(14, weight: .light)).tracking(3)
-                        .foregroundStyle(Color.appMuted)
-                    HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text(performancePct.map { score in
-                            let prefix = analysis == nil && estimatedPerformancePct != nil ? "~" : ""
-                            return "\(prefix)\(Int(score.rounded()))"
-                        } ?? "—")
-                            .font(StrapTypography.metric(48, weight: .bold))
-                        if performancePct != nil { Text("%").font(StrapTypography.metric(28, weight: .bold)) }
-                    }
-                    Text("SLEEP\nPERFORMANCE")
-                        .font(StrapTypography.body(11, weight: .bold)).tracking(0.8)
-                        .multilineTextAlignment(.center)
-                    HStack(spacing: 2) {
-                        ForEach(0..<3, id: \.self) { index in
-                            Rectangle().fill(index == 1 ? Color.appMuted : Color.appRaised)
-                                .frame(width: 14, height: 3)
-                        }
-                    }.padding(.top, 4)
-                }.foregroundStyle(Color.appFG)
+        Panel {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AppLayout.cardInset) {
+                    sleepSummaryText
+                    Spacer(minLength: 0)
+                    sleepSummaryRing
+                }
+                VStack(alignment: .leading, spacing: AppLayout.cardInset) {
+                    sleepSummaryText
+                    sleepSummaryRing
+                }
             }
-            .frame(width: diameter, height: diameter)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !demo, canEndSleepNow {
+                Button(action: requestEndSleepNow) {
+                    Label("End Sleep Now", systemImage: "stop.circle")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.appSleep)
+                .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
+                .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
+                } message: {
+                    Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
+                }
+                .padding(.top, 12)
+            }
         }
-        .frame(height: 210)
-        .padding(.bottom, 20)
+    }
+
+    private var sleepSummaryText: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Time asleep").font(StrapTypography.body(14, weight: .semibold))
+            Label(demo ? SampleData.sleepHours : lastNightDurationText, systemImage: "moon.fill")
+                .font(StrapTypography.metric(30, weight: .bold))
+                .labelStyle(.titleAndIcon)
+                .accessibilityIdentifier("sleep.duration")
+            Text(performanceCaption)
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(Color.appFG)
+    }
+
+    private var sleepSummaryRing: some View {
+        let estimated = analysis == nil && estimatedPerformancePct != nil
+        return VStack(spacing: 4) {
+            RingView(progress: performancePct.map { $0 / 100 }, color: .appSleep,
+                     lineWidth: AppLayout.sleepSummaryRingStroke, size: AppLayout.sleepSummaryRingDiameter,
+                     centerText: performanceScoreText, centerFont: 29)
+            Text(estimated ? "Estimated score" : "Sleep performance")
+                .font(StrapTypography.body(11, weight: .semibold))
+                .foregroundStyle(Color.appMuted)
+        }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Sleep performance, \(percentText(performancePct)). \(performanceCaption)")
+        .accessibilityLabel("Sleep performance")
+        .accessibilityValue(estimated ? "Estimated \(performanceScoreText)" : performanceScoreText)
+        .accessibilityIdentifier("sleep.summary")
     }
 
     private var performanceCaption: String {
-        if demo {
-            return "Sample: 66% of your needed sleep last night."
+        if demo { return "Sample night" }
+        if sleepPending { return "Waiting for band history to confirm sleep." }
+        if store.band.isAnalyzingHistory { return "Updating the saved night…" }
+        if let analysis {
+            return "\(CoachFormat.duration(analysis.needHours)) baseline sleep need"
         }
-        if store.band.isAnalyzingHistory { return "Recalculating the saved night…" }
-        guard let analysis else {
-            if estimatedPerformancePct != nil { return "Estimated from classified sleep. Some of the session was unclassified." }
-            return session?.durationReason ?? "needs an overnight capture"
+        if estimatedPerformancePct != nil { return "Estimate from classified intervals" }
+        if session?.displayAsleepDuration != nil { return "Duration estimate from classified intervals" }
+        if session != nil { return "Sleep duration unavailable for this window" }
+        return "An overnight capture is needed"
+    }
+
+    private var researchDetails: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            experimentalScorePanel
+            if !sleepPending, let reference = store.whoopComparison, reference.validate(),
+               let session, reference.nightIsAligned(endUnixExclusive: session.endUnix) {
+                SectionTitle("WHOOP reference · sleep")
+                WhoopComparisonCell(label: "Sleep performance", reference: reference.sleepPerformance, local: analysis?.performancePct, unit: "pts")
+                if let start = reference.sleepStart, let end = reference.sleepEnd {
+                    Text("Start difference " + String(format: "%+.1f min", (Double(session.startUnix) - start.timeIntervalSince1970) / 60))
+                    Text("End difference " + String(format: "%+.1f min", (Double(session.endUnix) - end.timeIntervalSince1970) / 60))
+                }
+            }
+            diagnosticDisclosures
         }
-        return "\(CoachFormat.duration(analysis.hours)) estimated asleep of \(CoachFormat.duration(analysis.needHours)) base need. Local score, not WHOOP's score."
+        .padding(.top, 8)
     }
 
     private var experimentalScorePanel: some View {
@@ -421,95 +449,100 @@ struct SleepAnalysisView: View {
     }
 
     private var lastNightPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        Panel {
             HStack {
-                Text("Last Night's Sleep")
+                Text("Last night")
                     .font(StrapTypography.body(20, weight: .bold))
-                    .foregroundStyle(Color.appFG)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !demo, editablePeriod != nil {
                     Button(action: openSleepEditor) {
-                        Label("EDIT", systemImage: "pencil")
-                            .font(StrapTypography.body(12, weight: .bold))
+                        Label("Edit", systemImage: "pencil")
+                            .font(StrapTypography.body(14, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 44)
                     }
-                    .foregroundStyle(Color.appFG)
+                    .accessibilityLabel("Edit time in bed")
+                    .accessibilityIdentifier("sleep.edit")
                 }
             }
-            Text("Today vs. prior 30 days")
-                .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                .padding(.top, 4).padding(.bottom, 16)
-            Panel {
-            CardHead(title: "Hours of sleep")
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(demo ? SampleData.sleepHours : lastNightDurationText)
-                    .font(StrapTypography.metric(34, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-                Spacer()
-            }
-            .padding(.bottom, 8)
-
-            if !demo, canEndSleepNow {
-                Button(action: requestEndSleepNow) {
-                    Label("END SLEEP NOW", systemImage: "stop.circle")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+            if let domain = nightDomain {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { nightTimes(domain) }
+                    VStack(alignment: .leading, spacing: 8) { nightTimes(domain) }
                 }
-                .buttonStyle(.bordered)
-                .tint(Color.appSleep)
-                .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
-                .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
-                } message: {
-                    Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
+                .padding(.vertical, 12)
+                Divider().overlay(Color.appLine).padding(.bottom, 16)
+                if !stageSegments.isEmpty {
+                    StageHypnogram(domain: domain, segments: stageSegments)
+                        .padding(.bottom, 20)
                 }
-                .padding(.bottom, 12)
-            }
-
-            if demo {
-                LineChart(
-                    values: SampleData.sleepHRSeries,
-                    color: .appSleep,
-                    minY: 30,
-                    maxY: 110,
-                    height: 160,
-                    yLabels: ["110", "90", "70", "50", "30"],
-                    xLabels: ["00:26", "07:33"]
-                )
-                .padding(.bottom, 4)
-            } else if let session, !session.heartRate.isEmpty {
-                SleepHeartRateChart(session: session)
-                    .padding(.bottom, 4)
-                Text("Per-minute HR within this sleep window. Gaps mean missing data.")
-                    .font(StrapTypography.body(10.5))
-                    .foregroundStyle(Color.appMuted)
-                    .padding(.bottom, 8)
+                stagingPanel
+                Divider().overlay(Color.appLine).padding(.vertical, 16)
+                SleepHeartRateChart(domain: domain, heartRate: demo ? Self.sampleHeartRate : session?.heartRate ?? [])
             } else {
-                EmptyState(
-                    title: "wear it overnight",
-                    detail: "Heart rate through the night appears once a capture covers it."
-                )
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.appRaised))
-                .padding(.bottom, 8)
+                EmptyState(title: "No overnight record", detail: "Bedtime, wake time and recorded sensor data appear after sleep is detected.")
             }
-
-            Divider()
-                .overlay(Color.appLine)
-                .padding(.vertical, 14)
-
-            stagingPanel
-
-            needPanel
-                .padding(.top, 14)
-
-            coachInsightCard
-
-            diagnosticDisclosures
-                .padding(.top, 14)
+            if !demo, sleepPending || session?.isComplete == false {
+                Button {
+                    if store.band.isConnected { store.band.readHistory() }
+                    else { store.connectBand() }
+                } label: {
+                    Label(store.band.status == .draining ? "Syncing sleep history…" : "Sync sleep history",
+                          systemImage: "arrow.clockwise")
+                        .frame(minHeight: 44)
+                }
+                .disabled(store.band.status == .draining || store.band.status == .authenticating)
+                .padding(.top, 8)
             }
         }
+        .foregroundStyle(Color.appFG)
     }
+
+    private var nightDomain: SleepTimeDomain? {
+        if demo { return Self.sampleNight }
+        guard let session, session.endUnix > session.startUnix else { return nil }
+        return SleepTimeDomain(startUnix: session.startUnix, endUnix: session.endUnix)
+    }
+
+    @ViewBuilder
+    private func nightTimes(_ domain: SleepTimeDomain) -> some View {
+        splitValue(domain.clock(domain.startUnix), label: "Bedtime")
+        splitValue(domain.clock(domain.endUnix), label: "Wake time")
+        splitValue(CoachFormat.duration(Double(domain.endUnix - domain.startUnix) / 3600), label: "In bed")
+    }
+
+    private var stageSegments: [SleepStageSegment] {
+        demo ? Self.sampleSegments : staging?.segments ?? []
+    }
+
+    // The design preview is deterministic and explicitly marked synthetic.
+    // These intervals sum to the published sample duration on the dashboard.
+    private static let sampleNight = SleepTimeDomain(startUnix: 1_798_416_000, endUnix: 1_798_440_960)
+
+    private static let sampleSegments: [SleepStageSegment] = {
+        let stages: [(SleepStage, Int)] = [
+            (.wake, 15), (.light, 35), (.deep, 37), (.light, 27), (.rem, 26),
+            (.wake, 12), (.light, 24), (.deep, 38), (.light, 33), (.rem, 32),
+            (.wake, 15), (.light, 39), (.rem, 26), (.light, 32), (.wake, 25)
+        ]
+        var start = sampleNight.startUnix
+        return stages.map { stage, minutes in
+            let end = start + minutes * 60
+            defer { start = end }
+            return SleepStageSegment(startUnix: start, endUnix: end, stage: stage)
+        }
+    }()
+
+    private static let sampleHeartRate: [SleepHRPoint] = {
+        let span = (sampleNight.endUnix - sampleNight.startUnix) / 60
+        let shape = SampleData.sleepHRSeries
+        return (0..<span).compactMap { minute in
+            guard !(173..<196).contains(minute) else { return nil }
+            let point = min(shape.count - 1, minute * shape.count / span)
+            return SleepHRPoint(unix: sampleNight.startUnix + minute * 60, bpm: shape[point])
+        }
+    }()
 
     private var wakeEventText: String {
         session.map { "\($0.movementBouts)" } ?? "—"
@@ -591,30 +624,17 @@ struct SleepAnalysisView: View {
                 )
             }
         }
-        .onChange(of: session?.startUnix) { _, _ in
-            sleepExportURL = nil
-            recoveryExportURL = nil
-        }
-        .onChange(of: session?.endUnix) { _, _ in
-            sleepExportURL = nil
-            recoveryExportURL = nil
-        }
+    }
+
+    private func clearExportLinks() {
+        sleepExportURL = nil
+        recoveryExportURL = nil
+        sleepExportError = nil
     }
 
     private var diagnosticDisclosures: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let staging, !staging.segments.isEmpty, let session {
-                DisclosureGroup("Sleep timeline") {
-                    StageHypnogram(
-                        segments: staging.segments,
-                        startUnix: session.startUnix,
-                        endUnix: session.endUnix
-                    )
-                }
-                .font(StrapTypography.body(12, weight: .medium))
-                .tint(Color.appMuted)
-                .padding(.top, 4)
-
                 DisclosureGroup("About estimated stages") {
                     Hint("Window \(clock(session.startUnix))–\(clock(session.endUnix)). \(staging.epochs) estimated epochs; \(Int((staging.hrCoverage * 100).rounded()))% valid HR seconds. Blank intervals are unclassified. An approximation, not PSG-validated or WHOOP's staging.")
                 }
@@ -622,27 +642,21 @@ struct SleepAnalysisView: View {
                 .tint(Color.appMuted)
             }
 
-            if !demo, let session, !session.isComplete {
-                Button {
-                    if store.band.isConnected { store.band.readHistory() }
-                    else { store.connectBand() }
-                } label: {
-                    Label(store.band.status == .draining ? "Syncing sleep history…" : "Sync sleep history",
-                          systemImage: "arrow.clockwise")
-                }
-                .disabled(store.band.status == .draining || store.band.status == .authenticating)
-                .padding(.top, 4)
-                Hint("Keep the strap nearby while syncing. Saved raw captures are recovered automatically when the app opens. Time the strap did not record cannot be reconstructed.")
-            }
-
             if !demo, session != nil {
                 Button {
                     preparingSleepExport = true
                     sleepExportError = nil
+                    let requestedSession = store.band.latestSleepSession
                     Task {
-                        do { sleepExportURL = try await store.band.exportSleepDiagnostics() }
-                        catch { sleepExportError = error.localizedDescription }
-                        preparingSleepExport = false
+                        defer { preparingSleepExport = false }
+                        do {
+                            let url = try await store.band.exportSleepDiagnostics()
+                            guard store.band.latestSleepSession == requestedSession else { return }
+                            sleepExportURL = url
+                        } catch {
+                            guard store.band.latestSleepSession == requestedSession else { return }
+                            sleepExportError = error.localizedDescription
+                        }
                     }
                 } label: {
                     Label(preparingSleepExport ? "Preparing sleep export…" : "Export sleep + wake context",
@@ -726,16 +740,6 @@ struct SleepAnalysisView: View {
         }
     }
 
-    private var stagingTrailing: String {
-        if demo { return "sample" }
-        guard let staging, !staging.segments.isEmpty, staging.asleepMinutes > 0 else { return "—" }
-        if staging.reason != nil {
-            return "Partial · \(Int((staging.hrCoverage * 100).rounded()))% HR"
-        }
-        let pct = staging.restorativeMinutes / staging.asleepMinutes * 100.0
-        return String(format: "%.0f%% restorative", pct)
-    }
-
     private func stagingMinutes(_ staging: SleepStaging) -> [SleepStage: Double] {
         [
             .deep: staging.deepMinutes,
@@ -745,116 +749,58 @@ struct SleepAnalysisView: View {
         ]
     }
 
-    private func segments(for staging: SleepStaging) -> [SplitBar.Segment] {
-        splitSegments(stagingMinutes(staging))
-    }
-
-    private func splitSegments(_ minutes: [SleepStage: Double]) -> [SplitBar.Segment] {
-        let total = max(1, session.map { $0.timeInBedHours * 60 } ?? minutes.values.reduce(0, +))
-        var result = [SleepStage.wake, .light, .deep, .rem].map { stage in
-            SplitBar.Segment(fraction: (minutes[stage] ?? 0) / total, color: stage.color)
-        }
-        if let session, session.unclassifiedHours > 0 {
-            result.append(SplitBar.Segment(fraction: session.unclassifiedHours * 60 / total, color: .appRaised))
-        }
-        return result
-    }
-
-    // WHOOP-style stacked stage distribution matching official layout and typical ranges
     private func stageValues(_ minutes: [SleepStage: Double]) -> some View {
         let total = max(1.0, session.map { $0.timeInBedHours * 60 } ?? minutes.values.reduce(0, +))
         let displayed = SleepStageDisplay.rounded(stageMinutes: minutes, windowMinutes: total)
-        return VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                HStack(spacing: 6) {
-                    TypicalRangeLegendIcon()
-                    Text("TYPICAL RANGE")
-                        .font(StrapTypography.body(10, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.appMuted)
-                }
-                Spacer()
-                HStack(spacing: 5) {
-                    Text("DURATION")
-                        .font(StrapTypography.body(10, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.appMuted)
-                    Text(displayed.duration(displayed.window))
-                        .font(StrapTypography.metric(16, weight: .bold))
-                        .foregroundStyle(Color.appFG)
-                }
-            }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Stage distribution")
+                .font(StrapTypography.body(14, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            Text("Share of time in bed")
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
             ForEach([SleepStage.wake, .light, .deep, .rem]) { stage in
-                let value = minutes[stage] ?? 0
-                let fraction = min(1.0, max(0.0, value / total))
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
-                        ZStack {
-                            Circle()
-                                .strokeBorder(stage.color, lineWidth: 1.5)
-                                .background(Circle().fill(stage.color.opacity(0.12)))
-                            Image(systemName: stage.icon)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(stage.color)
-                        }
-                        .frame(width: 23, height: 23)
-                        Text(stage == .deep ? "SWS (DEEP)" : stage.title.uppercased())
-                            .font(StrapTypography.body(12, weight: .bold))
-                            .tracking(0.5)
-                        Text(String(format: "%.0f%%", fraction * 100))
-                            .font(StrapTypography.body(11, weight: .medium))
-                            .foregroundStyle(stage.color)
-                        Spacer()
-                        Text(displayed.duration(displayed.stages[stage] ?? 0))
-                            .font(StrapTypography.metric(19, weight: .bold))
-                    }
-                    SleepStageDistributionBar(fraction: fraction, color: stage.color, typicalRange: typicalRange(for: stage))
-                        .frame(height: 15)
-                }
+                stageRow(stage == .deep ? "Deep (SWS)" : stage.title, color: stage.color,
+                         minutes: displayed.duration(displayed.stages[stage] ?? 0), fraction: (minutes[stage] ?? 0) / total)
             }
             if let session, session.unclassifiedHours > 0 {
-                HStack {
-                    Text("UNCLASSIFIED")
-                        .foregroundStyle(Color.appMuted)
-                    Spacer()
-                    Text(displayed.duration(displayed.unclassified))
-                }
-                .font(StrapTypography.body(12, weight: .medium))
+                stageRow("Unclassified", color: .appSleepUnclassified,
+                         minutes: displayed.duration(displayed.unclassified), fraction: session.unclassifiedHours * 60 / total,
+                         unclassified: true)
             }
-            Divider().overlay(Color.appLine).padding(.top, 2)
-            HStack(alignment: .center) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color(red: 0.93, green: 0.39, blue: 0.86))
-                    .frame(width: 12, height: 12)
-                Text("RESTORATIVE SLEEP")
-                    .font(StrapTypography.body(12, weight: .bold))
-                    .tracking(0.5)
+            Divider().overlay(Color.appLine)
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Restorative sleep").font(StrapTypography.body(14, weight: .semibold))
+                    Text("Classified deep + REM").font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
+                }
                 Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(displayed.duration(displayed.restorative))
-                        .font(StrapTypography.metric(19, weight: .bold))
-                        .foregroundStyle(Color.appFG)
-                    if let baseline = typicalRestorativeMinutes {
-                        HStack(spacing: 3) {
-                            Image(systemName: "triangle.fill")
-                                .font(.system(size: 6))
-                                .rotationEffect(Double(displayed.restorative) >= baseline ? .zero : .degrees(180))
-                                .foregroundStyle(Double(displayed.restorative) >= baseline ? Color.appGood : Color.appWarn)
-                            Text(CoachFormat.duration(baseline / 60.0))
-                                .font(StrapTypography.metric(11, weight: .medium))
-                                .foregroundStyle(Color.appMuted)
-                        }
-                    }
-                }
+                Text(displayed.duration(displayed.restorative)).font(StrapTypography.metric(19, weight: .bold))
             }
-            .padding(.top, 4)
+            .accessibilityElement(children: .combine)
         }
-        .padding(.bottom, 8)
     }
 
-    // MARK: Hours vs. needed detail (WHOOP card parity)
+    private func stageRow(_ title: String, color: Color, minutes: String, fraction: Double,
+                          unclassified: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(StrapTypography.body(13, weight: .semibold))
+                Text(fraction.formatted(.percent.precision(.fractionLength(0))))
+                    .font(StrapTypography.metric(12))
+                    .foregroundStyle(Color.appMuted)
+                Spacer(minLength: 4)
+                Text(minutes).font(StrapTypography.metric(17, weight: .semibold))
+            }
+            SleepStageDistributionBar(fraction: fraction, color: color, hatched: unclassified)
+                .frame(height: AppLayout.sleepStageTrackHeight)
+        }
+        .accessibilityElement(children: .combine)
+    }
 
-    private var needPanel: some View {
+    // MARK: Hours vs. needed
+
+    private func needPanel(typical: Double?) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("HOURS VS. NEEDED")
@@ -878,14 +824,14 @@ struct SleepAnalysisView: View {
                         .font(StrapTypography.metric(34, weight: .bold))
                         .foregroundStyle(Color.appFG)
                     if let pct = (demo ? Double(SampleData.hoursVsNeeded) : reconciledHoursVsNeededPct),
-                       let typical = typicalHoursVsNeededPct {
+                       let typical {
                         Image(systemName: "triangle.fill")
                             .font(.system(size: 9))
                             .rotationEffect(pct >= typical ? .zero : .degrees(180))
                             .foregroundStyle(pct >= typical ? Color.appGood : Color.appWarn)
                     }
                 }
-                if let typical = typicalHoursVsNeededPct {
+                if let typical {
                     Text(String(format: "%.0f%% typical (recorded nights)", typical))
                         .font(StrapTypography.metric(13, weight: .medium))
                         .foregroundStyle(Color.appMuted)
@@ -969,37 +915,35 @@ struct SleepAnalysisView: View {
             .font(StrapTypography.body(11, weight: .medium))
             .tint(Color.appMuted)
         }
-        .padding(16)
-        .background(Color.adaptive(dark: 0x16181D, light: 0xFFFFFF), in: RoundedRectangle(cornerRadius: 12))
         .foregroundStyle(Color.appFG)
     }
 
-    private var coachInsightCard: some View {
+    private func coachInsightCard(debt: Double?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
-                ZStack {
-                    Circle().fill(Color(hex: 0x31384D))
-                        .frame(width: 28, height: 28)
-                    Text("W")
-                        .font(StrapTypography.body(13, weight: .bold))
-                        .foregroundStyle(Color(hex: 0x8FA4DC))
-                }
+                Image(systemName: "moon.stars.fill")
+                    .foregroundStyle(Color.appSleep)
+                    .frame(width: 28, height: 28)
+                    .background(Color.appRaised, in: Circle())
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(coachSummaryText)
+                    Text(coachSummaryText(debt: debt))
                         .font(StrapTypography.body(12, weight: .medium))
                         .foregroundStyle(Color.appFG)
                         .lineLimit(coachExpanded ? nil : 2)
                 }
                 Spacer()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { coachExpanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { coachExpanded.toggle() }
                 } label: {
-                    Image(systemName: coachExpanded ? "chevron.down" : "chevron.up")
+                    Image(systemName: coachExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Color.appMuted)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
+                .accessibilityLabel(coachExpanded ? "Collapse sleep insight" : "Expand sleep insight")
             }
-            if let debt = debt, debt > 0.05 {
+            if let debt, debt > 0.05 {
                 Divider().overlay(Color.white.opacity(0.08))
                 HStack(spacing: 8) {
                     RoundedRectangle(cornerRadius: 2)
@@ -1108,17 +1052,15 @@ struct SleepAnalysisView: View {
                 Spacer()
                 Text(demo ? SampleData.sleepHours : asleepHours.map(CoachFormat.duration) ?? "—").font(StrapTypography.metric(16))
             }.padding(.bottom, 8)
-            if let session {
-                SleepEfficiencyTimeline(session: session)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Sleep efficiency timeline, blue intervals asleep, light intervals awake, hatched intervals unclassified")
+            if let domain = nightDomain {
+                SleepEfficiencyTimeline(domain: domain, segments: stageSegments)
+                if let session, session.unclassifiedHours > 0 {
+                    Hint("\(CoachFormat.duration(session.unclassifiedHours)) of time in bed is unclassified.")
+                        .padding(.top, 8)
+                }
+            } else {
+                EmptyState(title: "Needs an overnight capture", detail: "Recorded asleep and awake intervals appear here.")
             }
-            else if demo {
-                VStack(spacing: 12) {
-                    SleepStageDistributionBar(fraction: 0.84, color: .appSleep)
-                    SleepStageDistributionBar(fraction: 0.16, color: Color(hex: 0xCCCCCC))
-                }.frame(height: 42)
-            } else { EmptyState(title: "Needs an overnight capture", detail: "Recorded asleep and awake intervals appear here.") }
             HStack {
                 Text("AWAKE").font(StrapTypography.body(10, weight: .bold)).tracking(0.7)
                 Spacer()
@@ -1128,7 +1070,7 @@ struct SleepAnalysisView: View {
             HStack {
                 Text("MOVEMENT BOUTS").font(StrapTypography.body(11, weight: .bold)).tracking(0.7)
                 Spacer()
-                Text(wakeEventText).font(StrapTypography.metric(16))
+                Text(demo ? String(SampleData.wakeEvents) : wakeEventText).font(StrapTypography.metric(16))
             }
         }.foregroundStyle(Color.appFG)
     }
@@ -1206,216 +1148,216 @@ struct SleepAnalysisView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: Weekly trends
+    // MARK: Sleep history
 
-    private var weeklyPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Button("Previous week") { historyWeekOffset -= 1 }
-                Spacer()
-                Button("Next week") { historyWeekOffset = min(0, historyWeekOffset + 1) }.disabled(historyWeekOffset == 0)
-            }.font(StrapTypography.body(12)).padding(.vertical, 10)
-            if !store.whoopImportedDays.isEmpty {
-                Hint("WHOOP imported sleep fills dates without a local night. Reported stage totals are shown as totals, never as an invented timeline.")
-            }
-            Text("Weekly Trends").font(StrapTypography.body(20, weight: .semibold))
-                .padding(.vertical, 16)
-            weeklyCard("Sleep performance") {
-                SleepTrendChart(dates: weekDates, values: weekPerformance)
-            }
-            weeklyCard("Hours vs. needed (hours)") {
-                ChartLegend(items: [("HOURS OF SLEEP", .appSleep), ("SLEEP NEEDED", .appGood)])
-                SleepTrendChart(dates: weekDates, values: weekSleep, secondary: weekNeed,
-                                style: .line, maximum: 12, format: CoachFormat.duration)
-            }
-            weeklyCard("Hours vs. needed (%)") {
-                SleepTrendChart(dates: weekDates, values: zip(weekSleep, weekNeed).map { sleep, need in
-                    guard let sleep, let need, need > 0 else { return nil }
-                    return min(100, sleep / need * 100)
-                })
-            }
-            weeklyCard("Restorative sleep (hours)") {
-                ChartLegend(items: [("DEEP SLEEP", SleepStage.deep.color), ("REM SLEEP", SleepStage.rem.color)])
-                SleepTrendChart(dates: weekDates, values: weekStage(.rem), secondary: weekStage(.deep),
-                                style: .stacked, maximum: 6, color: SleepStage.rem.color,
-                                secondaryColor: SleepStage.deep.color, format: CoachFormat.duration)
-            }
-            weeklyCard("Sleep consistency") {
-                SleepTrendChart(dates: weekDates, values: weekConsistency)
-            }
-            weeklyCard("Time in bed") {
-                SleepTrendChart(dates: weekDates, values: weekBedWake.map { $0?.0 },
-                                secondary: weekBedWake.map { $0?.1 }, style: .range,
-                                maximum: 960, format: bedClock)
-            }
-            weeklyCard("Sleep efficiency") {
-                SleepTrendChart(dates: weekDates, values: weekEfficiency, style: .line, maximum: 100, minimum: 75)
-            }
-            weeklyCard("Sleep debt") {
-                SleepTrendChart(dates: weekDates, values: weekDebt, maximum: max(180, (weekDebt.compactMap { $0 }.max() ?? 0) * 1.2),
-                                format: { CoachFormat.duration($0 / 60) })
-            }
-            weeklyCard("Sleep stress") {
-                ChartLegend(items: [("HIGH", .appWarn), ("MEDIUM", .appGood), ("LOW", Color(hex: 0x65ADE0))])
-                if demo {
-                    SleepTrendChart(dates: weekDates,
-                                    values: SampleData.weeklyStressSegments.map { $0[2] },
-                                    secondary: SampleData.weeklyStressSegments.map { $0[1] },
-                                    tertiary: SampleData.weeklyStressSegments.map { $0[0] },
-                                    style: .stacked, color: Color(hex: 0x65ADE0), format: { _ in "" })
-                } else {
-                    EmptyState(title: "Nightly stress history unavailable", detail: "The latest night's baseline-based stress split appears above. Historical stress windows have not been retained.")
-                }
-            }
-        }.foregroundStyle(Color.appFG)
+    private enum SleepHistoryRange: Int, CaseIterable, Identifiable {
+        case week = 7, month = 30, quarter = 90
+        var id: Int { rawValue }
     }
 
-    private func weeklyCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private struct HistoryReading {
+        var sleep: Double? = nil
+        var need: Double? = nil
+        var performance: Double? = nil
+        var efficiency: Double? = nil
+        var consistency: Double? = nil
+        var deep: Double? = nil
+        var rem: Double? = nil
+        var bedWake: (Double, Double)? = nil
+        var debtMinutes: Double? = nil
+    }
+
+    private func historyPanel(recorded: [RecordedNight]) -> some View {
+        let calendar = Calendar.current
+        let imported = demo ? [:] : store.whoopImportedDays
+        let sessions = demo ? [] : store.band.summary?.sleepSessions ?? []
+        let dayMetrics = demo ? [] : store.historyDays
+        let recordedByDay = Dictionary(recorded.map { ($0.dateKey, $0) }, uniquingKeysWith: { first, _ in first })
+        let performance = Dictionary(dayMetrics.map { ($0.dateKey, $0.sleepPerformancePct) }, uniquingKeysWith: { first, _ in first })
+        let sessionByDay = Dictionary(sessions.map { session in
+            (JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix)), calendar: calendar), session)
+        }, uniquingKeysWith: { first, second in first.timeInBedHours < second.timeInBedHours ? second : first })
+        let keys = Set(recordedByDay.keys).union(sessionByDay.keys).union(imported.keys)
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        let oldest = keys.min().flatMap { formatter.date(from: $0) }
+        let latest = demo ? Date(timeIntervalSince1970: Double(Self.sampleNight.endUnix)) :
+            keys.max().flatMap { formatter.date(from: $0) } ?? Date()
+        let count = historyRange.rawValue
+        let end = calendar.startOfDay(for: latest)
+        let dates = ((1 - count)...0).compactMap {
+            calendar.date(byAdding: .day, value: $0 + historyOffset * count, to: end)
+        }
+        let canGoBack = dates.first.map { first in oldest.map { $0 < first } ?? false } ?? false
+        let readings = demo ? sampleHistory(dates: dates) : historyReadings(
+            dates: dates, calendar: calendar, recordedByDay: recordedByDay, performance: performance,
+            sessionByDay: sessionByDay, complete: sessions.filter(\.isComplete), imported: imported)
+        let debt = readings.map(\.debtMinutes)
+        let needMax = max(12, readings.compactMap(\.need).max() ?? 0, readings.compactMap(\.sleep).max() ?? 0)
+        let restorativeMax = max(6, readings.compactMap { value -> Double? in
+            guard let deep = value.deep, let rem = value.rem else { return nil }
+            return deep + rem
+        }.max() ?? 0)
+        let bedtimeMax = max(960, readings.compactMap { $0.bedWake?.1 }.max() ?? 0)
+
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            Text("Sleep history")
+                .font(StrapTypography.body(20, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+                .padding(.vertical, 12)
+            if demo || !keys.isEmpty {
+                Picker("History range", selection: $historyRange) {
+                    ForEach(SleepHistoryRange.allCases) { range in
+                        Text("\(range.rawValue) days").tag(range)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("sleep.history.range")
+                .onChange(of: historyRange) { _, _ in historyOffset = 0 }
+                HStack {
+                    Button("Previous period", systemImage: "chevron.left") { historyOffset -= 1 }
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .disabled(!canGoBack)
+                    Spacer()
+                    if let first = dates.first, let last = dates.last {
+                        Text("\(first.formatted(.dateTime.month(.abbreviated).day())) – \(last.formatted(.dateTime.month(.abbreviated).day()))")
+                            .font(StrapTypography.body(13, weight: .semibold))
+                    }
+                    Spacer()
+                    Button("Next period", systemImage: "chevron.right") { historyOffset += 1 }
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .disabled(historyOffset == 0)
+                }
+                if !imported.isEmpty {
+                    Hint("Imported values fill dates without a local sleep record.")
+                }
+                historyCard("Sleep performance") {
+                    SleepTrendChart(dates: dates, values: readings.map(\.performance))
+                }
+                historyCard("Hours of sleep and sleep need") {
+                    ChartLegend(items: [("ASLEEP", .appSleep), ("SLEEP NEED", .appGood)])
+                    SleepTrendChart(dates: dates, values: readings.map(\.sleep), secondary: readings.map(\.need),
+                                    style: .line, maximum: needMax, format: CoachFormat.duration)
+                }
+                historyCard("Hours vs. needed") {
+                    SleepTrendChart(dates: dates, values: readings.map { reading in
+                        guard let sleep = reading.sleep, let need = reading.need, need > 0 else { return nil }
+                        return min(100, sleep / need * 100)
+                    })
+                }
+                historyCard("Restorative sleep") {
+                    ChartLegend(items: [("REM", SleepStage.rem.color), ("DEEP", SleepStage.deep.color)])
+                    SleepTrendChart(dates: dates, values: readings.map(\.rem), secondary: readings.map(\.deep),
+                                    style: .stacked, maximum: restorativeMax, color: SleepStage.rem.color,
+                                    secondaryColor: SleepStage.deep.color, format: CoachFormat.duration)
+                }
+                historyCard("Sleep consistency") {
+                    SleepTrendChart(dates: dates, values: readings.map(\.consistency))
+                }
+                historyCard("Time in bed") {
+                    SleepTrendChart(dates: dates, values: readings.map { $0.bedWake?.0 },
+                                    secondary: readings.map { $0.bedWake?.1 }, style: .range,
+                                    maximum: bedtimeMax, format: bedClock)
+                }
+                historyCard("Sleep efficiency") {
+                    SleepTrendChart(dates: dates, values: readings.map(\.efficiency), style: .line)
+                }
+                historyCard("Sleep debt") {
+                    SleepTrendChart(dates: dates, values: debt, maximum: max(180, (debt.compactMap { $0 }.max() ?? 0) * 1.2),
+                                    format: { CoachFormat.duration($0 / 60) })
+                }
+                historyCard("Sleep stress") {
+                    EmptyState(title: "Nightly stress history unavailable", detail: "The latest night's stress split appears in Sleep stress.")
+                }
+            } else {
+                Panel {
+                    EmptyState(title: "No sleep history", detail: "Trends appear when sleep records are available.")
+                }
+            }
+        }
+        .foregroundStyle(Color.appFG)
+    }
+
+    private func historyCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         Panel(gradient: .dashboardCard) {
             CardHead(title: title)
             content()
         }
     }
 
-    private var weekDates: [Date] {
-        let end = demo ? Date() : (nights.sorted { $0.dateKey < $1.dateKey }.last.flatMap { night in
-            let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd"
-            return formatter.date(from: night.dateKey)
-        } ?? Date())
-        return (-6...0).compactMap { Calendar.current.date(byAdding: .day, value: $0 + historyWeekOffset * 7, to: Calendar.current.startOfDay(for: end)) }
-    }
-
-    private func dayKey(_ date: Date) -> String { JournalStore.dayKey(for: date) }
-    private var weekSessions: [SleepSession?] {
-        weekDates.map { date in
-            (store.band.summary?.sleepSessions ?? []).filter {
-                Calendar.current.isDate(Date(timeIntervalSince1970: TimeInterval($0.endUnix)), inSameDayAs: date)
-            }.max { $0.timeInBedHours < $1.timeInBedHours }
-        }
-    }
-    private var weekSleep: [Double?] {
-        demo ? SampleData.weeklyHoursSleep.map(Optional.some) : weekDates.map { date in
-            nights.first { $0.dateKey == dayKey(date) }?.actualHours
-        }
-    }
-    private var weekNeed: [Double?] {
-        if demo { return SampleData.weeklyHoursNeeded.map(Optional.some) }
-        let recorded = nights
-        return weekDates.map { date in
-            guard let night = recorded.first(where: { $0.dateKey == dayKey(date) }) else { return nil }
-            return SleepCoach.scoredNightNeed(baseNeedHours: night.neededHours,
-                priorNights: recorded, wakeDate: date).totalHours
-        }
-    }
-    private var weekPerformance: [Double?] {
-        demo ? SampleData.weeklySleepPerformance.map(Optional.some) : weekDates.map { date in
-            store.historyDays.first { $0.dateKey == dayKey(date) }?.sleepPerformancePct
-        }
-    }
-    private var weekEfficiency: [Double?] {
-        demo ? SampleData.weeklyEfficiency.map(Optional.some) : weekDates.enumerated().map { index, date in
-            if let session = weekSessions[index] { return session.efficiencyPct }
-            return store.whoopImportedDays[dayKey(date)]?.efficiency
-        }
-    }
-    private var weekConsistency: [Double?] {
-        if demo { return SampleData.weeklyConsistency.map(Optional.some) }
-        return weekDates.map { date in
-            let spans = (store.band.summary?.sleepSessions ?? []).filter {
-                $0.isComplete && $0.endUnix < Int(date.addingTimeInterval(86400).timeIntervalSince1970)
-            }.suffix(7).map { NightSpan(startUnix: $0.startUnix, endUnix: $0.endUnix) }
-            guard weekSessions[weekDates.firstIndex(of: date) ?? 0] != nil else {
-                return store.whoopImportedDays[dayKey(date)]?.consistency
+    private func historyReadings(dates: [Date], calendar: Calendar, recordedByDay: [String: RecordedNight],
+                                 performance: [String: Double?], sessionByDay: [String: SleepSession],
+                                 complete: [SleepSession], imported: [String: WhoopImportedDay]) -> [HistoryReading] {
+        var consistencyEnd = 0
+        return dates.map { date in
+            let key = JournalStore.dayKey(for: date, calendar: calendar)
+            let night = recordedByDay[key]
+            let preceding = (1...SleepCoach.debtWindowNights).compactMap { offset -> RecordedNight? in
+                guard let day = calendar.date(byAdding: .day, value: -offset, to: date) else { return nil }
+                return recordedByDay[JournalStore.dayKey(for: day, calendar: calendar)]
             }
-            return SleepReport.consistency(nights: spans).pct
-        }
-    }
-    private func weekStage(_ stage: SleepStage) -> [Double?] {
-        if demo {
-            let deep = [1.55, 1.77, 1.75, 1.52, 1.67, 1.63, 1.78]
-            let rem = [1.25, 1.30, 1.38, 1.15, 1.33, 1.40, 1.55]
-            return (stage == .deep ? deep : rem).map(Optional.some)
-        }
-        return weekDates.enumerated().map { index, date in
-            if let session = weekSessions[index] {
-                guard session.isComplete else { return nil }
-                return (stage == .deep ? session.staging.deepMinutes : session.staging.remMinutes) / 60
+            let need = night.map {
+                SleepCoach.scoredNightNeed(baseNeedHours: $0.neededHours, priorNights: preceding,
+                                           wakeDate: date, calendar: calendar).totalHours
             }
-            let imported = store.whoopImportedDays[dayKey(date)]
-            return (stage == .deep ? imported?.deepMinutes : imported?.remMinutes).map { $0 / 60 }
-        }
-    }
-    private var weekBedWake: [(Double, Double)?] {
-        if demo { return SampleData.weeklyBedWake.map { ($0.0 + 180, $0.1 + 180) } }
-        return weekDates.enumerated().map { index, date in
-            if let session = weekSessions[index] {
+            let debt = night.flatMap {
+                SleepCoach.sleepDebt(nights: Array(preceding.prefix(SleepCoach.debtWindowNights - 1)) + [$0])
+            }
+            var reading = HistoryReading(sleep: night?.actualHours, need: need,
+                                         performance: performance[key] ?? nil, debtMinutes: debt.map { $0 * 60 })
+            if let session = sessionByDay[key] {
+                // The store orders sessions by their exclusive wake timestamp.
+                let cutoff = Int(date.addingTimeInterval(86400).timeIntervalSince1970)
+                while consistencyEnd < complete.count && complete[consistencyEnd].endUnix < cutoff {
+                    consistencyEnd += 1
+                }
+                let spans = complete[max(0, consistencyEnd - 7)..<consistencyEnd].map {
+                    NightSpan(startUnix: $0.startUnix, endUnix: $0.endUnix)
+                }
+                reading.consistency = SleepReport.consistency(nights: spans).pct
+                reading.efficiency = session.efficiencyPct
+                if session.isComplete {
+                    reading.deep = session.staging.deepMinutes / 60
+                    reading.rem = session.staging.remMinutes / 60
+                }
                 let bed = Double((SleepReport.minutesOfDay(session.startUnix) - 1080 + 1440) % 1440)
-                return (bed, bed + session.timeInBedHours * 60)
+                reading.bedWake = (bed, bed + session.timeInBedHours * 60)
+            } else if let record = imported[key] {
+                reading.consistency = record.consistency
+                reading.efficiency = record.efficiency
+                reading.deep = record.deepMinutes.map { $0 / 60 }
+                reading.rem = record.remMinutes.map { $0 / 60 }
+                if let onset = record.onsetClockMinutes, let duration = record.timeInBedMinutes {
+                    let bed = (onset - 1080 + 1440).truncatingRemainder(dividingBy: 1440)
+                    reading.bedWake = (bed, bed + duration)
+                }
             }
-            guard let imported = store.whoopImportedDays[dayKey(date)], let onset = imported.onsetClockMinutes,
-                  let duration = imported.timeInBedMinutes else { return nil }
-            let bed = (onset - 1080 + 1440).truncatingRemainder(dividingBy: 1440)
-            return (bed, bed + duration)
+            return reading
         }
     }
+
+    private func sampleHistory(dates: [Date]) -> [HistoryReading] {
+        let deep = [1.55, 1.77, 1.75, 1.52, 1.67, 1.63, 1.25]
+        let rem = [1.25, 1.30, 1.38, 1.15, 1.33, 1.40, 1.40]
+        return dates.indices.map { offset in
+            let index = offset - (dates.count - SampleData.weeklyHoursSleep.count)
+            guard SampleData.weeklyHoursSleep.indices.contains(index) else { return HistoryReading() }
+            let span = SampleData.weeklyBedWake[index]
+            return HistoryReading(sleep: SampleData.weeklyHoursSleep[index], need: SampleData.weeklyHoursNeeded[index],
+                                  performance: SampleData.weeklySleepPerformance[index], efficiency: SampleData.weeklyEfficiency[index],
+                                  consistency: SampleData.weeklyConsistency[index], deep: deep[index], rem: rem[index],
+                                  bedWake: (span.0 + 180, span.1 + 180), debtMinutes: SampleData.weeklyDebtMinutes[index])
+        }
+    }
+
     private func bedClock(_ minutes: Double) -> String {
-        let clock = (Int(minutes) + 1080) % 1440
-        return "\(clock / 60 % 12 == 0 ? 12 : clock / 60 % 12):\(String(format: "%02d", clock % 60))"
-    }
-    private var weekDebt: [Double?] {
-        if demo { return SampleData.weeklyDebtMinutes.map(Optional.some) }
-        return weekDates.map { date in
-            let recorded = SleepCoach.recentNights(nights, ending: date)
-            guard recorded.contains(where: { $0.dateKey == dayKey(date) }) else { return nil }
-            return SleepCoach.sleepDebt(nights: recorded).map { $0 * 60 }
-        }
-    }
-
-    private var recentNights: [RecordedNight] {
-        Array(nights.sorted { $0.dateKey < $1.dateKey }.suffix(7))
-    }
-
-    private var liveDebtMinutes: [Double] {
-        let sorted = nights.sorted { $0.dateKey < $1.dateKey }.suffix(SleepCoach.debtWindowNights)
-        var balance = 0.0
-        var series: [Double] = []
-        for night in sorted {
-            balance = max(0, balance + night.neededHours - night.actualHours)
-            series.append(balance * 60.0)
-        }
-        return Array(series.suffix(7))
-    }
-
-    private func weekdayLabel(forDayKey key: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        if let date = formatter.date(from: key) {
-            formatter.dateFormat = "EEE"
-            return formatter.string(from: date)
-        }
-        return String(key.suffix(2))
-    }
-
-    private func weekdayLabel(forUnix unix: Int) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
-    }
-
-    private func trendBlock<Content: View>(
-        _ title: String, _ unit: String, @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title).font(StrapTypography.body(12.5, weight: .medium)).foregroundStyle(Color.appFG)
-                Spacer()
-                Text(unit).font(StrapTypography.body(10.5)).foregroundStyle(Color.appMuted)
-            }
-            content()
-        }
-        .padding(.vertical, 12)
-        .overlay(alignment: .top) { Rectangle().fill(Color.appLine).frame(height: 1) }
+        let shifted = (Int(minutes) + 1080) % 1440
+        return CoachFormat.localClock(shifted)
     }
 
     private var coachButton: some View {
@@ -1432,125 +1374,22 @@ struct SleepAnalysisView: View {
     }
 }
 
-private extension SleepStage {
-    var color: Color {
-        switch self {
-        case .wake: return Color(red: 0.82, green: 0.84, blue: 0.86)
-        case .light: return Color(red: 0.65, green: 0.61, blue: 0.92)
-        case .deep: return Color(red: 0.93, green: 0.39, blue: 0.86)
-        case .rem: return Color(red: 0.65, green: 0.28, blue: 0.87)
-        }
-    }
-}
-
-/// Miniature hatched box icon with dashed border indicating the 30-day typical range.
-private struct TypicalRangeLegendIcon: View {
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color(hex: 0x1E2128))
-            Path { path in
-                var x: CGFloat = -10
-                while x < 20 {
-                    path.move(to: CGPoint(x: x, y: 10))
-                    path.addLine(to: CGPoint(x: x + 10, y: 0))
-                    x += 4
-                }
-            }
-            .stroke(Color.white.opacity(0.2), lineWidth: 1)
-            RoundedRectangle(cornerRadius: 2)
-                .strokeBorder(Color.white.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-        }
-        .frame(width: 16, height: 10)
-        .clipShape(RoundedRectangle(cornerRadius: 2))
-    }
-}
-
-/// A compact four-row hypnogram. Rows are fixed (wake, REM, light, deep) so
-/// the eye reads depth top-to-bottom; every bar is one staged segment.
-private struct StageHypnogram: View {
-    let segments: [SleepStageSegment]
-    let startUnix: Int
-    let endUnix: Int
-
-    private let rows: [SleepStage] = [.wake, .rem, .light, .deep]
-    private let rowHeight: CGFloat = 18
-    private let barHeight: CGFloat = 7
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .trailing, spacing: 0) {
-                ForEach(rows) { stage in
-                    Text(stage.title)
-                        .font(StrapTypography.body(8.5))
-                        .foregroundStyle(Color.appMuted)
-                        .frame(height: rowHeight, alignment: .center)
-                }
-            }
-            GeometryReader { geometry in
-                let span = CGFloat(max(1, endUnix - startUnix))
-                ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 8).fill(Color.appRaised)
-                    ForEach(segments) { segment in
-                        let x = CGFloat(segment.startUnix - startUnix) / span * geometry.size.width
-                        let width = max(1.5, CGFloat(segment.durationS) / span * geometry.size.width)
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(segment.stage.color)
-                            .frame(width: width, height: barHeight)
-                            .offset(
-                                x: x,
-                                y: CGFloat(rows.firstIndex(of: segment.stage) ?? 0) * rowHeight
-                                    + (rowHeight - barHeight) / 2
-                            )
-                    }
-                }
-            }
-            .frame(height: rowHeight * CGFloat(rows.count))
-        }
-    }
-}
-
-
-/// WHOOP-style sleep stage bar: diagonal hatched track, solid stage duration bar,
-/// and an overlaid dashed bounding box showing the user's 30-day typical range.
 private struct SleepStageDistributionBar: View {
     let fraction: Double
     let color: Color
-    var typicalRange: ClosedRange<Double>? = nil
+    var hatched = false
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 4).fill(Color(hex: 0x1E2128))
-                Path { path in
-                    var x: CGFloat = -geometry.size.height
-                    while x < geometry.size.width {
-                        path.move(to: CGPoint(x: x, y: geometry.size.height))
-                        path.addLine(to: CGPoint(x: x + geometry.size.height, y: 0))
-                        x += 8
-                    }
-                }
-                .stroke(Color.white.opacity(0.12), lineWidth: 1.5)
-
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(color)
-                    .frame(width: geometry.size.width * CGFloat(min(1, max(0, fraction))))
-
-                if let range = typicalRange {
-                    let startX = geometry.size.width * CGFloat(min(1, max(0, range.lowerBound)))
-                    let endX = geometry.size.width * CGFloat(min(1, max(0, range.upperBound)))
-                    let boxWidth = max(6, endX - startX)
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.white.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 3)
-                                .strokeBorder(Color.white.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                        )
-                        .frame(width: boxWidth, height: geometry.size.height)
-                        .offset(x: startX)
+                Capsule().fill(Color.appRaised)
+                let width = geometry.size.width * min(1, max(0, fraction))
+                if hatched {
+                    SleepHatchedTrack().frame(width: width).clipShape(Capsule())
+                } else {
+                    Capsule().fill(color).frame(width: width)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 4))
         }
         .accessibilityHidden(true)
     }
