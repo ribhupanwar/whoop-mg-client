@@ -510,7 +510,7 @@ struct HomeView: View {
                 NavigationLink(value: Route.sleepAnalysis) {
                     trioItem(
                         label: "SLEEP",
-                        text: demo ? "\(SampleData.sleepRingPercent)%" : percentText(sleepPercent),
+                        text: demo ? "\(SampleData.sleepRingPercent)%" : sleepScoreText,
                         progress: demo ? Double(SampleData.sleepRingPercent) / 100 : sleepPercent.map { Double($0) / 100 },
                         color: sleepRingColor,
                         ringSize: diameter
@@ -564,9 +564,16 @@ struct HomeView: View {
         return parts.joined(separator: " · ")
     }
 
+    private var sleepScoreText: String {
+        guard let sleepPercent else { return "—" }
+        let prefix = store.band.lastSleepAnalysis == nil ? "~" : ""
+        return "\(prefix)\(sleepPercent)%"
+    }
+
     private var sleepPercent: Int? {
         guard store.band.summary?.latestSleepPublicationPending != true,
-              let score = store.band.lastSleepAnalysis?.performancePct, score.isFinite else { return nil }
+              let score = store.band.lastSleepAnalysis?.performancePct ?? store.band.estimatedSleepPerformance,
+              score.isFinite else { return nil }
         return Int(min(100, max(0, score)).rounded())
     }
 

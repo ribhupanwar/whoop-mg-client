@@ -74,6 +74,11 @@ struct SleepSession: Codable, Equatable {
         if let hours = asleepHours, hours.isFinite, hours >= 0 {
             return CoachFormat.duration(hours)
         }
+        return nearCompleteAsleepHours.map { "~" + CoachFormat.duration($0) }
+    }
+
+    var nearCompleteAsleepHours: Double? {
+        guard !isComplete else { return nil }
         let asleep = classifiedAsleepHours
         let awake = classifiedAwakeHours
         let total = timeInBedHours
@@ -82,7 +87,7 @@ struct SleepSession: Codable, Equatable {
               total.isFinite, total > 0, asleep.isFinite, asleep > 0,
               awake.isFinite, awake >= 0, unknown > 0,
               unknown <= 120.0 / 3600, unknown / total <= 0.01 else { return nil }
-        return "~" + CoachFormat.duration(asleep)
+        return asleep
     }
     var efficiencyPct: Double? {
         guard let asleepHours, timeInBedHours > 0 else { return nil }

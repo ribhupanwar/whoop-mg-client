@@ -247,7 +247,11 @@ struct SleepAnalysisView: View {
     // MARK: Performance ring
 
     private var performancePct: Double? {
-        demo ? Double(SampleData.sleepPerformance) : analysis?.performancePct
+        demo ? Double(SampleData.sleepPerformance) : analysis?.performancePct ?? estimatedPerformancePct
+    }
+
+    private var estimatedPerformancePct: Double? {
+        demo || sleepPending ? nil : store.band.estimatedSleepPerformance
     }
 
     private var performancePanel: some View {
@@ -262,7 +266,10 @@ struct SleepAnalysisView: View {
                     Text("STRAP").font(StrapTypography.body(14, weight: .light)).tracking(3)
                         .foregroundStyle(Color.appMuted)
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text(performancePct.map { "\(Int($0.rounded()))" } ?? "—")
+                        Text(performancePct.map { score in
+                            let prefix = analysis == nil && estimatedPerformancePct != nil ? "~" : ""
+                            return "\(prefix)\(Int(score.rounded()))"
+                        } ?? "—")
                             .font(StrapTypography.metric(48, weight: .bold))
                         if performancePct != nil { Text("%").font(StrapTypography.metric(28, weight: .bold)) }
                     }
@@ -292,6 +299,7 @@ struct SleepAnalysisView: View {
         }
         if store.band.isAnalyzingHistory { return "Recalculating the saved night…" }
         guard let analysis else {
+            if estimatedPerformancePct != nil { return "Estimated from classified sleep. Some of the session was unclassified." }
             return session?.durationReason ?? "needs an overnight capture"
         }
         return "\(CoachFormat.duration(analysis.hours)) estimated asleep of \(CoachFormat.duration(analysis.needHours)) base need. Local score, not WHOOP's score."
