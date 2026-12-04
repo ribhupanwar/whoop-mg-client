@@ -28,6 +28,8 @@ final class HistoryDatabase {
                 try execute("CREATE TABLE IF NOT EXISTS history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS live_rr_record (source_id TEXT PRIMARY KEY, unix INTEGER NOT NULL, payload BLOB NOT NULL)")
                 try execute("CREATE INDEX IF NOT EXISTS live_rr_unix ON live_rr_record(unix)")
+                // Separate raw evidence archive, not a BLE acknowledgement frontier.
+                try execute("CREATE TABLE IF NOT EXISTS revision_evidence (source TEXT NOT NULL, revision INTEGER NOT NULL, epoch INTEGER NOT NULL, subsec INTEGER NOT NULL, sequence INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, epoch, subsec, sequence, payload)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -249,6 +251,56 @@ final class HistoryDatabase {
             changed += Int(sqlite3_changes(db))
         }
         return changed
+    }
+
+    // MARK: - Bounded revision evidence (offline/replay API)
+    /// Input must be CRC-validated Gen5 historical inner records. Keep exact
+    /// bytes, not invented physiological values. The highest observed time
+    /// is not proof of contiguous history and must never authorize trimming.
+    @discardableResult
+    func commitRevisionEvidence(source: String, frames: [[UInt8]]) throws -> Int {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              frames.count <= 256, frames.allSatisfy({ (13...4096).contains($0.count) }),
+              frames.reduce(0, { $0 + $1.count }) <= 1_048_576 else {
+            throw Failure(message: "Invalid revision evidence batch")
+        }
+        let revisions: Set<UInt8> = [9,10,11,12,16,17,18,19,20,21,22,24,25,26]
+        func u16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
+        func u32(_ b: [UInt8], _ i: Int) -> UInt32 { UInt32(u16(b, i)) | UInt32(u16(b, i + 2)) << 16 }
+        guard frames.allSatisfy({ $0[0] == 0x2f && revisions.contains($0[1]) && u16($0, 11) < 32768 }) else {
+            throw Failure(message: "Unrecognized revision evidence envelope")
+        }
+        return try transaction {
+            let st = try prepare("INSERT OR IGNORE INTO revision_evidence(source, revision, epoch, subsec, sequence, payload) VALUES (?, ?, ?, ?, ?, ?)")
+            defer { sqlite3_finalize(st) }
+            var changed = 0
+            for b in frames {
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int(st, 2, Int32(b[1])) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 3, Int64(u32(b, 7))) == SQLITE_OK,
+                      sqlite3_bind_int(st, 4, Int32(u16(b, 11))) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 5, Int64(u32(b, 3))) == SQLITE_OK else { throw failure() }
+                let data = Data(b)
+                let status = data.withUnsafeBytes { sqlite3_bind_blob(st, 6, $0.baseAddress, Int32(data.count), transient) }
+                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            return changed
+        }
+    }
+
+    /// Highest durable observed timestamp for one source and revision. Not a
+    /// completion watermark; no caller may use it for BLE ACK decisions.
+    func revisionEvidenceLatest(source: String, revision: UInt8) throws -> Double? {
+        let st = try prepare("SELECT epoch, subsec FROM revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC, subsec DESC LIMIT 1")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int(st, 2, Int32(revision)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
     }
 
     // MARK: - Stress minute persistence
