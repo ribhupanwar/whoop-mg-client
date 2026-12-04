@@ -83,6 +83,25 @@ enum WhoopRecoveredCalories {
         guard value.isFinite else { throw Failure.nonFiniteResult }
         return value
     }
+    /// Continuous integration reference anchor, distinguished from the rounded
+    /// workout helper by WHOOP 5.81.0 call sites 0x100230448 -> 0x10023073c.
+    /// Research only; the public daily energy engine is unchanged.
+    static func continuousReferenceRate(maxHR: Double, profile: Profile) throws -> Double {
+        guard profile.valid else { throw Failure.invalidProfile }
+        guard maxHR.isFinite, maxHR > 0 else { throw Failure.invalidAnchors }
+        let w = profile.weightKg, a = profile.ageYears
+        let m = (0.6309 * maxHR + 0.1988 * w + 0.2017 * a - 55.0969) / 251.04
+        let f = (0.4472 * maxHR - 0.1263 * w + 0.0740 * a - 20.4022) / 251.04
+        let rate: Double
+        switch profile.baseline {
+        case .raw0: rate = m
+        case .raw1: rate = f
+        case .raw2Mean: rate = (m + f) / 2
+        }
+        guard rate.isFinite, rate >= 0 else { throw Failure.invalidReferenceRate }
+        return rate
+    }
+
     static func threshold(restingHR: Double, maxHR: Double) throws -> Double {
         guard restingHR.isFinite, restingHR > 0, maxHR.isFinite, maxHR > restingHR else { throw Failure.invalidAnchors }
         let value = restingHR + 0.30 * (maxHR - restingHR)
