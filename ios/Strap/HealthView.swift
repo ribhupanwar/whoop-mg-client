@@ -443,6 +443,24 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            if deep.opticalPulseEvidence.attemptedWindows > 0 {
+                Text("V20 research pulse windows: \(deep.opticalPulseEvidence.acceptedWindows)/\(deep.opticalPulseEvidence.attemptedWindows) accepted")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                if let candidate = deep.opticalPulseEvidence.lastAccepted {
+                    Text(String(format: "V20 last optical pulse %.1f bpm · %d agreeing blocks (unvalidated)", candidate.bpm, candidate.agreeingBlocks))
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                    Text(Date(timeIntervalSince1970: Double(candidate.endUnix)).formatted())
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
+            if deep.respiratoryEvidence.attemptedBursts > 0 {
+                Text("V26 morphology research: \(deep.respiratoryEvidence.morphologyBursts)/\(deep.respiratoryEvidence.attemptedBursts) clean bursts with pulse shape evidence")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
             if let tagged = deep.tagged {
                 Text("V22 latest tag: \(tagged.tag) (\(tagged.known ? "known tag" : "unknown tag")) · unknown frames: \(deep.unknownV22Frames)")
                     .font(StrapTypography.body(12))
