@@ -929,73 +929,68 @@ struct HomeView: View {
 
     // MARK: Sleep Detected (Issue #160)
 
+    private var hasDetectedSleep: Bool {
+        dayOffset == 0 && !demo &&
+            (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing)
+    }
+
     private var sleepDetectedCard: some View {
         Panel {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    SleepCrescentGlyph(size: 16, color: Color.appSleep)
-                    Text("SLEEP DETECTED")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.appSleep)
-                    Spacer()
-                    if store.sleepLifecycle.phase == .processing {
-                        Text("PROCESSING")
-                            .font(StrapTypography.body(10, weight: .bold))
-                            .foregroundStyle(Color.appMuted)
-                    } else {
-                        Text("ACTIVE")
-                            .font(StrapTypography.body(10, weight: .bold))
-                            .foregroundStyle(Color.appAccent)
-                    }
-                }
-
-                if store.sleepLifecycle.phase == .processing {
-                    HStack(spacing: 12) {
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                            .tint(Color.appFG)
-                            .scaleEffect(0.8)
-                        Text(store.band.summary?.latestSleepPublicationPending == true
-                             ? "Waiting for more band history…" : "Calculating sleep stages and recovery metrics…")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appMuted)
-                    }
-                    .padding(.vertical, 4)
-                }
-                if let startUnix = store.sleepLifecycle.confirmedStartUnix ?? store.band.latestSleepSession?.startUnix {
-                    let elapsedSeconds = max(0, Int(Date().timeIntervalSince1970) - startUnix)
-                    let hours = elapsedSeconds / 3600
-                    let minutes = (elapsedSeconds % 3600) / 60
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Started \(Self.sleepClock(startUnix, includeDay: false))")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appMuted)
-                        Text("\(hours)h \(minutes)m in bed")
-                            .font(StrapTypography.metric(20, weight: .bold))
-                            .foregroundStyle(Color.appFG)
-                    }
-                }
-
-                Button {
-                    store.processSleepNow()
-                } label: {
-                    Text("PROCESS SLEEP")
-                        .font(StrapTypography.body(11, weight: .bold))
-                        .tracking(0.7)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 10))
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Sleep Detected")
+                        .font(StrapTypography.body(16, weight: .medium))
                         .foregroundStyle(Color.appFG)
+                    Text(store.sleepLifecycle.phase == .processing
+                         ? "Calculating your sleep stats. Your results will appear automatically."
+                         : "Ready to see your sleep stats? Process your sleep now, or we'll take care of it automatically.")
+                        .font(StrapTypography.body(13, weight: .medium))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    endSleepButton(sessionID: store.band.latestSleepSession?.lifecycleID,
+                                   identifier: "home.sleep.endSleep")
                 }
-                .buttonStyle(.plain)
-                .disabled(store.sleepLifecycle.phase == .processing || store.band.latestSleepSession == nil)
-
-                endSleepButton(sessionID: store.band.latestSleepSession?.lifecycleID,
-                               identifier: "home.sleep.endSleep")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                SleepDetectedMoon()
+                    .frame(width: 88, height: 88)
+                    .accessibilityHidden(true)
             }
             .padding(.vertical, 4)
         }
+    }
+
+    private var detectedSleepActivityTile: some View {
+        let processing = store.sleepLifecycle.phase == .processing
+        return HStack(spacing: 10) {
+            SleepCrescentGlyph(size: 20, color: .white)
+                .frame(width: activityTileWidth * 96 / 84, height: 40)
+                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.appLine, lineWidth: 1))
+            Text("SLEEP DETECTED")
+                .font(StrapTypography.body(13, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(Color.appFG)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
+            Spacer(minLength: 2)
+            Button {
+                store.processSleepNow()
+            } label: {
+                Text(processing ? "PROCESSING" : "PROCESS")
+                    .font(StrapTypography.body(10, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(Color.appFG)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 84, minHeight: 44)
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appFG, lineWidth: 2))
+            }
+            .buttonStyle(.plain)
+            .disabled(processing || store.band.latestSleepSession == nil)
+            .accessibilityIdentifier("home.sleep.process")
+        }
+        .padding(7)
+        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 11))
+        .padding(.bottom, 10)
     }
 
     private func endSleepButton(sessionID: String?, identifier: String) -> some View {
@@ -1041,7 +1036,9 @@ struct HomeView: View {
         Panel {
             CardHead(title: "TODAY'S ACTIVITIES", trailing: "⤢")
 
-            if demo || store.band.latestSleepSession != nil {
+            if hasDetectedSleep && !showProvisionalSleepNotice {
+                detectedSleepActivityTile
+            } else if demo || store.band.latestSleepSession != nil {
             NavigationLink(value: Route.sleepAnalysis) {
                 let provisional = !demo && store.band.summary?.latestSleepPublicationPending == true
                 activityTile(icon: ActivityIconRegistry.sleep, name: provisional ? "Sleep pending" : "Sleep",
@@ -2240,6 +2237,35 @@ struct SleepCrescentGlyph: View {
             .fill(color)
             .frame(width: size, height: size)
             .accessibilityHidden(true)
+    }
+}
+
+/// Scalable original vector artwork; no borrowed raster assets.
+private struct SleepDetectedMoon: View {
+    var body: some View {
+        ZStack {
+            SleepCrescentShape()
+                .fill(LinearGradient(colors: [Color(hex: 0x71777B), Color(hex: 0x343C42)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay {
+                    SleepCrescentShape()
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                }
+            SleepCrescentShape()
+                .fill(Color.appSleep.opacity(0.9))
+                .scaleEffect(0.74, anchor: .bottomLeading)
+                .mask(alignment: .bottomLeading) {
+                    SleepCrescentShape()
+                }
+            Image(systemName: "sparkle")
+                .font(.system(size: 12, weight: .light))
+                .foregroundStyle(Color.appMuted.opacity(0.7))
+                .offset(x: -9, y: -12)
+            Image(systemName: "sparkle")
+                .font(.system(size: 8, weight: .light))
+                .foregroundStyle(Color.appMuted.opacity(0.5))
+                .offset(x: -20, y: -2)
+        }
     }
 }
 
