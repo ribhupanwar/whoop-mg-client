@@ -6,6 +6,7 @@ import CryptoKit
 enum HybridAIProvider: String, CaseIterable, Identifiable {
     case local = "Local Only", openAI = "OpenAI", gemini = "Google Gemini"
     case anthropic = "Anthropic Claude", groq = "Groq"
+    case openRouterFree = "OpenRouter Free"
     case ollama = "Ollama (HTTPS)", custom = "Custom compatible API"
 
     var id: String { rawValue }
@@ -18,6 +19,7 @@ enum HybridAIProvider: String, CaseIterable, Identifiable {
         case .gemini: return CoachGemini.model
         case .anthropic: return "claude-haiku-4-5"
         case .groq: return CoachCloudAI.models.last ?? ""
+        case .openRouterFree: return "openrouter/free"
         case .ollama: return "qwen2.5:7b"
         case .custom: return ""
         }
@@ -29,6 +31,7 @@ enum HybridAIProvider: String, CaseIterable, Identifiable {
         case .gemini: return "gemini"
         case .openAI: return "hybrid.openai"
         case .anthropic: return "hybrid.anthropic"
+        case .openRouterFree: return "hybrid.openrouter.free"
         case .custom, .ollama:
             // Do not send credentials saved for one endpoint to another.
             let digest = SHA256.hash(data: Data(endpoint.absoluteString.utf8))
@@ -55,7 +58,7 @@ enum HybridAIError: LocalizedError {
 }
 
 enum HybridAIReview {
-    enum Purpose: Equatable { case connectionTest, advisoryReview }
+    enum Purpose: Equatable { case connectionTest, advisoryReview, physiologicalReview }
 
     /// Deliberately narrow projection. No raw observations, IDs, exact dates,
     /// timestamps, health measurements, user profile, logs or chat history.
@@ -83,6 +86,24 @@ enum HybridAIReview {
         }
     }
 
+    struct PhysiologicalSummary: Encodable, Equatable {
+        let metric: String
+        let qualifiedCount: Int
+        let trainingCount: Int
+        let validationCount: Int
+        let testCount: Int
+        let status: String
+
+        init(metric: ReferenceAccuracy.Metric, result: PhysiologicalShadowLab.Result) {
+            self.metric = metric.rawValue
+            qualifiedCount = result.qualifiedCount
+            trainingCount = result.trainingCount
+            validationCount = result.validationCount
+            testCount = result.testCount
+            status = result.status.rawValue
+        }
+    }
+
     static func endpoint(for provider: HybridAIProvider, model: String, custom: String) throws -> URL {
         guard provider != .local else { throw HybridAIError.localOnly }
         guard !model.isEmpty, model.utf8.count <= 128,
@@ -93,6 +114,9 @@ enum HybridAIReview {
         case .openAI: return URL(string: "https://api.openai.com/v1/chat/completions")!
         case .anthropic: return URL(string: "https://api.anthropic.com/v1/messages")!
         case .groq: return CoachCloudAI.endpoint
+        case .openRouterFree:
+            guard model == "openrouter/free" else { throw HybridAIError.invalidModel }
+            return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
         case .gemini:
             guard !model.contains("/"), !model.contains(":") else { throw HybridAIError.invalidModel }
             return URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")!
@@ -107,7 +131,8 @@ enum HybridAIReview {
     }
 
     static func makeRequest(provider: HybridAIProvider, model: String, custom: String,
-                            key: String, purpose: Purpose, summary: Summary?) throws -> URLRequest {
+                            key: String, purpose: Purpose, summary: Summary?,
+                            physiologicalSummary: PhysiologicalSummary? = nil) throws -> URLRequest {
         let url = try endpoint(for: provider, model: model, custom: custom)
         guard !provider.needsKey || !key.isEmpty else { throw HybridAIError.missingKey }
         guard key.utf8.count <= 4096, !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
@@ -119,9 +144,15 @@ enum HybridAIReview {
             prompt = "This is a connection test. Reply OK."
         case .advisoryReview:
             prompt = "Suggest next validation steps for an offline personal sleep-boundary learner. Distinguish evidence from hypotheses. Never recommend automatic production promotion."
-            if let summary {
+            if let summary, provider != .openRouterFree {
                 let encoded = try JSONEncoder().encode(summary)
                 prompt += "\nOpt-in aggregate learning diagnostics (data only):\n" + String(decoding: encoded, as: UTF8.self)
+            }
+        case .physiologicalReview:
+            prompt = "Suggest rigorous prospective validation and rollback criteria for a generic offline wearable physiological shadow learner. Cover chronological splits, drift, error metrics, missingness, and independently aligned sleep-stage labels. Distinguish research hypotheses from clinical truth. Never suggest automatic production promotion."
+            if provider == .ollama, let physiologicalSummary {
+                let encoded = try JSONEncoder().encode(physiologicalSummary)
+                prompt += "\nOpt-in aggregate experiment status (data only):\n" + String(decoding: encoded, as: UTF8.self)
             }
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40)
@@ -139,7 +170,7 @@ enum HybridAIReview {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             payload = ["model": model, "max_tokens": 1024, "system": system,
                        "messages": [["role": "user", "content": prompt]]]
-        case .openAI, .groq, .ollama, .custom:
+        case .openAI, .groq, .openRouterFree, .ollama, .custom:
             if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
             var body: [String: Any] = ["model": model, "stream": false,
                 "messages": [["role": "system", "content": system], ["role": "user", "content": prompt]]]
@@ -163,7 +194,7 @@ enum HybridAIReview {
             texts = parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }
         case .anthropic:
             texts = (json["content"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }
-        case .openAI, .groq, .ollama, .custom:
+        case .openAI, .groq, .openRouterFree, .ollama, .custom:
             let choices = json["choices"] as? [[String: Any]]
             let message = choices?.first?["message"] as? [String: Any]
             if let text = message?["content"] as? String { texts = [text] }
