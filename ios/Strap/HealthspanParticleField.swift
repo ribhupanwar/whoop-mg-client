@@ -49,7 +49,7 @@ struct HealthspanParticleField: View {
 
     var body: some View {
         GeometryReader { proxy in
-            if Self.animates(reduceMotion: reduceMotion, active: scenePhase == .active,
+            if Self.animates(reduceMotion: reduceMotion || StrapMotion.capturingFixture, active: scenePhase == .active,
                              visible: visible, lowPower: lowPower), proxy.size.width >= 150 {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
                     canvas(elapsed: max(0, timeline.date.timeIntervalSince(epoch)))

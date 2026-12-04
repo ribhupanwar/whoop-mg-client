@@ -1,10 +1,15 @@
 import SwiftUI
-
-/// WHOOP 5.80.2 Forensic Device Settings Screen
-/// Structured with official segmented tabs: STATUS vs ADVANCED
+import UIKit
 struct DeviceSettingsView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var selectedTab: Int = 0 // 0: STATUS, 1: ADVANCED
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
+    @State private var selectedTab: Tab = .status
+    private enum Tab { case status, advanced }
+
+    private var band: BandLink { store.band }
+    private var connection: BandConnectionPresentation { band.connectionPresentation }
+    private var pairActionTitle: String { band.preferredBandID == nil ? "Pair a device" : "Search for another band" }
     @State private var showPairingSheet = false
     @State private var showUnpairConfirmation = false
     @State private var showSafetySheet = false
@@ -14,11 +19,10 @@ struct DeviceSettingsView: View {
     var body: some View {
         Screen {
             VStack(spacing: 16) {
-                // FORENSIC SEGMENTED CONTROL: STATUS vs ADVANCED
                 segmentedTabBar
                     .padding(.top, 4)
 
-                if selectedTab == 0 {
+                if selectedTab == .status {
                     statusTabView
                 } else {
                     advancedTabView
@@ -70,226 +74,171 @@ struct DeviceSettingsView: View {
         }
     }
 
-    // MARK: - Segmented Tab Bar
-
     private var segmentedTabBar: some View {
         HStack(spacing: 0) {
-            tabButton(title: "STATUS", index: 0)
-            tabButton(title: "ADVANCED", index: 1)
+            tabButton("STATUS", tab: .status)
+            tabButton("ADVANCED", tab: .advanced)
         }
-        .background(Color.appCanvasTop)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.appLine, lineWidth: 1)
-        )
+        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
     }
 
-    private func tabButton(title: String, index: Int) -> some View {
+    private func tabButton(_ title: String, tab: Tab) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                selectedTab = index
-            }
+            guard selectedTab != tab else { return }
+            StrapFeedback.selection()
+            withAnimation(reduceMotion ? nil : StrapMotion.selection) { selectedTab = tab }
         } label: {
             Text(title)
-                .font(StrapTypography.metric(12, weight: .bold))
-                .tracking(0.6)
-                .foregroundStyle(selectedTab == index ? Color.white : Color.appMuted)
-                .frame(maxWidth: .infinity)
-                .frame(height: 38)
-                .background(
-                    selectedTab == index
-                        ? Color.appAccent.opacity(0.85)
-                        : Color.clear
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .font(StrapTypography.body(13, weight: .semibold))
+                .foregroundStyle(selectedTab == tab ? Color.appFG : Color.appMuted)
+                .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
+                .background {
+                    if selectedTab == tab {
+                        RoundedRectangle(cornerRadius: AppLayout.controlRadius)
+                            .fill(Color.appAccent.opacity(0.16))
+                    }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
     }
 
-    // MARK: - STATUS TAB VIEW
-
     private var statusTabView: some View {
-        VStack(spacing: 6) {
-            // 1. Connection Status Banner & Device Header
+        VStack(spacing: 0) {
             statusHeaderPanel
-
-            // 2. Hardware Artwork Hero ({250, 250} per WHOOP NIB)
-            artworkHeroPanel
-
-            // 3. Battery Remaining & Status Display
             batteryGaugePanel
-
-            // 4. Broadcast Heart Rate Control (Command 14 / 0x0E)
+            HistorySyncCard()
             broadcastHRPanel
-
-            // 5. Wake Alarm Haptics
             alarmHapticsPanel
         }
     }
 
     private var statusHeaderPanel: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(store.band.preferredBandName ?? store.band.bandName ?? store.band.modelNumber ?? "WHOOP MG")
-                            .font(StrapTypography.body(16, weight: .bold))
-                            .foregroundStyle(Color.appFG)
+        BandDevicePanel {
+            Label(deviceName, systemImage: StrapIcon.Device.bandSensor)
+                .font(.title2.weight(.bold))
+                .accessibilityAddTraits(.isHeader)
 
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(statusColor)
-                                .frame(width: 8, height: 8)
+            BandConnectionIndicator(connection: connection)
+                .accessibilityIdentifier("deviceSettings.connectionStatus")
 
-                            Text(connectionStateHeader)
-                                .font(StrapTypography.metric(10, weight: .bold))
-                                .tracking(0.5)
-                                .foregroundStyle(statusColor)
-                        }
-                    }
-
-                    Spacer()
-
-                    if store.band.isConnected {
-                        Button {
-                            store.band.readHistory()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                Text("SYNC")
-                            }
-                            .font(StrapTypography.metric(10, weight: .bold))
-                            .foregroundStyle(Color.appAccent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.appAccent.opacity(0.12))
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if let lastSync = store.band.lastHistorySyncAt {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock")
-                            .font(.system(size: 10))
-                        Text("LAST SYNC: \(lastSync.formatted(date: .abbreviated, time: .shortened))")
-                            .font(StrapTypography.metric(9, weight: .medium))
-                    }
+            if let detail = connection.detail {
+                Text(detail)
+                    .font(.body)
                     .foregroundStyle(Color.appMuted)
-                    .padding(.top, 2)
-                } else if !store.band.isConnected {
-                    Text("Tap 'Pair a Device' below to continue.")
-                        .font(StrapTypography.body(11))
-                        .foregroundStyle(Color.appMuted)
-                        .padding(.top, 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider().overlay(Color.appLine)
+            infoRow(label: "Last successful history sync", value: band.lastHistorySyncAt.map {
+                $0.formatted(date: .abbreviated, time: .shortened)
+            } ?? "No completed sync")
+            infoRow(label: "Firmware", value: band.firmwareRevision ?? "Unavailable")
+
+            if connection == .ready && band.historySyncError == nil {
+                Button {
+                    band.readHistory()
+                } label: {
+                    Label("Sync now", systemImage: "arrow.clockwise")
+                        .frame(minHeight: AppLayout.actionMinHeight)
                 }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("deviceSettings.sync")
+            } else if band.preferredBandID != nil
+                        && (connection == .disconnected || connectionFailed) {
+                Button {
+                    store.connectBand()
+                } label: {
+                    Label("Reconnect", systemImage: "link").frame(minHeight: AppLayout.actionMinHeight)
+                }
+                .buttonStyle(.bordered)
             }
-        }
-    }
 
-    private var connectionStateHeader: String {
-        if store.band.status == .draining {
-            return "CATCHING UP"
-        } else if store.band.isConnected {
-            return "CONNECTED TO STRAP"
-        } else {
-            return "WHOOP DISCONNECTED"
-        }
-    }
-
-    private var statusColor: Color {
-        if store.band.isConnected { return Color.appGood }
-        switch store.band.status {
-        case .connecting, .authenticating: return Color.appAccent
-        case .reconnecting: return Color.appWarn
-        default: return Color.appMuted
-        }
-    }
-
-    private var artworkHeroPanel: some View {
-        Panel {
-            VStack(spacing: 8) {
-                // High-fidelity contoured band vector artwork ({250, 250})
-                BandIllustrationView(
-                    status: store.band.status,
-                    isConnected: store.band.isConnected,
-                    batteryPercent: store.band.batteryPercent
-                )
-                .frame(width: 250, height: 210)
-                .padding(.vertical, 8)
+            if connection == .permissionDenied,
+               let settings = URL(string: UIApplication.openSettingsURLString) {
+                Button("Open Settings") { openURL(settings) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
             }
-            .frame(maxWidth: .infinity)
+
+            Button {
+                showPairingSheet = true
+            } label: {
+                Label(pairActionTitle, systemImage: "magnifyingglass")
+                    .frame(minHeight: AppLayout.actionMinHeight)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("deviceSettings.pair")
         }
+    }
+
+    private var deviceName: String {
+        band.bandName ?? band.preferredBandName ?? band.modelNumber ?? "Your band"
+    }
+
+    private var connectionFailed: Bool {
+        if case .failed = connection { return true }
+        return false
     }
 
     private var batteryGaugePanel: some View {
-        Panel {
-            VStack(spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    if let battery = store.band.batteryPercent {
-                        Text("\(battery)%")
-                            .font(StrapTypography.metric(36, weight: .bold))
-                            .foregroundStyle(batteryColor(for: battery))
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("OF CHARGE\nREMAINING")
-                                .font(StrapTypography.metric(9, weight: .bold))
+        BandBatteryReading(band: band) { reading in
+            BandDevicePanel {
+                SectionTitle("Battery and wear")
+                HStack(spacing: AppLayout.cardSpacing) {
+                    BandBatteryGlyph(battery: reading, charging: band.chargingPresentation == true, animateCharging: true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(reading.percent.map { "\($0)%" } ?? "Unavailable")
+                            .font(reading.percent == nil ? .title3 : .largeTitle.monospacedDigit())
+                            .fontWeight(.semibold)
+                        if let observedAt = reading.observedAt {
+                            Text(observedAt.formatted(date: .abbreviated, time: .shortened))
+                                .font(.footnote)
                                 .foregroundStyle(Color.appMuted)
-
-                            if let hours = estimatedHoursRemaining(for: battery) {
-                                Text("\(hours) HOURS")
-                                    .font(StrapTypography.body(11, weight: .semibold))
-                                    .foregroundStyle(Color.appFG)
-                            }
                         }
-                    } else {
-                        Text("--%")
-                            .font(StrapTypography.metric(36, weight: .bold))
-                            .foregroundStyle(Color.appMuted)
-
-                        Text("BATTERY LEVEL\nUNAVAILABLE")
-                            .font(StrapTypography.metric(9, weight: .bold))
-                            .foregroundStyle(Color.appMuted)
-                    }
-
-                    Spacer()
-
-                    if store.band.isConnected && store.band.isCharging {
-                        Label("CHARGING", systemImage: "bolt.fill")
-                            .font(StrapTypography.metric(10, weight: .bold))
-                            .foregroundStyle(Color.appGood)
-                            .accessibilityIdentifier("deviceSettings.charging")
-                    } else if let battery = store.band.batteryPercent, battery < 20 {
-                        HStack(spacing: 4) {
-                            Image("device_battery_critical")
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 14, height: 14)
-                            Text("CHARGE YOUR WHOOP")
+                        if reading.percent != nil && !reading.isCurrent {
+                            Text("Last reported level")
+                                .font(.footnote)
+                                .foregroundStyle(Color.appMuted)
                         }
-                        .font(StrapTypography.metric(9, weight: .bold))
-                        .foregroundStyle(Color.appWarn)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.appWarn.opacity(0.12))
-                        .clipShape(Capsule())
                     }
+                    Spacer(minLength: 0)
                 }
+                if band.chargingPresentation == true {
+                    Label("Charging", systemImage: "bolt.fill")
+                        .foregroundStyle(Color.appGood)
+                        .accessibilityIdentifier("deviceSettings.charging")
+                } else if reading.isLow {
+                    Label("Low battery", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(Color.appWarn)
+                }
+                Divider().overlay(Color.appLine)
+                infoRow(label: "Charging status", value: chargingText)
+                infoRow(label: "Battery pack", value: packText)
+                infoRow(label: "Wrist contact", value: wristText)
             }
         }
     }
 
-    private func batteryColor(for percent: Int) -> Color {
-        if percent >= 50 { return Color.appGood }
-        if percent >= 20 { return Color.appWarn }
-        return Color.appHigh
+    private var chargingText: String {
+        guard let charging = band.chargingPresentation else { return "Unavailable" }
+        return charging ? "Confirmed by band" : "Off"
     }
 
-    private func estimatedHoursRemaining(for percent: Int) -> Int? {
-        // Average WHOOP battery lasts ~100-120 hours on full charge
-        return (percent * 110) / 100
+    private var packText: String {
+        guard band.isConnected, let attached = band.batteryPackAttached else { return "Unavailable" }
+        return attached ? "Attached" : "Removed"
+    }
+
+    private var wristText: String {
+        guard band.isConnected else { return "Unavailable" }
+        switch band.wristState {
+        case .onWrist: return "On wrist"
+        case .offWrist: return "Off wrist"
+        case .uncertain: return "Checking contact"
+        case .unknown: return "Unavailable"
+        }
     }
 
     private var broadcastHRPanel: some View {
@@ -309,12 +258,12 @@ struct DeviceSettingsView: View {
                             .foregroundStyle(Color.appMuted)
                     }
                 }
-                .disabled(!store.band.isConnected)
+                .disabled(!connection.isReady)
                 .tint(Color.appGood)
 
-                Text(store.band.isConnected
-                    ? "Transmits real-time HR over standard BLE 0x180D (Command 14 / 0x0E)."
-                    : "Connect strap to configure broadcast.")
+                Text(connection.isReady
+                    ? "Shares live heart rate with compatible Bluetooth devices."
+                    : "Connect your band to configure heart rate broadcast.")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
@@ -396,7 +345,7 @@ struct DeviceSettingsView: View {
 
             infoRow(
                 label: "HARDWARE REVISION",
-                value: store.band.hardwareRevision ?? "WHOOP MG"
+                value: store.band.hardwareRevision ?? "Unavailable"
             )
 
             Divider().background(Color.appLine)
@@ -413,7 +362,7 @@ struct DeviceSettingsView: View {
             Button {
                 showPairingSheet = true
             } label: {
-                MoreSettingsDetailRow(title: store.band.preferredBandID == nil ? "PAIR A DEVICE" : "SEARCH OTHER BAND", icon: "link",
+                MoreSettingsDetailRow(title: pairActionTitle, icon: "link",
                     subtitle: "Find your own nearby WHOOP. The saved band changes only after successful pairing.",
                     accessory: .navigation)
             }
@@ -527,12 +476,17 @@ struct DeviceSettingsView: View {
                 }
 
                 HStack {
-                    Text(store.band.hrBondConfirmed ? "Handshake: confirmed" : "Handshake: pending")
+                    Text(store.band.hrBondConfirmed ? "Handshake confirmed" : "Handshake unconfirmed")
                     Spacer()
                     Text(store.band.connectionRSSI.map { "\($0) dBm" } ?? "RSSI unavailable")
                 }
                 .font(StrapTypography.body(10))
                 .foregroundStyle(Color.appMuted)
+                if store.band.isBonded {
+                    Text("Band reported a Bluetooth bond event")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let packet = store.band.lastPacketReceivedAt {
                     Text("Last BLE packet: \(packet.formatted(date: .omitted, time: .standard))")
                         .font(StrapTypography.body(10))

@@ -12,14 +12,6 @@ enum AppTab: String, CaseIterable, Hashable {
 
     var label: String { rawValue.capitalized }
 
-    var iconAsset: IconAsset? {
-        switch self {
-        case .home: return .navHome
-        case .more: return .navMore
-        default: return nil
-        }
-    }
-
     var selectedIcon: String {
         switch self {
         case .home: return "house.fill"
@@ -69,6 +61,8 @@ private final class AppStoreOwner: ObservableObject {
 
 struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("strap.bandWelcomeComplete") private var bandWelcomeComplete = false
     @AppStorage("strap.appearanceMode") private var appearanceMode = "system"
     @AppStorage("strap.navigationGlass") private var navigationGlass = false
     @AppStorage("strap.healthWidgetEnabled") private var healthWidgetEnabled = false
@@ -89,7 +83,18 @@ struct RootView: View {
     @State private var showInsights = false
     @State private var showPlan = false
     @State private var showCoach = false
+    @State private var showBandWelcome = false
+    @State private var openPairingAfterWelcome = false
+    @State private var showPairing = false
     @State private var homePath: [Route] = []
+
+    private var fixtureWelcome: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--preview-welcome")
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         TabView(selection: $tab) {
@@ -118,7 +123,7 @@ struct RootView: View {
             .tag(AppTab.humans)
 
             NavigationStack {
-                MoreView()
+                MoreView(openCoach: { showCoach = true })
                     .strapDestinations()
             }
             .font(StrapTypography.body(15))
@@ -127,26 +132,46 @@ struct RootView: View {
         }
         .preferredColorScheme(preferredAppearance)
         .toolbar(.hidden, for: .tabBar)
-        .safeAreaInset(edge: .bottom) { floatingNavigation }
+        .safeAreaInset(edge: .bottom, spacing: 0) { navigationBar }
         .sheet(isPresented: $showInsights) { DailyInsightsView().environmentObject(store) }
         .sheet(isPresented: $showPlan) { NavigationStack { PlanView().strapDestinations() }.environmentObject(store) }
         .sheet(isPresented: $showCoach) {
             StrapAICoachView()
                 .environmentObject(store)
-                .presentationDetents([.fraction(0.72), .large])
-                .presentationDragIndicator(.hidden)
-                .presentationCornerRadius(25)
+                .presentationDetents([.fraction(AppLayout.coachSheetFraction), .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(AppLayout.sheetRadius)
+        }
+        .sheet(isPresented: $showBandWelcome, onDismiss: {
+            if !fixtureWelcome { bandWelcomeComplete = true }
+            showPairing = openPairingAfterWelcome
+            openPairingAfterWelcome = false
+        }) {
+            BandWelcomeView(
+                beginPairing: {
+                    openPairingAfterWelcome = true
+                    showBandWelcome = false
+                },
+                continueWithoutBand: { showBandWelcome = false }
+            )
+            .environmentObject(store)
+        }
+        .sheet(isPresented: $showPairing) {
+            PairDeviceView().environmentObject(store)
+        }
+        .transaction { transaction in
+            if StrapMotion.capturingFixture { transaction.disablesAnimations = true }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 // Count app launches even when returning to Health, Train, Plan or More.
                 AppOpenDayTracker.recordOpen()
-            if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
-                let preferences = UserDefaults.standard.dictionaryRepresentation()
-                Task.detached(priority: .utility) {
-                    await DailyLocalBackup.shared.runIfDue(preferences: preferences)
+                if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
+                    let preferences = UserDefaults.standard.dictionaryRepresentation()
+                    Task.detached(priority: .utility) {
+                        await DailyLocalBackup.shared.runIfDue(preferences: preferences)
+                    }
                 }
-            }
                 store.band.historyForegroundDidBecomeActive()
                 store.band.resumeHistoryProcessing()
                 store.band.autoConnectIfNeeded()
@@ -166,6 +191,9 @@ struct RootView: View {
                 }
             }
             store.band.autoConnectIfNeeded()
+            if fixtureWelcome || (!bandWelcomeComplete && !store.isPreview && store.band.preferredBandID == nil) {
+                showBandWelcome = true
+            }
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
             if args.contains("--preview-health-monitor") { homePath = [.health] }
@@ -193,103 +221,63 @@ struct RootView: View {
         }
     }
 
-    private var floatingNavigation: some View {
-        // WHOOP-reference navigation: four tabs with a separate rounded-square accessory.
-        // Blue-gray translucent appearance matching reference width and height.
-        HStack(spacing: 8) {
-            HStack(spacing: 0) {
-                ForEach(AppTab.allCases, id: \.self) { item in
-                    let selected = tab == item
-                    Button { tab = item } label: {
-                        VStack(spacing: 3) {
-                            ReferencePictogram(symbol: "nav." + item.rawValue, size: 23)
-                                .frame(height: 24)
-                                .accessibilityHidden(true)
-                            Text(item.label)
-                                .font(StrapTypography.body(9.5, weight: selected ? .bold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        .foregroundStyle(selected ? Color.appFG : Color.appMuted)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 50)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(item.label)
-                    .accessibilityValue(selected ? "Selected" : "Not selected")
-                    .accessibilityHint("Switch to \(item.label) tab")
-                    .accessibilityIdentifier("tab.\(item.rawValue)")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+    private var navigationBar: some View {
+        HStack(spacing: StrapDesign.Layout.compactSpacing) {
+            ForEach(AppTab.allCases, id: \.self) { item in
+                let selected = tab == item
+                Button {
+                    guard !selected else { return }
+                    StrapFeedback.selection()
+                    tab = item
+                } label: {
+                    navigationItem(item.label, icon: selected ? item.selectedIcon : item.icon, selected: selected)
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("tab.\(item.rawValue)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background {
-                if navigationGlass {
-                    RoundedRectangle(cornerRadius: 26).fill(Color.clear)
-                        .strapLiquidGlass(cornerRadius: 26)
-                } else {
-                    RoundedRectangle(cornerRadius: 26).fill(Color.appNavBarBG)
-                }
-            }
-            .overlay(RoundedRectangle(cornerRadius: 26)
-                .strokeBorder(Color(hex: 0x36424A).opacity(0.55), lineWidth: 0.5))
 
             Button { showCoach = true } label: {
-                ZStack {
-                    Circle()
-                        .strokeBorder(Color(hex: 0x6661B9).opacity(0.7), lineWidth: 1.4)
-                        .frame(width: 38, height: 38)
-                    Circle()
-                        .trim(from: 0.05, to: 0.79)
-                        .stroke(Color(hex: 0x7995F7), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 38, height: 38)
-                    WhoopWGlyph(color: .appFG)
-                        .frame(width: 22, height: 22)
-                }
-                .frame(width: 50, height: 50)
-                .background(Color.adaptive(dark: 0x24292F, light: 0xE8EDF1).opacity(0.95), in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(hex: 0x3E4854).opacity(0.65), lineWidth: 0.6))
-                .shadow(color: Color(hex: 0x5C6BC0).opacity(0.20), radius: 6, x: 0, y: 2)
+                navigationItem("Coach", icon: "bubble.left.and.text.bubble.right", selected: false)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("STRAP AI Coach")
-            .accessibilityHint("Open coaching chat and model settings")
             .accessibilityIdentifier("nav.aiCoach")
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 5)
-        .padding(.top, 4)
+        .padding(.horizontal, AppLayout.navInset)
+        .padding(.vertical, StrapDesign.Layout.compactSpacing)
+        .background {
+            if navigationGlass {
+                Rectangle().fill(.regularMaterial).ignoresSafeArea(edges: .bottom)
+            } else {
+                Color.appNavBarBG.ignoresSafeArea(edges: .bottom)
+            }
+        }
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.appLine).frame(height: AppLayout.navBorder)
+        }
+        .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
     }
 
-}
-
-
-/// Material-backed floating navigation compatible with the CI Xcode SDK.
-/// Keep glass limited to the floating navigation: applying it to every scrolling
-/// card increases offscreen compositing and harms scroll responsiveness.
-private extension View {
-    @ViewBuilder
-    func strapLiquidGlass(cornerRadius: CGFloat) -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(.regular.tint(Color.appNavBarBG), in: .rect(cornerRadius: cornerRadius))
-        } else {
-            self.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius).stroke(Color.appLine, lineWidth: 1))
+    private func navigationItem(_ title: String, icon: String, selected: Bool) -> some View {
+        VStack(spacing: StrapDesign.Layout.compactSpacing) {
+            Image(systemName: icon)
+                .font(.system(size: AppLayout.navIconSize, weight: .medium))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.caption2.weight(selected ? .semibold : .regular))
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
         }
-    }
-
-    @ViewBuilder
-    func strapLiquidGlassCircle() -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(.regular, in: .circle)
-        } else {
-            self.background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Color.appCustomizeEnd.opacity(0.8), lineWidth: 1))
+        .foregroundStyle(selected ? Color.appAccent : Color.appMuted)
+        .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: AppLayout.controlRadius)
+                    .fill(Color.appAccent.opacity(0.13))
+            }
         }
+        .contentShape(Rectangle())
     }
 }
 

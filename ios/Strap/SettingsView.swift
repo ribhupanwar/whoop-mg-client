@@ -34,14 +34,6 @@ struct SettingsView: View {
                 overridesPanel
                 sleepPanel
                 baselinePanel
-                Panel {
-                    SectionTitle("STRAP AI CORE")
-                    NavigationLink("Personal learning & accuracy guardian") {
-                        PersonalAICoreView()
-                    }
-                    .foregroundStyle(Color.appAccent)
-                    Hint("Private on-device learning from verified manual corrections.")
-                }
                 healthPanel
                 spo2ResearchPanel
                 whoopImportPanel
