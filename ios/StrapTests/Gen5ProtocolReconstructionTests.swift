@@ -144,13 +144,16 @@ final class Gen5ProtocolReconstructionTests: XCTestCase {
 
 extension Gen5ProtocolReconstructionTests {
     func testPhase4NativeStepsOfflineVector() throws {
-        let bytes: [UInt8] = [49,1,1,4,0,0,0,120,231,104,0,64,225,16,1,0,0,0,0,0,0,0,0,0]
+        let bytes: [UInt8] = [41,1,1,4,0,0,0,120,231,104,0,64,225,16,1,0,0,0,0,0,0,0,0,0]
         let packet = try XCTUnwrap(RealtimeStepsResearchPacket.decodeOffline(bytes))
         XCTAssertEqual(packet.sequence, 1025)
         XCTAssertEqual(packet.timestamp, 1760000000.5)
         XCTAssertEqual(packet.stepCount, 4321)
         XCTAssertTrue(packet.onBodyCandidate)
         var invalid = bytes
+        invalid[0] = 0x31
+        XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid), "History metadata is not steps")
+        invalid = bytes
         invalid[23] = 1
         XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid))
         invalid = bytes; invalid[11] = 128

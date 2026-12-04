@@ -151,9 +151,10 @@ struct Gen5HelloInfo: Equatable {
 }
 
 
-/// Isolated WHOOP 5.81.0 reflection/disassembly candidate. The reported 0x31
-/// overlaps the verified history metadata type. Do NOT dispatch on this byte
-/// alone, transmit a toggle, update wear, or add these counts to daily steps.
+/// Offline WHOOP 5.81.0 reflection candidate: PacketType table 0x109509378
+/// maps realtime steps to 0x29, metadata events to 0x31 (Phase 5 report).
+/// No live hardware fixture yet. Do NOT transmit a toggle, update wear,
+/// or add these counts to daily steps.
 /// Only use for a separately identified offline steps payload.
 struct RealtimeStepsResearchPacket: Equatable {
     let sequence: UInt32
@@ -168,7 +169,7 @@ struct RealtimeStepsResearchPacket: Equatable {
 
     static func decodeOffline(_ b: [UInt8]) -> Self? {
         guard b.count == 23 || b.count == 24 else { return nil }
-        guard b[0] == 0x31, b[1] == 1, b.dropFirst(23).allSatisfy({ $0 == 0 }) else { return nil }
+        guard b[0] == 0x29, b[1] == 1, b.dropFirst(23).allSatisfy({ $0 == 0 }) else { return nil }
         func u16(_ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
         func u32(_ i: Int) -> UInt32 { UInt32(u16(i)) | UInt32(u16(i + 2)) << 16 }
         let sub = u16(10)
