@@ -4,6 +4,8 @@ import Foundation
 /// at 2a1de7609843b095505274ad6fc811757210be80. Values retain native units.
 struct MGEcgPacket: Equatable {
     let samples: [Int16]
+    /// Preserve the exact wire words without changing existing waveform interpretation.
+    var rawSampleWords: [UInt16] { samples.map { UInt16(bitPattern: $0) } }
     let status: NativeECGStatus?
     let packetType: UInt8
     let headerSecondary: UInt8
@@ -89,6 +91,10 @@ struct NativeECGStatus: Equatable {
     let additionalHRRaw: UInt8
     let hrvRelatedRaw: UInt16
     let reserved: UInt8
+    /// WHOOP 5.81.0 HeartKey field, native byte only. Units and unavailable
+    /// values are unverified; never substitute this for continuous Stress.
+    var heartKeyStressRaw: UInt8 { reserved }
+    var heartKeyHRVRaw: UInt16 { hrvRelatedRaw }
     /// OpenStrap Labrador R17 reserves 0xFFFF for unavailable variability.
     /// Non-sentinel values remain raw, not RMSSD or milliseconds.
     var variabilityRaw: UInt16? {
