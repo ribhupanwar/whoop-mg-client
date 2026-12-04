@@ -65,3 +65,24 @@ Parameters are provisional. No actual personal-data evaluation yet.
 Six synthetic native tests added. Real hardware, Xcode CI, complete
 prospective manifests, persistent model artifacts, public dataset training,
 Core ML conversion/inference and clinical/WHOOP comparison remain pending.
+
+### Neural training entry point
+
+Optional dependencies: Python 3.10+; NumPy, PyTorch (2.4+ for torch.amp),
+scikit-learn, optional coremltools. Install the appropriate CUDA PyTorch wheel
+for the local machine. Input is a provenance-qualified, already extracted
+30-second epoch CSV: add subject to the existing Sleep AI MAX schema. Blank
+reference/baseline labels are unclassified, blank features are missing.
+Use independent PSG labels where available; paired wearable labels are parity
+references, not clinical truth. Do not use forward-filled IBI rows as beats.
+
+    python -m whoop.sleep_neural_shadow /private/epochs.csv --reference psg --out /private/neural-shadow
+
+The script splits by subject, fits normalization on training observations only,
+uses feature presence masks and separate measured runs, trains a masked TCN,
+selects by validation macro-F1, and reports later held-out participant metrics
+and matched baseline comparison. No access to DREAMT raw files or verified
+STRAP-compatible extraction in this task: preprocessed input is required.
+Fixed nonoverlapping 256-epoch chunks have edge-context limitations; the optional
+--coreml flag attempts FP16 conversion but is not tested on Windows or iPhone.
+Private artifacts stay outside Git. No weights were trained or bundled.
