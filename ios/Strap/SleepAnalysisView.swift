@@ -360,7 +360,7 @@ struct SleepAnalysisView: View {
 
     // MARK: Last night
 
-    private var lastNightHours: Double? { sleepPending ? nil : session?.asleepHours }
+    private var lastNightDurationText: String { sleepPending ? "—" : (session?.displayAsleepDuration ?? "—") }
     private var asleepHours: Double? { session?.asleepHours }
     private var awakeHours: Double? { session?.awakeHours }
     private var reconciledHoursVsNeededPct: Double? { analysis?.hoursVsNeededPct }
@@ -433,7 +433,7 @@ struct SleepAnalysisView: View {
             Panel {
             CardHead(title: "Hours of sleep")
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(demo ? SampleData.sleepHours : lastNightHours.map(CoachFormat.duration) ?? "—")
+                Text(demo ? SampleData.sleepHours : lastNightDurationText)
                     .font(StrapTypography.metric(34, weight: .bold))
                     .foregroundStyle(Color.appFG)
                 Spacer()
