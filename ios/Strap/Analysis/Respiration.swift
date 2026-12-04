@@ -487,3 +487,113 @@ struct OpticalRRFusionEvidence: Equatable {
         return aggregate(comparisons)
     }
 }
+
+
+/// Phase 5 research candidate: preserve observed wall-clock timing at slow HR.
+/// Not a drop-in reproduction of the Python benchmark, and no production caller.
+/// Deliberately requires measured quiet seconds, rejects conflicting replays,
+/// and uses nonoverlapping windows for independent nightly consensus.
+enum RespirationV4Evidence {
+    struct Result: Equatable {
+        let candidateRPM: Double?
+        let attemptedWindows: Int
+        let acceptedWindows: Int
+        let agreeingWindows: Int
+    }
+
+    static func evaluate(_ samples: [V18Sample], start: Int, end: Int) -> Result {
+        let empty = Result(candidateRPM: nil, attemptedWindows: 0, acceptedWindows: 0, agreeingWindows: 0)
+        guard start >= 0, end > start, end <= Int(UInt32.max), end - start <= 86400 else { return empty }
+        var seconds: [Int: V18Sample] = [:]
+        var conflicts = Set<Int>()
+        for row in samples where row.unix >= start && row.unix < end {
+            if let old = seconds[row.unix] {
+                if old.rrIntervalsMS != row.rrIntervalsMS || old.rrPaddingValid != row.rrPaddingValid ||
+                    old.wearing != row.wearing || old.heartRate != row.heartRate ||
+                    old.dynamicAccelG != row.dynamicAccelG {
+                    conflicts.insert(row.unix)
+                }
+            } else { seconds[row.unix] = row }
+        }
+        var rates: [Double] = []
+        var attempted = 0
+        for begin in stride(from: start, to: end, by: 120) where begin + 120 <= end {
+            attempted += 1
+            var times: [Double] = [], rr: [Double] = []
+            var validSeconds = 0
+            var invalid = false
+            for u in begin..<(begin + 120) {
+                guard !conflicts.contains(u), let row = seconds[u] else { invalid = true; break }
+                guard row.wearing, row.rrPaddingValid, (35...120).contains(row.heartRate),
+                      let motion = row.dynamicAccelG, motion.isFinite, (0...0.08).contains(motion)
+                else { invalid = true; break }
+                if motion <= 0.06 { validSeconds += 1 }
+                let values = row.rrIntervalsMS
+                guard values.count <= 4, values.allSatisfy({ (320...1800).contains($0) }) else { invalid = true; break }
+                // Empty quiet observed seconds are not synthetic beats.
+                // Approximate within-second placement; native beat phase unknown.
+                for (i, value) in values.enumerated() {
+                    times.append(Double(u - begin) + (Double(i) + 0.5) / Double(values.count))
+                    rr.append(Double(value))
+                }
+            }
+            guard !invalid, validSeconds >= 114, rr.count >= 72,
+                  let first = times.first, let last = times.last, last - first >= 98.4,
+                  zip(times.dropFirst(), times).allSatisfy({ $0.0 - $0.1 <= 4.5 })
+            else { continue }
+            let beatTime = rr.reduce(0, +) / 1000
+            guard beatTime >= 0.80 * 120, beatTime <= 1.05 * 120 else { continue }
+            // Reject artifact-rich windows rather than replacing ectopic beats
+            // with a fabricated normal interval. Median-edit is not promoted.
+            var outliers = 0
+            for i in rr.indices {
+                let med = Stats.median(Array(rr[max(0, i - 5)..<min(rr.count, i + 6)]))
+                if abs(rr[i] - med) > 0.22 * med { outliers += 1 }
+            }
+            guard Double(outliers) / Double(rr.count) <= 0.05 else { continue }
+            var grid: [Double] = []
+            var j = 0
+            var t = first
+            while t <= last {
+                while j + 1 < times.count - 1 && times[j + 1] < t { j += 1 }
+                let f = (t - times[j]) / (times[j + 1] - times[j])
+                grid.append(rr[j] + min(1, max(0, f)) * (rr[j + 1] - rr[j]))
+                t += 0.25
+            }
+            guard grid.count >= 394, Stats.populationStdev(grid) >= 1 else { continue }
+            let signal = Respiration.detrend(grid)
+            let n = signal.count
+            let tapered = signal.indices.map { i in signal[i] * (0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(n - 1))) }
+            let upper = min(0.44, 450 / Stats.median(rr))
+            var powers: [(hz: Double, power: Double)] = []
+            var hz = 0.165
+            while hz <= upper + 1e-9 {
+                var re = 0.0, im = 0.0
+                for i in tapered.indices {
+                    let phase = 2 * Double.pi * hz * Double(i) / 4
+                    re += tapered[i] * cos(phase); im += tapered[i] * sin(phase)
+                }
+                powers.append((hz, re * re + im * im))
+                hz += 0.005
+            }
+            guard powers.count >= 10, let peak = powers.max(by: { $0.power < $1.power }),
+                  peak.hz > 0.17, peak.hz + 0.005 <= upper + 1e-9 else { continue }
+            let total = powers.reduce(0.0) { $0 + $1.power }
+            let noise = Stats.median(powers.map(\.power))
+            guard total.isFinite, total > 0, peak.power >= 3 * max(noise, 1e-12) else { continue }
+            var selected = peak
+            if peak.hz > 0.32, let fundamental = powers.filter({ abs($0.hz - peak.hz / 2) <= 0.02 })
+                .max(by: { $0.power < $1.power }), fundamental.power >= 0.7 * peak.power {
+                selected = fundamental
+            }
+            let concentration = powers.filter { abs($0.hz - selected.hz) <= 0.022 }
+                .reduce(0.0) { $0 + $1.power } / total
+            let rpm = selected.hz * 60
+            guard concentration >= 0.25, (8...25).contains(rpm) else { continue }
+            rates.append(rpm)
+        }
+        let consensus = VitalAccuracyV3.consensus(rates, attempts: attempted, minimum: 5, fraction: 0.5)
+        return Result(candidateRPM: consensus.1, attemptedWindows: attempted,
+                      acceptedWindows: rates.count, agreeingWindows: consensus.0)
+    }
+}

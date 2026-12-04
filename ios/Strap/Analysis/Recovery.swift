@@ -286,3 +286,43 @@ struct OxygenWindowEvidence: Equatable {
                     observedWindows: observed, acceptedWindows: medians.count, acceptedSeconds: seconds)
     }
 }
+
+
+/// Phase 5 signal-quality gate, uncalibrated V18 byte-74 candidate only.
+/// Missing motion/PSNR and conflicting replays are NOT quality evidence.
+/// No fallback to an unfiltered mean and no clinical SpO2 promotion.
+struct OxygenHighSignalEvidence: Equatable {
+    let candidateMean: Double?
+    let acceptedSeconds: Int
+    let eligibleSeconds: Int
+
+    static func calculate(_ samples: [V18Sample]) -> Self {
+        var observations: [Int: V18Sample] = [:]
+        var conflicts = Set<Int>()
+        for row in samples {
+            if let old = observations[row.unix] {
+                if old.spo2CandidateRaw != row.spo2CandidateRaw ||
+                    old.spo2CandidatePct != row.spo2CandidatePct ||
+                    old.spo2CandidateKind != row.spo2CandidateKind ||
+                    old.psnrA != row.psnrA || old.dynamicAccelG != row.dynamicAccelG ||
+                    old.wearing != row.wearing {
+                    conflicts.insert(row.unix)
+                }
+            } else { observations[row.unix] = row }
+        }
+        var accepted: [Double] = []
+        var eligible = 0
+        for (unix, row) in observations {
+            guard !conflicts.contains(unix), row.wearing, row.spo2CandidateKind == .pct,
+                  let value = row.spo2CandidatePct, (70...100).contains(value),
+                  row.spo2CandidateRaw == value else { continue }
+            eligible += 1
+            guard let psnr = row.psnrA, psnr >= 35,
+                  let motion = row.dynamicAccelG, motion.isFinite, (0...0.02).contains(motion)
+            else { continue }
+            accepted.append(Double(value))
+        }
+        return Self(candidateMean: accepted.count >= 5 ? Stats.rounded(Stats.mean(accepted), 1) : nil,
+                    acceptedSeconds: accepted.count, eligibleSeconds: eligible)
+    }
+}
