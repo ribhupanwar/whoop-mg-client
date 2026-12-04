@@ -273,6 +273,54 @@ enum SleepStager {
         return false
     }
 
+    /// Sparse prefix moments of measured integer-bpm seconds. No filling
+    /// missing seconds or changing feature windows. Storage scales with
+    /// observed seconds rather than the timestamp span.
+    struct HRWindowMoments {
+        private let times: [Int]
+        private let sums: [Double]
+        private let squares: [Double]
+
+        init(seconds: [Int: Double]) {
+            let ordered = seconds.sorted { $0.key < $1.key }
+            var t: [Int] = []
+            var s: [Double] = [0]
+            var q: [Double] = [0]
+            t.reserveCapacity(ordered.count)
+            s.reserveCapacity(ordered.count + 1)
+            q.reserveCapacity(ordered.count + 1)
+            for (second, value) in ordered {
+                t.append(second)
+                s.append(s[s.count - 1] + value)
+                q.append(q[q.count - 1] + value * value)
+            }
+            times = t
+            sums = s
+            squares = q
+        }
+
+        private func lowerBound(_ value: Int) -> Int {
+            var lo = 0
+            var hi = times.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if times[mid] < value { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
+
+        func standardDeviation(lo: Int, hi: Int) -> Double? {
+            guard hi > lo else { return nil }
+            let first = lowerBound(lo)
+            let last = lowerBound(hi)
+            let count = last - first
+            guard count >= 2 else { return nil }
+            let mean = (sums[last] - sums[first]) / Double(count)
+            let meanSquare = (squares[last] - squares[first]) / Double(count)
+            return sqrt(max(0, meanSquare - mean * mean))
+        }
+    }
+
     private struct RawFeature {
         let start: Int
         let end: Int
@@ -313,19 +361,9 @@ enum SleepStager {
     ) -> [Epoch] {
         let span = Double(end - start)
 
+        let moments = HRWindowMoments(seconds: secHR)
         func windowStd(_ lo: Int, _ hi: Int) -> Double? {
-            var sum = 0.0
-            var squares = 0.0
-            var count = 0
-            for second in max(start, lo)..<min(end, hi) {
-                guard let value = secHR[second] else { continue }
-                sum += value
-                squares += value * value
-                count += 1
-            }
-            guard count >= 2 else { return nil }
-            let mean = sum / Double(count)
-            return sqrt(max(0, squares / Double(count) - mean * mean))
+            moments.standardDeviation(lo: max(start, lo), hi: min(end, hi))
         }
 
         var raws: [RawFeature] = []
