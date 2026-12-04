@@ -61,6 +61,7 @@ struct BandHelloExchange {
     let sequence: UInt8
     var writeCompleted = false
     private(set) var responseReceived = false
+    private(set) var lastNonSuccessResult: UInt8?
     private(set) var helloInfo: Gen5HelloInfo?
 
     init(sequence: UInt8) { self.sequence = sequence }
@@ -71,11 +72,56 @@ struct BandHelloExchange {
         guard frame.count >= 5,
               frame[0] == BandPacket.commandResponse || frame[0] == BandPacket.puffinCommandResponse,
               frame[2] == BandCommand.clientHello.rawValue,
-              frame[3] == sequence, frame[4] == 1 else { return }
+              frame[3] == sequence else { return }
+        guard frame[4] == 1 else {
+            lastNonSuccessResult = frame[4]
+            return
+        }
         responseReceived = true
         if let info = Gen5HelloInfo.decodeFromCommandResponse(frame) {
             helloInfo = info
         }
+    }
+}
+
+/// Connection-local battery evidence. Vendor readings are preferred when fresh;
+/// standard GATT is an explicitly identified fallback, not proof of calibration.
+/// The 15-minute freshness window is provisional pending paired hardware testing.
+struct BandBatteryEvidence {
+    enum Source: String, Equatable, CaseIterable {
+        case hello, statusPacket, standardGATT
+    }
+    struct Reading: Equatable {
+        let percent: Int
+        let observedAt: Date
+        let source: Source
+    }
+    static let maxAge: TimeInterval = 15 * 60
+    private var readings: [Source: Reading] = [:]
+
+    mutating func record(_ percent: Double, source: Source, at now: Date) {
+        guard percent.isFinite, (0...100).contains(percent) else { return }
+        if let previous = readings[source], previous.observedAt > now { return }
+        readings[source] = Reading(percent: Int(round(percent)), observedAt: now, source: source)
+    }
+
+    func best(at now: Date, authenticated: Bool) -> Reading? {
+        guard authenticated else { return nil }
+        let fresh = readings.values.filter {
+            let age = now.timeIntervalSince($0.observedAt)
+            return age >= 0 && age <= Self.maxAge
+        }
+        return fresh.filter { $0.source != .standardGATT }.max {
+            if $0.observedAt == $1.observedAt { return $0.source == .hello && $1.source == .statusPacket }
+            return $0.observedAt < $1.observedAt
+        } ?? fresh.first { $0.source == .standardGATT }
+    }
+
+    func disagreement(at now: Date, authenticated: Bool) -> Bool {
+        guard let vendor = best(at: now, authenticated: authenticated),
+              vendor.source != .standardGATT, let standard = readings[.standardGATT] else { return false }
+        let age = now.timeIntervalSince(standard.observedAt)
+        return age >= 0 && age <= Self.maxAge && abs(vendor.percent - standard.percent) >= 5
     }
 }
 
@@ -154,6 +200,9 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var wristState: WristContactState = .unknown
     @Published private(set) var isWearing: Bool = false
     @Published private(set) var isCharging: Bool = false
+    @Published private(set) var chargingObservedAt: Date?
+    /// nil means no charging evidence on this link; keep legacy Bool for producer guards.
+    var observedChargingState: Bool? { chargingObservedAt == nil ? nil : isCharging }
     // Connection-local pack attachment evidence, independent of charging current.
     @Published private(set) var batteryPackAttached: Bool?
     @Published private(set) var isBonded: Bool = false
@@ -219,6 +268,10 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastHistorySyncAt: Date?
     @Published private(set) var batteryPercent: Int?
     @Published private(set) var batteryObservedAt: Date?
+    @Published private(set) var batterySource: BandBatteryEvidence.Source?
+    private var batteryEvidence = BandBatteryEvidence()
+    private var lastBatteryConflictAt: Date?
+    @Published private(set) var firmwareChangeNotice: String?
     @Published private(set) var liveHeartRate: Int?
     @Published private(set) var recentLiveHR: [LiveSample] = []
     @Published private(set) var liveDayStrain: Double?
@@ -339,6 +392,7 @@ final class BandLink: NSObject, ObservableObject {
         static let preferredBandName = "strap.band.preferred.name.v1"
         static let liveRRArchive = "strap.live.rr.samples.v1"
         static let retainedHistoryCount = "strap.history.retained.count.v1"
+        static let bondRecoveryPausePrefix = "strap.band.bondRecoveryPause.v1."
         static let cachedFirmware = "strap.band.cached_firmware_revision"
         static let cachedHardware = "strap.band.cached_hardware_revision"
         static let cachedSerial = "strap.band.cached_serial_number"
@@ -444,7 +498,29 @@ final class BandLink: NSObject, ObservableObject {
     private var helloBondProbeAttempted = false
     private var handshakeDeadline: DispatchWorkItem?
     private var handshakeFailures = 0
-    private var bondRecoveryPausedAt: Date?
+    private var handshakeFailureCountedOnLink = false
+    private var bondRecoveryPausedAt: Date? {
+        didSet {
+            guard let id = preferredBandID, pendingPairID == nil else { return }
+            persistRecoveryPause(bondRecoveryPausedAt, for: id)
+        }
+    }
+
+    private func persistRecoveryPause(_ date: Date?, for id: String) {
+        let key = Keys.bondRecoveryPausePrefix + id
+        if let date { UserDefaults.standard.set(date, forKey: key) }
+        else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    private func noteHandshakeFailure() {
+        guard !handshakeFailureCountedOnLink else { return }
+        handshakeFailureCountedOnLink = true
+        handshakeFailures += 1
+        if handshakeFailures >= 3 {
+            wantsConnection = false
+            bondRecoveryPausedAt = Date()
+        }
+    }
     @Published private(set) var pendingPairID: String?
     @Published private(set) var connectionRSSI: Int?
     @Published private(set) var lastConnectionRepair: String?
@@ -892,6 +968,9 @@ final class BandLink: NSObject, ObservableObject {
         rawIMUCaptureFeatureEnabled = UserDefaults.standard.bool(forKey: Keys.rawIMUCaptureFeatureEnabled)
         lastHistorySyncAt = UserDefaults.standard.object(forKey: "strap.history.lastComplete.v1") as? Date
         preferredBandID = UserDefaults.standard.string(forKey: Keys.preferredBandID)
+        if let id = preferredBandID {
+            bondRecoveryPausedAt = UserDefaults.standard.object(forKey: Keys.bondRecoveryPausePrefix + id) as? Date
+        }
         preferredBandName = UserDefaults.standard.string(forKey: Keys.preferredBandName)
         firmwareRevision = UserDefaults.standard.string(forKey: Keys.cachedFirmware)
         hardwareRevision = UserDefaults.standard.string(forKey: Keys.cachedHardware)
@@ -1994,6 +2073,9 @@ final class BandLink: NSObject, ObservableObject {
         if let paused = bondRecoveryPausedAt {
             guard ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: Date().timeIntervalSince(paused)) else { return }
             bondRecoveryPausedAt = nil
+            // Persist a fresh cooldown while the bounded probe is in flight.
+            // Relaunching must not turn one recovery probe into unlimited probes.
+            if let id = preferredBandID { persistRecoveryPause(Date(), for: id) }
             handshakeFailures = 2 // one bounded retry before pausing again
             lastConnectionRepair = "Bounded bond recovery probe"
         }
@@ -2652,7 +2734,14 @@ final class BandLink: NSObject, ObservableObject {
         connectionRSSI = nil
         lastRSSIRequestAt = nil
         liveHeartRate = nil
+        batteryEvidence = BandBatteryEvidence()
+        lastBatteryConflictAt = nil
+        batteryPercent = nil
         batteryObservedAt = nil
+        batterySource = nil
+        chargingObservedAt = nil
+        firmwareChangeNotice = nil
+        handshakeFailureCountedOnLink = false
         wristOffDebounceTask?.cancel()
         wristOffDebounceTask = nil
         wristState = .unknown
@@ -2728,9 +2817,13 @@ final class BandLink: NSObject, ObservableObject {
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.linkGeneration == generation, !self.hrBondConfirmed,
                   let peripheral = self.peripheral else { return }
-            self.handshakeFailures += 1
-            if self.handshakeFailures >= 3 { self.wantsConnection = false; self.bondRecoveryPausedAt = Date() }
-            let message = "WHOOP handshake timed out waiting for notification readiness or CLIENT_HELLO acknowledgement."
+            self.noteHandshakeFailure()
+            let message: String
+            if let code = self.helloExchange?.lastNonSuccessResult {
+                message = String(format: "WHOOP CLIENT_HELLO returned status 0x%02X without a successful acknowledgement.", code)
+            } else {
+                message = "WHOOP handshake timed out waiting for notification readiness or CLIENT_HELLO acknowledgement."
+            }
             self.historySyncError = message
             self.lastMessage = message
             self.central.cancelPeripheralConnection(peripheral)
@@ -2745,10 +2838,12 @@ final class BandLink: NSObject, ObservableObject {
               subscribed.contains(BandUUID.data), let peripheral,
               peripheral.state == .connected else { return }
         let decodedHello = helloExchange?.helloInfo
+        if let hello = decodedHello { observeFirmwareChange(hello.firmwareVersion, peer: peripheral.identifier) }
         handshakeDeadline?.cancel()
         handshakeDeadline = nil
         helloExchange = nil
         hrBondConfirmed = true
+        handshakeFailureCountedOnLink = false
         handshakeFailures = 0
         bondRecoveryPausedAt = nil
         reconnectNotBefore = nil
@@ -2775,10 +2870,7 @@ final class BandLink: NSObject, ObservableObject {
             } else if hello.isWhoop5 {
                 currentBandModel = "WHOOP 5.0"
             }
-            if let pct = hello.batteryPercent {
-                batteryPercent = Int(round(pct))
-                batteryObservedAt = Date()
-            }
+            if let pct = hello.batteryPercent { recordBattery(pct, source: .hello) }
             applyChargingState(hello.isCharging, source: "CLIENT_HELLO 0x91")
             if wristState == .unknown {
                 applyWearingStateTransition(hello.wristOn ? .onWrist : .offWrist, source: "CLIENT_HELLO 0x91", explicit: true)
@@ -2800,6 +2892,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         UserDefaults.standard.set(firmwareRevision, forKey: Keys.cachedFirmware)
         UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
+        publishBattery(at: Date())
         BLEDiagnosticLog.shared.log("CLIENT_HELLO confirmed gen=\(linkGeneration)")
         // Renew a standard HR subscription that was opened before pairing.
         if hrSubscribedBeforeBond, let hr = hrCharacteristic, hr.isNotifying {
@@ -2976,6 +3069,7 @@ final class BandLink: NSObject, ObservableObject {
             guard let self, self.isConnected else { return }
             self.syncWakeAlarm()
             let now = Date()
+            self.publishBattery(at: now)
             self.publishNativeRoutes(at: now, force: true)
             let linkBusy = self.drainStartedAt != nil || self.isSavingHistory
                 || self.isAnalyzingHistory || self.commandInFlight
@@ -3091,8 +3185,7 @@ final class BandLink: NSObject, ObservableObject {
                       let peripheral = self.peripheral else { return }
                 self.commandWriteTimedOut = true
                 if next.opcode == BandCommand.clientHello.rawValue {
-                    self.handshakeFailures += 1
-                    if self.handshakeFailures >= 3 { self.wantsConnection = false; self.bondRecoveryPausedAt = Date() }
+                    self.noteHandshakeFailure()
                     self.handshakeDeadline?.cancel()
                 } else if isHistoryAck {
                     // History ACK write timed out. Retry the ACK instead of disconnecting,
@@ -3379,6 +3472,9 @@ final class BandLink: NSObject, ObservableObject {
             } else if historicalRecordFrames == 0 && liveHRNotificationCount == 0 && firmwareRevision?.hasPrefix("50.43.") == true {
                 lastMessage = "Connected, but no history records or live HR arrived. Firmware 50.43.x has reported data-access restrictions; this is not proof of a token issue. Check firmware and retry after verifying band access."
             } else if completed && historicalRecordFrames == 0 {
+                if liveHRNotificationCount > 0 {
+                    BLEDiagnosticLog.shared.log("history evidence: live HR present, zero new history frames; recording not established by this transfer")
+                }
                 lastMessage = "History sync completed. No new stored sensor records."
             } else if historicalRecordFrames > 0 {
                 let versionSummary = historyVersionCounts
@@ -4031,8 +4127,7 @@ final class BandLink: NSObject, ObservableObject {
         lastStatusPacket = packet
         lastStatusObservedAt = now
         if let pct = packet.batteryPercent, pct.isFinite, (0...100).contains(pct) {
-            batteryObservedAt = now
-            batteryPercent = Int(round(pct))
+            recordBattery(pct, source: .statusPacket, at: now)
             BLEDiagnosticLog.shared.log("statusPacket battery=\(pct)% tenths=\(packet.rawBatteryTenths ?? 0)")
         }
         if let charging = packet.isCharging {
@@ -4044,12 +4139,41 @@ final class BandLink: NSObject, ObservableObject {
         refreshNativeSensorSnapshot()
     }
 
+    private func recordBattery(_ percent: Double, source: BandBatteryEvidence.Source, at now: Date = Date()) {
+        batteryEvidence.record(percent, source: source, at: now)
+        publishBattery(at: now)
+    }
+
+    private func publishBattery(at now: Date) {
+        let reading = batteryEvidence.best(at: now, authenticated: hrBondConfirmed)
+        if batteryPercent != reading?.percent { batteryPercent = reading?.percent }
+        if batteryObservedAt != reading?.observedAt { batteryObservedAt = reading?.observedAt }
+        if batterySource != reading?.source { batterySource = reading?.source }
+        if batteryEvidence.disagreement(at: now, authenticated: hrBondConfirmed),
+           lastBatteryConflictAt.map({ now.timeIntervalSince($0) >= 600 }) ?? true {
+            lastBatteryConflictAt = now
+            BLEDiagnosticLog.shared.log("battery telemetry disagreement: fresh vendor reading preferred over standard GATT")
+        }
+    }
+
+    private func observeFirmwareChange(_ version: String, peer: UUID) {
+        guard peer.uuidString == preferredBandID, pendingPairID == nil,
+              let previous = UserDefaults.standard.string(forKey: Keys.cachedFirmware),
+              previous != version else { return }
+        let notice = "Band firmware version changed (\\(previous) → \\(version)); verify decoder compatibility."
+        if firmwareChangeNotice != notice {
+            firmwareChangeNotice = notice
+            BLEDiagnosticLog.shared.log(notice)
+        }
+    }
+
     func applyBatteryPackAttachment(_ attached: Bool) {
         batteryPackAttached = attached
         BLEDiagnosticLog.shared.log("batteryPackAttached=\(attached) charging=\(isCharging)")
     }
 
     func applyChargingState(_ charging: Bool, source: String) {
+        chargingObservedAt = Date()
         guard isCharging != charging else { return }
         isCharging = charging
         BLEDiagnosticLog.shared.log("charging=\(charging) (\(source))")
@@ -4215,6 +4339,12 @@ extension BandLink: CBCentralManagerDelegate {
         guard !explicitlyDisconnected, let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first(where: {
             $0.identifier.uuidString == preferredBandID
         }) else { return }
+        if bondRecoveryPausedAt != nil {
+            wantsConnection = false
+            lastConnectionRepair = "Restoration held during bond recovery cooldown"
+            if restored.state != .disconnected { central.cancelPeripheralConnection(restored) }
+            return
+        }
         wantsConnection = true
         peripheral = restored
         restored.delegate = self
@@ -4398,6 +4528,7 @@ extension BandLink: CBCentralManagerDelegate {
             return
         }
         let wasAuthenticated = hrBondConfirmed
+        if !wasAuthenticated, wantsConnection { noteHandshakeFailure() }
         if wasAuthenticated, wantsConnection, preferredBandID == peripheral.identifier.uuidString {
             // Existing authenticated history drain fetches retained backlog on
             // the next HELLO; never mark a dropped link as a completed sync.
@@ -4594,6 +4725,7 @@ extension BandLink: CBPeripheralDelegate {
             handleHeartRate(characteristic)
         case BandUUID.firmwareRevision:
             if let version = decodeDISString(characteristic.value) {
+                observeFirmwareChange(version, peer: peripheral.identifier)
                 firmwareRevision = version
                 if pendingPairID == nil { UserDefaults.standard.set(version, forKey: Keys.cachedFirmware) }
                 pendingPipelineDiagnostics.updateDeviceMetadata(
@@ -4633,8 +4765,7 @@ extension BandLink: CBPeripheralDelegate {
             }
         case BandUUID.batteryLevel:
             if let value = characteristic.value, let level = value.first, level <= 100 {
-                batteryObservedAt = Date()
-                batteryPercent = Int(level)
+                recordBattery(Double(level), source: .standardGATT)
             }
         default:
             if BandUUID.notifiable.contains(characteristic.uuid),
