@@ -106,6 +106,61 @@ enum WhoopDerivedStrain {
         return total
     }
 
+    /// Research-only centered percentile window recovered from WHOOP 5.81.0.
+    /// No production callers; caller must compare paired sessions and preserve
+    /// cycle ownership. Strict mode intentionally delays output by 30 samples.
+    /// Invalid/nonmonotonic observations are refused rather than silently sorted.
+    static func smoothedHeartRatesCandidate(timestamps: [Double], heartRates: [Double],
+                                             progressive: Bool = false) -> [Double]? {
+        let n = heartRates.count
+        guard timestamps.count == n, timestamps.allSatisfy({ $0.isFinite }),
+              heartRates.allSatisfy({ $0.isFinite && (35...220).contains($0) }),
+              zip(timestamps, timestamps.dropFirst()).allSatisfy({ $0.0 < $0.1 })
+        else { return nil }
+        let k = progressive ? min(30, max(3, n / 2)) : 30
+        var output: [Double] = []
+        output.reserveCapacity(max(0, n - k))
+        for i in 0..<max(0, n - k) {
+            var lo = max(0, i - 30)
+            var hi = min(n, i + 30)
+            // The reported first-gap split can substitute post-gap readings
+            // for pre-gap samples. Keep the candidate local to i instead:
+            // never borrow physiological evidence across a missing interval.
+            if i > lo {
+                for j in lo..<i where timestamps[j + 1] - timestamps[j] >= 30 { lo = j + 1 }
+            }
+            if i + 1 < hi {
+                for j in i..<(hi - 1) where timestamps[j + 1] - timestamps[j] >= 30 {
+                    hi = j + 1; break
+                }
+            }
+            let values = heartRates[lo..<hi].sorted()
+            let pos = Double(values.count - 1) * 0.25
+            let lower = Int(pos)
+            let upper = min(values.count - 1, lower + 1)
+            output.append(values[lower] + (pos - Double(lower)) * (values[upper] - values[lower]))
+        }
+        return output
+    }
+
+    /// Score only finalized, smoothed, observed intervals; no extrapolated
+    /// terminal duration or cross-gap integration. No daily reset change.
+    static func smoothedRawCandidate(timestamps: [Double], heartRates: [Double],
+                                      restingHR: Double, maxHR: Double,
+                                      progressive: Bool = false) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite, restingHR > 0, maxHR > restingHR,
+              let smooth = smoothedHeartRatesCandidate(timestamps: timestamps,
+                  heartRates: heartRates, progressive: progressive),
+              !smooth.isEmpty else { return nil }
+        var raw = 0.0
+        for i in smooth.indices {
+            let dt = timestamps[i + 1] - timestamps[i]
+            guard dt < 30, let weight = intensity(hr: smooth[i], restingHR: restingHR, maxHR: maxHR) else { continue }
+            raw += weight * (floor(min(3, dt) * 1000) / 1000) / 691200
+        }
+        return raw
+    }
+
     /// Midpoint classification (not linear interpolation). Boundary tie
     /// behavior follows the closest table entry, with ties selecting lower.
     static func display(raw: Double) -> Double? {

@@ -103,7 +103,7 @@ struct Gen5HelloInfo: Equatable {
 
     /// Decode from the response body starting right after the 5-byte command-response header.
     static func decode(body: [UInt8]) -> Gen5HelloInfo? {
-        guard body.count >= semanticBodyLength else { return nil }
+        guard body.count >= semanticBodyLength, body[0] == 1 else { return nil }
         func u32(_ off: Int) -> UInt32 {
             UInt32(body[off])
                 | (UInt32(body[off + 1]) << 8)
@@ -147,5 +147,34 @@ struct Gen5HelloInfo: Equatable {
             wristOn: body[102] == 1,
             errorByte: Int8(bitPattern: body[103])
         )
+    }
+}
+
+
+/// Isolated WHOOP 5.81.0 reflection/disassembly candidate. The reported 0x31
+/// overlaps the verified history metadata type. Do NOT dispatch on this byte
+/// alone, transmit a toggle, update wear, or add these counts to daily steps.
+/// Only use for a separately identified offline steps payload.
+struct RealtimeStepsResearchPacket: Equatable {
+    let sequence: UInt32
+    let epoch: UInt32
+    let subsecondQ15: UInt16
+    let stepCount: UInt16
+    let bodyStatusRaw: UInt8
+    let reserved1: UInt32
+    let reserved2: UInt32
+    var timestamp: Double { Double(epoch) + Double(subsecondQ15) / 32768 }
+    var onBodyCandidate: Bool { (bodyStatusRaw & 1) != 0 }
+
+    static func decodeOffline(_ b: [UInt8]) -> Self? {
+        guard b.count == 23 || b.count == 24 else { return nil }
+        guard b[0] == 0x31, b[1] == 1, b.dropFirst(23).allSatisfy({ $0 == 0 }) else { return nil }
+        func u16(_ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
+        func u32(_ i: Int) -> UInt32 { UInt32(u16(i)) | UInt32(u16(i + 2)) << 16 }
+        let sub = u16(10)
+        guard sub < 32768 else { return nil }
+        return Self(sequence: u32(2), epoch: u32(6), subsecondQ15: sub,
+                    stepCount: u16(12), bodyStatusRaw: b[14],
+                    reserved1: u32(15), reserved2: u32(19))
     }
 }

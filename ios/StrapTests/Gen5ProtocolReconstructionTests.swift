@@ -140,3 +140,49 @@ final class Gen5ProtocolReconstructionTests: XCTestCase {
         XCTAssertEqual(recovered.first?.heartRate, 84)
     }
 }
+
+
+extension Gen5ProtocolReconstructionTests {
+    func testPhase4NativeStepsOfflineVector() throws {
+        let bytes: [UInt8] = [49,1,1,4,0,0,0,120,231,104,0,64,225,16,1,0,0,0,0,0,0,0,0,0]
+        let packet = try XCTUnwrap(RealtimeStepsResearchPacket.decodeOffline(bytes))
+        XCTAssertEqual(packet.sequence, 1025)
+        XCTAssertEqual(packet.timestamp, 1760000000.5)
+        XCTAssertEqual(packet.stepCount, 4321)
+        XCTAssertTrue(packet.onBodyCandidate)
+        var invalid = bytes
+        invalid[23] = 1
+        XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid))
+        invalid = bytes; invalid[11] = 128
+        XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid))
+        invalid = bytes; invalid[1] = 2
+        XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid))
+        XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(Array(bytes.dropLast(2))))
+    }
+
+    func testPhase4NativeECGRawFieldsAndUnsignedWordView() throws {
+        var inner = [UInt8](repeating: 0, count: 228)
+        inner[0] = 0x2f; inner[1] = 17
+        inner[13] = 3; inner[14] = 15
+        inner[21] = 0x59; inner[22] = 1; inner[23] = 42
+        inner[24] = 100
+        inner[26] = 0xff; inner[27] = 0xff
+        let packet = try XCTUnwrap(MGEcgPacket.decodeVerifiedInner(inner))
+        XCTAssertEqual(packet.status?.heartKeyHRVRaw, 345)
+        XCTAssertEqual(packet.status?.heartKeyStressRaw, 42)
+        XCTAssertEqual(packet.rawSampleWords.first, UInt16.max)
+        XCTAssertEqual(packet.samples.first, -1)
+        inner[21] = 255; inner[22] = 255
+        let unavailable = try XCTUnwrap(MGEcgPacket.decodeVerifiedInner(inner))
+        XCTAssertNil(unavailable.status?.variabilityRaw)
+        XCTAssertEqual(unavailable.status?.heartKeyHRVRaw, UInt16.max)
+    }
+
+    func testPhase4HelloRejectsUnsupportedRevision() {
+        var body = [UInt8](repeating: 0, count: 104)
+        body[0] = 1; body[98] = 3; body[99] = 4; body[100] = 5
+        XCTAssertEqual(Gen5HelloInfo.decode(body: body)?.sigprocVersion, "3.4.5")
+        body[0] = 2
+        XCTAssertNil(Gen5HelloInfo.decode(body: body))
+    }
+}

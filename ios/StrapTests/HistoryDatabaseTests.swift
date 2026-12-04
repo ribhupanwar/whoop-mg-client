@@ -506,3 +506,24 @@ extension HistoryDatabaseTests {
         XCTAssertNil(try database.metadata("restore:combined-failure"))
     }
 }
+
+extension HistoryDatabaseTests {
+    func testPhase4RevisionEvidenceReplayIsolationAndRollback() throws {
+        let database = try HistoryDatabase(url: url)
+        var frame = [UInt8](repeating: 0, count: 24)
+        frame[0] = 0x2f; frame[1] = 24
+        frame[7] = 100; frame[12] = 0x40
+        XCTAssertEqual(try database.commitRevisionEvidence(source: "test-device", frames: [frame,frame]), 1)
+        XCTAssertEqual(try database.commitRevisionEvidence(source: "test-device", frames: [frame]), 0)
+        XCTAssertEqual(try database.revisionEvidenceLatest(source: "test-device", revision: 24), 100.5)
+        XCTAssertNil(try database.revisionEvidenceLatest(source: "other-device", revision: 24))
+        XCTAssertNil(try database.revisionEvidenceLatest(source: "test-device", revision: 18))
+        var newer = frame; newer[7] = 101
+        var invalid = frame; invalid[1] = 23
+        XCTAssertThrowsError(try database.commitRevisionEvidence(source: "test-device", frames: [newer,invalid]))
+        XCTAssertEqual(try database.revisionEvidenceLatest(source: "test-device", revision: 24), 100.5)
+        XCTAssertEqual(try database.commitRevisionEvidence(source: "test-device", frames: [newer]), 1)
+        XCTAssertEqual(try database.revisionEvidenceLatest(source: "test-device", revision: 24), 101.5)
+        XCTAssertNil(try database.metadata("last_history_chunk"))
+    }
+}
