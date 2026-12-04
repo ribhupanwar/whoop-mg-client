@@ -100,6 +100,7 @@ private struct SavedBandMetrics: Codable {
     let days: [DayMetrics]
     let summary: CaptureSummary?
     let sleepAnalysis: SleepAnalysis?
+    let estimatedSleepPerformance: Double?
 }
 
 struct DrainStats: Equatable {
@@ -262,6 +263,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastLiveSession: LiveSessionSummary?
     @Published private(set) var summary: CaptureSummary?
     @Published private(set) var lastSleepAnalysis: SleepAnalysis?
+    @Published private(set) var estimatedSleepPerformance: Double?
     @Published private(set) var isAnalyzingHistory = false
     @Published private(set) var isSavingHistory = false
     @Published private(set) var historyProgress: HistoryProgress?
@@ -857,6 +859,7 @@ final class BandLink: NSObject, ObservableObject {
             days = saved.days
             summary = saved.summary
             lastSleepAnalysis = saved.sleepAnalysis
+            estimatedSleepPerformance = saved.estimatedSleepPerformance
         } else {
             if let data = UserDefaults.standard.data(forKey: Keys.days),
                let saved = try? JSONDecoder().decode([DayMetrics].self, from: data) {
@@ -1315,6 +1318,13 @@ final class BandLink: NSObject, ObservableObject {
                     nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
                     nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
             }
+            let estimatedPerformance = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession)
+                .flatMap { session -> Double? in
+                    guard report == nil, session.nearCompleteAsleepHours != nil else { return nil }
+                    let need = target(for: session)
+                    return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
+                        nights: nights, sleepBaseline: sleepBaseline, allowNearCompleteEstimate: true)?.performancePct
+                }
             let diagnosticPeriods = fresh.sleepPeriods
             let restSamples = diagnosticPeriods.isEmpty ? samples : samples.filter { sample in
                 diagnosticPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
@@ -1375,6 +1385,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
                 self.lastSleepAnalysis = report
+                self.estimatedSleepPerformance = estimatedPerformance
                 self.persistMetricsSnapshot()
                 self.isAnalyzingHistory = false
                 self.historyProgress = nil
@@ -1504,6 +1515,7 @@ final class BandLink: NSObject, ObservableObject {
                 saved.sleepStaging = saved.latestSleepSession?.staging
                 self.summary = saved
                 self.lastSleepAnalysis = nil
+                self.estimatedSleepPerformance = nil
                 self.persistMetricsSnapshot()
                 self.recalculateRetainedMetrics()
             case .success:
@@ -1548,6 +1560,7 @@ final class BandLink: NSObject, ObservableObject {
         saved.sleepStaging = saved.latestSleepSession?.staging
         summary = saved
         lastSleepAnalysis = nil
+        estimatedSleepPerformance = nil
         persistMetricsSnapshot()
     }
 
@@ -3507,6 +3520,7 @@ final class BandLink: NSObject, ObservableObject {
         try SleepRecoveryVault.preserve(encoder.encode(updated), key: Keys.summary)
         summary = updated
         lastSleepAnalysis = nil
+        estimatedSleepPerformance = nil
         isAnalyzingHistory = false
         historyProgress = nil
         persistMetricsSnapshot()
@@ -3516,7 +3530,9 @@ final class BandLink: NSObject, ObservableObject {
     private func persistMetricsSnapshot() {
         // This single value is the authoritative app snapshot. Keep the legacy
         // keys for backup compatibility and the existing sleep recovery vault.
-        let snapshot = SavedBandMetrics(days: days, summary: summary, sleepAnalysis: lastSleepAnalysis)
+        let snapshot = SavedBandMetrics(days: days, summary: summary,
+                                        sleepAnalysis: lastSleepAnalysis,
+                                        estimatedSleepPerformance: estimatedSleepPerformance)
         preferencesWriter.write(snapshot, forKey: Keys.metricsSnapshot) { [weak self] saved in
             guard !saved else { return }
             self?.historySyncError = "Daily metrics snapshot could not be saved."

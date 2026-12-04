@@ -3,7 +3,7 @@ import XCTest
 
 final class SleepSessionTests: XCTestCase {
 
-    func testNearCompleteSleepShowsClassifiedDurationWithoutPublishingScore() {
+    func testNearCompleteSleepShowsClassifiedDurationAndEstimatedScore() {
         // Synthetic aggregate fixture: 7:08:52 window, 72 unknown seconds.
         let start = 1_800_000_000
         let staging = SleepStaging(segments: [
@@ -22,6 +22,11 @@ final class SleepSessionTests: XCTestCase {
         XCTAssertNil(session.efficiencyPct)
         XCTAssertNil(SleepReport.analyze(samples: [], session: session,
             needHours: 8, nights: [], sleepBaseline: nil))
+        let estimate = SleepReport.analyze(samples: [], session: session,
+            needHours: 8, nights: [], sleepBaseline: nil, allowNearCompleteEstimate: true)
+        XCTAssertEqual(estimate?.hours, session.classifiedAsleepHours)
+        XCTAssertNotNil(estimate?.performancePct)
+        XCTAssertNil(estimate?.experimentalPerformancePct)
         let complete = SleepSession(version: SleepSession.algorithmVersion,
             sourceStartUnix: start, startUnix: start, endUnix: start + 25660,
             staging: staging, heartRate: [], movementBouts: 0, isEdited: false)
@@ -30,6 +35,8 @@ final class SleepSessionTests: XCTestCase {
             sourceStartUnix: start, startUnix: start, endUnix: start + 26000,
             staging: staging, heartRate: [], movementBouts: 0, isEdited: false)
         XCTAssertNil(incomplete.displayAsleepDuration)
+        XCTAssertNil(SleepReport.analyze(samples: [], session: incomplete,
+            needHours: 8, nights: [], sleepBaseline: nil, allowNearCompleteEstimate: true))
         XCTAssertNil(session.resettingCorrection().displayAsleepDuration)
     }
 

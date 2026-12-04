@@ -186,15 +186,19 @@ enum SleepReport {
     // MARK: - Canonical session report
 
     /// Production reports use the exact same staged session as Home and Recovery.
-    /// Do not score an incomplete night or infer wake from a movement fraction.
+    /// Near-complete estimates are opt-in and only used by the sleep screens.
     static func analyze(
         samples: [V18Sample], session: SleepSession, needHours: Double,
         nights: [NightSpan], sleepBaseline: Baseline?,
         sleepNeedBreakdown: SleepNeedBreakdown? = nil,
         nocturnalStressV2: StressEngineV2.StressSplitV2? = nil,
-        useSPC2: Bool = true
+        useSPC2: Bool = true, allowNearCompleteEstimate: Bool = false
     ) -> SleepAnalysis? {
-        guard let asleep = session.asleepHours, let efficiency = session.efficiencyPct,
+        let estimate = allowNearCompleteEstimate ? session.nearCompleteAsleepHours : nil
+        // Evaluate efficiency over classified time. Unknown epochs belong to neither stage.
+        let estimatedEfficiency = estimate.map { 100 * $0 / ($0 + session.classifiedAwakeHours) }
+        guard let asleep = session.asleepHours ?? estimate,
+              let efficiency = session.efficiencyPct ?? estimatedEfficiency,
               needHours.isFinite, needHours > 0 else { return nil }
         let consistencyResult = consistency(nights: nights)
         let period = SleepPeriod(
@@ -206,7 +210,7 @@ enum SleepReport {
         var components = [hoursPct, efficiency]
         if let pct = consistencyResult.pct { components.append(pct) }
         if let high = stress.highPct { components.append(100 - high) }
-        let experimental = consistencyResult.nights >= 4 ? experimentalPerformance(
+        let experimental = estimate == nil && consistencyResult.nights >= 4 ? experimentalPerformance(
             sufficiency: hoursPct, consistency: consistencyResult.pct, efficiency: efficiency,
             highStress: experimentalHighSleepStress(samples: samples, period: period, baseline: sleepBaseline)
         ) : nil
