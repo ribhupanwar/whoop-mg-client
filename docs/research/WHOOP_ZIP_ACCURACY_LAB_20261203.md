@@ -50,3 +50,7 @@ metric estimators rather than only additive offsets, frozen prospective
 evaluation manifests, versioned artifact storage and rollback, real replay
 benchmarks and optional local PC training. Do not change production scores
 until the evidence meets the repository regression policy.
+
+### Optional free-first research review
+
+Reuse existing Keychain-backed Gemini, Groq, Ollama, OpenAI, Claude and custom HTTPS compatible endpoints. OpenRouter Free is restricted to openrouter/free (https://openrouter.ai/openrouter/free), no paid fallback. Free model quotas vary; no claim of unlimited or guaranteed free third-party calls. Model IDs configurable except the free router. V3 cloud review sends a generic research prompt only; opt-in aggregate counts/status permitted for explicitly configured Ollama HTTPS endpoint. No raw observations, dates, physiological values or automatic model changes. Local V3 learner works without any API. New tests cover free model restriction and cloud summary exclusion. Live provider credentials and native CI still required.
