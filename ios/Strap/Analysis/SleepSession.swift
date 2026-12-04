@@ -66,6 +66,24 @@ struct SleepSession: Codable, Equatable {
     /// Only a complete estimated night can drive need, Recovery or debt.
     var asleepHours: Double? { isComplete ? classifiedAsleepHours : nil }
     var awakeHours: Double? { isComplete ? classifiedAwakeHours : nil }
+
+    /// Presentation only: show a labelled estimate when almost the entire
+    /// confirmed window is classified. Never use this in Recovery, debt,
+    /// efficiency or the production Sleep Performance calculation.
+    var displayAsleepDuration: String? {
+        if let hours = asleepHours, hours.isFinite, hours >= 0 {
+            return CoachFormat.duration(hours)
+        }
+        let asleep = classifiedAsleepHours
+        let awake = classifiedAwakeHours
+        let total = timeInBedHours
+        let unknown = total - asleep - awake
+        guard staging.stageable, staging.hrCoverage >= 0.95,
+              total.isFinite, total > 0, asleep.isFinite, asleep > 0,
+              awake.isFinite, awake >= 0, unknown > 0,
+              unknown <= 120.0 / 3600, unknown / total <= 0.01 else { return nil }
+        return "~" + CoachFormat.duration(asleep)
+    }
     var efficiencyPct: Double? {
         guard let asleepHours, timeInBedHours > 0 else { return nil }
         return 100 * asleepHours / timeInBedHours

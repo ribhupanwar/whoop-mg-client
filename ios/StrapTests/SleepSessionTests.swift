@@ -2,6 +2,37 @@ import XCTest
 @testable import Strap
 
 final class SleepSessionTests: XCTestCase {
+
+    func testNearCompleteSleepShowsClassifiedDurationWithoutPublishingScore() {
+        // Synthetic aggregate fixture: 7:08:52 window, 72 unknown seconds.
+        let start = 1_800_000_000
+        let staging = SleepStaging(segments: [
+            SleepStageSegment(startUnix: start, endUnix: start + 12576, stage: .light),
+            SleepStageSegment(startUnix: start + 12576, endUnix: start + 18431, stage: .deep),
+            SleepStageSegment(startUnix: start + 18431, endUnix: start + 23320, stage: .rem),
+            SleepStageSegment(startUnix: start + 23320, endUnix: start + 25660, stage: .wake)
+        ], deepMinutes: 5855.0 / 60, lightMinutes: 12576.0 / 60,
+           remMinutes: 4889.0 / 60, wakeMinutes: 2340.0 / 60,
+           epochs: 857, hrCoverage: 0.997, reason: nil)
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 25732,
+            staging: staging, heartRate: [], movementBouts: 0, isEdited: false)
+        XCTAssertEqual(session.displayAsleepDuration, "~6:29")
+        XCTAssertNil(session.asleepHours)
+        XCTAssertNil(session.efficiencyPct)
+        XCTAssertNil(SleepReport.analyze(samples: [], session: session,
+            needHours: 8, nights: [], sleepBaseline: nil))
+        let complete = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 25660,
+            staging: staging, heartRate: [], movementBouts: 0, isEdited: false)
+        XCTAssertEqual(complete.displayAsleepDuration, "6:29")
+        let incomplete = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 26000,
+            staging: staging, heartRate: [], movementBouts: 0, isEdited: false)
+        XCTAssertNil(incomplete.displayAsleepDuration)
+        XCTAssertNil(session.resettingCorrection().displayAsleepDuration)
+    }
+
     func testNovember22DetectedWindowEndsBeforeAwakeArchiveFrontier() {
         let start = 1_795_288_513
         let end = 1_795_309_557
