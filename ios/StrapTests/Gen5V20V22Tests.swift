@@ -180,3 +180,92 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(record?.accelDeltaG, 0.5)
     }
 }
+
+
+extension Gen5V20V22Tests {
+    private func opticalFixture(_ second: UInt32, activeBlocks: Set<Int> = [0, 3],
+                                changedRange: Bool = false, corruptBlock: Int? = nil) -> Gen5V20Record {
+        let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
+                                      unix: 1_800_000_000 + second, subsecQ15: 0)
+        let blocks = (0..<5).map { index -> Gen5V20Record.Block in
+            var samples: [Int32?] = []
+            if activeBlocks.contains(index) {
+                for i in 0..<25 {
+                    let phase = Double(Int(second) * 25 + i) * 2 * Double.pi / 20
+                    samples.append(Int32((1000 * sin(phase)).rounded()))
+                }
+                if corruptBlock == index { samples[0] = nil }
+            }
+            let detector = Gen5V20Record.Detector(selector: 1, range: changedRange ? 33 : 32,
+                                                  offset: 0, samples: samples)
+            return Gen5V20Record.Block(sourceA: 1, driveA: 100, sourceB: 0, driveB: 0,
+                                       detectorA: detector, detectorB: detector, reserved: 0)
+        }
+        return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks)
+    }
+
+    func testV20MultiBlockPulseConsensusAndReplay() throws {
+        var engine = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 {
+            let record = opticalFixture(i)
+            engine.ingest(record)
+            engine.ingest(record)
+        }
+        XCTAssertEqual(engine.attemptedWindows, 1)
+        XCTAssertEqual(engine.acceptedWindows, 1)
+        let candidate = try XCTUnwrap(engine.lastAccepted)
+        XCTAssertEqual(candidate.bpm, 75, accuracy: 1)
+        XCTAssertEqual(candidate.agreeingBlocks, 2)
+        XCTAssertEqual(candidate.agreeingSlots, 4)
+        XCTAssertEqual(candidate.endUnix, 1_800_000_011)
+    }
+
+    func testV20RejectsSingleBlockEvenWithTwoDetectors() {
+        var engine = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 { engine.ingest(opticalFixture(i, activeBlocks: [0])) }
+        XCTAssertEqual(engine.attemptedWindows, 1)
+        XCTAssertEqual(engine.acceptedWindows, 0)
+        XCTAssertNil(engine.lastAccepted)
+    }
+
+    func testV20DoesNotStitchAcrossMissingSecond() {
+        var engine = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 where i != 6 { engine.ingest(opticalFixture(i)) }
+        XCTAssertEqual(engine.attemptedWindows, 0)
+        for i in UInt32(12)...18 { engine.ingest(opticalFixture(i)) }
+        XCTAssertEqual(engine.attemptedWindows, 1)
+        XCTAssertEqual(engine.acceptedWindows, 1)
+    }
+
+    func testV20ConfigurationChangeOrInvalidSlotRejectsWindow() {
+        var changed = V20MultiChannelPulseEvidence()
+        var corrupted = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 {
+            changed.ingest(opticalFixture(i, changedRange: i == 5))
+            corrupted.ingest(opticalFixture(i, corruptBlock: i == 5 ? 3 : nil))
+        }
+        XCTAssertEqual(changed.attemptedWindows, 1)
+        XCTAssertEqual(changed.acceptedWindows, 0)
+        XCTAssertEqual(corrupted.attemptedWindows, 1)
+        XCTAssertEqual(corrupted.acceptedWindows, 0)
+    }
+
+    func testV26MorphologyDoesNotRequireRespiratoryConsensus() {
+        var engine = V26RespiratoryEvidence()
+        let codes = (0..<25).map { Int32((1000 * sin(Double($0) * 2 * Double.pi / 25)).rounded()) }
+        let deltas = zip(codes.dropFirst(), codes).map { Int16($0.0 - $0.1) }
+        for i in UInt32(0)..<40 {
+            let header = BandRecordHeader(version: 26, flags: 0x80, recordIndex: i,
+                                          unix: 1_800_000_000 + i, subsecQ15: 0)
+            engine.ingest(Gen5V26Record(header: header, pipStateCounter: 0,
+                                       firstSampleADC: codes[0], opticalDeltas: deltas,
+                                       accelDeltaG: 0.01, channelStateWord: 1,
+                                       primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0))
+        }
+        XCTAssertEqual(engine.attemptedBursts, 1)
+        XCTAssertEqual(engine.morphologyBursts, 1)
+        XCTAssertNotNil(engine.lastMorphology)
+        XCTAssertEqual(engine.lastMorphologyEndUnix, 1_800_000_039)
+        XCTAssertNil(engine.candidate)
+    }
+}
