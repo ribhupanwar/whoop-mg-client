@@ -502,6 +502,12 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(firstPass.first?.startUnix, start)
         XCTAssertEqual(firstPass.first?.isEdited, false)
         let final = try XCTUnwrap(firstPass.first)
+        XCTAssertTrue(old.matchesManualWake(sessionID: old.lifecycleID, confirmedAtUnix: wake))
+        XCTAssertTrue(final.matchesManualWake(sessionID: old.lifecycleID, confirmedAtUnix: wake),
+                      "Refining the same night must not reopen a manually confirmed wake")
+        XCTAssertFalse(final.matchesManualWake(sessionID: old.lifecycleID, confirmedAtUnix: wake - 1),
+                       "Sleep beyond the explicit wake action requires new evidence")
+        XCTAssertFalse(final.matchesManualWake(sessionID: "1-2", confirmedAtUnix: wake))
         XCTAssertTrue(lifecycle.reconcileAutomaticExtension(
             final.sourcePeriod, id: final.lifecycleID, isEdited: final.isEdited, isOngoing: false
         ))
