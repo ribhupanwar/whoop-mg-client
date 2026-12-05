@@ -373,4 +373,37 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
         summary.sleepSessions = [istSession]
         XCTAssertEqual(summary.latestSleepSession?.lifecycleID, istSession.lifecycleID)
     }
+
+    func testMorningSnapshotRejectsUnrelatedNewOrCorrectedSessions() {
+        let start = 1_795_200_000
+        func session(_ offset: Int, hours: Int = 6) -> SleepSession {
+            let s = start + offset
+            return SleepSession.make(samples: [], period: SleepPeriod(startUnix: s,
+                endUnix: s + hours * 3600 - 1, quietFraction: 1, meanHR: 58, wakeEvents: 0))
+        }
+        let a = session(0), b = session(86400), c = session(172800)
+        var captured = CaptureSummary.empty
+        captured.sleepSessions = [a, b]
+        var updated = captured
+        XCTAssertTrue(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+        updated.sleepSessions = [session(0, hours: 7), b]
+        XCTAssertFalse(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+        updated.sleepSessions = [a, b, c]
+        XCTAssertFalse(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+        updated = captured
+        updated.confirmedWakeSessionID = b.lifecycleID
+        XCTAssertFalse(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+    }
+
+    func testBoundedMorningPublicationUsesVerifiedWindowLimit() {
+        let start = 1_795_200_000
+        func session(_ hours: Int) -> SleepSession {
+            SleepSession.make(samples: [], period: SleepPeriod(startUnix: start,
+                endUnix: start + hours * 3600 - 1, quietFraction: 1, meanHR: 58, wakeEvents: 0))
+        }
+        XCTAssertTrue(SleepReliabilityV5.canPublishMorningWindow(session(13)))
+        XCTAssertTrue(SleepReliabilityV5.canPublishMorningWindow(session(24)))
+        XCTAssertFalse(SleepReliabilityV5.canPublishMorningWindow(session(25)))
+    }
+
 }
