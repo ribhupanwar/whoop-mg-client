@@ -36,6 +36,7 @@ enum RespirationEmptySecondCandidate {
         case invalidRR
         case invalidPadding
         case implausibleEmptyRun
+        case rawQualityUnavailable
     }
 
     struct Configuration: Equatable {
@@ -68,7 +69,8 @@ enum RespirationEmptySecondCandidate {
 
     static func buildSegments(
         _ samples: [V18Sample],
-        configuration: Configuration = Configuration()
+        configuration: Configuration = Configuration(),
+        rawQualityBySecond: [Int: V18RRDisposition]? = nil
     ) -> (segments: [[Beat]], report: SegmentationReport) {
         var bySecond: [Int: V18Sample] = [:]
         var conflicts = Set<Int>()
@@ -114,6 +116,26 @@ enum RespirationEmptySecondCandidate {
             }
             guard sample.rrPaddingValid else { close(.invalidPadding); continue }
 
+            // Decoded arrays alone cannot establish whether zero beats were declared.
+            // A raw-backed replay must fail closed on missing or corrupt provenance.
+            if let rawQualityBySecond {
+                guard let quality = rawQualityBySecond[unix] else {
+                    close(.rawQualityUnavailable); continue
+                }
+                switch quality {
+                case .observedEmpty:
+                    guard sample.rrIntervalsMS.isEmpty else { close(.invalidRR); continue }
+                case .beats(let valid, let invalid, let paddingValid):
+                    guard paddingValid else { close(.invalidPadding); continue }
+                    guard invalid == 0, valid == sample.rrIntervalsMS.count else {
+                        close(.invalidRR); continue
+                    }
+                case .emptyWithInvalidPadding:
+                    close(.invalidPadding); continue
+                case .allRRInvalid, .declaredOverCapacity, .undecodable:
+                    close(.invalidRR); continue
+                }
+            }
             let rr = sample.rrIntervalsMS
             if rr.isEmpty {
                 // Observed empty second. A leading empty second starts nothing.
@@ -148,13 +170,38 @@ enum RespirationEmptySecondCandidate {
             a.dynamicAccelG == b.dynamicAccelG
     }
 
+    /// Raw-backed shadow replay. Classify before lossy decoding; conflicting raw
+    /// dispositions invalidate the second rather than selecting the nicer replay.
+    /// Undecodable records do not synthesize a timestamp or a beat.
+    static func rawReplayInputs(_ records: [[UInt8]]) -> (samples: [V18Sample], quality: [Int: V18RRDisposition]) {
+        var samples: [V18Sample] = []
+        var quality: [Int: V18RRDisposition] = [:]
+        for record in records {
+            guard let sample = V18Decoder.decode(record) else { continue }
+            let disposition = V18RRClassifier.classify(record)
+            if let previous = quality[sample.unix], previous != disposition {
+                quality[sample.unix] = .undecodable
+            } else {
+                quality[sample.unix] = disposition
+            }
+            samples.append(sample)
+        }
+        return (samples, quality)
+    }
+
+    static func estimateRaw(_ records: [[UInt8]], configuration: Configuration = Configuration()) -> Output {
+        let inputs = rawReplayInputs(records)
+        return estimate(inputs.samples, configuration: configuration, rawQualityBySecond: inputs.quality)
+    }
+
     // MARK: - Estimate (production downstream logic, candidate segmentation)
 
     static func estimate(
         _ samples: [V18Sample],
-        configuration: Configuration = Configuration()
+        configuration: Configuration = Configuration(),
+        rawQualityBySecond: [Int: V18RRDisposition]? = nil
     ) -> Output {
-        let built = buildSegments(samples, configuration: configuration)
+        let built = buildSegments(samples, configuration: configuration, rawQualityBySecond: rawQualityBySecond)
         let segments = built.segments
         let totalBeats = segments.reduce(0) { $0 + $1.count }
 

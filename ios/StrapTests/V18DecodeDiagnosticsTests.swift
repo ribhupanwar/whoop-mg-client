@@ -78,6 +78,28 @@ final class V18DecodeDiagnosticsTests: XCTestCase {
         XCTAssertEqual(V18Decoder.decode(bytes)?.rrPaddingValid, false)
     }
 
+    /// Both packets decode to the same RR array; raw-backed segmentation must
+    /// nevertheless reject the invalid one instead of bridging it as an empty second.
+    func testRawReplayRejectsInvalidAndConflictingEmptyRecords() throws {
+        let empty = inner(declared: 0)
+        let invalid = inner(declared: 1, rr: [100])
+        let emptySample = try XCTUnwrap(V18Decoder.decode(empty))
+        let invalidSample = try XCTUnwrap(V18Decoder.decode(invalid))
+        XCTAssertEqual(emptySample.rrIntervalsMS, invalidSample.rrIntervalsMS)
+        let replay = RespirationEmptySecondCandidate.rawReplayInputs([empty, invalid, empty])
+        XCTAssertEqual(replay.quality[emptySample.unix], .undecodable)
+        let clean = RespirationEmptySecondCandidate.rawReplayInputs([empty, empty])
+        XCTAssertEqual(clean.quality[emptySample.unix], .observedEmpty)
+    }
+
+    func testRawReplayPreservesPartialInvalidBeatProvenance() throws {
+        let bytes = inner(declared: 3, rr: [1000, 150, 900])
+        let input = RespirationEmptySecondCandidate.rawReplayInputs([bytes])
+        let sample = try XCTUnwrap(input.samples.first)
+        XCTAssertEqual(sample.rrIntervalsMS, [1000, 900])
+        XCTAssertEqual(input.quality[sample.unix], .beats(valid: 2, invalid: 1, paddingValid: true))
+    }
+
     func testTooShortRecordIsUndecodable() {
         let bytes = [UInt8](repeating: 0, count: 50)
         XCTAssertEqual(V18RRClassifier.classify(bytes), .undecodable)
