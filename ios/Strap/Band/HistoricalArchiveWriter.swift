@@ -11,10 +11,23 @@ final class HistoricalArchiveWriter {
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
+    private let hydrationLock = NSLock()
+    private var hydrations = 0
 
     init(url: URL) {
         legacyURL = url
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
+    }
+
+    /// Times the analysis window was decoded from SQLite by this writer.
+    /// A counter only: it carries no health data and is safe to log.
+    var hydrationCount: Int {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return hydrations
+    }
+
+    private func noteHydration() {
+        hydrationLock.lock(); hydrations += 1; hydrationLock.unlock()
     }
 
     func merge(_ incoming: [V18Sample], completion: @escaping (Result<[V18Sample], Error>) -> Void) {
@@ -28,7 +41,9 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 let progress = try self.commit(incoming, token: nil)
-                return (samples: try self.open().recentSamples(), progress: progress)
+                let samples = try self.open().recentSamples()
+                self.noteHydration()
+                return (samples: samples, progress: progress)
             }
             DispatchQueue.main.async { completion(result) }
         }
