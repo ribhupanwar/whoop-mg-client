@@ -12,6 +12,7 @@ enum StepActivityIntelligenceV2 {
         case nonGaitHandMotion = "non_gait_hand_motion"
         case walking
         case running
+        case uncertain
     }
 
     enum HRConfirmationStatus: String, Codable, Equatable {
@@ -40,6 +41,17 @@ enum StepActivityIntelligenceV2 {
         let ipiCV: Double?
         let meanDynamicRMSG: Double
         let meanGyroSpeedDPS: Double
+        var classificationConfidence: Double = 0
+        var verticalRMSG: Double = 0
+        var jerkRMSG: Double = 0
+        var peakImpactG: Double = 0
+        var unloadFraction: Double = 0
+        var meanRunScore: Double = 0
+    }
+
+    private static func linearRamp(_ x: Double, lo: Double, hi: Double) -> Double {
+        guard hi > lo else { return 0 }
+        return min(1.0, max(0.0, (x - lo) / (hi - lo)))
     }
 
     /// Shadow candidate 1: Spectral DFT step estimator in [0.65, 3.30] Hz (39–198 SPM).
@@ -194,7 +206,7 @@ enum StepActivityIntelligenceV2 {
                 }
             }
         }
-        guard !blocks.isEmpty, mag.count >= 400 else {
+        guard !blocks.isEmpty, mag.count >= 250 else {
             return ShadowStepComparison(adaptivePeakSteps: 0, spectralSteps: 0,
                                         complementary6AxisSteps: 0, excludedGyroRailSamples: railCount)
         }
@@ -212,8 +224,10 @@ enum StepActivityIntelligenceV2 {
                                     excludedGyroRailSamples: railCount)
     }
 
-    /// Shadow 100 Hz activity classification separating stationary, non-gait random hand motion,
-    /// walking, and running. HR confirmation stays `.unavailable` unless simultaneous HR is supplied.
+    /// Shadow 100 Hz activity classification separating stationary, non-gait hand motion,
+    /// walking, running, and uncertain overlap states using multi-feature biomechanics
+    /// (dynamic RMS, vertical accel RMS, jerk RMS, impact p95, flight unload fraction,
+    /// IPI cadence with transition hysteresis, and optional live HR confirmation).
     static func classifyActivity(
         blocks: [Gen5IMUBuffer],
         liveHeartRateBPM: [Int: Int] = [:],
@@ -228,19 +242,18 @@ enum StepActivityIntelligenceV2 {
             return ActivitySummary(movementClass: .stationary, hrConfirmation: .unavailable,
                                    durationSeconds: 0, activeMotionSeconds: 0, periodicGaitSeconds: 0,
                                    onsetUnix: nil, terminationUnix: nil, estimatedSteps: 0,
-                                   medianCadenceSPM: nil, ipiCV: nil, meanDynamicRMSG: 0, meanGyroSpeedDPS: 0)
+                                   medianCadenceSPM: nil, ipiCV: nil, meanDynamicRMSG: 0, meanGyroSpeedDPS: 0,
+                                   classificationConfidence: 0.95)
         }
 
-        var mag: [Double] = []
-        var gyroSpeed: [Double] = []
-        var gyroValid: [Bool] = []
-        var blockUnix: [UInt32] = []
+        var ax: [Double] = [], ay: [Double] = [], az: [Double] = []
+        var mag: [Double] = [], gyroSpeed: [Double] = [], gyroValid: [Bool] = []
         for b in ordered {
             let ac = b.accelerationG[0].count
             let hasGyro = b.angularVelocityDPS.count == 3 && b.angularVelocityDPS.allSatisfy { $0.count == ac }
-            blockUnix.append(b.unix)
             for i in 0..<ac {
                 let x = b.accelerationG[0][i], y = b.accelerationG[1][i], z = b.accelerationG[2][i]
+                ax.append(x); ay.append(y); az.append(z)
                 mag.append(sqrt(x * x + y * y + z * z))
                 if hasGyro {
                     let vx = b.angularVelocityDPS[0][i], vy = b.angularVelocityDPS[1][i], vz = b.angularVelocityDPS[2][i]
@@ -256,12 +269,35 @@ enum StepActivityIntelligenceV2 {
             }
         }
 
-        let fs = Double(mag.count) / Double(ordered.count)
-        let fast = LiveGaitPedometer.centeredMean(mag, halfWindow: max(1, Int((0.07 * fs).rounded())))
-        let slow = LiveGaitPedometer.centeredMean(mag, halfWindow: max(1, Int((0.60 * fs).rounded())))
-        let sig = zip(fast, slow).map { $0 - $1 }
-        let perSec = LiveGaitPedometer.estimateLocalPeriods(signal: sig, sampleRateHz: fs)
+        let n = mag.count
+        let fs = Double(n) / Double(ordered.count)
+        let halfSlow = max(1, Int((0.60 * fs).rounded()))
+        let slowX = LiveGaitPedometer.centeredMean(ax, halfWindow: halfSlow)
+        let slowY = LiveGaitPedometer.centeredMean(ay, halfWindow: halfSlow)
+        let slowZ = LiveGaitPedometer.centeredMean(az, halfWindow: halfSlow)
+        let slowMag = LiveGaitPedometer.centeredMean(mag, halfWindow: halfSlow)
+        let fastMag = LiveGaitPedometer.centeredMean(mag, halfWindow: max(1, Int((0.07 * fs).rounded())))
+        let sig = zip(fastMag, slowMag).map { $0 - $1 }
+        let broad = zip(mag, slowMag).map { $0 - $1 }
 
+        var vert = [Double](repeating: 0, count: n)
+        var jerk = [Double](repeating: 0, count: n)
+        for i in 0..<n {
+            let gn = sqrt(slowX[i] * slowX[i] + slowY[i] * slowY[i] + slowZ[i] * slowZ[i])
+            if gn > 1e-6 {
+                vert[i] = ((ax[i] - slowX[i]) * slowX[i] +
+                           (ay[i] - slowY[i]) * slowY[i] +
+                           (az[i] - slowZ[i]) * slowZ[i]) / gn
+            }
+            if i > 0 {
+                let jx = (ax[i] - ax[i - 1]) * fs
+                let jy = (ay[i] - ay[i - 1]) * fs
+                let jz = (az[i] - az[i - 1]) * fs
+                jerk[i] = sqrt(jx * jx + jy * jy + jz * jz)
+            }
+        }
+
+        let perSec = LiveGaitPedometer.estimateLocalPeriods(signal: sig, sampleRateHz: fs)
         var activeSecs = 0
         var onsetUnix: UInt32?
         var terminationUnix: UInt32?
@@ -270,8 +306,9 @@ enum StepActivityIntelligenceV2 {
         var offset = 0
         for b in ordered {
             let ac = b.accelerationG[0].count
-            let sl = Array(sig[offset..<(offset + ac)])
-            let rms = sqrt(sl.reduce(0.0) { $0 + $1 * $1 } / Double(ac))
+            var sq = 0.0
+            for j in offset..<(offset + ac) { sq += sig[j] * sig[j] }
+            let rms = sqrt(sq / Double(ac))
             rmsValues.append(rms)
             var gSum = 0.0, gCnt = 0
             for j in offset..<(offset + ac) where gyroValid[j] {
@@ -289,30 +326,154 @@ enum StepActivityIntelligenceV2 {
         let periodicSecs = perSec.filter { $0.periodSeconds != nil && $0.confidence >= 0.25 }.count
         let ped = LiveGaitPedometer.estimate(magnitude: mag, gyroSpeedDPS: gyroSpeed,
                                              gyroValid: gyroValid, sampleRateHz: fs)
-        let spms = perSec.compactMap { row -> Double? in
-            guard let p = row.periodSeconds, p > 0, row.confidence >= 0.22 else { return nil }
-            return 60.0 / p
-        }.sorted()
-        let medianCadence = spms.isEmpty ? nil : spms[spms.count / 2]
 
-        let movementClass: MovementClass
-        if activeSecs == 0 || Double(activeSecs) / Double(ordered.count) < 0.15 && ped.steps == 0 {
-            movementClass = .stationary
-        } else if ped.steps >= 6 && (periodicSecs >= 3 || Double(periodicSecs) / Double(max(1, perSec.count)) >= 0.30) {
-            let cad = medianCadence ?? ped.cadenceSPM
-            movementClass = cad >= 140.0 ? .running : .walking
+        let ipis = ped.interStepIntervalsSeconds
+        let ipiCV: Double?
+        if ipis.count >= 2 {
+            let mu = ipis.reduce(0, +) / Double(ipis.count)
+            let sd = sqrt(ipis.reduce(0.0) { $0 + ($1 - mu) * ($1 - mu) } / Double(ipis.count))
+            ipiCV = mu > 0 ? sd / mu : nil
         } else {
-            movementClass = .nonGaitHandMotion
+            ipiCV = nil
         }
+        let medianCadence: Double? = ped.cadenceSPM > 0 ? ped.cadenceSPM : nil
 
+        // Simultaneous HR evaluation: NEVER fabricated when missing.
         let pairedHRs = ordered.compactMap { liveHeartRateBPM[Int($0.unix)] }.filter { (35...220).contains($0) }
         let hrConfirmation: HRConfirmationStatus
+        var hrDeltaScore = 0.0
         if pairedHRs.count < max(3, ordered.count / 4) {
             hrConfirmation = .unavailable
         } else {
-            let floor = max(100.0, (baselineHeartRateBPM ?? 80.0) + 20.0)
+            let base = baselineHeartRateBPM ?? 75.0
+            let floor = max(100.0, base + 20.0)
             let elevated = pairedHRs.filter { Double($0) >= floor }.count
             hrConfirmation = Double(elevated) / Double(pairedHRs.count) >= 0.5 ? .confirmed : .notElevated
+            let meanHR = Double(pairedHRs.reduce(0, +)) / Double(pairedHRs.count)
+            if meanHR >= base + 55.0 || meanHR >= 152.0 {
+                hrDeltaScore = 0.10
+            } else if meanHR < floor {
+                hrDeltaScore = -0.08
+            }
+        }
+
+        // Biomechanical features over 2s overlapping gait windows
+        let peaksT = ped.verifiedPeakSeconds
+        var winScores: [Double] = []
+        var vertList: [Double] = [], jerkList: [Double] = [], peak95List: [Double] = [], unloadList: [Double] = []
+        if !peaksT.isEmpty {
+            let durS = Int(Double(n) / fs)
+            let maxStart = max(0, durS - 2)
+            for ws in 0...maxStart {
+                let loT = Double(ws), hiT = loT + 2.0
+                guard peaksT.contains(where: { $0 >= loT && $0 < hiT }) else { continue }
+                let i0 = max(0, Int(loT * fs))
+                let i1 = min(n, Int(hiT * fs))
+                guard i1 > i0 + 10 else { continue }
+                let cnt = i1 - i0
+                var bSq = 0.0, vSq = 0.0, jSq = 0.0, unld = 0
+                var devs: [Double] = []
+                devs.reserveCapacity(cnt)
+                for k in i0..<i1 {
+                    bSq += broad[k] * broad[k]
+                    vSq += vert[k] * vert[k]
+                    if k > 0 { jSq += jerk[k] * jerk[k] }
+                    if mag[k] < 0.72 { unld += 1 }
+                    devs.append(abs(mag[k] - 1.0))
+                }
+                devs.sort()
+                let dynRMS = sqrt(bSq / Double(cnt))
+                let vertRMS = sqrt(vSq / Double(cnt))
+                let jRMS = sqrt(jSq / Double(max(1, cnt - 1)))
+                let p95 = devs[min(devs.count - 1, Int(0.95 * Double(cnt)))]
+                let unldFrac = Double(unld) / Double(cnt)
+
+                var wIPIs: [Double] = []
+                for idx in 0..<max(0, peaksT.count - 1) {
+                    if peaksT[idx] >= loT - 0.5 && peaksT[idx] <= hiT + 0.5 {
+                        let dt = peaksT[idx + 1] - peaksT[idx]
+                        if (0.24...2.0).contains(dt) { wIPIs.append(dt) }
+                    }
+                }
+                let localCad = wIPIs.isEmpty ? ped.cadenceSPM : LiveGaitPedometer.robustCadenceSPM(from: wIPIs)
+
+                let sDyn = linearRamp(dynRMS, lo: 0.24, hi: 0.42)
+                let sVert = linearRamp(vertRMS, lo: 0.22, hi: 0.42)
+                let sJrk = linearRamp(jRMS, lo: 7.0, hi: 15.0)
+                let sPk = linearRamp(p95, lo: 0.72, hi: 1.25)
+                let sUn = linearRamp(unldFrac, lo: 0.06, hi: 0.16)
+                let sCad = linearRamp(localCad, lo: 125.0, hi: 178.0)
+
+                let pBio = 0.24 * sDyn + 0.20 * sVert + 0.22 * sJrk + 0.14 * sPk + 0.20 * sUn
+                let pRun = min(1.0, max(0.0, 0.85 * pBio + 0.15 * sCad + hrDeltaScore))
+                winScores.append(pRun)
+                vertList.append(vertRMS); jerkList.append(jRMS); peak95List.append(p95); unloadList.append(unldFrac)
+            }
+        }
+
+        // Transition hysteresis state machine (prevents single-window boundary flickering)
+        var hystState: MovementClass?
+        var hiStreak = 0
+        var loStreak = 0
+        var hystVotes: [MovementClass] = []
+        for pr in winScores {
+            if hystState == nil {
+                hystState = pr >= 0.60 ? .running : (pr <= 0.38 ? .walking : .uncertain)
+            } else if hystState == .walking {
+                if pr >= 0.60 {
+                    hiStreak += 1
+                    if hiStreak >= 3 { hystState = .running; hiStreak = 0 }
+                } else {
+                    hiStreak = 0
+                }
+            } else if hystState == .running {
+                if pr <= 0.38 {
+                    loStreak += 1
+                    if loStreak >= 3 { hystState = .walking; loStreak = 0 }
+                } else {
+                    loStreak = 0
+                }
+            } else {
+                if pr >= 0.60 {
+                    hiStreak += 1; loStreak = 0
+                    if hiStreak >= 2 { hystState = .running; hiStreak = 0 }
+                } else if pr <= 0.38 {
+                    loStreak += 1; hiStreak = 0
+                    if loStreak >= 2 { hystState = .walking; loStreak = 0 }
+                } else {
+                    hiStreak = 0; loStreak = 0
+                }
+            }
+            if let s = hystState { hystVotes.append(s) }
+        }
+
+        let meanGyro = gyroMeans.isEmpty ? 0 : gyroMeans.reduce(0, +) / Double(gyroMeans.count)
+        let meanRunScore = winScores.isEmpty ? 0 : winScores.reduce(0, +) / Double(winScores.count)
+        let movementClass: MovementClass
+        let classConf: Double
+
+        if activeSecs == 0 || (Double(activeSecs) / Double(ordered.count) < 0.10 && meanGyro < 10.0 && ped.steps == 0) {
+            movementClass = .stationary
+            classConf = 0.95
+        } else if ped.steps >= 2 && !hystVotes.isEmpty {
+            let runFrac = Double(hystVotes.filter { $0 == .running }.count) / Double(hystVotes.count)
+            let walkFrac = Double(hystVotes.filter { $0 == .walking }.count) / Double(hystVotes.count)
+            if runFrac >= 0.60 && meanRunScore >= 0.56 {
+                movementClass = .running
+                classConf = min(0.98, 0.55 + (meanRunScore - 0.50) * 0.90)
+            } else if walkFrac >= 0.60 && meanRunScore <= 0.42 {
+                movementClass = .walking
+                classConf = min(0.98, 0.55 + (0.50 - meanRunScore) * 0.90)
+            } else {
+                movementClass = .uncertain
+                classConf = max(0.30, min(0.54, 0.55 - abs(meanRunScore - 0.50)))
+            }
+        } else if ped.steps >= 2 {
+            movementClass = .walking
+            classConf = 0.65
+        } else {
+            movementClass = .nonGaitHandMotion
+            classConf = 0.85
         }
 
         return ActivitySummary(
@@ -325,9 +486,15 @@ enum StepActivityIntelligenceV2 {
             terminationUnix: terminationUnix,
             estimatedSteps: ped.steps,
             medianCadenceSPM: medianCadence,
-            ipiCV: nil,
+            ipiCV: ipiCV,
             meanDynamicRMSG: rmsValues.isEmpty ? 0 : rmsValues.reduce(0, +) / Double(rmsValues.count),
-            meanGyroSpeedDPS: gyroMeans.isEmpty ? 0 : gyroMeans.reduce(0, +) / Double(gyroMeans.count)
+            meanGyroSpeedDPS: meanGyro,
+            classificationConfidence: classConf,
+            verticalRMSG: vertList.isEmpty ? 0 : vertList.reduce(0, +) / Double(vertList.count),
+            jerkRMSG: jerkList.isEmpty ? 0 : jerkList.reduce(0, +) / Double(jerkList.count),
+            peakImpactG: peak95List.isEmpty ? 0 : peak95List.reduce(0, +) / Double(peak95List.count),
+            unloadFraction: unloadList.isEmpty ? 0 : unloadList.reduce(0, +) / Double(unloadList.count),
+            meanRunScore: meanRunScore
         )
     }
 }
