@@ -27,17 +27,12 @@ from whoop.steps import step_total
 
 def load_console(path: Path) -> list:
     """Reassemble the firmware log in arrival order, never sorted by seq."""
+    from tools.capture_reader import iter_inner_frames
     stream = ConsoleStream()
     lines = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            frame = json.loads(line).get("frame")
-            if not frame or frame.get("packet_type") != 0x32:
-                continue
-            lines.extend(stream.feed(bytes.fromhex(frame["inner"])))
+    for inner in iter_inner_frames(path):
+        if inner and inner[0] == 0x32:
+            lines.extend(stream.feed(inner))
     lines.extend(stream.flush())
     return lines
 
@@ -84,23 +79,17 @@ def report_console(lines: list) -> None:
 
 
 def load_samples(path: Path) -> list:
+    from tools.capture_reader import iter_inner_frames
     samples = []
     undecoded = Counter()
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            frame = row.get("frame")
-            if not frame or frame.get("packet_type") != 0x2F:
-                continue
-            inner = bytes.fromhex(frame["inner"])
-            sample = decode_record(inner)
-            if sample is None:
-                undecoded[inner[1] if len(inner) > 1 else -1] += 1
-                continue
-            samples.append(sample)
+    for inner in iter_inner_frames(path):
+        if not inner or inner[0] != 0x2F:
+            continue
+        sample = decode_record(inner)
+        if sample is None:
+            undecoded[inner[1] if len(inner) > 1 else -1] += 1
+            continue
+        samples.append(sample)
     samples.sort(key=lambda s: (s.unix, s.header.record_index))
     if undecoded:
         print(f"  historical versions outside the 1 Hz stream: {dict(undecoded)}")
@@ -109,19 +98,14 @@ def load_samples(path: Path) -> list:
 
 def load_waveforms(path: Path) -> list[V26Waveform]:
     """v26 optical waveforms, kept separate from the 1 Hz sample stream."""
+    from tools.capture_reader import iter_inner_frames
     waves = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            frame = json.loads(line).get("frame")
-            if not frame or frame.get("packet_type") != 0x2F:
-                continue
-            wave = decode_v26(bytes.fromhex(frame["inner"]))
-            if wave is not None:
-                waves.append(wave)
-    waves.sort(key=lambda w: (w.unix, w.header.record_index))
+    for inner in iter_inner_frames(path):
+        if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 26:
+            continue
+        wave = decode_v26(inner)
+        if wave is not None:
+            waves.append(wave)
     return waves
 
 
@@ -159,19 +143,14 @@ def report_waveforms(waves: list[V26Waveform], samples: list) -> None:
 
 def load_imu(path: Path) -> list[IMUBuffer]:
     """v21 IMU buffers, kept separate from the 1 Hz sample stream."""
+    from tools.capture_reader import iter_inner_frames
     buffers = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            frame = json.loads(line).get("frame")
-            if not frame or frame.get("packet_type") not in (0x2B, 0x2F):
-                continue
-            buffer = decode_v21(bytes.fromhex(frame["inner"]))
-            if buffer is not None:
-                buffers.append(buffer)
-    buffers.sort(key=lambda b: (b.unix, b.header.record_index))
+    for inner in iter_inner_frames(path):
+        if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 21:
+            continue
+        buf = decode_v21(inner)
+        if buf is not None:
+            buffers.append(buf)
     return buffers
 
 
