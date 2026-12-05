@@ -55,6 +55,8 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     private let hardwareEnabled: Bool
     private var startupTask: Task<Void, Never>?
     private var startupGeneration = 0
+    // Invalidates asynchronous route-save callbacks from previous workouts.
+    private var routeSaveGeneration: UInt64 = 0
     // Test hook exercises delayed HealthKit startup without using a real HealthKit session.
     var startupGateForTesting: (() async throws -> Void)?
     
@@ -96,6 +98,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     func start(activity: String = "Running") {
         guard phase == .idle || phase == .discarded || phase == .saved else { return }
         
+        routeSaveGeneration &+= 1
         phase = .preparing
         metrics = WatchRunningMetrics()
         route = []
@@ -344,12 +347,14 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             status = String(format: "Workout saved · %@ · %.2f km · %d:%02d",
                             routeLabel, distance / 1000, Int(duration) / 60, Int(duration) % 60)
             if let pendingRouteBuilder {
+                let saveGeneration = routeSaveGeneration
                 pendingRouteBuilder.finishRoute(with: workout, metadata: nil) { [weak self] savedRoute, error in
                     if let error {
                         NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
                     }
                     DispatchQueue.main.async {
-                        guard let self, self.phase == .saved,
+                        guard let self, self.routeSaveGeneration == saveGeneration,
+                              self.phase == .saved,
                               self.status.contains("route pending") else { return }
                         let outcome = error != nil ? "route save failed" :
                             (savedRoute == nil ? "route not returned" : "route saved")
