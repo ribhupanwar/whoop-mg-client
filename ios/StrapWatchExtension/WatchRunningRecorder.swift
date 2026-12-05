@@ -340,8 +340,13 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
                 status = String(format: "Saved · %.2f km · %d:%02d", distance / 1000, Int(duration) / 60, Int(duration) % 60)
             }
         } catch {
-            status = "Save failed: \(error.localizedDescription)"
-            phase = .recording
+            // The HealthKit session has already been ended. A failed save must
+            // never transition back to live recording or resume GPS/HR sampling.
+            // Keep the crash snapshot so the interrupted workout is not silently lost.
+            workoutSession = nil
+            activeSince = nil
+            phase = .paused
+            status = "Save failed · Recovery only: \(error.localizedDescription)"
         }
     }
     
