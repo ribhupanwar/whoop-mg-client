@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Synthetic benchmark: full-window reload per checkpoint vs bounded incremental window.
 
 Models the iOS pattern (mergeReportingProgress -> recentSamples decodes the whole
