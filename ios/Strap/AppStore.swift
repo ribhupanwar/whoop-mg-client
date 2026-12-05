@@ -109,10 +109,24 @@ final class AppStore: ObservableObject {
         healthCancellable = health.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        monitorCancellable = Publishers.CombineLatest3(band.$days, band.$summary, band.$isAnalyzingHistory)
-            .filter { _, _, analyzing in !analyzing }
-            .map { days, summary, _ in
-                HealthMonitor.make(days: days, session: summary?.latestSleepSession)
+        monitorCancellable = Publishers.CombineLatest4(band.$days, band.$summary,
+            band.$isAnalyzingHistory, band.$immediateRecoveryDay)
+            .map { days, summary, _, immediateDay in
+                guard let summary, !summary.latestSleepPublicationPending,
+                      let session = summary.latestSleepSession else {
+                    return HealthMonitor.make(days: days, session: nil)
+                }
+                // Never attribute a transient biometric result to a different
+                // sleep window, even during interleaved @Published updates.
+                if let immediateDay,
+                   DailyAnalysis.recoveryDay(for: session, in: days) == nil,
+                   DailyAnalysis.recoveryDay(for: session, in: [immediateDay]) != nil {
+                    var effectiveDays = days.filter { $0.dateKey != immediateDay.dateKey }
+                    effectiveDays.append(immediateDay)
+                    effectiveDays.sort { $0.dateKey < $1.dateKey }
+                    return HealthMonitor.make(days: effectiveDays, session: session)
+                }
+                return HealthMonitor.make(days: days, session: session)
             }
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
@@ -318,14 +332,16 @@ final class AppStore: ObservableObject {
         let isOngoing = !fresh.latestSleepOnsetPending && boundariesPending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.band.latestSleepSession?.lifecycleID == sessionID else { return }
+            guard let self, self.band.latestSleepSession?.lifecycleID == sessionID,
+                  self.band.summary?.latestSleepWakePending == fresh.latestSleepWakePending,
+                  self.band.summary?.latestSleepOnsetPending == fresh.latestSleepOnsetPending else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
                 session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: boundariesPending
             )
             self.sleepLifecycle.completeWhenSuperseded(by: session.startUnix)
-            if boundariesPending, !fresh.latestSleepOnsetPending {
+            if fresh.latestSleepWakePending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
                 if isOngoing {
                     // Ongoing sleep stays in .detected (CONFIRMED_SLEEP); do not
@@ -358,18 +374,21 @@ final class AppStore: ObservableObject {
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
         guard let summary = band.summary, let session = summary.latestSleepSession,
-              !session.isEdited, session.lifecycleID == expectedSessionID else { return }
-
-        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) {
-            sleepLifecyclePersistence.save(sleepLifecycle)
-        } else {
-            // Wake can be confirmed independently while onset evidence is still pending
-            // or when the current session has already entered processing.
-            guard summary.latestSleepWakePending,
-                  summary.latestSleepOnsetPending ||
-                    (sleepLifecycle.phase == .processing && sleepLifecycle.sessionID == session.lifecycleID)
-            else { return }
+              !session.isEdited, session.matchesSameLogicalNight(expectedSessionID: expectedSessionID) else {
+            BLEDiagnosticLog.shared.log("sleepEnd rejected: session no longer matches displayed night")
+            return
         }
+
+        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
+            _ = sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: session.lifecycleID)
+            sleepLifecycle.end(sessionID: session.lifecycleID, at: session.endUnix)
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        }
+        // An explicit confirmation belongs to the currently displayed session,
+        // even if the asynchronous lifecycle has not reached .detected yet.
+        // Repeated taps are safe and never change measured sleep bounds.
         band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
     }

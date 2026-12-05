@@ -101,7 +101,9 @@ struct SleepAnalysisView: View {
                 }
                 if !demo { experimentalScorePanel }
                 if sleepPending {
-                    Text("Waiting for band history to confirm sleep.")
+                    Text(store.band.summary?.latestSleepWakePending == false
+                         ? "Wake confirmed. Verifying sleep onset."
+                         : "Waiting for band history to confirm sleep.")
                         .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
                 }
                 lastNightPanel
@@ -182,6 +184,16 @@ struct SleepAnalysisView: View {
             Button("Save Wake Time") { saveSleepCorrection() }
         } message: {
             Text("Set the sleep end to the selected time? Only confirm if you have finished sleeping. This creates a manual correction; later band history will not extend it automatically. You can remove it using Automatic Detection.")
+        }
+        .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
+            Button("Cancel", role: .cancel) { endSleepNowSessionID = nil }
+            Button("End Sleep") {
+                let requestedID = endSleepNowSessionID
+                endSleepNowSessionID = nil
+                store.endSleepNow(expectedSessionID: requestedID)
+            }
+        } message: {
+            Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
         }
         .navigationTitle("TODAY")
         .toolbar {
@@ -368,7 +380,7 @@ struct SleepAnalysisView: View {
 
     // MARK: Last night
 
-    private var lastNightDurationText: String { sleepPending ? "—" : (session?.displayAsleepDuration ?? "—") }
+    private var lastNightDurationText: String { session?.displayAsleepDuration ?? "—" }
     private var asleepHours: Double? { session?.asleepHours }
     private var awakeHours: Double? { session?.awakeHours }
     private var reconciledHoursVsNeededPct: Double? { analysis?.hoursVsNeededPct }
@@ -409,9 +421,8 @@ struct SleepAnalysisView: View {
     }
 
     private var canEndSleepNow: Bool {
-        guard editablePeriod != nil, let session, !session.isEdited,
-              store.sleepLifecycle.sessionID == session.lifecycleID else { return false }
-        return store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .provisionalWake
+        guard let session, !session.isEdited else { return false }
+        return store.band.summary?.latestSleepWakePending == true
     }
 
     private func requestEndSleepNow() {
@@ -458,12 +469,6 @@ struct SleepAnalysisView: View {
                 .buttonStyle(.bordered)
                 .tint(Color.appSleep)
                 .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
-                .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
-                } message: {
-                    Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
-                }
                 .padding(.bottom, 12)
             }
 
