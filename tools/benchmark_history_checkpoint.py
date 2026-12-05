@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Synthetic benchmark: full-window reload per checkpoint vs bounded incremental window.
 
 Models the iOS pattern (mergeReportingProgress -> recentSamples decodes the whole
@@ -16,7 +17,10 @@ T0 = 1_780_000_000
 
 
 def make_rows(total):
-    return [(T0 + i, json.dumps({"hr": 60 + i % 40, "rr": [800 + i % 50]})) for i in range(total)]
+    return [(T0 + i, json.dumps({"heart_rate": 60 + i % 40, "rr_intervals_ms": [800 + i % 50],
+                                 "record_index": i, "dynamic_accel_g": None,
+                                 "step_cadence": None, "skin_temp_c": None}))
+            for i in range(total)]
 
 
 def full_reload(rows, checkpoints, per_checkpoint, window_s):
@@ -31,7 +35,7 @@ def full_reload(rows, checkpoints, per_checkpoint, window_s):
 
 
 def incremental(rows, checkpoints, per_checkpoint, window_s):
-    win = BoundedHistoryWindow(window_s=window_s)
+    win = BoundedHistoryWindow(window_s=window_s)  # default historical_record_prefers
     for c in range(checkpoints):
         chunk = rows[c * per_checkpoint:(c + 1) * per_checkpoint]
         win.apply([(u, json.loads(p)) for u, p in chunk])
