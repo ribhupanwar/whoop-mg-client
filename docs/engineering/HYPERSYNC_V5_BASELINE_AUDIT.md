@@ -15,20 +15,20 @@ PR #491 (`hypersync-v4-swift-pure`, head `4d7d017`) adds four files: `BoundedHis
 ## What main already does (merged in #487 and earlier)
 
 - Chunk commits are durable before the ACK: `persistHistoryChunk` flushes raw capture, then `persistChunkReportingProgress` (SQLite), then enqueues `historicalDataResult`. (VERIFIED, `BandLink.swift` 3809-3870)
-- Pending flushes are bounded by `historyPendingFlushLimit`; overflow stops the drain without ACKing. (VERIFIED, 3813-3816)
-- Writer identity and generation checks stop an old connection's callback from ACKing a new one. (VERIFIED, 3822, 3836, 3851)
+- Pending flushes are bounded by `historyPendingFlushLimit`; overflow stops the drain without ACKing. (VERIFIED, 3812-3815)
+- Writer identity and generation checks stop an old connection's callback from ACKing a new one. (VERIFIED, 3824, 3833, 3850)
 - The durable prefix of the drain buffer is evicted only when no flush is pending. (VERIFIED, 3857-3859)
-- `finishDrain` releases the drain buffer, diagnostics and coverage accumulator. (VERIFIED, 3648-3654)
+- `finishDrain` releases the drain buffer, diagnostics and coverage accumulator. (VERIFIED, 3651-3656)
 - SQLite writes are `BEGIN IMMEDIATE` transactions; the chunk token commits with its rows. (VERIFIED, `HistoryDatabase.swift`)
 
 ## Finding: drain checkpoints hydrate the 72-hour window in the foreground
 
-1. `tickDrain` runs every second. When `pendingHistoryFlushes == 0`, an unsealed tail exists, and at least 60 s have passed, it calls `mergeHistoricalArchive(incoming, ...)`. It has no check for foreground state. (VERIFIED, `BandLink.swift` 3585-3591)
+1. `tickDrain` runs every second. When `pendingHistoryFlushes == 0`, an unsealed tail exists, and at least 60 s have passed, it calls `mergeHistoricalArchive(incoming, ...)`. It has no check for foreground state. (VERIFIED, `BandLink.swift` 3608-3616, call at 3615)
 2. In the foreground, `mergeHistoricalArchive` takes the `archiveWriter.mergeReportingProgress` path. (VERIFIED, 898)
 3. That path commits, then calls `HistoryDatabase.recentSamples()`. (VERIFIED, `HistoricalArchiveWriter.swift` `mergeReportingProgress`)
 4. `recentSamples()` selects every row within 72 h of the newest second and JSON-decodes each payload. At 1 Hz that is up to 259,200 rows per call. (VERIFIED, `HistoryDatabase.swift` `recentSamples`, `readSamples`)
 5. The result replaces `retainedHistoricalSamples`. (VERIFIED, 905)
-6. During a drain, `recalculateRetainedMetrics` defers analysis (`"analysis deferred: active historical drain in progress"`, ~1229) and defers hydration (`historyNeedsHydration, drainStartedAt == nil`, 1221). So the repeated hydration in step 5 is not consumed before the drain ends. (VERIFIED)
+6. During a drain, `recalculateRetainedMetrics` defers analysis (`"analysis deferred: active historical drain in progress"`, 1228) and defers hydration (`historyNeedsHydration, drainStartedAt == nil`, 1221). So the repeated hydration in step 5 is not consumed before the drain ends. (VERIFIED)
 
 Inference: for a foreground drain lasting N minutes, this performs roughly N full-window decodes, each allocating a window-sized array while the previous one is still referenced. This plausibly contributes to the reported 129 MB to 891 MB growth and CPU spikes. (INFERRED. Peak memory and CPU are NOT MEASURED.) Other contributors have not been ruled out.
 
