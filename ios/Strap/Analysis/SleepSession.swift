@@ -95,6 +95,21 @@ struct SleepSession: Codable, Equatable {
     }
     var lifecycleID: String { "\(sourceStartUnix)-\(endUnix)" }
 
+    /// Keep an explicit wake confirmation for refinements of the same source
+    /// night, but never for sleep that extends beyond the user's wake action.
+    func matchesManualWake(sessionID: String?, confirmedAtUnix: Int?) -> Bool {
+        guard !isEdited, let sessionID else { return false }
+        if lifecycleID == sessionID { return true }
+        guard let confirmedAtUnix, endUnix <= confirmedAtUnix,
+              endUnix > startUnix else { return false }
+        let parts = sessionID.split(separator: "-")
+        guard parts.count == 2, let source = Int(parts[0]), let previousEnd = Int(parts[1]),
+              source == sourceStartUnix, previousEnd > startUnix,
+              endUnix > source else { return false }
+        return true
+    }
+
+
     /// A manual end action belongs to a current window at the archive frontier.
     /// A detector window with newer observations has already ended.
     func canEndNow(lastObservedUnix: Int?, nowUnix: Int) -> Bool {
