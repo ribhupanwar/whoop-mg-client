@@ -95,20 +95,40 @@ struct SleepSession: Codable, Equatable {
     }
     var lifecycleID: String { "\(sourceStartUnix)-\(endUnix)" }
 
-    /// Keep an explicit wake confirmation for refinements of the same source
-    /// night, but never for sleep that extends beyond the user's wake action.
-    func matchesManualWake(sessionID: String?, confirmedAtUnix: Int?) -> Bool {
-        guard !isEdited, let sessionID else { return false }
-        if lifecycleID == sessionID { return true }
-        guard let confirmedAtUnix, endUnix <= confirmedAtUnix,
-              endUnix > startUnix else { return false }
-        let parts = sessionID.split(separator: "-")
-        guard parts.count == 2, let source = Int(parts[0]), let previousEnd = Int(parts[1]),
-              source == sourceStartUnix, previousEnd > startUnix,
-              endUnix > source else { return false }
-        return true
+    /// Match only overlapping refinements of the same night. The mutable
+    /// detector ID remains compatible with persisted history and old builds.
+    func matchesSameLogicalNight(expectedSessionID: String?) -> Bool {
+        guard let expectedSessionID, endUnix > startUnix else { return false }
+        if lifecycleID == expectedSessionID { return true }
+        let parts = expectedSessionID.split(separator: "-")
+        guard parts.count == 2, let oldStart = Int(parts[0]), let oldEnd = Int(parts[1]),
+              oldStart > 0, oldEnd > oldStart,
+              SleepCorrectionStore.sourceDistance(oldStart, sourceStartUnix, toleranceS: 2 * 3600) != nil,
+              startUnix < oldEnd, oldStart < endUnix else { return false }
+        // Require substantial overlap, not just adjacent fragments/naps.
+        let overlap = min(oldEnd, endUnix) - max(oldStart, startUnix)
+        return overlap >= min(30 * 60, min(oldEnd - oldStart, endUnix - startUnix) / 2)
     }
 
+    /// A user wake acknowledgement survives refinements, but does not
+    /// authorize a later night or physiological sleep beyond the user's tap.
+    func matchesManualWake(sessionID: String?, confirmedAtUnix: Int?) -> Bool {
+        guard !isEdited, let sessionID, matchesSameLogicalNight(expectedSessionID: sessionID) else { return false }
+        if lifecycleID == sessionID { return true }
+        let parts = sessionID.split(separator: "-")
+        guard parts.count == 2, let previousEnd = Int(parts[1]) else { return false }
+        // Legacy records without a tap timestamp may contract, never extend.
+        return endUnix <= (confirmedAtUnix ?? previousEnd)
+    }
+
+    /// End-only refinements must not invalidate an already observed onset.
+    /// Material onset changes still require direct sensor evidence.
+    func matchesPreviouslyObservedOnset(_ priorID: String?) -> Bool {
+        guard let priorID, matchesSameLogicalNight(expectedSessionID: priorID) else { return false }
+        let parts = priorID.split(separator: "-")
+        guard parts.count == 2, let oldStart = Int(parts[0]) else { return false }
+        return SleepCorrectionStore.sourceDistance(oldStart, sourceStartUnix, toleranceS: 60) != nil
+    }
 
     /// A manual end action belongs to a current window at the archive frontier.
     /// A detector window with newer observations has already ended.
