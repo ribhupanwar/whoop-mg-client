@@ -116,6 +116,15 @@ enum RespirationEmptySecondCandidate {
             }
             guard sample.rrPaddingValid else { close(.invalidPadding); continue }
 
+            // New decoded records retain raw slot provenance through Codable storage.
+            // Legacy samples have unknown provenance; raw-backed mode can require it.
+            if let declared = sample.rrDeclaredCount {
+                guard (0...V18Decoder.maxRRCount).contains(declared),
+                      let mask = sample.rrInvalidSlotMask, mask == 0,
+                      declared == sample.rrIntervalsMS.count else {
+                    close(.invalidRR); continue
+                }
+            }
             // Decoded arrays alone cannot establish whether zero beats were declared.
             // A raw-backed replay must fail closed on missing or corrupt provenance.
             if let rawQualityBySecond {
@@ -166,6 +175,7 @@ enum RespirationEmptySecondCandidate {
 
     private static func sameContent(_ a: V18Sample, _ b: V18Sample) -> Bool {
         a.rrIntervalsMS == b.rrIntervalsMS && a.rrPaddingValid == b.rrPaddingValid &&
+            a.rrDeclaredCount == b.rrDeclaredCount && a.rrInvalidSlotMask == b.rrInvalidSlotMask &&
             a.wearing == b.wearing && a.heartRate == b.heartRate &&
             a.dynamicAccelG == b.dynamicAccelG
     }

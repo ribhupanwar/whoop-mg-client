@@ -100,6 +100,47 @@ final class V18DecodeDiagnosticsTests: XCTestCase {
         XCTAssertEqual(input.quality[sample.unix], .beats(valid: 2, invalid: 1, paddingValid: true))
     }
 
+    func testRRProvenanceRoundTripsWithoutChangingDecodedBeats() throws {
+        let row = try XCTUnwrap(V18Decoder.decode(inner(declared: 3, rr: [1000, 150, 900])))
+        XCTAssertEqual(row.rrIntervalsMS, [1000, 900])
+        XCTAssertEqual(row.rrDeclaredCount, 3)
+        XCTAssertEqual(row.rrInvalidSlotMask, 2)
+        let data = try JSONEncoder().encode(row)
+        let restored = try JSONDecoder().decode(V18Sample.self, from: data)
+        XCTAssertEqual(restored, row)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "rrDeclaredCount")
+        legacy.removeValue(forKey: "rrInvalidSlotMask")
+        let oldData = try JSONSerialization.data(withJSONObject: legacy)
+        let oldRow = try JSONDecoder().decode(V18Sample.self, from: oldData)
+        XCTAssertNil(oldRow.rrDeclaredCount)
+        XCTAssertNil(oldRow.rrInvalidSlotMask)
+        XCTAssertEqual(oldRow.rrIntervalsMS, row.rrIntervalsMS)
+    }
+
+    func testRRProvenanceDistinguishesEmptyInvalidAndOverCapacity() throws {
+        let empty = try XCTUnwrap(V18Decoder.decode(inner(declared: 0)))
+        let invalid = try XCTUnwrap(V18Decoder.decode(inner(declared: 1, rr: [100])))
+        let over = try XCTUnwrap(V18Decoder.decode(inner(declared: 5)))
+        XCTAssertEqual(empty.rrIntervalsMS, invalid.rrIntervalsMS)
+        XCTAssertEqual(empty.rrDeclaredCount, 0)
+        XCTAssertEqual(empty.rrInvalidSlotMask, 0)
+        XCTAssertEqual(invalid.rrDeclaredCount, 1)
+        XCTAssertEqual(invalid.rrInvalidSlotMask, 1)
+        XCTAssertEqual(over.rrDeclaredCount, 5)
+        XCTAssertNil(over.rrInvalidSlotMask)
+    }
+
+    func testPersistedProvenanceRejectsInvalidRRInShadowSegmentation() throws {
+        let row = try XCTUnwrap(V18Decoder.decode(inner(declared: 1, rr: [100])))
+        let quiet = V18Sample(header: row.header, heartRate: 60, rrIntervalsMS: [],
+            dynamicAccelG: 0.01, sleepState: 2, rrPaddingValid: true,
+            rrDeclaredCount: row.rrDeclaredCount, rrInvalidSlotMask: row.rrInvalidSlotMask)
+        let built = RespirationEmptySecondCandidate.buildSegments([quiet])
+        XCTAssertEqual(built.report.count(.invalidRR), 1)
+        XCTAssertTrue(built.segments.isEmpty)
+    }
+
     func testTooShortRecordIsUndecodable() {
         let bytes = [UInt8](repeating: 0, count: 50)
         XCTAssertEqual(V18RRClassifier.classify(bytes), .undecodable)
