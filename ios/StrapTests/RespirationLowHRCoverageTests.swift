@@ -92,16 +92,23 @@ final class RespirationLowHRCoverageTests: XCTestCase {
                 let candidate = Candidate.estimate(rows)
                 let v4 = RespirationV4Evidence.evaluate(rows, start: start, end: start + seconds)
                 let label = "HR \(hr) rpm \(rpm)"
-                print("RESP_LOWHR hr=\(hr) rpm=\(rpm) emptyFraction=\(emptyFraction(rows)) " +
-                      "productionRPM=\(String(describing: production.breathsPerMinute)) " +
-                      "productionLongestS=\(longest(productionSegments)) " +
-                      "v4RPM=\(String(describing: v4.candidateRPM)) v4Accepted=\(v4.acceptedWindows)/\(v4.attemptedWindows) " +
-                      "candidateRPM=\(String(describing: candidate.breathsPerMinute)) " +
-                      "candidateLongestS=\(candidate.segmentation.longestSegmentSeconds) " +
-                      "candidateWindows=\(candidate.acceptedWindows)/\(candidate.attemptedWindows)")
+                let parts: [String] = [
+                    "RESP_LOWHR hr=\(hr)",
+                    "rpm=\(rpm)",
+                    "emptyFraction=\(emptyFraction(rows))",
+                    "productionRPM=\(String(describing: production.breathsPerMinute))",
+                    "productionLongestS=\(longest(productionSegments))",
+                    "v4RPM=\(String(describing: v4.candidateRPM))",
+                    "v4Windows=\(v4.acceptedWindows)/\(v4.attemptedWindows)",
+                    "candidateRPM=\(String(describing: candidate.breathsPerMinute))",
+                    "candidateLongestS=\(candidate.segmentation.longestSegmentSeconds)",
+                    "candidateWindows=\(candidate.acceptedWindows)/\(candidate.attemptedWindows)"
+                ]
+                print(parts.joined(separator: " "))
 
                 // Candidate must recover the known modulation with continuous coverage.
-                XCTAssertEqual(try XCTUnwrap(candidate.breathsPerMinute, label), rpm, accuracy: 1.0, label)
+                let candidateRPM = try XCTUnwrap(candidate.breathsPerMinute, label)
+                XCTAssertEqual(candidateRPM, rpm, accuracy: 1.0, label)
                 XCTAssertGreaterThanOrEqual(candidate.segmentation.longestSegmentSeconds, 1150, label)
                 XCTAssertEqual(candidate.segmentation.count(.implausibleEmptyRun), 0, label)
 
@@ -126,7 +133,7 @@ final class RespirationLowHRCoverageTests: XCTestCase {
     func testCandidateSegmentationEqualsProductionWhenNoSecondIsEmpty() {
         for rpm in respiratoryRates {
             let rows = fixture(hr: 70, rpm: rpm)
-            XCTAssertEqual(emptyFraction(rows) > 0.01, false)
+            XCTAssertLessThan(emptyFraction(rows), 0.01)
             let candidate = Candidate.buildSegments(rows).segments
             XCTAssertEqual(flat(candidate), flat(Respiration.beatSegments(rows)))
             XCTAssertEqual(Candidate.estimate(rows).breathsPerMinute,
@@ -149,7 +156,7 @@ final class RespirationLowHRCoverageTests: XCTestCase {
         }
     }
 
-    func testTolerated EmptySecondsDoNotCreateModulation() {
+    func testToleratedEmptySecondsDoNotCreateModulation() {
         // Constant R-R with natural empty seconds has no respiratory content.
         for hr in [40, 50, 55] {
             let rows = flatFixture(hr: hr)
