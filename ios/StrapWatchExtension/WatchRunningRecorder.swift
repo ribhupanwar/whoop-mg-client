@@ -167,7 +167,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             } catch {
                 guard startupGeneration == generation else { return }
                 phase = .idle
-                status = "HealthKit error: \\(error.localizedDescription)"
+                status = "HealthKit error: \(error.localizedDescription)"
             }
             return
         }
@@ -224,7 +224,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             locationManager.stopUpdatingLocation()
             activeSince = nil
             phase = .idle
-            status = "HealthKit error: \\(error.localizedDescription)"
+            status = "HealthKit error: \(error.localizedDescription)"
         }
     }
 
