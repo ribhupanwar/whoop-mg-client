@@ -4,6 +4,7 @@ import SwiftUI
 /// No background calls, implicit fallback, automatic sharing or model updates.
 struct HybridAISettingsView: View {
     let snapshot: PersonalAICore.Snapshot
+    var physiologicalSummary: HybridAIReview.PhysiologicalSummary? = nil
     @AppStorage("strap.aiCore.provider") private var selected = HybridAIProvider.local.rawValue
     @State private var model = ""
     @State private var endpoint = ""
@@ -20,6 +21,11 @@ struct HybridAISettingsView: View {
     @State private var task: Task<Void, Never>?
 
     private var provider: HybridAIProvider { HybridAIProvider(rawValue: selected) ?? .local }
+    private var isPhysiologicalReview: Bool { physiologicalSummary != nil }
+    private var mayShareSummary: Bool {
+        if isPhysiologicalReview { return provider == .ollama }
+        return provider != .openRouterFree
+    }
     private var modelKey: String { "strap.aiCore.model." + provider.rawValue }
     private var endpointKey: String { "strap.aiCore.endpoint." + provider.rawValue }
 
@@ -29,13 +35,27 @@ struct HybridAISettingsView: View {
                 Picker("External provider", selection: $selected) {
                     ForEach(HybridAIProvider.allCases) { p in Text(p.rawValue).tag(p.rawValue) }
                 }
-                Text("Local learning remains independent. External AI is optional and advisory only. Provider usage may cost money.")
+                Text("Local learning remains independent. External AI is optional and advisory only. Free-tier quotas vary; no automatic fallback or background API calls.")
                     .font(.footnote)
             }
             if provider != .local {
                 Section("PROVIDER CONFIGURATION") {
                     TextField("Model identifier", text: $model)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .disabled(provider == .openRouterFree)
+                    if provider == .openRouterFree {
+                        Text("Free model router only. Requests stop if quota or availability is exhausted.")
+                            .font(.footnote)
+                        Link("Create OpenRouter API key", destination: URL(string: "https://openrouter.ai/keys")!)
+                    } else if provider == .gemini {
+                        Text("Use an eligible free-tier model/project. A billing-enabled project may incur charges.")
+                            .font(.footnote)
+                        Link("Create Gemini API key", destination: URL(string: "https://aistudio.google.com/app/apikey")!)
+                    } else if provider == .groq {
+                        Text("Free-tier quotas and eligible models depend on your account.")
+                            .font(.footnote)
+                        Link("Create Groq API key", destination: URL(string: "https://console.groq.com/keys")!)
+                    }
                     if provider.customEndpoint {
                         TextField("https://host/v1/chat/completions", text: $endpoint)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -53,10 +73,12 @@ struct HybridAISettingsView: View {
                 }
                 Section("ADVISORY REVIEW") {
                     Toggle("Include aggregate learning diagnostics", isOn: $shareSummary)
-                        .disabled(busy)
-                    Text("Off by default. If enabled, only counts, validation errors and model status are shared. No raw sensor data, exact dates, identifiers, health metrics or chat history.")
+                        .disabled(busy || !mayShareSummary)
+                    Text(isPhysiologicalReview
+                         ? "V3 cloud reviews send a generic research prompt only. Optional counts and status are allowed only for your configured Ollama endpoint; verify that it is private."
+                         : "Off by default. If enabled, only counts, validation errors and model status are shared. OpenRouter Free receives no personal summary.")
                         .font(.footnote)
-                    Button("Request AI review") { prepare(.advisoryReview) }.disabled(busy)
+                    Button("Request AI review") { prepare(isPhysiologicalReview ? .physiologicalReview : .advisoryReview) }.disabled(busy)
                     if busy {
                         ProgressView("Requesting selected provider…")
                         Button("Cancel request", role: .cancel) { cancel() }
@@ -105,7 +127,7 @@ struct HybridAISettingsView: View {
         key = ""
         result = nil
         notice = nil
-        model = UserDefaults.standard.string(forKey: modelKey) ?? provider.suggestedModel
+        model = provider == .openRouterFree ? provider.suggestedModel : (UserDefaults.standard.string(forKey: modelKey) ?? provider.suggestedModel)
         endpoint = UserDefaults.standard.string(forKey: endpointKey) ?? ""
         refreshKeyStatus()
     }
@@ -138,13 +160,14 @@ struct HybridAISettingsView: View {
             let selectedProvider = provider
             let url = try HybridAIReview.endpoint(for: selectedProvider, model: model, custom: endpoint)
             let savedKey = CoachServiceKey.read(selectedProvider.keyService(endpoint: url))
-            let include = purpose == .advisoryReview && shareSummary
+            let include = purpose != .connectionTest && shareSummary && mayShareSummary
             pendingRequest = try HybridAIReview.makeRequest(provider: selectedProvider, model: model,
                 custom: endpoint, key: savedKey, purpose: purpose,
-                summary: include ? HybridAIReview.Summary(snapshot) : nil)
+                summary: include && purpose == .advisoryReview ? HybridAIReview.Summary(snapshot) : nil,
+                physiologicalSummary: include && purpose == .physiologicalReview ? physiologicalSummary : nil)
             pendingProvider = selectedProvider
             destination = "\(selectedProvider.rawValue) • \(url.host ?? "")\n" +
-                (include ? "Aggregate learning counts and boundary validation errors will be sent." :
+                (include ? "Aggregate learning diagnostics will be sent to the configured destination." :
                     "Only a generic prompt will be sent; no personal learning data.")
                 + "\nProvider usage charges may apply."
             showConsent = true

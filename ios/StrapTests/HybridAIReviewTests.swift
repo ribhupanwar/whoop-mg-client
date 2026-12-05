@@ -57,3 +57,32 @@ final class HybridAIReviewTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
     }
 }
+
+
+extension HybridAIReviewTests {
+    func testOpenRouterFreeRejectsPaidModel() throws {
+        let request = try HybridAIReview.makeRequest(provider: .openRouterFree, model: "openrouter/free",
+            custom: "", key: "dummy", purpose: .physiologicalReview, summary: nil)
+        XCTAssertEqual(request.url?.host, "openrouter.ai")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer dummy")
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(payload["model"] as? String, "openrouter/free")
+        XCTAssertThrowsError(try HybridAIReview.endpoint(for: .openRouterFree, model: "openai/gpt-4.1", custom: ""))
+    }
+
+    func testPhysiologicalReviewDoesNotShareCloudSummary() throws {
+        let result = PhysiologicalShadowLab.evaluate([], metric: .hrv)
+        let summary = HybridAIReview.PhysiologicalSummary(metric: .hrv, result: result)
+        for provider in [HybridAIProvider.gemini, .groq, .openRouterFree, .openAI, .anthropic, .custom] {
+            let request = try HybridAIReview.makeRequest(provider: provider,
+                model: provider == .openRouterFree ? "openrouter/free" : "test",
+                custom: "https://example.com/v1/chat/completions", key: "dummy",
+                purpose: .physiologicalReview, summary: nil, physiologicalSummary: summary)
+            XCTAssertFalse(String(decoding: request.httpBody!, as: UTF8.self).contains("qualifiedCount"))
+        }
+        let local = try HybridAIReview.makeRequest(provider: .ollama, model: "qwen2.5:7b",
+            custom: "https://pc.example/v1/chat/completions", key: "",
+            purpose: .physiologicalReview, summary: nil, physiologicalSummary: summary)
+        XCTAssertTrue(String(decoding: local.httpBody!, as: UTF8.self).contains("qualifiedCount"))
+    }
+}

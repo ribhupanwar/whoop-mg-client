@@ -134,3 +134,166 @@ enum ReferenceAccuracy {
         return value
     }
 }
+
+
+/// V3: bounded, deterministic retrospective personalization experiment.
+/// It never writes a model to production, changes a DayMetrics value, or
+/// claims clinical validity from an official WHOOP export.
+enum PhysiologicalShadowLab {
+    static let minimumTraining = 14
+    static let validationCount = 14
+    static let testCount = 14
+    static let maximumNights = 120
+
+    struct Observation: Equatable {
+        let day: String
+        let start: Int
+        let end: Int
+        let local: Double
+        let reference: Double
+    }
+
+    struct Errors: Equatable {
+        let mae: Double
+        let worst: Double
+        let bias: Double
+    }
+
+    struct Result: Equatable {
+        let qualifiedCount: Int
+        let trainingCount: Int
+        let validationCount: Int
+        let testCount: Int
+        let trainingThrough: String?
+        let validationThrough: String?
+        let testThrough: String?
+        let offset: Double?
+        let validationBaseline: Errors?
+        let validationCandidate: Errors?
+        let testBaseline: Errors?
+        let testCandidate: Errors?
+        let status: Status
+    }
+
+    enum Status: String, Equatable {
+        case insufficient = "Waiting for 42 qualified nights"
+        case rejected = "Candidate rejected on validation nights"
+        case testRegression = "Later test nights did not confirm improvement"
+        case promising = "Retrospective improvement; prospective validation required"
+    }
+
+    // Engineering-only experiment caps, not WHOOP-derived calibration.
+    static func offsetLimit(_ metric: ReferenceAccuracy.Metric) -> Double {
+        switch metric {
+        case .hrv: return 10
+        case .rhr: return 5
+        case .respiration: return 2
+        case .sleep: return 30
+        case .performance: return 5
+        }
+    }
+
+    static func valid(_ value: Double, metric: ReferenceAccuracy.Metric) -> Bool {
+        guard value.isFinite else { return false }
+        switch metric {
+        case .hrv, .rhr, .respiration: return value > 0 && value <= 1_000
+        case .sleep: return value > 0 && value <= 1_440
+        case .performance: return (0...100).contains(value)
+        }
+    }
+
+    /// Reject contradictory duplicate nights and *both* members of an
+    /// overlapping reference interval. No night may straddle a data split.
+    static func normalized(_ observations: [Observation], metric: ReferenceAccuracy.Metric) -> [Observation] {
+        let eligible = observations.filter {
+            !$0.day.isEmpty && $0.start >= 0 && $0.end > $0.start
+                && $0.end - $0.start <= 86_400
+                && valid($0.local, metric: metric) && valid($0.reference, metric: metric)
+        }
+        let grouped = Dictionary(grouping: eligible, by: \.day)
+        let ordered = grouped.values.compactMap { group -> Observation? in
+            guard let first = group.first, group.allSatisfy({ $0 == first }) else { return nil }
+            return first
+        }.sorted {
+            if $0.start == $1.start { return $0.day < $1.day }
+            return $0.start < $1.start
+        }
+        var excluded = Set<Int>()
+        for i in ordered.indices {
+            for j in (i + 1)..<ordered.count {
+                if ordered[j].start >= ordered[i].end { break }
+                excluded.insert(i)
+                excluded.insert(j)
+            }
+        }
+        let nonoverlapping = ordered.enumerated().compactMap { index, row in
+            excluded.contains(index) ? nil : row
+        }
+        return Array(nonoverlapping.suffix(maximumNights))
+    }
+
+    static func errors(_ rows: [Observation], offset: Double,
+                       metric: ReferenceAccuracy.Metric) -> Errors? {
+        guard !rows.isEmpty else { return nil }
+        var absolute = 0.0, signed = 0.0, worst = 0.0
+        for row in rows {
+            let predicted = row.local + offset
+            guard valid(predicted, metric: metric) else { return nil }
+            let error = predicted - row.reference
+            absolute += abs(error)
+            signed += error
+            worst = max(worst, abs(error))
+        }
+        return Errors(mae: absolute / Double(rows.count), worst: worst,
+                      bias: signed / Double(rows.count))
+    }
+
+    private static func improves(_ candidate: Errors?, over baseline: Errors?) -> Bool {
+        guard let candidate, let baseline, baseline.mae > 0 else { return false }
+        return candidate.mae <= 0.97 * baseline.mae
+            && candidate.worst <= 1.05 * baseline.worst
+            && abs(candidate.bias) <= abs(baseline.bias) + 1e-9
+    }
+
+    static func evaluate(_ observations: [Observation], metric: ReferenceAccuracy.Metric) -> Result {
+        let rows = normalized(observations, metric: metric)
+        let required = minimumTraining + validationCount + testCount
+        guard rows.count >= required else {
+            return Result(qualifiedCount: rows.count, trainingCount: 0,
+                          validationCount: 0, testCount: 0,
+                          trainingThrough: nil, validationThrough: nil, testThrough: nil,
+                          offset: nil, validationBaseline: nil, validationCandidate: nil,
+                          testBaseline: nil, testCandidate: nil, status: .insufficient)
+        }
+        let train = Array(rows.dropLast(validationCount + testCount))
+        let validation = Array(rows.dropLast(testCount).suffix(validationCount))
+        let test = Array(rows.suffix(testCount))
+        let residuals = train.map { $0.reference - $0.local }.sorted()
+        let mid = residuals.count / 2
+        let offset = residuals.count.isMultiple(of: 2)
+            ? (residuals[mid - 1] + residuals[mid]) / 2 : residuals[mid]
+        let baseline = errors(validation, offset: 0, metric: metric)
+        let candidate = abs(offset) <= offsetLimit(metric)
+            ? errors(validation, offset: offset, metric: metric) : nil
+        // Later test values never influence fitting or the validation gate.
+        let passed = improves(candidate, over: baseline)
+        let laterBaseline = passed ? errors(test, offset: 0, metric: metric) : nil
+        let laterCandidate = passed ? errors(test, offset: offset, metric: metric) : nil
+        let status: Status = !passed ? .rejected
+            : improves(laterCandidate, over: laterBaseline) ? .promising : .testRegression
+        return Result(qualifiedCount: rows.count, trainingCount: train.count,
+                      validationCount: validation.count, testCount: test.count,
+                      trainingThrough: train.last?.day, validationThrough: validation.last?.day,
+                      testThrough: test.last?.day, offset: offset,
+                      validationBaseline: baseline, validationCandidate: candidate,
+                      testBaseline: laterBaseline, testCandidate: laterCandidate, status: status)
+    }
+
+    static func evaluate(report: ReferenceAccuracy.Report, metric: ReferenceAccuracy.Metric) -> Result {
+        evaluate(report.rows(metric).compactMap { pair in
+            guard let local = pair.local else { return nil }
+            return Observation(day: pair.reference.day, start: pair.reference.start,
+                               end: pair.reference.end, local: local, reference: pair.reference.value)
+        }, metric: metric)
+    }
+}

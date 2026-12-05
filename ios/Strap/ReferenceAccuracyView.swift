@@ -40,6 +40,43 @@ struct ReferenceAccuracyView: View {
                 Text("Recovery, day strain, oxygen and stage-level learning require additional provenance/alignment. They are not promoted to training evidence here.")
                     .font(.footnote)
             }
+            Section("AI CORE V3 · SHADOW LEARNING") {
+                let shadow = PhysiologicalShadowLab.evaluate(report: result, metric: metric)
+                Text(shadow.status.rawValue).font(.headline)
+                LabeledContent("Qualified distinct nights", value: "\(shadow.qualifiedCount)")
+                LabeledContent("Training / validation / later test",
+                               value: "\(shadow.trainingCount) / \(shadow.validationCount) / \(shadow.testCount)")
+                if let date = shadow.trainingThrough {
+                    LabeledContent("Training through", value: date)
+                }
+                if let date = shadow.validationThrough {
+                    LabeledContent("Validation through", value: date)
+                }
+                if let date = shadow.testThrough {
+                    LabeledContent("Later test through", value: date)
+                }
+                if let offset = shadow.offset {
+                    LabeledContent("Candidate offset", value: String(format: "%+.2f %@", offset, metric.unit))
+                }
+                if let base = shadow.validationBaseline, let candidate = shadow.validationCandidate {
+                    LabeledContent("Validation MAE (raw → shadow)",
+                                   value: String(format: "%.2f → %.2f %@", base.mae, candidate.mae, metric.unit))
+                }
+                if let base = shadow.testBaseline, let candidate = shadow.testCandidate {
+                    LabeledContent("Later test MAE (raw → shadow)",
+                                   value: String(format: "%.2f → %.2f %@", base.mae, candidate.mae, metric.unit))
+                    LabeledContent("Later test worst error (raw → shadow)",
+                                   value: String(format: "%.2f → %.2f %@", base.worst, candidate.worst, metric.unit))
+                    LabeledContent("Later test signed bias (raw → shadow)",
+                                   value: String(format: "%+.2f → %+.2f %@", base.bias, candidate.bias, metric.unit))
+                }
+                NavigationLink("Optional AI research review") {
+                    HybridAISettingsView(snapshot: .init(),
+                        physiologicalSummary: .init(metric: metric, result: shadow))
+                }
+                Text("Retrospective chronological experiment only. At least 14 training, 14 validation and 14 later test nights. Offset fitted only on training. WHOOP estimates are not clinical truth. Reopening the same data is not new independent validation. No automatic score correction or model promotion.")
+                    .font(.footnote)
+            }
             Section("DATE-WISE COMPARISON") {
                 ForEach(Array(rows.reversed())) { row in
                     VStack(alignment: .leading, spacing: 5) {
@@ -54,7 +91,7 @@ struct ReferenceAccuracyView: View {
                 ForEach(sources.keys.sorted(), id: \.self) { key in
                     LabeledContent(key, value: "\(sources[key]?.count ?? 0)")
                 }
-                Text("Original source fields remain local. Reference archive is not yet connected to the advisory model's training loop.")
+                Text("Original source fields remain local. V3 shadow experiments are separate from the existing manual sleep-boundary advisory model. Neither modifies production metrics.")
                     .font(.footnote)
             }
         }
