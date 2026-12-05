@@ -127,7 +127,12 @@ struct HomeView: View {
                 if showProvisionalSleepNotice {
                     provisionalSleepNotice
                 } else if dayOffset == 0 && !demo &&
-                            (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing) {
+                            store.band.summary?.latestSleepOnsetPending == true {
+                    Text("Wake confirmed · Verifying sleep onset")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                        .accessibilityIdentifier("home.sleep.onsetPending")
+                } else if hasDetectedSleep {
                     sleepDetectedCard
                 }
                 monitorDuo
@@ -355,6 +360,16 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showDashboardCustomize) {
             DashboardCustomizeSheet()
+        }
+        .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
+            Button("Cancel", role: .cancel) { endSleepSessionID = nil }
+            Button("End Sleep", role: .destructive) {
+                let requestedID = endSleepSessionID
+                endSleepSessionID = nil
+                store.endSleepNow(expectedSessionID: requestedID)
+            }
+        } message: {
+            Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
         }
     }
 
@@ -875,9 +890,7 @@ struct HomeView: View {
                              ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
                             .font(StrapTypography.body(12, weight: .bold))
                             .foregroundStyle(Color.appSleep)
-                        Text(store.band.summary?.latestSleepWakePending == false
-                             ? "Wake confirmed. Waiting for band history to verify when sleep started."
-                             : "Waiting for more band history to confirm this sleep session.")
+                        Text("Waiting for more band history to confirm this sleep session.")
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                     }
@@ -899,7 +912,8 @@ struct HomeView: View {
 
     private var hasDetectedSleep: Bool {
         dayOffset == 0 && !demo &&
-            (store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .processing)
+            store.sleepLifecycle.phase == .detected &&
+            store.band.summary?.latestSleepWakePending == true
     }
 
     private var sleepDetectedCard: some View {
@@ -989,14 +1003,6 @@ struct HomeView: View {
         .buttonStyle(.plain)
         .disabled(sessionID == nil)
         .accessibilityIdentifier(identifier)
-        .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
-            Button("Cancel", role: .cancel) {}
-            Button("End Sleep", role: .destructive) {
-                store.endSleepNow(expectedSessionID: endSleepSessionID)
-            }
-        } message: {
-            Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
-        }
     }
 
     // MARK: Today's activities
