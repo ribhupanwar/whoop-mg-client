@@ -1,0 +1,86 @@
+import Foundation
+import XCTest
+@testable import Strap
+
+/// Shadow classifier checks. Production `V18Decoder.decode` is exercised unmodified
+/// to document the collapse the classifier exists to resolve.
+final class V18DecodeDiagnosticsTests: XCTestCase {
+    /// Builds a 109-byte inner record with a valid header, HR 60, the given declared
+    /// count, RR values written little-endian from offset 16, and optional raw bytes.
+    private func inner(declared: Int, rr: [Int] = [], extra: [Int: UInt8] = [:]) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 109)
+        bytes[0] = 0x2F
+        bytes[1] = 18
+        bytes[2] = 128
+        let unix: UInt32 = 1_800_000_000
+        for i in 0..<4 {
+            bytes[7 + i] = UInt8((unix >> UInt32(8 * i)) & 0xFF)
+        }
+        bytes[14] = 60
+        bytes[15] = UInt8(declared)
+        for (index, value) in rr.enumerated() {
+            let bits = UInt16(bitPattern: Int16(value))
+            bytes[16 + 2 * index] = UInt8(bits & 0xFF)
+            bytes[17 + 2 * index] = UInt8(bits >> 8)
+        }
+        for (offset, value) in extra {
+            bytes[offset] = value
+        }
+        return bytes
+    }
+
+    func testZeroPaddedEmptyRecordIsTrustedEmptySecond() {
+        let bytes = inner(declared: 0)
+        XCTAssertEqual(V18RRClassifier.classify(bytes), .observedEmpty)
+        XCTAssertTrue(V18RRClassifier.classify(bytes).isTrustedEmptySecond)
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrIntervalsMS, [])
+    }
+
+    func testEmptyLookingRecordWithNonzeroPaddingIsNotTrusted() {
+        let bytes = inner(declared: 0, extra: [20: 0x05])
+        let disposition = V18RRClassifier.classify(bytes)
+        XCTAssertEqual(disposition, .emptyWithInvalidPadding)
+        XCTAssertFalse(disposition.isTrustedEmptySecond)
+        XCTAssertTrue(disposition.decodesToNoBeats)
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrIntervalsMS, [])
+    }
+
+    func testAllInvalidDeclaredBeatsAreDistinctFromObservedEmpty() {
+        let bytes = inner(declared: 2, rr: [100, 5000])
+        let disposition = V18RRClassifier.classify(bytes)
+        XCTAssertEqual(disposition, .allRRInvalid(declared: 2))
+        XCTAssertNotEqual(disposition, .observedEmpty)
+        XCTAssertFalse(disposition.isTrustedEmptySecond)
+        // Production collapses this to the same empty array as a true empty second.
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrIntervalsMS, [])
+    }
+
+    func testDeclaredCountAboveCapacityIsReportedNotEmpty() {
+        let bytes = inner(declared: 5, rr: [1000, 1000, 1000, 1000, 1000])
+        XCTAssertEqual(V18RRClassifier.classify(bytes), .declaredOverCapacity(declared: 5))
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrIntervalsMS, [])
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrPaddingValid, false)
+    }
+
+    func testPartiallyInvalidBeatsKeepValidValues() {
+        let bytes = inner(declared: 3, rr: [1000, 150, 900])
+        XCTAssertEqual(V18RRClassifier.classify(bytes),
+                       .beats(valid: 2, invalid: 1, paddingValid: true))
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrIntervalsMS, [1000, 900])
+    }
+
+    func testInvalidTrailingPaddingDoesNotDiscardDeclaredBeats() {
+        // Offset 22 is an unused RR slot for declared == 2.
+        let bytes = inner(declared: 2, rr: [1000, 950], extra: [22: 0x01])
+        XCTAssertEqual(V18RRClassifier.classify(bytes),
+                       .beats(valid: 2, invalid: 0, paddingValid: false))
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrIntervalsMS, [1000, 950])
+        XCTAssertEqual(V18Decoder.decode(bytes)?.rrPaddingValid, false)
+    }
+
+    func testTooShortRecordIsUndecodable() {
+        let bytes = [UInt8](repeating: 0, count: 50)
+        XCTAssertEqual(V18RRClassifier.classify(bytes), .undecodable)
+        XCTAssertTrue(V18RRClassifier.classify(bytes).decodesToNoBeats)
+    }
+}
