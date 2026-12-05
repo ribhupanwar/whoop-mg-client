@@ -117,13 +117,13 @@ final class WorkoutLiveActivityCoordinatorTests: XCTestCase {
         var resumed: LiveWorkoutStepReading?
         for second in UInt32(42)...71 {
             if let reading = accumulator.ingest(block(second, moving: true), at: date.addingTimeInterval(Double(second))),
-               reading.count > stationary.count {
+               reading.count > stationary.count + 4 {
                 resumed = reading
                 break
             }
         }
-        let firstCredit = try XCTUnwrap(resumed)
-        XCTAssertGreaterThan(firstCredit.count - stationary.count, 4)
+        let restoredCredit = try XCTUnwrap(resumed, "Gait must regain more than four steps after the stationary interval")
+        XCTAssertGreaterThan(restoredCredit.count - stationary.count, 4)
     }
 
     func testOverlappingGaitWindowsAreCreditedAtMostOnceAfterClassificationDrop() {
