@@ -27,17 +27,26 @@ from whoop.steps import step_total
 
 def load_console(path: Path) -> list:
     """Reassemble the firmware log in arrival order, never sorted by seq."""
+    from tools.capture_reader import read_capture
+    from whoop.framing import FrameReassembler
     stream = ConsoleStream()
+    reassembler = FrameReassembler()
     lines = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            frame = json.loads(line).get("frame")
-            if not frame or frame.get("packet_type") != 0x32:
-                continue
-            lines.extend(stream.feed(bytes.fromhex(frame["inner"])))
+    for obj in read_capture(path):
+        hexdata = None
+        if obj.get("type") == "chunk" and isinstance(obj.get("chunk"), str):
+            hexdata = obj["chunk"]
+        elif obj.get("type") == "frame" and isinstance(obj.get("frame"), str):
+            hexdata = obj["frame"]
+        elif isinstance(obj.get("frame"), dict):
+            inner = obj["frame"].get("inner")
+            if inner:
+                hexdata = inner
+        if not hexdata:
+            continue
+        for inner in reassembler.feed(bytes.fromhex(hexdata)):
+            if inner and inner[0] == 0x32:
+                lines.extend(stream.feed(inner))
     lines.extend(stream.flush())
     return lines
 
@@ -84,18 +93,26 @@ def report_console(lines: list) -> None:
 
 
 def load_samples(path: Path) -> list:
+    from tools.capture_reader import read_capture
+    from whoop.framing import FrameReassembler
     samples = []
     undecoded = Counter()
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
+    reassembler = FrameReassembler()
+    for obj in read_capture(path):
+        hexdata = None
+        if obj.get("type") == "chunk" and isinstance(obj.get("chunk"), str):
+            hexdata = obj["chunk"]
+        elif obj.get("type") == "frame" and isinstance(obj.get("frame"), str):
+            hexdata = obj["frame"]
+        elif isinstance(obj.get("frame"), dict):
+            inner = obj["frame"].get("inner")
+            if inner:
+                hexdata = inner
+        if not hexdata:
+            continue
+        for inner in reassembler.feed(bytes.fromhex(hexdata)):
+            if not inner or inner[0] != 0x2F:
                 continue
-            row = json.loads(line)
-            frame = row.get("frame")
-            if not frame or frame.get("packet_type") != 0x2F:
-                continue
-            inner = bytes.fromhex(frame["inner"])
             sample = decode_record(inner)
             if sample is None:
                 undecoded[inner[1] if len(inner) > 1 else -1] += 1
