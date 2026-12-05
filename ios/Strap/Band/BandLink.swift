@@ -4186,6 +4186,12 @@ final class BandLink: NSObject, ObservableObject {
             lastType40HRAt = Date()
             type40HRPackets += 1
             if env.wearing == false {
+                // During stabilization window (started on wrist-on or reconnect), suppress off-wrist
+                // transitions from zero-HR packets. Explicit wrist-off (0x0A) always takes precedence.
+                if let until = hrStabilizationUntil, Date() < until {
+                    BLEDiagnosticLog.shared.log("HR=0 during stabilization window, ignoring wearing=false")
+                    return
+                }
                 applyWearingStateTransition(.offWrist, source: "Type-40 wearing=0", explicit: true)
                 return
             }
@@ -4199,6 +4205,12 @@ final class BandLink: NSObject, ObservableObject {
             liveHeartRate = bpm
             if env.wearing != false {
                 applyWearingStateTransition(.onWrist, source: "Type-40 live HR")
+            }
+
+            // Valid HR terminates the stabilization window immediately.
+            if hrStabilizationUntil != nil {
+                hrStabilizationUntil = nil
+                BLEDiagnosticLog.shared.log("HR stabilization window cleared (valid HR received)")
             }
             if case .connected = status {
                 status = .streaming(bpm: bpm)
@@ -4558,8 +4570,17 @@ final class BandLink: NSObject, ObservableObject {
         case UInt16(BandHardwareEvent.setRTC.rawValue) where innerType == 0x30:
             if let peer = peripheral?.identifier { historyClock.noteSynchronization(on: peer) }
         case UInt16(BandHardwareEvent.wristOn.rawValue):
+            // Wrist-on event (0x09) starts stabilization window to suppress zero-HR packets
+            // during sensor warm-up. Window is cleared by first valid HR or explicit off-wrist.
+            if hrStabilizationUntil == nil {
+                hrStabilizationUntil = Date().addingTimeInterval(hrStabilizationWindowSeconds)
+                BLEDiagnosticLog.shared.log("HR stabilization window started on wrist-on (\(Int(hrStabilizationWindowSeconds))s)")
+            }
             applyWearingStateTransition(.onWrist, source: "hardware event 0x09", explicit: true)
         case UInt16(BandHardwareEvent.wristOff.rawValue):
+            // Explicit wrist-off (0x0A) always takes precedence and clears stabilization window.
+            hrStabilizationUntil = nil
+            BLEDiagnosticLog.shared.log("HR stabilization window cleared (explicit wrist-off 0x0A)")
             applyWearingStateTransition(.offWrist, source: "hardware event 0x0A", explicit: true)
         case UInt16(BandHardwareEvent.doubleTap.rawValue):
             lastDoubleTapAt = Date()
@@ -4585,6 +4606,11 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("realtimeHR confirmed active (hardware event 0x21)")
         case UInt16(BandHardwareEvent.bleRealtimeHROff.rawValue):
             BLEDiagnosticLog.shared.log("realtimeHR confirmed off (hardware event 0x22)")
+        case UInt16(BandHardwareEvent.genericFirmwareEvent0x7C.rawValue):
+            // Event 0x7C: Generic firmware event 0x7C (opaque; do not assign semantic meaning).
+            // Payload bytes are preserved for diagnostics but not interpreted.
+            BLEDiagnosticLog.shared.log("genericFirmwareEvent0x7C observed (0x7C), payload=\(packet.payload.map { String(format: "%02X", $0) }.joined())")
+            pendingPipelineDiagnostics.recordDecoded("generic_firmware_event_0x7C")
         default:
             BLEDiagnosticLog.shared.log("hwEvent unhandled/unknown id=0x\(String(format: "%04X", packet.rawEventID))")
         }

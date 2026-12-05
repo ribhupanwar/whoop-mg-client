@@ -29,6 +29,26 @@ enum LiveHeartRateState {
     }
 }
 
+// Test-only helper for constructing Type-40 envelopes.
+#if DEBUG
+extension Type40HeartRate {
+    static func mock(wearing: Bool, bpm: Int, rrMS: [Int]) -> Envelope {
+        let rrCount = UInt8(min(rrMS.count, 4))
+        var inner: [UInt8] = [0x28, 2] // packet type, revision
+        inner.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // strap unix (placeholder)
+        inner.append(contentsOf: [0x00, 0x00]) // subsec q15
+        inner.append(UInt8(bpm))
+        inner.append(UInt8(min(rrMS.count, 4)))
+        for rr in rrMS.prefix(4) {
+            inner.append(contentsOf: [UInt8(rr & 0xFF), UInt8((rr >> 8) & 0xFF)])
+        }
+        inner.append(wearing ? 1 : 0) // wearing flag
+        inner.append(0) // location raw
+        return parseEnvelope(inner)!
+    }
+}
+#endif
+
 enum Type40HeartRate {
     struct Reading: Equatable { let bpm: Int; let rrMS: [Int] }
 
