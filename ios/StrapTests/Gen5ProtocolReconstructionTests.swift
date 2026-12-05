@@ -229,3 +229,67 @@ final class ConnectionTelemetryGuardianTests: XCTestCase {
         XCTAssertTrue(exchange.isConfirmed)
     }
 }
+
+
+final class HyperSyncBoundedDrainTests: XCTestCase {
+    func testAbsoluteOffsetsAndCapacityAcrossEvictions() {
+        var buffer = HistoryDrainBuffer<Int>(capacity: 3)
+        XCTAssertTrue(buffer.append(1))
+        XCTAssertTrue(buffer.append(2))
+        XCTAssertTrue(buffer.append(3))
+        XCTAssertFalse(buffer.append(4))
+        XCTAssertFalse(buffer.evictDurablePrefix(through: 4))
+        XCTAssertEqual(buffer.suffix(from: 0), [1, 2, 3])
+        XCTAssertTrue(buffer.evictDurablePrefix(through: 2))
+        XCTAssertEqual(buffer.count, 3)
+        XCTAssertEqual(buffer.retainedCount, 1)
+        XCTAssertTrue(buffer.append(4))
+        XCTAssertEqual(buffer.suffix(from: 2), [3, 4])
+        XCTAssertEqual(buffer.suffix(from: 3), [4])
+        XCTAssertFalse(buffer.evictDurablePrefix(through: 1))
+        XCTAssertTrue(buffer.evictDurablePrefix(through: 4))
+        XCTAssertEqual(buffer.count, 4)
+        XCTAssertEqual(buffer.retainedCount, 0)
+    }
+
+    func testTenMillionSyntheticRecordsBoundedAcrossDurableBatches() {
+        var buffer = HistoryDrainBuffer<Int>(capacity: 1024)
+        let total = 10_000_000
+        var peak = 0
+        for index in 0..<total {
+            guard buffer.append(index) else { XCTFail("unexpected overflow"); return }
+            peak = max(peak, buffer.retainedCount)
+            if buffer.retainedCount == 1024 {
+                let batch = buffer.suffix(from: buffer.base)
+                guard batch.first == index - 1023, batch.last == index else {
+                    XCTFail("offset regression"); return
+                }
+                // This simulates a successful durable commit; no hardware ACK.
+                guard buffer.evictDurablePrefix(through: buffer.count) else {
+                    XCTFail("eviction failed"); return
+                }
+            }
+        }
+        XCTAssertEqual(buffer.count, total)
+        XCTAssertLessThanOrEqual(peak, 1024)
+        XCTAssertEqual(buffer.suffix(from: buffer.base).last, total - 1)
+    }
+}
+
+extension Gen5ProtocolReconstructionTests {
+    func testIncrementalHistoryCoverageRetainsDuplicateAndBackwardsEvidence() throws {
+        let sample = try XCTUnwrap(V18Decoder.decode(realV18Inner()))
+        var changed = realV18Inner()
+        // Advance the little-endian unix timestamp by two seconds.
+        changed[7] = changed[7] &+ 2
+        let later = try XCTUnwrap(V18Decoder.decode(changed))
+        var accumulator = HistoryCoverage.Accumulator()
+        for row in [sample, later, sample] { accumulator.ingest(row) }
+        let coverage = accumulator.snapshot
+        XCTAssertEqual(coverage, HistoryCoverage([sample, later, sample]))
+        XCTAssertEqual(coverage.observedSeconds, 2)
+        XCTAssertEqual(coverage.missingSeconds, 1)
+        XCTAssertEqual(coverage.repeatedSecondRecords, 1)
+        XCTAssertEqual(coverage.backwardsTransitions, 1)
+    }
+}

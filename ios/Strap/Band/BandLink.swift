@@ -125,6 +125,34 @@ struct BandBatteryEvidence {
     }
 }
 
+/// Absolute offsets survive eviction; trim only the contiguous durable prefix.
+/// Bounds limit this stage, not the total process memory footprint.
+struct HistoryDrainBuffer<Element> {
+    let capacity: Int
+    private(set) var base = 0
+    private var elements: [Element] = []
+    init(capacity: Int = 32_768) { self.capacity = max(1, capacity) }
+    var count: Int { base + elements.count }
+    var retainedCount: Int { elements.count }
+    mutating func append(_ element: Element) -> Bool {
+        guard elements.count < capacity else { return false }
+        elements.append(element)
+        return true
+    }
+    func suffix(from absoluteOffset: Int) -> [Element] {
+        Array(elements.dropFirst(max(0, absoluteOffset - base)))
+    }
+    @discardableResult
+    mutating func evictDurablePrefix(through absoluteOffset: Int) -> Bool {
+        guard absoluteOffset >= base, absoluteOffset <= count else { return false }
+        let removed = absoluteOffset - base
+        guard removed > 0 else { return true }
+        elements = Array(elements.dropFirst(removed))
+        base = absoluteOffset
+        return true
+    }
+}
+
 private final class HistoryAnalysisCancellation {
     private let lock = NSLock()
     private var cancelled = false
@@ -583,7 +611,15 @@ final class BandLink: NSObject, ObservableObject {
     private var pipelineDiagnosticsPublishedAt: Date?
     @Published private(set) var currentBandModel: String?
     private var historySyncGeneration = 0
-    private var capturedSamples: [V18Sample] = []
+    private var capturedSamples = HistoryDrainBuffer<V18Sample>()
+    // Exact in-pass index deduplication remains unchanged. Bound the number of
+    // admitted unique records until disk-backed identity is independently verified.
+    private static let historyPassRecordLimit = 131_072
+    private static let historyDiagnosticLimit = 32_768
+    private static let historyPendingFlushLimit = 8
+    private var drainCoverage = HistoryCoverage.Accumulator()
+    private var drainDiagnosticSamples: [V18Sample] = []
+    private var drainDiagnosticsTruncated = false
     private var retainedHistoricalSamples: [V18Sample] = []
     /// Live R-R is diagnostic-only until a verified sleep/rest window exists.
     /// Never mix it into overnight recovery or bridge missing seconds.
@@ -1003,7 +1039,7 @@ final class BandLink: NSObject, ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            BLEDiagnosticLog.shared.log("memoryWarning drainActive=\(self.drainStartedAt != nil) captured=\(self.capturedSamples.count) retained=\(self.retainedHistoricalSamples.count) pendingFlushes=\(self.pendingHistoryFlushes)")
+            BLEDiagnosticLog.shared.log("memoryWarning drainActive=\(self.drainStartedAt != nil) captured=\(self.capturedSamples.count) buffered=\(self.capturedSamples.retainedCount) retained=\(self.retainedHistoricalSamples.count) pendingFlushes=\(self.pendingHistoryFlushes)")
         }
         thermalWarningObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification,
@@ -3265,8 +3301,11 @@ final class BandLink: NSObject, ObservableObject {
         // These must not be sent on a new connection as they would acknowledge stale chunks.
         commandQueue.removeAll { $0.opcode == BandCommand.historicalDataResult.rawValue }
         // Reset duplicate chunk detection for new drain generation.
-        seenRecordIndices.removeAll(keepingCapacity: true)
-        capturedSamples = []
+        seenRecordIndices.removeAll(keepingCapacity: false)
+        capturedSamples = HistoryDrainBuffer()
+        drainCoverage = HistoryCoverage.Accumulator()
+        drainDiagnosticSamples = []
+        drainDiagnosticsTruncated = false
         pendingHistoryFlushes = 0
         historyPersistenceStalled = false
         lastChunkCount = 0
@@ -3360,7 +3399,7 @@ final class BandLink: NSObject, ObservableObject {
            (capturedSamples.count > checkpointPrefix || (forceCheckpoint && capturedSamples.count > lastCheckpointCount)),
            (forceCheckpoint || now.timeIntervalSince(lastCheckpointAt) >= 60),
            !isAnalyzingHistory, !isSavingHistory {
-            let incoming = Array(capturedSamples.dropFirst(checkpointPrefix))
+            let incoming = capturedSamples.suffix(from: checkpointPrefix)
             lastCheckpointCount = capturedSamples.count
             lastCheckpointAt = now
             mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration) {}
@@ -3393,13 +3432,19 @@ final class BandLink: NSObject, ObservableObject {
 
         // Ordering belongs to the archive worker. Release the completed drain
         // buffer instead of holding a second raw-history copy until the next sync.
-        let samples = capturedSamples
+        let totalSamples = capturedSamples.count
+        let samples = drainDiagnosticSamples
+        let diagnosticsTruncated = drainDiagnosticsTruncated
+        let historyQuality = drainCoverage.snapshot.summary
         // Commit only the tail not already confirmed durable by SQLite.
-        // On failure the prefix cannot advance across an uncommitted chunk.
-        let remaining = Array(samples.dropFirst(min(durableChunkPrefix, samples.count)))
+        // Absolute offsets remain valid after the durable prefix is released.
+        let remaining = capturedSamples.suffix(from: durableChunkPrefix)
         historyDurableRecords = durableChunkPrefix
-        capturedSamples = []
-        drainStats = DrainStats(frames: drainFrames, samples: samples.count, acks: drainAcks)
+        capturedSamples = HistoryDrainBuffer()
+        drainDiagnosticSamples = []
+        drainCoverage = HistoryCoverage.Accumulator()
+        seenRecordIndices.removeAll(keepingCapacity: false)
+        drainStats = DrainStats(frames: drainFrames, samples: totalSamples, acks: drainAcks)
         backgroundSyncCompletion?(restoreConnectedState)
         backgroundSyncCompletion = nil
         if backgroundSyncEnabled {
@@ -3414,13 +3459,20 @@ final class BandLink: NSObject, ObservableObject {
         nativeDeepTelemetry = pendingNativeDeepTelemetry
         completedIMUClassifierEvidence = pendingIMUClassifierEvidence
         completedOpticalBursts = pendingNativeDeepTelemetry.respiratoryEvidence.acceptedBursts
-        oxygenWindowEvidence = OxygenWindowEvidence.calculate(samples)
-        opticalRRComparison = pendingNativeDeepTelemetry.respiratoryEvidence.lastAccepted.map {
+        // These research diagnostics require the whole pass. Do not pass a
+        // truncated subset off as complete evidence; raw capture remains intact.
+        oxygenWindowEvidence = diagnosticsTruncated ? nil : OxygenWindowEvidence.calculate(samples)
+        opticalRRComparison = diagnosticsTruncated ? nil : pendingNativeDeepTelemetry.respiratoryEvidence.lastAccepted.map {
             OpticalRRRespirationComparison.compare($0, samples: samples)
+        }
+        if diagnosticsTruncated {
+            BLEDiagnosticLog.shared.log("history whole-pass research diagnostics unavailable: bounded sample budget exceeded")
         }
         // Diagnostic only: never infer missing R-R from a zero count and
         // never silently treat a partial history offload as a full night.
-        if UserDefaults.standard.bool(forKey: "strap.spo2ResearchEnabled") {
+        if UserDefaults.standard.bool(forKey: "strap.spo2ResearchEnabled"), diagnosticsTruncated {
+            UserDefaults.standard.set("Research only · whole-pass sample budget exceeded; raw archive retained for replay. Not calibrated SpO₂.", forKey: "strap.spo2ResearchReport")
+        } else if UserDefaults.standard.bool(forKey: "strap.spo2ResearchEnabled") {
             let candidates = samples.filter { $0.spo2CandidatePct != nil }
             let values = candidates.compactMap(\.spo2CandidatePct)
             let sentinelCount = samples.filter { $0.spo2CandidateKind == .saturated }.count
@@ -3430,14 +3482,13 @@ final class BandLink: NSObject, ObservableObject {
             let report = "Research only · \(samples.count) v18 records · \(values.count) candidate readings · mean \(average) · \(sentinelCount) sentinels · \(diagnosticCount) diagnostic codes. Not calibrated SpO₂."
             UserDefaults.standard.set(report, forKey: "strap.spo2ResearchReport")
         }
-        let historyQuality = HistoryCoverage(samples).summary
         let completed = reason == "explicit completion" && !historyPersistenceStalled
-            && historyUndecodableFrames == 0 && lastChunkCount == samples.count
+            && historyUndecodableFrames == 0 && lastChunkCount == totalSamples
         let timedOut = reason.hasPrefix("idle timeout")
         let sealedAndAcknowledged = !historyPersistenceStalled && pendingHistoryFlushes == 0
-            && historyUndecodableFrames == 0 && lastChunkCount == samples.count && drainAcks > 0
-        emptySyncStreak = samples.isEmpty ? min(10, emptySyncStreak + 1) : 0
-        ingestQuarantineLedger.notePassCompleted(validRecordCount: samples.count)
+            && historyUndecodableFrames == 0 && lastChunkCount == totalSamples && drainAcks > 0
+        emptySyncStreak = totalSamples == 0 ? min(10, emptySyncStreak + 1) : 0
+        ingestQuarantineLedger.notePassCompleted(validRecordCount: totalSamples)
         ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
         if !completed {
             historySyncError = "History sync stopped (\(reason)). Saved data is safe; retry to fetch the remaining records."
@@ -3452,7 +3503,7 @@ final class BandLink: NSObject, ObservableObject {
             armAutomaticSync()
         }
 
-        guard !samples.isEmpty else {
+        guard totalSamples > 0 else {
             // The strap may already have trimmed ACKed raw records. An empty
             // retry still needs to persist pending records from that earlier drain.
             if hasUnsavedArchiveRecords || (completed && historicalRecordFrames == 0) {
@@ -3502,7 +3553,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.startDraining(continuing: true)
             }
         }
-        lastMessage = "History sync: \(reason). Captured \(samples.count) records, \(drainAcks) ACKs. \(historyQuality). \(reason == "explicit completion" ? "" : "History may be incomplete; retry sync.")"
+        lastMessage = "History sync: \(reason). Captured \(totalSamples) records, \(drainAcks) ACKs. \(historyQuality). \(reason == "explicit completion" ? "" : "History may be incomplete; retry sync.")"
     }
 
     private func noteInsertedHistory(_ progress: HistoryDatabase.CommitProgress) {
@@ -3531,13 +3582,29 @@ final class BandLink: NSObject, ObservableObject {
     /// Freeze *all* later ACKs after a failed commit. Otherwise a later empty
     /// END could free strap history past the failed chunk. Writer identity also
     /// prevents an old connection's completion from ACKing a new connection.
+    /// CoreBluetooth notifications cannot be losslessly backpressured by
+    /// dropping bytes. Stop the drain instead; no ACK for the overflow chunk.
+    private func stopHistoryAtCapacity(_ budget: String) {
+        guard drainStartedAt != nil else { return }
+        historyPersistenceStalled = true
+        BLEDiagnosticLog.shared.log("bounded history drain stopped: " + budget)
+        let active = peripheral
+        finishDrain(reason: "bounded history capacity: " + budget, restoreConnectedState: false)
+        status = .failed("History capacity reached. Saved data is retained; reconnect to retry unacknowledged history.")
+        if let active { central.cancelPeripheralConnection(active) }
+    }
+
     private func persistHistoryChunk(token: [UInt8], writer: CaptureWriter) {
         BLEDiagnosticLog.shared.log("historyChunk start token=\(token.map { String(format: "%02x", $0) }.joined()) gen=\(linkGeneration)")
         guard !historyPersistenceStalled else { return }
+        guard pendingHistoryFlushes < Self.historyPendingFlushLimit else {
+            stopHistoryAtCapacity("pending flush budget")
+            return
+        }
         let generation = historySyncGeneration
         let chunkStart = lastChunkCount
         let chunkEnd = capturedSamples.count
-        let incoming = Array(capturedSamples.dropFirst(chunkStart))
+        let incoming = capturedSamples.suffix(from: chunkStart)
         lastChunkCount = chunkEnd
         let checkpoint = token.map { String(format: "%02x", $0) }.joined()
         pendingHistoryFlushes += 1
@@ -3571,6 +3638,11 @@ final class BandLink: NSObject, ObservableObject {
                         self.pendingHistoryFlushes -= 1
                         self.drainAcks += 1
                         self.lastFrameAt = Date()
+                        // Every evicted record belongs to a contiguous raw+SQLite
+                        // durable prefix. Wait for all outstanding chunk callbacks.
+                        if self.pendingHistoryFlushes == 0, !self.historyPersistenceStalled {
+                            self.capturedSamples.evictDurablePrefix(through: self.durableChunkPrefix)
+                        }
                         self.finishCompletedDrainIfReady()
                     }
                 case .failure(let error):
@@ -3991,10 +4063,25 @@ final class BandLink: NSObject, ObservableObject {
             pendingPipelineDiagnostics.recordDecoded("v18")
             // Duplicate chunk detection: track recordIndex to detect replayed chunks.
             // Per BLE_SYNC_FORENSICS.md, deduping is enforced via recordIndex tracking.
-            if !seenRecordIndices.insert(sample.header.recordIndex).inserted {
+            if seenRecordIndices.contains(sample.header.recordIndex) {
                 duplicatePacketCount += 1
                 BLEDiagnosticLog.shared.log("duplicate history chunk recordIndex=\(sample.header.recordIndex)")
                 return
+            }
+            guard seenRecordIndices.count < Self.historyPassRecordLimit,
+                  capturedSamples.append(sample) else {
+                stopHistoryAtCapacity("decoded record budget")
+                return
+            }
+            seenRecordIndices.insert(sample.header.recordIndex)
+            drainCoverage.ingest(sample)
+            if !drainDiagnosticsTruncated {
+                if drainDiagnosticSamples.count < Self.historyDiagnosticLimit {
+                    drainDiagnosticSamples.append(sample)
+                } else {
+                    drainDiagnosticSamples = []
+                    drainDiagnosticsTruncated = true
+                }
             }
             if !sample.rrIntervalsMS.isEmpty { pendingHistoryRRRecords += 1 }
             let declared = Int(inner[15])
@@ -4005,7 +4092,6 @@ final class BandLink: NSObject, ObservableObject {
             } else {
                 pendingHistoryRRRejected += 1 // malformed count byte
             }
-            capturedSamples.append(sample)
         } else if type == BandPacket.metadata, inner.count >= 3 {
             pendingPipelineDiagnostics.recordDecoded("history_meta")
             if inner[2] == BandPacket.historyEnd, inner.count >= 21 {
