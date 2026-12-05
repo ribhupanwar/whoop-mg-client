@@ -174,6 +174,29 @@ struct V18Sample: Equatable, Codable {
 
     var unix: Int { Int(header.unix) }
 
+    /// Proposed replay input for continuity-sensitive HRV. A zero is a boundary
+    /// token, never a measured interval. Keep accepted values in their original
+    /// slot order so an invalid middle beat cannot create a new successive pair.
+    /// Unknown legacy provenance preserves historical behavior; inconsistent
+    /// metadata fails closed. Over-capacity counts do not synthesize beats.
+    var rrWithInvalidBoundaries: [Int] {
+        guard let declared = rrDeclaredCount else { return rrIntervalsMS }
+        guard (0...V18Decoder.maxRRCount).contains(declared),
+              let mask = rrInvalidSlotMask, mask >= 0, mask < (1 << declared),
+              declared - mask.nonzeroBitCount == rrIntervalsMS.count else { return [] }
+        var result: [Int] = []
+        var acceptedIndex = 0
+        for slot in 0..<declared {
+            if mask & (1 << slot) != 0 {
+                result.append(0)
+            } else {
+                result.append(rrIntervalsMS[acceptedIndex])
+                acceptedIndex += 1
+            }
+        }
+        return result
+    }
+
     /// Non-destructive bitfield views of the already-decoded `hrQualityFlags`
     /// (inner[28]). The decode offset is unchanged (validated on 32,663 real
     /// captures); these only expose, for troubleshooting, the reported optical

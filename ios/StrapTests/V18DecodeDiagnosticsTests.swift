@@ -141,6 +141,37 @@ final class V18DecodeDiagnosticsTests: XCTestCase {
         XCTAssertTrue(built.segments.isEmpty)
     }
 
+    func testInvalidRRSlotIsRestoredAsBoundaryNotMeasurement() throws {
+        let row = try XCTUnwrap(V18Decoder.decode(inner(declared: 3, rr: [1000, 150, 900])))
+        XCTAssertEqual(row.rrIntervalsMS, [1000, 900])
+        XCTAssertEqual(row.rrWithInvalidBoundaries, [1000, 0, 900])
+        let over = try XCTUnwrap(V18Decoder.decode(inner(declared: 5)))
+        XCTAssertTrue(over.rrWithInvalidBoundaries.isEmpty)
+    }
+
+    func testHRVDoesNotPairAcrossDecodedInvalidSlots() throws {
+        // Each record has two valid beats separated by an invalid slot. Different
+        // values across slots create a nonzero delta only if the gap is bridged.
+        // Timestamp gaps isolate each record, so neither side can seed a pair.
+        var rows: [V18Sample] = []
+        var legacyRows: [V18Sample] = []
+        for i in 0..<12 {
+            let unix = UInt32(1_800_000_000 + i * 3)
+            var bytes = inner(declared: 3, rr: [1000, 150, 900])
+            for j in 0..<4 { bytes[7 + j] = UInt8((unix >> UInt32(8 * j)) & 0xFF) }
+            let row = try XCTUnwrap(V18Decoder.decode(bytes))
+            rows.append(row)
+            legacyRows.append(V18Sample(header: row.header, heartRate: row.heartRate,
+                rrIntervalsMS: row.rrIntervalsMS))
+        }
+        let old = Hrv.fromSamples(legacyRows)
+        let repaired = Hrv.fromSamples(rows)
+        XCTAssertEqual(try XCTUnwrap(old.rmssdMS), 100, accuracy: 0.001)
+        XCTAssertEqual(repaired.beats, 36)
+        XCTAssertNil(repaired.rmssdMS)
+        XCTAssertEqual(repaired.nnBeats, 0)
+    }
+
     func testTooShortRecordIsUndecodable() {
         let bytes = [UInt8](repeating: 0, count: 50)
         XCTAssertEqual(V18RRClassifier.classify(bytes), .undecodable)
