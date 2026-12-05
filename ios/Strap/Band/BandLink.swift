@@ -317,6 +317,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var summary: CaptureSummary?
     @Published private(set) var lastSleepAnalysis: SleepAnalysis?
     @Published private(set) var estimatedSleepPerformance: Double?
+    @Published private var immediateRecoveryDay: DayMetrics?
+    private var immediateSleepRequest = 0
     @Published private(set) var isAnalyzingHistory = false
     @Published private(set) var isSavingHistory = false
     @Published private(set) var historyProgress: HistoryProgress?
@@ -1218,6 +1220,7 @@ final class BandLink: NSObject, ObservableObject {
         // User-confirmed wake is separate from sensor-confirmed wake. Retain the
         // confirmation across analysis passes without inventing sensor evidence.
         let manuallyEndedSleepID = UserDefaults.standard.string(forKey: "strap.manuallyEndedSleepSessionID")
+        let manuallyEndedAt = UserDefaults.standard.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int
         let onsetConfirmation = summary?.confirmedOnsetSessionID
         let previousPendingSleepIDs = summary?.unscoredSleepSessionIDs ?? []
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
@@ -1272,8 +1275,7 @@ final class BandLink: NSObject, ObservableObject {
             )
             rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
             if let session = rebuilt.latestSleepSession,
-               session.lifecycleID == manuallyEndedSleepID,
-               !session.isEdited {
+               session.matchesManualWake(sessionID: manuallyEndedSleepID, confirmedAtUnix: manuallyEndedAt) {
                 rebuilt.confirmedWakeSessionID = session.lifecycleID
             }
             rebuilt.retainPendingSleepHistory(from: previousPendingSleepIDs, samples: samples)
@@ -1463,6 +1465,8 @@ final class BandLink: NSObject, ObservableObject {
                 self.summary = finalFresh
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
+                self.immediateSleepRequest += 1
+                self.immediateRecoveryDay = nil
                 self.lastSleepAnalysis = report
                 self.estimatedSleepPerformance = estimatedPerformance
                 self.persistMetricsSnapshot()
@@ -1607,6 +1611,8 @@ final class BandLink: NSObject, ObservableObject {
 
     func notifySleepCorrectionChanged() {
         sleepCorrectionRevision += 1
+        immediateSleepRequest += 1
+        immediateRecoveryDay = nil
         analysisCancellation?.cancel()
         applySavedSleepBounds()
         guard let session = latestSleepSession else { recalculateRetainedMetrics(); return }
@@ -1650,13 +1656,19 @@ final class BandLink: NSObject, ObservableObject {
     func confirmManualSleepEnd(sessionID: String) {
         guard var fresh = summary, fresh.latestSleepSession?.lifecycleID == sessionID else { return }
         UserDefaults.standard.set(sessionID, forKey: "strap.manuallyEndedSleepSessionID")
+        UserDefaults.standard.set(Int(Date().timeIntervalSince1970), forKey: "strap.manuallyEndedSleepAtUnix")
         if fresh.latestSleepWakePending {
             // In-flight analysis may have captured the old wake state.
             analysisCancellation?.cancel()
             fresh.confirmedWakeSessionID = sessionID
+            lastSleepAnalysis = nil
+            estimatedSleepPerformance = nil
+            immediateRecoveryDay = nil
             summary = fresh
+            persistMetricsSnapshot()
         }
         BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\(sessionID)")
+        publishImmediateSleepMetrics(from: fresh)
         // Score from retained history as soon as both boundaries can be used.
         // An active transfer still checkpoints normally, and missing evidence
         // can still trigger the existing history recovery path.
@@ -1665,6 +1677,62 @@ final class BandLink: NSObject, ObservableObject {
             resumeHistoryProcessing()
         }
         recalculateRetainedMetrics()
+    }
+
+    /// Score the already classified night without waiting for a full archive drain.
+    /// This is a display-only estimate until canonical history analysis publishes.
+    /// Recovery still uses the production nightly quality and baseline gates.
+    private func publishImmediateSleepMetrics(from fresh: CaptureSummary) {
+        guard !fresh.latestSleepPublicationPending, let session = fresh.latestSleepSession,
+              session.timeInBedHours > 0, session.timeInBedHours <= 12,
+              !retainedHistoricalSamples.isEmpty else { return }
+        immediateSleepRequest += 1
+        let request = immediateSleepRequest
+        let revision = sleepCorrectionRevision
+        let snapshot = retainedHistoricalSamples
+        let priorDays = days
+        let calendar = Calendar.current
+        let sexSnapshot = sex
+        let maxSnapshot = maxHR
+        let needSnapshot = needHours
+        let imported = sleepPlanningImports
+        let sessions = (fresh.sleepSessions ?? []).filter { !fresh.unscoredSleepSessionIDs.contains($0.lifecycleID) }
+        let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
+        let began = Date()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let rows = snapshot.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+            guard !rows.isEmpty else { return }
+            let nights = Array(priorDays.suffix(14)).compactMap(\.night)
+            let baseline = DailyAnalysis.baseline(from: Array(priorDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays)))
+            let recorded = SleepCoach.recordedNights(days: priorDays, sessions: sessions,
+                imported: imported, baselineHours: needSnapshot, corrections: corrections, calendar: calendar)
+            let need = SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, priorNights: recorded,
+                wakeDate: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: calendar)
+            let report = SleepReport.analyze(samples: rows, session: session, needHours: need.totalHours,
+                nights: nights, sleepBaseline: baseline, sleepNeedBreakdown: need,
+                allowNearCompleteEstimate: true)
+            // Do not replace another same-day night/nap or write a partial day to disk.
+            let wakeKey = JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: calendar)
+            let sameDay = sessions.filter {
+                JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval($0.endUnix - 1)), calendar: calendar) == wakeKey
+            }
+            let nightlyDay = session.isComplete && sameDay.count == 1
+                ? DailyAnalysis.recoveryDay(for: session, in: DailyAnalysis.metrics(from: rows,
+                    sex: sexSnapshot, maxHR: maxSnapshot, calendar: calendar, analyzedSleepSessions: [session]), calendar: calendar)
+                : nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.immediateSleepRequest == request,
+                      self.sleepCorrectionRevision == revision, self.latestSleepSession == session,
+                      self.summary?.latestSleepPublicationPending != true else { return }
+                if self.lastSleepAnalysis == nil, let score = report?.performancePct, score.isFinite {
+                    self.estimatedSleepPerformance = score
+                }
+                if DailyAnalysis.recoveryDay(for: session, in: self.days, calendar: calendar) == nil {
+                    self.immediateRecoveryDay = nightlyDay
+                }
+                BLEDiagnosticLog.shared.log("sleepPublication immediateMetrics elapsedMs=\(Int(Date().timeIntervalSince(began) * 1000)) score=\(report?.performancePct != nil)")
+            }
+        }
     }
 
     func resumeHistoryProcessing() {
@@ -1697,11 +1765,13 @@ final class BandLink: NSObject, ObservableObject {
     var recoveryNight: DayMetrics? {
         guard summary?.latestSleepPublicationPending != true, let session = latestSleepSession else { return nil }
         return DailyAnalysis.recoveryDay(for: session, in: days)
+            ?? DailyAnalysis.recoveryDay(for: session, in: immediateRecoveryDay.map { [$0] } ?? [])
     }
 
     private func recoveryAssessment(for session: SleepSession, calendar: Calendar = .current) -> DatedRecovery {
         let date = Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1))
-        return DatedRecovery.evaluate(day: DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar), priorDays: days,
+        return DatedRecovery.evaluate(day: DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
+            ?? DailyAnalysis.recoveryDay(for: session, in: immediateRecoveryDay.map { [$0] } ?? [], calendar: calendar), priorDays: days,
                                       date: date, sleepNeedHours: needHours, calendar: calendar)
     }
 
