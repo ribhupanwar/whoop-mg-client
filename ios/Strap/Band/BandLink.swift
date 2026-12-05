@@ -1670,7 +1670,12 @@ final class BandLink: NSObject, ObservableObject {
         let previousID = defaults.string(forKey: "strap.manuallyEndedSleepSessionID")
         let previousTap = defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int
         // Repeated acknowledgements cannot extend the original tap boundary.
-        if !session.matchesManualWake(sessionID: previousID, confirmedAtUnix: previousTap) {
+        let alreadyAcknowledged = session.matchesManualWake(sessionID: previousID, confirmedAtUnix: previousTap)
+        if alreadyAcknowledged, !fresh.latestSleepWakePending {
+            scheduleMorningMetrics(reason: "manual_retry")
+            return
+        }
+        if !alreadyAcknowledged {
             defaults.set(session.lifecycleID, forKey: "strap.manuallyEndedSleepSessionID")
             defaults.set(Int(Date().timeIntervalSince1970), forKey: "strap.manuallyEndedSleepAtUnix")
         }
@@ -1706,7 +1711,12 @@ final class BandLink: NSObject, ObservableObject {
         if !force, cachedToday, summary?.latestSleepPublicationPending == false,
            lastSleepAnalysis != nil, recoveryNight != nil { return }
         if morningPassRunning {
-            if force { morningPassPending = true; immediateSleepRequest += 1 }
+            // A durable commit arriving mid-query deserves one coalesced pass,
+            // rather than a queue of duplicated overnight computations.
+            if force || now.timeIntervalSince(lastMorningPassAt) >= 15 {
+                morningPassPending = true
+            }
+            if reason == "manual_end" { morningPassPending = true; immediateSleepRequest += 1 }
             return
         }
         guard force || now.timeIntervalSince(lastMorningPassAt) >= 15 else { return }
@@ -1808,7 +1818,13 @@ final class BandLink: NSObject, ObservableObject {
                     nightlyDay?.respiratoryRate = respiration.breathsPerMinute
                     nightlyDay?.respiratoryWindows = respiration.windows
                 }
-                var combinedDays = priorDays
+                // A stale row for this day must not supply another window's
+                // nightly HRV, consistency, or sleep duration.
+                var combinedDays = priorDays.filter {
+                    $0.dateKey < wakeKey ||
+                    ($0.dateKey == wakeKey && $0.sleepStartUnix == session.startUnix &&
+                        $0.sleepEndUnix == session.endUnix - 1)
+                }
                 if let nightlyDay {
                     combinedDays.removeAll { $0.dateKey == wakeKey }
                     combinedDays.append(nightlyDay)
@@ -1834,17 +1850,17 @@ final class BandLink: NSObject, ObservableObject {
                     var fresh = self.summary ?? .empty
                     // Publish only the bounded night, never replace a newer
                     // session or the complete archive's unrelated metrics.
-                    if self.latestSleepSession != session {
-                        self.lastSleepAnalysis = nil
-                        self.estimatedSleepPerformance = nil
-                        self.immediateRecoveryDay = nil
-                    }
                     fresh.sleepSessions = completedSessions
                     fresh.sleepStaging = session.staging
                     fresh.confirmedOnsetSessionID = session.lifecycleID
                     fresh.confirmedWakeSessionID = session.lifecycleID
                     guard fresh.latestSleepSession == session else { return }
-                    self.summary = fresh
+                    if self.latestSleepSession != session {
+                        self.lastSleepAnalysis = nil
+                        self.estimatedSleepPerformance = nil
+                        self.immediateRecoveryDay = nil
+                    }
+                    if self.summary != fresh { self.summary = fresh }
                     if self.lastSleepAnalysis == nil, let score = report?.performancePct, score.isFinite {
                         self.estimatedSleepPerformance = score
                     }
