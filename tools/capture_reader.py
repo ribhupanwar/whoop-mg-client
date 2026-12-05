@@ -1,86 +1,114 @@
-"""Unified reader for session.py and Windows Bridge JSONL captures.
+"""Read legacy inner-payload records and Windows Bridge notification captures.
 
-Two capture formats are supported:
-
-* Legacy ``session.py``: each line is ``{"frame": {..., "inner": "<hex>"}}``
-  where ``inner`` is the *raw inner payload* (no 0xAA envelope header).
-* Windows Bridge: each notification is logged twice, once as
-  ``{"chunk": "<hex of full framed bytes>"}`` and once as
-  ``{"frame": "<hex of full framed bytes>"}`` (or a parsed dict). The chunk
-  and frame entries describe the *same* frame, so a naive reader double
-  counts.
-
-``iter_inner_frames`` yields each decoded inner payload exactly once, using an
-independent :class:`FrameReassembler` per BLE characteristic (keyed by the
-notification ``uuid``) so interleaved characteristics never shred each other,
-and de-duplicating by ``(uuid, inner_hex)`` so the chunk/frame pair is not
-ingested twice.
+The bridge writes a notification chunk followed by its parsed frame records
+with the same timestamp and characteristic (and possibly decoded diagnostics).
+Only suppress the second representation of that notification. Identical bytes
+in separate notifications or characteristics are distinct observations.
 """
 
 import json
+from collections import Counter
 from typing import Dict, Iterator
 
-from whoop.framing import GEN5_PROFILE, FrameReassembler
+from whoop.framing import GEN5_PROFILE, FrameReassembler, parse_frame
 
 
 def read_capture(path: str) -> Iterator[Dict]:
-    """Yield each non-blank JSON object in *path*, skipping malformed lines."""
+    """Yield JSON objects; skip malformed JSON and non-object rows."""
     with open(path, encoding="utf-8") as handle:
         for line in handle:
-            line = line.strip()
-            if not line:
-                continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 continue
-            yield obj
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _bytes(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        return None
+
+
+def _uuid(obj, frame=None):
+    nested = frame if isinstance(frame, dict) else {}
+    return str(nested.get("uuid") or obj.get("uuid") or "default").lower()
+
+
+def _non_protocol_channel(uuid, char):
+    return (uuid.startswith("00002a37") or uuid == "2a37"
+            or uuid.startswith("fd4b0007")
+            or char in ("2a37_hr", "fd4b0007_memfault"))
 
 
 def iter_inner_frames(path: str) -> Iterator[bytes]:
-    """Yield decoded inner payloads once, with per-characteristic reassembly.
+    """Reassemble chunks per characteristic; pair only adjacent bridge mirrors.
 
-    * Windows Bridge ``chunk`` / string ``frame`` entries are full framed
-      bytes and are fed through a per-uuid :class:`FrameReassembler`.
-    * Legacy ``frame`` dict entries carry the inner payload directly and are
-      yielded as-is (they have no 0xAA envelope to reassemble).
-    * A ``(uuid, inner_hex)`` seen-set prevents the Windows Bridge chunk/frame
-      pair from being counted twice.
+    A counter for the most recent notification is bounded by that notification,
+    not by capture length. A new chunk expires the previous mirror candidates.
+    Complete frame envelopes are parsed separately from partial chunk buffers.
+    Legacy dictionaries are raw inner payloads, not framed bytes.
     """
     reassemblers: Dict[str, FrameReassembler] = {}
-    seen: set[str] = set()
+    mirror_uuid = None
+    mirror_time = None
+    mirrors = Counter()
 
     for obj in read_capture(path):
-        uuid = str(obj.get("uuid", "default")).lower()
-
+        kind = obj.get("type")
+        if kind == "command_tx":
+            continue
         chunk = obj.get("chunk")
         if isinstance(chunk, str):
-            reasm = reassemblers.setdefault(uuid, FrameReassembler(GEN5_PROFILE))
-            for inner in reasm.feed(bytes.fromhex(chunk)):
-                key = inner.hex()
-                if key in seen:
-                    continue
-                seen.add(key)
+            uuid = _uuid(obj)
+            mirror_uuid = uuid
+            mirror_time = obj.get("t")
+            mirrors.clear()
+            if _non_protocol_channel(uuid, obj.get("char")):
+                continue
+            data = _bytes(chunk)
+            if data is None:
+                # Unknown bytes cannot safely connect the partial frame across
+                # a corrupt line; discard only this characteristic's buffer.
+                reassemblers.pop(uuid, None)
+                continue
+            reasm = reassemblers.get(uuid)
+            if reasm is None:
+                reasm = FrameReassembler(GEN5_PROFILE)
+                reassemblers[uuid] = reasm
+            for inner in reasm.feed(data):
+                mirrors[inner] += 1
                 yield inner
             continue
 
         frame = obj.get("frame")
-        if isinstance(frame, str):
-            reasm = reassemblers.setdefault(uuid, FrameReassembler(GEN5_PROFILE))
-            for inner in reasm.feed(bytes.fromhex(frame)):
-                key = inner.hex()
-                if key in seen:
-                    continue
-                seen.add(key)
-                yield inner
+        uuid = _uuid(obj, frame)
+        frame_time = frame.get("t", obj.get("t")) if isinstance(frame, dict) else obj.get("t")
+        char = frame.get("char", obj.get("char")) if isinstance(frame, dict) else obj.get("char")
+        if _non_protocol_channel(uuid, char):
             continue
-
-        if isinstance(frame, dict):
-            inner_hex = frame.get("inner")
-            if not isinstance(inner_hex, str) or not inner_hex:
-                continue
-            key = inner_hex
-            if key in seen:
-                continue
-            seen.add(key)
-            yield bytes.fromhex(inner_hex)
+        if isinstance(frame, str):
+            envelope = _bytes(frame)
+            inner = parse_frame(envelope, GEN5_PROFILE) if envelope else None
+        elif isinstance(frame, dict):
+            inner = _bytes(frame.get("inner"))
+        else:
+            # Bridge decoded diagnostics may appear between frame mirrors.
+            # A session marker establishes a new capture boundary.
+            if kind == "marker":
+                mirrors.clear()
+                mirror_uuid = None
+                reassemblers.clear()
+            continue
+        if not inner:
+            continue
+        if uuid == mirror_uuid and frame_time == mirror_time and mirrors[inner] > 0:
+            mirrors[inner] -= 1
+            if mirrors[inner] == 0:
+                del mirrors[inner]
+            continue
+        yield inner

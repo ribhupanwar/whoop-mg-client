@@ -106,6 +106,7 @@ def load_waveforms(path: Path) -> list[V26Waveform]:
         wave = decode_v26(inner)
         if wave is not None:
             waves.append(wave)
+    waves.sort(key=lambda w: (w.unix, w.header.record_index))
     return waves
 
 
@@ -146,11 +147,12 @@ def load_imu(path: Path) -> list[IMUBuffer]:
     from tools.capture_reader import iter_inner_frames
     buffers = []
     for inner in iter_inner_frames(path):
-        if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 21:
+        if len(inner) < 2 or inner[0] not in (0x2B, 0x2F) or inner[1] != 21:
             continue
         buf = decode_v21(inner)
         if buf is not None:
             buffers.append(buf)
+    buffers.sort(key=lambda b: (b.unix, b.header.record_index))
     return buffers
 
 

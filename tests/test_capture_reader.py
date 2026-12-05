@@ -99,3 +99,61 @@ def test_corrupt_crc_not_yielded():
         assert out == []
     finally:
         os.remove(path)
+
+# unittest discovery is used by protocol CI; these cases do not require pytest.
+import unittest
+
+
+class CaptureReaderIntegrityTests(unittest.TestCase):
+    def capture(self, rows):
+        path = _write(rows)
+        self.addCleanup(os.remove, path)
+        return list(iter_inner_frames(path))
+
+    def test_identical_notifications_and_nested_mirrors(self):
+        inner = bytes([0x2F, 18, 128, 0])
+        raw = build_frame(inner).hex()
+        rows = []
+        for stamp in (1, 2):
+            rows.extend([
+                {"type": "chunk", "uuid": "CHAR-A", "t": stamp, "chunk": raw},
+                {"type": "frame", "t": stamp,
+                 "frame": {"uuid": "char-a", "t": stamp, "inner": inner.hex().upper()}},
+            ])
+        self.assertEqual(self.capture(rows), [inner, inner])
+
+    def test_identical_legacy_rows_are_not_global_duplicates(self):
+        inner = bytes([0x32, 1, 2, 3])
+        rows = [{"frame": {"inner": inner.hex()}}] * 3
+        self.assertEqual(self.capture(rows), [inner] * 3)
+
+    def test_independent_channels_and_partial_chunk(self):
+        a = bytes([0x2F, 18, 128, 1]) * 4
+        b = bytes([0x2F, 18, 128, 2]) * 4
+        raw_a, raw_b = build_frame(a), build_frame(b)
+        rows = [
+            {"type": "chunk", "uuid": "a", "chunk": raw_a[:10].hex()},
+            {"type": "frame", "uuid": "a", "frame": raw_b.hex()},
+            {"type": "chunk", "uuid": "a", "chunk": raw_a[10:].hex()},
+            {"type": "chunk", "uuid": "b", "chunk": raw_a.hex()},
+        ]
+        self.assertEqual(self.capture(rows), [b, a, a])
+
+    def test_malformed_and_non_protocol_rows(self):
+        inner = bytes([0x2F, 18, 128, 0])
+        raw = build_frame(inner).hex()
+        rows = [None, [], 123, {"chunk": "not hex"},
+                {"frame": {"inner": "?"}},
+                {"type": "command_tx", "frame": raw},
+                {"type": "chunk", "uuid": "fd4b0007", "chunk": raw},
+                {"type": "chunk", "uuid": "00002a37-0000", "chunk": raw},
+                {"type": "chunk", "uuid": "a", "chunk": raw}]
+        self.assertEqual(self.capture(rows), [inner])
+
+    def test_multiple_identical_frames_in_one_notification(self):
+        inner = bytes([0x2F, 18, 128, 0])
+        raw = build_frame(inner)
+        rows = [{"type": "chunk", "uuid": "a", "t": 1, "chunk": (raw + raw).hex()}]
+        rows.extend({"type": "frame", "frame": {"uuid": "a", "t": 1, "inner": inner.hex()}}
+                    for _ in range(2))
+        self.assertEqual(self.capture(rows), [inner, inner])
