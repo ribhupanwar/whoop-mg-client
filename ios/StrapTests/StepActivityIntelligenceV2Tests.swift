@@ -236,7 +236,10 @@ final class StepActivityIntelligenceV2Tests: XCTestCase {
         XCTAssertEqual(LiveGaitPedometer.estimate(magnitude: vehMag, gyroSpeedDPS: vehGs, gyroValid: [Bool](repeating: true, count: 3000), sampleRateHz: 100.0).steps, 0)
 
         // Keyboard typing high-frequency taps -> 0 steps.
-        let typMag = (0..<3000).map { i in 1.0 + (i % 11 == 0 ? 0.14 : 0.005 * sin(Double(i))) }
+        let typMag: [Double] = (0..<3000).map { (i: Int) -> Double in
+            let tap: Double = (i % 11 == 0) ? 0.14 : 0.005 * sin(Double(i))
+            return 1.0 + tap
+        }
         let typGs = [Double](repeating: 5.0, count: 3000)
         XCTAssertEqual(LiveGaitPedometer.estimate(magnitude: typMag, gyroSpeedDPS: typGs, gyroValid: [Bool](repeating: true, count: 3000), sampleRateHz: 100.0).steps, 0)
 
