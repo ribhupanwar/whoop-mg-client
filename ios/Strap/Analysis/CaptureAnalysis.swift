@@ -80,7 +80,7 @@ struct CaptureSummary: Codable, Equatable {
         guard let session = latestSleepSession, !session.isEdited else { return }
         if session.bandSleepConfirmed == true
             || SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: samples)
-            || (priorOnset == session.lifecycleID && (firstUnix ?? 0) > session.startUnix) {
+            || (session.matchesPreviouslyObservedOnset(priorOnset) && (firstUnix ?? 0) > session.startUnix) {
             confirmedOnsetSessionID = session.lifecycleID
         }
         if let firstUnix, firstUnix > session.endUnix, priorWake == session.lifecycleID {
