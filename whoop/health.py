@@ -58,7 +58,8 @@ from .records import (
 
 QUIET_ACCEL_G = 0.08
 MIN_SLEEP_S = 1800
-MAX_SLEEP_WINDOW_S = 12 * 3600  # WHOOP 5.80.2 TWELVE_HOUR limit (SleepWindow.swift)
+MAX_SLEEP_WINDOW_S = 12 * 3600  # Legacy protocol/reference constant, not a detector ceiling
+MAX_VERIFIED_SLEEP_S = 24 * 3600  # Bound verified windows against multi-day RTC jumps
 SLEEP_GAP_TOLERANCE_S = 300
 HR_DROP_BPM = 5.0
 
@@ -584,10 +585,11 @@ def detect_sleep(
         end = i
         run = ordered[start:end]
         duration = run[-1].unix - run[0].unix + 1
-        if duration < min_sleep_s or duration > MAX_SLEEP_WINDOW_S:
+        # Match the Swift detector: split and verify before applying the RTC cap.
+        if duration < min_sleep_s:
             if trace_sink:
                 trace_sink({"gate": "minSleepMin", "verdict": "dropped", 
-                            "duration": duration, "min": min_sleep_s, "max": MAX_SLEEP_WINDOW_S})
+                            "duration": duration, "min": min_sleep_s})
             continue
         
         # Split long runs at sustained HR elevations (e.g., bathroom breaks, awake in bed)
@@ -976,7 +978,7 @@ def detect_sleep(
             
             # Genuine sleep can exceed 12 hours (Issue #126) - protect only against multi-day RTC jumps
             if not (verified_end - verified_start + 1 >= min_sleep_s and 
-                    verified_end - verified_start + 1 <= 24 * 3600):
+                    verified_end - verified_start + 1 <= MAX_VERIFIED_SLEEP_S):
                 continue
             
             # Metrics must describe the verified interval
