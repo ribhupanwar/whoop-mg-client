@@ -362,14 +362,10 @@ final class AppStore: ObservableObject {
 
         if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) {
             sleepLifecyclePersistence.save(sleepLifecycle)
-        } else {
-            // Wake can be confirmed independently while onset evidence is still pending
-            // or when the current session has already entered processing.
-            guard summary.latestSleepWakePending,
-                  summary.latestSleepOnsetPending ||
-                    (sleepLifecycle.phase == .processing && sleepLifecycle.sessionID == session.lifecycleID)
-            else { return }
         }
+        // An explicit confirmation belongs to the currently displayed session,
+        // even if the asynchronous lifecycle has not reached .detected yet.
+        // Repeated taps are safe and never change measured sleep bounds.
         band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
     }
