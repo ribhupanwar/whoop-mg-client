@@ -299,6 +299,12 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
                 status = "Saved · Test mode"
             }
         } else {
+            // Discard must stop the live HealthKit session as well as the UI.
+            // Otherwise sensors can continue running after the user exits.
+            workoutSession?.end()
+            workoutSession = nil
+            workoutBuilder = nil
+            routeBuilder = nil
             clearCrashState()
             phase = .discarded
             status = "Discarded"
