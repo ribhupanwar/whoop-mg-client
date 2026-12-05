@@ -1017,14 +1017,13 @@ struct HomeView: View {
         Panel {
             CardHead(title: "TODAY'S ACTIVITIES", trailing: "⤢")
 
-            if hasDetectedSleep && !showProvisionalSleepNotice {
-                detectedSleepActivityTile
-            } else if demo || store.band.latestSleepSession != nil {
+            if demo || store.band.latestSleepSession != nil {
             NavigationLink(value: Route.sleepAnalysis) {
                 let provisional = !demo && store.band.summary?.latestSleepPublicationPending == true
+                let processing = !demo && store.sleepLifecycle.phase == .processing
                 let session = store.band.latestSleepSession
                 let duration = session?.displayAsleepDuration
-                let name = demo ? "Sleep" : (duration == nil ? "Time in bed" : (provisional ? "Sleep pending" : "Sleep"))
+                let name = demo ? "Sleep" : (duration == nil ? "Time in bed" : (processing ? "Sleep processing" : (provisional ? "Sleep pending" : "Sleep")))
                 activityTile(icon: ActivityIconRegistry.sleep, name: name,
                              value: demo ? SampleData.lastNightSleep : (duration ?? session.map { CoachFormat.duration($0.timeInBedHours) } ?? "—"),
                              detail: demo ? "00:26\n07:33" : sleepTimesText,
@@ -1456,7 +1455,6 @@ struct HomeView: View {
     }
 
     private var latestSleepPeriod: SleepPeriod? {
-        guard !store.band.isAnalyzingHistory else { return nil }
         let periods = store.lastCapture?.sleepPeriods ?? []
         if let session = store.band.latestSleepSession {
             return periods.first { $0.startUnix == session.sourceStartUnix } ?? session.sourcePeriod

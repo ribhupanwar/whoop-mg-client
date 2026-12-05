@@ -93,9 +93,9 @@ struct CaptureSummary: Codable, Equatable {
 
     private static func latestPrimaryOvernight(_ sessions: [SleepSession]) -> SleepSession? {
         let overnight = sessions.filter { $0.classification == .overnight && $0.endUnix > $0.startUnix }
-        guard let lastEnd = overnight.map(\.endUnix).max() else { return nil }
-        let calendar = Calendar.current
-        let lastWake = Date(timeIntervalSince1970: Double(lastEnd - 1))
+        guard let lastSession = overnight.max(by: { $0.endUnix < $1.endUnix }) else { return nil }
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: lastSession)
+        let lastWake = Date(timeIntervalSince1970: Double(lastSession.endUnix - 1))
         let sameDay = sessions.filter {
             $0.endUnix > $0.startUnix &&
             calendar.isDate(Date(timeIntervalSince1970: Double($0.endUnix - 1)), inSameDayAs: lastWake)
