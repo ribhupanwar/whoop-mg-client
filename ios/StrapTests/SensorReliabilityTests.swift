@@ -247,126 +247,108 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertFalse(directUnknown?.isKnown ?? true)
     }
 
-// MARK: - Fixture 10: Zero-HR stabilization window
+    // MARK: - Wear acquisition grace period (deterministic clock)
 
-func testZeroHRStabilizationWindowSuppressesOffWrist() {
-    let link = BandLink(restoreIdentifier: nil)
-    link.applyWearingStateTransition(.onWrist, source: "test setup", explicit: true)
-    XCTAssertTrue(link.isWearing)
-
-    // First, receive a valid HR to start the stabilization window
-    let validEnv = Type40HeartRate.mock(wearing: true, bpm: 72, rrMS: [800])
-    link.handleType40EnvelopeForTest(validEnv)
-    XCTAssertTrue(link.isWearing)
-    XCTAssertEqual(link.wristState, .onWrist)
-
-    // Simulate 10 zero-HR Type-40 packets within 15s stabilization window
-    for i in 0..<10 {
-        let env = Type40HeartRate.mock(wearing: false, bpm: 0, rrMS: [])
-        link.handleType40EnvelopeForTest(env)
-        // Should NOT transition to offWrist during stabilization
-        XCTAssertTrue(link.isWearing, "Zero-HR packet \(i) should not trigger offWrist during stabilization")
-        XCTAssertEqual(link.wristState, .onWrist)
+    private func envelope(wearing: Bool, bpm: Int) -> Type40HeartRate.Envelope {
+        // The four RR slots are fixed-width even when RR count is zero.
+        var inner = [UInt8](repeating: 0, count: 20)
+        inner[0] = 0x28
+        inner[1] = 2
+        inner[8] = UInt8(bpm)
+        inner[18] = wearing ? 1 : 0
+        return Type40HeartRate.parseEnvelope(inner)!
     }
 
-    // After stabilization window expires, next zero-HR should trigger offWrist
-    // Note: In real test we'd advance the clock, but we can't easily mock time here.
-    // This test verifies the stabilization window is started and suppresses transitions.
-    XCTAssertTrue(link.isWearing, "Still wearing after stabilization window active")
-    XCTAssertNotNil(link.hrStabilizationUntil, "Stabilization window should be active")
-}
+    private func event(_ opcode: UInt8, payload: [UInt8] = []) -> BandHardwareEventPacket {
+        let header: [UInt8] = [0x30, 1, opcode, 0, 0, 0, 0, 0, 0, 0, UInt8(payload.count), 0]
+        return BandHardwareEventPacket.decode(header + payload)!
+    }
 
-func testValidHRClearsStabilizationWindow() {
-    let link = BandLink(restoreIdentifier: nil)
-    link.applyWearingStateTransition(.onWrist, source: "test setup", explicit: true)
+    func testZeroHRStabilizationWindowSuppressesOffWrist() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        XCTAssertEqual(link.hrStabilizationUntil, now.addingTimeInterval(15))
+        for second in 0..<15 {
+            link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now.addingTimeInterval(Double(second)))
+            XCTAssertEqual(link.wristState, .onWrist)
+            XCTAssertTrue(link.isWearing)
+            XCTAssertNil(link.liveHeartRate)
+        }
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now.addingTimeInterval(15))
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
 
-    // Start stabilization window with valid HR
-    let validEnv = Type40HeartRate.mock(wearing: true, bpm: 72, rrMS: [800])
-    link.handleType40EnvelopeForTest(validEnv)
+    func testValidHRClearsStabilizationWindow() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        XCTAssertNotNil(link.hrStabilizationUntil)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 72), now: now)
+        XCTAssertNil(link.hrStabilizationUntil)
+        XCTAssertEqual(link.liveHeartRate, 72)
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now)
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertNil(link.liveHeartRate)
+    }
 
-    // Explicit onWrist should clear the stabilization window
-    link.applyWearingStateTransition(.onWrist, source: "explicit valid HR", explicit: true)
-    XCTAssertNil(link.hrStabilizationUntil, "Explicit onWrist should clear stabilization window")
-}
+    func testExplicitWristOffOverridesStabilization() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        link.handleHardwareEventPacket(event(0x0A), innerType: 0x30, now: now)
+        XCTAssertNil(link.hrStabilizationUntil)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now)
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertNil(link.liveHeartRate)
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+    }
 
-// MARK: - Fixture 11: Event 0x7C (generic firmware event) handling
+    func testGenericFirmwareEvent0x7CDecoding() {
+        let packet = event(0x7C, payload: [0xAA, 0xBB])
+        XCTAssertEqual(packet.rawEventID, 0x007C)
+        XCTAssertEqual(packet.event, .genericFirmwareEvent0x7C)
+        XCTAssertTrue(packet.isKnown)
+        XCTAssertEqual(packet.payload, [0xAA, 0xBB])
+    }
 
-func testGenericFirmwareEvent0x7CDecoding() {
-    // Format-1 EVENT packet with eventID=0x7C (124)
-    let inner: [UInt8] = [0x30, 0x01, 0x7C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    let packet = BandHardwareEventPacket.decode(inner)
-    XCTAssertNotNil(packet)
-    XCTAssertEqual(packet?.rawEventID, 0x007C)
-    // Event not in enum yet, so event should be nil but rawEventID preserved
-    XCTAssertNil(packet?.event)
-    XCTAssertEqual(packet?.rawEventID, 0x007C)
-    XCTAssertFalse(packet?.isKnown ?? true)
-}
+    func testEvent0x7CHandledAsOpaqueDiagnostic() {
+        let link = BandLink(restoreIdentifier: nil)
+        link.handleHardwareEventPacket(event(0x7C, payload: [0xAA]), innerType: 0x30)
+        XCTAssertEqual(link.wristState, .unknown)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
 
-func testEvent0x7CHandledAsOpaqueDiagnostic() {
-    let link = BandLink(restoreIdentifier: nil)
-    let inner: [UInt8] = [0x30, 0x01, 0x7C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    let packet = BandHardwareEventPacket.decode(inner)!
-    // Should not crash, should log as opaque diagnostic
-    link.handleHardwareEventPacket(packet, innerType: 0x30)
-    // Should not change wrist state
-    XCTAssertEqual(link.wristState, .unknown)
-}
+    func testReconnectAndValidHRRecovery() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        // Exercise the same acquisition-window entry point used by didConnect.
+        link.startHRStabilization(now: now)
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now)
+        XCTAssertEqual(link.wristState, .unknown)
+        XCTAssertNil(link.liveHeartRate)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 75), now: now)
+        XCTAssertEqual(link.liveHeartRate, 75)
+        XCTAssertTrue(link.isWearing)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
 
-// MARK: - Fixture 12: Reconnect and valid HR recovery
-
-func testReconnectAndValidHRRecovery() {
-    let link = BandLink(restoreIdentifier: nil)
-
-    // Initial connection and valid HR
-    link.applyWearingStateTransition(.onWrist, source: "initial connect", explicit: true)
-    let validEnv = Type40HeartRate.mock(wearing: true, bpm: 72, rrMS: [800])
-    link.handleType40EnvelopeForTest(validEnv)
-    XCTAssertEqual(link.liveHeartRate, 72)
-
-    // Simulate reconnect: explicit offWrist then onWrist
-    link.applyWearingStateTransition(.offWrist, source: "reconnect disconnect", explicit: true)
-    XCTAssertFalse(link.isWearing)
-    XCTAssertNil(link.liveHeartRate)
-
-    link.applyWearingStateTransition(.onWrist, source: "reconnect reconnect", explicit: true)
-    XCTAssertTrue(link.isWearing)
-
-    // Valid HR after reconnect
-    let validEnv2 = Type40HeartRate.mock(wearing: true, bpm: 75, rrMS: [800])
-    link.handleType40EnvelopeForTest(validEnv2)
-    XCTAssertEqual(link.liveHeartRate, 75)
-    XCTAssertTrue(link.isWearing)
-}
-
-// MARK: - Fixture 13: Duplicate hardware events (0x09/0x0A) idempotency
-
-func testDuplicateWristOnOffEventsIdempotent() {
-    let link = BandLink(restoreIdentifier: nil)
-
-    // Multiple wristOn events
-    let inner1: [UInt8] = [0x30, 0x01, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    let packet1 = BandHardwareEventPacket.decode([0x30, 0x01, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])!
-    link.handleHardwareEventPacket(packet1, innerType: 0x30)
-    XCTAssertEqual(link.wristState, .onWrist)
-    let firstChange = link.lastWristStateChangeAt
-
-    // Duplicate wristOn should not change state
-    let packet2 = BandHardwareEventPacket.decode([0x30, 0x02, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])!
-    link.handleHardwareEventPacket(packet2, innerType: 0x30)
-    XCTAssertEqual(link.wristState, .onWrist)
-    XCTAssertEqual(link.lastWristStateChangeAt, firstChange, "Duplicate wristOn should not churn timestamp")
-
-    // wristOff event
-    let packet3 = BandHardwareEventPacket.decode([0x30, 0x03, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])!
-    link.handleHardwareEventPacket(packet3, innerType: 0x30)
-    XCTAssertEqual(link.wristState, .offWrist)
-    let offChange = link.lastWristStateChangeAt
-
-    // Duplicate wristOff should not change state
-    let packet4 = BandHardwareEventPacket.decode([0x30, 0x04, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])!
-    link.handleHardwareEventPacket(packet4, innerType: 0x30)
-    XCTAssertEqual(link.wristState, .offWrist)
-    XCTAssertEqual(link.lastWristStateChangeAt, offChange)
-}
+    func testDuplicateWristOnOffEventsIdempotent() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        let firstChange = link.lastWristStateChangeAt
+        let deadline = link.hrStabilizationUntil
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now.addingTimeInterval(5))
+        XCTAssertEqual(link.lastWristStateChangeAt, firstChange)
+        XCTAssertEqual(link.hrStabilizationUntil, deadline)
+        link.handleHardwareEventPacket(event(0x0A), innerType: 0x30)
+        let offChange = link.lastWristStateChangeAt
+        link.handleHardwareEventPacket(event(0x0A), innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertEqual(link.lastWristStateChangeAt, offChange)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
 }
