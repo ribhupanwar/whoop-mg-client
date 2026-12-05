@@ -287,6 +287,13 @@ final class BandLink: NSObject, ObservableObject {
     private var wristOffDebounceTask: Task<Void, Never>?
     // Explicit firmware contact evidence is stronger than an HR-only packet.
     private var explicitOffBody = false
+    // Candidate acquisition grace period, not a firmware-derived constant.
+    private static let hrStabilizationWindowSeconds: TimeInterval = 15
+    private(set) var hrStabilizationUntil: Date?
+
+    func startHRStabilization(now: Date = Date()) {
+        hrStabilizationUntil = now.addingTimeInterval(Self.hrStabilizationWindowSeconds)
+    }
     var acceptsUnconfirmedWearHR: Bool { !explicitOffBody }
     static let wristOffDebounceInterval: TimeInterval = 45.0
     @Published private(set) var isRebooting = false
@@ -3079,6 +3086,7 @@ final class BandLink: NSObject, ObservableObject {
         wristState = .unknown
         isWearing = false
         explicitOffBody = false
+        hrStabilizationUntil = nil
         isCharging = false
         batteryPackAttached = nil
         lastStatusPacket = nil
@@ -4261,73 +4269,7 @@ final class BandLink: NSObject, ObservableObject {
                 pendingPipelineDiagnostics.recordRejected("type40_invalid")
                 return
             }
-            pendingPipelineDiagnostics.recordDecoded("type40")
-            lastType40HRAt = Date()
-            type40HRPackets += 1
-            if env.wearing == false {
-                applyWearingStateTransition(.offWrist, source: "Type-40 wearing=0", explicit: true)
-                return
-            }
-            if env.wearing == true {
-                applyWearingStateTransition(.onWrist, source: "Type-40 wearing=1", explicit: true)
-            }
-            guard acceptsUnconfirmedWearHR, env.hasValidHR else { return }
-            let bpm = env.bpm
-            let rrMS = env.rrMS
-            staleHRReconnects = 0
-            liveHeartRate = bpm
-            if env.wearing != false {
-                applyWearingStateTransition(.onWrist, source: "Type-40 live HR")
-            }
-            if case .connected = status {
-                status = .streaming(bpm: bpm)
-            } else if case .ready = status {
-                status = .streaming(bpm: bpm)
-            } else if case .streaming = status {
-                status = .streaming(bpm: bpm)
-            }
-            recordLiveHR(bpm)
-            lastLiveHRAt = Date()
-            // When a verified walking card already exists, update measured HR
-            // at a system-friendly cadence. HR never increments the step count.
-            let todaysStrain = liveDayStrainDateKey == JournalStore.dayKey(for: Date())
-                ? liveDayStrain : nil
-            Task { @MainActor in
-                CapturedStepsLiveActivityController.shared.updateVitals(
-                    heartRate: bpm, estimatedStrain: todaysStrain
-                )
-            }
-            liveHRNotificationCount += 1
-            hrRecoveryAttempts = 0
-            if !rrMS.isEmpty {
-                type40RRPackets += 1
-                archiveLiveRR(unix: Int(Date().timeIntervalSince1970), heartRate: bpm, intervals: rrMS, source: "WHOOP Type-40")
-                liveRRIntervalsMS = Array((liveRRIntervalsMS + rrMS).suffix(120))
-            }
-            if isLiveSession {
-                let unix = Int(Date().timeIntervalSince1970)
-                let sample = LiveSample(unix: unix, heartRate: bpm, rrIntervalsMS: rrMS)
-                if liveSamples.last?.unix == unix {
-                    // Prefer RR-bearing packets over HR-only packets.
-                    if !rrMS.isEmpty || liveSamples[liveSamples.count - 1].rrIntervalsMS.isEmpty {
-                        liveSamples[liveSamples.count - 1] = sample
-                    }
-                } else {
-                    liveSamples.append(sample)
-                }
-            }
-            // A BLE notification can wake the app while its periodic timer is suspended.
-            // Use the same backoff and authenticated drain as the periodic sync.
-            if !workoutStepRecordingRequested {
-                let now = Date()
-                if let increase = capturedTodayIncreaseAt,
-                   (0...240).contains(now.timeIntervalSince(increase)) {
-                    // Keep an already-detected walk on the walking history cadence.
-                    refreshWorkoutStepHistoryIfNeeded(now: now)
-                } else {
-                    refreshAutomaticHistoryIfDue()
-                }
-            }
+            handleType40Envelope(env)
         } else if type == BandPacket.historicalData {
             if inner.count > 1 {
                 pendingHistoryVersionCounts[Int(inner[1]), default: 0] += 1
@@ -4571,7 +4513,10 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func applyWearingStateTransition(_ newState: WristContactState, source: String, explicit: Bool = false) {
-        if explicit && newState == .offWrist { explicitOffBody = true }
+        if explicit && newState == .offWrist {
+            explicitOffBody = true
+            hrStabilizationUntil = nil
+        }
         if explicit && newState == .onWrist { explicitOffBody = false }
         guard !explicitOffBody || newState != .onWrist else { return }
         let previousState = wristState
@@ -4622,7 +4567,90 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
-    private func handleHardwareEventPacket(_ packet: BandHardwareEventPacket, innerType: UInt8) {
+    // Shared by the decoded BLE path and deterministic regression tests.
+    func handleType40Envelope(_ env: Type40HeartRate.Envelope, now: Date = Date()) {
+        pendingPipelineDiagnostics.recordDecoded("type40")
+        lastType40HRAt = now
+        type40HRPackets += 1
+        if env.wearing == false {
+            // During stabilization window (started on wrist-on or reconnect), suppress off-wrist
+            // transitions from zero-HR packets. Explicit wrist-off (0x0A) always takes precedence.
+            if env.bpm == 0, !explicitOffBody, let until = hrStabilizationUntil, now < until {
+                BLEDiagnosticLog.shared.log("HR=0 during stabilization window, ignoring wearing=false")
+                return
+            }
+            applyWearingStateTransition(.offWrist, source: "Type-40 wearing=0", explicit: true)
+            return
+        }
+        if env.wearing == true {
+            applyWearingStateTransition(.onWrist, source: "Type-40 wearing=1", explicit: true)
+        }
+        guard acceptsUnconfirmedWearHR, env.hasValidHR else { return }
+        let bpm = env.bpm
+        let rrMS = env.rrMS
+        staleHRReconnects = 0
+        liveHeartRate = bpm
+        if env.wearing != false {
+            applyWearingStateTransition(.onWrist, source: "Type-40 live HR")
+        }
+
+        // Valid HR terminates the stabilization window immediately.
+        if hrStabilizationUntil != nil {
+            hrStabilizationUntil = nil
+            BLEDiagnosticLog.shared.log("HR stabilization window cleared (valid HR received)")
+        }
+        if case .connected = status {
+            status = .streaming(bpm: bpm)
+        } else if case .ready = status {
+            status = .streaming(bpm: bpm)
+        } else if case .streaming = status {
+            status = .streaming(bpm: bpm)
+        }
+        recordLiveHR(bpm)
+        lastLiveHRAt = Date()
+        // When a verified walking card already exists, update measured HR
+        // at a system-friendly cadence. HR never increments the step count.
+        let todaysStrain = liveDayStrainDateKey == JournalStore.dayKey(for: Date())
+            ? liveDayStrain : nil
+        Task { @MainActor in
+            CapturedStepsLiveActivityController.shared.updateVitals(
+                heartRate: bpm, estimatedStrain: todaysStrain
+            )
+        }
+        liveHRNotificationCount += 1
+        hrRecoveryAttempts = 0
+        if !rrMS.isEmpty {
+            type40RRPackets += 1
+            archiveLiveRR(unix: Int(Date().timeIntervalSince1970), heartRate: bpm, intervals: rrMS, source: "WHOOP Type-40")
+            liveRRIntervalsMS = Array((liveRRIntervalsMS + rrMS).suffix(120))
+        }
+        if isLiveSession {
+            let unix = Int(Date().timeIntervalSince1970)
+            let sample = LiveSample(unix: unix, heartRate: bpm, rrIntervalsMS: rrMS)
+            if liveSamples.last?.unix == unix {
+                // Prefer RR-bearing packets over HR-only packets.
+                if !rrMS.isEmpty || liveSamples[liveSamples.count - 1].rrIntervalsMS.isEmpty {
+                    liveSamples[liveSamples.count - 1] = sample
+                }
+            } else {
+                liveSamples.append(sample)
+            }
+        }
+        // A BLE notification can wake the app while its periodic timer is suspended.
+        // Use the same backoff and authenticated drain as the periodic sync.
+        if !workoutStepRecordingRequested {
+            let now = Date()
+            if let increase = capturedTodayIncreaseAt,
+               (0...240).contains(now.timeIntervalSince(increase)) {
+                // Keep an already-detected walk on the walking history cadence.
+                refreshWorkoutStepHistoryIfNeeded(now: now)
+            } else {
+                refreshAutomaticHistoryIfDue()
+            }
+        }
+    }
+
+    func handleHardwareEventPacket(_ packet: BandHardwareEventPacket, innerType: UInt8, now: Date = Date()) {
         BLEDiagnosticLog.shared.log("hwEvent id=0x\(String(format: "%04X", packet.rawEventID)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
         if innerType == 0x30, let evidence = packet.staticBinaryLabel {
             BLEDiagnosticLog.shared.log("static5810Label=\(evidence.text) offset=0x\(String(evidence.fileOffset, radix: 16)) wireVerified=false")
@@ -4637,8 +4665,17 @@ final class BandLink: NSObject, ObservableObject {
         case UInt16(BandHardwareEvent.setRTC.rawValue) where innerType == 0x30:
             if let peer = peripheral?.identifier { historyClock.noteSynchronization(on: peer) }
         case UInt16(BandHardwareEvent.wristOn.rawValue):
+            // Wrist-on event (0x09) starts stabilization window to suppress zero-HR packets
+            // during sensor warm-up. Window is cleared by first valid HR or explicit off-wrist.
+            if wristState != .onWrist {
+                startHRStabilization(now: now)
+                BLEDiagnosticLog.shared.log("HR stabilization window started on wrist-on (\(Int(Self.hrStabilizationWindowSeconds))s)")
+            }
             applyWearingStateTransition(.onWrist, source: "hardware event 0x09", explicit: true)
         case UInt16(BandHardwareEvent.wristOff.rawValue):
+            // Explicit wrist-off (0x0A) always takes precedence and clears stabilization window.
+            hrStabilizationUntil = nil
+            BLEDiagnosticLog.shared.log("HR stabilization window cleared (explicit wrist-off 0x0A)")
             applyWearingStateTransition(.offWrist, source: "hardware event 0x0A", explicit: true)
         case UInt16(BandHardwareEvent.doubleTap.rawValue):
             lastDoubleTapAt = Date()
@@ -4664,6 +4701,11 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("realtimeHR confirmed active (hardware event 0x21)")
         case UInt16(BandHardwareEvent.bleRealtimeHROff.rawValue):
             BLEDiagnosticLog.shared.log("realtimeHR confirmed off (hardware event 0x22)")
+        case UInt16(BandHardwareEvent.genericFirmwareEvent0x7C.rawValue):
+            // Event 0x7C: Generic firmware event 0x7C (opaque; do not assign semantic meaning).
+            // Payload bytes are preserved for diagnostics but not interpreted.
+            BLEDiagnosticLog.shared.log("genericFirmwareEvent0x7C observed (0x7C), payload=\(packet.payload.map { String(format: "%02X", $0) }.joined())")
+            pendingPipelineDiagnostics.recordDecoded("generic_firmware_event_0x7C")
         default:
             BLEDiagnosticLog.shared.log("hwEvent unhandled/unknown id=0x\(String(format: "%04X", packet.rawEventID))")
         }
@@ -4675,6 +4717,7 @@ final class BandLink: NSObject, ObservableObject {
               (25...230).contains(reading.heartRate) else { return }
         standardHRPackets += 1
         guard acceptsUnconfirmedWearHR else { return }
+        hrStabilizationUntil = nil
         // Retain valid standard 0x2A37 R-R intervals even while Type-40 HR
         // remains fresh for display. Only HR display is suppressed below.
         if !reading.rrMS.isEmpty {
@@ -4863,6 +4906,7 @@ extension BandLink: CBCentralManagerDelegate {
         lastMessage = "Bluetooth connected; discovering WHOOP services…"
         peripheral.delegate = self
         hrConnectedAt = Date()
+        startHRStabilization()
         startHRWatchdog()
         peripheral.discoverServices([
             BandUUID.service,
