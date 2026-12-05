@@ -34,9 +34,9 @@ def load_console(path: Path) -> list:
     lines = []
     for obj in read_capture(path):
         hexdata = None
-        if obj.get("type") == "chunk" and isinstance(obj.get("chunk"), str):
+        if isinstance(obj.get("chunk"), str):
             hexdata = obj["chunk"]
-        elif obj.get("type") == "frame" and isinstance(obj.get("frame"), str):
+        elif isinstance(obj.get("frame"), str):
             hexdata = obj["frame"]
         elif isinstance(obj.get("frame"), dict):
             inner = obj["frame"].get("inner")
@@ -100,9 +100,9 @@ def load_samples(path: Path) -> list:
     reassembler = FrameReassembler()
     for obj in read_capture(path):
         hexdata = None
-        if obj.get("type") == "chunk" and isinstance(obj.get("chunk"), str):
+        if isinstance(obj.get("chunk"), str):
             hexdata = obj["chunk"]
-        elif obj.get("type") == "frame" and isinstance(obj.get("frame"), str):
+        elif isinstance(obj.get("frame"), str):
             hexdata = obj["frame"]
         elif isinstance(obj.get("frame"), dict):
             inner = obj["frame"].get("inner")
@@ -126,19 +126,28 @@ def load_samples(path: Path) -> list:
 
 def load_waveforms(path: Path) -> list[V26Waveform]:
     """v26 optical waveforms, kept separate from the 1 Hz sample stream."""
+    from tools.capture_reader import read_capture
+    from whoop.framing import FrameReassembler
     waves = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
+    reassembler = FrameReassembler()
+    for obj in read_capture(path):
+        hexdata = None
+        if isinstance(obj.get("chunk"), str):
+            hexdata = obj["chunk"]
+        elif isinstance(obj.get("frame"), str):
+            hexdata = obj["frame"]
+        elif isinstance(obj.get("frame"), dict):
+            inner = obj["frame"].get("inner")
+            if inner:
+                hexdata = inner
+        if not hexdata:
+            continue
+        for inner in reassembler.feed(bytes.fromhex(hexdata)):
+            if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 26:
                 continue
-            frame = json.loads(line).get("frame")
-            if not frame or frame.get("packet_type") != 0x2F:
-                continue
-            wave = decode_v26(bytes.fromhex(frame["inner"]))
+            wave = decode_v26(inner)
             if wave is not None:
                 waves.append(wave)
-    waves.sort(key=lambda w: (w.unix, w.header.record_index))
     return waves
 
 
@@ -176,19 +185,28 @@ def report_waveforms(waves: list[V26Waveform], samples: list) -> None:
 
 def load_imu(path: Path) -> list[IMUBuffer]:
     """v21 IMU buffers, kept separate from the 1 Hz sample stream."""
+    from tools.capture_reader import read_capture
+    from whoop.framing import FrameReassembler
     buffers = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
+    reassembler = FrameReassembler()
+    for obj in read_capture(path):
+        hexdata = None
+        if isinstance(obj.get("chunk"), str):
+            hexdata = obj["chunk"]
+        elif isinstance(obj.get("frame"), str):
+            hexdata = obj["frame"]
+        elif isinstance(obj.get("frame"), dict):
+            inner = obj["frame"].get("inner")
+            if inner:
+                hexdata = inner
+        if not hexdata:
+            continue
+        for inner in reassembler.feed(bytes.fromhex(hexdata)):
+            if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 21:
                 continue
-            frame = json.loads(line).get("frame")
-            if not frame or frame.get("packet_type") not in (0x2B, 0x2F):
-                continue
-            buffer = decode_v21(bytes.fromhex(frame["inner"]))
-            if buffer is not None:
-                buffers.append(buffer)
-    buffers.sort(key=lambda b: (b.unix, b.header.record_index))
+            buf = decode_v21(inner)
+            if buf is not None:
+                buffers.append(buf)
     return buffers
 
 
