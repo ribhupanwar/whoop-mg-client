@@ -82,7 +82,8 @@ enum SleepStager {
     }
 
     static func stage(samples: [V18Sample], period: SleepPeriod,
-                      decisionSink: (([StageDecisionEvidence]) -> Void)?) -> SleepStaging {
+                      decisionSink: (([StageDecisionEvidence]) -> Void)?,
+                      shadowV16: Bool = false) -> SleepStaging {
         let start = period.startUnix
         let end = period.endUnix + 1  // SleepPeriod's end is inclusive
         guard end > start else {
@@ -117,7 +118,7 @@ enum SleepStager {
 
         let epochs = features(
             start: start, end: end, secHR: secHR, secGravity: secGravity,
-            secDynamicAccel: secDynamicAccel, rrBySecond: rrBySecond
+            secDynamicAccel: secDynamicAccel, rrBySecond: rrBySecond, shadowV16: shadowV16
         )
         let coverage = Double(secHR.count) / Double(end - start)
         let validEpochCount = epochs.filter { $0.hr != nil }.count
@@ -136,7 +137,7 @@ enum SleepStager {
         }
 
         var evidence: [Int: StageDecisionEvidence]? = decisionSink == nil ? nil : [:]
-        var labels = labelsForValidRuns(epochs, evidence: &evidence)
+        var labels = labelsForValidRuns(epochs, evidence: &evidence, shadowV16: shadowV16)
         guard labels.count == epochs.count else {
             return SleepStaging(
                 segments: [], deepMinutes: 0, lightMinutes: 0, remMinutes: 0,
@@ -171,7 +172,7 @@ enum SleepStager {
             if isUp {
                 if runStart == nil { runStart = index }
             } else if let first = runStart {
-                if index - first >= 10 {
+                if index - first >= (shadowV16 ? 4 : 10) {
                     // State=3 can remain latched after a brief bathroom trip.
                     // Preserve a physiologically quiet return-to-bed tail for
                     // normal staging instead of forcing the entire up run awake.
@@ -181,7 +182,7 @@ enum SleepStager {
                         let active = (epoch.dynamicMotionFraction ?? 0) >= 0.25
                             || (epoch.moveFrac ?? 0) >= 0.20
                             || epoch.jerkMax > epoch.jerkScale * jerkFloorGateMult
-                        if active { labels[stageIndex] = .wake }
+                        if active && (!shadowV16 || epoch.hr != nil) { labels[stageIndex] = .wake }
                     }
                 }
                 runStart = nil
@@ -357,7 +358,7 @@ enum SleepStager {
         secHR: [Int: Double],
         secGravity: [Int: (Double, Double, Double)],
         secDynamicAccel: [Int: Double],
-        rrBySecond: [Int: [Double]]
+        rrBySecond: [Int: [Double]], shadowV16: Bool
     ) -> [Epoch] {
         let span = Double(end - start)
 
@@ -424,7 +425,7 @@ enum SleepStager {
                     gravityPairCount: jerks.count,
                     jerkMax: jerks.max() ?? 0,
                     dynamicMotionFraction: dynamicMotionFraction,
-                    respReg: valid ? respRegularity(beats) : nil,
+                    respReg: valid ? (shadowV16 ? shadowRespRegularity(beats) : respRegularity(beats)) : nil,
                     clock: midpoint / span,
                     minutes: midpoint / 60.0
                 )
@@ -488,7 +489,7 @@ enum SleepStager {
         return nil
     }
 
-    private static func contiguousRespRegularity(_ beats: [(t: Double, rr: Double)]) -> Double? {
+    private static func contiguousRespRegularity(_ beats: [(t: Double, rr: Double)], hann: Bool = false) -> Double? {
         guard beats.count >= minBeatsPerEpoch else { return nil }
         // The caller supplies chronological seconds and original within-packet order.
         guard let first = beats.first, let last = beats.last else { return nil }
@@ -518,9 +519,12 @@ enum SleepStager {
         }
 
         let mean = Stats.mean(grid)
-        for index in 0..<count { grid[index] -= mean }
+        for index in 0..<count {
+            grid[index] -= mean
+            if hann { grid[index] *= 0.5 * (1 - cos(2 * Double.pi * Double(index) / Double(count - 1))) }
+        }
 
-        let kLo = Int(ceil(respBandHz.lo * step * Double(count)))
+        let kLo = Int(ceil((hann ? 0.10 : respBandHz.lo) * step * Double(count)))
         let kHi = Int(floor(respBandHz.hi * step * Double(count)))
         guard kHi >= kLo, kLo >= 0 else { return nil }
 
@@ -533,6 +537,56 @@ enum SleepStager {
         }
         guard sumPower > 0 else { return nil }
         return maxPower / sumPower
+    }
+
+    /// Separate, opt-in V16 hypothesis. Split at every rejected beat and
+    /// packet gap before resampling. Never reconstruct missing intervals.
+    /// Hann changes the peakedness scale: compare as a new candidate only.
+    static func shadowRespRegularity(_ beats: [(t: Double, rr: Double)]) -> Double? {
+        guard beats.count >= minBeatsPerEpoch, beats.count <= 2048 else { return nil }
+        var runs: [[(t: Double, rr: Double)]] = []
+        var run: [(t: Double, rr: Double)] = []
+        func flush() { if !run.isEmpty { runs.append(run); run.removeAll(keepingCapacity: true) } }
+        for beat in beats {
+            guard beat.t.isFinite, beat.rr.isFinite, (rrMinMS...rrMaxMS).contains(beat.rr) else {
+                flush(); continue
+            }
+            if let previous = run.last,
+               beat.t <= previous.t || floor(beat.t) - floor(previous.t) > 1 {
+                flush()
+            }
+            run.append(beat)
+        }
+        flush()
+        var eligible: [[(t: Double, rr: Double)]] = []
+        for measured in runs {
+            var clean: [(t: Double, rr: Double)] = []
+            for i in measured.indices {
+                let neighbors = measured[max(0, i - 2)...min(measured.count - 1, i + 2)].map(\.rr)
+                let median = Stats.median(neighbors)
+                if abs(measured[i].rr - median) <= 0.20 * median {
+                    clean.append(measured[i])
+                } else {
+                    if !clean.isEmpty { eligible.append(clean); clean.removeAll(keepingCapacity: true) }
+                }
+            }
+            if !clean.isEmpty { eligible.append(clean) }
+        }
+        for candidate in eligible.enumerated().sorted(by: {
+            $0.element.count == $1.element.count ? $0.offset < $1.offset : $0.element.count > $1.element.count
+        }) {
+            guard let first = candidate.element.first, let last = candidate.element.last,
+                  last.t - first.t >= 60, last.t - first.t <= 210 else { continue }
+            if let value = contiguousRespRegularity(candidate.element, hann: true), value.isFinite {
+                return value
+            }
+        }
+        return nil
+    }
+
+    static func shadowQuietWake(zVar: Double, localHRZ: Double) -> Double {
+        let raw = 0.8 * zVar + 0.4 * localHRZ
+        return localHRZ > 1.5 && zVar > 1 ? 0.5 * raw : min(0, raw)
     }
 
     /// Goertzel evaluates the same DFT bin with one cosine per frequency,
@@ -704,7 +758,7 @@ enum SleepStager {
     }
 
     private static func labelsForValidRuns(_ epochs: [Epoch],
-                                          evidence: inout [Int: StageDecisionEvidence]?) -> [SleepStage?] {
+                                          evidence: inout [Int: StageDecisionEvidence]?, shadowV16: Bool) -> [SleepStage?] {
         let population = epochs.filter { $0.hr != nil }
         var labels = [SleepStage?](repeating: nil, count: epochs.count)
         // HMM state restarts at each unclassified gap. A gapped session shares one
@@ -727,7 +781,7 @@ enum SleepStager {
         }
 
         let runEpochs = runs.map { Array(epochs[$0]) }
-        let provisionalRuns = runEpochs.map { provisionalStages($0, population: population) }
+        let provisionalRuns = runEpochs.map { provisionalStages($0, population: population, shadowV16: shadowV16) }
         let sessionOnset: Double?
         if runs.count == 1 {
             // Preserve the established no-gap behavior. A single contiguous run
@@ -745,22 +799,22 @@ enum SleepStager {
         }
         for (runIndex, range) in runs.enumerated() {
             let runLabels = stageEpochs(runEpochs[runIndex], population: population,
-                                        onsetMinutes: sessionOnset, evidence: &evidence)
+                                        onsetMinutes: sessionOnset, evidence: &evidence, shadowV16: shadowV16)
             for (offset, label) in runLabels.enumerated() { labels[range.lowerBound + offset] = label }
         }
         return labels
     }
 
-    private static func provisionalStages(_ epochs: [Epoch], population: [Epoch]) -> [SleepStage] {
-        viterbi(baseEmissions(epochs, population: population))
+    private static func provisionalStages(_ epochs: [Epoch], population: [Epoch], shadowV16: Bool) -> [SleepStage] {
+        viterbi(baseEmissions(epochs, population: population, shadowV16: shadowV16))
     }
 
     private static func stageEpochs(
         _ epochs: [Epoch], population: [Epoch], onsetMinutes: Double?,
-        evidence: inout [Int: StageDecisionEvidence]?
+        evidence: inout [Int: StageDecisionEvidence]?, shadowV16: Bool
     ) -> [SleepStage] {
         guard !epochs.isEmpty else { return [] }
-        var emissions = baseEmissions(epochs, population: population)
+        var emissions = baseEmissions(epochs, population: population, shadowV16: shadowV16)
         let originalEmissions = evidence == nil ? nil : emissions
         if let onsetMinutes {
             for index in epochs.indices {
@@ -823,7 +877,7 @@ enum SleepStager {
         return out
     }
 
-    private static func baseEmissions(_ epochs: [Epoch], population: [Epoch]) -> [[SleepStage: Double]] {
+    private static func baseEmissions(_ epochs: [Epoch], population: [Epoch], shadowV16: Bool) -> [[SleepStage: Double]] {
         guard !epochs.isEmpty else { return [] }
         let localHRZ = localHRZScores(epochs)
         let zVar = zScorer(population.map { $0.hrVar })
@@ -838,7 +892,7 @@ enum SleepStager {
                 * max(0, percentileRank(flatSorted, epoch.hrFlat11) - deepGateThreshold)
             var awakeCardiac = 0.8 * zVar(epoch.hrVar) + 0.4 * lhr
             if motionQuiescent(epoch) {
-                awakeCardiac = min(0, awakeCardiac)
+                awakeCardiac = shadowV16 ? shadowQuietWake(zVar: zVar(epoch.hrVar), localHRZ: lhr) : min(0, awakeCardiac)
             }
             var emission: [SleepStage: Double] = [
                 .deep: -1.1 * zVar(epoch.hrVar) - 0.5 * zMove(epoch.moveFrac)
