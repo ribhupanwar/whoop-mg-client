@@ -12,7 +12,16 @@ final class HistoryDatabase {
         let message: String
         var errorDescription: String? { message }
     }
-    init(url: URL) throws {
+    /// A priority reader must never wait behind the archive writer's serial
+    /// queue or perform schema migrations. WAL exposes committed rows only.
+    init(url: URL, readOnly: Bool = false) throws {
+        if readOnly {
+            guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+                let error = failure(); sqlite3_close(db); db = nil; throw error
+            }
+            sqlite3_busy_timeout(db, 1000)
+            return
+        }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             let error = failure(); sqlite3_close(db); db = nil; throw error
