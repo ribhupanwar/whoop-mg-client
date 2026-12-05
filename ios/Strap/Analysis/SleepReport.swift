@@ -79,21 +79,19 @@ enum SleepReport {
                 reason: "needs at least \(Recovery.minBaselineDays) sleep nights of baseline"
             )
         }
-        var buckets: [StressBucket: [Double]] = [:]
-        var seenSeconds = Set<Int>()
-        for sample in samples.sorted(by: { $0.unix < $1.unix }) {
-            guard sample.wearing, !sample.rrIntervalsMS.isEmpty,
-                  !seenSeconds.contains(sample.unix) else { continue }
-            let cleanRR = sample.rrIntervalsMS.map(Double.init).filter { (300...2000).contains($0) }
-            guard !cleanRR.isEmpty else { continue }
+        // Preserve the record clock and invalid-beat boundaries. Flattening
+        // only valid RR values joins unrelated beats across missing seconds.
+        // Keep the existing 300...2000 ms stress range and 5-minute buckets;
+        // the shared historical HRV estimator also enforces its clean-beat floor.
+        var buckets: [StressBucket: [V18Sample]] = [:]
+        for sample in samples where sample.wearing {
             for (periodIndex, period) in periods.enumerated()
             where period.startUnix <= sample.unix && sample.unix <= period.endUnix {
                 let key = StressBucket(
                     period: periodIndex,
                     window: (sample.unix - period.startUnix) / stressWindowS
                 )
-                seenSeconds.insert(sample.unix)
-                buckets[key, default: []].append(contentsOf: cleanRR)
+                buckets[key, default: []].append(sample)
                 break
             }
         }
@@ -102,9 +100,9 @@ enum SleepReport {
         var medium = 0
         var low = 0
         var scored = 0
-        for rr in buckets.values {
+        for rows in buckets.values {
             let result = Recovery.stressIndex(
-                lnRMSSD: Hrv.fromRR(rr).lnRMSSD, baseline: baseline
+                lnRMSSD: Hrv.fromSamples(rows, rrRange: 300...2000).lnRMSSD, baseline: baseline
             )
             guard let index = result.index else { continue }
             scored += 1

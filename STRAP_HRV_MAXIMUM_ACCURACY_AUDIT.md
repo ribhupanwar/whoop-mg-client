@@ -1,6 +1,6 @@
 # STRAP HRV Maximum-Accuracy Audit
 
-Scope: ribhupanwar/whoop-mg-client, main at 08b718e and PR #498 (head at last check, d861cee). Branch: audit/hrv-maximum-accuracy. This audit adds tests and documentation only. It changes no production code, scoring, gate or threshold, does not bypass algorithm-freeze, and promotes no algorithm. No WHOOP reference measurement is available in the repository, so no accuracy figure is claimed for any STRAP HRV method.
+Scope: ribhupanwar/whoop-mg-client, main at 08b718e and PR #498 (head at last check, d861ceb). Branch: audit/hrv-maximum-accuracy. Original audit added tests and documentation only. A follow-up proposes a production sleep-stress call-site repair; see the addendum. No promotion or merge has occurred. No WHOOP reference measurement is available in the repository, so no accuracy figure is claimed for any STRAP HRV method.
 
 ## 0. Bottom line
 
@@ -42,7 +42,7 @@ Low sleeping heart rate (35 to 60 bpm). Arithmetic consequences of the rule in H
 
 | HR (bpm) | Mean RR (ms) | 20 percent tolerance (ms) | Nearest Kubios threshold |
 |---|---|---|---|
-| 40 | 1500 | 300 | looser than Very Low (450 is looser, so between Very Low and Low) |
+| 40 | 1500 | 300 | between Low (350 ms) and Medium (250 ms) |
 | 50 | 1200 | 240 | between Low (350) and Medium (250), close to Medium |
 | 60 | 1000 | 200 | between Medium (250) and Strong (150) |
 | 80 | 750 | 150 | Strong |
@@ -117,7 +117,7 @@ Findings:
 
 ## 6. Mathematical and pipeline defects with regression evidence
 
-- M-1 (SR-1), Medium, confirmed. Hrv.fromRR computes successive differences over the accepted list, so beats on either side of a dropped beat or a 10 s gap are paired. Python reference (Hrv.nnIntervals then successive differences over the flat list) gives 22.857 ms for the two-run fixture. The gap-aware reference (pairs inside runs only, as in Hrv.evaluateRuns) gives 20.0 ms. SleepReport.stressSplit (in the file SleepReport.swift, function stressSplit, expression Hrv.fromRR(rr).lnRMSSD) and StressEngineV2 (call site found by search, not read) are the affected callers. Proposed fix: route the stress path through a gap-aware helper, or pass run boundaries into fromRR. Regression test: HRVMaximumAccuracyAuditTests.testDefect_SR1_FromRRPairsAcrossGapsUnlikeFromSamples (strict expected failure).
+- M-1 (SR-1), Medium, confirmed. Hrv.fromRR computes successive differences over the accepted list, so beats on either side of a dropped beat or a 10 s gap are paired. Python reference (Hrv.nnIntervals then successive differences over the flat list) gives 22.857 ms for the two-run fixture. The gap-aware reference (pairs inside runs only, as in Hrv.evaluateRuns) gives 20.0 ms. SleepReport.stressSplit (in the file SleepReport.swift, function stressSplit, expression Hrv.fromRR(rr).lnRMSSD) and StressEngineV2 (call site found by search, not read) are the affected callers. Proposed fix: route the stress path through a gap-aware helper, or pass run boundaries into fromRR. Regression test: HRVMaximumAccuracyAuditTests.testSleepStressUsesGapAwareRMSSDInsteadOfFlatRR.
 - M-2, Low, confirmed by reading. Hrv.fromRR and Hrv.fromSamples use different artifact code paths. The fromRR path resets its reference after five consecutive rejections and never resets pairing. The fromSamples path resets pairing at every rejected beat. The two disagree on what counts as a pair.
 - M-3, Info. Hrv.medianOfWindowedRMSSD pairs only beats within zero or one second. This is a correct gap guard, but it is unused in production.
 
@@ -161,7 +161,7 @@ File: ios/StrapTests/HRVMaximumAccuracyAuditTests.swift.
 - testFromSamplesRMSSDRespectsGapAndMatchesPythonReference (passes): 20.0 ms over 50 beats, from the Python reference.
 - testCharacterization_FixedRelativeThresholdRemovesLargeGenuineRSA (passes): keeps 60, 48 and 36 of 60 beats at amplitudes 100, 200 and 350 ms.
 - testCharacterization_NativeStatusLayoutIsPinnedButUnverified (passes): pins the parser layout and the 0xFFFF sentinel, and states that the offsets are unverified.
-- testDefect_SR1_FromRRPairsAcrossGapsUnlikeFromSamples (strict expected failure): fails until fromRR is gap-aware.
+- testSleepStressUsesGapAwareRMSSDInsteadOfFlatRR: checks the actual sleep-stress call site; the timestamp-free fromRR API remains characterized, not changed.
 
 No CI result is claimed for this branch. The tests have not been compiled or run locally. Expected values were derived in Python, not from the Swift code.
 
@@ -172,3 +172,7 @@ No CI result is claimed for this branch. The tests have not been compiled or run
 - Not read: Home views, SQLite layer, ClockDrift.swift, StressEngineV2, WhoopDerivedStrain, Karvonen, SleepDetect. Findings depending on them are marked.
 - Line numbers are given only for BandLink.swift, which was grepped with line numbers. Other references are by function and expression.
 - OpenStrap, NOOP, NeuroKit2 source and WHOOP patents were not retrieved. Literature cited was retrieved in this session: Kubios threshold documentation (PMC7074236, PMC7544136), Bellenger et al. 2021 (PMC8160717), Lipponen and Tarvainen 2019 (citation only, via a reference list), and the 2025 Physiological Reports wearable validation (abstract only).
+
+## Follow-up: proposed sleep-stress call-site repair
+
+Retain timestamped V18Sample rows in the original five-minute sleep buckets and call Hrv.fromSamples(rows, rrRange: 300...2000). The previous flat-list call silently removed the time boundaries. The two-run regression checks the actual stress classification, not a timestamp-free API's inability to infer a gap. This reuses the shared artifact handling and its 20-clean-beat minimum, which can change coverage as well as the score. No real-night result is claimed. StressEngineV2 and nightly HRV selection are unchanged. PR #498 remains independent and carries the proposed raw RR invalid-slot provenance repair. Exact-head CI and retained-capture comparison are required before merge.

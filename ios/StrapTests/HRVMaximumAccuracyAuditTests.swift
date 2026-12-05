@@ -4,18 +4,11 @@ import XCTest
 
 /// HRV maximum-accuracy audit regression tests (see STRAP_HRV_MAXIMUM_ACCURACY_AUDIT.md).
 ///
-/// Expected values come from an independent Python port of Hrv.nnIntervals and Hrv.evaluateRuns,
-/// not from the Swift implementation under test. Confirmed defects are strict expected failures:
-/// they stay green while the defect exists and report an unexpected success once it is fixed.
-/// Characterization tests pin current behaviour so any change to it is deliberate.
+/// Expected values are independently calculated from the fixture intervals.
+/// Characterization tests pin current behaviour; the sleep-stress integration
+/// regression exercises the proposed production call-site repair.
 final class HRVMaximumAccuracyAuditTests: XCTestCase {
     private let start = 1_800_000_000
-
-    private func strictExpectedFailure(_ message: String, _ body: () -> Void) {
-        let options = XCTExpectedFailure.Options()
-        options.isStrict = true
-        XCTExpectFailure(message, options: options, failingBlock: body)
-    }
 
     private func makeSample(_ second: Int, rr: [Int]) -> V18Sample {
         V18Sample(
@@ -94,18 +87,23 @@ final class HRVMaximumAccuracyAuditTests: XCTestCase {
         XCTAssertNil(NativeECGStatus(inner: unavailable).variabilityRaw)
     }
 
-    // MARK: - Confirmed defect (strict expected failure)
+    // MARK: - Sleep stress gap regression
 
-    /// Defect SR-1. Hrv.fromRR flattens RR across the whole input and computes successive differences
-    /// over the accepted list, so the beat before a 10 s gap is paired with the beat after it. The Python
-    /// reference gives 22.857 ms for this flat list, versus 20.0 ms for the gap-aware path. SleepReport.stressSplit
-    /// feeds flattened RR into Hrv.fromRR, so the sleep stress split is affected. Remove this marker when the
-    /// stress path becomes gap-aware.
-    func testDefect_SR1_FromRRPairsAcrossGapsUnlikeFromSamples() {
+    func testSleepStressUsesGapAwareRMSSDInsteadOfFlatRR() throws {
         let fixture = twoRunFixture()
-        let flatRMSSD = Hrv.fromRR(fixture.flat).rmssdMS ?? -1
-        strictExpectedFailure("SR-1: fromRR pairs the beat before a gap with the beat after it") {
-            XCTAssertEqual(flatRMSSD, 20.0, accuracy: 0.01)
-        }
+        // A timestamp-free API cannot infer the gap. Characterize that result
+        // without expecting fromRR itself to reconstruct missing information.
+        let flat = try XCTUnwrap(Hrv.fromRR(fixture.flat).rmssdMS)
+        XCTAssertEqual(flat, sqrt((48.0 * 400.0 + 6400.0) / 49.0), accuracy: 1e-9)
+        let period = SleepPeriod(startUnix: start, endUnix: start + 59,
+            quietFraction: 1.0, meanHR: 60, wakeEvents: 0)
+        let baseline = Baseline(lnRMSSDMean: log(25.0), lnRMSSDSD: 0.15,
+            rhrMean: 60, rhrSD: 2, days: 7)
+        // The flat RMSSD yields low stress; the gap-aware 20 ms yields medium.
+        let split = SleepReport.stressSplit(samples: fixture.samples,
+            periods: [period], baseline: baseline)
+        XCTAssertEqual(split.windows, 1)
+        XCTAssertEqual(split.mediumPct, 100.0)
+        XCTAssertEqual(split.lowPct, 0.0)
     }
 }
