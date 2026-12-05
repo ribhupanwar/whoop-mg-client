@@ -330,15 +330,9 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
                 throw NSError(domain: "STRAP.WatchRunningRecorder", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "HealthKit did not return a saved workout"])
             }
-            // A saved workout is not proof its GPS route was saved: route completion
-            // is asynchronous and must not be represented as successful here.
-            if let routeBuilder {
-                routeBuilder.finishRoute(with: workout, metadata: nil) { _, error in
-                    if let error {
-                        NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
-                    }
-                }
-            }
+            // Route persistence is a separate asynchronous HealthKit operation.
+            // Publish its actual completion, never infer success from workout save.
+            let pendingRouteBuilder = routeBuilder
             workoutSession = nil
             workoutBuilder = nil
             routeBuilder = nil
@@ -346,8 +340,23 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             phase = .saved
             let distance = workout.totalDistance?.doubleValue(for: .meter()) ?? metrics.distanceMeters
             let duration = workout.duration
-            status = String(format: "Workout saved · route unverified · %.2f km · %d:%02d",
-                            distance / 1000, Int(duration) / 60, Int(duration) % 60)
+            let routeLabel = pendingRouteBuilder == nil ? "no GPS route" : "route pending"
+            status = String(format: "Workout saved · %@ · %.2f km · %d:%02d",
+                            routeLabel, distance / 1000, Int(duration) / 60, Int(duration) % 60)
+            if let pendingRouteBuilder {
+                pendingRouteBuilder.finishRoute(with: workout, metadata: nil) { [weak self] savedRoute, error in
+                    if let error {
+                        NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
+                    }
+                    DispatchQueue.main.async {
+                        guard let self, self.phase == .saved,
+                              self.status.contains("route pending") else { return }
+                        let outcome = error != nil ? "route save failed" :
+                            (savedRoute == nil ? "route not returned" : "route saved")
+                        self.status = self.status.replacingOccurrences(of: "route pending", with: outcome)
+                    }
+                }
+            }
         } catch {
             // The HealthKit session has already been ended. A failed save must
             // never transition back to live recording or resume GPS/HR sampling.
