@@ -13,21 +13,52 @@ final class HistoricalArchiveWriter {
     private var pendingLegacyLiveRR: [LiveSample]?
     private let hydrationLock = NSLock()
     private var hydrations = 0
+    private var fullHydrations = 0
+    private var incrementalHydrations = 0
 
-    init(url: URL) {
+    // Incremental window state. Touched only on `queue`.
+    private var window = IncrementalHistoryWindow()
+    private var windowDataVersion: Int64?
+    private var changedSinceHydration = Set<Int>()
+    private var changedOverflow = false
+    private var incrementalSinceFull = 0
+    private let changedSecondsLimit: Int
+    private let fullRefreshInterval: Int
+
+    init(url: URL, changedSecondsLimit: Int = 50_000, fullRefreshInterval: Int = 120) {
         legacyURL = url
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
+        self.changedSecondsLimit = max(1, changedSecondsLimit)
+        self.fullRefreshInterval = max(1, fullRefreshInterval)
     }
 
-    /// Times the analysis window was decoded from SQLite by this writer.
-    /// A counter only: it carries no health data and is safe to log.
+    /// Times the analysis window was produced by this writer, full or incremental.
+    /// Counters only: they carry no health data and are safe to log.
     var hydrationCount: Int {
         hydrationLock.lock(); defer { hydrationLock.unlock() }
         return hydrations
     }
+    /// Hydrations that decoded every row of the 72-hour window from SQLite.
+    var fullHydrationCount: Int {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return fullHydrations
+    }
+    /// Hydrations that re-read only the seconds changed since the last one.
+    var incrementalHydrationCount: Int {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return incrementalHydrations
+    }
 
-    private func noteHydration() {
-        hydrationLock.lock(); hydrations += 1; hydrationLock.unlock()
+    private func noteHydration(full: Bool) {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        hydrations += 1
+        if full { fullHydrations += 1 } else { incrementalHydrations += 1 }
+    }
+
+    /// Drops the writer's copy of the analysis window, e.g. on a memory
+    /// warning. The next hydrating merge performs one full read.
+    func releaseWindowCache() {
+        queue.async { self.invalidateWindow() }
     }
 
     func merge(_ incoming: [V18Sample], completion: @escaping (Result<[V18Sample], Error>) -> Void) {
@@ -41,8 +72,7 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 let progress = try self.commit(incoming, token: nil)
-                let samples = try self.open().recentSamples()
-                self.noteHydration()
+                let samples = try self.hydrateWindow()
                 return (samples: samples, progress: progress)
             }
             DispatchQueue.main.async { completion(result) }
@@ -126,6 +156,8 @@ final class HistoricalArchiveWriter {
         let opened = try HistoryDatabase(url: databaseURL)
         try opened.migrateLegacyJSON(at: legacyURL)
         database = opened
+        // A new connection has no data_version baseline for the cached window.
+        invalidateWindow()
         return opened
     }
 
@@ -137,6 +169,7 @@ final class HistoricalArchiveWriter {
         do {
             let progress = try open().commitReportingProgress(Array(pending.values), token: token)
             pending.removeAll(keepingCapacity: true)
+            noteChanged(progress.changedSeconds)
             return progress
         } catch {
             // Reopen after a storage failure: don't reuse a connection whose
@@ -145,5 +178,56 @@ final class HistoricalArchiveWriter {
             database = nil
             throw error
         }
+    }
+
+    // MARK: - Incremental window
+
+    private func invalidateWindow() {
+        window.invalidate()
+        windowDataVersion = nil
+        changedSinceHydration.removeAll()
+        changedOverflow = false
+        incrementalSinceFull = 0
+    }
+
+    /// Remember which seconds a committed transaction inserted or upgraded.
+    /// Bounded: past `changedSecondsLimit` the next hydration reads in full.
+    private func noteChanged(_ seconds: [Int]) {
+        guard window.isHydrated, !changedOverflow else { return }
+        changedSinceHydration.formUnion(seconds)
+        if changedSinceHydration.count > changedSecondsLimit {
+            changedSinceHydration.removeAll()
+            changedOverflow = true
+        }
+    }
+
+    /// Same rows, same order as `HistoryDatabase.recentSamples()`, but after
+    /// the first read only the changed seconds are decoded. Any doubt falls
+    /// back to the full read.
+    private func hydrateWindow() throws -> [V18Sample] {
+        let opened = try open()
+        if window.isHydrated, !changedOverflow,
+           incrementalSinceFull < fullRefreshInterval,
+           let knownVersion = windowDataVersion {
+            let delta = try opened.windowDelta(changedSeconds: Array(changedSinceHydration),
+                                               windowSeconds: window.windowSeconds)
+            // A different data_version means another connection wrote rows
+            // this writer never saw.
+            if delta.dataVersion == knownVersion, let newest = delta.newest,
+               window.apply(newest: newest, rows: delta.rows) {
+                changedSinceHydration.removeAll(keepingCapacity: true)
+                incrementalSinceFull += 1
+                noteHydration(full: false)
+                return window.samples
+            }
+        }
+        let snapshot = try opened.windowSnapshot(windowSeconds: window.windowSeconds)
+        window.reset(with: snapshot.samples)
+        windowDataVersion = snapshot.dataVersion
+        changedSinceHydration.removeAll(keepingCapacity: true)
+        changedOverflow = false
+        incrementalSinceFull = 0
+        noteHydration(full: true)
+        return snapshot.samples
     }
 }
