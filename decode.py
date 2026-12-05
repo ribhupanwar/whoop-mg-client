@@ -27,26 +27,12 @@ from whoop.steps import step_total
 
 def load_console(path: Path) -> list:
     """Reassemble the firmware log in arrival order, never sorted by seq."""
-    from tools.capture_reader import read_capture
-    from whoop.framing import FrameReassembler
+    from tools.capture_reader import iter_inner_frames
     stream = ConsoleStream()
-    reassembler = FrameReassembler()
     lines = []
-    for obj in read_capture(path):
-        hexdata = None
-        if isinstance(obj.get("chunk"), str):
-            hexdata = obj["chunk"]
-        elif isinstance(obj.get("frame"), str):
-            hexdata = obj["frame"]
-        elif isinstance(obj.get("frame"), dict):
-            inner = obj["frame"].get("inner")
-            if inner:
-                hexdata = inner
-        if not hexdata:
-            continue
-        for inner in reassembler.feed(bytes.fromhex(hexdata)):
-            if inner and inner[0] == 0x32:
-                lines.extend(stream.feed(inner))
+    for inner in iter_inner_frames(path):
+        if inner and inner[0] == 0x32:
+            lines.extend(stream.feed(inner))
     lines.extend(stream.flush())
     return lines
 
@@ -93,31 +79,17 @@ def report_console(lines: list) -> None:
 
 
 def load_samples(path: Path) -> list:
-    from tools.capture_reader import read_capture
-    from whoop.framing import FrameReassembler
+    from tools.capture_reader import iter_inner_frames
     samples = []
     undecoded = Counter()
-    reassembler = FrameReassembler()
-    for obj in read_capture(path):
-        hexdata = None
-        if isinstance(obj.get("chunk"), str):
-            hexdata = obj["chunk"]
-        elif isinstance(obj.get("frame"), str):
-            hexdata = obj["frame"]
-        elif isinstance(obj.get("frame"), dict):
-            inner = obj["frame"].get("inner")
-            if inner:
-                hexdata = inner
-        if not hexdata:
+    for inner in iter_inner_frames(path):
+        if not inner or inner[0] != 0x2F:
             continue
-        for inner in reassembler.feed(bytes.fromhex(hexdata)):
-            if not inner or inner[0] != 0x2F:
-                continue
-            sample = decode_record(inner)
-            if sample is None:
-                undecoded[inner[1] if len(inner) > 1 else -1] += 1
-                continue
-            samples.append(sample)
+        sample = decode_record(inner)
+        if sample is None:
+            undecoded[inner[1] if len(inner) > 1 else -1] += 1
+            continue
+        samples.append(sample)
     samples.sort(key=lambda s: (s.unix, s.header.record_index))
     if undecoded:
         print(f"  historical versions outside the 1 Hz stream: {dict(undecoded)}")
@@ -126,28 +98,14 @@ def load_samples(path: Path) -> list:
 
 def load_waveforms(path: Path) -> list[V26Waveform]:
     """v26 optical waveforms, kept separate from the 1 Hz sample stream."""
-    from tools.capture_reader import read_capture
-    from whoop.framing import FrameReassembler
+    from tools.capture_reader import iter_inner_frames
     waves = []
-    reassembler = FrameReassembler()
-    for obj in read_capture(path):
-        hexdata = None
-        if isinstance(obj.get("chunk"), str):
-            hexdata = obj["chunk"]
-        elif isinstance(obj.get("frame"), str):
-            hexdata = obj["frame"]
-        elif isinstance(obj.get("frame"), dict):
-            inner = obj["frame"].get("inner")
-            if inner:
-                hexdata = inner
-        if not hexdata:
+    for inner in iter_inner_frames(path):
+        if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 26:
             continue
-        for inner in reassembler.feed(bytes.fromhex(hexdata)):
-            if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 26:
-                continue
-            wave = decode_v26(inner)
-            if wave is not None:
-                waves.append(wave)
+        wave = decode_v26(inner)
+        if wave is not None:
+            waves.append(wave)
     return waves
 
 
@@ -185,28 +143,14 @@ def report_waveforms(waves: list[V26Waveform], samples: list) -> None:
 
 def load_imu(path: Path) -> list[IMUBuffer]:
     """v21 IMU buffers, kept separate from the 1 Hz sample stream."""
-    from tools.capture_reader import read_capture
-    from whoop.framing import FrameReassembler
+    from tools.capture_reader import iter_inner_frames
     buffers = []
-    reassembler = FrameReassembler()
-    for obj in read_capture(path):
-        hexdata = None
-        if isinstance(obj.get("chunk"), str):
-            hexdata = obj["chunk"]
-        elif isinstance(obj.get("frame"), str):
-            hexdata = obj["frame"]
-        elif isinstance(obj.get("frame"), dict):
-            inner = obj["frame"].get("inner")
-            if inner:
-                hexdata = inner
-        if not hexdata:
+    for inner in iter_inner_frames(path):
+        if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 21:
             continue
-        for inner in reassembler.feed(bytes.fromhex(hexdata)):
-            if not inner or inner[0] != 0x2F or len(inner) < 2 or inner[1] != 21:
-                continue
-            buf = decode_v21(inner)
-            if buf is not None:
-                buffers.append(buf)
+        buf = decode_v21(inner)
+        if buf is not None:
+            buffers.append(buf)
     return buffers
 
 
