@@ -106,6 +106,18 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: legacy), original, "Keep the old file for recovery")
     }
 
+    func testPriorityReadOnlyConnectionSeesCommittedRowsDuringWriterLifetime() throws {
+        let writer = try HistoryDatabase(url: url)
+        let rows = [historySample(1000), historySample(1001), historySample(1002)]
+        try writer.commit(Array(rows.prefix(2)))
+        let priorityReader = try HistoryDatabase(url: url, readOnly: true)
+        XCTAssertEqual(try priorityReader.samples(from: 1001, through: 1002), [rows[1]])
+        XCTAssertThrowsError(try priorityReader.commit([rows[2]]))
+        try writer.commit([rows[2]])
+        XCTAssertEqual(try priorityReader.samples(from: 1001, through: 1002), Array(rows.suffix(2)))
+        XCTAssertEqual(try writer.samples(from: 1000, through: 1002), rows)
+    }
+
     func testRawHistorySurvivesBeyondBoundedAnalysisWindow() throws {
         let database = try HistoryDatabase(url: url)
         let rows = [historySample(1000), historySample(1000 + 10 * 86400)]
