@@ -867,9 +867,12 @@ final class BandLink: NSObject, ObservableObject {
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
-        if !historyForegroundActive {
+        // During an active historical drain, checkpoints only persist rows.
+        // A full 72-hour JSON hydration is unnecessary until the drain ends.
+        if HistoryArchiveMergePolicy.route(foregroundActive: historyForegroundActive,
+                                           drainActive: drainStartedAt != nil) == .persistOnly {
             // Commit decoded records without hydrating the 72-hour analysis
-            // window while iOS has a background CPU budget.
+            // window while backgrounded or while a drain is running.
             historyNeedsHydration = true
             archiveWriter.persistRecordsReportingProgress(incoming) { [weak self] result in
                 guard let self else { return }
@@ -895,6 +898,9 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
+        // The serial archive queue reads all previously committed rows.
+        // A later persist-only merge will mark hydration pending again.
+        historyNeedsHydration = false
         archiveWriter.mergeReportingProgress(incoming) { [weak self] result in
             guard let self else { return }
             self.pendingArchiveWrites -= 1
@@ -920,6 +926,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
                 completion()
             case .failure(let error):
+                self.historyNeedsHydration = true
                 self.hasUnsavedArchiveRecords = true
                 self.lastMessage = "History archive save failed: \(error.localizedDescription)"
                 self.historySyncError = "History save failed: \(error.localizedDescription). Saved raw data will be retried."
