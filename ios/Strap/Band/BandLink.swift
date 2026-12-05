@@ -352,6 +352,7 @@ final class BandLink: NSObject, ObservableObject {
     private var morningPassPending = false
     private var pendingMorningReason: String?
     private var lastMorningPassAt = Date.distantPast
+    private var lastMorningEvaluatedTailUnix: Int?
     private let morningMetricsQueue = DispatchQueue(label: "strap.morning.metrics", qos: .userInitiated)
     @Published private(set) var isAnalyzingHistory = false
     @Published private(set) var isSavingHistory = false
@@ -1801,6 +1802,7 @@ final class BandLink: NSObject, ObservableObject {
         let request = immediateSleepRequest
         let revision = sleepCorrectionRevision
         let wakeRevision = manualWakeRevision
+        let evaluatedTailUnix = force ? nil : lastMorningEvaluatedTailUnix
         let databaseURL = archiveWriter.databaseURL
         let currentSession = cachedToday ? cached : nil
         let previousSummary = summary
@@ -1839,9 +1841,17 @@ final class BandLink: NSObject, ObservableObject {
                 let rows = try db.samples(from: lower, through: upper)
                 let fetchMS = Int(Date().timeIntervalSince(began) * 1000)
                 guard !rows.isEmpty else { return }
+                let rowTailUnix = rows.last?.unix
+                if let evaluatedTailUnix, let rowTailUnix, rowTailUnix <= evaluatedTailUnix,
+                   let currentSession, currentSession.isComplete, previousSummary?.latestSleepPublicationPending == false {
+                    return
+                }
                 let detected: SleepSession?
                 if let currentSession,
-                   !SleepReliabilityV5.shouldReDetectMorningSession(cached: currentSession, rows: rows, nowUnix: nowUnix) {
+                   !SleepReliabilityV5.shouldReDetectMorningSession(
+                        cached: currentSession, rows: rows, nowUnix: nowUnix,
+                        lastEvaluatedTailUnix: evaluatedTailUnix
+                   ) {
                     detected = currentSession
                 } else {
                     let periods = SleepDetect.detect(rows, calendar: calendar)
@@ -1880,6 +1890,7 @@ final class BandLink: NSObject, ObservableObject {
                               self.sleepCorrectionRevision == revision, self.manualWakeRevision == wakeRevision,
                               self.latestSleepSession?.lifecycleID == cached?.lifecycleID,
                               self.historyForegroundActive else { return }
+                        self.lastMorningEvaluatedTailUnix = rowTailUnix
                         var fresh = self.summary ?? .empty
                         fresh.sleepSessions = completedSessions
                         fresh.sleepStaging = session.staging
@@ -1944,7 +1955,9 @@ final class BandLink: NSObject, ObservableObject {
                 // Do not substitute an unrelated night's sleep-stress report.
                 let report = SleepReport.analyze(samples: nightRows, session: session, needHours: need.totalHours,
                     nights: nights, sleepBaseline: baseline, sleepNeedBreakdown: need, allowNearCompleteEstimate: true)
-                nightlyDay?.sleepPerformancePct = report?.performancePct
+                // Never feed an estimated near-complete sleep score into
+                // production DayMetrics or Recovery.
+                nightlyDay?.sleepPerformancePct = session.isComplete ? report?.performancePct : nil
                 let completedDay = nightlyDay
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.immediateSleepRequest == request,
@@ -1952,6 +1965,7 @@ final class BandLink: NSObject, ObservableObject {
                           (cached == nil || self.latestSleepSession?.lifecycleID == cached?.lifecycleID ||
                               self.latestSleepSession?.matchesSameLogicalNight(expectedSessionID: cached?.lifecycleID) == true),
                           self.historyForegroundActive else { return }
+                    self.lastMorningEvaluatedTailUnix = rowTailUnix
                     var fresh = self.summary ?? .empty
                     // Publish only the bounded night, never replace a newer
                     // session or the complete archive's unrelated metrics.
@@ -1968,6 +1982,7 @@ final class BandLink: NSObject, ObservableObject {
                     if self.summary != fresh { self.summary = fresh }
                     if let report, report.hours >= 0, (session.asleepHours != nil) {
                         self.lastSleepAnalysis = report
+                        self.estimatedSleepPerformance = nil
                     } else if self.lastSleepAnalysis == nil, let score = report?.performancePct, score.isFinite {
                         self.estimatedSleepPerformance = score
                     }

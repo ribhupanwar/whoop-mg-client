@@ -193,8 +193,19 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
 
         let session = SleepSession.make(samples: rows, period: period)
         XCTAssertFalse(session.isComplete)
+        XCTAssertTrue(session.staging.stageable)
+        XCTAssertGreaterThanOrEqual(session.staging.hrCoverage, 0.80)
         XCTAssertNil(session.asleepHours)
         XCTAssertNil(SleepReport.analyze(samples: rows, session: session, needHours: 8, nights: [], sleepBaseline: nil))
+
+        // Sparse 300s wear out of a multi-hour night must NEVER masquerade as full-night recovery.
+        XCTAssertFalse(
+            SleepReliabilityV5.canPublishBoundedDayMetrics(
+                session: session,
+                sameDaySessionCount: 1,
+                validNightWornSeconds: 300
+            )
+        )
 
         XCTAssertTrue(
             SleepReliabilityV5.canPublishBoundedDayMetrics(
@@ -202,8 +213,16 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
                 sameDaySessionCount: 1,
                 validNightWornSeconds: 6300
             ),
-            "Validated morning HRV/RHR/respiration should publish on bounded lane even with partial epoch gaps"
+            "Validated morning HRV/RHR/respiration should publish on bounded lane when >=80% covered & >=30m worn"
         )
+
+        // Ensure DayMetrics without reliable sleep duration keeps reliableSleepHours == nil.
+        let unverifiedDay = DayMetrics(
+            dateKey: "2026-11-20", state: "sleep", restingHR: 58, lnRMSSD: log(42.0),
+            hrvWindowSeconds: 300, sleepHours: 0, sleepStartUnix: period.startUnix,
+            sleepEndUnix: period.endUnix, strain: nil, steps: nil, sleepDurationReliable: false
+        )
+        XCTAssertNil(unverifiedDay.reliableSleepHours)
     }
 
     // 7. Late-arriving historical records trigger re-detection rather than locking onto stale truncated prefix
@@ -215,7 +234,7 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
         let cachedCompletePrefix = SleepSession.make(samples: prefixRows, period: truncatedPeriod)
         XCTAssertTrue(cachedCompletePrefix.isComplete)
 
-        // Late historical packet arrives at truncatedEnd + 1800
+        // Late historical packet arrives inside the 75m morning resumption horizon
         let extendedRows = prefixRows + (0..<1800).map { sample(truncatedEnd + $0, hr: 57, rr: [1050], accel: 0.005, state: 2) }
         XCTAssertTrue(
             SleepReliabilityV5.shouldReDetectMorningSession(
@@ -223,7 +242,25 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
                 rows: extendedRows,
                 nowUnix: truncatedEnd + 2000
             ),
-            "Complete cached prefix must still re-detect when late SQLite rows extend past its end"
+            "Complete cached prefix must re-detect when late SQLite rows land inside resumption horizon"
+        )
+        XCTAssertFalse(
+            SleepReliabilityV5.shouldReDetectMorningSession(
+                cached: cachedCompletePrefix,
+                rows: extendedRows,
+                nowUnix: truncatedEnd + 2000,
+                lastEvaluatedTailUnix: extendedRows.last?.unix
+            ),
+            "Unchanged SQLite tail must skip redundant re-detection on 5s urgent passes"
+        )
+        let afternoonRows = extendedRows + [sample(truncatedEnd + 4 * 3600, hr: 85, rr: [700], accel: 0.25, state: 0)]
+        XCTAssertFalse(
+            SleepReliabilityV5.shouldReDetectMorningSession(
+                cached: cachedCompletePrefix,
+                rows: afternoonRows,
+                nowUnix: truncatedEnd + 4 * 3600
+            ),
+            "Daytime records hours past wake must not trigger repeated full sleep re-detection"
         )
 
         // Verified manual edit remains pinned even when later rows arrive.

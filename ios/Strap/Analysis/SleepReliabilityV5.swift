@@ -83,24 +83,40 @@ enum SleepReliabilityV5 {
     }
 
     /// Prevents `scheduleMorningMetrics` from locking onto an earlier truncated
-    /// session once newer durable rows arrive in SQLite past its wake bound.
+    /// session once newer durable rows arrive inside the morning resumption
+    /// horizon, while avoiding repeated full re-detection hours later or on
+    /// unchanged SQLite tails.
     static func shouldReDetectMorningSession(
         cached: SleepSession?,
         rows: [V18Sample],
-        nowUnix: Int
+        nowUnix: Int,
+        lastEvaluatedTailUnix: Int? = nil
     ) -> Bool {
         guard let cached else { return true }
-        if !cached.isComplete { return true }
         guard !cached.isEdited else { return false }
         guard let lastRowUnix = rows.last?.unix else { return false }
-        // Re-detect whenever durable history now extends past the cached wake bound
-        // or sits inside the open morning tail.
-        return lastRowUnix >= cached.endUnix || (nowUnix >= cached.endUnix && cached.endUnix - cached.startUnix < SleepDetect.minSleepS)
+        // If nothing newer has landed in SQLite since the last evaluation and
+        // staging is already complete (or already attempted on this tail), skip.
+        if let lastEvaluatedTailUnix, lastRowUnix <= lastEvaluatedTailUnix {
+            return false
+        }
+        if !cached.isComplete {
+            return true
+        }
+        // Only re-detect a complete session while new durable samples land near
+        // its wake boundary (up to the 70-minute nocturnal resumption horizon)
+        // or when the cached window was shorter than minimum sleep.
+        let resumptionHorizonUnix = cached.endUnix + 75 * 60
+        if lastRowUnix >= cached.endUnix && lastRowUnix <= resumptionHorizonUnix {
+            return true
+        }
+        return nowUnix >= cached.endUnix && (cached.endUnix - cached.startUnix) < SleepDetect.minSleepS
     }
 
     /// Morning HRV, RHR, skin temperature, SpO2, and respiration are sensor
-    /// readings over valid worn minutes; small unclassified tail/epoch gaps
-    /// must not withhold them from `immediateRecoveryDay`.
+    /// readings over valid worn minutes; minor staging/epoch dropouts should not
+    /// withhold them from `immediateRecoveryDay`, whereas sparse fragments
+    /// (< 80% HR coverage or < 30 min worn) must NEVER masquerade as full-night recovery.
     static func canPublishBoundedDayMetrics(
         session: SleepSession,
         sameDaySessionCount: Int,
@@ -108,7 +124,9 @@ enum SleepReliabilityV5 {
     ) -> Bool {
         guard sameDaySessionCount == 1 else { return false }
         if session.isComplete || session.nearCompleteAsleepHours != nil { return true }
-        return validNightWornSeconds >= 300
+        return session.staging.stageable
+            && session.staging.hrCoverage >= 0.80
+            && validNightWornSeconds >= 1800
     }
 
     /// Preserves high-priority user-initiated morning pass reasons across coalescing.
