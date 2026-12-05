@@ -128,7 +128,6 @@ final class AppStore: ObservableObject {
                 }
                 return HealthMonitor.make(days: days, session: session)
             }
-            .removeDuplicates()
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
                 DispatchQueue.main.async {
@@ -333,7 +332,9 @@ final class AppStore: ObservableObject {
         let isOngoing = !fresh.latestSleepOnsetPending && boundariesPending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.band.latestSleepSession?.lifecycleID == sessionID else { return }
+            guard let self, self.band.latestSleepSession?.lifecycleID == sessionID,
+                  self.band.summary?.latestSleepWakePending == fresh.latestSleepWakePending,
+                  self.band.summary?.latestSleepOnsetPending == fresh.latestSleepOnsetPending else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
