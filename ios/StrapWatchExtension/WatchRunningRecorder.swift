@@ -245,6 +245,12 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     
     func resume() {
         guard phase == .paused else { return }
+        // Crash-state metadata alone does not restore an active HealthKit session.
+        // Never report a live workout or accumulate GPS data without its session.
+        guard !hardwareEnabled || workoutSession != nil else {
+            status = "Recovery only · HealthKit session unavailable"
+            return
+        }
         phase = .recording
         breakEnergyInterval()
         activeSince = Date()
@@ -564,10 +570,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         accumulated = state.accumulated
         
         if phase == .recording || phase == .paused {
-            status = "Restored from crash"
-            if phase == .recording {
-                locationManager.startUpdatingLocation()
-            }
+            // A process restart restores stored metrics, not HKWorkoutSession.
+            // Keep the run non-recording until a real HealthKit recovery exists.
+            phase = .paused
+            activeSince = nil
+            status = "Recovered data · HealthKit session unavailable"
         }
     }
     
