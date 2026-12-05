@@ -1331,7 +1331,8 @@ final class BandLink: NSObject, ObservableObject {
                         .compactMap { key in trace[key].map { "\(key)=\($0)" } }
                         .joined(separator: " ")
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
-                }, reuseStressCalibration: true
+                }, reuseStressCalibration: true,
+                previousSleepSessions: sessionsSnapshot, sleepCalendar: calendar
             )
             guard !cancellation.isCancelled else { return }
             rebuilt.sleepSessions = SleepSession.retainingUncovered(
@@ -1864,7 +1865,8 @@ final class BandLink: NSObject, ObservableObject {
                     detected = currentSession
                 } else {
                     let periods = SleepDetect.detect(rows, calendar: calendar)
-                    let candidates = SleepSession.makeAll(samples: rows, periods: periods, overrides: corrections)
+                    let candidates = SleepSession.makeAll(samples: rows, periods: periods, overrides: corrections,
+                        previous: previousSummary?.sleepSessions ?? [], calendar: calendar)
                         .filter {
                             $0.classification == .overnight &&
                             JournalStore.dayKey(

@@ -406,4 +406,23 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
         XCTAssertFalse(SleepReliabilityV5.canPublishMorningWindow(session(25)))
     }
 
+
+    func testRestagingPreservesKnownZoneAndLegacyUnknown() throws {
+        let start = try midnightUnix(year: 2026, month: 11, day: 20, timeZoneID: "Asia/Kolkata") - 30 * 60
+        let period = SleepPeriod(startUnix: start, endUnix: start + 7 * 3600 - 1,
+            quietFraction: 1, meanHR: 58, wakeEvents: 0)
+        let old = SleepSession.make(samples: [], period: period, timezoneIdentifier: "Asia/Kolkata")
+        var travel = Calendar(identifier: .gregorian)
+        travel.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let refreshed = try XCTUnwrap(SleepSession.makeAll(samples: [], periods: [period],
+            overrides: [:], previous: [old], calendar: travel).first)
+        XCTAssertEqual(refreshed.timezoneIdentifier, old.timezoneIdentifier)
+        XCTAssertEqual(refreshed.classification, .overnight)
+        var legacy = old
+        legacy.timezoneIdentifier = nil
+        let unknown = try XCTUnwrap(SleepSession.makeAll(samples: [], periods: [period],
+            overrides: [:], previous: [legacy], calendar: travel).first)
+        XCTAssertNil(unknown.timezoneIdentifier)
+    }
+
 }
