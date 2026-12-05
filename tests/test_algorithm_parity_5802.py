@@ -58,21 +58,11 @@ class TestWHOOP5802AlgorithmParity(unittest.TestCase):
         self.assertFalse(is_sws)
         self.assertIsNotNone(res.rmssd_ms)
 
-    def test_sleep_window_ceiling_twelve_hours(self):
-        """WHOOP 5.80.2 SleepWindow.swift TWELVE_HOUR limit rejects runs > 12 hours."""
-        self.assertEqual(MAX_SLEEP_WINDOW_S, 12 * 3600)
+    def test_legacy_sleep_window_constant_is_not_a_detector_ceiling(self):
+        """The reverse-engineered constant is not a physiological limit."""
         self.assertEqual(MAX_SLEEP_WINDOW_S, 43200)
-
-        base_unix = 1700000000
-        # Create active samples to establish active median
-        active_samples = [make_sample(base_unix + t, hr=85, accel_g=0.25) for t in range(300)]
-        # Create 13-hour continuous quiet run (> 12 hours)
-        excessive_run = [make_sample(base_unix + 300 + t, hr=55, accel_g=0.01) for t in range(13 * 3600)]
-
-        periods = detect_sleep(active_samples + excessive_run)
-        # Should not include a 13-hour period
-        for p in periods:
-            self.assertLessEqual(p.duration_s, MAX_SLEEP_WINDOW_S)
+        from whoop.health import MAX_VERIFIED_SLEEP_S
+        self.assertEqual(MAX_VERIFIED_SLEEP_S, 24 * 3600)
 
     def test_activity_duplicate_suppression(self):
         """Auto-detected activities overlapping >= 50% are suppressed."""
