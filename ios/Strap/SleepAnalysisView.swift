@@ -387,7 +387,6 @@ struct SleepAnalysisView: View {
     private var reconciledEfficiencyPct: Double? { session?.efficiencyPct }
 
     private var editablePeriod: SleepPeriod? {
-        guard !store.band.isAnalyzingHistory else { return nil }
         // A corrected session may replace several detector fragments; edit its source, not the last fragment.
         if let session {
             return periods.first { $0.startUnix == session.sourceStartUnix } ?? session.sourcePeriod

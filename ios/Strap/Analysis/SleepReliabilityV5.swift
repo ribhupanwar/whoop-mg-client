@@ -1,0 +1,151 @@
+import Foundation
+
+/// Sleep Intelligence V5 state-machine mapping and morning latency policy.
+/// Coordinates lifecycle phases, bounded morning refreshes, provisional UI
+/// visibility, and manual End Sleep validation without modifying protected
+/// biomedical algorithms (`SleepDetect`, `SleepStager`, `Hrv`, `Recovery`,
+/// `Respiration`, `WhoopDerivedStrain`, or `SleepPerformanceSPC2`).
+enum SleepReliabilityV5 {
+
+    /// P1 unified sleep state machine across capture, confirmation, and scoring.
+    enum ObservationStage: String, Codable, Equatable {
+        case observing = "OBSERVING"
+        case candidate = "CANDIDATE"
+        case confirmed = "CONFIRMED"
+        case processing = "PROCESSING"
+        case finalized = "FINALIZED"
+    }
+
+    enum ManualEndVerdict: Equatable {
+        case accepted(sessionID: String)
+        case alreadyEdited
+        case noActiveSession
+        case sessionChanged(currentID: String)
+
+        var userFeedback: String? {
+            switch self {
+            case .accepted:
+                return nil
+            case .alreadyEdited:
+                return "Sleep end already saved as a manual edit. Use Sleep Analysis to adjust or reset times."
+            case .noActiveSession:
+                return "No active sleep session yet. Sync band history and retry End Sleep."
+            case .sessionChanged:
+                return "Sleep window updated while confirming. Review the updated sleep card and tap End Sleep again."
+            }
+        }
+    }
+
+    /// Maps STRAP's lifecycle snapshot + boundary confirmation flags onto the
+    /// canonical V5 five-stage sleep state machine.
+    static func observationStage(
+        phase: SleepLifecyclePhase,
+        session: SleepSession?,
+        wakePending: Bool,
+        onsetPending: Bool,
+        isAnalyzing: Bool
+    ) -> ObservationStage {
+        guard session != nil else { return .observing }
+        switch phase {
+        case .idle:
+            if wakePending || onsetPending { return .candidate }
+            return isAnalyzing ? .processing : .confirmed
+        case .detected, .provisionalWake:
+            return (wakePending || onsetPending) ? .candidate : .confirmed
+        case .processing:
+            return wakePending ? .candidate : .processing
+        case .journalPending, .completed:
+            return wakePending ? .candidate : .finalized
+        }
+    }
+
+    /// Urgent morning triggers (`durable_chunk`, `checkpoint_persisted`) may
+    /// bypass the normal 15-second cooldown after 5 seconds whenever today's
+    /// sleep duration, score, or morning recovery is still missing or pending.
+    static func shouldRunBoundedMorningPass(
+        reason: String,
+        force: Bool,
+        now: Date,
+        lastPassAt: Date,
+        cachedToday: Bool,
+        publicationPending: Bool,
+        hasSleepAnalysis: Bool,
+        hasRecoveryNight: Bool
+    ) -> Bool {
+        if force { return true }
+        if cachedToday && !publicationPending && hasSleepAnalysis && hasRecoveryNight {
+            return false
+        }
+        let elapsed = now.timeIntervalSince(lastPassAt)
+        let needsUrgentMorningPublish = !cachedToday || publicationPending || !hasSleepAnalysis || !hasRecoveryNight
+        let minCooldown: TimeInterval = (needsUrgentMorningPublish && (reason == "durable_chunk" || reason == "checkpoint_persisted")) ? 5 : 15
+        return elapsed >= minCooldown
+    }
+
+    /// Prevents `scheduleMorningMetrics` from locking onto an earlier truncated
+    /// session once newer durable rows arrive in SQLite past its wake bound.
+    static func shouldReDetectMorningSession(
+        cached: SleepSession?,
+        rows: [V18Sample],
+        nowUnix: Int
+    ) -> Bool {
+        guard let cached else { return true }
+        if !cached.isComplete { return true }
+        guard !cached.isEdited else { return false }
+        guard let lastRowUnix = rows.last?.unix else { return false }
+        // Re-detect whenever durable history now extends past the cached wake bound
+        // or sits inside the open morning tail.
+        return lastRowUnix >= cached.endUnix || (nowUnix >= cached.endUnix && cached.endUnix - cached.startUnix < SleepDetect.minSleepS)
+    }
+
+    /// Morning HRV, RHR, skin temperature, SpO2, and respiration are sensor
+    /// readings over valid worn minutes; small unclassified tail/epoch gaps
+    /// must not withhold them from `immediateRecoveryDay`.
+    static func canPublishBoundedDayMetrics(
+        session: SleepSession,
+        sameDaySessionCount: Int,
+        validNightWornSeconds: Int
+    ) -> Bool {
+        guard sameDaySessionCount == 1 else { return false }
+        if session.isComplete || session.nearCompleteAsleepHours != nil { return true }
+        return validNightWornSeconds >= 300
+    }
+
+    /// Preserves high-priority user-initiated morning pass reasons across coalescing.
+    static func prioritizedMorningReason(existing: String?, incoming: String) -> String {
+        func priority(_ reason: String) -> Int {
+            switch reason {
+            case "manual_end": return 4
+            case "manual_correction": return 3
+            case "drain_complete", "foreground": return 2
+            default: return 1
+            }
+        }
+        guard let existing else { return incoming }
+        return priority(incoming) >= priority(existing) ? incoming : existing
+    }
+
+    /// Validates an End Sleep tap against the latest canonical session without
+    /// silently swallowing genuine state changes.
+    static func validateManualEnd(
+        expectedSessionID: String?,
+        latestSession: SleepSession?
+    ) -> ManualEndVerdict {
+        guard let session = latestSession else { return .noActiveSession }
+        guard !session.isEdited else { return .alreadyEdited }
+        if let expectedSessionID, !session.matchesSameLogicalNight(expectedSessionID: expectedSessionID) {
+            return .sessionChanged(currentID: session.lifecycleID)
+        }
+        return .accepted(sessionID: session.lifecycleID)
+    }
+
+    /// Resolves calendar grouping using the session's recorded timezone first so
+    /// travel or midnight crossings stay consistent with `SleepSession.classification`.
+    static func wakeDayCalendar(for session: SleepSession, fallback: Calendar = .current) -> Calendar {
+        var calendar = fallback
+        if let identifier = session.timezoneIdentifier, let zone = TimeZone(identifier: identifier) {
+            calendar.timeZone = zone
+        }
+        return calendar
+    }
+}
