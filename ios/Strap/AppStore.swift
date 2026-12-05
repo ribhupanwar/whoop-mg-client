@@ -325,7 +325,7 @@ final class AppStore: ObservableObject {
                 session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: boundariesPending
             )
             self.sleepLifecycle.completeWhenSuperseded(by: session.startUnix)
-            if boundariesPending, !fresh.latestSleepOnsetPending {
+            if fresh.latestSleepWakePending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
                 if isOngoing {
                     // Ongoing sleep stays in .detected (CONFIRMED_SLEEP); do not
@@ -358,9 +358,16 @@ final class AppStore: ObservableObject {
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
         guard let summary = band.summary, let session = summary.latestSleepSession,
-              !session.isEdited, session.lifecycleID == expectedSessionID else { return }
+              !session.isEdited, session.matchesSameLogicalNight(expectedSessionID: expectedSessionID) else {
+            BLEDiagnosticLog.shared.log("sleepEnd rejected: session no longer matches displayed night")
+            return
+        }
 
-        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) {
+        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
+            _ = sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: session.lifecycleID)
+            sleepLifecycle.end(sessionID: session.lifecycleID, at: session.endUnix)
             sleepLifecyclePersistence.save(sleepLifecycle)
         }
         // An explicit confirmation belongs to the currently displayed session,
