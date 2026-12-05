@@ -321,24 +321,33 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         do {
             workoutSession?.end()
             try await workoutBuilder?.endCollection(at: Date())
-            let workout = try await workoutBuilder?.finishWorkout()
-            // HealthKit route locations are saved through the route builder,
-            // never through HKLiveWorkoutBuilder (which has no route API).
-            if let workout {
-                routeBuilder?.finishRoute(with: workout, metadata: nil) { _, error in
+            guard let builder = workoutBuilder else {
+                throw NSError(domain: "STRAP.WatchRunningRecorder", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "HealthKit workout builder unavailable"])
+            }
+            let workout = try await builder.finishWorkout()
+            guard let workout else {
+                throw NSError(domain: "STRAP.WatchRunningRecorder", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "HealthKit did not return a saved workout"])
+            }
+            // A saved workout is not proof its GPS route was saved: route completion
+            // is asynchronous and must not be represented as successful here.
+            if let routeBuilder {
+                routeBuilder.finishRoute(with: workout, metadata: nil) { _, error in
                     if let error {
                         NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
                     }
                 }
             }
+            workoutSession = nil
+            workoutBuilder = nil
             routeBuilder = nil
             clearCrashState()
             phase = .saved
-            if let workout {
-                let distance = workout.totalDistance?.doubleValue(for: .meter()) ?? metrics.distanceMeters
-                let duration = workout.duration
-                status = String(format: "Saved · %.2f km · %d:%02d", distance / 1000, Int(duration) / 60, Int(duration) % 60)
-            }
+            let distance = workout.totalDistance?.doubleValue(for: .meter()) ?? metrics.distanceMeters
+            let duration = workout.duration
+            status = String(format: "Workout saved · route unverified · %.2f km · %d:%02d",
+                            distance / 1000, Int(duration) / 60, Int(duration) % 60)
         } catch {
             // The HealthKit session has already been ended. A failed save must
             // never transition back to live recording or resume GPS/HR sampling.
