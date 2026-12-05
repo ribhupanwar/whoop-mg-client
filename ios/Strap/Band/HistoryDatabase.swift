@@ -60,6 +60,9 @@ final class HistoryDatabase {
     struct CommitProgress {
         var changed = 0
         var newestInserted: Int?
+        /// Seconds this commit inserted or upgraded. Lets a caller refresh a
+        /// cached window without re-decoding unchanged rows.
+        var changedSeconds: [Int] = []
     }
 
     func commitReportingProgress(_ rows: [V18Sample], token: String?) throws -> CommitProgress {
@@ -114,6 +117,79 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(start)); sqlite3_bind_int64(s, 2, Int64(end))
         return try readSamples(s)
     }
+
+    // MARK: - Incremental window reads
+
+    struct WindowSnapshot {
+        var samples: [V18Sample]
+        var dataVersion: Int64
+    }
+    struct WindowDelta {
+        var newest: Int?
+        var dataVersion: Int64
+        var rows: [V18Sample]
+    }
+
+    /// Full window read plus the connection's `data_version`, in one read
+    /// transaction. `data_version` does not change for this connection's own
+    /// commits, only when another connection commits.
+    func windowSnapshot(windowSeconds: Int = 72 * 3600) throws -> WindowSnapshot {
+        try readTransaction { () throws -> WindowSnapshot in
+            let rows = try recentSamples(windowSeconds: windowSeconds)
+            return WindowSnapshot(samples: rows, dataVersion: try dataVersion())
+        }
+    }
+
+    /// Everything an incremental window update needs: the newest stored second,
+    /// the current `data_version`, and the stored payloads of only those
+    /// `changedSeconds` that fall inside the window ending at the newest second.
+    func windowDelta(changedSeconds: [Int], windowSeconds: Int = 72 * 3600) throws -> WindowDelta {
+        try readTransaction { () throws -> WindowDelta in
+            let newestSecond = try newestUnix()
+            let version = try dataVersion()
+            guard let newest = newestSecond else {
+                return WindowDelta(newest: nil, dataVersion: version, rows: [])
+            }
+            let lower = newest - max(0, windowSeconds)
+            let inWindow = changedSeconds.filter { $0 >= lower }.sorted()
+            return WindowDelta(newest: newest, dataVersion: version, rows: try samples(at: inWindow))
+        }
+    }
+
+    func newestUnix() throws -> Int? {
+        let s = try prepare("SELECT MAX(unix) FROM history_sample")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        if sqlite3_column_type(s, 0) == SQLITE_NULL { return nil }
+        return Int(sqlite3_column_int64(s, 0))
+    }
+
+    func dataVersion() throws -> Int64 {
+        let s = try prepare("PRAGMA data_version")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        return sqlite3_column_int64(s, 0)
+    }
+
+    /// Stored payloads for exactly these seconds; missing seconds are skipped.
+    func samples(at seconds: [Int]) throws -> [V18Sample] {
+        guard !seconds.isEmpty else { return [] }
+        let s = try prepare("SELECT payload FROM history_sample WHERE unix = ?")
+        defer { sqlite3_finalize(s) }
+        var rows: [V18Sample] = []
+        rows.reserveCapacity(seconds.count)
+        for second in seconds {
+            sqlite3_reset(s); sqlite3_clear_bindings(s)
+            sqlite3_bind_int64(s, 1, Int64(second))
+            let status = sqlite3_step(s)
+            if status == SQLITE_DONE { continue }
+            guard status == SQLITE_ROW else { throw failure() }
+            let row = try autoreleasepool { try decoder.decode(V18Sample.self, from: blob(s, column: 0)) }
+            rows.append(row)
+        }
+        return rows
+    }
+
     func metadata(_ key: String) throws -> String? {
         let s = try prepare("SELECT value FROM history_meta WHERE key = ?")
         defer { sqlite3_finalize(s) }
@@ -193,6 +269,7 @@ final class HistoryDatabase {
             guard sqlite3_step(tryInsert) == SQLITE_DONE else { throw failure() }
             if sqlite3_changes(db) > 0 {
                 progress.changed += 1
+                progress.changedSeconds.append(row.unix)
                 progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
                 continue
             }
@@ -208,6 +285,7 @@ final class HistoryDatabase {
                         sqlite3_bind_int64(update, 2, Int64(row.unix))
                         guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
                         progress.changed += 1
+                        progress.changedSeconds.append(row.unix)
                     }
                 }
             } else if status != SQLITE_DONE {
@@ -396,6 +474,12 @@ final class HistoryDatabase {
     }
     private func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
+        do { let result = try body(); try execute("COMMIT"); return result }
+        catch { try? execute("ROLLBACK"); throw error }
+    }
+    /// Deferred read transaction: one consistent WAL snapshot, no write lock.
+    private func readTransaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN")
         do { let result = try body(); try execute("COMMIT"); return result }
         catch { try? execute("ROLLBACK"); throw error }
     }
