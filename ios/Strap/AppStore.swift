@@ -126,26 +126,14 @@ final class AppStore: ObservableObject {
         healthCancellable = health.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        monitorCancellable = Publishers.CombineLatest4(band.$days, band.$summary,
-            band.$isAnalyzingHistory, band.$isReconcilingSleepUpgrade)
-            .map { days, summary, analyzing, reconciling in
-                let analyzing = analyzing || reconciling
-                guard let summary, !summary.latestSleepPublicationPending,
-                      let session = summary.latestSleepSession else {
-                    return HealthMonitor.make(days: days, session: nil, analyzing: analyzing)
-                }
-                // Never attribute a transient biometric result to a different
-                // sleep window, even during interleaved @Published updates.
-                if let immediateRecoveryDay = summary.immediateRecoveryDay,
-                   DailyAnalysis.recoveryDay(for: session, in: days) == nil,
-                   DailyAnalysis.recoveryDay(for: session, in: [immediateRecoveryDay]) != nil {
-                    var effectiveDays = days.filter { $0.dateKey != immediateRecoveryDay.dateKey }
-                    effectiveDays.append(immediateRecoveryDay)
-                    effectiveDays.sort { $0.dateKey < $1.dateKey }
-                    return HealthMonitor.make(days: effectiveDays, session: session, analyzing: analyzing)
-                }
-                return HealthMonitor.make(days: days, session: session, analyzing: analyzing)
-            }
+        // Uses only publishers present in this base. A future analysis or
+        // reconciliation flag (PR #509) can be added to `analyzing` there,
+        // without this pipeline depending on it now.
+        monitorCancellable = AppStore.healthMonitorPublisher(
+            days: band.$days.eraseToAnyPublisher(),
+            summary: band.$summary.eraseToAnyPublisher(),
+            analyzing: band.$isAnalyzingHistory.eraseToAnyPublisher(),
+            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher())
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
                 DispatchQueue.main.async {
@@ -688,26 +676,10 @@ final class AppStore: ObservableObject {
         let filtered = merged
             .filter { !activities.isDetectedDeleted($0) }
             .filter { JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval($0.startUnix))) == dateKey }
-            .sorted { $0.startUnix < $1.startUnix }
-        // Deduplicate by time overlap: only discard if activities overlap significantly
-        // (same time window) or have identical start/end times. This preserves
-        // legitimate consecutive activities (e.g., two walks separated by a gap).
-        var result: [ActivitySession] = []
-        for activity in filtered {
-            let isDuplicate = result.contains { existing in
-                let overlapStart = max(existing.startUnix, activity.startUnix)
-                let overlapEnd = min(existing.endUnix, activity.endUnix)
-                let overlap = max(0, overlapEnd - overlapStart + 1)
-                let existingDuration = existing.endUnix - existing.startUnix + 1
-                let activityDuration = activity.endUnix - activity.startUnix + 1
-                // Consider duplicate if > 50% overlap in time
-                return overlap * 2 >= min(existingDuration, activityDuration)
-            }
-            if !isDuplicate {
-                result.append(activity)
-            }
-        }
-        return result
+        // Only genuine duplicates collapse (same identity, or same kind with
+        // substantial overlap). Consecutive and differently typed activities
+        // are preserved; see ActivityDeduplication.
+        return ActivityDeduplication.deduplicate(filtered)
     }
 
     // MARK: - Measured values shared by the health screens
