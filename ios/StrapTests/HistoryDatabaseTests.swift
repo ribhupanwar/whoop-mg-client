@@ -4,15 +4,17 @@ import XCTest
 @testable import Strap
 
 private func historySample(_ unix: Int, hr: Int = 60, rr: [Int] = [900], temp: Double? = 33,
-                           motion: Double? = 0.01) -> V18Sample {
-    V18Sample(
-        header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
+                           motion: Double? = 0.01, recordIndex: UInt32? = nil,
+                           spo2: Int? = nil) -> V18Sample {
+    let oxygen = V18Decoder.spo2Candidate(raw: spo2)
+    return V18Sample(
+        header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: recordIndex ?? UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
         heartRate: hr, rrIntervalsMS: rr, dynamicAccelG: motion,
         gravityXG: 0, gravityYG: 0, gravityZG: 1,
         stepCounter: 10, stepCadence: nil, activityClass: 0,
         skinTempC: temp, tempAux1C: nil, tempAux2C: nil,
         sleepStateByte: nil, sleepState: 2, cardiacFlags: nil, hrQualityFlags: 5,
-        spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
+        spo2CandidateRaw: spo2, spo2CandidatePct: oxygen.pct, spo2CandidateKind: oxygen.kind,
         signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
     )
 }
@@ -138,6 +140,25 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertEqual(try database.commit([richer], token: "b"), 1)
         XCTAssertEqual(try database.commit([original, richer], token: "b"), 0)
         XCTAssertEqual(try database.recentSamples(), [richer])
+    }
+
+    func testEquivalentReplayPersistsNewlyArrivedOxygenCandidate() throws {
+        let database = try HistoryDatabase(url: url)
+        let absent = historySample(1000, recordIndex: 1)
+        let valid = historySample(1000, recordIndex: 2, spo2: 96)
+        XCTAssertEqual(try database.commit([absent], token: "absent"), 1)
+        XCTAssertEqual(try database.commit([valid], token: "candidate"), 1)
+        XCTAssertEqual(try database.commit([absent], token: "replay"), 0)
+
+        let stored = try database.samples(from: 1000, through: 1000)
+        XCTAssertEqual(stored.count, 1)
+        XCTAssertEqual(stored[0].heartRate, valid.heartRate)
+        XCTAssertEqual(stored[0].rrIntervalsMS, valid.rrIntervalsMS)
+        XCTAssertEqual(stored[0].spo2CandidatePct, 96)
+        XCTAssertEqual(Recovery.spo2Summary(stored).pct, 96)
+
+        let reopened = try HistoryDatabase(url: url)
+        XCTAssertEqual(try reopened.samples(from: 1000, through: 1000)[0].spo2CandidatePct, 96)
     }
 
     func testPersistedContinuationFrontierIgnoresDuplicatesAndRowUpgrades() throws {
