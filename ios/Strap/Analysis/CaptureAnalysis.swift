@@ -147,7 +147,8 @@ struct CaptureSummary: Codable, Equatable {
         analysisCache: HistoryAnalysisCache? = nil,
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
         sleepTraceSink: SleepDetect.TraceSink? = nil,
-        reuseStressCalibration: Bool = false
+        reuseStressCalibration: Bool = false,
+        previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current
     ) -> CaptureSummary {
         let ordered = samples.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else { return .empty }
@@ -174,9 +175,10 @@ struct CaptureSummary: Codable, Equatable {
         let resting = Hrv.restingHeartRate(ordered)
         let restingWindow = Hrv.restingHRV(ordered)
 
-        let periods = SleepDetect.detect(ordered, traceSink: sleepTraceSink)
+        let periods = SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
-                                            cache: analysisCache, progress: sleepProgress)
+                                            cache: analysisCache, progress: sleepProgress,
+                                            previous: previousSleepSessions, calendar: sleepCalendar)
         // Sleep duration, nightly biometrics and awake load must share the
         // canonical edited bounds. The measurements remain sensor-derived.
         let canonicalPeriods = sessions.map {

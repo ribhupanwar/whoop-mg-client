@@ -373,4 +373,56 @@ final class SleepIntelligenceV5RegressionTests: XCTestCase {
         summary.sleepSessions = [istSession]
         XCTAssertEqual(summary.latestSleepSession?.lifecycleID, istSession.lifecycleID)
     }
+
+    func testMorningSnapshotRejectsUnrelatedNewOrCorrectedSessions() {
+        let start = 1_795_200_000
+        func session(_ offset: Int, hours: Int = 6) -> SleepSession {
+            let s = start + offset
+            return SleepSession.make(samples: [], period: SleepPeriod(startUnix: s,
+                endUnix: s + hours * 3600 - 1, quietFraction: 1, meanHR: 58, wakeEvents: 0))
+        }
+        let a = session(0), b = session(86400), c = session(172800)
+        var captured = CaptureSummary.empty
+        captured.sleepSessions = [a, b]
+        var updated = captured
+        XCTAssertTrue(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+        updated.sleepSessions = [session(0, hours: 7), b]
+        XCTAssertFalse(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+        updated.sleepSessions = [a, b, c]
+        XCTAssertFalse(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+        updated = captured
+        updated.confirmedWakeSessionID = b.lifecycleID
+        XCTAssertFalse(SleepReliabilityV5.morningSnapshotMatches(captured: captured, current: updated))
+    }
+
+    func testBoundedMorningPublicationUsesVerifiedWindowLimit() {
+        let start = 1_795_200_000
+        func session(_ hours: Int) -> SleepSession {
+            SleepSession.make(samples: [], period: SleepPeriod(startUnix: start,
+                endUnix: start + hours * 3600 - 1, quietFraction: 1, meanHR: 58, wakeEvents: 0))
+        }
+        XCTAssertTrue(SleepReliabilityV5.canPublishMorningWindow(session(13)))
+        XCTAssertTrue(SleepReliabilityV5.canPublishMorningWindow(session(24)))
+        XCTAssertFalse(SleepReliabilityV5.canPublishMorningWindow(session(25)))
+    }
+
+
+    func testRestagingPreservesKnownZoneAndLegacyUnknown() throws {
+        let start = try midnightUnix(year: 2026, month: 11, day: 20, timeZoneID: "Asia/Kolkata") - 30 * 60
+        let period = SleepPeriod(startUnix: start, endUnix: start + 7 * 3600 - 1,
+            quietFraction: 1, meanHR: 58, wakeEvents: 0)
+        let old = SleepSession.make(samples: [], period: period, timezoneIdentifier: "Asia/Kolkata")
+        var travel = Calendar(identifier: .gregorian)
+        travel.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let refreshed = try XCTUnwrap(SleepSession.makeAll(samples: [], periods: [period],
+            overrides: [:], previous: [old], calendar: travel).first)
+        XCTAssertEqual(refreshed.timezoneIdentifier, old.timezoneIdentifier)
+        XCTAssertEqual(refreshed.classification, .overnight)
+        var legacy = old
+        legacy.timezoneIdentifier = nil
+        let unknown = try XCTUnwrap(SleepSession.makeAll(samples: [], periods: [period],
+            overrides: [:], previous: [legacy], calendar: travel).first)
+        XCTAssertNil(unknown.timezoneIdentifier)
+    }
+
 }

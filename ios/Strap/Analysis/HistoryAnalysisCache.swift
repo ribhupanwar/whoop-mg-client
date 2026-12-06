@@ -44,13 +44,16 @@ final class HistoryAnalysisCache {
         catch { lastError = error.localizedDescription }
     }
 
-    func night(samples: [V18Sample], period: SleepPeriod, correctedTimes: [Int]?) -> (SleepSession, Bool) {
+    func night(samples: [V18Sample], period: SleepPeriod, correctedTimes: [Int]?,
+               timezoneIdentifier: String? = TimeZone.current.identifier) -> (SleepSession, Bool) {
         struct Context: Codable {
             let algorithm: Int
             let sourceStart: Int
             let sourceEnd: Int
             let resumptionWake: Int?
             let times: [Int]?
+            let timezoneIdentifier: String?
+            let timezoneProvenanceRecipe: Int
         }
         let times = SleepCorrectionStore.validated(correctedTimes)
         let start = times?.first ?? period.startUnix
@@ -58,10 +61,11 @@ final class HistoryAnalysisCache {
         let rows = samples.filter { start <= $0.unix && $0.unix < end }
         let context = Context(algorithm: SleepSession.algorithmVersion,
                               sourceStart: period.startUnix, sourceEnd: period.endUnix,
-                              resumptionWake: period.resumptionWakeUnix, times: times)
+                              resumptionWake: period.resumptionWakeUnix, times: times,
+                              timezoneIdentifier: timezoneIdentifier, timezoneProvenanceRecipe: 1)
         let ticket = ticket(key: "night:\(period.startUnix)", samples: rows, context: context)
         if let saved = load(SleepSession.self, ticket: ticket) { return (saved, true) }
-        let fresh = SleepSession.make(samples: rows, period: period, correctedTimes: times)
+        let fresh = SleepSession.make(samples: rows, period: period, correctedTimes: times, timezoneIdentifier: timezoneIdentifier)
         save(fresh, ticket: ticket)
         return (fresh, false)
     }

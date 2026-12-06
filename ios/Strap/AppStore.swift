@@ -414,6 +414,9 @@ final class AppStore: ObservableObject {
             return
         }
 
+        // The band owns manual wake validation and persistence. Do not advance
+        // the local lifecycle if it rejects the displayed session.
+        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return }
         if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
             sleepLifecyclePersistence.save(sleepLifecycle)
         } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
@@ -429,7 +432,6 @@ final class AppStore: ObservableObject {
         // An explicit confirmation belongs to the currently displayed session,
         // even if the asynchronous lifecycle has not reached .detected yet.
         // Repeated taps are safe and never change measured sleep bounds.
-        band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
     }
 
@@ -439,18 +441,9 @@ final class AppStore: ObservableObject {
             band.noteSleepActionFeedback("No active sleep session to process yet.")
             return
         }
-        let sessionID = session.lifecycleID
-        _ = sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
-        if sleepLifecycle.phase == .idle || sleepLifecycle.phase == .completed {
-            sleepLifecycle.beginManualEnd(sessionID: sessionID, startUnix: session.startUnix, at: session.endUnix)
-        } else {
-            sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
-        }
-        if band.lastSleepAnalysis != nil || band.estimatedSleepPerformance != nil {
-            sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !journalEntries.isEmpty)
-        }
-        sleepLifecyclePersistence.save(sleepLifecycle)
-        band.confirmManualSleepEnd(sessionID: sessionID)
+        // Use the validated End Sleep path. An unrelated non-nil cached report
+        // must not immediately finish this night's processing.
+        endSleepNow(expectedSessionID: session.lifecycleID)
     }
 
     /// Acknowledge the morning journal prompt to complete the sleep lifecycle.
