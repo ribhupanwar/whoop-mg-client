@@ -585,7 +585,8 @@ struct HomeView: View {
     }
 
     private var sleepPercent: Int? {
-        guard store.band.summary?.latestSleepPublicationPending != true,
+        guard !store.band.isReconcilingSleepUpgrade,
+              store.band.summary?.latestSleepPublicationPending != true,
               let score = store.band.lastSleepAnalysis?.performancePct ?? store.band.estimatedSleepPerformance,
               score.isFinite else { return nil }
         return Int(min(100, max(0, score)).rounded())
@@ -687,7 +688,7 @@ struct HomeView: View {
             return "\(reason). Each history capture adds its own days; baselines need a week of them."
         }
         if store.band.summary?.latestSleepPublicationPending == true { return "Waiting for band history to confirm sleep." }
-        if store.band.isAnalyzingHistory { return "Updating the saved sleep window and its metrics…" }
+        if store.band.isAnalyzingHistory || store.band.isReconcilingSleepUpgrade { return "Updating the saved sleep window and its metrics…" }
         if let session = store.band.latestSleepSession {
             if let hours = session.asleepHours {
                 let pct = Int((min(1, hours / max(0.1, store.settings.sleepNeedHours)) * 100).rounded())
@@ -728,6 +729,9 @@ struct HomeView: View {
         if demo {
             healthState = "WITHIN RANGE"
             healthColor = .appGood
+        } else if health.freshness == .recalculating {
+            healthState = "UPDATING…"
+            healthColor = .appMuted
         } else if outside > 0 {
             healthState = "\(outside) OUTSIDE RANGE"
             healthColor = .appWarn
@@ -1451,7 +1455,7 @@ struct HomeView: View {
     }
 
     private var lastNightText: String {
-        store.band.latestSleepSession?.displayAsleepDuration ?? "—"
+        store.band.isReconcilingSleepUpgrade ? "—" : (store.band.latestSleepSession?.displayAsleepDuration ?? "—")
     }
 
     private var latestSleepPeriod: SleepPeriod? {
@@ -1463,6 +1467,7 @@ struct HomeView: View {
     }
 
     private var sleepTimesText: String {
+        if store.band.isReconcilingSleepUpgrade { return "Updating…" }
         if let session = store.band.latestSleepSession {
             return "\(Self.sleepClock(session.startUnix, includeDay: true))\n\(Self.sleepClock(session.endUnix, includeDay: false))"
         }

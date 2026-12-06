@@ -83,9 +83,9 @@ struct HealthReading {
 
 struct HealthMonitorSnapshot {
     /// `current`: values come from the session's own saved analysis.
-    /// `recalculating`: the values still belong to this exact session, but a
-    /// history analysis is running and may revise them. Values from any other
-    /// sleep window are never shown, so there is no third state.
+    /// `recalculating`: analysis or upgrade reconciliation is active. Any
+    /// visible readings still belong to the exact session; missing readings
+    /// remain unavailable until evidence arrives.
     enum Freshness: Equatable { case current, recalculating }
     let readings: [HealthReading]
     var freshness: Freshness = .current
@@ -149,7 +149,7 @@ enum HealthMonitor {
             return HealthReading(vital: vital, value: value, status: status, baselineDays: values.count, reference: range)
         }
         return HealthMonitorSnapshot(readings: readings,
-                                     freshness: analyzing && current != nil ? .recalculating : .current)
+                                     freshness: analyzing ? .recalculating : .current)
     }
 
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {

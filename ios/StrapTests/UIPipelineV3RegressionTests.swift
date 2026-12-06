@@ -80,6 +80,7 @@ final class UIPipelineV3RegressionTests: XCTestCase {
         let days: CurrentValueSubject<[DayMetrics], Never>
         let summary: CurrentValueSubject<CaptureSummary?, Never>
         let analyzing: CurrentValueSubject<Bool, Never>
+        let reconciling = CurrentValueSubject<Bool, Never>(false)
         let immediate: CurrentValueSubject<DayMetrics?, Never>
     }
 
@@ -91,6 +92,7 @@ final class UIPipelineV3RegressionTests: XCTestCase {
             days: inputs.days.eraseToAnyPublisher(),
             summary: inputs.summary.eraseToAnyPublisher(),
             analyzing: inputs.analyzing.eraseToAnyPublisher(),
+            reconciling: inputs.reconciling.eraseToAnyPublisher(),
             immediateRecoveryDay: inputs.immediate.eraseToAnyPublisher())
             .sink { log.values.append($0) }
             .store(in: &cancellables)
@@ -355,6 +357,22 @@ final class UIPipelineV3RegressionTests: XCTestCase {
     }
 
     // MARK: - 11. Automatic UI refresh after upgrade
+
+    func testUpgradeFlagMarksMonitorUpdatingBeforeHistoryAnalysisStarts() {
+        let night = session(start: nightStart, hours: 8)
+        let inputs = PipelineInputs(days: .init([day(for: night)]), summary: .init(summary(with: night)),
+                                    analyzing: .init(false), immediate: .init(nil))
+        let log = startPipeline(inputs)
+        XCTAssertEqual(log.values.last?.freshness, .current)
+        inputs.reconciling.send(true)
+        XCTAssertEqual(log.values.last?.freshness, .recalculating)
+        XCTAssertEqual(log.values.last?[.rhr].value, 58)
+        inputs.summary.send(summary(with: session(start: nightStart + 1800, hours: 7)))
+        XCTAssertEqual(log.values.last?.availableCount, 0)
+        XCTAssertEqual(log.values.last?.freshness, .recalculating)
+        inputs.reconciling.send(false)
+        XCTAssertEqual(log.values.last?.freshness, .current)
+    }
 
     func testMonitorRefreshesAutomaticallyAfterSleepUpgrade() {
         let old = session(start: nightStart, hours: 8)

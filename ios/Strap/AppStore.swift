@@ -126,13 +126,12 @@ final class AppStore: ObservableObject {
         healthCancellable = health.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        // Uses only publishers present in this base. A future analysis or
-        // reconciliation flag (PR #509) can be added to `analyzing` there,
-        // without this pipeline depending on it now.
+        // Both analysis and IPA upgrade reconciliation drive monitor freshness.
         monitorCancellable = AppStore.healthMonitorPublisher(
             days: band.$days.eraseToAnyPublisher(),
             summary: band.$summary.eraseToAnyPublisher(),
             analyzing: band.$isAnalyzingHistory.eraseToAnyPublisher(),
+            reconciling: band.$isReconcilingSleepUpgrade.eraseToAnyPublisher(),
             immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher())
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot

@@ -3,8 +3,7 @@ import Foundation
 
 /// The Health Monitor pipeline is a pure function of published inputs so its
 /// refresh behavior can be tested without a BandLink or Bluetooth.
-/// It depends only on properties present in the current base: BandLink's
-/// @Published days, summary, isAnalyzingHistory and immediateRecoveryDay.
+/// Both history analysis and IPA upgrade reconciliation are observable inputs.
 extension AppStore {
     static func healthMonitorSnapshot(
         days: [DayMetrics], summary: CaptureSummary?, analyzing: Bool,
@@ -31,9 +30,11 @@ extension AppStore {
         days: AnyPublisher<[DayMetrics], Never>,
         summary: AnyPublisher<CaptureSummary?, Never>,
         analyzing: AnyPublisher<Bool, Never>,
+        reconciling: AnyPublisher<Bool, Never>,
         immediateRecoveryDay: AnyPublisher<DayMetrics?, Never>
     ) -> AnyPublisher<HealthMonitorSnapshot, Never> {
-        Publishers.CombineLatest4(days, summary, analyzing, immediateRecoveryDay)
+        let updating = analyzing.combineLatest(reconciling) { $0 || $1 }.removeDuplicates()
+        return Publishers.CombineLatest4(days, summary, updating, immediateRecoveryDay)
             .map { days, summary, analyzing, immediateDay in
                 AppStore.healthMonitorSnapshot(days: days, summary: summary, analyzing: analyzing,
                                                immediateRecoveryDay: immediateDay)
