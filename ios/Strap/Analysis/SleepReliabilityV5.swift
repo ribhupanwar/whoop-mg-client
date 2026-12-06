@@ -92,7 +92,8 @@ enum SleepReliabilityV5 {
         nowUnix: Int,
         lastEvaluatedTailUnix: Int? = nil,
         upgradeReconciling: Bool = false,
-        hasSavedCorrection: Bool? = nil
+        hasSavedCorrection: Bool? = nil,
+        publicationPending: Bool = false
     ) -> Bool {
         guard let cached else { return true }
         let protectedEdit = hasSavedCorrection ?? cached.isEdited
@@ -106,7 +107,7 @@ enum SleepReliabilityV5 {
         if let lastEvaluatedTailUnix, lastRowUnix <= lastEvaluatedTailUnix {
             return false
         }
-        if !cached.isComplete {
+        if !cached.isComplete || publicationPending {
             return true
         }
         // Only re-detect a complete session while new durable samples land near
