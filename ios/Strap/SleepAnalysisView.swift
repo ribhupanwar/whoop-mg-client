@@ -29,7 +29,9 @@ struct SleepAnalysisView: View {
         demo || sleepPending ? nil : store.band.lastSleepAnalysis
     }
 
-    private var sleepPending: Bool { !demo && store.band.summary?.latestSleepPublicationPending == true }
+    private var sleepPending: Bool {
+        !demo && (store.band.isReconcilingSleepUpgrade || store.band.summary?.latestSleepPublicationPending == true)
+    }
 
     private var session: SleepSession? { demo ? nil : store.band.latestSleepSession }
 

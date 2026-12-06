@@ -6,7 +6,7 @@ import Foundation
 /// Owned exclusively by the history analysis worker, on a separate connection.
 final class HistoryAnalysisCache {
     // Bump whenever a cached sleep/day calculation changes its meaning.
-    static let recipe = 4
+    static let recipe = 5
 
     // PR #106 changed the daily RHR statistic from minimum to median.
     // Keep staged-night checkpoints reusable while refreshing daily metrics.

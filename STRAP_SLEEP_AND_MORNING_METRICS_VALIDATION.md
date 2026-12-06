@@ -194,3 +194,23 @@ All 12 nights (`diag_nov28/history.sqlite`) were processed independently using c
 
 - **Swift XCTest**: [`ios/StrapTests/SleepMorningChampionshipTests.swift`](ios/StrapTests/SleepMorningChampionshipTests.swift) — tests actual compiled `SleepDetect`, `SleepStager` (`Prod` vs `shadowV16`), `RespirationV4Evidence` (fixed `attempted` denominator + flat non-fabrication), `Hrv` vs `AdaptiveHRVShadow` (clean RSA + PVC ectopy + transient bradycardia resilience), `SleepReliabilityV5` gates, `PhysiologicalShadowLab`, `PhysiologicalDriftShadow`, and an 8-hour full-night Swift latency assertion.
 - **Python Unit Tests**: [`tests/test_sleep_morning_championship.py`](tests/test_sleep_morning_championship.py) — tests the `detect_sleep` pre-split `>12h` stationary-run fix (`2026-11-18` regression), Goertzel vs DFT equivalence, and end-to-end staging/HRV/RHR duplicate & ectopic invariance.
+
+---
+
+## 8. P0 Post-IPA-Install Sleep Preservation & Automatic Upgrade Reconciliation
+
+### Root Causes Found Across IPA Upgrades
+
+1. **No build/algorithm upgrade stamp check on launch (`BandLink.init`)**: Previously, `SavedBandMetrics` (`days`, `summary`, `lastSleepAnalysis`, `estimatedSleepPerformance`) loaded blindly across IPA installs with no comparison against `StrapBuildRevision`, bundle version, `SleepSession.algorithmVersion`, or `HistoryAnalysisCache.recipe`.
+2. **Morning pass lock-in beyond `75m` (`BandLink.scheduleMorningMetrics` + `SleepReliabilityV5.shouldReDetectMorningSession`)**: Cached stale pre-upgrade sessions whose wake boundary was `> 75` minutes before the SQLite tail skipped re-detection on launch.
+3. **Boundary-shift lock-in in `SleepSession.retainingUncovered`**: Unedited stale sessions whose durable SQLite replacement shifted boundaries by `> 3` minutes without a 300s continuous firmware `sleepState == 2` tail were kept by `unsupportedExtension`.
+4. **Legacy `isEdited` without `SleepCorrectionStore` freezing `BandLink.merge` and `DailyAnalysis.replacesSleep`**: `BandLink.merge` checked raw `.isEdited` on old `summary?.sleepSessions` instead of `SleepCorrectionStore.times(...)`, and `DailyAnalysis.replacesSleep` required `coverageStart <= previous.sleepStartUnix` even when durable SQLite covered the full newly validated night.
+5. **`HistoryAnalysisCache` recipe `4`**: Stale SQLite `analysis_checkpoint` entries needed invalidation without deleting retained raw `history_sample` rows.
+
+### Fixes Implemented
+
+- [SleepUpgradeReconciliation.swift](ios/Strap/Analysis/SleepUpgradeReconciliation.swift): Tracks `BuildStamp` (`buildRevision`, `bundleVersion`, `sleepAlgorithmVersion`, `historyCacheRecipe`), queues launch reconciliation automatically on IPA/algorithm/recipe upgrades or incomplete/pending sessions, protects explicit `SleepCorrectionStore` manual corrections, demotes stale unedited incomplete sessions when dense SQLite lacks valid HR/RR/motion, guards morning commits with `canonicalSleepGeneration`, and only persists `reconciledBuildStamp` after durable reconciliation settles (`!hasUnsavedArchiveRecords && !hasIncompleteHistory && !latestSleepPublicationPending`).
+- [HistoryAnalysisCache.swift](ios/Strap/Analysis/HistoryAnalysisCache.swift): Bumped `recipe` from `4` to `5` (invalidating derived checkpoints cleanly while preserving SQLite `history_sample` records).
+- [BandLink.swift](ios/Strap/Band/BandLink.swift), [SleepSession.swift](ios/Strap/Analysis/SleepSession.swift), [CaptureAnalysis.swift](ios/Strap/Analysis/CaptureAnalysis.swift), [SleepReliabilityV5.swift](ios/Strap/Analysis/SleepReliabilityV5.swift): Wired upgrade reconciliation across launch, foreground hydration, morning scoring, and `DayMetrics` merge without deleting history or altering sleep thresholds.
+- [HomeView.swift](ios/Strap/HomeView.swift) and [SleepAnalysisView.swift](ios/Strap/SleepAnalysisView.swift): Bound pending/updating state consistently to `store.band.isReconcilingSleepUpgrade`, `latestSleepSession`, `lastSleepAnalysis`, and `Recovery` so stale pre-upgrade scores never display as validated post-upgrade results.
+- [SleepUpgradeReconciliationTests.swift](ios/StrapTests/SleepUpgradeReconciliationTests.swift): XCTest coverage for IPA SHA upgrades, SQLite preservation + automatic timing reconciliation, `SleepCorrectionStore` edit preservation, insufficient/delayed history pending behavior, stale morning commit rejection, and `BuildStamp` revision tracking.

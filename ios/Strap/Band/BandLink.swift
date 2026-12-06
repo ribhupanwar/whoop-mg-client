@@ -355,6 +355,9 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastSleepAnalysis: SleepAnalysis?
     @Published private(set) var estimatedSleepPerformance: Double?
     @Published private(set) var immediateRecoveryDay: DayMetrics?
+    @Published private(set) var isReconcilingSleepUpgrade = false
+    private var upgradeReconciliationPending = false
+    private var canonicalSleepGeneration = 0
     private var immediateSleepRequest = 0
     private var manualWakeRevision = 0
     private var morningPassRunning = false
@@ -430,6 +433,7 @@ final class BandLink: NSObject, ObservableObject {
     private enum Keys {
         static let days = "strap.days.v1"
         static let metricsSnapshot = "strap.band.metrics.snapshot.v1"
+        static let reconciledBuildStamp = "strap.band.reconciled_build_stamp.v1"
         static let incompleteHistory = "strap.history.incomplete.v1"
         static let summary = "strap.capture.summary.v1"
         static let sleepAnalysis = "strap.sleep.analysis.v1"
@@ -997,13 +1001,16 @@ final class BandLink: NSObject, ObservableObject {
 
     init(restoreIdentifier: String?) {
         super.init()
+        let savedSnapshot: SavedBandMetrics?
         if let data = UserDefaults.standard.data(forKey: Keys.metricsSnapshot),
            let saved = try? JSONDecoder().decode(SavedBandMetrics.self, from: data) {
+            savedSnapshot = saved
             days = saved.days
             summary = saved.summary
             lastSleepAnalysis = saved.sleepAnalysis
             estimatedSleepPerformance = saved.estimatedSleepPerformance
         } else {
+            savedSnapshot = nil
             if let data = UserDefaults.standard.data(forKey: Keys.days),
                let saved = try? JSONDecoder().decode([DayMetrics].self, from: data) {
                 days = saved
@@ -1016,6 +1023,31 @@ final class BandLink: NSObject, ObservableObject {
                let saved = try? JSONDecoder().decode(SleepAnalysis.self, from: data) {
                 lastSleepAnalysis = saved
             }
+        }
+        let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
+        let previousStamp: SleepUpgradeReconciliation.BuildStamp? = UserDefaults.standard
+            .data(forKey: Keys.reconciledBuildStamp)
+            .flatMap { try? JSONDecoder().decode(SleepUpgradeReconciliation.BuildStamp.self, from: $0) }
+        if case .reconcileNeeded(let reason) = SleepUpgradeReconciliation.evaluateLaunch(
+            previousStamp: previousStamp,
+            currentStamp: currentStamp,
+            savedSummary: summary,
+            savedDays: days,
+            savedSleepAnalysis: lastSleepAnalysis,
+            savedEstimatedPerformance: estimatedSleepPerformance
+        ) {
+            upgradeReconciliationPending = true
+            isReconcilingSleepUpgrade = true
+            lastSleepAnalysis = nil
+            estimatedSleepPerformance = nil
+            immediateRecoveryDay = nil
+            lastMorningEvaluatedTailUnix = nil
+            historyNeedsHydration = true
+            metricsRefreshPending = true
+            BLEDiagnosticLog.shared.log(
+                "sleepUpgradeReconciliationQueued reason=\(reason) revision=\(currentStamp.buildRevision) " +
+                "hadSnapshot=\(savedSnapshot != nil)"
+            )
         }
         if let data = UserDefaults.standard.data(forKey: Keys.liveRRArchive),
            let saved = try? JSONDecoder().decode([LiveSample].self, from: data) {
@@ -1266,6 +1298,7 @@ final class BandLink: NSObject, ObservableObject {
         let correctionRevision = sleepCorrectionRevision
         let wakeRevision = manualWakeRevision
         let syncGeneration = historySyncGeneration
+        let upgradeReconcile = upgradeReconciliationPending
         metricsRefreshPending = false
         isAnalyzingHistory = true
         let began = Date()
@@ -1339,7 +1372,8 @@ final class BandLink: NSObject, ObservableObject {
             rebuilt.sleepSessions = SleepSession.retainingUncovered(
                 previous: sessionsSnapshot, fresh: rebuilt.sleepSessions ?? [],
                 coverageStart: rebuilt.firstUnix, coverageEnd: rebuilt.lastUnix,
-                samples: samples, overrides: corrections, cache: cache
+                samples: samples, overrides: corrections, cache: cache,
+                upgradeReconcile: upgradeReconcile
             )
             rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
             if let session = rebuilt.latestSleepSession,
@@ -1398,7 +1432,8 @@ final class BandLink: NSObject, ObservableObject {
                    !DailyAnalysis.replacesSleep(previous: previous, fresh: day,
                                                 coverageStart: fresh.firstUnix, coverageEnd: fresh.lastUnix,
                                                 isEdited: editedDays.contains(day.dateKey),
-                                                previousIsEdited: previousIsEdited) {
+                                                previousIsEdited: previousIsEdited,
+                                                upgradeReconcile: upgradeReconcile) {
                     continue
                 }
                 byDay[day.dateKey] = day
@@ -1530,14 +1565,30 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
-                           editedDays: editedDays)
+                           editedDays: editedDays, upgradeReconcile: upgradeReconcile)
                 self.summary = finalFresh
+                self.canonicalSleepGeneration += 1
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
                 self.immediateSleepRequest += 1
                 self.immediateRecoveryDay = nil
                 self.lastSleepAnalysis = report
                 self.estimatedSleepPerformance = estimatedPerformance
+                if SleepUpgradeReconciliation.shouldPersistReconciledStamp(
+                    summary: finalFresh,
+                    days: self.days,
+                    samples: samples,
+                    hasUnsavedArchiveRecords: self.hasUnsavedArchiveRecords,
+                    hasIncompleteHistory: self.hasIncompleteHistory
+                ) {
+                    self.upgradeReconciliationPending = false
+                    self.isReconcilingSleepUpgrade = false
+                    if let encoded = try? JSONEncoder().encode(SleepUpgradeReconciliation.BuildStamp.current()) {
+                        UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
+                    }
+                } else {
+                    self.isReconcilingSleepUpgrade = false
+                }
                 self.persistMetricsSnapshot()
                 self.isAnalyzingHistory = false
                 self.historyProgress = nil
@@ -1811,7 +1862,9 @@ final class BandLink: NSObject, ObservableObject {
         let request = immediateSleepRequest
         let revision = sleepCorrectionRevision
         let wakeRevision = manualWakeRevision
-        let evaluatedTailUnix = force ? nil : lastMorningEvaluatedTailUnix
+        let canonicalGeneration = canonicalSleepGeneration
+        let upgradeReconcile = upgradeReconciliationPending
+        let evaluatedTailUnix = (force || upgradeReconcile) ? nil : lastMorningEvaluatedTailUnix
         let databaseURL = archiveWriter.databaseURL
         let currentSession = cachedToday ? cached : nil
         let previousSummary = summary
@@ -1851,15 +1904,21 @@ final class BandLink: NSObject, ObservableObject {
                 let fetchMS = Int(Date().timeIntervalSince(began) * 1000)
                 guard !rows.isEmpty else { return }
                 let rowTailUnix = rows.last?.unix
-                if let evaluatedTailUnix, let rowTailUnix, rowTailUnix <= evaluatedTailUnix,
+                if !upgradeReconcile,
+                   let evaluatedTailUnix, let rowTailUnix, rowTailUnix <= evaluatedTailUnix,
                    let currentSession, currentSession.isComplete, previousSummary?.latestSleepPublicationPending == false {
                     return
+                }
+                let currentHasSavedCorrection = currentSession.map {
+                    SleepCorrectionStore.times(for: $0.sourcePeriod, overrides: corrections) != nil
                 }
                 let detected: SleepSession?
                 if let currentSession,
                    !SleepReliabilityV5.shouldReDetectMorningSession(
                         cached: currentSession, rows: rows, nowUnix: nowUnix,
-                        lastEvaluatedTailUnix: evaluatedTailUnix
+                        lastEvaluatedTailUnix: evaluatedTailUnix,
+                        upgradeReconciling: upgradeReconcile,
+                        hasSavedCorrection: currentHasSavedCorrection
                    ) {
                     detected = currentSession
                 } else {
@@ -1896,7 +1955,16 @@ final class BandLink: NSObject, ObservableObject {
                     BLEDiagnosticLog.shared.log("morningMetrics reason=\(reason) outcome=provisional_published onset=\(onset) wake=\(wake) fetchMs=\(fetchMS)")
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.immediateSleepRequest == request,
-                              self.sleepCorrectionRevision == revision, self.manualWakeRevision == wakeRevision,
+                              SleepUpgradeReconciliation.shouldCommitMorningPass(
+                                  capturedCanonicalGeneration: canonicalGeneration,
+                                  currentCanonicalGeneration: self.canonicalSleepGeneration,
+                                  capturedCorrectionRevision: revision,
+                                  currentCorrectionRevision: self.sleepCorrectionRevision,
+                                  capturedWakeRevision: wakeRevision,
+                                  currentWakeRevision: self.manualWakeRevision,
+                                  capturedUpgradePending: upgradeReconcile,
+                                  currentUpgradePending: self.upgradeReconciliationPending
+                              ),
                               self.latestSleepSession?.lifecycleID == cached?.lifecycleID,
                               self.historyForegroundActive else { return }
                         self.lastMorningEvaluatedTailUnix = rowTailUnix
@@ -1970,7 +2038,16 @@ final class BandLink: NSObject, ObservableObject {
                 let completedDay = nightlyDay
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.immediateSleepRequest == request,
-                          self.sleepCorrectionRevision == revision, self.manualWakeRevision == wakeRevision,
+                          SleepUpgradeReconciliation.shouldCommitMorningPass(
+                              capturedCanonicalGeneration: canonicalGeneration,
+                              currentCanonicalGeneration: self.canonicalSleepGeneration,
+                              capturedCorrectionRevision: revision,
+                              currentCorrectionRevision: self.sleepCorrectionRevision,
+                              capturedWakeRevision: wakeRevision,
+                              currentWakeRevision: self.manualWakeRevision,
+                              capturedUpgradePending: upgradeReconcile,
+                              currentUpgradePending: self.upgradeReconciliationPending
+                          ),
                           (cached == nil || self.latestSleepSession?.lifecycleID == cached?.lifecycleID ||
                               self.latestSleepSession?.matchesSameLogicalNight(expectedSessionID: cached?.lifecycleID) == true),
                           self.historyForegroundActive else { return }
@@ -4113,12 +4190,17 @@ final class BandLink: NSObject, ObservableObject {
 
     private func merge(
         _ fresh: [DayMetrics], coverageStart: Int? = nil, coverageEnd: Int? = nil,
-        editedDays: Set<String> = []
+        editedDays: Set<String> = [],
+        upgradeReconcile: Bool = false
     ) {
         guard !fresh.isEmpty else { return }
         let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
-        let previousEditedDays = Set((summary?.sleepSessions ?? []).filter(\.isEdited).compactMap { session in
-            JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: .current)
+        let previousEditedDays = Set((summary?.sleepSessions ?? []).compactMap { session -> String? in
+            guard SleepCorrectionStore.times(for: session.sourcePeriod, overrides: overrides) != nil else { return nil }
+            return JournalStore.dayKey(
+                for: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)),
+                calendar: SleepReliabilityV5.wakeDayCalendar(for: session)
+            )
         })
         var map = Dictionary(uniqueKeysWithValues: days.map { ($0.dateKey, $0) })
         // A short subsequent capture must not erase a fuller day's steps.
@@ -4134,7 +4216,8 @@ final class BandLink: NSObject, ObservableObject {
             let replacesSleep = DailyAnalysis.replacesSleep(
                 previous: previous, fresh: day, coverageStart: coverageStart, coverageEnd: coverageEnd,
                 isEdited: editedDays.contains(day.dateKey),
-                previousIsEdited: isPrevEdited
+                previousIsEdited: isPrevEdited,
+                upgradeReconcile: upgradeReconcile
             )
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day, replacesSleep: replacesSleep)
         }
