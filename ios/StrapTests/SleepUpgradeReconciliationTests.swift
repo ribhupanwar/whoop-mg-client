@@ -33,7 +33,7 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
             skinTempC: nil,
             tempAux1C: nil,
             tempAux2C: nil,
-            sleepStateByte: sleepState.map { UInt8(clamping: $0) },
+            sleepStateByte: sleepState.map { ($0 & 0x03) << 4 },
             sleepState: sleepState,
             cardiacFlags: wearing ? 0x04 : 0x00,
             hrQualityFlags: nil,
@@ -75,7 +75,8 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         )
 
         let rows = makeRows(from: nightStart, to: nightStart + 6 * 3600)
-        let completeSession = SleepSession.make(
+        var summary = CaptureSummary.make(samples: rows, sex: .male, maxHR: 190)
+        let completeSession = summary.latestSleepSession ?? SleepSession.make(
             samples: rows,
             period: SleepPeriod(
                 startUnix: nightStart,
@@ -85,10 +86,9 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
                 wakeEvents: 0
             )
         )
-        var summary = CaptureSummary.empty
         summary.sleepSessions = [completeSession]
-        summary.firstUnix = nightStart
-        summary.lastUnix = nightStart + 6 * 3600 - 1
+        summary.confirmedOnsetSessionID = completeSession.lifecycleID
+        summary.confirmedWakeSessionID = completeSession.lifecycleID
 
         // 1. First upgrade onto build-stamped IPA with persisted metrics queues reconciliation.
         XCTAssertTrue(
@@ -136,7 +136,8 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
 
         // 4. Matching stamp with pending publication or missing sleep score triggers reconciliation.
         var pendingSummary = summary
-        pendingSummary.unscoredSleepSessionIDs = [completeSession.lifecycleID]
+        pendingSummary.confirmedWakeSessionID = nil
+        pendingSummary.retainedPendingSleepIDs = [completeSession.lifecycleID]
         XCTAssertEqual(
             SleepUpgradeReconciliation.evaluateLaunch(
                 previousStamp: newStamp,
@@ -260,6 +261,8 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         // 4. DayMetrics (Home My Day, Sleep Performance, Recovery) reconcile onto the exact same session.
         var summary = freshSummary
         summary.sleepSessions = reconciled
+        summary.confirmedOnsetSessionID = updatedSession.lifecycleID
+        summary.confirmedWakeSessionID = updatedSession.lifecycleID
         let freshDays = DailyAnalysis.metrics(
             from: reloadedRows,
             sex: .male,
