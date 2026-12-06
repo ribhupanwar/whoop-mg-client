@@ -29,7 +29,6 @@ final class SleepMorningChampionshipTests: XCTestCase {
             ),
             heartRate: wearing ? hr : 0,
             rrIntervalsMS: rr,
-            rrPaddingValid: rrPaddingValid,
             dynamicAccelG: accel,
             gravityXG: 0,
             gravityYG: 0,
@@ -49,7 +48,8 @@ final class SleepMorningChampionshipTests: XCTestCase {
             spo2CandidateKind: .absent,
             signalQualityLogVariance: nil,
             psnrB: nil,
-            psnrA: nil
+            psnrA: nil,
+            rrPaddingValid: rrPaddingValid
         )
     }
 
@@ -68,10 +68,10 @@ final class SleepMorningChampionshipTests: XCTestCase {
         // extract the overnight sleep window rather than discarding the >12h run.
         let t0 = 1_794_900_000
         var rows: [V18Sample] = []
-        // 30m active evening reference
-        rows += (0..<1_800).map { makeSample(t0 - 1_800 + $0, hr: 88, rr: [680], accel: 0.25, state: 0) }
-        // 11h sedentary stillness at elevated waking HR (desk/reading)
-        rows += (0..<39_600).map { makeSample(t0 + $0, hr: 80, rr: [750], accel: 0.015, state: 0) }
+        // 30m active evening reference (activeMedian ~90 -> elevated threshold ~85)
+        rows += (0..<1_800).map { makeSample(t0 - 1_800 + $0, hr: 90, rr: [667], accel: 0.25, state: 0) }
+        // 11h sedentary stillness at elevated waking HR 88 (>85)
+        rows += (0..<39_600).map { makeSample(t0 + $0, hr: 88, rr: [682], accel: 0.015, state: 0) }
         // 7h overnight sleep with clear HR drop
         let sleepStart = t0 + 39_600
         rows += (0..<25_200).map { makeSample(sleepStart + $0, hr: 56, rr: [1070], accel: 0.005, state: 2) }
@@ -104,7 +104,7 @@ final class SleepMorningChampionshipTests: XCTestCase {
             let gz = isBathroom ? 0.3 : (isREM ? 0.99 + 0.02 * sin(Double(sec) * 0.3) : 1.0)
             rows.append(makeSample(start + sec, hr: hr, rr: [baseRR + mod], accel: accel, gravityZ: gz, state: isBathroom ? 3 : 2))
         }
-        let period = SleepPeriod(startUnix: start, endUnix: start + totalS - 1, meanHR: 60, quietFraction: 0.98, wakeEvents: 1)
+        let period = SleepPeriod(startUnix: start, endUnix: start + totalS - 1, quietFraction: 0.98, meanHR: 60, wakeEvents: 1)
 
         let prod = SleepStager.stage(samples: rows, period: period, decisionSink: nil, shadowV16: false)
         let v16 = SleepStager.stage(samples: rows, period: period, decisionSink: nil, shadowV16: true)
@@ -224,7 +224,7 @@ final class SleepMorningChampionshipTests: XCTestCase {
             let mod = Int(35.0 * sin(2 * .pi * 0.28 * Double(i)))
             return makeSample(start + i, hr: 60, rr: [1000 + mod], accel: 0.008, state: 2)
         }
-        let period = SleepPeriod(startUnix: start, endUnix: start + n - 1, meanHR: 60, quietFraction: 0.99, wakeEvents: 0)
+        let period = SleepPeriod(startUnix: start, endUnix: start + n - 1, quietFraction: 0.99, meanHR: 60, wakeEvents: 0)
 
         let t0 = Date()
         let staging = SleepStager.stage(samples: rows, period: period, decisionSink: nil, shadowV16: false)
