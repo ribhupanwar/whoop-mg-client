@@ -1527,6 +1527,27 @@ final class BandLink: NSObject, ObservableObject {
                     self.recalculateRetainedMetrics()
                     return
                 }
+                // Morning metrics may publish newer sleep sessions while this full
+                // recalculation is running, without updating summary.lastUnix.
+                // Never replace that newer result with a stale snapshot.
+                if SleepReliabilityV5.isStaleRecalculation(
+                    resultTail: finalFresh.lastUnix,
+                    shownTail: self.summary?.lastUnix,
+                    morningTail: self.lastMorningEvaluatedTailUnix
+                ) {
+                    self.isAnalyzingHistory = false
+                    self.historyProgress = nil
+                    // Coalesce retries: only restart when retained history has
+                    // advanced beyond the stale calculation's captured tail.
+                    // Otherwise wait for the next durable hydration notification.
+                    if (self.retainedHistoricalSamples.last?.unix ?? Int.min) > finalFresh.lastUnix {
+                        self.metricsRefreshPending = false
+                        self.recalculateRetainedMetrics()
+                    } else {
+                        self.metricsRefreshPending = true
+                    }
+                    return
+                }
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
                            editedDays: editedDays)
