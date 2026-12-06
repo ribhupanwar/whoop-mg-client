@@ -611,11 +611,20 @@ enum DailyAnalysis {
     static func replacesSleep(
         previous: DayMetrics, fresh: DayMetrics, coverageStart: Int?, coverageEnd: Int?,
         isEdited: Bool = false,
-        previousIsEdited: Bool = false
+        previousIsEdited: Bool = false,
+        upgradeReconcile: Bool = false
     ) -> Bool {
         guard fresh.sleepDurationReliable != nil else { return false }
         if isEdited && fresh.sleepStartUnix != nil { return true }
         if previousIsEdited && !isEdited { return false }
+        if upgradeReconcile,
+           let freshStart = fresh.sleepStartUnix,
+           let freshEnd = fresh.sleepEndUnix,
+           let first = coverageStart,
+           let last = coverageEnd,
+           first <= freshStart && freshEnd <= last {
+            return true
+        }
         guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else {
             return fresh.sleepStartUnix != nil
         }

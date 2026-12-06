@@ -90,11 +90,17 @@ enum SleepReliabilityV5 {
         cached: SleepSession?,
         rows: [V18Sample],
         nowUnix: Int,
-        lastEvaluatedTailUnix: Int? = nil
+        lastEvaluatedTailUnix: Int? = nil,
+        upgradeReconciling: Bool = false,
+        hasSavedCorrection: Bool? = nil
     ) -> Bool {
         guard let cached else { return true }
-        guard !cached.isEdited else { return false }
-        guard let lastRowUnix = rows.last?.unix else { return false }
+        let protectedEdit = hasSavedCorrection ?? cached.isEdited
+        guard !protectedEdit else { return false }
+        guard !rows.isEmpty, let lastRowUnix = rows.last?.unix else { return false }
+        if upgradeReconciling {
+            return true
+        }
         // If nothing newer has landed in SQLite since the last evaluation and
         // staging is already complete (or already attempted on this tail), skip.
         if let lastEvaluatedTailUnix, lastRowUnix <= lastEvaluatedTailUnix {
