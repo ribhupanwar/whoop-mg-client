@@ -560,17 +560,18 @@ enum DailyAnalysis {
                 steps: fresh.steps == nil && previous.steps == nil ? nil :
                     max(fresh.steps ?? 0, previous.steps ?? 0),
                 sleepDurationReliable: replacesSleep ? fresh.sleepDurationReliable : previous.sleepDurationReliable,
-                respiratoryRate: replacesSleep ? fresh.respiratoryRate : previous.respiratoryRate,
-                sleepPerformancePct: replacesSleep ? fresh.sleepPerformancePct : previous.sleepPerformancePct,
+                // Populate new fields from fresh when available, even if sleep not replaced.
+                respiratoryRate: fresh.respiratoryRate ?? previous.respiratoryRate,
+                sleepPerformancePct: fresh.sleepPerformancePct ?? previous.sleepPerformancePct,
                 zoneSeconds: fresh.zoneSeconds ?? previous.zoneSeconds,
                 awakeLnRMSSD: fresh.awakeLnRMSSD ?? previous.awakeLnRMSSD,
                 awakeRestingHR: fresh.awakeRestingHR ?? previous.awakeRestingHR,
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
-                respiratoryWindows: replacesSleep ? fresh.respiratoryWindows : previous.respiratoryWindows,
-                skinTemperatureC: replacesSleep ? fresh.skinTemperatureC : previous.skinTemperatureC,
-                skinTemperatureSeconds: replacesSleep ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
-                skinTemperatureSource: replacesSleep ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
-                oxygenCandidatePct: replacesSleep ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
+                respiratoryWindows: fresh.respiratoryWindows ?? previous.respiratoryWindows,
+                skinTemperatureC: fresh.skinTemperatureC ?? previous.skinTemperatureC,
+                skinTemperatureSeconds: fresh.skinTemperatureSeconds ?? previous.skinTemperatureSeconds,
+                skinTemperatureSource: fresh.skinTemperatureSource ?? previous.skinTemperatureSource,
+                oxygenCandidatePct: fresh.oxygenCandidatePct ?? previous.oxygenCandidatePct,
                 zoneCoverageStartUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageStartUnix : fresh.zoneCoverageStartUnix,
                 zoneCoverageEndUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageEndUnix : fresh.zoneCoverageEndUnix
             )

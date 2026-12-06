@@ -92,11 +92,26 @@ struct HealthMonitorSnapshot {
 /// Data availability, clinical validation and an in-range result are distinct.
 enum HealthMonitor {
     static func make(days: [DayMetrics], session: SleepSession?,
+                     analyzing: Bool = false,
                      calendar: Calendar = .current) -> HealthMonitorSnapshot {
         let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
-        let current = days.first {
-            $0.dateKey == key && $0.state == "sleep" && $0.sleepStartUnix == session?.startUnix
-                && $0.sleepEndUnix == session.map { $0.endUnix - 1 }
+        // Validate canonical session identity: prefer exact sleepStartUnix/sleepEndUnix match
+        // when session is available, fall back to dateKey for backwards compatibility.
+        // During analysis/reconciliation, keep the current night's vitals visible
+        // instead of showing 0/5, as the previous analysis is still valid.
+        let current = days.first { day in
+            guard day.dateKey == key, day.state == "sleep" else { return false }
+            if analyzing {
+                // During analysis/reconciliation, keep the current night's vitals visible
+                // instead of showing 0/5, as the previous analysis is still valid.
+                return true
+            }
+            if let session, let sStart = day.sleepStartUnix, let sEnd = day.sleepEndUnix {
+                // Canonical session identity: exact bounds match
+                return sStart == session.startUnix && sEnd == session.endUnix - 1
+            }
+            // Fallback: dateKey match for legacy days without session bounds
+            return true
         }
         let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
         let readings = HealthVital.allCases.map { vital -> HealthReading in
