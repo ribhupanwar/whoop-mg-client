@@ -538,8 +538,29 @@ enum DailyAnalysis {
 
     /// A corrected night owns its biometric inputs, including unavailable ones.
     /// Keep unrelated recorded totals when a partial sync cannot replace them.
+    ///
+    /// Every session-bound metric (RHR, HRV, respiratory rate and windows,
+    /// Sleep Performance, skin temperature and its provenance, oxygen candidate)
+    /// comes from exactly one sleep window. Each group is taken from `fresh`
+    /// or from `previous` as a unit, never field by field, so values calculated
+    /// from different windows cannot be combined. A legacy gap in `previous`
+    /// is filled from `fresh` only when both rows carry the same known sleep
+    /// bounds, and only for a group that is entirely absent in `previous`.
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool) -> DayMetrics {
-        return DayMetrics(
+        let sameSession: Bool = {
+            guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
+            return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
+        }()
+        let legacyFillAllowed = !replacesSleep && sameSession
+        let useFreshRespiratory = replacesSleep || (legacyFillAllowed
+            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil)
+        let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
+            && previous.sleepPerformancePct == nil)
+        let useFreshTemperature = replacesSleep || (legacyFillAllowed
+            && previous.skinTemperatureC == nil && previous.skinTemperatureSeconds == nil
+            && previous.skinTemperatureSource == nil)
+        let useFreshOxygen = replacesSleep || (legacyFillAllowed && previous.oxygenCandidatePct == nil)
+        var merged = DayMetrics(
                 dateKey: fresh.dateKey,
                 state: replacesSleep || fresh.state == "sleep" ? fresh.state : previous.state,
                 restingHR: replacesSleep ? fresh.restingHR : previous.restingHR,
@@ -560,21 +581,22 @@ enum DailyAnalysis {
                 steps: fresh.steps == nil && previous.steps == nil ? nil :
                     max(fresh.steps ?? 0, previous.steps ?? 0),
                 sleepDurationReliable: replacesSleep ? fresh.sleepDurationReliable : previous.sleepDurationReliable,
-                // Populate new fields from fresh when available, even if sleep not replaced.
-                respiratoryRate: fresh.respiratoryRate ?? previous.respiratoryRate,
-                sleepPerformancePct: fresh.sleepPerformancePct ?? previous.sleepPerformancePct,
+                respiratoryRate: useFreshRespiratory ? fresh.respiratoryRate : previous.respiratoryRate,
+                sleepPerformancePct: useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct,
                 zoneSeconds: fresh.zoneSeconds ?? previous.zoneSeconds,
                 awakeLnRMSSD: fresh.awakeLnRMSSD ?? previous.awakeLnRMSSD,
                 awakeRestingHR: fresh.awakeRestingHR ?? previous.awakeRestingHR,
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
-                respiratoryWindows: fresh.respiratoryWindows ?? previous.respiratoryWindows,
-                skinTemperatureC: fresh.skinTemperatureC ?? previous.skinTemperatureC,
-                skinTemperatureSeconds: fresh.skinTemperatureSeconds ?? previous.skinTemperatureSeconds,
-                skinTemperatureSource: fresh.skinTemperatureSource ?? previous.skinTemperatureSource,
-                oxygenCandidatePct: fresh.oxygenCandidatePct ?? previous.oxygenCandidatePct,
+                respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
+                skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
+                skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
+                skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
+                oxygenCandidatePct: useFreshOxygen ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
                 zoneCoverageStartUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageStartUnix : fresh.zoneCoverageStartUnix,
                 zoneCoverageEndUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageEndUnix : fresh.zoneCoverageEndUnix
             )
+        merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
+        return merged
     }
 
     /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
