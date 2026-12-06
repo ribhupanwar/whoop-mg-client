@@ -372,6 +372,25 @@ final class BandLink: NSObject, ObservableObject {
     private var hasUnsavedArchiveRecords = false
     @Published private(set) var historicalRestQualityReason = "Loading retained historical records…"
     private var metricsRequest = 0
+    /// Advances only after a meaningful change to published sleep state. A full-history
+    /// result captured before such a change must not overwrite it, even at the same tail.
+    private var sleepPublicationGeneration = 0
+    /// Bounded reruns after a full-history result is rejected in one trigger episode.
+    private var fullRecalcRetryAttempts = 0
+    /// True only while dispatching an immediate internal retry of recalculateRetainedMetrics.
+    /// Independent external episodes always reset fullRecalcRetryAttempts to 0.
+    private var nextFullRecalcIsInternalRetry = false
+    /// Attempt number of the morning pass currently running (0 for external triggers).
+    private var morningRetryAttempts = 0
+    /// True when the pending coalesced morning request came from an external trigger
+    /// rather than an internal mid-query invalidation retry.
+    private var pendingMorningIsExternal = false
+    /// Scheduled recovery after a morning result exhausted its retry budget.
+    private var morningRecoveryWork: DispatchWorkItem?
+    /// Monotonic token invalidating cancelled or superseded recovery timers.
+    private var morningRecoveryToken = 0
+    /// Recovery passes armed since the last external trigger or accepted publication.
+    private var morningRecoveryEpisodes = 0
     private var metricsRefreshPending = false
     private var sleepCorrectionRevision = 0
     private var lastCheckpointCount = 0
@@ -1260,7 +1279,13 @@ final class BandLink: NSObject, ObservableObject {
             isAnalyzingHistory = false
             return
         }
+        fullRecalcRetryAttempts = SleepPublicationGuard.initialFullRecalcRetryAttempts(
+            isInternalRetry: nextFullRecalcIsInternalRetry,
+            currentAttempts: fullRecalcRetryAttempts
+        )
+        nextFullRecalcIsInternalRetry = false
         let request = metricsRequest
+        let sleepGenerationAtStart = sleepPublicationGeneration
         let correctionRevision = sleepCorrectionRevision
         let wakeRevision = manualWakeRevision
         let syncGeneration = historySyncGeneration
@@ -1527,27 +1552,50 @@ final class BandLink: NSObject, ObservableObject {
                     self.recalculateRetainedMetrics()
                     return
                 }
-                // Morning metrics may publish newer sleep sessions while this full
-                // recalculation is running, without updating summary.lastUnix.
-                // Never replace that newer result with a stale snapshot.
-                if SleepReliabilityV5.isStaleRecalculation(
-                    resultTail: finalFresh.lastUnix ?? (samples.last?.unix ?? Int.min),
-                    shownTail: self.summary?.lastUnix,
-                    morningTail: self.lastMorningEvaluatedTailUnix
-                ) {
+                let resultTail = finalFresh.lastUnix ?? (samples.last?.unix ?? Int.min)
+                let retainedTail = self.retainedHistoricalSamples.last?.unix ?? Int.min
+                let shownTail = self.summary?.lastUnix
+                let morningTail = self.lastMorningEvaluatedTailUnix
+                // A tail comparison cannot see a same-tail morning publication. The
+                // generation counter detects it, while retainedTailCanResolveStaleResult
+                // avoids doomed reruns when retained history has not caught up yet.
+                let decision = SleepPublicationGuard.fullResultDecision(
+                    sleepGenerationChanged: self.sleepPublicationGeneration != sleepGenerationAtStart,
+                    tailStale: SleepReliabilityV5.isStaleRecalculation(
+                        resultTail: resultTail,
+                        shownTail: shownTail,
+                        morningTail: morningTail
+                    ),
+                    retainedAdvanced: SleepPublicationGuard.retainedTailCanResolveStaleResult(
+                        resultTail: resultTail,
+                        retainedTail: retainedTail,
+                        shownTail: shownTail,
+                        morningTail: morningTail
+                    ),
+                    retryAttempts: self.fullRecalcRetryAttempts
+                )
+                if decision != .publish {
                     self.isAnalyzingHistory = false
                     self.historyProgress = nil
-                    // Coalesce retries: only restart when retained history has
-                    // advanced beyond the stale calculation's captured tail.
-                    // Otherwise wait for the next durable hydration notification.
-                    if (self.retainedHistoricalSamples.last?.unix ?? Int.min) > (finalFresh.lastUnix ?? (samples.last?.unix ?? Int.min)) {
+                    switch decision {
+                    case .retryFromFreshSnapshot:
+                        self.fullRecalcRetryAttempts += 1
+                        self.nextFullRecalcIsInternalRetry = true
                         self.metricsRefreshPending = false
                         self.recalculateRetainedMetrics()
-                    } else {
+                        if self.nextFullRecalcIsInternalRetry {
+                            // Returned before starting; clear retry state so it cannot leak.
+                            self.nextFullRecalcIsInternalRetry = false
+                            self.fullRecalcRetryAttempts = 0
+                        }
+                    case .deferToNextTrigger, .publish:
+                        // Bounded: the next durable hydration trigger starts a fresh episode.
+                        self.fullRecalcRetryAttempts = 0
                         self.metricsRefreshPending = true
                     }
                     return
                 }
+                self.fullRecalcRetryAttempts = 0
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
                            editedDays: editedDays)
@@ -1663,6 +1711,16 @@ final class BandLink: NSObject, ObservableObject {
     func resetLatestSleepCorrection(expectedSessionID: String) {
         guard !isAnalyzingHistory, !hasIncompleteHistory, let session = latestSleepSession,
               session.lifecycleID == expectedSessionID else { return }
+        let previousSummary = summary
+        let previousSession = latestSleepSession
+        let previousCorrectionRevision = sleepCorrectionRevision
+        defer {
+            if summary != previousSummary || latestSleepSession != previousSession {
+                if sleepCorrectionRevision == previousCorrectionRevision {
+                    sleepPublicationGeneration += 1
+                }
+            }
+        }
         let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
         let source = session.sourcePeriod
         let updated = SleepCorrectionStore.removing(for: source, overrides: overrides,
@@ -1700,6 +1758,7 @@ final class BandLink: NSObject, ObservableObject {
 
     func notifySleepCorrectionChanged() {
         sleepCorrectionRevision += 1
+        sleepPublicationGeneration += 1
         immediateSleepRequest += 1
         immediateRecoveryDay = nil
         analysisCancellation?.cancel()
@@ -1775,6 +1834,7 @@ final class BandLink: NSObject, ObservableObject {
             defaults.set(Int(Date().timeIntervalSince1970), forKey: "strap.manuallyEndedSleepAtUnix")
         }
         manualWakeRevision += 1
+        sleepPublicationGeneration += 1
         analysisCancellation?.cancel()
         if fresh.latestSleepWakePending {
             fresh.confirmedWakeSessionID = session.lifecycleID
@@ -1796,8 +1856,117 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Independent single-flight latest-night lane. Only durable SQLite rows
     /// enter this lane. No BLE ACK or archive-writer queue is blocked by scoring.
-    private func scheduleMorningMetrics(reason: String, force: Bool = false) {
-        guard historyForegroundActive else { return }
+    /// Cancels any pending recovery timer and invalidates its token so an already-
+    /// queued callback cannot fire after a fresh external trigger or accepted publication.
+    private func cancelMorningRecovery(resetEpisodes: Bool) {
+        morningRecoveryToken &+= 1
+        morningRecoveryWork?.cancel()
+        morningRecoveryWork = nil
+        if resetEpisodes {
+            morningRecoveryEpisodes = 0
+        }
+    }
+
+    /// Preserves pending morning work when the app is backgrounded so foreground
+    /// resume executes it without losing manual priority or external eligibility.
+    private func preservePendingMorningWork(reason: String, isExternal: Bool) {
+        morningPassPending = true
+        pendingMorningReason = SleepReliabilityV5.prioritizedMorningReason(
+            existing: pendingMorningReason, incoming: reason
+        )
+        if isExternal && reason != SleepPublicationGuard.recoveryReason {
+            pendingMorningIsExternal = true
+        }
+    }
+
+    /// Schedules one bounded recovery pass after the retry budget is exhausted. Each
+    /// armed episode costs one SQLite read pass, delays grow per episode, and the episode
+    /// count resets only on an external trigger or an accepted publication.
+    private func armMorningRecovery() {
+        guard historyForegroundActive else {
+            preservePendingMorningWork(reason: SleepPublicationGuard.recoveryReason, isExternal: false)
+            return
+        }
+        guard SleepPublicationGuard.recoveryAllowed(episodes: morningRecoveryEpisodes) else {
+            BLEDiagnosticLog.shared.log("morningMetrics outcome=recovery_exhausted episodes=\(self.morningRecoveryEpisodes)")
+            return
+        }
+        let delay = SleepPublicationGuard.recoveryDelaySeconds(episode: morningRecoveryEpisodes)
+        morningRecoveryEpisodes += 1
+        morningRecoveryToken &+= 1
+        let token = morningRecoveryToken
+        morningRecoveryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.morningRecoveryToken == token else { return }
+            self.morningRecoveryWork = nil
+            self.scheduleMorningMetrics(reason: SleepPublicationGuard.recoveryReason, force: true)
+        }
+        morningRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Records an invalidated or coalesced morning request. The deferred block in
+    /// scheduleMorningMetrics consumes it exactly once after the running pass ends.
+    private func requestMorningRetry(reason: String) {
+        guard morningPassRunning else {
+            // Defensive: no deferred block exists to consume a flag set while idle.
+            switch SleepPublicationGuard.deferredMorningAction(
+                foregroundActive: historyForegroundActive,
+                pendingReason: reason,
+                pendingIsExternal: false,
+                currentAttempts: morningRetryAttempts
+            ) {
+            case .preserveForForeground:
+                preservePendingMorningWork(reason: reason, isExternal: false)
+            case .startFreshExternal(let freshReason):
+                scheduleMorningMetrics(reason: freshReason, force: true, retryAttempt: 0)
+            case .rerun(let retryReason, let nextAttempt):
+                scheduleMorningMetrics(reason: retryReason, force: true, retryAttempt: nextAttempt)
+            case .capAndRecover(let cappedReason):
+                BLEDiagnosticLog.shared.log("morningMetrics reason=\(cappedReason) outcome=retry_capped attempts=\(self.morningRetryAttempts)")
+                armMorningRecovery()
+            }
+            return
+        }
+        morningPassPending = true
+        pendingMorningReason = SleepReliabilityV5.prioritizedMorningReason(
+            existing: pendingMorningReason, incoming: reason
+        )
+    }
+
+    private func scheduleMorningMetrics(reason incomingReason: String, force incomingForce: Bool = false, retryAttempt incomingRetryAttempt: Int = 0) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleMorningMetrics(reason: incomingReason, force: incomingForce, retryAttempt: incomingRetryAttempt)
+            }
+            return
+        }
+        guard historyForegroundActive else {
+            if SleepPublicationGuard.shouldPreserveWhenBackgrounded(
+                reason: incomingReason, force: incomingForce, retryAttempt: incomingRetryAttempt
+            ) {
+                preservePendingMorningWork(
+                    reason: incomingReason,
+                    isExternal: SleepPublicationGuard.isExternalTrigger(reason: incomingReason, retryAttempt: incomingRetryAttempt)
+                )
+            }
+            return
+        }
+        let hasPendingPreserved = !morningPassRunning && morningPassPending
+        let prioritizedPreserved: String? = hasPendingPreserved
+            ? SleepReliabilityV5.prioritizedMorningReason(existing: pendingMorningReason, incoming: incomingReason)
+            : nil
+        let effective = SleepPublicationGuard.mergePreservedMorningTrigger(
+            hasPendingPreserved: hasPendingPreserved,
+            prioritizedPreservedReason: prioritizedPreserved,
+            preservedIsExternal: pendingMorningIsExternal,
+            incomingReason: incomingReason,
+            incomingForce: incomingForce,
+            incomingRetryAttempt: incomingRetryAttempt
+        )
+        let reason = effective.reason
+        let force = effective.force
+        let retryAttempt = effective.retryAttempt
         let now = Date()
         let today = JournalStore.dayKey(for: now)
         let cached = latestSleepSession
@@ -1806,29 +1975,47 @@ final class BandLink: NSObject, ObservableObject {
                                calendar: SleepReliabilityV5.wakeDayCalendar(for: $0)) == today
         } == true
         let publicationPending = summary?.latestSleepPublicationPending ?? true
-        if !SleepReliabilityV5.shouldRunBoundedMorningPass(
+        let needed = SleepPublicationGuard.morningPassStillNeeded(
+            cachedToday: cachedToday, publicationPending: publicationPending,
+            hasSleepAnalysis: lastSleepAnalysis != nil || estimatedSleepPerformance != nil,
+            hasRecoveryNight: recoveryNight != nil
+        )
+        let cooldownOpen = SleepReliabilityV5.shouldRunBoundedMorningPass(
             reason: reason, force: force, now: now, lastPassAt: lastMorningPassAt,
             cachedToday: cachedToday, publicationPending: publicationPending,
             hasSleepAnalysis: lastSleepAnalysis != nil || estimatedSleepPerformance != nil,
             hasRecoveryNight: recoveryNight != nil
+        )
+        switch SleepPublicationGuard.morningTriggerAction(
+            running: morningPassRunning, force: force, needed: needed, cooldownOpen: cooldownOpen
         ) {
+        case .drop:
             return
-        }
-        if morningPassRunning {
-            // A durable commit or manual confirmation arriving mid-query deserves
-            // one coalesced pass preserving highest-priority urgency.
-            morningPassPending = true
-            pendingMorningReason = SleepReliabilityV5.prioritizedMorningReason(
-                existing: pendingMorningReason, incoming: reason
-            )
-            if reason == "manual_end" || reason == "manual_correction" {
+        case .coalesce:
+            // A durable commit or manual confirmation arriving mid-query becomes one
+            // coalesced rerun. External triggers start a fresh eligible episode instead
+            // of inheriting the running pass's retry or recovery budget.
+            if effective.isExternal {
+                pendingMorningIsExternal = true
+            }
+            requestMorningRetry(reason: reason)
+            if SleepPublicationGuard.isManualReason(reason) {
                 immediateSleepRequest += 1
             }
             return
+        case .start:
+            break
         }
         lastMorningPassAt = now
         morningPassRunning = true
+        morningPassPending = false
         pendingMorningReason = nil
+        pendingMorningIsExternal = false
+        morningRetryAttempts = retryAttempt
+        if effective.isExternal {
+            // An external trigger starts a fresh episode and supersedes a scheduled recovery.
+            cancelMorningRecovery(resetEpisodes: true)
+        }
         immediateSleepRequest += 1
         let request = immediateSleepRequest
         let revision = sleepCorrectionRevision
@@ -1854,11 +2041,37 @@ final class BandLink: NSObject, ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.morningPassRunning = false
-                    if self.morningPassPending {
-                        let coalescedReason = self.pendingMorningReason ?? "coalesced"
+                    guard self.morningPassPending else { return }
+                    let coalescedReason = self.pendingMorningReason ?? "coalesced"
+                    switch SleepPublicationGuard.deferredMorningAction(
+                        foregroundActive: self.historyForegroundActive,
+                        pendingReason: coalescedReason,
+                        pendingIsExternal: self.pendingMorningIsExternal,
+                        currentAttempts: self.morningRetryAttempts
+                    ) {
+                    case .preserveForForeground:
+                        // Retain pending flags until foreground resumes.
+                        break
+                    case .startFreshExternal(let freshReason):
                         self.morningPassPending = false
                         self.pendingMorningReason = nil
-                        self.scheduleMorningMetrics(reason: coalescedReason, force: true)
+                        self.pendingMorningIsExternal = false
+                        self.scheduleMorningMetrics(reason: freshReason, force: true, retryAttempt: 0)
+                    case .rerun(let retryReason, let nextAttempt):
+                        self.morningPassPending = false
+                        self.pendingMorningReason = nil
+                        self.pendingMorningIsExternal = false
+                        self.scheduleMorningMetrics(reason: retryReason, force: true,
+                                                    retryAttempt: nextAttempt)
+                    case .capAndRecover(let cappedReason):
+                        self.morningPassPending = false
+                        self.pendingMorningReason = nil
+                        self.pendingMorningIsExternal = false
+                        // End Sleep confirmation is persisted in UserDefaults and re-read by
+                        // the next pass, so capping publication retries does not discard it.
+                        // Bounded recovery or the next external/foreground trigger recovers it.
+                        BLEDiagnosticLog.shared.log("morningMetrics reason=\(cappedReason) outcome=retry_capped attempts=\(self.morningRetryAttempts)")
+                        self.armMorningRecovery()
                     }
                 }
             }
@@ -1918,13 +2131,23 @@ final class BandLink: NSObject, ObservableObject {
                 guard onset && wake else {
                     BLEDiagnosticLog.shared.log("morningMetrics reason=\(reason) outcome=provisional_published onset=\(onset) wake=\(wake) fetchMs=\(fetchMS)")
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.immediateSleepRequest == request,
+                        guard let self else { return }
+                        guard self.historyForegroundActive else {
+                            self.preservePendingMorningWork(
+                                reason: reason,
+                                isExternal: SleepPublicationGuard.isExternalTrigger(reason: reason, retryAttempt: retryAttempt)
+                            )
+                            return
+                        }
+                        guard self.immediateSleepRequest == request,
                               self.sleepCorrectionRevision == revision, self.manualWakeRevision == wakeRevision,
-                              self.latestSleepSession?.lifecycleID == cached?.lifecycleID,
-                              self.historyForegroundActive else { return }
+                              self.latestSleepSession?.lifecycleID == cached?.lifecycleID else {
+                            // Invalidated mid-query: request a rerun instead of dropping silently.
+                            self.requestMorningRetry(reason: reason)
+                            return
+                        }
                         guard SleepReliabilityV5.morningSnapshotMatches(captured: previousSummary, current: self.summary) else {
-                            self.morningPassPending = true
-                            self.pendingMorningReason = SleepReliabilityV5.prioritizedMorningReason(existing: self.pendingMorningReason, incoming: reason)
+                            self.requestMorningRetry(reason: reason)
                             return
                         }
                         var fresh = self.summary ?? .empty
@@ -1932,7 +2155,29 @@ final class BandLink: NSObject, ObservableObject {
                         fresh.sleepStaging = session.staging
                         fresh.confirmedOnsetSessionID = onset ? session.lifecycleID : nil
                         fresh.confirmedWakeSessionID = wake ? session.lifecycleID : nil
-                        guard fresh.latestSleepSession == session else { return }
+                        guard fresh.latestSleepSession == session else {
+                            if SleepPublicationGuard.morningFailureAction(for: .sessionProtectionRejected) == .requestRetry {
+                                self.requestMorningRetry(reason: reason)
+                            } else {
+                                BLEDiagnosticLog.shared.log("morningMetrics reason=\(reason) outcome=session_protection_rejected")
+                            }
+                            return
+                        }
+                        let previousSummarySnapshot = self.summary
+                        let clearedScoreOrRecovery = (self.latestSleepSession != session) && (
+                            self.lastSleepAnalysis != nil ||
+                            self.estimatedSleepPerformance != nil ||
+                            self.immediateRecoveryDay != nil
+                        )
+                        defer {
+                            if SleepPublicationGuard.shouldAdvanceSleepGeneration(
+                                summaryChanged: self.summary != previousSummarySnapshot,
+                                scoreOrRecoveryChanged: clearedScoreOrRecovery
+                            ) {
+                                self.sleepPublicationGeneration += 1
+                            }
+                            self.cancelMorningRecovery(resetEpisodes: true)
+                        }
                         self.lastMorningEvaluatedTailUnix = rowTailUnix
                         if self.latestSleepSession != session {
                             self.lastSleepAnalysis = nil
@@ -2000,14 +2245,23 @@ final class BandLink: NSObject, ObservableObject {
                 nightlyDay?.sleepPerformancePct = session.isComplete ? report?.performancePct : nil
                 let completedDay = nightlyDay
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.immediateSleepRequest == request,
+                    guard let self else { return }
+                    guard self.historyForegroundActive else {
+                        self.preservePendingMorningWork(
+                            reason: reason,
+                            isExternal: SleepPublicationGuard.isExternalTrigger(reason: reason, retryAttempt: retryAttempt)
+                        )
+                        return
+                    }
+                    guard self.immediateSleepRequest == request,
                           self.sleepCorrectionRevision == revision, self.manualWakeRevision == wakeRevision,
                           (cached == nil || self.latestSleepSession?.lifecycleID == cached?.lifecycleID ||
-                              self.latestSleepSession?.matchesSameLogicalNight(expectedSessionID: cached?.lifecycleID) == true),
-                          self.historyForegroundActive else { return }
+                              self.latestSleepSession?.matchesSameLogicalNight(expectedSessionID: cached?.lifecycleID) == true) else {
+                        self.requestMorningRetry(reason: reason)
+                        return
+                    }
                     guard SleepReliabilityV5.morningSnapshotMatches(captured: previousSummary, current: self.summary) else {
-                        self.morningPassPending = true
-                        self.pendingMorningReason = SleepReliabilityV5.prioritizedMorningReason(existing: self.pendingMorningReason, incoming: reason)
+                        self.requestMorningRetry(reason: reason)
                         return
                     }
                     var fresh = self.summary ?? .empty
@@ -2017,7 +2271,37 @@ final class BandLink: NSObject, ObservableObject {
                     fresh.sleepStaging = session.staging
                     fresh.confirmedOnsetSessionID = session.lifecycleID
                     fresh.confirmedWakeSessionID = session.lifecycleID
-                    guard fresh.latestSleepSession == session else { return }
+                    guard fresh.latestSleepSession == session else {
+                        if SleepPublicationGuard.morningFailureAction(for: .sessionProtectionRejected) == .requestRetry {
+                            self.requestMorningRetry(reason: reason)
+                        } else {
+                            BLEDiagnosticLog.shared.log("morningMetrics reason=\(reason) outcome=session_protection_rejected")
+                        }
+                        return
+                    }
+                    let previousSummarySnapshot = self.summary
+                    let previousSession = self.latestSleepSession
+                    let previousAnalysisHours = self.lastSleepAnalysis?.hours
+                    let previousAnalysisPct = self.lastSleepAnalysis?.performancePct
+                    let hadEstimatedPerformance = self.estimatedSleepPerformance != nil
+                    let hadImmediateRecovery = self.immediateRecoveryDay != nil
+                    defer {
+                        let summaryChanged = self.summary != previousSummarySnapshot ||
+                            self.latestSleepSession != previousSession
+                        let scoreOrRecoveryChanged =
+                            self.lastSleepAnalysis?.hours != previousAnalysisHours ||
+                            self.lastSleepAnalysis?.performancePct != previousAnalysisPct ||
+                            (self.estimatedSleepPerformance != nil) != hadEstimatedPerformance ||
+                            (self.immediateRecoveryDay != nil) != hadImmediateRecovery ||
+                            (self.estimatedSleepPerformance != nil && hadEstimatedPerformance)
+                        if SleepPublicationGuard.shouldAdvanceSleepGeneration(
+                            summaryChanged: summaryChanged,
+                            scoreOrRecoveryChanged: scoreOrRecoveryChanged
+                        ) {
+                            self.sleepPublicationGeneration += 1
+                        }
+                        self.cancelMorningRecovery(resetEpisodes: true)
+                    }
                     self.lastMorningEvaluatedTailUnix = rowTailUnix
                     if self.latestSleepSession != session {
                         self.lastSleepAnalysis = nil
@@ -4021,6 +4305,13 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Explicit recovery only; archived evidence remains available for reversal.
     func restoreSavedSleep(_ candidate: SleepRecoveryVault.Candidate) throws {
+        let previousSummary = summary
+        let previousSession = latestSleepSession
+        defer {
+            if summary != previousSummary || latestSleepSession != previousSession {
+                sleepPublicationGeneration += 1
+            }
+        }
         let encoder = JSONEncoder()
         if let previous = summary {
             try SleepRecoveryVault.preserve(encoder.encode(previous), key: Keys.summary)
