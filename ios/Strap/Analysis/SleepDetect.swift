@@ -1233,7 +1233,7 @@ enum SleepDetect {
             }
             if gap > maxAwakeningGapS {
                 let confirmedExtended = confirmedExtendedNocturnalResumption(
-                    current, next, gapSamples: gapSamples, samples: samples, quietAccelG: quietAccelG
+                    current, next, gapSamples: gapSamples, samples: samples, quietAccelG: quietAccelG, calendar: calendar
                 )
                 // Wear coverage alone cannot establish an in-bed awakening.
                 // Count distinct observed seconds and veto sustained active gaps.
@@ -1305,12 +1305,11 @@ enum SleepDetect {
     /// Coarse band state alone is not a physiological sleep stage.
     private static func confirmedExtendedNocturnalResumption(
         _ previous: SleepPeriod, _ next: SleepPeriod,
-        gapSamples: [V18Sample], samples: [V18Sample], quietAccelG: Double
+        gapSamples: [V18Sample], samples: [V18Sample], quietAccelG: Double, calendar: Calendar
     ) -> Bool {
         let gap = next.startUnix - previous.endUnix - 1
         guard gap > 30 * 60, gap <= 60 * 60,
               previous.durationS >= 45 * 60, next.durationS >= 45 * 60 else { return false }
-        let calendar = Calendar.current
         let wake = Date(timeIntervalSince1970: Double(previous.endUnix))
         let resume = Date(timeIntervalSince1970: Double(next.startUnix))
         guard calendar.isDate(wake, inSameDayAs: resume),

@@ -157,6 +157,29 @@ enum SleepReliabilityV5 {
         return .accepted(sessionID: session.lifecycleID)
     }
 
+    /// A bounded result was computed from the captured sleep history. An equal
+    /// latest ID alone cannot protect unrelated or corrected historical sessions.
+    static func morningSnapshotMatches(captured: CaptureSummary?, current: CaptureSummary?) -> Bool {
+        captured?.sleepSessions == current?.sleepSessions &&
+        captured?.confirmedWakeSessionID == current?.confirmedWakeSessionID &&
+        captured?.confirmedOnsetSessionID == current?.confirmedOnsetSessionID &&
+        captured?.retainedPendingSleepIDs == current?.retainedPendingSleepIDs
+    }
+
+    /// Match the detector's verified-window RTC safety bound. This is not a
+    /// relaxation of sleep evidence or staging coverage requirements.
+    static func canPublishMorningWindow(_ session: SleepSession) -> Bool {
+        session.endUnix > session.startUnix && session.endUnix - session.startUnix <= 24 * 3600
+    }
+
+    /// A full-history calculation must not overwrite a morning pass based on newer rows.
+    /// The morning path may update sleepSessions without updating summary.lastUnix,
+    /// so both published and evaluated sample tails are needed.
+    static func isStaleRecalculation(resultTail: Int, shownTail: Int?, morningTail: Int?) -> Bool {
+        let newestPublishedTail = max(shownTail ?? Int.min, morningTail ?? Int.min)
+        return newestPublishedTail > resultTail
+    }
+
     /// Resolves calendar grouping using the session's recorded timezone first so
     /// travel or midnight crossings stay consistent with `SleepSession.classification`.
     static func wakeDayCalendar(for session: SleepSession, fallback: Calendar = .current) -> Calendar {
