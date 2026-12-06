@@ -177,6 +177,47 @@ enum SleepUpgradeReconciliation {
         let overlapCount = samples.reduce(into: 0) { count, sample in
             if sample.unix >= old.startUnix && sample.unix < old.endUnix { count += 1 }
         }
-        return overlapCount >= 300 ? incomplete : nil
+        return overlapCount >= min(30 * 60, min(oldEnd - oldStart, endUnix - startUnix) / 2)
+    }
+
+    struct UpgradeSettlement: Equatable {
+        let persistReconciledStamp: Bool
+        let clearUpgradePending: Bool
+        let clearReconcilingFlag: Bool
+    }
+
+    /// Lower unix timestamp for bounded morning SQLite reads. Always includes enough
+    /// preceding active-waking context and early-evening bedtimes even when a stale
+    /// cached session started late (e.g. 22:41 when true onset was 21:37) or when the
+    /// app is opened many hours later the next day.
+    static func morningSQLiteQueryLowerUnix(currentSession: SleepSession?, nowUnix: Int) -> Int {
+        let lookbackWindow = max(1, nowUnix - 24 * 3600)
+        guard let currentSession else { return lookbackWindow }
+        let sessionAnchored = min(currentSession.startUnix - 6 * 3600, currentSession.endUnix - 20 * 3600)
+        return max(1, min(lookbackWindow, sessionAnchored))
+    }
+
+    /// Determines whether upgrade reconciliation has genuinely settled and is safe
+    /// to acknowledge alongside persisted snapshot durability.
+    static func evaluateSettlement(
+        summary: CaptureSummary?,
+        days: [DayMetrics],
+        samples: [V18Sample],
+        hasUnsavedArchiveRecords: Bool,
+        hasIncompleteHistory: Bool,
+        hasPendingLocalWork: Bool
+    ) -> UpgradeSettlement {
+        let settled = !hasPendingLocalWork && shouldPersistReconciledStamp(
+            summary: summary,
+            days: days,
+            samples: samples,
+            hasUnsavedArchiveRecords: hasUnsavedArchiveRecords,
+            hasIncompleteHistory: hasIncompleteHistory
+        )
+        return UpgradeSettlement(
+            persistReconciledStamp: settled,
+            clearUpgradePending: settled,
+            clearReconcilingFlag: settled
+        )
     }
 }
