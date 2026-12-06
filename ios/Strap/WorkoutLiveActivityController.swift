@@ -76,7 +76,7 @@ final class WorkoutLiveActivityController {
                 distanceMeters: Double, elapsedSeconds: Int, steps: Int? = nil,
                 stepsObservedAt: Date? = nil, isConnected: Bool = true,
                 estimatedStrain: Double? = nil, estimatedActiveCalories: Int? = nil,
-                stepsAreEstimated: Bool = false) {
+                stepsAreEstimated: Bool = false, cadenceSPM: Double? = nil) {
         guard let session, phase == .recording || phase == .paused else { return }
         let now = Date()
         let bpm = isConnected ? heartRate.flatMap { (35...220).contains($0) ? $0 : nil } : nil
@@ -96,11 +96,13 @@ final class WorkoutLiveActivityController {
             paceSecondsPerKilometer: pace, steps: steps, stepsObservedAt: stepsObservedAt,
             elapsedSeconds: clampedElapsed, timerAnchor: anchor, isConnected: isConnected,
             estimatedStrain: estimatedStrain, estimatedActiveCalories: estimatedActiveCalories,
-            paused: paused, lastSampleAt: now, stepsAreEstimated: stepsAreEstimated
+            paused: paused, lastSampleAt: now, stepsAreEstimated: stepsAreEstimated,
+            cadenceSPM: cadenceSPM
         )
         let urgentTransition = lastState?.paused != state.paused
             || lastState?.isConnected != state.isConnected
         let stepsChanged = lastState?.steps != state.steps
+            || lastState?.cadenceSPM != state.cadenceSPM
             || lastState?.stepsAreEstimated != state.stepsAreEstimated
             || (!stepsAreEstimated && lastState?.stepsObservedAt != state.stepsObservedAt)
         if urgentTransition {
@@ -137,8 +139,33 @@ final class WorkoutLiveActivityController {
         }
     }
 
-    func end() {
+    func end(finalSession: WorkoutSession? = nil, finalSteps: Int? = nil, finalCadenceSPM: Double? = nil,
+             stepsObservedAt: Date? = nil, stepsAreEstimated: Bool = false, isConnected: Bool = true) {
         activityUpdates.cancel()
+        let finalContent: ActivityContent<WorkoutActivityAttributes.ContentState>?
+        if let finalSession {
+            let now = Date()
+            let state = WorkoutActivityAttributes.ContentState(
+                heartRate: lastState?.heartRate,
+                zone: lastState?.zone,
+                distanceMeters: finalSession.hasGPS ? max(0, finalSession.metrics.distanceMeters) : nil,
+                paceSecondsPerKilometer: lastState?.paceSecondsPerKilometer,
+                steps: finalSteps ?? finalSession.metrics.steps ?? lastState?.steps,
+                stepsObservedAt: stepsObservedAt ?? lastState?.stepsObservedAt,
+                elapsedSeconds: max(0, finalSession.metrics.elapsedSeconds),
+                timerAnchor: nil,
+                isConnected: isConnected,
+                estimatedStrain: finalSession.metrics.activityStrain ?? lastState?.estimatedStrain,
+                estimatedActiveCalories: finalSession.metrics.calories ?? lastState?.estimatedActiveCalories,
+                paused: false,
+                lastSampleAt: now,
+                stepsAreEstimated: stepsAreEstimated,
+                cadenceSPM: finalCadenceSPM ?? finalSession.metrics.cadenceSPM ?? lastState?.cadenceSPM
+            )
+            finalContent = ActivityContent(state: state, staleDate: now.addingTimeInterval(120))
+        } else {
+            finalContent = nil
+        }
         if let defaults = UserDefaults(suiteName: StepWidgetSnapshot.appGroup),
            defaults.object(forKey: StepWidgetSnapshot.workoutStorageKey) != nil {
             defaults.removeObject(forKey: StepWidgetSnapshot.workoutStorageKey)
@@ -151,7 +178,7 @@ final class WorkoutLiveActivityController {
         enqueue {
             let targets = Activity<WorkoutActivityAttributes>.activities
             for activity in targets {
-                await activity.end(nil, dismissalPolicy: .immediate)
+                await activity.end(finalContent, dismissalPolicy: .immediate)
             }
         }
     }
