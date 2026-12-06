@@ -104,7 +104,10 @@ enum SleepDetect {
             let end = index
             let fullRun = Array(ordered[start..<end])
             let fullDuration = fullRun[fullRun.count - 1].unix - fullRun[0].unix + 1
-            guard fullDuration >= minSleepS else { continue }
+            guard fullDuration >= minSleepS else {
+                traceSink?(["gate": "fullRunDuration", "verdict": "dropped", "duration": fullDuration, "minSleepS": minSleepS])
+                continue
+            }
 
             let runSegments = splitRunAtHRTransitions(
                 fullRun, activeMedian: activeMedian, hrDropBPM: hrDropBPM, minSegmentS: minSleepS
@@ -114,16 +117,17 @@ enum SleepDetect {
                             "segmentStart": run[0].unix, "segmentEnd": run[run.count - 1].unix,
                             "awakeHR": activeMedian])
                 let duration = run[run.count - 1].unix - run[0].unix + 1
-                guard duration >= minSleepS else { continue }
-            // A short evening rest or lying still is easily mistaken for
-            // sleep by actigraphy plus HR drop. Require substantially longer
-            // evidence for daytime/evening sleep candidates. Overnight
-            // sessions retain the original minimum for fragmented sleep.
-            let startHour = calendar.component(
-                .hour, from: Date(timeIntervalSince1970: TimeInterval(run[0].unix))
-            )
-            let daytime = (8..<22).contains(startHour)
-            if daytime && duration < max(minSleepS, 90 * 60) { continue }
+                let startHour = calendar.component(
+                    .hour, from: Date(timeIntervalSince1970: TimeInterval(run[0].unix))
+                )
+                let isNocturnal = startHour >= 22 || startHour < 8
+                // Nocturnal segments can be shorter (30 min) if they have corroborating evidence,
+                // to enable WASO merging. Daytime segments still require full minimum.
+                let segmentMinSleepS = isNocturnal ? 30 * 60 : minSleepS
+                guard duration >= segmentMinSleepS else {
+                    traceSink?(["gate": "minSleep", "verdict": "dropped", "duration": duration, "required": segmentMinSleepS, "isNocturnal": isNocturnal, "startHour": startHour])
+                    continue
+                }
             
             let runHRs = run.filter { $0.wearing && (35...220).contains($0.heartRate) }.map { Double($0.heartRate) }
             let wornSeconds = Set(run.filter { $0.wearing && (35...220).contains($0.heartRate) }.map(\.unix)).count
@@ -131,7 +135,20 @@ enum SleepDetect {
             // Avoid interpreting sparse or off-wrist quiet records as sleep.
             guard observedSeconds >= minSleepS / 2,
                   wornSeconds * 5 >= observedSeconds * 4,
-                  !runHRs.isEmpty else { continue }
+                  !runHRs.isEmpty else {
+                traceSink?(["gate": "coverage", "verdict": "dropped", "observedSeconds": observedSeconds, "wornSeconds": wornSeconds, "minSleepS": minSleepS])
+                continue
+            }
+            
+            // Daytime/evening gate: require 90 min for pre-22:00 candidates unless band corroborates.
+            // Band state 2 (sleep) for >= 5 contiguous minutes overrides the 90-min safeguard.
+            let daytime = (8..<22).contains(startHour)
+            let hasSustainedBandSleep = Hrv.contiguousRuns(run.filter { $0.sleepState == 2 && $0.wearing && (35...220).contains($0.heartRate) })
+                .contains { $0.count >= 300 }
+            if daytime && duration < max(minSleepS, 90 * 60) && !hasSustainedBandSleep {
+                traceSink?(["gate": "daytime90min", "verdict": "dropped", "duration": duration, "required": max(minSleepS, 90 * 60), "startHour": startHour, "hasBandSleep": hasSustainedBandSleep])
+                continue
+            }
             
             // Primary HR drop gate (original STRAP): run median must be below active median by hrDropBPM
             let primaryThreshold = activeMedian - hrDropBPM
@@ -208,7 +225,10 @@ enum SleepDetect {
                 // not sustained onset. Require five contiguous minutes, and
                 // retain the start of that confirmation rather than its end.
                 guard let confirmed = Hrv.contiguousRuns(sleepRows).first(where: { $0.count >= 300 }),
-                      let first = confirmed.first else { continue }
+                      let first = confirmed.first else {
+                    traceSink?(["gate": "bandSleepOnset", "verdict": "dropped", "reason": "noSustainedBandSleep"])
+                    continue
+                }
                 verifiedStart = first.unix
                 // The coarse band sleep flag can lag physiological settling.
                 // Backtrack only through sustained, worn, quiet, low-HR
@@ -318,7 +338,9 @@ enum SleepDetect {
             switch qualifiedAwakeLeadOnset(in: run, awakeHR: activeMedian,
                                           proposed: verifiedStart, traceSink: traceSink) {
             case .settled(let onset): verifiedStart = onset
-            case .unresolved where verifiedStart == run[0].unix: continue
+            case .unresolved where verifiedStart == run[0].unix:
+                traceSink?(["gate": "qualifiedOnset", "verdict": "unresolvedAtRunStart", "proposed": verifiedStart, "runStart": run[0].unix])
+                continue
             case .unresolved, .unchallenged: break
             }
 
@@ -421,6 +443,7 @@ enum SleepDetect {
             // HR-and-motion transition before trimming without band-up(3).
             // Only examine the terminal tail: a bathroom awakening followed by
             // resumed sleep must not truncate the night.
+            // Morning lie-in guard: if terminal HR stays at sleep baseline, don't trim.
             let terminalEnd = run[run.count - 1].unix
             let terminalStart = terminalEnd - 299
             let terminal = run.filter {
@@ -436,18 +459,33 @@ enum SleepDetect {
             if Set(terminal.map(\.unix)).count >= 270,
                Set(reference.map(\.unix)).count >= 600 {
                 let restingHR = Stats.median(reference.map { Double($0.heartRate) })
-                let elevated = terminal.filter { Double($0.heartRate) >= restingHR + 10 }.count
-                let moving = terminal.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
-                // Sustained elevation and measured movement are both required.
-                // A single alarm vibration spike or HR-only rise is insufficient.
-                if elevated >= 240, moving >= 90 {
-                    verifiedEnd = min(verifiedEnd, terminalStart - 1)
+                let terminalHRs = terminal.map { Double($0.heartRate) }
+                let terminalMedianHR = Stats.median(terminalHRs)
+                // Morning lie-in guard: if terminal HR hasn't risen above sleep baseline,
+                // this is not a true wake - it's quiet resting in bed. Don't trim.
+                if terminalMedianHR <= restingHR + 3 {
+                    traceSink?(["gate": "terminalWake", "verdict": "lieInGuarded", "terminalMedianHR": terminalMedianHR, "restingHR": restingHR])
+                } else {
+                    let elevated = terminal.filter { Double($0.heartRate) >= restingHR + 10 }.count
+                    let moving = terminal.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
+                    // Sustained elevation and measured movement are both required.
+                    // A single alarm vibration spike or HR-only rise is insufficient.
+                    if elevated >= 240, moving >= 90 {
+                        verifiedEnd = min(verifiedEnd, terminalStart - 1)
+                        traceSink?(["gate": "terminalWake", "verdict": "trimmed", "terminalMedianHR": terminalMedianHR, "restingHR": restingHR, "elevated": elevated, "moving": moving])
+                    } else {
+                        traceSink?(["gate": "terminalWake", "verdict": "insufficient", "terminalMedianHR": terminalMedianHR, "restingHR": restingHR, "elevated": elevated, "moving": moving])
+                    }
                 }
             }
             // Genuine sleep can exceed 12 hours during illness or deep recovery (Issue #126).
             // Do not drop genuine >12h sleep; protect only against multi-day corrupt RTC jumps.
-            guard verifiedEnd - verifiedStart + 1 >= minSleepS,
-                  verifiedEnd - verifiedStart + 1 <= 24 * 3600 else { continue }
+            let finalDuration = verifiedEnd - verifiedStart + 1
+            guard finalDuration >= minSleepS,
+                  finalDuration <= 24 * 3600 else {
+                traceSink?(["gate": "finalDuration", "verdict": "dropped", "duration": finalDuration, "min": minSleepS, "max": 24 * 3600])
+                continue
+            }
 
             // Metrics must describe the verified interval, not the discarded
             // awake tail or a trimmed pre-bed onset.
@@ -463,7 +501,10 @@ enum SleepDetect {
                 ordered[$0].wearing && (35...220).contains(ordered[$0].heartRate)
             }.map { ordered[$0].unix }).count
             guard verifiedObserved >= verifiedDuration / 2,
-                  verifiedWorn * 5 >= verifiedObserved * 4 else { continue }
+                  verifiedWorn * 5 >= verifiedObserved * 4 else {
+                traceSink?(["gate": "verifiedCoverage", "verdict": "dropped", "verifiedObserved": verifiedObserved, "verifiedWorn": verifiedWorn, "verifiedDuration": verifiedDuration])
+                continue
+            }
             let quietSeconds = verifiedIndices.filter { quiet[$0] }.count
             let verifiedHRs = verifiedIndices.compactMap { index -> Double? in
                 let row = ordered[index]
@@ -510,7 +551,7 @@ enum SleepDetect {
             )
             }
         }
-        let merged = mergeNocturnalPeriods(periods, samples: ordered, quietAccelG: quietAccelG, calendar: calendar)
+        let merged = mergeNocturnalPeriods(periods, samples: ordered, quietAccelG: quietAccelG, calendar: calendar, traceSink: traceSink)
         return merged.enumerated().map { index, period in
             let nextStart = index + 1 < merged.count ? merged[index + 1].startUnix : Int.max
             guard let end = observedShortResumption(after: period, samples: ordered,
@@ -1186,7 +1227,8 @@ enum SleepDetect {
         quietAccelG: Double = SleepDetect.quietAccelG,
         maxAwakeningGapS: Int = 30 * 60,
         maxCombinedSleepS: Int = 18 * 3600,
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        traceSink: TraceSink? = nil
     ) -> [SleepPeriod] {
         guard periods.count > 1 else { return periods }
         var merged: [SleepPeriod] = []
@@ -1221,8 +1263,18 @@ enum SleepDetect {
                 continue
             }
 
-            // Backward WASO merge (up to 120 min) and forward comparable merge (up to 60 min)
-            let isWasoGap = gap <= 120 * 60 && next.durationS >= 60 * 60
+            // Backward WASO merge (up to 120 min) and forward comparable merge (up to 60 min).
+            // Allow sub-60-min next bout if it has strong band-state-2 quiet corroboration.
+            let nextHasStrongBandSleep = {
+                let candidate = samples.filter {
+                    next.startUnix <= $0.unix && $0.unix < next.startUnix + 15 * 60
+                        && $0.wearing && (35...220).contains($0.heartRate)
+                        && $0.sleepState == 2
+                        && $0.dynamicAccelG.map { $0.isFinite && (0...0.015).contains($0) } == true
+                }
+                return Hrv.contiguousRuns(candidate).contains { $0.count >= 300 }
+            }()
+            let isWasoGap = gap <= 120 * 60 && (next.durationS >= 60 * 60 || nextHasStrongBandSleep)
                 && calendar.component(.hour, from: Date(timeIntervalSince1970: Double(current.endUnix))) < 6
             let extendedLimit = isWasoGap ? 120 * 60 : 60 * 60
             guard isNocturnal, combinedSpan <= maxCombinedSleepS,
@@ -1255,10 +1307,11 @@ enum SleepDetect {
                         && $0.sleepState == 2
                         && $0.dynamicAccelG.map { $0.isFinite && (0...0.015).contains($0) } == true
                 }.map(\.unix)).count
-                let validWaso = gap > 60 * 60 && isWasoGap
+                let validWaso = (gap > 60 * 60 || nextHasStrongBandSleep) && isWasoGap
                     && validGapSeconds * 5 >= gap * 3
                     && activeGapSeconds < 5 * 60 && resumedQuietSeconds >= 10 * 60
                 guard maxAwakeningGapS == 30 * 60, (confirmedExtended || validWaso) else {
+                    traceSink?(["gate": "wasoMerge", "verdict": "dropped", "gap": gap, "nextDuration": next.durationS, "nextHasStrongBandSleep": nextHasStrongBandSleep, "validGapSeconds": validGapSeconds, "activeGapSeconds": activeGapSeconds, "resumedQuietSeconds": resumedQuietSeconds])
                     merged.append(current)
                     current = next
                     continue

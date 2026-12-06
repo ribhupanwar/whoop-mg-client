@@ -1237,6 +1237,83 @@ final class SleepDetectTests: XCTestCase {
         rows += stretch(9600, 600, hr: 100, accel: 0.5)
         XCTAssertEqual(SleepDetect.totalHours(SleepDetect.detect(rows)), 2.0, accuracy: 1e-6)
     }
+
+    /// Regression test for Dec 5/6 night (Asia/Kolkata):
+    /// WHOOP: 21:37–04:18 (6h41m)
+    /// STRAP before fix: 00:34–04:54 (4h20m) — missing ~2h57m early sleep, +36m late wake
+    /// Band state timeline: 21:39 state1, 21:51 state2, 22:39 state3 (54m), 23:33 state2 (39m), 00:12 state3 (21m), 00:33 state2
+    /// This test verifies the fixes for:
+    /// 1. Daytime 90-min gate exception for band-corroborated onset
+    /// 2. Short nocturnal segment preservation for WASO merging
+    /// 3. WASO merge for sub-60-min bouts with band-state-2 corroboration
+    /// 4. Terminal wake lie-in guard (HR baseline check)
+    func testDec05NightRegression() {
+        // Use a fixed base date: Dec 5, 2026 21:37 IST = 2026-12-05 16:07 UTC
+        let base = 1796486820 // 2026-12-05 16:07:00 UTC
+        
+        var rows: [V18Sample] = []
+        var traceDecisions: [[String: Any]] = []
+        
+        // Active period before sleep (10 min before 21:37)
+        rows += stretch(base - 600, 600, hr: 78, accel: 0.5)
+        
+        // 21:37–22:39: First sleep bout (62 min = 3720s) with band state 1 then 2
+        // 21:37-21:39 (120s): state 1 (still)
+        rows += (0..<120).map { makeSample(base + $0, hr: 72, accel: 0.02, sleepState: 1) }
+        // 21:39-22:39 (3600s): state 2 (sleep) - sustained band sleep for 60 min
+        rows += (120..<3720).map { makeSample(base + $0, hr: 68, accel: 0.02, sleepState: 2) }
+        
+        // 22:39–23:33: Awakening (54 min = 3240s) with band state 3 (up), HR elevated
+        rows += (3720..<3720+3240).map { makeSample(base + $0, hr: 78, accel: 0.1, sleepState: 3) }
+        
+        // 23:33–00:12: Second sleep bout (39 min = 2340s) with band state 2
+        // This is a short nocturnal segment that should be preserved for WASO merging
+        rows += (3720+3240..<3720+3240+2340).map { makeSample(base + $0, hr: 66, accel: 0.02, sleepState: 2) }
+        
+        // 00:12–00:33: Brief awakening (21 min = 1260s) with band state 3
+        rows += (3720+3240+2340..<3720+3240+2340+1260).map { makeSample(base + $0, hr: 75, accel: 0.08, sleepState: 3) }
+        
+        // 00:33–04:18: Final consolidated sleep (3h45m = 13500s) with band state 2
+        rows += (3720+3240+2340+1260..<3720+3240+2340+1260+13500).map { makeSample(base + $0, hr: 62, accel: 0.015, sleepState: 2) }
+        
+        // Post-wake active period (04:18+, 10 min)
+        let wakeTime = base + 3720+3240+2340+1260+13500 // ~04:18
+        rows += stretch(wakeTime, 600, hr: 78, accel: 0.5)
+        
+        let periods = SleepDetect.detect(rows, traceSink: { traceDecisions.append($0) })
+        
+        // Should detect a single merged sleep period
+        XCTAssertEqual(periods.count, 1, "Should detect one merged sleep period")
+        
+        let night = periods[0]
+        
+        // Onset should be around 21:37 (base), not 00:33
+        let expectedOnset = base // 21:37
+        let onsetTolerance = 5 * 60 // ±5 min
+        XCTAssertEqual(night.startUnix, expectedOnset, accuracy: onsetTolerance,
+                       "Onset should be ~21:37 (band-corroborated), not 00:33")
+        
+        // Wake should be around 04:18 (wakeTime), not 04:53
+        let expectedWake = wakeTime // 04:18
+        let wakeTolerance = 10 * 60 // ±10 min
+        XCTAssertEqual(night.endUnix, expectedWake, accuracy: wakeTolerance,
+                       "Wake should be ~04:18 (lie-in guarded), not 04:53")
+        
+        // Duration should be ~6h41m = ~24060s
+        let expectedDuration = 6 * 3600 + 41 * 60 // 24060s
+        XCTAssertEqual(night.durationS, expectedDuration, accuracy: 15 * 60,
+                       "Duration should be ~6h41m")
+        
+        // Verify key gate decisions were made
+        let daytime90minDrops = traceDecisions.filter { ($0["gate"] as? String) == "daytime90min" && ($0["verdict"] as? String) == "dropped" }
+        XCTAssertTrue(daytime90minDrops.isEmpty, "Daytime 90-min gate should not drop band-corroborated onset")
+        
+        let minSleepDrops = traceDecisions.filter { ($0["gate"] as? String) == "minSleep" && ($0["verdict"] as? String) == "dropped" }
+        XCTAssertTrue(minSleepDrops.isEmpty, "Short nocturnal segments should not be dropped (preserved for merging)")
+        
+        let terminalWakeGuarded = traceDecisions.filter { ($0["gate"] as? String) == "terminalWake" && ($0["verdict"] as? String) == "lieInGuarded" }
+        XCTAssertFalse(terminalWakeGuarded.isEmpty, "Terminal wake should be guarded by lie-in check")
+    }
 }
 
 // MARK: - Consistency and composite
