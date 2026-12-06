@@ -58,6 +58,10 @@ struct V18Sample: Equatable, Codable {
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool
+    /// Raw declared count and rejected slot positions before filtering. Nil means
+    /// provenance unavailable (legacy rows); over-capacity counts have no slot mask.
+    let rrDeclaredCount: Int?
+    let rrInvalidSlotMask: Int?
     /// Native respiratory rate only when independently mapped on hardware.
     /// V18 inner[35] overlaps dynamic acceleration float inner[33...36];
     /// treating it as breaths/minute creates false physiological readings.
@@ -92,6 +96,8 @@ struct V18Sample: Equatable, Codable {
         psnrB: Int? = nil,
         psnrA: Int? = nil,
         rrPaddingValid: Bool = true,
+        rrDeclaredCount: Int? = nil,
+        rrInvalidSlotMask: Int? = nil,
         nativeRespRateRPM: Int? = nil,
         heartRateAlt: Int? = nil,
         statusWord: Int? = nil,
@@ -122,6 +128,8 @@ struct V18Sample: Equatable, Codable {
         self.psnrB = psnrB
         self.psnrA = psnrA
         self.rrPaddingValid = rrPaddingValid
+        self.rrDeclaredCount = rrDeclaredCount
+        self.rrInvalidSlotMask = rrInvalidSlotMask
         self.nativeRespRateRPM = nativeRespRateRPM
         self.heartRateAlt = heartRateAlt
         self.statusWord = statusWord
@@ -155,6 +163,8 @@ struct V18Sample: Equatable, Codable {
         self.psnrB = try container.decodeIfPresent(Int.self, forKey: .psnrB)
         self.psnrA = try container.decodeIfPresent(Int.self, forKey: .psnrA)
         self.rrPaddingValid = try container.decodeIfPresent(Bool.self, forKey: .rrPaddingValid) ?? true
+        self.rrDeclaredCount = try container.decodeIfPresent(Int.self, forKey: .rrDeclaredCount)
+        self.rrInvalidSlotMask = try container.decodeIfPresent(Int.self, forKey: .rrInvalidSlotMask)
         self.nativeRespRateRPM = try container.decodeIfPresent(Int.self, forKey: .nativeRespRateRPM)
         self.heartRateAlt = try container.decodeIfPresent(Int.self, forKey: .heartRateAlt)
         self.statusWord = try container.decodeIfPresent(Int.self, forKey: .statusWord)
@@ -163,6 +173,29 @@ struct V18Sample: Equatable, Codable {
     }
 
     var unix: Int { Int(header.unix) }
+
+    /// Proposed replay input for continuity-sensitive HRV. A zero is a boundary
+    /// token, never a measured interval. Keep accepted values in their original
+    /// slot order so an invalid middle beat cannot create a new successive pair.
+    /// Unknown legacy provenance preserves historical behavior; inconsistent
+    /// metadata fails closed. Over-capacity counts do not synthesize beats.
+    var rrWithInvalidBoundaries: [Int] {
+        guard let declared = rrDeclaredCount else { return rrIntervalsMS }
+        guard (0...V18Decoder.maxRRCount).contains(declared),
+              let mask = rrInvalidSlotMask, mask >= 0, mask < (1 << declared),
+              declared - mask.nonzeroBitCount == rrIntervalsMS.count else { return [] }
+        var result: [Int] = []
+        var acceptedIndex = 0
+        for slot in 0..<declared {
+            if mask & (1 << slot) != 0 {
+                result.append(0)
+            } else {
+                result.append(rrIntervalsMS[acceptedIndex])
+                acceptedIndex += 1
+            }
+        }
+        return result
+    }
 
     /// Non-destructive bitfield views of the already-decoded `hrQualityFlags`
     /// (inner[28]). The decode offset is unchanged (validated on 32,663 real
@@ -285,6 +318,7 @@ enum V18Decoder {
         var rr: [Int] = []
         let declared = Int(inner[15])
         var paddingValid = true
+        var invalidSlotMask = 0
         // Only the declared RR slots are beats. Unused trailing bytes are not
         // independently verified as zero padding on every firmware revision.
         // Frame checksums are validated by Gen5Frame before this decoder runs;
@@ -294,6 +328,8 @@ enum V18Decoder {
                 if let value = i16(inner, 16 + 2 * index),
                    (minRRMS...maxRRMS).contains(value) {
                     rr.append(value)
+                } else {
+                    invalidSlotMask |= (1 << index)
                 }
             }
             let unusedStart = 16 + 2 * declared
@@ -352,6 +388,8 @@ enum V18Decoder {
             psnrB: signedByte(inner, 100),
             psnrA: signedByte(inner, 101),
             rrPaddingValid: paddingValid,
+            rrDeclaredCount: declared,
+            rrInvalidSlotMask: declared <= maxRRCount ? invalidSlotMask : nil,
             nativeRespRateRPM: nativeResp,
             heartRateAlt: inner.count > 29 ? Int(inner[29]) : nil,
             statusWord: u16(inner, 67),
