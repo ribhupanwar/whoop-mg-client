@@ -167,9 +167,9 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         let postWakeEnd = trueEnd + 5400
 
         let samples =
-            makeRows(from: awakeLeadStart, to: trueStart, hr: 76, sleepState: 0, accel: 0.05) +
+            makeRows(from: awakeLeadStart, to: trueStart, hr: 76, sleepState: 0, accel: 0.16) +
             makeRows(from: trueStart, to: trueEnd, hr: 53, sleepState: 2, accel: 0.003) +
-            makeRows(from: trueEnd, to: postWakeEnd, hr: 78, sleepState: 0, accel: 0.06)
+            makeRows(from: trueEnd, to: postWakeEnd, hr: 78, sleepState: 0, accel: 0.18)
 
         _ = try database.commitReportingProgress(samples, token: nil)
 
@@ -404,6 +404,8 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         XCTAssertNotNil(finalSession.asleepHours)
         var finalSummary = CaptureSummary.empty
         finalSummary.sleepSessions = [finalSession]
+        finalSummary.confirmedOnsetSessionID = finalSession.lifecycleID
+        finalSummary.confirmedWakeSessionID = finalSession.lifecycleID
         XCTAssertTrue(
             SleepUpgradeReconciliation.shouldPersistReconciledStamp(
                 summary: finalSummary,
