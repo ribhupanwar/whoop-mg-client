@@ -120,6 +120,37 @@ final class SleepEarlyEveningAndWakeGapRegressionTests: XCTestCase {
         XCTAssertTrue(trace.contains { ($0["gate"] as? String) == "earlyEvening90Min" && ($0["verdict"] as? String) == "dropped" })
     }
 
+    func testEarlyEveningDisjointQuietAndMovingStateTwoDoesNotBypassNinetyMinuteGate() {
+        let activeStart = makeUnix(2026, 12, 5, 20, 30)
+        let restStart = makeUnix(2026, 12, 5, 21, 15)
+        let restEnd = makeUnix(2026, 12, 5, 22, 20) // 65 min (< 90 min)
+        let firstMove = restStart + 20 * 60
+        let secondQuiet = firstMove + 5 * 60
+        let secondMove = secondQuiet + 20 * 60
+        let finalQuiet = secondMove + 5 * 60
+
+        var rows = (activeStart..<restStart).map { row($0, hr: 90, accel: 0.22, state: 0) }
+        // All rest rows declare state 2, but quiet evidence is split into
+        // 20/20/15-minute runs by two gap-closed five-minute moving bouts.
+        // Total quiet time is 55 minutes; longest contiguous quiet time is 20.
+        rows += (restStart..<firstMove).map { row($0, accel: 0.008, state: 2) }
+        rows += (firstMove..<secondQuiet).map { row($0, accel: 0.12, state: 2) }
+        rows += (secondQuiet..<secondMove).map { row($0, accel: 0.008, state: 2) }
+        rows += (secondMove..<finalQuiet).map { row($0, accel: 0.12, state: 2) }
+        rows += (finalQuiet..<restEnd).map { row($0, accel: 0.008, state: 2) }
+
+        var trace: [[String: Any]] = []
+        let periods = SleepDetect.detect(rows, calendar: istCalendar, traceSink: { trace.append($0) })
+        XCTAssertTrue(periods.isEmpty,
+                      "Disjoint quiet fragments must not combine with moving state-2 rows to bypass the 90-minute gate")
+        XCTAssertTrue(trace.contains {
+            ($0["gate"] as? String) == "earlyEvening90Min" && ($0["verdict"] as? String) == "dropped"
+        })
+        XCTAssertFalse(trace.contains {
+            ($0["gate"] as? String) == "earlyEvening90Min" && ($0["verdict"] as? String) == "qualified"
+        })
+    }
+
     func testQuietAwakeInBedStateThreeWithoutPriorSleepIsTrimmed() throws {
         let activeStart = makeUnix(2026, 12, 5, 22, 15)
         let awakeLeadStart = makeUnix(2026, 12, 5, 22, 45)

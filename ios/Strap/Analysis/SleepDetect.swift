@@ -154,14 +154,13 @@ enum SleepDetect {
                 // still require the full 90-minute threshold.
                 let earlyEveningQualified: Bool
                 if startHour >= 20 {
-                    let quietSleepSeconds = Set(run.lazy.filter {
+                    let quietSleepRows = run.filter {
                         $0.wearing && (35...220).contains($0.heartRate)
                             && $0.sleepState == 2
                             && ($0.dynamicAccelG.map { $0.isFinite && (0...effectiveQuietAccelG).contains($0) } ?? false)
-                    }.map(\.unix)).count
-                    let contiguousSleep = Hrv.contiguousRuns(run.filter {
-                        $0.wearing && (35...220).contains($0.heartRate) && $0.sleepState == 2
-                    }).map(\.count).max() ?? 0
+                    }
+                    let quietSleepSeconds = Set(quietSleepRows.map(\.unix)).count
+                    let contiguousSleep = Hrv.contiguousRuns(quietSleepRows).map(\.count).max() ?? 0
                     earlyEveningQualified = quietSleepSeconds >= 30 * 60 && contiguousSleep >= 30 * 60
                 } else {
                     earlyEveningQualified = false
