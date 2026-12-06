@@ -1540,7 +1540,7 @@ final class BandLink: NSObject, ObservableObject {
                     // Coalesce retries: only restart when retained history has
                     // advanced beyond the stale calculation's captured tail.
                     // Otherwise wait for the next durable hydration notification.
-                    if (self.retainedHistoricalSamples.last?.unix ?? Int.min) > finalFresh.lastUnix {
+                    if (self.retainedHistoricalSamples.last?.unix ?? Int.min) > (finalFresh.lastUnix ?? (samples.last?.unix ?? Int.min)) {
                         self.metricsRefreshPending = false
                         self.recalculateRetainedMetrics()
                     } else {
