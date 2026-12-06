@@ -291,10 +291,11 @@ enum SleepDetect {
                 // Low movement alone can be awake resting. Only accept the
                 // backtrack when the prelude contains a measured HR settling
                 // transition, rather than hours of flat quiet lying.
-                // Look in `ordered` rather than `run` when checking the 5-min pre-onset
-                // HR drop so an HR split at true settling still sees the preceding transition
-                // without ever backtracking earlier than `run[0].unix`.
-                let earlier = ordered.filter {
+                // Look in `fullRun` (not `ordered`) when checking the 5-min pre-onset
+                // HR drop: active walking outside `fullRun` must not unlock pre-22:00
+                // lying-still time, while quiet settling trimmed from `fullRun[0]` by
+                // the HR splitter remains visible without backtracking before `run[0]`.
+                let earlier = fullRun.filter {
                     cursor - 5 * 60 <= $0.unix && $0.unix < cursor
                         && $0.wearing && (35...220).contains($0.heartRate)
                 }
