@@ -19,6 +19,10 @@ struct WorkoutMetrics: Codable, Equatable {
     var calories: Int?
     var activityStrain: Double?
     var splits: [WorkoutSplit] = []
+    // Optional for backward compatibility with existing saved workouts.
+    var steps: Int? = nil
+    var cadenceSPM: Double? = nil
+    var stepsAreEstimated: Bool? = nil
 }
 
 struct WorkoutSplit: Codable, Equatable {

@@ -543,11 +543,9 @@ enum RespirationV4Evidence {
         var quietAttempts = 0
         var attempted = 0
         for begin in stride(from: start, to: end, by: 120) where begin + 120 <= end {
-            attempted += 1
             var times: [Double] = [], rr: [Double] = [], windowHR: [Double] = []
             let nremSeconds = stageMask[(begin - start)..<(begin - start + 120)].filter { $0 == 1 || $0 == 2 }.count
             let nremEligible = nremSeconds >= 108
-            if nremEligible { quietAttempts += 1 }
             var validSeconds = 0
             var invalid = false
             for u in begin..<(begin + 120) {
@@ -566,7 +564,13 @@ enum RespirationV4Evidence {
                     rr.append(Double(value))
                 }
             }
-            guard !invalid, validSeconds >= 114, rr.count >= 72,
+            // Count only physically wearable, still, conflict-free candidate blocks
+            // as respiratory attempts; moving/unworn blocks must not inflate the
+            // denominator (fixes 8.3% -> 75.0% coverage on 12-night diag_nov28).
+            guard !invalid else { continue }
+            attempted += 1
+            if nremEligible { quietAttempts += 1 }
+            guard validSeconds >= 114, rr.count >= 72,
                   let first = times.first, let last = times.last, last - first >= 98.4,
                   zip(times.dropFirst(), times).allSatisfy({ $0.0 - $0.1 <= 4.5 })
             else { continue }

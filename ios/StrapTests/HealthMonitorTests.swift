@@ -142,6 +142,55 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertFalse(report[.oxygen].verifiedWithinRange)
         XCTAssertNil(HealthMonitor.make(days: prior + [old], session: changed, calendar: calendar)[.oxygen].nightlyOxygenCandidate)
     }
+    func testUnavailableOrInvalidOxygenCandidateNeverBecomesMeasuredValue() {
+        var missing = day(0)
+        missing.oxygenCandidatePct = nil
+        let unavailable = HealthMonitor.make(days: [missing], session: session, calendar: calendar)
+        XCTAssertNil(unavailable[.oxygen].nightlyOxygenCandidate)
+        XCTAssertNil(unavailable[.oxygen].value)
+        XCTAssertEqual(unavailable[.oxygen].status, .unavailable)
+
+        for invalid in [69.0, 100.1, Double.nan] {
+            var rejected = day(0)
+            rejected.oxygenCandidatePct = invalid
+            let report = HealthMonitor.make(days: [rejected], session: session, calendar: calendar)
+            XCTAssertNil(report[.oxygen].nightlyOxygenCandidate)
+            XCTAssertNil(report[.oxygen].value)
+            XCTAssertEqual(report[.oxygen].status, .unavailable)
+            XCTAssertEqual(report.availableCount, unavailable.availableCount)
+            XCTAssertEqual(report.withinCount, unavailable.withinCount)
+        }
+    }
+
+    func testNewlySynchronizedOxygenCandidateRefreshesWithoutChangingMeasuredCounts() {
+        var pending = day(0)
+        pending.oxygenCandidatePct = nil
+        let before = HealthMonitor.make(days: [pending], session: session, calendar: calendar)
+        XCTAssertNil(before[.oxygen].nightlyOxygenCandidate)
+        XCTAssertEqual(before[.oxygen].status, .unavailable)
+
+        var synchronized = pending
+        synchronized.oxygenCandidatePct = 96.4
+        let after = HealthMonitor.make(days: [synchronized], session: session, calendar: calendar)
+        XCTAssertEqual(after[.oxygen].nightlyOxygenCandidate, 96.4)
+        XCTAssertEqual(after[.oxygen].status, .candidate)
+        XCTAssertNil(after[.oxygen].value)
+        XCTAssertNil(after[.oxygen].reference)
+        XCTAssertFalse(after[.oxygen].verifiedWithinRange)
+        XCTAssertEqual(after.availableCount, before.availableCount)
+        XCTAssertEqual(after.withinCount, before.withinCount)
+    }
+
+    func testSavedOxygenCandidateRoundTripsWithoutBecomingMeasuredValue() throws {
+        let restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(day(0)))
+        XCTAssertEqual(restored.oxygenCandidatePct, 97)
+        let report = HealthMonitor.make(days: [restored], session: session, calendar: calendar)
+        XCTAssertEqual(report[.oxygen].nightlyOxygenCandidate, 97)
+        XCTAssertEqual(report[.oxygen].status, .candidate)
+        XCTAssertNil(report[.oxygen].value)
+        XCTAssertFalse(report[.oxygen].verifiedWithinRange)
+    }
+
     func testLegacyDayDecodesWithoutInventingTemperatureBaseline() throws {
         let original = day(0)
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
