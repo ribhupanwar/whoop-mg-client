@@ -2,11 +2,16 @@ import XCTest
 @testable import Strap
 
 final class HistoricalCaptureRecoveryTests: XCTestCase {
-    private func row(hr: UInt8 = 67, rr: Int = 900, count: UInt8 = 1, unix: UInt32 = 100) throws -> Data {
+    private func row(hr: UInt8 = 67, rr: Int = 900, count: UInt8 = 1, unix: UInt32 = 100,
+                     recordIndex: UInt32 = 0, spo2: UInt8? = nil) throws -> Data {
         var bytes = [UInt8](repeating: 0, count: 112)
         bytes[0] = 0x2F; bytes[1] = 18
-        for i in 0..<4 { bytes[7+i] = UInt8(truncatingIfNeeded: unix >> (8*i)) }
+        for i in 0..<4 {
+            bytes[3+i] = UInt8(truncatingIfNeeded: recordIndex >> (8*i))
+            bytes[7+i] = UInt8(truncatingIfNeeded: unix >> (8*i))
+        }
         bytes[14] = hr; bytes[15] = count
+        if let spo2 { bytes[74] = spo2 }
         if count >= 1 {
             bytes[16] = UInt8(rr & 255); bytes[17] = UInt8(rr >> 8)
         }
@@ -58,6 +63,19 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         let invalid = try XCTUnwrap(HistoricalCaptureRecovery.decodeLine(row(hr: 0, count: 2)))
         XCTAssertEqual(HistoricalCaptureRecovery.merged([valid, invalid])[100]?.heartRate, 67)
         XCTAssertEqual(HistoricalCaptureRecovery.merged([invalid, valid])[100]?.heartRate, 67)
+    }
+
+    func testDecodedReplayRetainsNewlyArrivedOxygenCandidateInEitherOrder() throws {
+        let absent = try XCTUnwrap(HistoricalCaptureRecovery.decodeLine(row(recordIndex: 1)))
+        let valid = try XCTUnwrap(HistoricalCaptureRecovery.decodeLine(row(recordIndex: 2, spo2: 96)))
+        for rows in [[absent, valid], [valid, absent]] {
+            let merged = HistoricalCaptureRecovery.merged(rows)
+            XCTAssertEqual(merged[100]?.spo2CandidatePct, 96)
+            var window = HistoricalCaptureRecovery.ReplayWindow(windowSeconds: 60, pruneSlack: 8)
+            rows.forEach { window.insert($0) }
+            XCTAssertEqual(window.result.first?.spo2CandidatePct, 96)
+            XCTAssertEqual(Recovery.spo2Summary(window.result).pct, 96)
+        }
     }
 
     func testBoundedReplayMatchesFullMergeWithOutOfOrderDuplicates() throws {
