@@ -1531,7 +1531,7 @@ final class BandLink: NSObject, ObservableObject {
                 // recalculation is running, without updating summary.lastUnix.
                 // Never replace that newer result with a stale snapshot.
                 if SleepReliabilityV5.isStaleRecalculation(
-                    resultTail: finalFresh.lastUnix,
+                    resultTail: finalFresh.lastUnix ?? (samples.last?.unix ?? Int.min),
                     shownTail: self.summary?.lastUnix,
                     morningTail: self.lastMorningEvaluatedTailUnix
                 ) {
