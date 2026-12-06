@@ -920,16 +920,13 @@ final class BandLink: NSObject, ObservableObject {
                         }
                         self.recalculateRetainedMetrics()
                     }
-                                case .failure(let error):
+                case .failure(let error):
                     self.hasUnsavedArchiveRecords = true
                     self.historySyncError = "History save failed; raw records retained: " + error.localizedDescription
-                    // Ensure completion is called so downstream analysis runs even on retry path.
-                    // The retry will re-merge and re-trigger analysis when it succeeds.
-                    completion()
                     if retriesRemaining > 0 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                             self?.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
-                                                         historyGeneration: historyGeneration, completion: { _ in })
+                                historyGeneration: historyGeneration, completion: completion)
                         }
                     }
                 }
