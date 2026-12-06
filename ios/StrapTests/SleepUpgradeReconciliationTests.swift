@@ -528,7 +528,7 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         XCTAssertTrue(cached.isComplete)
 
         let daytimeTail = end + 8 * 3600
-        let extendedRows = rows + makeRows(from: end, to: daytimeTail, hr: 90, accel: 0.15, sleepState: 0)
+        let extendedRows = rows + makeRows(from: end, to: daytimeTail, hr: 90, sleepState: 0, accel: 0.15)
         XCTAssertFalse(
             SleepReliabilityV5.shouldReDetectMorningSession(
                 cached: cached,
@@ -554,17 +554,17 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
 
     func testHasObservedFinalWakeToleratesBriefGapWhileRejectingUnobservedGapBeforeActivity() {
         let wake = nightStart + 6 * 3600
-        let reference = makeRows(from: wake - 1200, to: wake, hr: 68, accel: 0.008, sleepState: 2)
+        let reference = makeRows(from: wake - 1200, to: wake, hr: 68, sleepState: 2, accel: 0.008)
         // Brief 61s telemetry gap in bucket 2 (wake+750 .. wake+811) with brisk waking around it
-        let postWakeWithGap = makeRows(from: wake, to: wake + 750, hr: 98, accel: 0.15, sleepState: 3)
-            + makeRows(from: wake + 811, to: wake + 2400, hr: 95, accel: 0.10, sleepState: 0)
+        let postWakeWithGap = makeRows(from: wake, to: wake + 750, hr: 98, sleepState: 3, accel: 0.15)
+            + makeRows(from: wake + 811, to: wake + 2400, hr: 95, sleepState: 0, accel: 0.10)
         XCTAssertTrue(
             SleepDetect.hasObservedFinalWake(after: wake, samples: reference + postWakeWithGap),
             "Brief BLE packet gap inside otherwise continuous wake evidence must confirm wake"
         )
 
         // Multi-hour unobserved gap immediately after provisional frontier must stay rejected
-        let laterActivity = makeRows(from: wake + 4 * 3600, to: wake + 4 * 3600 + 1800, hr: 95, accel: 0.2, sleepState: 3)
+        let laterActivity = makeRows(from: wake + 4 * 3600, to: wake + 4 * 3600 + 1800, hr: 95, sleepState: 3, accel: 0.2)
         XCTAssertFalse(
             SleepDetect.hasObservedFinalWake(after: wake, samples: reference + laterActivity),
             "An unobserved multi-hour gap immediately after wake must never confirm final wake"
