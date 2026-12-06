@@ -8,6 +8,16 @@ protocol WorkoutLiveActivitySink: AnyObject {
                 distanceMeters: Double, elapsedSeconds: Int, steps: Int?,
                 stepsObservedAt: Date?, isConnected: Bool, estimatedStrain: Double?,
                 estimatedActiveCalories: Int?, stepsAreEstimated: Bool)
+    func updateWithCadence(
+        session: WorkoutSession?, phase: WorkoutPhase, heartRate: Int?, maxHeartRate: Double?,
+        distanceMeters: Double, elapsedSeconds: Int, steps: Int?, cadenceSPM: Double?,
+        stepsObservedAt: Date?, isConnected: Bool, estimatedStrain: Double?,
+        estimatedActiveCalories: Int?, stepsAreEstimated: Bool
+    )
+    func finish(
+        session: WorkoutSession?, finalSteps: Int?, finalCadenceSPM: Double?,
+        stepsObservedAt: Date?, stepsAreEstimated: Bool, isConnected: Bool
+    )
     func end()
 }
 
