@@ -202,14 +202,16 @@ def _resp_regularity(beats: list[tuple[int, float]]) -> float | None:
     max_power = 0.0
     sum_power = 0.0
     for k in range(lo, hi + 1):
-        omega = 2.0 * math.pi * k / count
-        re = 0.0
-        im = 0.0
-        for j, value in enumerate(grid):
-            angle = omega * j
-            re += value * math.cos(angle)
-            im -= value * math.sin(angle)
-        power = re * re + im * im
+        # Goertzel computes the identical DFT bin power with 1 cosine per bin
+        # instead of 2N sin/cos evaluations across ~1,000 overnight epochs.
+        coeff = 2.0 * math.cos(2.0 * math.pi * k / count)
+        prev = 0.0
+        bprev = 0.0
+        for value in grid:
+            cur = value + coeff * prev - bprev
+            bprev = prev
+            prev = cur
+        power = bprev * bprev + prev * prev - coeff * prev * bprev
         sum_power += power
         if power > max_power:
             max_power = power
@@ -230,6 +232,34 @@ def _features(
 
     raw: list[tuple[int, float | None, float | None, float | None, list[float], int, float, float | None, float, float]] = []
     all_jerks: list[float] = []
+
+    lo_idx = start - 360
+    hi_idx = end + 420
+    n_tot = hi_idx - lo_idx + 1
+    p_cnt = [0] * (n_tot + 1)
+    p_sum = [0.0] * (n_tot + 1)
+    p_sq = [0.0] * (n_tot + 1)
+    for k in range(n_tot):
+        sec = lo_idx + k
+        val = sec_hr.get(sec)
+        if val is not None:
+            p_cnt[k + 1] = p_cnt[k] + 1
+            p_sum[k + 1] = p_sum[k] + val
+            p_sq[k + 1] = p_sq[k] + val * val
+        else:
+            p_cnt[k + 1] = p_cnt[k]
+            p_sum[k + 1] = p_sum[k]
+            p_sq[k + 1] = p_sq[k]
+
+    def window_std(lo: int, hi: int) -> float | None:
+        a = max(0, lo - lo_idx)
+        b = min(n_tot, hi - lo_idx)
+        c = p_cnt[b] - p_cnt[a]
+        if c < 2:
+            return None
+        s = p_sum[b] - p_sum[a]
+        sq = p_sq[b] - p_sq[a]
+        return math.sqrt(max(0.0, sq / c - (s / c) ** 2))
 
     epoch_start = first
     while epoch_start < end:
@@ -258,14 +288,6 @@ def _features(
         five_hi = epoch_start + EPOCH_S + 150
         eleven_lo = epoch_start - 330
         eleven_hi = epoch_start + EPOCH_S + 360
-
-        def window_std(lo: int, hi: int) -> float | None:
-            values = [sec_hr[s] for s in range(lo, hi) if s in sec_hr]
-            if len(values) < 2:
-                return None
-            mean = sum(values) / len(values)
-            variance = sum((v - mean) ** 2 for v in values) / len(values)
-            return math.sqrt(max(0.0, variance))
 
         beats: list[tuple[int, float]] = []
         for second in range(epoch_start - 90, epoch_start + 120):
