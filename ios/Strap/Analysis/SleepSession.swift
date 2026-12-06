@@ -350,6 +350,12 @@ struct SleepSession: Codable, Equatable {
             // Archive endpoints do not prove usable data throughout a night.
             // An empty/partial detector result is not evidence that a previously
             // complete recorded session vanished after a recipe upgrade.
+            // Any overlapping, completely staged fresh session is a reliable
+            // replacement, whatever its duration: a correctly recalculated
+            // shorter night (full HR coverage, every epoch classified) must be
+            // able to replace an incorrect longer cached one. Manual
+            // corrections are protected separately below via isEdited and
+            // the saved-correction lookup, never by a duration ratio.
             let missingReliableReplacement = old.isComplete && !fresh.contains {
                 $0.isComplete && max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
             }

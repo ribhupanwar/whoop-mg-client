@@ -126,25 +126,13 @@ final class AppStore: ObservableObject {
         healthCancellable = health.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        monitorCancellable = Publishers.CombineLatest4(band.$days, band.$summary,
-            band.$isAnalyzingHistory, band.$immediateRecoveryDay)
-            .map { days, summary, _, immediateDay in
-                guard let summary, !summary.latestSleepPublicationPending,
-                      let session = summary.latestSleepSession else {
-                    return HealthMonitor.make(days: days, session: nil)
-                }
-                // Never attribute a transient biometric result to a different
-                // sleep window, even during interleaved @Published updates.
-                if let immediateDay,
-                   DailyAnalysis.recoveryDay(for: session, in: days) == nil,
-                   DailyAnalysis.recoveryDay(for: session, in: [immediateDay]) != nil {
-                    var effectiveDays = days.filter { $0.dateKey != immediateDay.dateKey }
-                    effectiveDays.append(immediateDay)
-                    effectiveDays.sort { $0.dateKey < $1.dateKey }
-                    return HealthMonitor.make(days: effectiveDays, session: session)
-                }
-                return HealthMonitor.make(days: days, session: session)
-            }
+        // Both analysis and IPA upgrade reconciliation drive monitor freshness.
+        monitorCancellable = AppStore.healthMonitorPublisher(
+            days: band.$days.eraseToAnyPublisher(),
+            summary: band.$summary.eraseToAnyPublisher(),
+            analyzing: band.$isAnalyzingHistory.eraseToAnyPublisher(),
+            reconciling: band.$isReconcilingSleepUpgrade.eraseToAnyPublisher(),
+            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher())
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
                 DispatchQueue.main.async {
@@ -683,13 +671,14 @@ final class AppStore: ObservableObject {
     /// Band-detected sessions for a local day. Merges the persisted log with
     /// the latest capture so a session appears the moment a drain lands.
     func detectedActivities(on dateKey: String) -> [ActivitySession] {
-        var seen = Set<Int>()
         let merged = (band.summary?.activities ?? []) + detectedBandActivities
-        return merged
+        let filtered = merged
             .filter { !activities.isDetectedDeleted($0) }
             .filter { JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval($0.startUnix))) == dateKey }
-            .filter { seen.insert($0.startUnix).inserted }
-            .sorted { $0.startUnix < $1.startUnix }
+        // Only genuine duplicates collapse (same identity, or same kind with
+        // substantial overlap). Consecutive and differently typed activities
+        // are preserved; see ActivityDeduplication.
+        return ActivityDeduplication.deduplicate(filtered)
     }
 
     // MARK: - Measured values shared by the health screens

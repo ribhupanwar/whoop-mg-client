@@ -82,7 +82,13 @@ struct HealthReading {
 }
 
 struct HealthMonitorSnapshot {
+    /// `current`: values come from the session's own saved analysis.
+    /// `recalculating`: analysis or upgrade reconciliation is active. Any
+    /// visible readings still belong to the exact session; missing readings
+    /// remain unavailable until evidence arrives.
+    enum Freshness: Equatable { case current, recalculating }
     let readings: [HealthReading]
+    var freshness: Freshness = .current
     subscript(_ vital: HealthVital) -> HealthReading { readings.first { $0.vital == vital }! }
     var withinCount: Int { readings.filter(\.verifiedWithinRange).count }
     var availableCount: Int { readings.filter { $0.value != nil }.count }
@@ -92,11 +98,17 @@ struct HealthMonitorSnapshot {
 /// Data availability, clinical validation and an in-range result are distinct.
 enum HealthMonitor {
     static func make(days: [DayMetrics], session: SleepSession?,
+                     analyzing: Bool = false,
                      calendar: Calendar = .current) -> HealthMonitorSnapshot {
         let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
-        let current = days.first {
-            $0.dateKey == key && $0.state == "sleep" && $0.sleepStartUnix == session?.startUnix
-                && $0.sleepEndUnix == session.map { $0.endUnix - 1 }
+        // A day's vitals belong to the exact sleep window they were calculated
+        // from. Analysis in progress never widens this match: a same-date row
+        // with different (or unknown) bounds can hold HRV, RHR, respiration,
+        // temperature and oxygen from a superseded window.
+        let current = days.first { day in
+            guard day.dateKey == key, day.state == "sleep", let session,
+                  let start = day.sleepStartUnix, let end = day.sleepEndUnix else { return false }
+            return start == session.startUnix && end == session.endUnix - 1
         }
         let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
         let readings = HealthVital.allCases.map { vital -> HealthReading in
@@ -136,7 +148,8 @@ enum HealthMonitor {
             else { status = .unavailable }
             return HealthReading(vital: vital, value: value, status: status, baselineDays: values.count, reference: range)
         }
-        return HealthMonitorSnapshot(readings: readings)
+        return HealthMonitorSnapshot(readings: readings,
+                                     freshness: analyzing ? .recalculating : .current)
     }
 
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {

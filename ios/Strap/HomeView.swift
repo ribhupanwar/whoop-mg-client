@@ -729,6 +729,9 @@ struct HomeView: View {
         if demo {
             healthState = "WITHIN RANGE"
             healthColor = .appGood
+        } else if health.freshness == .recalculating {
+            healthState = "UPDATING…"
+            healthColor = .appMuted
         } else if outside > 0 {
             healthState = "\(outside) OUTSIDE RANGE"
             healthColor = .appWarn
