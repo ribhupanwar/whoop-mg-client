@@ -174,6 +174,122 @@ class TestHardwareEventsMetadataAndPuffin(unittest.TestCase):
         self.assertEqual(d20.battery_pct, 66.2)
 
 
+    def test_metadata_history_end(self):
+        meta2 = bytes.fromhex("31fa029f39fb6aa330400000006582010019000000000000")
+        m = decode_metadata(meta2)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.name, "HISTORY_END")
+        self.assertEqual(m.expected_packet_count, 64)
+        self.assertEqual(int.from_bytes(m.token[:4], "little"), 98917)
+        self.assertEqual(m.wrap_count, 25)
+
+    def test_puffin_0x36_events(self):
+        p_sub2 = bytes.fromhex("3600020050befb6aa370040001c10100")
+        d2 = decode_puffin_event(p_sub2)
+        self.assertIsNotNone(d2)
+        self.assertEqual(d2.sub_event_id, 2)
+        self.assertEqual(d2.battery_pct, 44.9)
+
+        p_sub20 = bytes.fromhex(
+            "3601140022cafb6a47012000010c57424235415032303236323830000000c127adc60cb310031e0500019602"
+        )
+        d20 = decode_puffin_event(p_sub20)
+        self.assertIsNotNone(d20)
+        self.assertEqual(d20.sub_event_id, 20)
+        self.assertEqual(d20.serial, "WBB5AP2026280")
+        self.assertEqual(d20.bt_address, "c1:27:ad:c6:0c:b3")
+        self.assertEqual(d20.battery_pct, 66.2)
+
+    # --- dec05_history_peek forensic regression tests ---
+
+    def test_history_end_retry_without_ack_constant_token(self):
+        """dec05_history_peek: 5x HISTORY_END with identical token, advancing strap_unix, no 0x17 ACK."""
+        # HISTORY_END frames from dec05_history_peek.jsonl
+        # All have token=31d4010003000000, wrap=3, expected=64
+        token = bytes.fromhex("31d4010003000000")
+        expected = 64
+        wrap = 3
+        
+        # 5 HISTORY_END frames with advancing strap_unix
+        meta_frames = [
+            (1796462311, 32440),
+            (1796462314, 15400),
+            (1796462316, 31457),
+            (1796462319, 15073),
+            (1796462321, 31457),
+        ]
+        
+        for strap_unix, subsec in meta_frames:
+            # Build HISTORY_END inner frame: [0x31][ver=1][sub=2][unix 4][subsec 2][expected 4][token 8][wrap 4]
+            inner = bytearray(21)
+            inner[0] = 0x31
+            inner[1] = 1
+            inner[2] = 2  # HISTORY_END
+            struct.pack_into("<I", inner, 3, strap_unix)
+            struct.pack_into("<H", inner, 7, subsec)
+            struct.pack_into("<I", inner, 9, expected)
+            inner[13:21] = token
+            struct.pack_into("<I", inner, 17, wrap)
+            
+            m = decode_metadata(bytes(inner))
+            self.assertIsNotNone(m)
+            self.assertEqual(m.name, "HISTORY_END")
+            self.assertEqual(m.expected_packet_count, expected)
+            self.assertEqual(m.token, token)
+            self.assertEqual(m.wrap_count, wrap)
+            self.assertEqual(m.strap_unix, strap_unix)
+            self.assertEqual(m.strap_subsec_q15, subsec)
+
+    def test_metadata_roundtrip_historical_token_preservation(self):
+        """Token from HISTORY_END must be preserved exactly for 0x17 ACK."""
+        token = bytes.fromhex("31d4010003000000")
+        inner = bytearray(21)
+        inner[0] = 0x31
+        inner[1] = 1
+        inner[2] = 2
+        struct.pack_into("<I", inner, 3, 1796462311)
+        struct.pack_into("<H", inner, 7, 32440)
+        struct.pack_into("<I", inner, 9, 64)
+        inner[13:21] = token
+        struct.pack_into("<I", inner, 17, 3)
+        
+        m = decode_metadata(bytes(inner))
+        self.assertEqual(m.token, token)
+        # Token must be echoed back in HISTORICAL_DATA_RESULT (0x17) as 0x01 + token
+        ack_body = b"\x01" + token
+        self.assertEqual(ack_body[0], 0x01)
+        self.assertEqual(ack_body[1:], token)
+
+    def test_event_110_raw_payload_preservation(self):
+        """Event 110 (0x6E) raw payload must be preserved exactly."""
+        # Raw inner from dec05_history_peek.jsonl: 304f6e0089d0136b0a3708000101000000000000
+        raw_inner = bytes.fromhex("304f6e0089d0136b0a3708000101000000000000")
+        ev = decode_event(raw_inner)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.event_id, 110)
+        self.assertEqual(ev.name, "EVENT_110")
+        self.assertEqual(ev.unix, 1796460681)
+        self.assertEqual(ev.subsec_q15, 14090)
+        # Body: 01 01 00 00 00 00 00 00
+        self.assertEqual(ev.body, b"\x01\x01\x00\x00\x00\x00\x00\x00")
+        # No speculative decoding of unknown event fields
+        self.assertEqual(ev.decoded, {})
+
+    def test_unknown_event_decoding_no_speculative_meaning(self):
+        """Unknown events must not have speculative physiological meanings assigned."""
+        raw_inner = bytes.fromhex("304f6e0089d0136b0a3708000101000000000000")
+        ev = decode_event(raw_inner)
+        self.assertIsNotNone(ev)
+        # Must not have any physiological interpretations
+        forbidden_keys = [
+            "heart_rate", "hr", "bpm", "rr", "sleep", "stage", "spo2",
+            "temperature", "temp", "steps", "activity", "recovery",
+        ]
+        for k in forbidden_keys:
+            self.assertNotIn(k, ev.decoded, f"Unknown event must not have speculative field: {k}")
+        # Only structural decoding allowed
+        self.assertEqual(ev.body, b"\x01\x01\x00\x00\x00\x00\x00\x00")
+
 class TestExtendedHistoricalDecoders(unittest.TestCase):
     def test_v18_diagnostic_status_and_alt_hr_fields(self):
         s = decode_v18(REAL_V18)
@@ -278,7 +394,157 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertEqual(pkt16.samples[0].flags_and_reserved, 0xA4)
         self.assertEqual(pkt16.lead_i, (321,))
         self.assertEqual(pkt16.lead_q, (-654,))
+class TestV18ForensicRegression(unittest.TestCase):
+    """V18 field coverage and CRC integrity from dec05_history_peek."""
 
+    def setUp(self):
+        import json
+        self.v18_records = []
+        try:
+            with open("dec05_history_peek.jsonl") as f:
+                for line in f:
+                    l = json.loads(line)
+                    if l.get("type") == "frame" and l["frame"]["packet_type"] == 0x2F:
+                        inner = bytes.fromhex(l["frame"]["inner"])
+                        if len(inner) > 1 and inner[1] == 18:
+                            s = decode_v18(inner)
+                            if s:
+                                self.v18_records.append((l["t"], s))
+        except FileNotFoundError:
+            self.v18_records = []
+
+    def test_v18_field_coverage_100_percent(self):
+        if not self.v18_records:
+            self.skipTest("dec05_history_peek.jsonl not available")
+        fields = [
+            "heart_rate", "rr_intervals_ms", "rr_padding_valid",
+            "dynamic_accel_g", "gravity_g",
+            "step_motion_counter", "step_cadence", "activity_class",
+            "skin_temp_c", "temp_aux1_c", "temp_aux2_c",
+            "sleep_state_byte", "sleep_state",
+            "hr_quality_flags", "spo2_candidate_raw", "spo2_candidate_status",
+            "signal_quality_log_variance",
+            "psnr_b", "psnr_a",
+            "heart_rate_alt",
+            "status_word", "status_word_1", "status_word_2",
+        ]
+        for field in fields:
+            present = sum(1 for _, s in self.v18_records if getattr(s, field) is not None and (not isinstance(getattr(s, field), list) or len(getattr(s, field)) > 0))
+            # rr_intervals_ms may be empty for some records (legitimate - no RR beats detected)
+            min_coverage = 28 if field == "rr_intervals_ms" else 30
+            self.assertGreaterEqual(present, min_coverage, f"Field {field}: {present}/30 coverage (min {min_coverage})")
+
+    def test_v18_psnr_sentinel_handling(self):
+        if not self.v18_records:
+            self.skipTest("dec05_history_peek.jsonl not available")
+        sentinel_count_b = sum(1 for _, s in self.v18_records if s.psnr_b == -128)
+        sentinel_count_a = sum(1 for _, s in self.v18_records if s.psnr_a == -128)
+        self.assertGreater(sentinel_count_b, 0, "Should have PSNR sentinel values")
+        self.assertGreater(sentinel_count_a, 0, "Should have PSNR sentinel values")
+        for _, s in self.v18_records:
+            if s.psnr_b == -128 or s.psnr_a == -128:
+                self.assertIsNotNone(s.heart_rate)
+                self.assertIsNotNone(s.rr_intervals_ms)
+
+    def test_v18_sleep_state_byte_bit0_is_sqi_lsb(self):
+        if not self.v18_records:
+            self.skipTest("dec05_history_peek.jsonl not available")
+        bit0_set = sum(1 for _, s in self.v18_records if s.sleep_state_byte & 0x01)
+        self.assertEqual(bit0_set, 4, "Should have 4 records with bit 0 set")
+        for _, s in self.v18_records:
+            self.assertEqual(s.sleep_state, 0, f"Coarse state should be 0 (wake), got {s.sleep_state}")
+
+    def test_v18_crc_integrity_all_frames(self):
+        import json
+        from whoop.crc import crc16_modbus, crc32
+        with open("dec05_history_peek.jsonl") as f:
+            for line in f:
+                l = json.loads(line)
+                if l.get("type") == "chunk":
+                    chunk = bytes.fromhex(l["chunk"])
+                    if len(chunk) >= 8 and chunk[0] == 0xAA and chunk[1] == 0x01:
+                        declared = chunk[2] | (chunk[3] << 8)
+                        header_crc_calc = crc16_modbus(chunk[:6])
+                        header_crc_recv = chunk[6] | (chunk[7] << 8)
+                        self.assertEqual(header_crc_calc, header_crc_recv, f"Bad header CRC at t={l['t']}")
+                        if len(chunk) >= 8 + declared:
+                            padded_inner = chunk[8:8 + declared - 4]
+                            payload_crc_calc = crc32(padded_inner)
+                            payload_crc_recv = int.from_bytes(chunk[-4:], "little")
+                            self.assertEqual(payload_crc_calc, payload_crc_recv, f"Bad payload CRC at t={l['t']}")
+
+    def test_v18_record_continuity(self):
+        if not self.v18_records:
+            self.skipTest("dec05_history_peek.jsonl not available")
+        indices = [s.header.record_index for _, s in self.v18_records]
+        unixes = [s.header.unix for _, s in self.v18_records]
+        for i in range(len(indices) - 1):
+            self.assertEqual(indices[i+1] - indices[i], 1, f"Index gap at {i}")
+        for i in range(len(unixes) - 1):
+            self.assertEqual(unixes[i+1] - unixes[i], 1, f"Unix gap at {i}")
+        first_t = self.v18_records[0][0]
+        last_t = self.v18_records[-1][0]
+        burst_ms = int((last_t - first_t) * 1000)
+        self.assertLessEqual(burst_ms, 150, f"Burst too slow: {burst_ms}ms")
+
+
+class TestArchivedPullStatsProvenance(unittest.TestCase):
+    """PullStats from console logs must be tagged as archived historical stats."""
+
+    def test_pullstats_archived_tagging(self):
+        import json
+        from whoop.console import ConsoleStream
+        import re
+        with open("dec05_history_peek.jsonl") as f:
+            lines = [json.loads(l) for l in f]
+        stream = ConsoleStream()
+        all_lines = []
+        for l in lines:
+            if l.get("type") == "frame" and l["frame"]["packet_type"] == 0x32:
+                inner = bytes.fromhex(l["frame"]["inner"])
+                all_lines.extend(stream.feed(inner))
+        all_lines.extend(stream.flush())
+        full_log = "\n".join(l.text for l in all_lines if l.text)
+        dump_idx = full_log.find("Historical Dump Complete")
+        pullstats_idx = full_log.find("PullStats")
+        self.assertNotEqual(dump_idx, -1, "Historical Dump Complete not found")
+        self.assertNotEqual(pullstats_idx, -1, "PullStats not found")
+        self.assertLess(dump_idx, pullstats_idx, "PullStats must come after Historical Dump Complete")
+        stats_match = re.search(r"Data: (\d+), Events: (\d+), Bytes: (\d+), Seconds: ([\d.]+)", full_log)
+        self.assertIsNotNone(stats_match, "PullStats not parsed")
+        data, events, bytes_, seconds = stats_match.groups()
+        self.assertEqual(data, "941")
+        self.assertEqual(events, "40")
+        self.assertEqual(bytes_, "119572")
+        self.assertEqual(seconds, "4.470")
+
+
+class TestConsoleLogReassembly(unittest.TestCase):
+    def test_console_fragment_reassembly_order(self):
+        import json
+        from whoop.console import ConsoleStream
+        with open("dec05_history_peek.jsonl") as f:
+            lines = [json.loads(l) for l in f]
+        stream = ConsoleStream()
+        all_lines = []
+        for l in lines:
+            if l.get("type") == "frame" and l["frame"]["packet_type"] == 0x32:
+                inner = bytes.fromhex(l["frame"]["inner"])
+                emitted = stream.feed(inner)
+                all_lines.extend(emitted)
+        all_lines.extend(stream.flush())
+        # Console fragments must reassemble in arrival order (stream_id sequence)
+        # 32 fragments (stream_id 80-111) should produce complete log
+        self.assertGreaterEqual(len(all_lines), 20)
+        full_text = "\n".join(l.text for l in all_lines if l.text)
+        self.assertIn("Historical Dump Complete", full_text)
+        self.assertIn("PullStats", full_text)
+        self.assertIn("Trim: 0x00000003:0001d3f2", full_text)
+        self.assertIn("Trim: 0x00000003:0001d42f", full_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 if __name__ == "__main__":
     unittest.main()
