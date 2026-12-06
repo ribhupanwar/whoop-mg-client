@@ -13,9 +13,19 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     @Published private(set) var distanceMeters: Double = 0
     @Published private(set) var splitSeconds: [Int] = []
     @Published private(set) var status: String = "Ready"
+    struct LiveStepSummary: Equatable {
+        let steps: Int
+        let cadenceSPM: Double?
+        let observedAt: Date
+        let isEstimated: Bool
+    }
+
     @Published private(set) var currentSession: WorkoutSession?
     @Published private(set) var route: [CLLocation] = []
     @Published private(set) var savedWorkouts: [WorkoutSession] = []
+    @Published private(set) var liveStepSummary: LiveStepSummary?
+
+    var liveStepSessionFinalizer: ((UUID, Bool, Date) -> LiveStepSummary?)?
 
     private let history = WorkoutHistory()
     private let manager = CLLocationManager()
@@ -95,6 +105,7 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         activityTRIMP = 0
         liveCalories = nil
         liveActivityStrain = nil
+        liveStepSummary = nil
         lastEnergySample = nil
 
         startTime = Date()
@@ -172,6 +183,11 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         status = gpsEnabled ? "Recording" : "Recording · No GPS"
     }
 
+    func recordLiveStepSummary(_ summary: LiveStepSummary?) {
+        guard phase == .recording || phase == .paused else { return }
+        liveStepSummary = summary
+    }
+
     func stop(save: Bool = true) {
         guard phase == .recording || phase == .paused else { return }
         refreshElapsed()
@@ -186,8 +202,21 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         }
 
         if save, var session = currentSession {
-            session.endedAt = Date()
+            let endDate = Date()
+            session.endedAt = endDate
             session.phase = .saved
+            let kind = WorkoutActivityAttributes.displayKind(session.activityKind)
+            let eligibleForStepEstimate = (kind == .walking || kind == .running)
+            let finalizedSteps: LiveStepSummary?
+            if eligibleForStepEstimate {
+                finalizedSteps = liveStepSessionFinalizer?(session.id, true, endDate) ?? liveStepSummary
+                if let finalizedSteps {
+                    liveStepSummary = finalizedSteps
+                }
+            } else {
+                _ = liveStepSessionFinalizer?(session.id, false, endDate)
+                finalizedSteps = nil
+            }
             session.metrics = WorkoutMetrics(
                 elapsedSeconds: elapsedSeconds,
                 distanceMeters: distanceMeters,
@@ -195,7 +224,10 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
                 maximumHeartRate: maxHeartRate(),
                 calories: liveCalories,
                 activityStrain: liveActivityStrain,
-                splits: buildSplits()
+                splits: buildSplits(),
+                steps: finalizedSteps?.steps,
+                cadenceSPM: finalizedSteps?.cadenceSPM,
+                stepsAreEstimated: finalizedSteps?.isEstimated
             )
             session.route = route.map { loc in
                 WorkoutRoutePoint(
@@ -236,6 +268,10 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             phase = .saved
             status = String(format: "Saved · %.2f km · %d:%02d", distanceMeters / 1000, elapsedSeconds / 60, elapsedSeconds % 60)
         } else {
+            if let discardedID = currentSession?.id {
+                _ = liveStepSessionFinalizer?(discardedID, false, Date())
+            }
+            liveStepSummary = nil
             currentSession = nil
             phase = .discarded
             status = "Discarded"

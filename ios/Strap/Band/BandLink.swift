@@ -243,6 +243,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var liveWorkoutSteps: LiveWorkoutStepReading?
     private var liveWorkoutStepAccumulator = LiveWorkoutStepAccumulator()
     private var liveWorkoutStepSession: UUID?
+    private var finalizedWorkoutStepSession: UUID?
+    private var finalizedWorkoutStepsBySession: [UUID: LiveWorkoutStepReading] = [:]
     private var workoutIMURequested = false
     private var workoutIMULastSent: (sequence: UInt8, enabled: Bool)?
     private var workoutIMURejectedState: Bool?
@@ -2840,6 +2842,56 @@ final class BandLink: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    func setWorkoutIMUStreamRequestedForTesting(_ enabled: Bool) {
+        guard liveWorkoutStepSession != nil, workoutStepRecordingRequested else {
+            workoutIMURequested = false
+            return
+        }
+        workoutIMURequested = enabled
+    }
+
+    @discardableResult
+    func ingestLiveWorkoutIMU(_ block: Gen5IMUBuffer, at date: Date = Date()) -> LiveWorkoutStepReading? {
+        guard let sessionID = liveWorkoutStepSession,
+              workoutIMURequested,
+              wristState != .offWrist,
+              finalizedWorkoutStepSession != sessionID else { return nil }
+        let updated = liveWorkoutStepAccumulator.ingest(block, at: date)
+        if let updated {
+            liveWorkoutSteps = updated
+        }
+        return updated
+    }
+
+    @discardableResult
+    func finalizeWorkoutSteps(for sessionID: UUID, save: Bool, at date: Date = Date()) -> LiveWorkoutStepReading? {
+        if let cached = finalizedWorkoutStepsBySession[sessionID] {
+            if !save {
+                finalizedWorkoutStepsBySession.removeValue(forKey: sessionID)
+                if liveWorkoutStepSession == sessionID {
+                    liveWorkoutStepAccumulator = LiveWorkoutStepAccumulator()
+                    liveWorkoutStepSession = nil
+                    liveWorkoutSteps = nil
+                }
+            }
+            return save ? cached : nil
+        }
+        guard liveWorkoutStepSession == sessionID else { return nil }
+        let flushed = liveWorkoutStepAccumulator.finalize(at: date)
+        finalizedWorkoutStepSession = sessionID
+        if save {
+            finalizedWorkoutStepsBySession = [sessionID: flushed]
+            liveWorkoutSteps = flushed
+        } else {
+            liveWorkoutStepAccumulator = LiveWorkoutStepAccumulator()
+            liveWorkoutStepSession = nil
+            liveWorkoutSteps = nil
+        }
+        workoutIMURequested = false
+        reconcileIMUProducer()
+        return save ? flushed : nil
+    }
+
     func reconcileWorkoutStepStream(sessionID: UUID?, recording: Bool) {
         if workoutStepRecordingRequested != recording {
             liveRRSourceWindows = LiveRRSourceWindows()
@@ -2849,9 +2901,21 @@ final class BandLink: NSObject, ObservableObject {
         }
         workoutStepRecordingRequested = recording
         if liveWorkoutStepSession != sessionID {
+            if let prev = liveWorkoutStepSession, finalizedWorkoutStepSession != prev {
+                _ = liveWorkoutStepAccumulator.finalize(at: Date())
+                finalizedWorkoutStepSession = prev
+            }
             liveWorkoutStepSession = sessionID
-            liveWorkoutStepAccumulator = LiveWorkoutStepAccumulator()
-            liveWorkoutSteps = nil
+            if let sessionID {
+                finalizedWorkoutStepSession = nil
+                finalizedWorkoutStepsBySession.removeValue(forKey: sessionID)
+                liveWorkoutStepAccumulator = LiveWorkoutStepAccumulator()
+                liveWorkoutSteps = nil
+            } else {
+                liveWorkoutStepAccumulator = LiveWorkoutStepAccumulator()
+                liveWorkoutSteps = nil
+                finalizedWorkoutStepSession = nil
+            }
         }
         let enabled = sessionID != nil && recording && isConnected
             && hrBondConfirmed && commandCharacteristic != nil
@@ -2863,8 +2927,19 @@ final class BandLink: NSObject, ObservableObject {
         workoutIMURetryAfter = nil
         workoutIMURequested = enabled
         if !enabled {
-            liveWorkoutStepAccumulator.interrupt()
-            liveWorkoutSteps = nil
+            if let sessionID, finalizedWorkoutStepSession != sessionID {
+                let flushed = liveWorkoutStepAccumulator.finalize(at: Date())
+                if !recording {
+                    if flushed.count > 0 || liveWorkoutSteps != nil {
+                        liveWorkoutSteps = flushed
+                    }
+                } else if wristState == .offWrist {
+                    liveWorkoutSteps = nil
+                }
+            } else if sessionID == nil {
+                liveWorkoutStepAccumulator.interrupt()
+                liveWorkoutSteps = nil
+            }
         }
         reconcileIMUProducer()
     }
@@ -3016,8 +3091,16 @@ final class BandLink: NSObject, ObservableObject {
         workoutIMULastSent = nil
         workoutIMURejectedState = nil
         workoutIMURetryAfter = nil
-        liveWorkoutStepAccumulator.reconnect()
-        liveWorkoutSteps = nil
+        if liveWorkoutStepSession != nil && finalizedWorkoutStepSession != liveWorkoutStepSession {
+            let flushed = liveWorkoutStepAccumulator.finalize(at: Date())
+            liveWorkoutStepAccumulator.reconnect()
+            if flushed.count > 0 || liveWorkoutSteps != nil {
+                liveWorkoutSteps = flushed
+            }
+        } else {
+            liveWorkoutStepAccumulator.reconnect()
+            liveWorkoutSteps = nil
+        }
         liveIMURhythm = IMURhythmWindow()
         dedicatedIMURaw = nil
         gen5R10Candidate = nil
@@ -4207,9 +4290,8 @@ final class BandLink: NSObject, ObservableObject {
             pendingPipelineDiagnostics.recordDecoded("type43_imu", rawIMUUnix: Int(motion.unix))
             handledDataType = true
             if workoutIMURequested, wristState != .offWrist {
-                liveWorkoutSteps = liveWorkoutStepAccumulator.ingest(motion, at: Date())
-                    ?? liveWorkoutSteps
-            } else {
+                _ = ingestLiveWorkoutIMU(motion, at: Date())
+            } else if liveWorkoutStepSession == nil || wristState == .offWrist {
                 liveWorkoutStepAccumulator.interrupt()
                 liveWorkoutSteps = nil
             }
