@@ -10,6 +10,7 @@ final class BackgroundSyncScheduler {
     private var registered = false
     private let lock = NSLock()
     private var syncHandler: ((@escaping (Bool) -> Void) -> Void)?
+    private var taskInFlight = false
     private(set) var lastScheduledAt: Date?
     private(set) var lastExecutedAt: Date?
 
@@ -47,41 +48,75 @@ final class BackgroundSyncScheduler {
 
     func scheduleIfPermitted(isPaired: Bool) {
         guard isPaired else { return }
-        do {
-            try BGTaskScheduler.shared.submit(makeRequest())
-            lastScheduledAt = Date()
-        } catch {
-            // Simulator or unentitled builds reject BGTaskScheduler; ignore cleanly.
+        // BGTaskScheduler accepts only one pending request per identifier.
+        // Replace stale requests instead of accumulating submissions.
+        BGTaskScheduler.shared.getPendingTaskRequests { [weak self] requests in
+            guard let self else { return }
+            if requests.contains(where: { $0.identifier == Self.taskIdentifier }) { return }
+            do {
+                try BGTaskScheduler.shared.submit(self.makeRequest())
+                self.lock.lock()
+                self.lastScheduledAt = Date()
+                self.lock.unlock()
+            } catch {
+                // Background execution is opportunistic and can be denied.
+            }
         }
     }
 
     private func handle(_ task: BGProcessingTask) {
-        lastExecutedAt = Date()
-        scheduleIfPermitted(isPaired: true)
-
         lock.lock()
+        if taskInFlight {
+            lock.unlock()
+            task.setTaskCompleted(success: false)
+            return
+        }
+        taskInFlight = true
+        lastExecutedAt = Date()
         let handler = syncHandler
         lock.unlock()
 
-        guard let handler else {
-            task.setTaskCompleted(success: true)
-            return
-        }
+        // Re-arm for a future opportunity, never assume a periodic schedule.
+        scheduleIfPermitted(isPaired: true)
 
-        var completed = false
-        let finish: (Bool) -> Void = { [weak self] success in
+        // A single completion gate protects expiration and BLE callback races.
+        let completion = BackgroundSyncCompletionGate { [weak self] success in
             self?.lock.lock()
-            let already = completed
-            completed = true
+            self?.taskInFlight = false
             self?.lock.unlock()
-            guard !already else { return }
             task.setTaskCompleted(success: success)
         }
-
         task.expirationHandler = {
-            finish(false)
+            completion.finish(false)
         }
 
-        handler(finish)
+        guard let handler else {
+            // No configured sync handler means no sync occurred.
+            completion.finish(false)
+            return
+        }
+        handler { success in
+            completion.finish(success)
+        }
+    }
+}
+
+/// Synchronizes the iOS expiration callback with an asynchronous BLE sync
+/// completion; BGTask.setTaskCompleted must be invoked exactly once.
+private final class BackgroundSyncCompletionGate {
+    private let lock = NSLock()
+    private var finished = false
+    private let completion: (Bool) -> Void
+
+    init(completion: @escaping (Bool) -> Void) {
+        self.completion = completion
+    }
+
+    func finish(_ success: Bool) {
+        lock.lock()
+        let shouldFinish = !finished
+        finished = true
+        lock.unlock()
+        if shouldFinish { completion(success) }
     }
 }
