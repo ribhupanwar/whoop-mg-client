@@ -20,10 +20,16 @@ This Championship audited STRAP's complete overnight-to-morning sleep and physio
 
 ---
 
-## Ground Truth Constraints & Leakage Audit
+## Ground Truth Provenance, Constraints & Separate Splits
 
-1. **No 4-Stage PSG Labels Locally**: `com.whoop.iphone` HealthKit exports binary sleep/wake segments (`categoryValue = 1` AsleepUnspecified, `2` Awake) overlapping `history.sqlite` on `2026-11-17` through `2026-11-20` (`n=4` nights). WHOOP CSV `sleeps` (`355` rows) end `2026-11-10` and therefore **do not overlap** the `2026-11-17..28` raw 1 Hz SQLite archive. Accordingly, multi-class Deep/Light/REM F1 cannot be fabricated on this archive; we report exact binary epoch-by-epoch metrics on `n=4`, user-corrected boundary agreement on `n=7`, 12-night internal architecture stability, and published literature baselines.
-2. **Chronological Isolation**: All `PersonalAICore` (`14/14`), `PhysiologicalShadowLab` (`14/14/14`), and `PhysiologicalDriftShadow` (`28`-day baseline) evaluations strictly forbid random splits across nights.
+1. **Exact Reference Provenance (`diag_nov28/persisted-records.plist`)**:
+   - **`com.whoop.iphone` HealthKit** (overlaps raw `history.sqlite` on `2026-11-17` through `2026-11-20`, `n=4` nights): `HKCategoryTypeIdentifierSleepAnalysis` (`131` segments: `categoryValue=0` InBed × `5`, `categoryValue=1` AsleepUnspecified × `63`, `categoryValue=2` Awake × `63`), `HKQuantityTypeIdentifierRestingHeartRate` (`5`), `HKQuantityTypeIdentifierRespiratoryRate` (`5`), `HKQuantityTypeIdentifierOxygenSaturation` (`5`). **Not clinical PSG**: Apple Health carries binary AsleepUnspecified/Awake only (`0` 4-stage PSG epochs exist locally). Note also that naive 24h calendar grouping bleeds adjacent evening segments across midnight; clustering segments by gaps `>90m` yields the true main WHOOP bouts (`11-17: 23:28–07:32`, `11-18: 23:51–06:44`, `11-19: 21:58–06:39`, `11-20: 23:53–06:36`).
+   - **Apple Watch HealthKit (`com.apple.health.*`)**: sparse `RestingHeartRate` (`2`) and `HeartRateVariabilitySDNN` (`3` daytime/opportunistic readings `44.38, 23.72, 72.83 ms`, not overnight RMSSD).
+   - **WHOOP CSV Exports (`strap.whoop.import.*`)**: `355` sleeps & `265` deduplicated cycles (`2025-09-21..2026-11-10`) — end before `history.sqlite` (`2026-11-17..28`) and are used strictly for long-horizon Drift / AI CORE validation.
+   - **Device State & User Edits**: `strap.days.v1` (`341` days), `strap.sleep.time.corrections.v1` (`7` manual onset/wake corrections), `recovery-2026-11-24` (`recomputedRHR = 66.65`, `recomputedHRV rmssdMS = 50.9622`), [`whoop5_breathing_6min.jsonl`](whoop5_breathing_6min.jsonl) (`360` live `0x28` + `361` live `0x2B`, `0` historical `0x2F`).
+2. **Separate Diagnostic vs Held-Out Evaluation Splits (No Aggregate-Only Promotion)**:
+   - **Diagnostic/Inspection Split (`2026-11-17..18`, `n=2` HK)**: surfaced the pre-split `>12h` stationary-run bug (`2026-11-18`) and PR #483 `attempted` denominator bug in `RespirationV4Evidence`.
+   - **Held-Out Evaluation Split (`2026-11-19..20` HK `n=2`, plus `2026-11-21..28` `n=8` un-paired nights = `10` held-out nights)**: zero thresholds were tuned against held-out nights. Every metric reports **MAE**, **mean bias**, **worst-night error**, and **valid coverage (`k/n`)**; candidates must not worsen worst-night errors or rely solely on aggregate averages.
 
 ---
 
@@ -144,6 +150,43 @@ Audit of [`SleepReliabilityV5.swift`](ios/Strap/Analysis/SleepReliabilityV5.swif
 2. **[`PhysiologicalShadowLab`](ios/Strap/Analysis/ReferenceAccuracy.swift) (`14 / 14 / 14` Chronological Split)**: Requires `>= 42` aligned paired nights. While CSV totals `265` days, paired `1 Hz + HealthKit` currently has only **`4` nights** -> correctly evaluates to `.insufficient` (no leakage across future nights or premature offset fitting).
 3. **[`PersonalAICore`](ios/Strap/Analysis/PersonalAICore.swift) (`14 / 14` Split + Rollback Gate)**: Requires `>= 28` manual corrections; `diag_nov28` contains `7` user corrections -> stays inactive, with verified rollback guard if prospective MAE worsens.
 4. **[`whoop/sleep_neural_shadow.py`](whoop/sleep_neural_shadow.py)**: Verified temporal TCN/ResNet contract keeps `shadow_only = True` and strictly requires all 4 PSG stages in labeled training partitions (`4`-class PSG dataset required before any on-device CoreML promotion).
+
+---
+
+## Complete 12-Night Per-Night Benchmark Matrix (`2026-11-17..28`, Cache/Checkpoint Preserved)
+
+All 12 nights (`diag_nov28/history.sqlite`) were processed independently using cached decoded `V18Sample` records (`v18_cache.pkl`) with per-night checkpointing (`championship_results.json`). (`*` indicates `2026-11-18`, where naive pre-split Python `detect_sleep` missed the `18.08h` stationary run prior to our split-first fix which recovered `23:19–06:51`, `452.6m`.)
+
+| Night | Window (IST) | Dur | Prod D/L/R/W (m) | `V16` D/L/R/W (m) | HRV (Prod / Adapt / SWS / L3rd ms) | RHR (Prod60 / 300 / SWS bpm) | RR (Prod / V4#483 / V4fix / V5_60s / OS / Vit3) | WHOOP HK Ref (`n=4`) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `11-17` | `23:28→07:38` | `489.4m` | `122/218/108/42` | `114/220/113/42` | `26.94 / 31.46 / 29.73 / 32.96` | `78.55 / 79.69 / 80.0` | `— / — / — / — / — / —` | `RHR=76` `RR=19.05` `Asl=443.2m` |
+| `11-18`* | `00:05→06:45` | `399.3m`* | `104/198/70/28` | `106/156/108/30` | `44.57 / 48.99 / 33.23 / 58.46` | `66.10 / 66.36 / 67.0` | `20.1 / — / 19.8 / 19.8 / — / —` | `RHR=65` `RR=18.80` `Asl=397.4m` |
+| `11-19` | `00:40→04:37` | `236.8m` | `46/128/52/11` | `44/138/42/12` | `29.57 / 31.02 / 30.30 / 30.74` | `68.03 / 67.92 / 67.0` | `— / 19.2 / 19.2 / 19.2 / — / —` | `RHR=66` `RR=18.46` `Asl=475.0m` |
+| `11-20` | `23:53→06:38` | `405.5m` | `98/144/134/29` | `96/183/96/30` | `46.47 / 52.73 / 49.21 / 56.20` | `64.02 / 63.72 / 64.0` | `— / — / 19.5 / 19.7 / — / —` | `RHR=64` `RR=18.69` `Asl=385.4m` |
+| `11-21` | `23:56→06:45` | `409.5m` | `88/166/134/22` | `82/193/108/26` | `37.05 / 40.97 / 38.71 / 48.78` | `67.13 / 67.26 / 67.0` | `— / — / 19.2 / 19.2 / — / —` | `UserEdit 394.1m` (`+15.5m` wake) |
+| `11-22` | `00:45→06:37` | `352.5m` | `84/154/96/18` | `70/178/84/20` | `35.29 / 38.48 / 40.74 / 40.59` | `69.75 / 70.32 / 70.0` | `— / — / 19.8 / 19.8 / — / —` | `—` |
+| `11-23` | `02:18→07:42` | `323.5m` | `76/148/70/30` | `78/126/88/32` | `28.35 / 30.54 / 19.40 / 36.07` | `78.05 / 78.48 / 78.0` | `— / — / 21.0 / 21.0 / — / —` | `UserEdit 402.5m` (`+79.0m` onset) |
+| `11-24` | `23:33→06:26` | `413.0m` | `118/158/108/29` | `122/162/94/34` | `43.59 / 48.03 / 50.52 / 49.53` | `66.47 / 66.65 / 66.0` | `— / — / 20.0 / 19.5 / — / —` | `RecJSON: RHR=66.65 HRV=50.96` |
+| `11-25` | `22:20→06:40` | `500.0m` | `132/179/148/40` | `130/216/110/45` | `43.63 / 48.35 / 41.66 / 53.96` | `67.40 / 67.58 / 66.0` | `19.5 / — / 18.9 / 18.9 / — / —` | `UserEdit 490.1m` (`+9.9m` wake) |
+| `11-26` | `23:00→06:32` | `452.0m` | `121/168/127/36` | `118/178/117/40` | `40.58 / 45.06 / 35.54 / 50.53` | `68.45 / 68.59 / 69.0` | `— / — / — / — / — / —` | `UserEdit 452.0m` (`0m/0m`) |
+| `11-27` | `01:52→05:09` | `197.0m` | `48/94/34/22` | `33/99/41/24` | `24.63 / 28.52 / 22.60 / 28.46` | `84.08 / 85.09 / 85.0` | `— / — / — / 23.1 / — / —` | `—` |
+| `11-28` | `22:57→06:17` | `440.5m` | `121/168/116/36` | `96/208/100/37` | `56.31 / 63.06 / 66.11 / 64.89` | `62.68 / 62.43 / 63.0` | `19.5 / — / 18.6 / 18.6 / — / —` | `UserEdit 68.1m` (partial tap) |
+
+### Separate Tuning vs Held-Out Error Summary (MAE, Bias, Worst-Night Error, Coverage)
+
+| Metric / Candidate | Dev (`11-17..18` HK, `n=2`) MAE / Bias / Worst / Cov | Held-Out (`11-19..20` HK, `n=2`) MAE / Bias / Worst / Cov | Un-tuned `11-19..28` Cov (`n=10`) | Full `12`-Night Cov (`n=12`) |
+| --- | --- | --- | --- | --- |
+| **Sleep Asleep Dur (Prod, clustered HK)** | `15.4m / -11.1m / -26.4m (2/2)` | `129.2m / -129.2m / -249.5m (2/2)` | `10/10` (`100%`) | `12/12` (with Swift/Python fix) |
+| **Sleep Wake Bound (Prod, clustered HK)** | `3.5m / +3.5m / +6.0m (2/2)` | `62.0m / -60.0m / -122.0m (2/2)` | `10/10` (`100%`) | `12/12` (with Swift/Python fix) |
+| **RHR Prod (`60s` median)** | **`1.82 / +1.82 / +2.55 bpm (2/2)`** | **`1.02 / +1.02 / +2.03 bpm (2/2)`** | `10/10` (`100%`) | `12/12` (`100%`) |
+| **RHR `300s` median** | `2.52 / +2.52 / +3.69 bpm (2/2)` | `1.10 / +0.82 / +1.92 bpm (2/2)` | `10/10` (`100%`) | `12/12` (`100%`) |
+| **RHR `SWS` median** | `3.00 / +3.00 / +4.00 bpm (2/2)` | `0.50 / +0.50 / +1.00 bpm (2/2)` | `10/10` (`100%`) | `12/12` (`100%`) |
+| **RHR `30m` min mean** | `1.74 / +1.74 / +3.11 bpm (2/2)` | `2.53 / -1.25 / -3.77 bpm (2/2)` | `10/10` (`100%`) | `12/12` (`100%`) |
+| **RHR `5m` min (legacy)** | `10.28 / -10.28 / -13.04 bpm (2/2)` | `4.21 / -4.21 / -5.60 bpm (2/2)` | `10/10` (`100%`) | `12/12` (`100%`) |
+| **RR Prod (`estimate`)** | `1.30 / +1.30 / +1.30 rpm (1/2)` | `— / — / — (0/2)` | `2/10` (`20%`) | `3/12` (`25.0%`) |
+| **RR `V4` (PR #483 bug)** | `— / — / — (0/2)` | `0.74 / +0.74 / +0.74 rpm (1/2)` | `1/10` (`10%`) | `1/12` (`8.3%`) |
+| **RR `V4` Fixed Denom** | **`1.00 / +1.00 / +1.00 rpm (1/2)`** | **`0.78 / +0.78 / +0.81 rpm (2/2)`** | **`8/10` (`80%`)** | **`9/12` (`75.0%`)** |
+| **RR `V5` (`step=60s`)** | `1.00 / +1.00 / +1.00 rpm (1/2)` | `0.88 / +0.88 / +1.01 rpm (2/2)` | `9/10` (`90%`) | `10/12` (`83.3%`) |
 
 ---
 
