@@ -82,7 +82,13 @@ struct HealthReading {
 }
 
 struct HealthMonitorSnapshot {
+    /// `current`: values come from the session's own saved analysis.
+    /// `recalculating`: the values still belong to this exact session, but a
+    /// history analysis is running and may revise them. Values from any other
+    /// sleep window are never shown, so there is no third state.
+    enum Freshness: Equatable { case current, recalculating }
     let readings: [HealthReading]
+    var freshness: Freshness = .current
     subscript(_ vital: HealthVital) -> HealthReading { readings.first { $0.vital == vital }! }
     var withinCount: Int { readings.filter(\.verifiedWithinRange).count }
     var availableCount: Int { readings.filter { $0.value != nil }.count }
@@ -95,23 +101,14 @@ enum HealthMonitor {
                      analyzing: Bool = false,
                      calendar: Calendar = .current) -> HealthMonitorSnapshot {
         let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
-        // Validate canonical session identity: prefer exact sleepStartUnix/sleepEndUnix match
-        // when session is available, fall back to dateKey for backwards compatibility.
-        // During analysis/reconciliation, keep the current night's vitals visible
-        // instead of showing 0/5, as the previous analysis is still valid.
+        // A day's vitals belong to the exact sleep window they were calculated
+        // from. Analysis in progress never widens this match: a same-date row
+        // with different (or unknown) bounds can hold HRV, RHR, respiration,
+        // temperature and oxygen from a superseded window.
         let current = days.first { day in
-            guard day.dateKey == key, day.state == "sleep" else { return false }
-            if analyzing {
-                // During analysis/reconciliation, keep the current night's vitals visible
-                // instead of showing 0/5, as the previous analysis is still valid.
-                return true
-            }
-            if let session, let sStart = day.sleepStartUnix, let sEnd = day.sleepEndUnix {
-                // Canonical session identity: exact bounds match
-                return sStart == session.startUnix && sEnd == session.endUnix - 1
-            }
-            // Fallback: dateKey match for legacy days without session bounds
-            return true
+            guard day.dateKey == key, day.state == "sleep", let session,
+                  let start = day.sleepStartUnix, let end = day.sleepEndUnix else { return false }
+            return start == session.startUnix && end == session.endUnix - 1
         }
         let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
         let readings = HealthVital.allCases.map { vital -> HealthReading in
@@ -151,7 +148,8 @@ enum HealthMonitor {
             else { status = .unavailable }
             return HealthReading(vital: vital, value: value, status: status, baselineDays: values.count, reference: range)
         }
-        return HealthMonitorSnapshot(readings: readings)
+        return HealthMonitorSnapshot(readings: readings,
+                                     freshness: analyzing && current != nil ? .recalculating : .current)
     }
 
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {
