@@ -702,7 +702,7 @@ struct SleepAnalysisView: View {
                     HStack {
                         Text("Time in bed \(CoachFormat.duration(session.timeInBedHours))")
                         Spacer()
-                        if session.unclassifiedHours > 0 {
+                        if session.unclassifiedHours >= 30.0 / 3600 {
                             Text("Unknown \(CoachFormat.duration(session.unclassifiedHours))")
                         }
                     }
@@ -818,7 +818,7 @@ struct SleepAnalysisView: View {
                         .frame(height: 15)
                 }
             }
-            if let session, session.unclassifiedHours > 0 {
+            if let session, !session.isComplete, displayed.unclassified > 0 {
                 HStack {
                     Text("UNCLASSIFIED")
                         .foregroundStyle(Color.appMuted)

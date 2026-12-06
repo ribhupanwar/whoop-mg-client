@@ -53,7 +53,8 @@ struct SleepSession: Codable, Equatable {
     var classifiedAsleepHours: Double { staging.asleepMinutes / 60 }
     var classifiedAwakeHours: Double { staging.wakeMinutes / 60 }
     var unclassifiedHours: Double {
-        max(0, timeInBedHours - classifiedAsleepHours - classifiedAwakeHours)
+        guard !isComplete else { return 0 }
+        return max(0, timeInBedHours - classifiedAsleepHours - classifiedAwakeHours)
     }
     var isComplete: Bool {
         guard staging.stageable, timeInBedHours > 0 else { return false }
