@@ -172,6 +172,14 @@ enum SleepReliabilityV5 {
         session.endUnix > session.startUnix && session.endUnix - session.startUnix <= 24 * 3600
     }
 
+    /// A full-history calculation must not overwrite a morning pass based on newer rows.
+    /// The morning path may update sleepSessions without updating summary.lastUnix,
+    /// so both published and evaluated sample tails are needed.
+    static func isStaleRecalculation(resultTail: Int, shownTail: Int?, morningTail: Int?) -> Bool {
+        let newestPublishedTail = max(shownTail ?? Int.min, morningTail ?? Int.min)
+        return newestPublishedTail > resultTail
+    }
+
     /// Resolves calendar grouping using the session's recorded timezone first so
     /// travel or midnight crossings stay consistent with `SleepSession.classification`.
     static func wakeDayCalendar(for session: SleepSession, fallback: Calendar = .current) -> Calendar {
