@@ -113,28 +113,38 @@ enum SleepDetect {
                 continue
             }
 
+            let fullRunStartHour = calendar.component(
+                .hour, from: Date(timeIntervalSince1970: TimeInterval(fullRun[0].unix))
+            )
+            let allowNocturnalFragments = (fullRunStartHour >= 20 || fullRunStartHour < 8)
+                && minSleepS >= 3600
             let runSegments = splitRunAtHRTransitions(
                 fullRun, activeMedian: activeMedian, hrDropBPM: hrDropBPM,
-                minSegmentS: minSleepS, traceSink: traceSink
+                minSegmentS: minSleepS,
+                minFragmentS: allowNocturnalFragments ? 45 * 60 : nil,
+                traceSink: traceSink
             )
             for run in runSegments {
                 traceSink?(["gate": "actigraphy", "verdict": "candidate", "start": fullRun[0].unix,
                             "segmentStart": run[0].unix, "segmentEnd": run[run.count - 1].unix,
                             "awakeHR": activeMedian])
+                let startHour = calendar.component(
+                    .hour, from: Date(timeIntervalSince1970: TimeInterval(run[0].unix))
+                )
+                let allowMergeFragment = (startHour >= 20 || startHour < 8)
+                    && minSleepS >= 3600
+                let segmentMinSleepS = allowMergeFragment ? 45 * 60 : minSleepS
                 let duration = run[run.count - 1].unix - run[0].unix + 1
-                guard duration >= minSleepS else {
+                guard duration >= segmentMinSleepS else {
                     traceSink?(["gate": "postSplitMinSleep", "verdict": "dropped",
                                 "segmentStart": run[0].unix, "segmentEnd": run[run.count - 1].unix,
-                                "duration": duration, "min": minSleepS])
+                                "duration": duration, "min": segmentMinSleepS])
                     continue
                 }
             // A short evening rest or lying still is easily mistaken for
             // sleep by actigraphy plus HR drop. Require substantially longer
             // evidence for daytime/evening sleep candidates. Overnight
             // sessions retain the original minimum for fragmented sleep.
-            let startHour = calendar.component(
-                .hour, from: Date(timeIntervalSince1970: TimeInterval(run[0].unix))
-            )
             let daytime = (8..<22).contains(startHour)
             if daytime && duration < max(minSleepS, 90 * 60) {
                 // Early-evening sleep (20:00-21:59) split by a brief arousal can
@@ -281,7 +291,10 @@ enum SleepDetect {
                 // Low movement alone can be awake resting. Only accept the
                 // backtrack when the prelude contains a measured HR settling
                 // transition, rather than hours of flat quiet lying.
-                let earlier = run.filter {
+                // Look in `ordered` rather than `run` when checking the 5-min pre-onset
+                // HR drop so an HR split at true settling still sees the preceding transition
+                // without ever backtracking earlier than `run[0].unix`.
+                let earlier = ordered.filter {
                     cursor - 5 * 60 <= $0.unix && $0.unix < cursor
                         && $0.wearing && (35...220).contains($0.heartRate)
                 }
@@ -414,12 +427,8 @@ enum SleepDetect {
             case .unresolved, .unchallenged: break
             }
 
-            // A trimmed onset must still leave a real sleep-length window.
             // Split/gap-delimited nocturnal fragments (>= 45 min) may enter
             // nocturnal merging and are pruned afterward if they do not merge to >= minSleepS.
-            let allowMergeFragment = (startHour >= 20 || startHour < 8)
-                && minSleepS >= 3600
-            let segmentMinSleepS = allowMergeFragment ? 45 * 60 : minSleepS
             guard run[run.count - 1].unix - verifiedStart + 1 >= segmentMinSleepS else {
                 traceSink?(["gate": "minSleepMin", "verdict": "dropped", "duration": run[run.count - 1].unix - verifiedStart + 1, "min": segmentMinSleepS])
                 continue
@@ -1177,6 +1186,7 @@ enum SleepDetect {
         activeMedian: Double,
         hrDropBPM: Double,
         minSegmentS: Int = 1800,
+        minFragmentS: Int? = nil,
         protectCorroboratedSleep: Bool = true,
         traceSink: TraceSink? = nil
     ) -> [[V18Sample]] {
@@ -1262,7 +1272,8 @@ enum SleepDetect {
                 // Do not split near the end of the night if the remaining resumed sleep
                 // is shorter than minSegmentS (e.g. brief bathroom trip before final wake).
                 guard lastUnix - endT + 1 >= minSegmentS else { break }
-                if t - segStart >= minSegmentS {
+                let preSplitMinS = minFragmentS ?? minSegmentS
+                if t - segStart >= preSplitMinS {
                     let seg = run.filter { segStart <= $0.unix && $0.unix < t }
                     if !seg.isEmpty {
                         segments.append(seg)
@@ -1304,6 +1315,7 @@ enum SleepDetect {
                         "runStart": firstUnix, "runEnd": lastUnix])
             return splitRunAtHRTransitions(run, activeMedian: activeMedian,
                 hrDropBPM: hrDropBPM, minSegmentS: minSegmentS,
+                minFragmentS: minFragmentS,
                 protectCorroboratedSleep: false, traceSink: traceSink)
         }
         return candidates
@@ -1385,6 +1397,12 @@ enum SleepDetect {
             let extendedLimit = isWasoGap ? 120 * 60 : 60 * 60
             guard isNocturnal, combinedSpan <= maxCombinedSleepS,
                   gap <= max(maxAwakeningGapS, extendedLimit) else {
+                if isNocturnal && combinedSpan <= maxCombinedSleepS
+                    && gap > maxAwakeningGapS && gap <= 120 * 60 {
+                    traceSink?(["gate": "wasoMerge", "verdict": "dropped",
+                                "gap": gap, "nextDuration": next.durationS,
+                                "nextHasStrongBandSleep": nextHasStrongBandSleep])
+                }
                 merged.append(current)
                 current = next
                 continue
