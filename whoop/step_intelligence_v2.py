@@ -438,6 +438,7 @@ class LiveWorkoutStepAccumulatorPy:
         self.last_accepted_peak_unix: float | None = None
         self.recent_ipis: list[float] = []
         self.gait_observed_seconds = 0
+        self.credited_leading_edge_for_run = False
 
     def interrupt(self) -> None:
         self.magnitude.clear()
@@ -445,6 +446,7 @@ class LiveWorkoutStepAccumulatorPy:
         self.gyro_valid.clear()
         self.block_sample_counts.clear()
         self.receipt_times.clear()
+        self.credited_leading_edge_for_run = False
 
     def reconnect(self) -> None:
         self.interrupt()
@@ -452,7 +454,7 @@ class LiveWorkoutStepAccumulatorPy:
 
     @property
     def exact_session_cadence_spm(self) -> float | None:
-        if len(self.recent_ipis) < 4:
+        if len(self.recent_ipis) < 2:
             return None
         spm = robust_cadence_spm(self.recent_ipis)
         return spm if 35.0 <= spm <= 240.0 else None
@@ -552,6 +554,26 @@ class LiveWorkoutStepAccumulatorPy:
             recent_gait_context=ctx,
             include_trailing_edge=False,
         )
+        if not self.credited_leading_edge_for_run:
+            prior_credited = self.last_credited_end
+            for rp in res.verified_peak_seconds:
+                if rp >= 2.0:
+                    break
+                sec_unix = buf_start + min(1, max(0, int(math.floor(rp))))
+                if prior_credited is not None and sec_unix <= prior_credited:
+                    continue
+                abs_t = buf_start + rp
+                if self.last_accepted_peak_unix is not None:
+                    if abs_t - self.last_accepted_peak_unix < 0.20:
+                        continue
+                    dt = abs_t - self.last_accepted_peak_unix
+                    if 0.24 <= dt <= 2.0:
+                        if len(self.recent_ipis) >= 512:
+                            self.recent_ipis.pop(0)
+                        self.recent_ipis.append(dt)
+                self.last_accepted_peak_unix = abs_t
+                self.total += 1.0
+            self.credited_leading_edge_for_run = True
         self._credit(res.qualified_window_peaks, unix, 11)
         return round(self.total), self.exact_session_cadence_spm
 

@@ -602,6 +602,7 @@ struct LiveWorkoutStepReading: Equatable {
 /// previously credited absolute window end, even after a gap or reconnect.
 struct LiveGaitCreditLedger {
     private var lastCreditedEnd: UInt32?
+    var latestCreditedSecond: UInt32? { lastCreditedEnd }
 
     mutating func accept(
         _ windows: [LiveGaitPedometer.WindowCredit],
@@ -654,6 +655,7 @@ struct LiveWorkoutStepAccumulator {
     private var recentIPIs: [Double] = []
     private var lastAcceptedPeakUnix: Double?
     private var latestReceiptDate: Date?
+    private var creditedLeadingEdgeForCurrentRun = false
 
     mutating func interrupt() {
         magnitude.removeAll(keepingCapacity: true)
@@ -661,6 +663,7 @@ struct LiveWorkoutStepAccumulator {
         gyroValid.removeAll(keepingCapacity: true)
         blockSampleCounts.removeAll(keepingCapacity: true)
         receipts.removeAll(keepingCapacity: true)
+        creditedLeadingEdgeForCurrentRun = false
     }
 
     mutating func reconnect() {
@@ -679,7 +682,7 @@ struct LiveWorkoutStepAccumulator {
     }
 
     var exactSessionCadenceSPM: Double? {
-        guard recentIPIs.count >= 4 else { return nil }
+        guard recentIPIs.count >= 2 else { return nil }
         let spm = LiveGaitPedometer.robustCadenceSPM(from: recentIPIs)
         return (35...240).contains(spm) ? spm : nil
     }
@@ -786,6 +789,22 @@ struct LiveWorkoutStepAccumulator {
             sampleRateHz: sampleRate,
             recentGaitContext: recentContext
         )
+        if !creditedLeadingEdgeForCurrentRun {
+            let priorCredited = credits.latestCreditedSecond
+            for rp in estimate.verifiedPeakSeconds where rp < 2.0 {
+                let secOffset = UInt32(max(0, min(1, Int(floor(rp)))))
+                let startUnixU32 = UInt32(max(0, Int(bufferStartUnix.rounded())))
+                let secUnix = startUnixU32 &+ secOffset
+                guard priorCredited.map({ secUnix > $0 }) ?? true else { continue }
+                let absUnix = bufferStartUnix + rp
+                if let prev = lastAcceptedPeakUnix, absUnix - prev < 0.20 {
+                    continue
+                }
+                recordPeakTimestamps([rp], bufferStartUnix: bufferStartUnix)
+                total += 1.0
+            }
+            creditedLeadingEdgeForCurrentRun = true
+        }
         for credit in credits.accept(estimate.qualifiedWindows, endingAt: block.unix, bufferSeconds: 11) {
             recordGait(end: credit.second, seconds: 1, steps: credit.steps)
             recordPeakTimestamps(credit.peakRelativeSeconds, bufferStartUnix: bufferStartUnix)

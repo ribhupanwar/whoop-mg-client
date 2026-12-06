@@ -1,9 +1,9 @@
 # STRAP Step & Activity Intelligence V2 — Validation Report
 
 **Branch:** `feat/step-activity-intelligence-v2`  
-**Base Commit (`main`):** `77df278c`  
+**Merged `main` Base:** `08b718e9` (includes PR #494 Sleep Intelligence and PR #495 hardware wear reliability)  
 **Initial PR #496 Commit:** `6bfe6864`  
-**Hardening Implementation:** See current PR #496 HEAD (`git log -n 1` on `feat/step-activity-intelligence-v2`)  
+**Hardening & Production Integration:** See current PR #496 HEAD (`git log -n 1` on `feat/step-activity-intelligence-v2`)  
 **Policy Compliance:** Controlled Algorithm Evolution (`docs/ALGORITHM_FREEZE.md`), shadow-only activity classification, zero protected physiological algorithm edits (`StepCounter` V18, `Activities` 1 Hz, `Hrv`, `Recovery`, `Respiration`), zero hardware commands transmitted, zero private sensor captures committed to Git.
 
 ---
@@ -40,11 +40,11 @@
 
 | Real Capture (`50.43.1.0`) | Duration (s) | Capture Context | STRAP `main` | Verisense v2 (ref) | Initial PR #496 | Hardened V2 (Batch) | Hardened V2 (Stream + Finalize) | Cadence (SPM) | Shadow Class (Conf) |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|
-| `dec05_200steps_20261205_154250.jsonl` | 180 | Manual count = **200 steps** | 119 (`-40.5%`) | 176 (`-12.0%`) | 203 (`+1.5%`) | **203 (`+1.5%`)** | **203 (`+1.5%`)** | 69.46 | `walking` (0.98) |
-| `dec05_baseline.jsonl` | 121 | Quiet + walk bout (`t=55..121s`) | 70 | 94 | 99 | 100 | 94 | 90.76 | `walking` (0.81) |
-| `whoop5_activity_test.jsonl` | 104 | Quiet + test walk (`t=40..104s`) | 25 | 66 | 70 | 70 | 70 | 81.95 | `walking` (0.89) |
+| `dec05_200steps_20261205_154250.jsonl` | 180 | Manual count = **200 steps** | 119 (`-40.5%`) | 176 (`-12.0%`) | 203 (`+1.5%`) | **203 (`+1.5%`)** | **204 (`+2.0%`)** | 69.37 | `walking` (0.98) |
+| `dec05_baseline.jsonl` | 121 | Quiet + walk bout (`t=55..121s`) | 70 | 94 | 99 | 102 | 98 | 83.27 | `walking` (0.81) |
+| `whoop5_activity_test.jsonl` | 104 | Quiet + test walk (`t=40..104s`) | 25 | 66 | 70 | 73 | 70 | 83.75 | `walking` (0.89) |
 | `whoop5_imu_5043.jsonl` | 30 | Non-gait shakes (`255 dps`, low purity `0.11–0.19`) | 0 | 15 *(FP)* | 16 *(FP)* | **0** | **0** | 0.00 | `non_gait_hand_motion` (0.85) |
-| `whoop5_live_capture.jsonl` | 31 | Brief 4-step onset + desk motion | 0 | 0 | 9 | 4 | 1 | 71.87 | `walking` (0.98) |
+| `whoop5_live_capture.jsonl` | 31 | Brief 4-step onset + desk motion | 0 | 0 | 9 | 4 *(active window)* | **4** | 71.83 | `walking` (0.98) |
 | `whoop5_breathing_6min.jsonl` | 361 | Stationary paced breathing | 0 | 0 | 0 | **0** | **0** | 0.00 | `stationary` (0.95) |
 | `whoop5_hr_rr_5min.jsonl` | 300 | Stationary rest + minor shifts | 0 | 4 *(FP)* | 0 | **0** | **0** | 0.00 | `stationary` (0.95) |
 | `live5.jsonl` | 301 | Stationary + light posture shifts | 0 | 0 | 0 | **0** | **0** | 0.00 | `stationary` (0.95) |
@@ -83,4 +83,11 @@
 1. **Lack of Multi-Condition Hardware Ground Truth:** Only one real WHOOP 5.0 capture (`dec05_200steps`) includes a manually counted step total (`200`), and none include paired smartwatch/chest-strap HR during active running (`120–180 SPM`), treadmill rails, pushing carts, stair flights, or driving vibration. Real-world free-living step MAPE can differ substantially from clean fixtures (as documented in OpenStrap's OxWalk analysis).
 2. **Paired Live HR + 100 Hz IMU Required Before Shadow Exit:** `StepActivityIntelligenceV2` stays strictly in **shadow mode**. Enabling automatic workout classification or HR-assisted walk/run transitions requires paired multi-user hardware captures containing simultaneous `0x2B` IMU and valid `0x28` HR across rest, brisk walking, slow jogging, running, and non-gait arm work.
 3. **Public Dataset Replay Pending External Download:** Networked download of external multi-subject free-living datasets (OxWalk / Capture-24 / Clemson) was not performed into the repository; empirical hardware validation remains bounded to the 13 locally captured WHOOP 5.0 JSONL files plus published parameter comparison against Verisense v2 / GGIR and OpenStrap.
-4. **Workout End Hook (`BandLink.swift`):** `LiveWorkoutStepAccumulator.finalize(at:)` is implemented and regression-tested to prevent tail step loss without touching `BandLink.swift` (avoiding merge conflicts with concurrent Sleep Intelligence PR #494). Wiring `finalize(at:)` at workout save/stop in `BandLink.swift` should be coordinated cleanly after PR #494 merges.
+
+---
+
+## 6. Production Lifecycle Integration Summary
+
+- **`BandLink.swift` (`finalizeWorkoutSteps`, `ingestLiveWorkoutIMU`, `reconcileWorkoutStepStream`, `resetLink`):** Wired `LiveWorkoutStepAccumulator.finalize(at:)` into workout pause, off-wrist interruption, link reset retention, discard, and idempotent save (`finalizedWorkoutStepsBySession` cache + monotonic `highWaterUnix` & `lastCreditedEnd` guards preventing double-credit on pause/resume/reconnect/replay/repeated stop).
+- **`WorkoutRecorder.swift`, `WorkoutSession.swift`, `WorkoutActivityAttributes.swift`, `WorkoutLiveActivityController.swift`, `WorkoutLiveActivityCoordinator.swift`:** Synchronously flushes final walking/running `steps`, `cadenceSPM`, and `stepsAreEstimated` into saved `WorkoutSession.metrics` before persistence and delivers final `steps` & `cadenceSPM` into `WorkoutActivityAttributes.ContentState` upon Live Activity completion (`finish`), while keeping daily `DailyStepLedger` (`StepCounter` V18) strictly separate (non-additive exclusive fallback).
+- **Leading-Edge Short-Bout Streaming Parity:** First 11s rolling window of each contiguous run credits verified leading peaks (`< 2.0s`) monotonically against `lastCreditedEnd`, resolving the `whoop5_live_capture.jsonl` streaming discrepancy (`1 -> 4` steps, `71.83 SPM`).

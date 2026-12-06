@@ -274,6 +274,55 @@ class TestStepIntelligenceV2(unittest.TestCase):
         self.assertEqual(rec.event_id, 124)
         self.assertEqual(rec.unix, 1796465609)
 
+    def test_short_four_step_onset_bout_streaming_matches_batch_and_replay_safe(self):
+        peak_times = [0.1336, 0.7971, 1.6324, 2.5504]
+        n_total = 1500
+        mag = [1.0] * n_total
+        gs = [2.0] * n_total
+        gv = [True] * n_total
+        for pt in peak_times:
+            center = round(pt * 100.0)
+            for k in range(-24, 25):
+                idx = center + k
+                if 0 <= idx < n_total:
+                    dt = k / 100.0
+                    mag[idx] += 0.34 * math.exp(-0.5 * (dt / 0.06) ** 2) - 0.11 * math.exp(-0.5 * ((dt - 0.14) / 0.08) ** 2)
+                    gs[idx] += 110.0 * math.exp(-0.5 * (dt / 0.09) ** 2)
+
+        batch = estimate_steps_adaptive(mag, 100.0, gyro_speed_dps=gs, gyro_valid=gv, include_trailing_edge=True)
+        self.assertEqual(batch.steps, 4)
+
+        acc = LiveWorkoutStepAccumulatorPy()
+        for s in range(15):
+            ab = [(mag[s * 100 + i], 0.0, 0.0) for i in range(100)]
+            gb = [(0.0, 0.0, gs[s * 100 + i]) for i in range(100)]
+            acc.ingest(
+                unix=1800020000 + s,
+                record_index=s,
+                subsec_q15=15400,
+                accel_g=ab,
+                gyro_dps=gb,
+                timestamp_s=float(s),
+            )
+        fin_steps, fin_cad = acc.finalize()
+        self.assertEqual(fin_steps, 4)
+        self.assertIsNotNone(fin_cad)
+        self.assertLessEqual(abs(fin_cad - batch.cadence_spm), 2.0)
+
+        # Repeated finalize and replaying an old block must remain idempotent.
+        self.assertEqual(acc.finalize()[0], 4)
+        self.assertIsNone(
+            acc.ingest(
+                unix=1800020002,
+                record_index=2,
+                subsec_q15=15400,
+                accel_g=[(mag[200 + i], 0.0, 0.0) for i in range(100)],
+                gyro_dps=[(0.0, 0.0, gs[200 + i]) for i in range(100)],
+                timestamp_s=16.0,
+            )
+        )
+        self.assertEqual(acc.finalize()[0], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

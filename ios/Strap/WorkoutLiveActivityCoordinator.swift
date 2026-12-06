@@ -12,6 +12,30 @@ protocol WorkoutLiveActivitySink: AnyObject {
 }
 
 @MainActor
+extension WorkoutLiveActivitySink {
+    func updateWithCadence(
+        session: WorkoutSession?, phase: WorkoutPhase, heartRate: Int?, maxHeartRate: Double?,
+        distanceMeters: Double, elapsedSeconds: Int, steps: Int?, cadenceSPM: Double?,
+        stepsObservedAt: Date?, isConnected: Bool, estimatedStrain: Double?,
+        estimatedActiveCalories: Int?, stepsAreEstimated: Bool
+    ) {
+        update(
+            session: session, phase: phase, heartRate: heartRate, maxHeartRate: maxHeartRate,
+            distanceMeters: distanceMeters, elapsedSeconds: elapsedSeconds, steps: steps,
+            stepsObservedAt: stepsObservedAt, isConnected: isConnected, estimatedStrain: estimatedStrain,
+            estimatedActiveCalories: estimatedActiveCalories, stepsAreEstimated: stepsAreEstimated
+        )
+    }
+
+    func finish(
+        session: WorkoutSession?, finalSteps: Int?, finalCadenceSPM: Double?,
+        stepsObservedAt: Date?, stepsAreEstimated: Bool, isConnected: Bool
+    ) {
+        end()
+    }
+}
+
+@MainActor
 final class DefaultWorkoutLiveActivitySink: WorkoutLiveActivitySink {
     func start(session: WorkoutSession, isConnected: Bool) {
         WorkoutLiveActivityController.shared.start(session: session, isConnected: isConnected)
@@ -25,12 +49,42 @@ final class DefaultWorkoutLiveActivitySink: WorkoutLiveActivitySink {
             session: session, phase: phase, heartRate: heartRate, maxHeartRate: maxHeartRate,
             distanceMeters: distanceMeters, elapsedSeconds: elapsedSeconds, steps: steps,
             stepsObservedAt: stepsObservedAt, isConnected: isConnected, estimatedStrain: estimatedStrain,
-            estimatedActiveCalories: estimatedActiveCalories, stepsAreEstimated: stepsAreEstimated
+            estimatedActiveCalories: estimatedActiveCalories, stepsAreEstimated: stepsAreEstimated,
+            cadenceSPM: nil
+        )
+    }
+
+    func updateWithCadence(
+        session: WorkoutSession?, phase: WorkoutPhase, heartRate: Int?, maxHeartRate: Double?,
+        distanceMeters: Double, elapsedSeconds: Int, steps: Int?, cadenceSPM: Double?,
+        stepsObservedAt: Date?, isConnected: Bool, estimatedStrain: Double?,
+        estimatedActiveCalories: Int?, stepsAreEstimated: Bool
+    ) {
+        WorkoutLiveActivityController.shared.update(
+            session: session, phase: phase, heartRate: heartRate, maxHeartRate: maxHeartRate,
+            distanceMeters: distanceMeters, elapsedSeconds: elapsedSeconds, steps: steps,
+            stepsObservedAt: stepsObservedAt, isConnected: isConnected, estimatedStrain: estimatedStrain,
+            estimatedActiveCalories: estimatedActiveCalories, stepsAreEstimated: stepsAreEstimated,
+            cadenceSPM: cadenceSPM
         )
     }
 
     func end() {
         WorkoutLiveActivityController.shared.end()
+    }
+
+    func finish(
+        session: WorkoutSession?, finalSteps: Int?, finalCadenceSPM: Double?,
+        stepsObservedAt: Date?, stepsAreEstimated: Bool, isConnected: Bool
+    ) {
+        WorkoutLiveActivityController.shared.end(
+            finalSession: session,
+            finalSteps: finalSteps,
+            finalCadenceSPM: finalCadenceSPM,
+            stepsObservedAt: stepsObservedAt,
+            stepsAreEstimated: stepsAreEstimated,
+            isConnected: isConnected
+        )
     }
 }
 
@@ -64,6 +118,17 @@ final class WorkoutLiveActivityCoordinator {
         self.maxHeartRateProvider = maxHeartRate
         self.isPreviewProvider = isPreview
         self.onDayChange = onDayChange
+        recorder.liveStepSessionFinalizer = { [weak band] sessionID, save, date in
+            guard let reading = band?.finalizeWorkoutSteps(for: sessionID, save: save, at: date) else {
+                return nil
+            }
+            return WorkoutRecorder.LiveStepSummary(
+                steps: reading.count,
+                cadenceSPM: reading.exactSessionCadenceSPM,
+                observedAt: reading.observedAt,
+                isEstimated: true
+            )
+        }
         bind()
     }
 
@@ -135,8 +200,17 @@ final class WorkoutLiveActivityCoordinator {
             .removeDuplicates()
             .dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self, self.recorder.phase == .recording else { return }
+            .sink { [weak self] reading in
+                guard let self else { return }
+                if let reading, self.recorder.phase == .recording || self.recorder.phase == .paused {
+                    self.recorder.recordLiveStepSummary(WorkoutRecorder.LiveStepSummary(
+                        steps: reading.count,
+                        cadenceSPM: reading.exactSessionCadenceSPM,
+                        observedAt: reading.observedAt,
+                        isEstimated: true
+                    ))
+                }
+                guard self.recorder.phase == .recording else { return }
                 self.recorder.tick()
                 self.pushUpdate()
             }
@@ -174,7 +248,14 @@ final class WorkoutLiveActivityCoordinator {
             let completed = recorder.currentSession
             startedSessionID = nil
             lastRecordedHRAt = nil
-            sink.end()
+            sink.finish(
+                session: completed,
+                finalSteps: completed?.metrics.steps,
+                finalCadenceSPM: completed?.metrics.cadenceSPM,
+                stepsObservedAt: band.liveWorkoutSteps?.observedAt ?? band.capturedTodayStepAt,
+                stepsAreEstimated: completed?.metrics.stepsAreEstimated ?? false,
+                isConnected: band.isConnected
+            )
             if let completed, !isPreviewProvider() {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -232,13 +313,14 @@ final class WorkoutLiveActivityCoordinator {
         reconcileBandSteps()
         let connected = connectedOverride ?? band.isConnected
         let liveSteps = connected ? band.liveWorkoutSteps.flatMap { reading in
-            (0...5).contains(now.timeIntervalSince(reading.observedAt)) ? reading : nil
+            if recorder.phase == .paused { return reading }
+            return (0...5).contains(now.timeIntervalSince(reading.observedAt)) ? reading : nil
         } : nil
         let freshBPM = LiveHeartRateState.fresh(
             band.liveHeartRate, receivedAt: band.lastLiveHRAt, connected: connected, now: now
         )
         let estimatedStrain = recorder.liveActivityStrain
-        sink.update(
+        sink.updateWithCadence(
             session: recorder.currentSession,
             phase: recorder.phase,
             heartRate: freshBPM,
@@ -246,6 +328,7 @@ final class WorkoutLiveActivityCoordinator {
             distanceMeters: recorder.distanceMeters,
             elapsedSeconds: recorder.elapsedSeconds,
             steps: liveSteps?.count ?? band.recordedTodayFromLedger,
+            cadenceSPM: liveSteps?.exactSessionCadenceSPM,
             stepsObservedAt: liveSteps?.observedAt ?? band.capturedTodayStepAt,
             isConnected: connected,
             estimatedStrain: estimatedStrain,

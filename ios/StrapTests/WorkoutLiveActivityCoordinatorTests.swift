@@ -11,13 +11,23 @@ private final class MockWorkoutLiveActivitySink: WorkoutLiveActivitySink {
         let distanceMeters: Double
         let elapsedSeconds: Int
         let steps: Int?
+        let cadenceSPM: Double?
         let isConnected: Bool
         let estimatedStrain: Double?
         let estimatedActiveCalories: Int?
     }
 
+    struct FinishCall: Equatable {
+        let sessionID: UUID?
+        let finalSteps: Int?
+        let finalCadenceSPM: Double?
+        let stepsAreEstimated: Bool
+        let isConnected: Bool
+    }
+
     var startedSessions: [(WorkoutSession, Bool)] = []
     var updates: [UpdateCall] = []
+    var finishedCalls: [FinishCall] = []
     var endCount = 0
 
     func start(session: WorkoutSession, isConnected: Bool) {
@@ -28,6 +38,20 @@ private final class MockWorkoutLiveActivitySink: WorkoutLiveActivitySink {
                 distanceMeters: Double, elapsedSeconds: Int, steps: Int?,
                 stepsObservedAt: Date?, isConnected: Bool, estimatedStrain: Double?, estimatedActiveCalories: Int?,
                 stepsAreEstimated: Bool) {
+        updateWithCadence(
+            session: session, phase: phase, heartRate: heartRate, maxHeartRate: maxHeartRate,
+            distanceMeters: distanceMeters, elapsedSeconds: elapsedSeconds, steps: steps, cadenceSPM: nil,
+            stepsObservedAt: stepsObservedAt, isConnected: isConnected, estimatedStrain: estimatedStrain,
+            estimatedActiveCalories: estimatedActiveCalories, stepsAreEstimated: stepsAreEstimated
+        )
+    }
+
+    func updateWithCadence(
+        session: WorkoutSession?, phase: WorkoutPhase, heartRate: Int?, maxHeartRate: Double?,
+        distanceMeters: Double, elapsedSeconds: Int, steps: Int?, cadenceSPM: Double?,
+        stepsObservedAt: Date?, isConnected: Bool, estimatedStrain: Double?,
+        estimatedActiveCalories: Int?, stepsAreEstimated: Bool
+    ) {
         let zone: Int? = {
             guard let bpm = heartRate, let maxHeartRate, maxHeartRate > 0 else { return nil }
             return min(5, max(1, Int((Double(bpm) / maxHeartRate) / 0.1) - 4))
@@ -40,6 +64,7 @@ private final class MockWorkoutLiveActivitySink: WorkoutLiveActivitySink {
             distanceMeters: distanceMeters,
             elapsedSeconds: elapsedSeconds,
             steps: steps,
+            cadenceSPM: cadenceSPM,
             isConnected: isConnected,
             estimatedStrain: estimatedStrain,
             estimatedActiveCalories: estimatedActiveCalories
@@ -47,6 +72,20 @@ private final class MockWorkoutLiveActivitySink: WorkoutLiveActivitySink {
     }
 
     func end() {
+        endCount += 1
+    }
+
+    func finish(
+        session: WorkoutSession?, finalSteps: Int?, finalCadenceSPM: Double?,
+        stepsObservedAt: Date?, stepsAreEstimated: Bool, isConnected: Bool
+    ) {
+        finishedCalls.append(FinishCall(
+            sessionID: session?.id,
+            finalSteps: finalSteps,
+            finalCadenceSPM: finalCadenceSPM,
+            stepsAreEstimated: stepsAreEstimated,
+            isConnected: isConnected
+        ))
         endCount += 1
     }
 }
@@ -266,5 +305,249 @@ final class WorkoutLiveActivityCoordinatorTests: XCTestCase {
         XCTAssertEqual(WorkoutActivityAttributes.displayKind("indoorWalk"), .walking)
         XCTAssertEqual(WorkoutActivityAttributes.displayKind("treadmill"), .running)
         XCTAssertEqual(WorkoutActivityAttributes.displayKind("lift"), .other)
+    }
+
+    private func makeWalkIMUBlock(
+        unix: UInt32,
+        recordIndex: UInt32,
+        cadenceSPM: Double = 108.0
+    ) -> Gen5IMUBuffer {
+        let freq = cadenceSPM / 60.0
+        var ax: [Double] = [], ay: [Double] = [], az: [Double] = []
+        var gx: [Double] = [], gy: [Double] = [], gz: [Double] = []
+        ax.reserveCapacity(100); ay.reserveCapacity(100); az.reserveCapacity(100)
+        gx.reserveCapacity(100); gy.reserveCapacity(100); gz.reserveCapacity(100)
+        for i in 0..<100 {
+            let t = Double(unix % 10_000) + Double(i) / 100.0
+            ax.append(0.94 + 0.22 * sin(2 * Double.pi * freq * t) + 0.06 * sin(Double.pi * freq * t))
+            ay.append(0.35 + 0.12 * sin(Double.pi * freq * t))
+            az.append(0.08 * cos(Double.pi * freq * t))
+            gx.append(30.0 * sin(Double.pi * freq * t))
+            gy.append(10.0)
+            gz.append(95.0 * sin(2 * Double.pi * freq * t))
+        }
+        return Gen5IMUBuffer(
+            version: 21,
+            recordIndex: recordIndex,
+            unix: unix,
+            rawSubsecond: 15400,
+            accelerationG: [ax, ay, az],
+            angularVelocityDPS: [gx, gy, gz]
+        )
+    }
+
+    func testWorkoutStopSaveFinalizesStepsAndCadenceWithPauseResumeReplayAndIdempotency() {
+        let band = BandLink(restoreIdentifier: nil)
+        let recorder = WorkoutRecorder()
+        let sink = MockWorkoutLiveActivitySink()
+        let _ = WorkoutLiveActivityCoordinator(
+            band: band,
+            recorder: recorder,
+            sink: sink,
+            maxHeartRate: { 190 },
+            isPreview: { true }
+        )
+
+        let baseUnix: UInt32 = 1_800_010_000
+        let baseDate = Date()
+        recorder.start(activity: .walk, trackRoute: false)
+        guard let walkSessionID = recorder.currentSession?.id else {
+            return XCTFail("Expected active walk session")
+        }
+        defer { recorder.deleteWorkout(id: walkSessionID) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        band.setWorkoutIMUStreamRequestedForTesting(true)
+
+        for s in 0..<15 {
+            _ = band.ingestLiveWorkoutIMU(
+                makeWalkIMUBlock(unix: baseUnix + UInt32(s), recordIndex: UInt32(10 + s)),
+                at: baseDate.addingTimeInterval(Double(s))
+            )
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let prePauseSteps = band.liveWorkoutSteps?.count ?? 0
+        XCTAssertGreaterThan(prePauseSteps, 10)
+        XCTAssertEqual(recorder.liveStepSummary?.steps, prePauseSteps)
+        XCTAssertEqual(sink.updates.last?.steps, prePauseSteps)
+        XCTAssertNotNil(sink.updates.last?.cadenceSPM)
+
+        // Pause flushes trailing buffered steps cleanly without clearing progress.
+        recorder.pause()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let pausedSteps = band.liveWorkoutSteps?.count ?? 0
+        XCTAssertGreaterThanOrEqual(pausedSteps, prePauseSteps)
+        XCTAssertEqual(sink.updates.last?.phase, .paused)
+        XCTAssertEqual(sink.updates.last?.steps, pausedSteps)
+
+        // Resume + packet replay of an already-processed timestamp must NOT double-credit.
+        recorder.resume()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        band.setWorkoutIMUStreamRequestedForTesting(true)
+        let replayed = band.ingestLiveWorkoutIMU(
+            makeWalkIMUBlock(unix: baseUnix + 10, recordIndex: 20),
+            at: baseDate.addingTimeInterval(16.0)
+        )
+        XCTAssertNil(replayed)
+        XCTAssertEqual(band.liveWorkoutSteps?.count, pausedSteps)
+
+        // Stream a short post-resume tail (< 11s) so trailing steps depend on stop(save: true) finalize().
+        for s in 20..<26 {
+            _ = band.ingestLiveWorkoutIMU(
+                makeWalkIMUBlock(unix: baseUnix + UInt32(s), recordIndex: UInt32(30 + (s - 20))),
+                at: baseDate.addingTimeInterval(Double(s))
+            )
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let countBeforeStop = recorder.savedWorkouts.count
+        recorder.stop(save: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        guard let saved = recorder.savedWorkouts.first(where: { $0.id == walkSessionID }),
+              recorder.savedWorkouts.count == countBeforeStop + 1 else {
+            return XCTFail("Expected newly saved workout session")
+        }
+        XCTAssertGreaterThan(saved.metrics.steps ?? 0, pausedSteps)
+        XCTAssertNotNil(saved.metrics.cadenceSPM)
+        if let cad = saved.metrics.cadenceSPM {
+            XCTAssertEqual(cad, 108.0, accuracy: 4.0)
+        }
+        XCTAssertEqual(saved.metrics.stepsAreEstimated, true)
+        XCTAssertNil(band.recordedTodayFromLedger, "Live workout IMU steps must never populate daily V18 step ledger")
+        XCTAssertEqual(sink.finishedCalls.count, 1)
+        XCTAssertEqual(sink.finishedCalls.first?.sessionID, saved.id)
+        XCTAssertEqual(sink.finishedCalls.first?.finalSteps, saved.metrics.steps)
+        XCTAssertEqual(sink.finishedCalls.first?.finalCadenceSPM, saved.metrics.cadenceSPM)
+        XCTAssertEqual(sink.finishedCalls.first?.stepsAreEstimated, true)
+
+        // Repeated finalize or repeated stop/save must remain idempotent.
+        let refinalized = band.finalizeWorkoutSteps(for: saved.id, save: true, at: baseDate.addingTimeInterval(30))
+        XCTAssertEqual(refinalized?.count, saved.metrics.steps)
+        recorder.stop(save: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(recorder.savedWorkouts.count, countBeforeStop + 1)
+        XCTAssertEqual(sink.finishedCalls.count, 1)
+    }
+
+    func testShortFourStepOnsetBoutMatchesBatchAndDoesNotDoubleCountDailyLedger() {
+        let peakTimes = [0.1336, 0.7971, 1.6324, 2.5504]
+        let totalSamples = 1500
+        var mag = [Double](repeating: 1.0, count: totalSamples)
+        var gs = [Double](repeating: 2.0, count: totalSamples)
+        let gv = [Bool](repeating: true, count: totalSamples)
+        for pt in peakTimes {
+            let center = Int((pt * 100.0).rounded())
+            for k in -24...24 {
+                let idx = center + k
+                if idx >= 0 && idx < totalSamples {
+                    let dt = Double(k) / 100.0
+                    mag[idx] += 0.34 * exp(-0.5 * pow(dt / 0.06, 2)) - 0.11 * exp(-0.5 * pow((dt - 0.14) / 0.08, 2))
+                    gs[idx] += 110.0 * exp(-0.5 * pow(dt / 0.09, 2))
+                }
+            }
+        }
+        let batch = LiveGaitPedometer.estimate(
+            magnitude: mag,
+            gyroSpeedDPS: gs,
+            gyroValid: gv,
+            sampleRateHz: 100.0,
+            includeTrailingEdge: true
+        )
+        XCTAssertEqual(batch.steps, 4)
+
+        var accumulator = LiveWorkoutStepAccumulator()
+        let startUnix: UInt32 = 1_800_020_000
+        let baseDate = Date()
+        for s in 0..<15 {
+            let ax = Array(mag[(s * 100)..<((s + 1) * 100)])
+            let zero = [Double](repeating: 0.0, count: 100)
+            let gz = Array(gs[(s * 100)..<((s + 1) * 100)])
+            let block = Gen5IMUBuffer(
+                version: 21,
+                recordIndex: UInt32(s),
+                unix: startUnix + UInt32(s),
+                rawSubsecond: 15400,
+                accelerationG: [ax, zero, zero],
+                angularVelocityDPS: [zero, zero, gz]
+            )
+            _ = accumulator.ingest(block, at: baseDate.addingTimeInterval(Double(s)))
+        }
+        let finalized = accumulator.finalize(at: baseDate.addingTimeInterval(15.0))
+        XCTAssertEqual(finalized.count, 4, "Streaming must match batch 4-step count on early onset bout")
+        XCTAssertNotNil(finalized.exactSessionCadenceSPM)
+        if let cad = finalized.exactSessionCadenceSPM {
+            XCTAssertEqual(cad, batch.cadenceSPM, accuracy: 2.0)
+        }
+
+        // Daily historical V18 ledger stays completely independent of live IMU estimates.
+        let band = BandLink(restoreIdentifier: nil)
+        XCTAssertNil(band.recordedTodayFromLedger)
+        XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: 900, ledger: 1234), 1234)
+        let isoRecorder = WorkoutRecorder()
+        let isoSink = MockWorkoutLiveActivitySink()
+        let _ = WorkoutLiveActivityCoordinator(band: band, recorder: isoRecorder, sink: isoSink, maxHeartRate: { 190 }, isPreview: { true })
+        isoRecorder.start(activity: .walk, trackRoute: false)
+        if let walkID = isoRecorder.currentSession?.id {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            band.setWorkoutIMUStreamRequestedForTesting(true)
+            for s in 0..<15 {
+                let ax = Array(mag[(s * 100)..<((s + 1) * 100)])
+                let zero = [Double](repeating: 0.0, count: 100)
+                let gz = Array(gs[(s * 100)..<((s + 1) * 100)])
+                _ = band.ingestLiveWorkoutIMU(
+                    Gen5IMUBuffer(version: 21, recordIndex: UInt32(s), unix: startUnix + 1000 + UInt32(s), rawSubsecond: 15400, accelerationG: [ax, zero, zero], angularVelocityDPS: [zero, zero, gz]),
+                    at: baseDate.addingTimeInterval(Double(s))
+                )
+            }
+            _ = band.finalizeWorkoutSteps(for: walkID, save: false, at: baseDate.addingTimeInterval(15.0))
+            isoRecorder.stop(save: false)
+        }
+        XCTAssertNil(band.recordedTodayFromLedger)
+        XCTAssertNil(band.capturedTodayFromLedger)
+    }
+
+    func testNonGaitWorkoutDoesNotPersistLiveStepsAndDiscardClearsBufferedSteps() {
+        let band = BandLink(restoreIdentifier: nil)
+        let recorder = WorkoutRecorder()
+        let sink = MockWorkoutLiveActivitySink()
+        let _ = WorkoutLiveActivityCoordinator(
+            band: band,
+            recorder: recorder,
+            sink: sink,
+            maxHeartRate: { 190 },
+            isPreview: { true }
+        )
+
+        recorder.start(activity: .lift, trackRoute: false)
+        guard let liftID = recorder.currentSession?.id else {
+            return XCTFail("Expected active lift session")
+        }
+        defer { recorder.deleteWorkout(id: liftID) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let countBefore = recorder.savedWorkouts.count
+        recorder.stop(save: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(recorder.savedWorkouts.count, countBefore + 1)
+        let savedLift = recorder.savedWorkouts.first(where: { $0.id == liftID })
+        XCTAssertNil(savedLift?.metrics.steps)
+        XCTAssertNil(savedLift?.metrics.cadenceSPM)
+        XCTAssertNil(savedLift?.metrics.stepsAreEstimated)
+
+        recorder.start(activity: .run, trackRoute: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        band.setWorkoutIMUStreamRequestedForTesting(true)
+        let baseDate = Date()
+        for s in 0..<12 {
+            _ = band.ingestLiveWorkoutIMU(
+                makeWalkIMUBlock(unix: 1_800_030_000 + UInt32(s), recordIndex: UInt32(s)),
+                at: baseDate.addingTimeInterval(Double(s))
+            )
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertGreaterThan(band.liveWorkoutSteps?.count ?? 0, 0)
+        recorder.stop(save: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertNil(band.liveWorkoutSteps)
+        XCTAssertNil(recorder.liveStepSummary)
     }
 }
