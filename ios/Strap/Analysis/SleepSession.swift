@@ -236,7 +236,8 @@ struct SleepSession: Codable, Equatable {
     static func retainingUncovered(
         previous: [SleepSession], fresh: [SleepSession], coverageStart: Int?, coverageEnd: Int?,
         samples: [V18Sample] = [], overrides: [String: [Int]] = [:],
-        cache: HistoryAnalysisCache? = nil
+        cache: HistoryAnalysisCache? = nil,
+        upgradeReconcile: Bool = false
     ) -> [SleepSession] {
         // No archive coverage must not erase a previously saved canonical night.
         guard let first = coverageStart, let last = coverageEnd else {
@@ -266,6 +267,19 @@ struct SleepSession: Codable, Equatable {
             let sourceEnd = source.endUnix + 1
             let savedEdit = SleepCorrectionStore.times(for: source, overrides: overrides)
             let editedBoundsChanged = savedEdit.map { $0[0] != old.startUnix || $0[1] != old.endUnix } ?? false
+            if upgradeReconcile {
+                if SleepUpgradeReconciliation.shouldReplaceCachedSessionDuringUpgrade(
+                    old: old, savedEdit: savedEdit, fresh: fresh,
+                    coverageStart: first, coverageEnd: last
+                ) {
+                    continue
+                }
+                if SleepUpgradeReconciliation.shouldDemoteStaleIncompleteSession(
+                    old: old, savedEdit: savedEdit, fresh: fresh, samples: samples
+                ) != nil {
+                    continue
+                }
+            }
             // A manually edited canonical night is authoritative even when
             // a later BLE replay covers the entire old interval. Only an
             // explicit newly saved correction may change its bounds.
