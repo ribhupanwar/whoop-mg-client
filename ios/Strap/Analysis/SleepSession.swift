@@ -335,17 +335,14 @@ struct SleepSession: Codable, Equatable {
             // Archive endpoints do not prove usable data throughout a night.
             // An empty/partial detector result is not evidence that a previously
             // complete recorded session vanished after a recipe upgrade.
-            // A correctly recalculated shorter session (better HR coverage, staged)
-            // must be allowed to replace an incorrect longer cached session.
-            // Require fresh session to be complete AND have >= 90% time-in-bed of old,
-            // OR have better staging quality (isComplete with HR coverage) than old.
-            let missingReliableReplacement = old.isComplete && !fresh.contains { candidate in
-                guard candidate.isComplete,
-                      max(candidate.startUnix, old.startUnix) < min(candidate.endUnix, old.endUnix) else { return false }
-                // Allow shorter fresh session if it has complete staging and old was incomplete
-                // or if fresh has valid HR coverage while old did not.
-                let durationRatio = candidate.timeInBedHours / old.timeInBedHours
-                return durationRatio >= 0.9 || (candidate.isComplete && !old.isComplete)
+            // Any overlapping, completely staged fresh session is a reliable
+            // replacement, whatever its duration: a correctly recalculated
+            // shorter night (full HR coverage, every epoch classified) must be
+            // able to replace an incorrect longer cached one. Manual
+            // corrections are protected separately below via isEdited and
+            // the saved-correction lookup, never by a duration ratio.
+            let missingReliableReplacement = old.isComplete && !fresh.contains {
+                $0.isComplete && max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
             }
             // Some persisted sessions carry isEdited without a corresponding
             // authoritative correction. Do not freeze such a stale wake boundary
