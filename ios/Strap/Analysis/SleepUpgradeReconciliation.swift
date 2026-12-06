@@ -177,7 +177,7 @@ enum SleepUpgradeReconciliation {
         let overlapCount = samples.reduce(into: 0) { count, sample in
             if sample.unix >= old.startUnix && sample.unix < old.endUnix { count += 1 }
         }
-        return overlapCount >= min(30 * 60, min(oldEnd - oldStart, endUnix - startUnix) / 2)
+        return overlapCount >= 300 ? incomplete : nil
     }
 
     struct UpgradeSettlement: Equatable {
