@@ -172,8 +172,11 @@ struct StressView: View {
 
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
         Panel {
-            ZStack {
+            VStack(spacing: 0) {
                 StressGauge(value: demo ? SampleData.stressGauge : display.index)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Stress dial")
+                    .accessibilityIdentifier("stress.gauge")
                 VStack(spacing: 5) {
                     Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
                          display.index.map { String(format: "%.1f", $0) } ?? "—")
@@ -184,9 +187,10 @@ struct StressView: View {
                         .tracking(1.0)
                         .foregroundStyle(demo ? Color.appWarn : Color.appMuted)
                 }
-                .position(x: 115, y: 72)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("stress.readout")
             }
-            .frame(width: 230, height: 124)
+            .frame(width: 230)
             .frame(maxWidth: .infinity)
             HStack {
                 Text("0.0 low")

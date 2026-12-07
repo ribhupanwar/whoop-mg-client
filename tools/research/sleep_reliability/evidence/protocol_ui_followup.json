@@ -1,0 +1,16 @@
+{
+  "parent_commit": "c1cb5705ef41f977037aa6eb47303398c9928a93",
+  "command": "python3 -m unittest discover -s tests -t .",
+  "result": "848 tests; success; 2 skipped, 7 expected failures",
+  "scope": "Python protocol suite on candidate worktree; does not execute UIKit/SwiftUI",
+  "log_sha256": "1ba169318050ab8157b36c630ee6dbc908ededfa8fdc17d8ed843f36aba5ae30",
+  "candidate_swift_hashes": {
+    "ios/Strap/AppStore.swift": "ad272e70269efa40ff02a693d02ae27aca3282ad6d6e769675ab948b2fa3d36f",
+    "ios/Strap/HealthView.swift": "98c2b3044ad15b5cab2fe4ff5d5e20aa6f3c2f9efbec9f9844596489c4207955",
+    "ios/Strap/HomeView.swift": "454139c395e6bd8a543a336acbf599b400b3a12952dde0e782f219c1551836a0",
+    "ios/Strap/MetricDetailView.swift": "57b6a4a10df80ebd040b3ed5811dd4bc56a4a60fb9bb0aedda3fef796bf8a543",
+    "ios/Strap/StrapAICoachView.swift": "fd4d91dd0285d5be75026d211c15667d417aaf2cd0135903177b06e0dbfa1add",
+    "ios/Strap/StressView.swift": "9a34fbe4bda3e75bc5d5b31d549283fc98de07e9a01ba35ebb16905fcde654b6",
+    "ios/StrapUITests/VisualCaptureTests.swift": "81774fd7943a00adae4e889841864b6cb1978245af1b1e43e8c5cb15b3141592"
+  }
+}

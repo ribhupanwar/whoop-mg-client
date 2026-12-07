@@ -119,7 +119,10 @@ struct HealthView: View {
                     .tracking(0.6)
                     .foregroundStyle(Color.appMuted)
                     .lineLimit(2)
-                Spacer(minLength: 0)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).title")
             }
             Spacer(minLength: 0)
             HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
@@ -129,6 +132,7 @@ struct HealthView: View {
                     .monospacedDigit()
                     .minimumScaleFactor(0.75)
                     .lineLimit(1)
+                    .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).value")
                 if value != "—" {
                     Text(unit)
                         .font(unit == "%" ? StrapTypography.metric(25, weight: .bold) : StrapTypography.body(12))

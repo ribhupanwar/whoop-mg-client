@@ -87,7 +87,11 @@ final class AppStore: ObservableObject {
         health.isDetectedActivityDeleted = activities.isDetectedDeleted
         refreshWhoopImportedHistory()
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--design-preview") {
+        if ProcessInfo.processInfo.arguments.contains("--no-design-preview") {
+            // UI fixtures share a container: omitting the positive flag must
+            // not leave a previous launch's persisted sample mode enabled.
+            self.settings.designPreview = false
+        } else if ProcessInfo.processInfo.arguments.contains("--design-preview") {
             self.settings.designPreview = true
         }
         #endif

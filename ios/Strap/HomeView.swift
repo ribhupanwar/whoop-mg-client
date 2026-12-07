@@ -612,7 +612,7 @@ struct HomeView: View {
         // updating reactively in real time as live heart rate is streamed.
         let today = JournalStore.dayKey(for: Date())
         let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
-        if let live = store.band.liveDayStrain {
+        if store.band.liveDayStrainDateKey == today, let live = store.band.liveDayStrain {
             if let batch = batchStrain {
                 return max(batch, live)
             }

@@ -1,0 +1,221 @@
+{
+  "afterPasses": 14,
+  "arithmeticControls": {
+    "invalidSampleBreaksContinuity": true,
+    "threeSecondCapMatches": true
+  },
+  "beforePasses": 10,
+  "calorieCoverageProbe": {
+    "interpretation": "Synthetic evidence of different duration semantics, not a physiological comparison",
+    "oneObservedIntervalSecondKcal": 0.2179515825277955,
+    "onePopulatedMinuteBinKcal": 13.077094951667732,
+    "ratio": 60.00000000000001
+  },
+  "candidateRef": "WORKTREE",
+  "candidateSourceManifest": [
+    {
+      "bytes": 85190,
+      "path": "ios/Strap/HomeView.swift",
+      "sha256": "454139c395e6bd8a543a336acbf599b400b3a12952dde0e782f219c1551836a0"
+    },
+    {
+      "bytes": 299076,
+      "path": "ios/Strap/Band/BandLink.swift",
+      "sha256": "47ad35ffc6447268abf66433c70a299e74fd1279985e686a2be455fee00312fa"
+    },
+    {
+      "bytes": 10273,
+      "path": "ios/Strap/Analysis/WhoopDerivedStrain.swift",
+      "sha256": "e16e10117c0f10de1d92f3348840d50eddce03ef0529e5361a61343688f2f33b"
+    },
+    {
+      "bytes": 3985,
+      "path": "ios/Strap/Karvonen.swift",
+      "sha256": "335b86169309ef87271984d3d82bff9155f001c32410aa09db5ecd42a614075e"
+    },
+    {
+      "bytes": 6973,
+      "path": "ios/Strap/strain_raw_scale_lookup.json",
+      "sha256": "1206abba2f75b72991eb43b118a22e8aea6579a82b59b04c621a805ac2ca27a0"
+    },
+    {
+      "bytes": 12421,
+      "path": "ios/Strap/Analysis/Calories.swift",
+      "sha256": "ce062d2068b78874933129ed37ec875ab06209f760f63beebba601d520653cc9"
+    },
+    {
+      "bytes": 28096,
+      "path": "ios/Strap/StrapAICoachView.swift",
+      "sha256": "fd4d91dd0285d5be75026d211c15667d417aaf2cd0135903177b06e0dbfa1add"
+    }
+  ],
+  "caseCount": 14,
+  "cases": [
+    {
+      "after": null,
+      "afterPass": true,
+      "before": 8,
+      "beforePass": false,
+      "expected": null,
+      "name": "home_midnight_no_fresh_packet_no_today_batch"
+    },
+    {
+      "after": null,
+      "afterPass": true,
+      "before": 8,
+      "beforePass": false,
+      "expected": null,
+      "name": "coach_midnight_no_fresh_packet_no_today_batch"
+    },
+    {
+      "after": 2,
+      "afterPass": true,
+      "before": 8,
+      "beforePass": false,
+      "expected": 2,
+      "name": "home_midnight_no_fresh_packet_today_batch_available"
+    },
+    {
+      "after": 2,
+      "afterPass": true,
+      "before": 8,
+      "beforePass": false,
+      "expected": 2,
+      "name": "coach_midnight_no_fresh_packet_today_batch_available"
+    },
+    {
+      "after": 8,
+      "afterPass": true,
+      "before": 8,
+      "beforePass": true,
+      "expected": 8,
+      "name": "home_same_day_live_exceeds_batch"
+    },
+    {
+      "after": 8,
+      "afterPass": true,
+      "before": 8,
+      "beforePass": true,
+      "expected": 8,
+      "name": "coach_same_day_live_exceeds_batch"
+    },
+    {
+      "after": 10,
+      "afterPass": true,
+      "before": 10,
+      "beforePass": true,
+      "expected": 10,
+      "name": "home_same_day_batch_exceeds_live"
+    },
+    {
+      "after": 10,
+      "afterPass": true,
+      "before": 10,
+      "beforePass": true,
+      "expected": 10,
+      "name": "coach_same_day_batch_exceeds_live"
+    },
+    {
+      "after": 2,
+      "afterPass": true,
+      "before": 2,
+      "beforePass": true,
+      "expected": 2,
+      "name": "home_same_day_missing_live_uses_batch"
+    },
+    {
+      "after": 2,
+      "afterPass": true,
+      "before": 2,
+      "beforePass": true,
+      "expected": 2,
+      "name": "coach_same_day_missing_live_uses_batch"
+    },
+    {
+      "after": null,
+      "afterPass": true,
+      "before": null,
+      "beforePass": true,
+      "expected": null,
+      "name": "home_all_inputs_missing"
+    },
+    {
+      "after": null,
+      "afterPass": true,
+      "before": null,
+      "beforePass": true,
+      "expected": null,
+      "name": "coach_all_inputs_missing"
+    },
+    {
+      "after": 2,
+      "afterPass": true,
+      "before": 2,
+      "beforePass": true,
+      "expected": 2,
+      "name": "home_fresh_packet_resets_day_uses_today_batch"
+    },
+    {
+      "after": 2,
+      "afterPass": true,
+      "before": 2,
+      "beforePass": true,
+      "expected": 2,
+      "name": "coach_fresh_packet_resets_day_uses_today_batch"
+    }
+  ],
+  "compiler": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "instrumentation": {
+    "adapters": "Input-only lightweight store, day, sample and summary types; controlled dayKey returns today.",
+    "candidateChange": "Actual candidate consumers verified against the two date guards.",
+    "exactSource": "Full WhoopDerivedStrain, Calories, Karvonen; exact Home computed property, Coach measuredContext prefix through dayStrain, BandLink resting/accumulation methods.",
+    "notExecuted": [
+      "SwiftUI rendering",
+      "real midnight/timezone timer",
+      "Combine",
+      "BLE",
+      "persistence",
+      "full Xcode XCTest target"
+    ],
+    "productionEdited": false
+  },
+  "lookupCount": 211,
+  "sourceManifest": [
+    {
+      "bytes": 85148,
+      "path": "ios/Strap/HomeView.swift",
+      "sha256": "8c10d59056b364d0b5e520e653cb369960e12c06d1aa9004a48ea11021cee7bd"
+    },
+    {
+      "bytes": 299076,
+      "path": "ios/Strap/Band/BandLink.swift",
+      "sha256": "47ad35ffc6447268abf66433c70a299e74fd1279985e686a2be455fee00312fa"
+    },
+    {
+      "bytes": 10273,
+      "path": "ios/Strap/Analysis/WhoopDerivedStrain.swift",
+      "sha256": "e16e10117c0f10de1d92f3348840d50eddce03ef0529e5361a61343688f2f33b"
+    },
+    {
+      "bytes": 3985,
+      "path": "ios/Strap/Karvonen.swift",
+      "sha256": "335b86169309ef87271984d3d82bff9155f001c32410aa09db5ecd42a614075e"
+    },
+    {
+      "bytes": 6973,
+      "path": "ios/Strap/strain_raw_scale_lookup.json",
+      "sha256": "1206abba2f75b72991eb43b118a22e8aea6579a82b59b04c621a805ac2ca27a0"
+    },
+    {
+      "bytes": 12421,
+      "path": "ios/Strap/Analysis/Calories.swift",
+      "sha256": "ce062d2068b78874933129ed37ec875ab06209f760f63beebba601d520653cc9"
+    },
+    {
+      "bytes": 28011,
+      "path": "ios/Strap/StrapAICoachView.swift",
+      "sha256": "365c07809d755ac7007eefefb508cfe2eaadc8709a72475f2d4ff4f75967ae30"
+    }
+  ],
+  "sourceRef": "c1cb5705ef41f977037aa6eb47303398c9928a93"
+}
