@@ -212,7 +212,12 @@ final class SleepStagingV2Tests: XCTestCase {
     func testTransitionAndPriorAblationsKeepConservation() {
         let data = night(standardNight)
         for change in [{ (o: inout SleepStager.V2Options) in o.lightToDeepTransitionScale = 3 },
-                       { (o: inout SleepStager.V2Options) in o.deepPriorOffset = 1.0 }] {
+                       { (o: inout SleepStager.V2Options) in o.deepPriorOffset = 1.0 },
+                       { (o: inout SleepStager.V2Options) in o.deepToLightTransitionScale = 0.5 },
+                       { (o: inout SleepStager.V2Options) in o.deepToLightTransitionScale = 2.0 },
+                       { (o: inout SleepStager.V2Options) in o.remClockPriorEnabled = false },
+                       { (o: inout SleepStager.V2Options) in o.state3WakeOverrideEnabled = false },
+                       { (o: inout SleepStager.V2Options) in o.quietWakeCardiacUnclipped = true }] {
             var options = SleepStager.V2Options()
             change(&options)
             let staging = SleepStager.stage(samples: data.samples, period: data.period,

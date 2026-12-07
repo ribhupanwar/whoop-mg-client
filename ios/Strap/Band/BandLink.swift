@@ -722,10 +722,17 @@ final class BandLink: NSObject, ObservableObject {
         }.value
     }
 
+    private var stagingExportInFlight = false
+
     /// Opt-in replay of the saved sleep window from the durable V18 archive.
     /// Never publishes candidate stages or changes recovery. Return individual
     /// CSV URLs so the owner can share them together without a ZIP dependency.
     func exportSleepStagingDiagnostics() async throws -> [URL] {
+        guard !stagingExportInFlight else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "A staging export is already running."])
+        }
+        stagingExportInFlight = true
+        defer { stagingExportInFlight = false }
         guard !isAnalyzingHistory, !isReconcilingSleepUpgrade,
               let session = latestSleepSession,
               session.endUnix > session.startUnix,
@@ -763,6 +770,10 @@ final class BandLink: NSObject, ObservableObject {
             ].joined(separator: "\n") + "\n"
             do {
                 try SleepStagingDiagnosticsExport.write(files, to: directory)
+                // Keep the new export plus two recent older exports. Cleanup is
+                // best effort and cannot turn a successful export into a failure.
+                try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
+                    keepCount: max(0, SleepStagingExportCleanup.defaultKeepCount - 1), keep: [directory])
                 return files.keys.sorted().map { directory.appendingPathComponent($0) }
             } catch {
                 try? FileManager.default.removeItem(at: directory)

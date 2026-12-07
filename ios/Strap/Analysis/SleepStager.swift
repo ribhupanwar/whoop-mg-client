@@ -88,6 +88,14 @@ enum SleepStager {
         /// Scales Light->Deep transition probability, renormalised against
         /// Light->Light (finding 4). 1 = V1.
         var lightToDeepTransitionScale = 1.0
+        /// Shadow-only Deep->Light exit sensitivity; preserve the V1 row at 1.
+        var deepToLightTransitionScale = 1.0
+        /// Disable the REM clock bonus independently of the REM latency guard.
+        var remClockPriorEnabled = true
+        /// Disable only the firmware state-3 post-classification override.
+        var state3WakeOverrideEnabled = true
+        /// Test unclipped cardiac wake evidence during measured quiescence.
+        var quietWakeCardiacUnclipped = false
         /// Weight of a robust, quiescence-gated relative-HR term for Deep.
         /// Term = -weight * clamp((HR - centre) / scale, -3, 3). 0 = off.
         var robustHRDeepWeight = 0.0
@@ -132,6 +140,11 @@ enum SleepStager {
                 ("flatness_gate_half", with { $0.flatnessGateScale = 0.5 }),
                 ("deep_prior_plus_0_6", with { $0.deepPriorOffset = 0.6 }),
                 ("light_to_deep_x2", with { $0.lightToDeepTransitionScale = 2.0 }),
+                ("deep_to_light_half", with { $0.deepToLightTransitionScale = 0.5 }),
+                ("deep_to_light_x2", with { $0.deepToLightTransitionScale = 2.0 }),
+                ("rem_clock_prior_off", with { $0.remClockPriorEnabled = false }),
+                ("state3_wake_override_off", with { $0.state3WakeOverrideEnabled = false }),
+                ("quiet_wake_cardiac_unclipped", with { $0.quietWakeCardiacUnclipped = true }),
                 ("robust_hr_deep_0_4", with { $0.robustHRDeepWeight = 0.4 }),
                 ("rmssd_deep_0_3", with { $0.rmssdDeepWeight = 0.3 }),
                 ("rmssd_deep_0_3_coverage_only", with {
@@ -304,7 +317,7 @@ enum SleepStager {
             if isUp {
                 if runStart == nil { runStart = index }
             } else if let first = runStart {
-                if index - first >= (shadowV16 ? 4 : 10) {
+                if (v2?.state3WakeOverrideEnabled ?? true) && index - first >= (shadowV16 ? 4 : 10) {
                     // State=3 can remain latched after a brief bathroom trip.
                     // Preserve a physiologically quiet return-to-bed tail for
                     // normal staging instead of forcing the entire up run awake.
@@ -924,7 +937,8 @@ enum SleepStager {
     }
 
     private static func viterbi(_ emissions: [[SleepStage: Double]],
-                                lightToDeepScale: Double = 1.0) -> [SleepStage] {
+                                lightToDeepScale: Double = 1.0,
+                                deepToLightScale: Double = 1.0) -> [SleepStage] {
         guard !emissions.isEmpty else { return [] }
         var table = transition
         if lightToDeepScale != 1.0, var row = table[.light] {
@@ -933,6 +947,14 @@ enum SleepStager {
             row[.deep] = base + delta
             row[.light] = (row[.light] ?? 0) - delta
             table[.light] = row
+        }
+        if deepToLightScale != 1.0, deepToLightScale.isFinite, var row = table[.deep] {
+            let base = row[.light] ?? 0
+            let available = base + (row[.deep] ?? 0)
+            let next = min(available, max(0, base * deepToLightScale))
+            row[.light] = next
+            row[.deep] = available - next
+            table[.deep] = row
         }
         var logTransition: [SleepStage: [SleepStage: Double]] = [:]
         for (source, row) in table {
@@ -1070,7 +1092,8 @@ enum SleepStager {
                                           shadowV16: Bool, v2: V2Options?) -> [SleepStage] {
         let base = baseEmissions(epochs, population: population, shadowV16: shadowV16,
                                  v2: v2, wantDetails: false)
-        return viterbi(base.emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0)
+        return viterbi(base.emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0,
+                       deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0)
     }
 
     private static func stageEpochs(
@@ -1093,7 +1116,8 @@ enum SleepStager {
                 }
             }
         }
-        var labels = viterbi(emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0)
+        var labels = viterbi(emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0,
+                             deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0)
         if let originalEmissions {
             func winner(_ scores: [SleepStage: Double]) -> SleepStage {
                 stageOrder.max { (scores[$0] ?? -.infinity) < (scores[$1] ?? -.infinity) } ?? .light
@@ -1247,7 +1271,7 @@ enum SleepStager {
                 gate *= v2.flatnessGateScale
             }
             var awakeCardiac = 0.8 * zVar(epoch.hrVar) + 0.4 * lhr
-            if motionQuiescent(epoch) {
+            if motionQuiescent(epoch) && !(v2?.quietWakeCardiacUnclipped ?? false) {
                 awakeCardiac = shadowV16 ? shadowQuietWake(zVar: zVar(epoch.hrVar), localHRZ: lhr) : min(0, awakeCardiac)
             }
             var emission: [SleepStage: Double] = [
@@ -1260,7 +1284,8 @@ enum SleepStager {
             ]
             // Pass 1 keeps the latency guards disabled; pass 2 re-adds them
             // from the onset that first pass finds.
-            let prior = cyclePrior(clock: epoch.clock, minutesSinceOnset: .infinity)
+            var prior = cyclePrior(clock: epoch.clock, minutesSinceOnset: .infinity)
+            if v2?.remClockPriorEnabled == false { prior[.rem] = 0 }
             for stage in stageOrder {
                 emission[stage]! += prior[stage]!
             }
