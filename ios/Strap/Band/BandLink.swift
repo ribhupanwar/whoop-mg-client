@@ -722,11 +722,12 @@ final class BandLink: NSObject, ObservableObject {
         }.value
     }
 
-    private var stagingExportInFlight = false
+    @MainActor private var stagingExportInFlight = false
 
     /// Opt-in replay of the saved sleep window from the durable V18 archive.
     /// Never publishes candidate stages or changes recovery. Return individual
     /// CSV URLs so the owner can share them together without a ZIP dependency.
+    @MainActor
     func exportSleepStagingDiagnostics() async throws -> [URL] {
         guard !stagingExportInFlight else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "A staging export is already running."])
@@ -757,9 +758,7 @@ final class BandLink: NSObject, ObservableObject {
             .appendingPathComponent("sleep-staging-exports", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let urls = try await Task.detached(priority: .utility) {
-            var files = try SleepStagingDiagnosticsExport.diagnostics(
-                samples: rows, period: period, timezoneIdentifier: timezone, sessionID: session.lifecycleID)
-            files["provenance.txt"] = [
+            let provenance = [
                 "Source: durable V18 archive; not a snapshot of the original in-memory analysis",
                 "Session: \(session.lifecycleID)",
                 "Timezone: \(timezone)",
@@ -769,12 +768,15 @@ final class BandLink: NSObject, ObservableObject {
                 "Shadow diagnostics only; not PSG labels or production results"
             ].joined(separator: "\n") + "\n"
             do {
-                try SleepStagingDiagnosticsExport.write(files, to: directory)
+                let names = try SleepStagingDiagnosticsExport.writeDiagnostics(
+                    samples: rows, period: period, timezoneIdentifier: timezone,
+                    sessionID: session.lifecycleID, to: directory)
+                try SleepStagingDiagnosticsExport.write(["provenance.txt": provenance], to: directory)
                 // Keep the new export plus two recent older exports. Cleanup is
                 // best effort and cannot turn a successful export into a failure.
                 try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
                     keepCount: max(0, SleepStagingExportCleanup.defaultKeepCount - 1), keep: [directory])
-                return files.keys.sorted().map { directory.appendingPathComponent($0) }
+                return (names + ["provenance.txt"]).sorted().map { directory.appendingPathComponent($0) }
             } catch {
                 try? FileManager.default.removeItem(at: directory)
                 throw error

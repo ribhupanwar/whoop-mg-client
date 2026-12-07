@@ -136,9 +136,9 @@ enum SleepStagingDiagnosticsExport {
     /// trace, and a small summary buffer. Previously every variant trace and CSV
     /// string was held at once.
     ///
-    /// Compute: each variant is staged exactly once. The V1 pass is reused for the
-    /// trace-agreement column. The legacy `diagnostics` path ran a full replay
-    /// comparison, which re-ran V1 inside each variant pass.
+    /// Compute: both paths stage each variant once; the V1 pass is reused for
+    /// the trace-agreement column. The streaming path reduces retained outputs,
+    /// rather than reducing the number of classifier passes.
     ///
     /// Output bytes match `diagnostics` followed by `write` for the same input.
     /// Returns the file names written. Callers should remove `directory` on error.
@@ -156,7 +156,7 @@ enum SleepStagingDiagnosticsExport {
         written.append("sensor.csv")
 
         // Reference V1 pass. Its trace is needed for the agreement column and for
-        // every variant's trace file. It is the only trace retained for the whole run.
+        // every variant's trace file. Retain only its final-stage map after writing.
         var v1Trace: [SleepStager.StageDecisionEvidence] = []
         let v1Staging = SleepStager.stage(samples: samples, period: period,
                                           decisionSink: { v1Trace = $0 },
@@ -164,7 +164,7 @@ enum SleepStagingDiagnosticsExport {
         let v1Result = SleepStagerReplay.Result(
             name: "v1_production", staging: v1Staging,
             summary: SleepStagerReplay.summarize(v1Staging, period: period),
-            trace: v1Trace, latencyMilliseconds: 0,
+            trace: [], latencyMilliseconds: 0,
             conservationHolds: SleepStagerReplay.conservationHolds(v1Staging, period: period),
             epochAgreementWithV1: nil)
         var v1Final: [Int: SleepStage] = [:]
@@ -172,8 +172,6 @@ enum SleepStagingDiagnosticsExport {
 
         var summary = SleepStagerReplay.summaryCSV(
             night: sessionID, comparison: .init(v1: v1Result, variants: []))
-        let summaryLines = summary.split(separator: "\n", omittingEmptySubsequences: true)
-        summary = summaryLines.dropLast(0).joined(separator: "\n") + "\n"
 
         try writeText(SleepStagerReplay.traceCSV(
             trace: v1Trace, variant: v1Result.name, algorithmVersion: algorithmVersion,
