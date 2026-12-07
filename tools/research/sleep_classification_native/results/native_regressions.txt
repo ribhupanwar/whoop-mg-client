@@ -1,0 +1,89 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/23] Emitting module Strap
+[5/25] Compiling Strap SleepStagerReplay.swift
+[6/25] Compiling Strap SleepStagingDiagnosticsExport.swift
+[7/25] Compiling Strap SleepStagingExportCleanup.swift
+[8/25] Compiling Strap Hrv.swift
+[9/25] Compiling Strap SleepStager.swift
+[10/25] Compiling Strap SleepStagerPersonalization.swift
+[11/25] Compiling Strap AnalysisTypes.swift
+[12/25] Compiling Strap BandChecksums.swift
+[13/25] Compiling Strap Gen5Frame.swift
+[14/25] Compiling Strap SupportingTypes.swift
+[15/25] Compiling Strap V18Record.swift
+[16/26] Wrapping AST for Strap for debugging
+[18/33] Compiling StrapTests SleepStagingDiagnosticsExportTests.swift
+[19/33] Compiling StrapTests SleepStagingExportCleanupTests.swift
+[20/33] Compiling StrapTests SleepStagingStreamingExportTests.swift
+[21/33] Compiling StrapTests SleepStagingV2FeatureTests.swift
+[22/34] Compiling StrapTests SleepStagingV2Tests.swift
+[23/34] Emitting module StrapTests
+[24/34] Compiling StrapTests SleepClassificationCorrectnessTests.swift
+[25/34] Compiling StrapTests SleepStageTests.swift
+[26/35] /tmp/strap-sleep-native-dyww2ph7/.build/x86_64-unknown-linux-gnu/debug/StrapSleepNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[27/35] Write sources
+[28/35] Wrapping AST for StrapTests for debugging
+[30/38] Compiling StrapSleepNativePackageDiscoveredTests all-discovered-tests.swift
+[31/38] Compiling StrapSleepNativePackageDiscoveredTests StrapTests.swift
+[32/38] Emitting module StrapSleepNativePackageDiscoveredTests
+[33/39] /tmp/strap-sleep-native-dyww2ph7/.build/x86_64-unknown-linux-gnu/debug/StrapSleepNativePackageTests.derived/runner.swift
+[34/39] Write sources
+[35/39] Wrapping AST for StrapSleepNativePackageDiscoveredTests for debugging
+[37/41] Compiling StrapSleepNativePackageTests runner.swift
+[38/41] Emitting module StrapSleepNativePackageTests
+[39/42] Wrapping AST for StrapSleepNativePackageTests for debugging
+[40/42] Write Objects.LinkFileList
+[41/42] Linking StrapSleepNativePackageTests.xctest
+Build complete! (72.23s)
+Test Suite 'Selected tests' started at 2026-12-07 19:52:56.457
+Test Suite 'SleepClassificationCorrectnessTests' started at 2026-12-07 19:52:56.459
+Test Case 'SleepClassificationCorrectnessTests.testBeatContinuityRejectsInvalidAndNonmonotonicEndpoints' started at 2026-12-07 19:52:56.459
+Test Case 'SleepClassificationCorrectnessTests.testBeatContinuityRejectsInvalidAndNonmonotonicEndpoints' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testEqualScoreTieUsesExistingStageOrder' started at 2026-12-07 19:52:56.460
+Test Case 'SleepClassificationCorrectnessTests.testEqualScoreTieUsesExistingStageOrder' passed (0.102 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testFinalTraceLabelsAgreeWithPublishedSegmentsAfterOverrides' started at 2026-12-07 19:52:56.562
+Test Case 'SleepClassificationCorrectnessTests.testFinalTraceLabelsAgreeWithPublishedSegmentsAfterOverrides' passed (0.162 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions' started at 2026-12-07 19:52:56.724
+Test Case 'SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions' passed (0.794 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testFlatnessMidrankChangesTiesAndUntiedRanksButNotMissingFallback' started at 2026-12-07 19:52:57.517
+Test Case 'SleepClassificationCorrectnessTests.testFlatnessMidrankChangesTiesAndUntiedRanksButNotMissingFallback' passed (0.0 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testInvalidExperimentalNumbersReturnNeutralOptions' started at 2026-12-07 19:52:57.518
+Test Case 'SleepClassificationCorrectnessTests.testInvalidExperimentalNumbersReturnNeutralOptions' passed (0.0 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference' started at 2026-12-07 19:52:57.518
+Test Case 'SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference' passed (0.941 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testLocalLightWinnerDoesNotMakeQuietWakeSequenceImpossible' started at 2026-12-07 19:52:58.459
+Test Case 'SleepClassificationCorrectnessTests.testLocalLightWinnerDoesNotMakeQuietWakeSequenceImpossible' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testMidrankCandidateIsSelectableAndDoesNotChangeV1Defaults' started at 2026-12-07 19:52:58.460
+Test Case 'SleepClassificationCorrectnessTests.testMidrankCandidateIsSelectableAndDoesNotChangeV1Defaults' passed (0.226 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testMissingEpochAndPartialBoundariesConserveOnlyLabelledTime' started at 2026-12-07 19:52:58.686
+Test Case 'SleepClassificationCorrectnessTests.testMissingEpochAndPartialBoundariesConserveOnlyLabelledTime' passed (0.614 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testMissingFlatnessPenaltyIsSeparateFromMidrank' started at 2026-12-07 19:52:59.300
+Test Case 'SleepClassificationCorrectnessTests.testMissingFlatnessPenaltyIsSeparateFromMidrank' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testObservedEmptySecondsAloneCannotEstablishBeatContinuity' started at 2026-12-07 19:52:59.301
+Test Case 'SleepClassificationCorrectnessTests.testObservedEmptySecondsAloneCannotEstablishBeatContinuity' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testPairRetentionIsDistinctFromCleanBeatCoverage' started at 2026-12-07 19:52:59.303
+Test Case 'SleepClassificationCorrectnessTests.testPairRetentionIsDistinctFromCleanBeatCoverage' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testPersonalBaselineUsesOnlyEarlierUsableNights' started at 2026-12-07 19:52:59.304
+Test Case 'SleepClassificationCorrectnessTests.testPersonalBaselineUsesOnlyEarlierUsableNights' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testRRArtifactAndTimestampFailuresNeverJoinNewPairs' started at 2026-12-07 19:52:59.304
+Test Case 'SleepClassificationCorrectnessTests.testRRArtifactAndTimestampFailuresNeverJoinNewPairs' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps' started at 2026-12-07 19:52:59.305
+Test Case 'SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testSanitizationPreservesFailClosedCoverageAndValidExperimentalValues' started at 2026-12-07 19:52:59.306
+Test Case 'SleepClassificationCorrectnessTests.testSanitizationPreservesFailClosedCoverageAndValidExperimentalValues' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testStrictRRShadowPreservesRejectedSlotsAsPairBoundaries' started at 2026-12-07 19:52:59.307
+Test Case 'SleepClassificationCorrectnessTests.testStrictRRShadowPreservesRejectedSlotsAsPairBoundaries' passed (0.01 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testStrictRespiratoryCandidateDoesNotPoolAcrossRejectedBeat' started at 2026-12-07 19:52:59.316
+Test Case 'SleepClassificationCorrectnessTests.testStrictRespiratoryCandidateDoesNotPoolAcrossRejectedBeat' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testTransitionRowsStayFiniteNonnegativeAndNormalized' started at 2026-12-07 19:52:59.317
+Test Case 'SleepClassificationCorrectnessTests.testTransitionRowsStayFiniteNonnegativeAndNormalized' passed (0.001 seconds)
+Test Suite 'SleepClassificationCorrectnessTests' passed at 2026-12-07 19:52:59.318
+	 Executed 20 tests, with 0 failures (0 unexpected) in 2.858 (2.858) seconds
+Test Suite 'Selected tests' passed at 2026-12-07 19:52:59.318
+	 Executed 20 tests, with 0 failures (0 unexpected) in 2.858 (2.858) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
