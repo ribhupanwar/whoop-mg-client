@@ -87,7 +87,11 @@ final class AppStore: ObservableObject {
         health.isDetectedActivityDeleted = activities.isDetectedDeleted
         refreshWhoopImportedHistory()
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--design-preview") {
+        if ProcessInfo.processInfo.arguments.contains("--no-design-preview") {
+            // UI fixtures share a container: omitting the positive flag must
+            // not leave a previous launch's persisted sample mode enabled.
+            self.settings.designPreview = false
+        } else if ProcessInfo.processInfo.arguments.contains("--design-preview") {
             self.settings.designPreview = true
         }
         #endif
@@ -693,8 +697,10 @@ final class AppStore: ObservableObject {
 
     var recordedDayCount: Int { historyDays.count }
 
+    var recoveryBaselineDayCount: Int { band.recoveryBaselineDayCount }
+
     var hasRecoveryBaseline: Bool {
-        (band.baseline?.days ?? 0) >= Recovery.minBaselineDays
+        recoveryBaselineDayCount >= Recovery.minBaselineDays
     }
 
     /// Uth 2004 (15.3 × HRmax / HRrest). Uses a measured max HR when one is

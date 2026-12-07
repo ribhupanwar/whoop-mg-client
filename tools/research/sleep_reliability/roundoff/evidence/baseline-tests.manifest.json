@@ -1,0 +1,54 @@
+{
+  "ref": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "git_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "source_sha256": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+    "ios/Strap/Analysis/SleepSession.swift": "7cf9e7f272ba137f3ef32f7ac921a95211d733ca6cd663091f1ad137cfc73786",
+    "ios/Strap/SleepCoach.swift": "02a47a02adc39a6570330972ed36e5f61c02d7e3928331af641846ff27d7a94c"
+  },
+  "runner_sha256": "41670c12e911f5f96441b5bd68da65f9f7268424e6fafe6fa342e15947eafa28",
+  "sleep_algorithm_version": 14,
+  "scope": "Native Linux XCTest on synthetic aggregate fixtures; no iOS, detector, stager, SQLite, Combine, SwiftUI, or device execution",
+  "extraction": "AnalysisTypes prefix before struct StressSplit; SleepSession prefix through lifecycleID with closing brace appended; exact CoachFormat enum with Foundation import prepended",
+  "compiled_sources": {
+    "AnalysisTypes.swift": "c6d511462a0ca5062303c8739d2b96b52e151c8ee2f3eb23eb2fe3dd098ca11d",
+    "BoundaryTests.swift": "31210e11920a2d4ddfe6263698c914ed51af6add54dc8f8e8a73d358a503cd8c",
+    "CoachFormat.swift": "0cc8ed27fc3d9ef6447ad141b28e503550d6325fda86b6c13681701822c367a3",
+    "SleepSession.swift": "d9f3bc1f6e343236f4737e362997835501a277557f14610fea20a27afcd3ca1f",
+    "main.swift": "bb4eb06d3647f96f633d5925d1c463c860b8f6579ebcf700f5f8831724fe2be3"
+  },
+  "build_dir": "/tmp/strap-roundoff-68wc_sdv",
+  "compile_command": [
+    "/workspace/scratch/cbff655a086e/toolchains/swift-6.0.3-RELEASE-ubuntu24.04/usr/bin/swiftc",
+    "-O",
+    "-module-cache-path",
+    "/tmp/strap-roundoff-68wc_sdv/modules",
+    "/tmp/strap-roundoff-68wc_sdv/AnalysisTypes.swift",
+    "/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift",
+    "/tmp/strap-roundoff-68wc_sdv/CoachFormat.swift",
+    "/tmp/strap-roundoff-68wc_sdv/SleepSession.swift",
+    "/tmp/strap-roundoff-68wc_sdv/main.swift",
+    "-o",
+    "/tmp/strap-roundoff-68wc_sdv/probe"
+  ],
+  "compile_exit_code": 0,
+  "compiler_version": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu\n",
+  "xctest": {
+    "original_test_file": "/workspace/scratch/cbff655a086e/strap-reliability/ios/StrapTests/SleepNearCompleteBoundaryTests.swift",
+    "source_sha256": "32d68de2e609ebb6764bd8e274478cf74093ed12e27aecad2f0a43d0c0f83459",
+    "test_methods": [
+      "testExactlyOnePercentUnknownRetainsDisplayEstimate",
+      "testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate",
+      "testOneRealSecondAboveEitherLimitRemainsRejected",
+      "testInteriorEstimateAndCoverageFloorAreUnchanged",
+      "testNegativeAndNonfiniteStageDurationsRemainRejected",
+      "testOvercountAndEmptyWindowRemainRejected",
+      "testCompleteSessionRetainsCanonicalDurationWithoutEstimate"
+    ],
+    "transformation": "Remove @testable import Strap only; compile unchanged test bodies in the same executable as exact source slices"
+  },
+  "run_exit_code": 1,
+  "run_stdout": "Test Suite 'All tests' started at 2026-12-07 20:08:56.233\nTest Suite 'strap-roundoff-68wc_sdv.xctest' started at 2026-12-07 20:08:56.235\nTest Suite 'SleepNearCompleteBoundaryTests' started at 2026-12-07 20:08:56.235\nTest Case 'SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate' started at 2026-12-07 20:08:56.235\n/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:28: error: SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate : XCTUnwrap failed: expected non-nil value of type \"Double\" - \n/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:28: error: SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate : XCTAssertEqual threw error \"XCTestErrorWhileUnwrappingOptional()\" - \n/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:29: error: SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate : XCTAssertEqual failed: (\"nil\") is not equal to (\"Optional(\"~1:39\")\") - \nTest Case 'SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate' failed (0.004 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate' started at 2026-12-07 20:08:56.240\n/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:38: error: SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate : XCTUnwrap failed: expected non-nil value of type \"Double\" - \n/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:38: error: SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate : XCTAssertEqual threw error \"XCTestErrorWhileUnwrappingOptional()\" - \n/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:39: error: SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate : XCTAssertEqual failed: (\"nil\") is not equal to (\"Optional(\"~3:18\")\") - \nTest Case 'SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate' failed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testOneRealSecondAboveEitherLimitRemainsRejected' started at 2026-12-07 20:08:56.240\nTest Case 'SleepNearCompleteBoundaryTests.testOneRealSecondAboveEitherLimitRemainsRejected' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testInteriorEstimateAndCoverageFloorAreUnchanged' started at 2026-12-07 20:08:56.240\nTest Case 'SleepNearCompleteBoundaryTests.testInteriorEstimateAndCoverageFloorAreUnchanged' passed (0.001 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testNegativeAndNonfiniteStageDurationsRemainRejected' started at 2026-12-07 20:08:56.242\nTest Case 'SleepNearCompleteBoundaryTests.testNegativeAndNonfiniteStageDurationsRemainRejected' passed (0.001 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testOvercountAndEmptyWindowRemainRejected' started at 2026-12-07 20:08:56.242\nTest Case 'SleepNearCompleteBoundaryTests.testOvercountAndEmptyWindowRemainRejected' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testCompleteSessionRetainsCanonicalDurationWithoutEstimate' started at 2026-12-07 20:08:56.243\nTest Case 'SleepNearCompleteBoundaryTests.testCompleteSessionRetainsCanonicalDurationWithoutEstimate' passed (0.001 seconds)\nTest Suite 'SleepNearCompleteBoundaryTests' failed at 2026-12-07 20:08:56.243\n\t Executed 7 tests, with 6 failures (2 unexpected) in 0.007 (0.007) seconds\nTest Suite 'strap-roundoff-68wc_sdv.xctest' failed at 2026-12-07 20:08:56.243\n\t Executed 7 tests, with 6 failures (2 unexpected) in 0.007 (0.007) seconds\nTest Suite 'All tests' failed at 2026-12-07 20:08:56.243\n\t Executed 7 tests, with 6 failures (2 unexpected) in 0.007 (0.007) seconds\n",
+  "run_stderr": "",
+  "output_sha256": "80aafce772e374a53d619e840a7ffafb1d39475374685d9307dbc8fe1befd813"
+}

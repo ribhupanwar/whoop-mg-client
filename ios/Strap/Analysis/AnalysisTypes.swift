@@ -404,6 +404,9 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var awakeRestingHR: Double? = nil
     var restingHRWindowSeconds: Int? = nil
     var respiratoryWindows: Int? = nil
+    /// Exact-night estimator explanation when respiratory rate is unavailable.
+    /// Optional for legacy snapshots; never changes metric qualification.
+    var respiratoryReason: String? = nil
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil

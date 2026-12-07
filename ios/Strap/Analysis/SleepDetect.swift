@@ -104,11 +104,15 @@ enum SleepDetect {
             let end = index
             let fullRun = Array(ordered[start..<end])
             let fullDuration = fullRun[fullRun.count - 1].unix - fullRun[0].unix + 1
-            guard fullDuration >= minSleepS else {
+            // Let the existing segment-level nocturnal eligibility and merge
+            // rules examine short fragments. The final minimum-duration filter
+            // still rejects fragments that do not merge into a qualifying night.
+            let minCandidateS = minSleepS >= 3600 ? 45 * 60 : minSleepS
+            guard fullDuration >= minCandidateS else {
                 if fullDuration >= 15 * 60 {
                     traceSink?(["gate": "preSplitMinSleep", "verdict": "dropped",
                                 "start": fullRun[0].unix, "end": fullRun[fullRun.count - 1].unix,
-                                "duration": fullDuration, "min": minSleepS])
+                                "duration": fullDuration, "min": minCandidateS])
                 }
                 continue
             }

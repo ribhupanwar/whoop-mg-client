@@ -19,6 +19,11 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testFirstLaunchAndEmptyHome() throws {
+        // Seed the prior state explicitly so this regression is independent
+        // of XCTest method order and catches a preview flag surviving launch.
+        let previewApp = launch()
+        XCTAssertTrue(previewApp.staticTexts["Design preview — sample data"].exists)
+        previewApp.terminate()
         let app = launch(preview: false, arguments: ["--preview-welcome"])
         let continueButton = app.buttons["welcome.continue"]
         let pairButton = app.buttons["welcome.pair"]
@@ -27,6 +32,11 @@ final class VisualCaptureTests: XCTestCase {
         continueButton.tap()
         XCTAssertTrue(continueButton.waitForNonExistence(timeout: 8))
         XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Design preview — sample data"].exists)
+        for metric in ["sleep", "recovery", "strain"] {
+            XCTAssertTrue(app.buttons["home.score." + metric].label.contains("unavailable"),
+                          "Empty Home must not display a sample \(metric) score")
+        }
         try capture("home-empty", in: app, anchors: homeAnchors(in: app))
     }
 
@@ -42,7 +52,6 @@ final class VisualCaptureTests: XCTestCase {
 
         let timeline = element("sleep.timeline", in: app)
         reveal(timeline, in: app)
-        try capture("sleep-timeline", in: app, anchors: ["hypnogram": timeline])
         let previousValue = timeline.value as? String
         timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.50)).tap()
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -50,6 +59,7 @@ final class VisualCaptureTests: XCTestCase {
             return value != previousValue && !value.isEmpty
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+        try capture("sleep-timeline", in: app, anchors: ["hypnogram": timeline])
         goBack(in: app)
 
         for name in ["recovery", "strain"] {
@@ -58,7 +68,14 @@ final class VisualCaptureTests: XCTestCase {
             link.tap()
             let score = element("metricDetail.score", in: app)
             XCTAssertTrue(score.waitForExistence(timeout: 8))
-            try capture(name, in: app, anchors: ["score": score])
+            let row = name == "strain" ? "strength" : "respiration"
+            let title = app.staticTexts["metricDetail.summary." + row + ".title"]
+            let value = app.staticTexts["metricDetail.summary." + row + ".value"]
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(value.exists)
+            XCTAssertLessThanOrEqual(title.frame.maxX, value.frame.minX,
+                                     "The \(row) heading must not overlap its number")
+            try capture(name, in: app, anchors: ["score": score, "row-title": title, "row-value": value])
             goBack(in: app)
         }
     }
@@ -80,7 +97,14 @@ final class VisualCaptureTests: XCTestCase {
         stress.tap()
         let stressTitle = app.navigationBars["STRESS MONITOR"]
         XCTAssertTrue(stressTitle.waitForExistence(timeout: 8))
-        try capture("stress-monitor", in: app, anchors: ["navigation": stressTitle])
+        let gauge = element("stress.gauge", in: app)
+        let readout = element("stress.readout", in: app)
+        XCTAssertTrue(gauge.waitForExistence(timeout: 5))
+        XCTAssertTrue(readout.exists)
+        XCTAssertGreaterThanOrEqual(readout.frame.minY, gauge.frame.maxY,
+                                    "The stress needle must not cross the numeric readout")
+        try capture("stress-monitor", in: app, anchors: ["navigation": stressTitle,
+                                                       "gauge": gauge, "readout": readout])
         goBack(in: app)
 
         let healthspanLink = app.buttons["healthspan.open"]
@@ -106,7 +130,22 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(bpm.waitForExistence(timeout: 15))
         XCTAssertEqual(bpm.label, "150")
         XCTAssertEqual(indicator.value as? String, "live")
-        try capture("health-monitor", in: app, anchors: ["bpm": bpm, "indicator": indicator])
+        var anchors = ["bpm": bpm, "indicator": indicator]
+        for metric in ["respiration", "oxygen"] {
+            let title = app.staticTexts["health.metric." + metric + ".title"]
+            let value = app.staticTexts["health.metric." + metric + ".value"]
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(value.exists)
+            if app.frame.width <= 405 {
+                XCTAssertGreaterThan(title.frame.height, 16,
+                                     "The long \(metric) heading must wrap on the narrow profile")
+            }
+            XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
+                                     "The \(metric) heading must not overlap its value")
+            anchors[metric + "-title"] = title
+            anchors[metric + "-value"] = value
+        }
+        try capture("health-monitor", in: app, anchors: anchors)
     }
 
     func testDeviceStatusPairingAndConnectionSync() throws {
@@ -179,7 +218,7 @@ final class VisualCaptureTests: XCTestCase {
     private func launch(preview: Bool = true, arguments: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--visual-capture", "-AppleLanguages", "(en-US)", "-AppleLocale", "en_US"]
-        if preview { app.launchArguments.append("--design-preview") }
+        app.launchArguments.append(preview ? "--design-preview" : "--no-design-preview")
         app.launchArguments += arguments
         app.launchEnvironment["TZ"] = "UTC"
         app.launch()

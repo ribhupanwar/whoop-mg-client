@@ -119,7 +119,10 @@ struct HealthView: View {
                     .tracking(0.6)
                     .foregroundStyle(Color.appMuted)
                     .lineLimit(2)
-                Spacer(minLength: 0)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).title")
             }
             Spacer(minLength: 0)
             HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
@@ -129,6 +132,7 @@ struct HealthView: View {
                     .monospacedDigit()
                     .minimumScaleFactor(0.75)
                     .lineLimit(1)
+                    .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).value")
                 if value != "—" {
                     Text(unit)
                         .font(unit == "%" ? StrapTypography.metric(25, weight: .bold) : StrapTypography.body(12))
@@ -154,7 +158,7 @@ struct HealthView: View {
             .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if demo || reading.reference == nil || reading.status == .candidate {
+            if demo || reading.reference == nil || reading.status == .candidate || reading.unavailableReason != nil {
                 Text(demo ? "Design preview" : reading.referenceText)
                     .font(StrapTypography.body(10)).foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -722,7 +726,7 @@ struct HealthView: View {
     private var baselineChip: String {
         store.hasRecoveryBaseline
             ? "vs personal norm"
-            : "baseline \(store.recordedDayCount)/7 days"
+            : "baseline \(store.recoveryBaselineDayCount)/\(Recovery.minBaselineDays) days"
     }
 
     // A favourable trend means better than the person's own baseline, not

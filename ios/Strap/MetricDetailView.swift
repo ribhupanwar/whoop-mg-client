@@ -225,15 +225,21 @@ struct MetricDetailView: View {
                 HStack(spacing: 10) {
                     Image(systemName: metric.icon).font(.system(size: 18, weight: .light)).foregroundStyle(Color.appMuted).frame(width: 24)
                     Text(metric.title.uppercased()).font(StrapTypography.body(11, weight: .bold)).tracking(0.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("metricDetail.summary.\(metric.rawValue).title")
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(metric.text(day?.value(metric))).font(StrapTypography.metric(21, weight: .bold))
+                                .lineLimit(1)
+                                .accessibilityIdentifier("metricDetail.summary.\(metric.rawValue).value")
                             comparisonIndicator(metric, day: day, history: history)
                         }
                         Text(metric.text(MetricTimeline.comparison(metric, before: selectedKey, in: history)))
                             .font(StrapTypography.metric(10, weight: .regular)).foregroundStyle(Color.appMuted)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 }.padding(.vertical, 14)
                 if metric != rows.last { Divider().overlay(Color.appLine) }
             }

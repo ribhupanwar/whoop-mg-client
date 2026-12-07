@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "/tmp/strap-context-baseline-jg4d11gf/analyze_sleep_export.py", line 189, in <module>
+    main()
+  File "/tmp/strap-context-baseline-jg4d11gf/analyze_sleep_export.py", line 178, in main
+    rows, start, end, version, digest = load(args.csv)
+                                        ^^^^^^^^^^^^^^
+  File "/tmp/strap-context-baseline-jg4d11gf/analyze_sleep_export.py", line 100, in load
+    raise ValueError('CSV rows fall outside the declared half-open window')
+ValueError: CSV rows fall outside the declared half-open window

@@ -17,7 +17,9 @@ struct SleepSession: Codable, Equatable {
     // v10: distinguish missing motion from observed stillness during staging.
     // v11: include observed short nocturnal resumptions.
     // v13: corroborate low-motion overnight interruption with consecutive band-sleep evidence.
-    static let algorithmVersion = 14
+    // v15: let eligible short nocturnal fragments reach the existing merge
+    // rules before applying the final minimum sleep duration.
+    static let algorithmVersion = 15
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int
@@ -86,8 +88,13 @@ struct SleepSession: Codable, Equatable {
         let unknown = total - asleep - awake
         guard staging.stageable, staging.hrCoverage >= 0.95,
               total.isFinite, total > 0, asleep.isFinite, asleep > 0,
-              awake.isFinite, awake >= 0, unknown > 0,
-              unknown <= 120.0 / 3600, unknown / total <= 0.01 else { return nil }
+              awake.isFinite, awake >= 0, unknown > 0 else { return nil }
+        let limit = min(120.0 / 3600, total * 0.01)
+        // Converting classified minutes to hours and subtracting can put an
+        // exact boundary a few ulps above its limit. Allow only arithmetic
+        // roundoff; neither the 120-second nor the 1% policy is relaxed.
+        let roundoff = 4 * (total.ulp + asleep.ulp + awake.ulp + limit.ulp)
+        guard roundoff < 1.0 / 3600, unknown <= limit + roundoff else { return nil }
         return asleep
     }
     var efficiencyPct: Double? {

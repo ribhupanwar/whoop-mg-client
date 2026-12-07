@@ -13,7 +13,7 @@ Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a
 
 ## Product intent
 
-Local-first WHOOP-compatible iOS application, with reliable BLE history, physiological metrics, automatic sleep/activity detection, and consistent WHOOP-like UI. Correct measured results and provenance take precedence over visual parity. The user expects automatic operation, not repeated manual workarounds.
+Local-first, independent WHOOP-band-compatible iOS application, with reliable BLE history, physiological metrics, automatic sleep/activity detection, and STRAP's own consistent interface. On 2026-12-07 the owner clarified that they do not want a copied app or dependence on the official app. They do want similarly reliable measurements and nearby comparable results. Measure and explain agreement on retained observations; do not force agreement with offsets, fitted synthetic weights, or borrowed labels presented as independent truth. Correct measured results and provenance take precedence over visual parity. The user expects automatic operation, not repeated manual workarounds.
 
 ## P0 current regression: SLEEP-UPGRADE-20261206
 
@@ -50,3 +50,29 @@ Local-first WHOOP-compatible iOS application, with reliable BLE history, physiol
 - Changes and regression tests:
 - Remaining blockers / next action:
 - Device acceptance status:
+
+## Reliability work in progress (2026-12-07 IST)
+
+- Base inspected: main `8d226f5c7a53ac6d262edb821a5755a4a39b8e09`. Isolated branch `fix/sleep-recording-reliability`; keep classification work in #515/#516 separate.
+- Confirmed software regressions: qualifying short first nocturnal fragment blocked before merging; floating-point rejection at exact near-complete duration limits; exact-night lookup after a calendar change; respiratory reason lost between calculation and active UI; incorrect duration/window explanation. Changes and bounds are recorded in `docs/handoff/SLEEP_RELIABILITY_FIXES_2026_12_07.md`.
+- Native Swift 6.0.3 Linux focused checks: 29 detector + 7 estimate + 15 vitals tests pass on the integrated source. These are documented source-level harnesses, not the complete app, hardware or PSG. Exact source hashes and before/after failures are in `tools/research/sleep_reliability/`.
+- Sleep algorithm version advances to 15 for the detector change. Existing manual corrections, history retention, cache fingerprinting, quality gates and guard files remain relevant; retained-database upgrade acceptance is still outstanding.
+- SpO2 remains an unvalidated candidate, not an implemented calibrated measurement. A general cause of every missing score or delayed device publication is not established without the affected records.
+- Owner clarifies the earlier capture route was direct PC Bluetooth plus a Python script. The app Bridge option was not used. The owner will provide full data after this active run; attachment is unavailable while the assistant is running. Do not repeatedly request a bridge URL or another capture during this phase. See `docs/handoff/DIRECT_BAND_CAPTURE_ACCEPTANCE.md`.
+- Keep this work draft pending exact-head CI and device/retained-night acceptance. No merge or release is represented by these local test results. Historical owner-reported WHOOP agreement above is preserved, not contradicted by absent local captures.
+
+## Calibration and Recovery follow-through (2026-12-07 IST)
+
+- Draft reliability PR is [#517](https://github.com/ribhupanwar/whoop-mg-client/pull/517), independent of #515/#516. Its initial published evidence head was `5da692107f6b3ddb1dff8a67560916fab212b9cc`; verify the live head and CI after this follow-up.
+- Reproduced composed-path defects: correct recorded-timezone night selected and then rejected by a different scoring date; an earlier-key alias of the current physical night entering its own baseline. The new exact-night assessment and direct `DatedRecovery` input filter correct these without changing Recovery arithmetic. Legacy unknown bounds, saved-row precedence and pending publication remain protected.
+- Readiness now shares the actual dated Recovery assessment: display baseline, eligible prior-day count and score inputs agree. Dashboard counts measured HRV/RHR prior days rather than every display/import row. Count comes from `baselineDays`, so the first eligible day does not disappear merely because variance needs two observations. Missing current measurements remain distinct from a missing historical baseline.
+- `RecoveryNightBindingRegressionTests.swift`: predecessor17 applicable methods /22 failed assertions in8 methods; integrated21 methods pass. Four optional-session readiness methods are new-API candidate checks, not falsely comparable predecessor executions. Eight source-wiring checks pass. Evidence is in `tools/research/sleep_reliability/calibration/`; earlier51 native checks remain separately documented.
+- No blanket elapsed-wear-time calibration gate was found for Sleep Performance or qualified nightly HRV/RHR/respiratory values. Persisted qualified history is reused; real owner-specific retention and firmware signal availability still need the retained capture. SpO2 remains unvalidated. A separate constant-log-HRV numerical edge is archived as synthetic evidence, with protected arithmetic unchanged.
+- Keep draft; no merge, release, hardware accuracy or PSG result is asserted. The next installed-build acceptance must retain previously successful nights as well as reproduce the reported failures.
+
+## UI artifact and current-day Strain follow-up (2026-12-07 IST)
+
+- Parent source `c1cb5705` actual iPhone 17 Pro artifact exposed an empty-state fixture contaminated by saved design preview, metric-heading compression and a stress needle crossing its readout. Timeline selection was tested but captured before the tap. The targeted UI/test changes and exact artifact hash are in `docs/handoff/RELIABILITY_UI_AND_STRAIN_FOLLOWUP.md`; fresh Apple rendering is a separate acceptance gate.
+- Home and AI Coach omitted the live Strain date check already present in widget/GPS paths. Exact-source native controlled scenarios reproduce yesterday's value appearing after midnight before a new HR packet. Two consumer guards correct that ownership; same-day maximum and physiological arithmetic are retained. Source runner/hashes and before/after results are in `tools/research/sleep_reliability/strain_readiness/`.
+- The original red Actions jobs on #516/#517 had no runner and no steps. Retried protocol matrices passed; inspect the latest head for Apple builds. Do not substitute old green captures or IPA artifacts for the current revision.
+- Additional source review confirms main measured SpO2 is deliberately nil while the raw candidate is retained; this is not an elapsed-wear-time unlock. Public packet/score implementations and patent components are research evidence, not validated replacement coefficients. The owner's full private-night data and earlier supplied app executable remain unresolved in this session's accessible files; preserve prior reported success and supplied-file history.

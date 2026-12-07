@@ -323,11 +323,39 @@ enum DailyAnalysis {
     static func recoveryDay(for session: SleepSession, in days: [DayMetrics],
                             calendar: Calendar = .current) -> DayMetrics? {
         let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
-        let key = JournalStore.dayKey(for: wake, calendar: calendar)
-        return days.last {
-            $0.dateKey == key && $0.state == "sleep"
-                && $0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1
+        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let key = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
+        let fallbackKey = JournalStore.dayKey(for: wake, calendar: calendar)
+        let matching = days.filter {
+            $0.state == "sleep" && $0.sleepStartUnix == session.startUnix
+                && $0.sleepEndUnix == session.endUnix - 1
         }
+        return matching.last { $0.dateKey == key }
+            ?? matching.last { $0.dateKey == fallbackKey }
+    }
+
+    /// Keep exact-night lookup and scoring on the same recorded date. A legacy
+    /// current-calendar row remains valid only after recoveryDay checks its bounds.
+    static func recoveryAssessment(
+        for session: SleepSession?, in days: [DayMetrics], immediateDay: DayMetrics? = nil,
+        sleepNeedHours: Double, date: Date = Date(), calendar: Calendar = .current
+    ) -> DatedRecovery {
+        guard let session else {
+            return DatedRecovery.evaluate(day: nil, priorDays: days, date: date,
+                sleepNeedHours: sleepNeedHours, calendar: calendar)
+        }
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let selected = recoveryDay(for: session, in: days, calendar: calendar)
+            ?? recoveryDay(for: session, in: immediateDay.map { [$0] } ?? [], calendar: calendar)
+        let recordedKey = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
+        let scoreCalendar = selected?.dateKey == recordedKey ? recordedCalendar : calendar
+        // A timezone alias of the current physical night is not a prior night.
+        let prior = days.filter {
+            !($0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1)
+        }
+        return DatedRecovery.evaluate(day: selected, priorDays: prior, date: wake,
+            sleepNeedHours: sleepNeedHours, calendar: scoreCalendar)
     }
 
     static func metrics(
@@ -553,7 +581,8 @@ enum DailyAnalysis {
         }()
         let legacyFillAllowed = !replacesSleep && sameSession
         let useFreshRespiratory = replacesSleep || (legacyFillAllowed
-            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil)
+            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil
+            && previous.respiratoryReason == nil)
         let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
             && previous.sleepPerformancePct == nil)
         let useFreshTemperature = replacesSleep || (legacyFillAllowed
@@ -588,6 +617,7 @@ enum DailyAnalysis {
                 awakeRestingHR: fresh.awakeRestingHR ?? previous.awakeRestingHR,
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
                 respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
+                respiratoryReason: useFreshRespiratory ? fresh.respiratoryReason : previous.respiratoryReason,
                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,

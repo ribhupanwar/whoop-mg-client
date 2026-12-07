@@ -1,0 +1,131 @@
+{
+  "source_sha256": "e0960087c48343bc8e9b027ffc2728e2750822bba15acd8a3b1947ef62a6479d",
+  "algorithm_version": 15,
+  "exported_window": {
+    "start": "2027-01-15T08:00:00+00:00",
+    "end_exclusive": "2027-01-15T08:10:00+00:00",
+    "expected_seconds": 600,
+    "observed_seconds": 600,
+    "valid_hr_seconds": 600,
+    "missing_seconds": 0,
+    "missing_intervals": [],
+    "hr_mean_bpm": 60,
+    "hr_median_bpm": 60.0,
+    "minimum_quiet_300_second_hr": {
+      "bpm": 60.0,
+      "start": "2027-01-15T08:00:00+00:00",
+      "end_exclusive": "2027-01-15T08:05:00+00:00"
+    },
+    "longest_usable_quiet_hrv": {
+      "raw_beats": 1200,
+      "clean_beats": 1200,
+      "successive_pairs": 1199,
+      "rmssd_ms": 28.0,
+      "window_seconds": 600,
+      "start": "2027-01-15T08:00:00+00:00",
+      "end_exclusive": "2027-01-15T08:10:00+00:00"
+    },
+    "stored_stage_observed_seconds": {
+      "light": 600
+    },
+    "stages_reestimated": false,
+    "missing_rr_seconds": 0,
+    "longest_missing_rr_run_seconds": 0,
+    "band_states_opaque": {
+      "1": 600
+    },
+    "hr_quality_flags_opaque": {
+      "": 600
+    }
+  },
+  "context_observations": {
+    "observed_prefix_seconds": 2,
+    "observed_tail_seconds": 2
+  },
+  "reference_window_available_data_only": {
+    "start": "2027-01-15T07:55:00+00:00",
+    "end_exclusive": "2027-01-15T08:15:00+00:00",
+    "expected_seconds": 1200,
+    "observed_seconds": 604,
+    "valid_hr_seconds": 604,
+    "missing_seconds": 596,
+    "missing_intervals": [
+      {
+        "start": "2027-01-15T07:55:01+00:00",
+        "end_exclusive": "2027-01-15T07:59:59+00:00",
+        "seconds": 298
+      },
+      {
+        "start": "2027-01-15T08:10:01+00:00",
+        "end_exclusive": "2027-01-15T08:14:59+00:00",
+        "seconds": 298
+      }
+    ],
+    "hr_mean_bpm": 60.36423841059602,
+    "hr_median_bpm": 60.0,
+    "minimum_quiet_300_second_hr": {
+      "bpm": 59.93333333333333,
+      "start": "2027-01-15T07:59:59+00:00",
+      "end_exclusive": "2027-01-15T08:04:59+00:00"
+    },
+    "longest_usable_quiet_hrv": {
+      "raw_beats": 1204,
+      "clean_beats": 1202,
+      "successive_pairs": 1201,
+      "rmssd_ms": 28.5657137141714,
+      "window_seconds": 602,
+      "start": "2027-01-15T07:59:59+00:00",
+      "end_exclusive": "2027-01-15T08:10:01+00:00"
+    },
+    "stored_stage_observed_seconds": {
+      "unclassified": 4,
+      "light": 600
+    },
+    "stages_reestimated": false,
+    "missing_rr_seconds": 0,
+    "longest_missing_rr_run_seconds": 0,
+    "band_states_opaque": {
+      "1": 604
+    },
+    "hr_quality_flags_opaque": {
+      "": 604
+    }
+  },
+  "intersection": {
+    "start": "2027-01-15T08:00:00+00:00",
+    "end_exclusive": "2027-01-15T08:10:00+00:00",
+    "expected_seconds": 600,
+    "observed_seconds": 600,
+    "valid_hr_seconds": 600,
+    "missing_seconds": 0,
+    "missing_intervals": [],
+    "hr_mean_bpm": 60,
+    "hr_median_bpm": 60.0,
+    "minimum_quiet_300_second_hr": {
+      "bpm": 60.0,
+      "start": "2027-01-15T08:00:00+00:00",
+      "end_exclusive": "2027-01-15T08:05:00+00:00"
+    },
+    "longest_usable_quiet_hrv": {
+      "raw_beats": 1200,
+      "clean_beats": 1200,
+      "successive_pairs": 1199,
+      "rmssd_ms": 28.0,
+      "window_seconds": 600,
+      "start": "2027-01-15T08:00:00+00:00",
+      "end_exclusive": "2027-01-15T08:10:00+00:00"
+    },
+    "stored_stage_observed_seconds": {
+      "light": 600
+    },
+    "stages_reestimated": false,
+    "missing_rr_seconds": 0,
+    "longest_missing_rr_run_seconds": 0,
+    "band_states_opaque": {
+      "1": 600
+    },
+    "hr_quality_flags_opaque": {
+      "": 600
+    }
+  }
+}

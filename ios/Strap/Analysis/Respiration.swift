@@ -100,7 +100,11 @@ enum Respiration {
                     ? "no usable RSA peak train — RR beat duration exceeded elapsed recording time"
                     : (undercoveredSegments > 0
                         ? "no usable RSA peak train — insufficient RR beat-time coverage"
-                        : "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"),
+                        : (attemptedWindows > 0
+                            ? "no usable RSA peak train — no qualifying respiratory modulation in the eligible R-R windows"
+                            : (longestUnbrokenS < minRequiredS
+                                ? "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"
+                                : "no usable RSA peak train — no continuous R-R segment met the \(minRequiredS) s analysis window requirements"))),
                 beats: totalBeats,
                 windows: 0
             )

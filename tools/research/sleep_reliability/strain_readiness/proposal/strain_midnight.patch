@@ -1,0 +1,23 @@
+--- a/ios/Strap/HomeView.swift
++++ b/ios/Strap/HomeView.swift
+@@ -612,7 +612,7 @@
+         // updating reactively in real time as live heart rate is streamed.
+         let today = JournalStore.dayKey(for: Date())
+         let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
+-        if let live = store.band.liveDayStrain {
++        if store.band.liveDayStrainDateKey == today, let live = store.band.liveDayStrain {
+             if let batch = batchStrain {
+                 return max(batch, live)
+             }
+--- a/ios/Strap/StrapAICoachView.swift
++++ b/ios/Strap/StrapAICoachView.swift
+@@ -43,7 +43,8 @@
+     private var measuredContext: String {
+         let today = JournalStore.dayKey(for: Date())
+         let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
+-        let dayStrain = store.band.liveDayStrain.map { max($0, batchStrain ?? $0) } ?? batchStrain
++        let liveStrain = store.band.liveDayStrainDateKey == today ? store.band.liveDayStrain : nil
++        let dayStrain = liveStrain.map { max($0, batchStrain ?? $0) } ?? batchStrain
+         let recovery = store.band.recoveryNight?.dateKey == today ? store.band.recovery.score : nil
+         return CoachBiometricSnapshotBuilder.build(
+             days: store.band.days,

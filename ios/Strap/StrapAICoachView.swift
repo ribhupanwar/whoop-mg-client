@@ -43,7 +43,8 @@ struct StrapAICoachView: View {
     private var measuredContext: String {
         let today = JournalStore.dayKey(for: Date())
         let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
-        let dayStrain = store.band.liveDayStrain.map { max($0, batchStrain ?? $0) } ?? batchStrain
+        let liveStrain = store.band.liveDayStrainDateKey == today ? store.band.liveDayStrain : nil
+        let dayStrain = liveStrain.map { max($0, batchStrain ?? $0) } ?? batchStrain
         let recovery = store.band.recoveryNight?.dateKey == today ? store.band.recovery.score : nil
         return CoachBiometricSnapshotBuilder.build(
             days: store.band.days,
