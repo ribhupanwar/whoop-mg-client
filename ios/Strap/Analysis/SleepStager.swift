@@ -96,6 +96,14 @@ enum SleepStager {
         var rmssdDeepWeight = 0.0
         var minRMSSDPairs = 20
         var maxRRArtifactFraction = 0.2
+        /// Minimum fraction of the beats expected from the window's measured HR
+        /// that must survive as clean NN beats before RMSSD may score. 0 = no
+        /// coverage gate (neutral default).
+        var minNNCoverage = 0.0
+        /// true lets the RMSSD term score only epochs with positive evidence of
+        /// motion quiescence, like the relative-HR term. Wrist-PPG interbeat
+        /// intervals are least reliable during movement.
+        var rmssdRequiresQuiescence = false
 
         /// Hypothesis candidate. Chosen from physiology and the source audit,
         /// NOT fitted to any night. Requires multi-night validation.
@@ -104,6 +112,8 @@ enum SleepStager {
             options.missingFlatnessNeutral = true
             options.robustHRDeepWeight = 0.4
             options.rmssdDeepWeight = 0.3
+            options.minNNCoverage = 0.5
+            options.rmssdRequiresQuiescence = true
             return options
         }
 
@@ -124,6 +134,11 @@ enum SleepStager {
                 ("light_to_deep_x2", with { $0.lightToDeepTransitionScale = 2.0 }),
                 ("robust_hr_deep_0_4", with { $0.robustHRDeepWeight = 0.4 }),
                 ("rmssd_deep_0_3", with { $0.rmssdDeepWeight = 0.3 }),
+                ("rmssd_deep_0_3_gated", with {
+                    $0.rmssdDeepWeight = 0.3
+                    $0.minNNCoverage = 0.5
+                    $0.rmssdRequiresQuiescence = true
+                }),
                 ("candidate_v2", candidate)
             ]
         }
@@ -154,9 +169,13 @@ enum SleepStager {
         var dynamicMotionFraction: Double? = nil
         var jerkMax: Double = 0
         var respReg: Double? = nil
+        /// RR statistics span the epoch +-90 s (about 3.5 minutes), not 30 s.
         var rmssd: Double? = nil
+        var sdnn: Double? = nil
         var rrPairs: Int = 0
+        var nnBeats: Int = 0
         var rrArtifactFraction: Double? = nil
+        var nnCoverage: Double? = nil
         var localHRZ: Double = 0
         var robustHRZ: Double? = nil
         var flatPercentile: Double? = nil
@@ -437,18 +456,36 @@ enum SleepStager {
 
     /// Quality-gated beat-interval statistics. Never repairs or invents beats:
     /// a pair needs two consecutive measured, artifact-free beats within one
-    /// packet-second step. RMSSD is withheld below `minPairs` pairs.
+    /// packet-second step. RMSSD is withheld below `minPairs` pairs and SDNN
+    /// below `max(2, minPairs)` clean NN beats.
+    ///
+    /// `nnCoverage` is clean NN beats divided by the beats the window's measured
+    /// HR implies (sum of HR / 60 over seconds that have HR). It exposes missing
+    /// beats, which `artifactFraction` (over delivered beats only) cannot.
     struct RRQuality: Equatable {
         let rmssd: Double?
+        let sdnn: Double?
         let pairs: Int
+        let nnBeats: Int
         let artifactFraction: Double?
+        let nnCoverage: Double?
     }
 
-    static func rrQuality(_ beats: [(t: Double, rr: Double)], minPairs: Int = 20) -> RRQuality {
+    static func rrQuality(_ beats: [(t: Double, rr: Double)], minPairs: Int = 20,
+                          expectedBeats: Double? = nil) -> RRQuality {
         let count = beats.count
-        guard count > 0 else { return RRQuality(rmssd: nil, pairs: 0, artifactFraction: nil) }
+        func coverage(_ clean: Int) -> Double? {
+            guard let expected = expectedBeats, expected.isFinite, expected > 0 else { return nil }
+            return min(1, Double(clean) / expected)
+        }
+        guard count > 0 else {
+            return RRQuality(rmssd: nil, sdnn: nil, pairs: 0, nnBeats: 0,
+                             artifactFraction: nil, nnCoverage: coverage(0))
+        }
         guard count >= 3, count <= 2048 else {
-            return RRQuality(rmssd: nil, pairs: 0, artifactFraction: count < 3 ? nil : 1)
+            return RRQuality(rmssd: nil, sdnn: nil, pairs: 0, nnBeats: 0,
+                             artifactFraction: count < 3 ? nil : 1,
+                             nnCoverage: count < 3 ? coverage(0) : nil)
         }
         var clean = [Bool](repeating: false, count: count)
         for index in 0..<count {
@@ -468,10 +505,14 @@ enum SleepStager {
             sumSquares += diff * diff
             pairs += 1
         }
-        let cleanCount = clean.filter { $0 }.count
+        var cleanRR: [Double] = []
+        for index in 0..<count where clean[index] { cleanRR.append(beats[index].rr) }
+        let cleanCount = cleanRR.count
         let artifact = 1 - Double(cleanCount) / Double(count)
         let rmssd: Double? = pairs >= max(1, minPairs) ? sqrt(sumSquares / Double(pairs)) : nil
-        return RRQuality(rmssd: rmssd, pairs: pairs, artifactFraction: artifact)
+        let sdnn: Double? = cleanCount >= max(2, minPairs) ? Stats.sampleStdev(cleanRR) : nil
+        return RRQuality(rmssd: rmssd, sdnn: sdnn, pairs: pairs, nnBeats: cleanCount,
+                         artifactFraction: artifact, nnCoverage: coverage(cleanCount))
     }
 
     private struct RawFeature {
@@ -500,8 +541,11 @@ enum SleepStager {
         let jerkMax: Double
         let respReg: Double?
         let rmssd: Double?
+        let sdnn: Double?
         let rrPairs: Int
+        let nnBeats: Int
         let rrArtifactFraction: Double?
+        let nnCoverage: Double?
         let clock: Double
         let jerkScale: Double
         let dynamicMotionFraction: Double?
@@ -573,8 +617,12 @@ enum SleepStager {
             }
 
             var beats: [(t: Double, rr: Double)] = []
+            // Beats the measured HR implies for the same window; only seconds
+            // with a measured HR contribute, so a gap in HR is not "missing beats".
+            var expectedBeats = 0.0
             if valid {
                 for second in max(start, epochStart - 90)..<min(end, epochEnd + 90) {
+                    if let hr = secHR[second] { expectedBeats += hr / 60.0 }
                     guard let values = rrBySecond[second], !values.isEmpty else { continue }
                     // Subsecond beat times are unavailable: distribute the packet's
                     // beats within its second in their original acquisition order.
@@ -597,7 +645,9 @@ enum SleepStager {
                     jerkMax: jerks.max() ?? 0,
                     dynamicMotionFraction: dynamicMotionFraction,
                     respReg: valid ? (shadowV16 ? shadowRespRegularity(beats) : respRegularity(beats)) : nil,
-                    rr: (valid && v2 != nil) ? rrQuality(beats, minPairs: v2?.minRMSSDPairs ?? 20) : nil,
+                    rr: (valid && v2 != nil)
+                        ? rrQuality(beats, minPairs: v2?.minRMSSDPairs ?? 20, expectedBeats: expectedBeats)
+                        : nil,
                     clock: midpoint / span,
                     minutes: midpoint / 60.0
                 )
@@ -627,8 +677,11 @@ enum SleepStager {
                 jerkMax: raw.jerkMax,
                 respReg: raw.respReg,
                 rmssd: raw.rr?.rmssd,
+                sdnn: raw.rr?.sdnn,
                 rrPairs: raw.rr?.pairs ?? 0,
+                nnBeats: raw.rr?.nnBeats ?? 0,
                 rrArtifactFraction: raw.rr?.artifactFraction,
+                nnCoverage: raw.rr?.nnCoverage,
                 clock: raw.clock,
                 jerkScale: jerkScale,
                 dynamicMotionFraction: raw.dynamicMotionFraction,
@@ -1046,8 +1099,11 @@ enum SleepStager {
                 item.jerkMax = epoch.jerkMax
                 item.respReg = epoch.respReg
                 item.rmssd = epoch.rmssd
+                item.sdnn = epoch.sdnn
                 item.rrPairs = epoch.rrPairs
+                item.nnBeats = epoch.nnBeats
                 item.rrArtifactFraction = epoch.rrArtifactFraction
+                item.nnCoverage = epoch.nnCoverage
                 item.clock = epoch.clock
                 item.lightEmission = emissions[index][.light] ?? 0
                 item.wakeEmission = emissions[index][.wake] ?? 0
@@ -1129,6 +1185,18 @@ enum SleepStager {
               epoch.rrPairs >= options.minRMSSDPairs,
               let artifact = epoch.rrArtifactFraction,
               artifact <= options.maxRRArtifactFraction else { return nil }
+        if options.minNNCoverage > 0 {
+            guard let coverage = epoch.nnCoverage, coverage >= options.minNNCoverage else { return nil }
+        }
+        return value
+    }
+
+    /// RMSSD that may score Deep: quality-qualified and, when requested, measured
+    /// during positively-evidenced motion quiescence. The same gate defines the
+    /// z-score population so excluded epochs cannot skew the night's reference.
+    private static func gatedRMSSD(_ epoch: Epoch, _ options: V2Options) -> Double? {
+        guard let value = qualifiedRMSSD(epoch, options) else { return nil }
+        if options.rmssdRequiresQuiescence && !motionQuiescent(epoch) { return nil }
         return value
     }
 
@@ -1143,7 +1211,7 @@ enum SleepStager {
         let flatSorted = population.compactMap { $0.hrFlat11 }.sorted()
         let hrReference = v2 == nil ? nil : robustHRReference(population, baseline: v2?.personalBaseline)
         let zRMSSD: ((Double?) -> Double)? = v2.map { options in
-            zScorer(population.map { qualifiedRMSSD($0, options) })
+            zScorer(population.map { gatedRMSSD($0, options) })
         }
 
         var emissions: [[SleepStage: Double]] = []
@@ -1202,7 +1270,7 @@ enum SleepStager {
                 } else if let reference = hrReference, let hr = epoch.hr {
                     detail.robustHRZ = min(3, max(-3, (hr - reference.center) / reference.scale))
                 }
-                if v2.rmssdDeepWeight != 0, let zRMSSD, let value = qualifiedRMSSD(epoch, v2) {
+                if v2.rmssdDeepWeight != 0, let zRMSSD, let value = gatedRMSSD(epoch, v2) {
                     detail.rmssdTerm = v2.rmssdDeepWeight * min(3, max(-3, zRMSSD(value)))
                     emission[.deep]! += detail.rmssdTerm
                 }
@@ -1222,9 +1290,7 @@ enum SleepStager {
                 if epoch.moveFrac == nil { detail.missing.append("gravity_motion") }
                 if epoch.dynamicMotionFraction == nil { detail.missing.append("dynamic_accel") }
                 if epoch.respReg == nil { detail.missing.append("resp_regularity") }
-                if v2 != nil, epoch.rmssd == nil || (v2.map { qualifiedRMSSD(epoch, $0) } ?? nil) == nil {
-                    detail.missing.append("rmssd_qualified")
-                }
+                if let v2, gatedRMSSD(epoch, v2) == nil { detail.missing.append("rmssd_qualified") }
                 details.append(detail)
             }
         }
