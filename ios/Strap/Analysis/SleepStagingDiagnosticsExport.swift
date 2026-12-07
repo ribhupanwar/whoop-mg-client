@@ -80,12 +80,13 @@ enum SleepStagingDiagnosticsExport {
     /// Every file for one night, keyed by file name. Deterministic for fixed input.
     static func diagnostics(samples: [V18Sample], period: SleepPeriod,
                             timezoneIdentifier: String, sessionID: String) throws -> [String: String] {
+        let sensor = try sensorCSV(samples: samples, period: period)
         let comparison = SleepStagerReplay.run(samples: samples, period: period)
         var v1Final: [Int: SleepStage] = [:]
         for row in comparison.v1.trace { v1Final[row.startUnix] = row.finalStage }
 
         var files: [String: String] = [
-            "sensor.csv": try sensorCSV(samples: samples, period: period)
+            "sensor.csv": sensor
         ]
         for result in comparison.allResults {
             files["trace-\(result.name).csv"] = SleepStagerReplay.traceCSV(
@@ -100,7 +101,7 @@ enum SleepStagingDiagnosticsExport {
     static func write(_ files: [String: String], to directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for (name, text) in files.sorted(by: { $0.key < $1.key }) {
-            try Data(text.utf8).write(to: directory.appendingPathComponent(name), options: .atomic)
+            try Data(text.utf8).write(to: directory.appendingPathComponent(name), options: [.atomic, .completeFileProtection])
         }
     }
 
