@@ -236,4 +236,114 @@ final class SleepEarlyEveningAndWakeGapRegressionTests: XCTestCase {
         XCTAssertEqual(unmerged.count, 2, "Sub-60m return without state-2 quiet corroboration must not merge")
         XCTAssertTrue(droppedTrace.contains { ($0["gate"] as? String) == "wasoMerge" && ($0["verdict"] as? String) == "dropped" })
     }
+
+    func testDaytimeActigraphyPrefixSleepRollsGapAtWakeAndExtendedAwakeTailFinalizeDec05Pipeline() throws {
+        // Mirrors real Dec 5-6 hardware structure:
+        // 1) Daytime sedentary run gap-closed into evening (fullRun starts in hour 11)
+        // 2) Active pre-bed baseline 21:20..21:37, bedtime onset at 21:37, delayed state=2 at 21:51
+        // 3) 59-min initial evening segment (21:37..22:36) with brief 5-sec posture rolls inside state=2
+        // 4) Arousal 22:36..22:41 -> latched state=3 -> overnight through 04:18:52
+        // 5) Wake at 04:18:53 -> state=3 04:21..04:31 -> 61s gap at 04:31..04:32 -> 41m awake state=0 until 05:13
+        let daytimeStart = makeUnix(2026, 12, 5, 11, 35)
+        let eveningMoveStart = makeUnix(2026, 12, 5, 21, 28)
+        let settleStart = makeUnix(2026, 12, 5, 21, 37, 17)
+        let stillStart = makeUnix(2026, 12, 5, 21, 39, 18)
+        let state2Start = makeUnix(2026, 12, 5, 21, 51, 48)
+        let arousal1Start = makeUnix(2026, 12, 5, 22, 36, 17)
+        let seg1Start = makeUnix(2026, 12, 5, 22, 41, 17)
+        let seg1State2 = makeUnix(2026, 12, 5, 23, 33, 48)
+        let arousal2Start = makeUnix(2026, 12, 6, 0, 10, 17)
+        let seg2Start = makeUnix(2026, 12, 6, 0, 34, 17)
+        let wakeStart = makeUnix(2026, 12, 6, 4, 18, 53)
+        let bandUpStart = makeUnix(2026, 12, 6, 4, 21, 19)
+        let gapStart = makeUnix(2026, 12, 6, 4, 31, 31)
+        let gapEnd = makeUnix(2026, 12, 6, 4, 32, 22)
+        let extendedWakeEnd = makeUnix(2026, 12, 6, 5, 13, 0)
+        let morningWalkEnd = makeUnix(2026, 12, 6, 5, 45, 0)
+
+        func variedRow(_ unix: Int, hr: Int, accel: Double, state: Int?, wearing: Bool = true) -> V18Sample {
+            let rr = hr > 0 && wearing ? [60_000 / hr + (unix.isMultiple(of: 2) ? 25 : -25)] : []
+            return V18Sample(
+                header: BandRecordHeader(
+                    version: 18,
+                    flags: wearing ? 0x80 : 0x00,
+                    recordIndex: UInt32(max(0, unix)),
+                    unix: UInt32(max(0, unix)),
+                    subsecQ15: 0
+                ),
+                heartRate: wearing ? hr : 0,
+                rrIntervalsMS: rr,
+                dynamicAccelG: accel,
+                gravityXG: 0,
+                gravityYG: 0,
+                gravityZG: 1,
+                stepCounter: nil,
+                stepCadence: nil,
+                activityClass: 0,
+                skinTempC: 34.0,
+                tempAux1C: nil,
+                tempAux2C: nil,
+                sleepStateByte: state.map { $0 << 4 },
+                sleepState: state,
+                cardiacFlags: nil,
+                hrQualityFlags: nil,
+                spo2CandidateRaw: nil,
+                spo2CandidatePct: nil,
+                spo2CandidateKind: .absent,
+                signalQualityLogVariance: nil,
+                psnrB: nil,
+                psnrA: nil
+            )
+        }
+
+        var rows: [V18Sample] = []
+        // Daytime sedentary desk periods with <5m movement intervals keep fullRun unbroken from 11:35
+        rows += (daytimeStart..<eveningMoveStart).map { u in
+            let offset = (u - daytimeStart) % (45 * 60)
+            let isBriefMove = offset >= 43 * 60
+            return variedRow(u, hr: isBriefMove ? 95 : 88, accel: isBriefMove ? 0.14 : 0.02, state: 0)
+        }
+        rows += (eveningMoveStart..<settleStart).map { variedRow($0, hr: 91, accel: 0.22, state: 0) }
+        rows += (settleStart..<stillStart).map { variedRow($0, hr: 80, accel: 0.007, state: 0) }
+        rows += (stillStart..<state2Start).map { variedRow($0, hr: 76, accel: 0.007, state: 1) }
+        rows += (state2Start..<arousal1Start).map { u in
+            // Normal brief 5-second sleep posture shifts every 10 minutes inside state=2
+            let inRoll = ((u - state2Start) % 600) >= 595
+            return variedRow(u, hr: inRoll ? 80 : 75, accel: inRoll ? 0.25 : 0.007, state: 2)
+        }
+        rows += (arousal1Start..<seg1Start).map { variedRow($0, hr: 99, accel: 0.07, state: 3) }
+        rows += (seg1Start..<seg1State2).map { variedRow($0, hr: 79, accel: 0.007, state: 3) }
+        rows += (seg1State2..<arousal2Start).map { variedRow($0, hr: 78, accel: 0.010, state: 2) }
+        rows += (arousal2Start..<seg2Start).map { variedRow($0, hr: 90, accel: 0.05, state: 3) }
+        rows += (seg2Start..<wakeStart).map { variedRow($0, hr: 74, accel: 0.007, state: 2) }
+        // Morning wake with 61s packet dropout at 04:31..04:32 followed by 41m awake state=0
+        rows += (wakeStart..<bandUpStart).map { variedRow($0, hr: 96, accel: 0.14, state: 2) }
+        rows += (bandUpStart..<gapStart).map { variedRow($0, hr: 100, accel: 0.06, state: 3) }
+        rows += (gapEnd..<extendedWakeEnd).map { variedRow($0, hr: 88, accel: 0.025, state: 0) }
+        rows += (extendedWakeEnd..<morningWalkEnd).map { variedRow($0, hr: 98, accel: 0.20, state: 0) }
+
+        var summary = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil, sleepCalendar: istCalendar)
+        let session = try XCTUnwrap(summary.latestSleepSession)
+        XCTAssertLessThanOrEqual(abs(session.startUnix - settleStart), 60,
+                                 "True 21:37 onset must survive daytime actigraphy merge and brief sleep rolls")
+        XCTAssertLessThanOrEqual(abs(session.endUnix - wakeStart), 10,
+                                 "Final wake at 04:18:53 must survive 61s gap and >30m awake state=0 tail")
+        XCTAssertTrue(session.isComplete)
+        XCTAssertFalse(summary.latestSleepWakePending, "Observed morning wake must clear Wake Confirmation Pending")
+        XCTAssertFalse(summary.latestSleepOnsetPending)
+        XCTAssertFalse(summary.latestSleepPublicationPending)
+
+        let days = DailyAnalysis.metrics(
+            from: rows,
+            sex: .unspecified,
+            maxHR: nil,
+            calendar: istCalendar,
+            analyzedSleepSessions: summary.sleepSessions,
+            retainedPendingSleepIDs: summary.unscoredSleepSessionIDs
+        )
+        let report = SleepReport.analyze(samples: rows, session: session, needHours: 8, nights: [], sleepBaseline: nil)
+        XCTAssertNotNil(report, "Finalized night must publish canonical SleepReport without End Sleep tap")
+        let monitor = HealthMonitor.make(days: days, session: session, calendar: istCalendar)
+        XCTAssertGreaterThan(monitor.availableCount, 0, "Health Monitor must not stay stuck at 0/5")
+    }
 }

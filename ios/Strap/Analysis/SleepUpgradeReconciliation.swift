@@ -179,4 +179,45 @@ enum SleepUpgradeReconciliation {
         }
         return overlapCount >= 300 ? incomplete : nil
     }
+
+    struct UpgradeSettlement: Equatable {
+        let persistReconciledStamp: Bool
+        let clearUpgradePending: Bool
+        let clearReconcilingFlag: Bool
+    }
+
+    /// Lower unix timestamp for bounded morning SQLite reads. Always includes enough
+    /// preceding active-waking context and early-evening bedtimes even when a stale
+    /// cached session started late (e.g. 22:41 when true onset was 21:37) or when the
+    /// app is opened many hours later the next day.
+    static func morningSQLiteQueryLowerUnix(currentSession: SleepSession?, nowUnix: Int) -> Int {
+        let lookbackWindow = max(1, nowUnix - 24 * 3600)
+        guard let currentSession else { return lookbackWindow }
+        let sessionAnchored = min(currentSession.startUnix - 6 * 3600, currentSession.endUnix - 20 * 3600)
+        return max(1, min(lookbackWindow, sessionAnchored))
+    }
+
+    /// Determines whether upgrade reconciliation has genuinely settled and is safe
+    /// to acknowledge alongside persisted snapshot durability.
+    static func evaluateSettlement(
+        summary: CaptureSummary?,
+        days: [DayMetrics],
+        samples: [V18Sample],
+        hasUnsavedArchiveRecords: Bool,
+        hasIncompleteHistory: Bool,
+        hasPendingLocalWork: Bool
+    ) -> UpgradeSettlement {
+        let settled = !hasPendingLocalWork && shouldPersistReconciledStamp(
+            summary: summary,
+            days: days,
+            samples: samples,
+            hasUnsavedArchiveRecords: hasUnsavedArchiveRecords,
+            hasIncompleteHistory: hasIncompleteHistory
+        )
+        return UpgradeSettlement(
+            persistReconciledStamp: settled,
+            clearUpgradePending: settled,
+            clearReconcilingFlag: settled
+        )
+    }
 }

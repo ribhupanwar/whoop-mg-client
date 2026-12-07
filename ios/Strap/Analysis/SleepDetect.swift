@@ -113,15 +113,11 @@ enum SleepDetect {
                 continue
             }
 
-            let fullRunStartHour = calendar.component(
-                .hour, from: Date(timeIntervalSince1970: TimeInterval(fullRun[0].unix))
-            )
-            let allowNocturnalFragments = (fullRunStartHour >= 20 || fullRunStartHour < 8)
-                && minSleepS >= 3600
             let runSegments = splitRunAtHRTransitions(
                 fullRun, activeMedian: activeMedian, hrDropBPM: hrDropBPM,
                 minSegmentS: minSleepS,
-                minFragmentS: allowNocturnalFragments ? 45 * 60 : nil,
+                minFragmentS: minSleepS >= 3600 ? 45 * 60 : nil,
+                calendar: calendar,
                 traceSink: traceSink
             )
             for run in runSegments {
@@ -160,7 +156,7 @@ enum SleepDetect {
                             && ($0.dynamicAccelG.map { $0.isFinite && (0...effectiveQuietAccelG).contains($0) } ?? false)
                     }
                     let quietSleepSeconds = Set(quietSleepRows.map(\.unix)).count
-                    let contiguousSleep = Hrv.contiguousRuns(quietSleepRows).map(\.count).max() ?? 0
+                    let contiguousSleep = longestQuietSleepSpanSeconds(quietSleepRows, maxMicroGapS: 30)
                     earlyEveningQualified = quietSleepSeconds >= 30 * 60 && contiguousSleep >= 30 * 60
                 } else {
                     earlyEveningQualified = false
@@ -300,7 +296,27 @@ enum SleepDetect {
                 }
                 let transitionObserved = earlier.count >= 180
                     && Stats.median(earlier.map { Double($0.heartRate) }) >= confirmedHR + 6
-                if verifiedStart - cursor >= 5 * 60 && transitionObserved {
+                // A movement-delimited run can start immediately after measured
+                // settling, leaving no pre-onset reference inside fullRun.
+                // Rescue only a corroborated short nocturnal fragment that would
+                // otherwise be discarded after the delayed firmware hint. Require
+                // the existing independent onset evidence and a sustained quiet
+                // state-1 prefix; movement outside the run alone is insufficient.
+                let boundarySettlingObserved: Bool = {
+                    guard allowMergeFragment, duration < 90 * 60,
+                          run[run.count - 1].unix - verifiedStart + 1 < segmentMinSleepS,
+                          cursor - run[0].unix < 60,
+                          verifiedStart - cursor >= 5 * 60 else { return false }
+                    let still = prelude.filter {
+                        $0.unix >= cursor && $0.sleepState == 1 && $0.wearing
+                            && (35...220).contains($0.heartRate)
+                            && ($0.dynamicAccelG.map { $0.isFinite && (0...0.015).contains($0) } ?? false)
+                            && Double($0.heartRate) <= confirmedHR + 8
+                    }
+                    guard Hrv.contiguousRuns(still).contains(where: { $0.count >= 300 }) else { return false }
+                    return hasObservedSleepOnset(at: cursor, samples: ordered)
+                }()
+                if verifiedStart - cursor >= 5 * 60 && (transitionObserved || boundarySettlingObserved) {
                     verifiedStart = cursor
                 } else if calendar.component(.hour, from: Date(timeIntervalSince1970: Double(verifiedStart))) >= 22,
                           let onset = settledEveningOnset(in: run, before: verifiedStart, anchorHR: confirmedHR,
@@ -457,10 +473,12 @@ enum SleepDetect {
             // This handles archive tails like 3 -> 0 without treating a
             // transient mid-night up(3) interval as final wake-up.
             var upStart: Int? = nil
+            var upEndUnix: Int? = nil
             var nextUnix: Int? = nil
             var trailingUnknownSeconds = 0
             var dropoutSeconds = 0
             var upSeconds = 0
+            let maxExtendedWakeSuffixS = 90 * 60
             for sample in run.reversed() {
                 let gap = nextUnix.map { $0 - sample.unix } ?? 1
                 if upSeconds == 0 {
@@ -468,7 +486,7 @@ enum SleepDetect {
                     if gap > 2 {
                         trailingUnknownSeconds += gap - 1
                         dropoutSeconds += gap - 1
-                        guard trailingUnknownSeconds <= 30 * 60,
+                        guard trailingUnknownSeconds <= maxExtendedWakeSuffixS,
                               dropoutSeconds <= gapToleranceS else { break }
                     }
                     if !sample.wearing || !(35...220).contains(sample.heartRate) {
@@ -478,11 +496,12 @@ enum SleepDetect {
                         trailingUnknownSeconds += 1
                     } else if sample.sleepState == 3 {
                         upStart = sample.unix
+                        upEndUnix = sample.unix
                         upSeconds += 1
                     } else {
                         break
                     }
-                    guard trailingUnknownSeconds <= 30 * 60,
+                    guard trailingUnknownSeconds <= maxExtendedWakeSuffixS,
                           dropoutSeconds <= gapToleranceS else { break }
                 } else {
                     guard sample.wearing, (35...220).contains(sample.heartRate),
@@ -492,7 +511,22 @@ enum SleepDetect {
                 }
                 nextUnix = sample.unix
             }
-            if let upStart, upSeconds >= 300 {
+            let validatedExtendedTrailingWake: Bool = {
+                guard let upStart else { return false }
+                guard trailingUnknownSeconds > 30 * 60 else { return true }
+                guard let upEndUnix else { return false }
+                let baselineRows = run.filter {
+                    upStart - 30 * 60 <= $0.unix && $0.unix < upStart - 5 * 60
+                        && $0.wearing && (35...220).contains($0.heartRate)
+                }
+                let trailingRows = run.filter {
+                    $0.unix > upEndUnix && $0.wearing && (35...220).contains($0.heartRate)
+                }
+                guard baselineRows.count >= 600, !trailingRows.isEmpty else { return false }
+                return Stats.median(trailingRows.map { Double($0.heartRate) })
+                    >= Stats.median(baselineRows.map { Double($0.heartRate) }) + 8
+            }()
+            if let upStart, upSeconds >= 300, validatedExtendedTrailingWake {
                 verifiedEnd = (observedWakeBeforeBandUp(run, upStart: upStart,
                                                         earliest: verifiedStart + segmentMinSleepS,
                                                         traceSink: traceSink) ?? upStart) - 1
@@ -864,35 +898,84 @@ enum SleepDetect {
     /// Confirm the detector's chosen boundary from observed post-wake
     /// records. A clock advance or an archive jump alone proves nothing.
     static func hasObservedFinalWake(after wake: Int, samples: [V18Sample]) -> Bool {
-        guard wake >= 20 * 60, wake <= Int.max - wakeObservationWindowS else { return false }
+        let extendedHorizonS = 120 * 60
+        guard wake >= 20 * 60, wake <= Int.max - extendedHorizonS else { return false }
         let bucketSeconds = 5 * 60
-        let nearby = samples.filter { wake - 20 * 60 <= $0.unix && $0.unix < wake + wakeObservationWindowS }
+        let nearby = samples.filter { wake - 20 * 60 <= $0.unix && $0.unix < wake + extendedHorizonS }
         let unique = HistoricalCaptureRecovery.merged(nearby).values.filter {
             $0.wearing && (35...220).contains($0.heartRate)
                 && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
-        }
+        }.sorted { $0.unix < $1.unix }
         let reference = unique.filter { $0.unix < wake - 2 * 60 && ($0.dynamicAccelG ?? .infinity) <= 0.015 }
+        guard reference.count >= 600 else { return false }
         let restingHR = Stats.median(reference.map { Double($0.heartRate) })
-        let after = unique.filter { $0.unix >= wake }
-        let buckets = Dictionary(grouping: after) { ($0.unix - wake) / bucketSeconds }
-        let dense = buckets.filter { $0.value.count >= 270 }
+        let afterAll = unique.filter { $0.unix >= wake }
+        let afterPrimary = afterAll.filter { $0.unix < wake + wakeObservationWindowS }
+        let primaryBuckets = Dictionary(grouping: afterPrimary) { ($0.unix - wake) / bucketSeconds }
+
+        // Require immediate, continuous post-wake coverage without a multi-minute
+        // archive gap that could hide resumed sleep; brief BLE packet drops still pass.
+        guard (primaryBuckets[0]?.count ?? 0) >= 180 else { return false }
+        let initialWindowRows = afterPrimary.filter { $0.unix < wake + 20 * 60 }
+        let denseInitialBuckets = (0..<4).filter { (primaryBuckets[$0]?.count ?? 0) >= 210 }.count
+        guard initialWindowRows.count >= 900, denseInitialBuckets >= 3 else { return false }
+
+        var previousUnix = wake - 1
+        for row in initialWindowRows {
+            if row.unix - previousUnix - 1 > gapToleranceS { return false }
+            previousUnix = row.unix
+        }
+
         // A bathroom interruption can itself be brisk. Require subsequent
         // observations and reject a stale boundary with measured sleep beyond it.
-        guard (0..<4).allSatisfy({ dense[$0] != nil }), reference.count >= 600 else { return false }
-        let declaredSleep = after.filter {
+        let declaredSleep = afterPrimary.filter {
             $0.sleepState == 2 && ($0.dynamicAccelG ?? .infinity) <= 0.015
                 && Double($0.heartRate) <= restingHR + 6
-        }.sorted { $0.unix < $1.unix }
+        }
         guard !Hrv.contiguousRuns(declaredSleep).contains(where: { $0.count >= 300 }) else { return false }
-        if dense.values.contains(where: { rows in
+
+        let qualifyingPrimary = primaryBuckets.values.filter { $0.count >= 210 }
+        if qualifyingPrimary.contains(where: { rows in
             let elevated = rows.filter { Double($0.heartRate) >= restingHR + 10 }.count
             let moving = rows.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
-            return elevated >= 240 && moving >= 90
+            return elevated * 5 >= rows.count * 4 && moving * 10 >= rows.count * 3
         }) { return true }
-        guard dense.count == wakeObservationWindowS / bucketSeconds, let first = dense[0] else { return false }
-        return first.filter {
-            Double($0.heartRate) >= restingHR + 10 && ($0.dynamicAccelG ?? 0) >= 0.08
-        }.count >= 30
+
+        if (0..<4).compactMap({ primaryBuckets[$0] }).contains(where: { rows in
+            rows.count >= 210 && rows.filter {
+                Double($0.heartRate) >= restingHR + 10 && ($0.dynamicAccelG ?? 0) >= 0.08
+            }.count >= 30
+        }), afterPrimary.count >= 1200 {
+            return true
+        }
+
+        // Extended daytime wakefulness after a continuous, non-sleep morning prefix
+        // finalizes wakes that began calmly (e.g., quiet phone checking before getting up).
+        guard afterPrimary.count >= 1800 else { return false }
+        var primaryGapCursor = wake - 1
+        for row in afterPrimary {
+            if row.unix - primaryGapCursor - 1 > gapToleranceS { return false }
+            primaryGapCursor = row.unix
+        }
+        let extendedDeclaredSleep = afterAll.filter {
+            $0.sleepState == 2 && ($0.dynamicAccelG ?? .infinity) <= 0.015
+                && Double($0.heartRate) <= restingHR + 6
+        }
+        guard !Hrv.contiguousRuns(extendedDeclaredSleep).contains(where: { $0.count >= 300 }) else { return false }
+
+        let extendedBuckets = Dictionary(grouping: afterAll) { ($0.unix - wake) / bucketSeconds }
+        if extendedBuckets.values.contains(where: { rows in
+            guard rows.count >= 210 else { return false }
+            let elevated = rows.filter { Double($0.heartRate) >= restingHR + 10 }.count
+            let moving = rows.filter { ($0.dynamicAccelG ?? 0) >= 0.015 }.count
+            return elevated * 5 >= rows.count * 4 && moving * 10 >= rows.count * 3
+        }) { return true }
+
+        let explicitAwakeSeconds = afterAll.filter { $0.sleepState == 0 }.count
+        let totalMovingSeconds = afterAll.filter { ($0.dynamicAccelG ?? 0) >= 0.03 }.count
+        return explicitAwakeSeconds >= 30 * 60
+            && Stats.median(afterAll.map { Double($0.heartRate) }) >= restingHR + 8
+            && totalMovingSeconds >= 180
     }
 
     /// A short return to sleep need not qualify as a new, hour-long session.
@@ -1178,6 +1261,26 @@ enum SleepDetect {
         return start
     }
 
+    /// Longest span of quiet sleep samples tolerating brief posture micro-twitches
+    /// without counting moving/missing seconds toward the sustained duration total.
+    private static func longestQuietSleepSpanSeconds(_ rows: [V18Sample], maxMicroGapS: Int = 30) -> Int {
+        let sortedUnix = Set(rows.map(\.unix)).sorted()
+        guard let first = sortedUnix.first else { return 0 }
+        var best = 1
+        var current = 1
+        var previous = first
+        for unix in sortedUnix.dropFirst() {
+            if unix - previous - 1 <= maxMicroGapS {
+                current += 1
+            } else {
+                best = max(best, current)
+                current = 1
+            }
+            previous = unix
+        }
+        return max(best, current)
+    }
+
     /// Split a quiet run at three-consecutive-minute sustained HR elevations
     /// (e.g. quiet awake-in-bed laptop use before sleep or sustained mid-night wake),
     /// without splitting on brief 1–2 minute REM surges.
@@ -1187,6 +1290,7 @@ enum SleepDetect {
         hrDropBPM: Double,
         minSegmentS: Int = 1800,
         minFragmentS: Int? = nil,
+        calendar: Calendar? = nil,
         protectCorroboratedSleep: Bool = true,
         traceSink: TraceSink? = nil
     ) -> [[V18Sample]] {
@@ -1272,7 +1376,12 @@ enum SleepDetect {
                 // Do not split near the end of the night if the remaining resumed sleep
                 // is shorter than minSegmentS (e.g. brief bathroom trip before final wake).
                 guard lastUnix - endT + 1 >= minSegmentS else { break }
-                let preSplitMinS = minFragmentS ?? minSegmentS
+                let preSplitMinS: Int = {
+                    guard let minFragmentS else { return minSegmentS }
+                    guard let calendar else { return minFragmentS }
+                    let segHour = calendar.component(.hour, from: Date(timeIntervalSince1970: TimeInterval(segStart)))
+                    return (segHour >= 20 || segHour < 8) ? minFragmentS : minSegmentS
+                }()
                 if t - segStart >= preSplitMinS {
                     let seg = run.filter { segStart <= $0.unix && $0.unix < t }
                     if !seg.isEmpty {
@@ -1316,6 +1425,7 @@ enum SleepDetect {
             return splitRunAtHRTransitions(run, activeMedian: activeMedian,
                 hrDropBPM: hrDropBPM, minSegmentS: minSegmentS,
                 minFragmentS: minFragmentS,
+                calendar: calendar,
                 protectCorroboratedSleep: false, traceSink: traceSink)
         }
         return candidates

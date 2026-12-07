@@ -449,6 +449,125 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         let stamp = SleepUpgradeReconciliation.BuildStamp.current(infoRevisionOverride: sha)
         XCTAssertEqual(stamp.buildRevision, sha)
         XCTAssertFalse(BuildInfo.revision.isEmpty)
-        XCTAssertGreaterThanOrEqual(HistoryAnalysisCache.recipe, 5)
+        XCTAssertGreaterThanOrEqual(HistoryAnalysisCache.recipe, 6)
+    }
+
+    func testMorningSQLiteQueryLowerUnixPreservesPreOnsetContextAcrossCachedLateStartAndNextEvening() {
+        let lateStart = nightStart - 19 * 60 // 22:41
+        let wakeEnd = nightStart + 6 * 3600 + 13 * 60 // 05:13 next morning
+        let rows = makeRows(from: lateStart, to: wakeEnd)
+        let period = SleepPeriod(startUnix: lateStart, endUnix: wakeEnd - 1, quietFraction: 0.9, meanHR: 60, wakeEvents: 0)
+        let cached = SleepSession.make(samples: rows, period: period)
+
+        // When user opens STRAP next evening at 18:56 (13h43m after 05:13 wake),
+        // query lower bound must still cover pre-21:37 baseline and earlier 21:37 onset.
+        let nextEvening = wakeEnd + 13 * 3600 + 43 * 60
+        let lower = SleepUpgradeReconciliation.morningSQLiteQueryLowerUnix(
+            currentSession: cached,
+            nowUnix: nextEvening
+        )
+        XCTAssertLessThanOrEqual(lower, lateStart - 6 * 3600)
+        XCTAssertLessThanOrEqual(lower, wakeEnd - 20 * 3600)
+    }
+
+    func testEvaluateSettlementKeepsReconcilingAndWithholdsBuildStampUntilPendingWorkClears() {
+        let start = nightStart
+        let end = start + 6 * 3600
+        let rows = makeRows(from: start, to: end)
+        let period = SleepPeriod(startUnix: start, endUnix: end - 1, quietFraction: 0.95, meanHR: 55, wakeEvents: 0)
+        let complete = SleepSession.make(samples: rows, period: period)
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [complete]
+        summary.confirmedOnsetSessionID = complete.lifecycleID
+        summary.confirmedWakeSessionID = complete.lifecycleID
+
+        let pendingWork = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: summary,
+            days: [],
+            samples: rows,
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: true
+        )
+        XCTAssertFalse(pendingWork.persistReconciledStamp)
+        XCTAssertFalse(pendingWork.clearUpgradePending)
+        XCTAssertFalse(pendingWork.clearReconcilingFlag, "isReconcilingSleepUpgrade must remain true until work settles")
+
+        var unresolvedWakeSummary = summary
+        unresolvedWakeSummary.confirmedWakeSessionID = nil
+        let pendingWake = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: unresolvedWakeSummary,
+            days: [],
+            samples: rows,
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false
+        )
+        XCTAssertFalse(pendingWake.persistReconciledStamp)
+        XCTAssertFalse(pendingWake.clearReconcilingFlag)
+
+        let settled = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: summary,
+            days: [],
+            samples: rows,
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false
+        )
+        XCTAssertTrue(settled.persistReconciledStamp)
+        XCTAssertTrue(settled.clearUpgradePending)
+        XCTAssertTrue(settled.clearReconcilingFlag)
+    }
+
+    func testShouldReDetectMorningSessionAllowsUnconfirmedProvisionalNightPastResumptionHorizon() {
+        let start = nightStart
+        let end = start + 7 * 3600
+        let rows = makeRows(from: start, to: end)
+        let period = SleepPeriod(startUnix: start, endUnix: end - 1, quietFraction: 0.95, meanHR: 55, wakeEvents: 0)
+        let cached = SleepSession.make(samples: rows, period: period)
+        XCTAssertTrue(cached.isComplete)
+
+        let daytimeTail = end + 8 * 3600
+        let extendedRows = rows + makeRows(from: end, to: daytimeTail, hr: 90, sleepState: 0, accel: 0.15)
+        XCTAssertFalse(
+            SleepReliabilityV5.shouldReDetectMorningSession(
+                cached: cached,
+                rows: extendedRows,
+                nowUnix: daytimeTail,
+                lastEvaluatedTailUnix: end,
+                upgradeReconciling: false,
+                publicationPending: false
+            )
+        )
+        XCTAssertTrue(
+            SleepReliabilityV5.shouldReDetectMorningSession(
+                cached: cached,
+                rows: extendedRows,
+                nowUnix: daytimeTail,
+                lastEvaluatedTailUnix: end,
+                upgradeReconciling: false,
+                publicationPending: true
+            ),
+            "Provisional unconfirmed sessions must remain eligible for re-detection when newer rows arrive"
+        )
+    }
+
+    func testHasObservedFinalWakeToleratesBriefGapWhileRejectingUnobservedGapBeforeActivity() {
+        let wake = nightStart + 6 * 3600
+        let reference = makeRows(from: wake - 1200, to: wake, hr: 68, sleepState: 2, accel: 0.008)
+        // Brief 61s telemetry gap in bucket 2 (wake+750 .. wake+811) with brisk waking around it
+        let postWakeWithGap = makeRows(from: wake, to: wake + 750, hr: 98, sleepState: 3, accel: 0.15)
+            + makeRows(from: wake + 811, to: wake + 2400, hr: 95, sleepState: 0, accel: 0.10)
+        XCTAssertTrue(
+            SleepDetect.hasObservedFinalWake(after: wake, samples: reference + postWakeWithGap),
+            "Brief BLE packet gap inside otherwise continuous wake evidence must confirm wake"
+        )
+
+        // Multi-hour unobserved gap immediately after provisional frontier must stay rejected
+        let laterActivity = makeRows(from: wake + 4 * 3600, to: wake + 4 * 3600 + 1800, hr: 95, sleepState: 3, accel: 0.2)
+        XCTAssertFalse(
+            SleepDetect.hasObservedFinalWake(after: wake, samples: reference + laterActivity),
+            "An unobserved multi-hour gap immediately after wake must never confirm final wake"
+        )
     }
 }
