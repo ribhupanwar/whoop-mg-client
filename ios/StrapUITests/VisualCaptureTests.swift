@@ -1,4 +1,5 @@
 import CoreGraphics
+import UIKit
 import XCTest
 
 /// iOS simulator captures for the STRAP-owned visual regression baseline.
@@ -131,21 +132,24 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertEqual(bpm.label, "150")
         XCTAssertEqual(indicator.value as? String, "live")
         var anchors = ["bpm": bpm, "indicator": indicator]
-        for metric in ["respiration", "oxygen"] {
+        let headings = [("respiration", "RESPIRATORY RATE"), ("oxygen", "BLOOD OXYGEN (SpO₂)")]
+        for (metric, _) in headings {
             let title = app.staticTexts["health.metric." + metric + ".title"]
             let value = app.staticTexts["health.metric." + metric + ".value"]
             XCTAssertTrue(title.waitForExistence(timeout: 5))
             XCTAssertTrue(value.exists)
-            if app.frame.width <= 405 {
-                XCTAssertGreaterThan(title.frame.height, 16,
-                                     "The long \(metric) heading must wrap on the narrow profile")
-            }
-            XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
-                                     "The \(metric) heading must not overlap its value")
             anchors[metric + "-title"] = title
             anchors[metric + "-value"] = value
         }
+        // Preserve the rendered fixture even when a subsequent layout assertion fails.
         try capture("health-monitor", in: app, anchors: anchors)
+        for (metric, expected) in headings {
+            let title = try XCTUnwrap(anchors[metric + "-title"])
+            let value = try XCTUnwrap(anchors[metric + "-value"])
+            assertHealthHeadingFits(title, expected: expected)
+            XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
+                                     "The \(metric) heading must not overlap its value")
+        }
     }
 
     func testDeviceStatusPairingAndConnectionSync() throws {
@@ -230,6 +234,27 @@ final class VisualCaptureTests: XCTestCase {
         ["device": app.buttons["home.deviceSettings"],
          "sleep": app.buttons["home.score.sleep"], "recovery": app.buttons["home.score.recovery"],
          "strain": app.buttons["home.score.strain"]]
+    }
+
+    private func assertHealthHeadingFits(_ title: XCUIElement, expected: String,
+                                        file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(title.label, expected, file: file, line: line)
+        // HealthView uses a 10-point bold system font with 0.6-point tracking.
+        // A full respiration heading fits one line on the actual 402-point profile;
+        // oxygen needs two. Validate text fit instead of imposing a line count.
+        // One point covers fractional glyph bounds and trailing-kern differences
+        // between UIKit measurement and SwiftUI accessibility frames.
+        let tolerance: CGFloat = 1
+        let text = NSAttributedString(string: expected, attributes: [
+            .font: UIFont.systemFont(ofSize: 10, weight: .bold), .kern: 0.6
+        ])
+        let required = text.boundingRect(
+            with: CGSize(width: title.frame.width + tolerance, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        XCTAssertLessThanOrEqual(required.width, title.frame.width + tolerance,
+                                "The complete heading must fit horizontally", file: file, line: line)
+        XCTAssertLessThanOrEqual(required.height, title.frame.height + tolerance,
+                                "The complete heading must fit vertically", file: file, line: line)
     }
 
     private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
