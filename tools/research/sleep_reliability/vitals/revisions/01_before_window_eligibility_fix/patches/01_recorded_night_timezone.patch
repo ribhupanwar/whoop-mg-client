@@ -1,0 +1,65 @@
+diff --git a/ios/Strap/Analysis/HealthMonitor.swift b/ios/Strap/Analysis/HealthMonitor.swift
+--- a/ios/Strap/Analysis/HealthMonitor.swift
++++ b/ios/Strap/Analysis/HealthMonitor.swift
+@@ -100,17 +100,33 @@
+     static func make(days: [DayMetrics], session: SleepSession?,
+                      analyzing: Bool = false,
+                      calendar: Calendar = .current) -> HealthMonitorSnapshot {
+-        let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
++        let recordedCalendar = session.map {
++            SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
++        } ?? calendar
++        let key = session.map {
++            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: recordedCalendar)
++        }
++        let fallbackKey = session.map {
++            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar)
++        }
+         // A day's vitals belong to the exact sleep window they were calculated
+         // from. Analysis in progress never widens this match: a same-date row
+         // with different (or unknown) bounds can hold HRV, RHR, respiration,
+         // temperature and oxygen from a superseded window.
+-        let current = days.first { day in
+-            guard day.dateKey == key, day.state == "sleep", let session,
++        func belongsToSession(_ day: DayMetrics) -> Bool {
++            guard day.state == "sleep", let session,
+                   let start = day.sleepStartUnix, let end = day.sleepEndUnix else { return false }
+             return start == session.startUnix && end == session.endUnix - 1
+         }
+-        let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
++        let matching = days.filter(belongsToSession)
++        // Prefer the recorded wake date; a legacy/full-analysis row may have
++        // been keyed in the supplied calendar. Exact physical bounds are still
++        // mandatory, so this fallback cannot select another night's values.
++        let current = matching.first { $0.dateKey == key }
++            ?? matching.first { $0.dateKey == fallbackKey }
++        let prior = days.filter {
++            $0.state == "sleep" && $0.dateKey < (key ?? "") && !belongsToSession($0)
++        }
+         let readings = HealthVital.allCases.map { vital -> HealthReading in
+             let value = current.flatMap { measurement($0, vital: vital) }
+             let qualified = prior.filter { measurement($0, vital: vital) != nil }
+diff --git a/ios/Strap/Analysis/CaptureAnalysis.swift b/ios/Strap/Analysis/CaptureAnalysis.swift
+--- a/ios/Strap/Analysis/CaptureAnalysis.swift
++++ b/ios/Strap/Analysis/CaptureAnalysis.swift
+@@ -323,11 +323,15 @@
+     static func recoveryDay(for session: SleepSession, in days: [DayMetrics],
+                             calendar: Calendar = .current) -> DayMetrics? {
+         let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+-        let key = JournalStore.dayKey(for: wake, calendar: calendar)
+-        return days.last {
+-            $0.dateKey == key && $0.state == "sleep"
+-                && $0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1
+-        }
++        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
++        let key = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
++        let fallbackKey = JournalStore.dayKey(for: wake, calendar: calendar)
++        let matching = days.filter {
++            $0.state == "sleep" && $0.sleepStartUnix == session.startUnix
++                && $0.sleepEndUnix == session.endUnix - 1
++        }
++        return matching.last { $0.dateKey == key }
++            ?? matching.last { $0.dateKey == fallbackKey }
+     }
+ 
+     static func metrics(

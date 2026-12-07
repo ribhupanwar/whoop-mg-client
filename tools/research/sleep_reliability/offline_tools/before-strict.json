@@ -1,0 +1,13 @@
+{
+  "evidence": "Synthetic CSV; native Python CLI before change; no hardware data",
+  "command": [
+    "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python3",
+    "tools/analyze_sleep_export.py",
+    "tools/research/sleep_reliability/offline_tools/synthetic-context.csv",
+    "--timezone",
+    "UTC"
+  ],
+  "exit_code": 1,
+  "source_sha256": "8918a23404865a1aa378c557b73aefee7a6d637a34d51ee7c51c9f71e8cbda2d",
+  "fixture_sha256": "e0960087c48343bc8e9b027ffc2728e2750822bba15acd8a3b1947ef62a6479d"
+}

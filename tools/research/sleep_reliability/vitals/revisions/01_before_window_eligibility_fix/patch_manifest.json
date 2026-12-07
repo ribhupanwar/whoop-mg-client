@@ -1,0 +1,47 @@
+{
+  "reference_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "patches": {
+    "01_recorded_night_timezone.patch": {
+      "ios/Strap/Analysis/HealthMonitor.swift": {
+        "before": "47febcf6524f3fab001747fc3e40848e31b58acfd37b733826a8b15ef844f15f",
+        "after": "874931233c4439fe904e76bc4d41878933e04ad29c00b46d59a47be5cb1f8363"
+      },
+      "ios/Strap/Analysis/CaptureAnalysis.swift": {
+        "before": "b3ce08ca83685db4953fe44744628d1d4a2d6f65773d4f7647b6d21299009271",
+        "after": "5d2d17668566dd8699ec74480e1cc92c05a13104f59a1e424cea23bcbdd1f3d2"
+      }
+    },
+    "02_respiratory_unavailability_reason.patch": {
+      "ios/Strap/Analysis/AnalysisTypes.swift": {
+        "before": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+        "after": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de"
+      },
+      "ios/Strap/Band/BandLink.swift": {
+        "before": "cebaa22ea1acf49a49da2f7bccb4a1f1e42cfacfa34cac30bb87b76dd1b62f46",
+        "after": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff"
+      },
+      "ios/Strap/Analysis/CaptureAnalysis.swift": {
+        "before": "b3ce08ca83685db4953fe44744628d1d4a2d6f65773d4f7647b6d21299009271",
+        "after": "f9832d76df5278c15313fb38313305e0dfcdf94b7810bb9c6b6b98623d7c08f5"
+      },
+      "ios/Strap/Analysis/HealthMonitor.swift": {
+        "before": "47febcf6524f3fab001747fc3e40848e31b58acfd37b733826a8b15ef844f15f",
+        "after": "57660f7fdcc3bcc3d1719d24e4bbac19300487392a414edea579c6c646fc578d"
+      },
+      "ios/Strap/HealthView.swift": {
+        "before": "57e50d0770fcea762c93d07d0e2151c88d4f69b3efaa7317409b7c922a5147f9",
+        "after": "e0cfd607e4e60161629476cecec7613fec3fe6112255b93e266f5f6eb48a421a"
+      },
+      "ios/Strap/Analysis/WhoopImportedHistory.swift": {
+        "before": "e90e884d0c7bc0ab947f8ddd9267f0a23391e4681b3564abe704da6c99763015",
+        "after": "c2bfffe1aecce4b6eac0239a0e3636ae666ed6ea76141042c5159e259df3e71e"
+      }
+    },
+    "03_respiratory_message_only.patch": {
+      "ios/Strap/Analysis/Respiration.swift": {
+        "before": "2741269b513d295572d9f3da94f0b0bfc60481d55537f3e148ea2e73a3fdc859",
+        "after": "10784ce5789eab64fceca94a10c117547fc0bc67016599176885f7d5c3057f07"
+      }
+    }
+  }
+}

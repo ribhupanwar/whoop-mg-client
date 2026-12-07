@@ -1,0 +1,17 @@
+{
+  "evidence": "Native Linux XCTest over exact source slices; not an iOS application build",
+  "test_methods": [
+    "testExactlyOnePercentUnknownRetainsDisplayEstimate",
+    "testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate",
+    "testOneRealSecondAboveEitherLimitRemainsRejected",
+    "testInteriorEstimateAndCoverageFloorAreUnchanged",
+    "testNegativeAndNonfiniteStageDurationsRemainRejected",
+    "testOvercountAndEmptyWindowRemainRejected",
+    "testCompleteSessionRetainsCanonicalDurationWithoutEstimate"
+  ],
+  "executed": 7,
+  "failures": 0,
+  "exit_code": 0,
+  "failed_methods": [],
+  "sleep_algorithm_version": 15
+}
