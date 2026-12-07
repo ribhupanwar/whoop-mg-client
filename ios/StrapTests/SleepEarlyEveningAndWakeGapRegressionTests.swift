@@ -337,6 +337,7 @@ final class SleepEarlyEveningAndWakeGapRegressionTests: XCTestCase {
             from: rows,
             sex: .unspecified,
             maxHR: nil,
+            calendar: istCalendar,
             analyzedSleepSessions: summary.sleepSessions,
             retainedPendingSleepIDs: summary.unscoredSleepSessionIDs
         )
