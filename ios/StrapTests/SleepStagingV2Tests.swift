@@ -179,8 +179,14 @@ final class SleepStagingV2Tests: XCTestCase {
         XCTAssertEqual(rejected.pairs, 0)
         XCTAssertEqual(try XCTUnwrap(rejected.artifactFraction), 1, accuracy: 1e-9)
         // A packet gap breaks continuity: no pair spans missing seconds.
-        let gapped = (0..<20).map { (t: Double($0), rr: 1000.0 + Double($0 % 2)) }
-            + (0..<20).map { (t: Double($0 + 100), rr: 1000.0 + Double($0 % 2)) }
+        var gapped: [(t: Double, rr: Double)] = []
+        for offset in [0, 100] {
+            for index in 0..<20 {
+                let timestamp = Double(index + offset)
+                let rr = 1000.0 + Double(index % 2)
+                gapped.append((t: timestamp, rr: rr))
+            }
+        }
         XCTAssertEqual(SleepStager.rrQuality(gapped).pairs, 38)
         XCTAssertEqual(SleepStager.rrQuality([]).pairs, 0)
         XCTAssertNil(SleepStager.rrQuality([]).artifactFraction)

@@ -19,19 +19,21 @@ final class SleepStagingStreamingExportTests: XCTestCase {
     }
 
     private func night(seconds: Int) -> [V18Sample] {
-        (0..<seconds).map { offset in
-            V18Sample(
-                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(offset),
-                                         unix: UInt32(start + offset), subsecQ15: 0),
-                heartRate: 58 + offset % 3,
-                rrIntervalsMS: offset % 5 == 0 ? [1000, 1000] : [1020],
-                dynamicAccelG: 0.0123,
-                gravityXG: 0.0,
-                gravityYG: 0.5,
-                gravityZG: 1.0,
-                sleepState: offset % 2
-            )
+        var samples: [V18Sample] = []
+        samples.reserveCapacity(seconds)
+        for offset in 0..<seconds {
+            let header = BandRecordHeader(version: 18, flags: 0x80,
+                                          recordIndex: UInt32(offset),
+                                          unix: UInt32(start + offset), subsecQ15: 0)
+            let hr: Int = 58 + offset % 3
+            let rr: [Int] = offset % 5 == 0 ? [1000, 1000] : [1020]
+            let state: Int = offset % 2
+            let sample = V18Sample(header: header, heartRate: hr, rrIntervalsMS: rr,
+                                   dynamicAccelG: 0.0123, gravityXG: 0.0,
+                                   gravityYG: 0.5, gravityZG: 1.0, sleepState: state)
+            samples.append(sample)
         }
+        return samples
     }
 
     private func period(seconds: Int) -> SleepPeriod {

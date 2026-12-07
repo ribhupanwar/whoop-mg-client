@@ -79,9 +79,13 @@ final class SleepStagingV2FeatureTests: XCTestCase {
     }
 
     private func alternating(_ count: Int, outlierAt: Int? = nil) -> [(t: Double, rr: Double)] {
-        (0..<count).map { index in
-            (t: Double(index), rr: index == outlierAt ? 1900.0 : (index % 2 == 0 ? 990.0 : 1010.0))
+        var beats: [(t: Double, rr: Double)] = []
+        for index in 0..<count {
+            let normal: Double = index % 2 == 0 ? 990.0 : 1010.0
+            let rr: Double = outlierAt == index ? 1900.0 : normal
+            beats.append((t: Double(index), rr: rr))
         }
+        return beats
     }
 
     // MARK: - SDNN and NN coverage
