@@ -94,8 +94,14 @@ final class SleepStagingV2FeatureTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(full.sdnn), (4000.0 / 39.0).squareRoot(), accuracy: 1e-9)
         let half = SleepStager.rrQuality(clean, expectedBeats: 80)
         XCTAssertEqual(try XCTUnwrap(half.nnCoverage), 0.5, accuracy: 1e-9)
-        // Over-delivery is clamped; unknown expectation stays unknown.
-        XCTAssertEqual(try XCTUnwrap(SleepStager.rrQuality(clean, expectedBeats: 10).nnCoverage), 1, accuracy: 1e-9)
+        // Keep the existing gate clamped but expose over-delivery separately.
+        let excess = SleepStager.rrQuality(clean, expectedBeats: 10)
+        XCTAssertEqual(try XCTUnwrap(excess.nnCoverage), 1, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(excess.nnCoverageRaw), 4, accuracy: 1e-9)
+        XCTAssertEqual(excess.nnOverDelivery, true)
+        XCTAssertEqual(half.nnOverDelivery, false)
+        XCTAssertNil(SleepStager.rrQuality(clean).nnCoverageRaw)
+        XCTAssertNil(SleepStager.rrQuality(clean).nnOverDelivery)
         XCTAssertNil(SleepStager.rrQuality(clean).nnCoverage)
         // No delivered beats while HR implies some: coverage is 0, not unknown.
         XCTAssertEqual(try XCTUnwrap(SleepStager.rrQuality([], expectedBeats: 10).nnCoverage), 0, accuracy: 1e-9)
@@ -160,6 +166,12 @@ final class SleepStagingV2FeatureTests: XCTestCase {
         let names = SleepStager.V2Options.ablations.map(\.name)
         XCTAssertEqual(names.first, "v2_defaults_equal_v1")
         XCTAssertTrue(names.contains("rmssd_deep_0_3_gated"))
+        let coverageOnly = SleepStager.V2Options.ablations.first { $0.name == "rmssd_deep_0_3_coverage_only" }?.options
+        let quietOnly = SleepStager.V2Options.ablations.first { $0.name == "rmssd_deep_0_3_quiescence_only" }?.options
+        XCTAssertEqual(coverageOnly?.minNNCoverage, 0.5)
+        XCTAssertEqual(coverageOnly?.rmssdRequiresQuiescence, false)
+        XCTAssertEqual(quietOnly?.minNNCoverage, 0)
+        XCTAssertEqual(quietOnly?.rmssdRequiresQuiescence, true)
         XCTAssertEqual(SleepStager.V2Options.ablations.first?.options, SleepStager.V2Options())
         XCTAssertEqual(SleepStager.V2Options().minNNCoverage, 0)
         XCTAssertFalse(SleepStager.V2Options().rmssdRequiresQuiescence)
@@ -267,6 +279,8 @@ final class SleepStagingV2FeatureTests: XCTestCase {
         XCTAssertTrue(header.contains("sdnn_ms"))
         XCTAssertTrue(header.contains("nn_beats"))
         XCTAssertTrue(header.contains("nn_coverage"))
+        XCTAssertTrue(header.contains("nn_coverage_raw"))
+        XCTAssertTrue(header.contains("nn_over_delivery"))
         let candidate = comparison.variants.first { $0.name == "candidate_v2" }
         XCTAssertNotNil(candidate)
         let csv = SleepStagerReplay.traceCSV(trace: candidate?.trace ?? [], variant: "candidate_v2",

@@ -134,6 +134,14 @@ enum SleepStager {
                 ("light_to_deep_x2", with { $0.lightToDeepTransitionScale = 2.0 }),
                 ("robust_hr_deep_0_4", with { $0.robustHRDeepWeight = 0.4 }),
                 ("rmssd_deep_0_3", with { $0.rmssdDeepWeight = 0.3 }),
+                ("rmssd_deep_0_3_coverage_only", with {
+                    $0.rmssdDeepWeight = 0.3
+                    $0.minNNCoverage = 0.5
+                }),
+                ("rmssd_deep_0_3_quiescence_only", with {
+                    $0.rmssdDeepWeight = 0.3
+                    $0.rmssdRequiresQuiescence = true
+                }),
                 ("rmssd_deep_0_3_gated", with {
                     $0.rmssdDeepWeight = 0.3
                     $0.minNNCoverage = 0.5
@@ -176,6 +184,8 @@ enum SleepStager {
         var nnBeats: Int = 0
         var rrArtifactFraction: Double? = nil
         var nnCoverage: Double? = nil
+        var nnCoverageRaw: Double? = nil
+        var nnOverDelivery: Bool? = nil
         var localHRZ: Double = 0
         var robustHRZ: Double? = nil
         var flatPercentile: Double? = nil
@@ -469,23 +479,28 @@ enum SleepStager {
         let nnBeats: Int
         let artifactFraction: Double?
         let nnCoverage: Double?
+        let nnCoverageRaw: Double?
+        var nnOverDelivery: Bool? { nnCoverageRaw.map { $0 > 1 } }
     }
 
     static func rrQuality(_ beats: [(t: Double, rr: Double)], minPairs: Int = 20,
                           expectedBeats: Double? = nil) -> RRQuality {
         let count = beats.count
-        func coverage(_ clean: Int) -> Double? {
+        func rawCoverage(_ clean: Int) -> Double? {
             guard let expected = expectedBeats, expected.isFinite, expected > 0 else { return nil }
-            return min(1, Double(clean) / expected)
+            let ratio = Double(clean) / expected
+            return ratio.isFinite ? ratio : nil
         }
+        func coverage(_ clean: Int) -> Double? { rawCoverage(clean).map { min(1, $0) } }
         guard count > 0 else {
             return RRQuality(rmssd: nil, sdnn: nil, pairs: 0, nnBeats: 0,
-                             artifactFraction: nil, nnCoverage: coverage(0))
+                             artifactFraction: nil, nnCoverage: coverage(0), nnCoverageRaw: rawCoverage(0))
         }
         guard count >= 3, count <= 2048 else {
             return RRQuality(rmssd: nil, sdnn: nil, pairs: 0, nnBeats: 0,
                              artifactFraction: count < 3 ? nil : 1,
-                             nnCoverage: count < 3 ? coverage(0) : nil)
+                             nnCoverage: count < 3 ? coverage(0) : nil,
+                             nnCoverageRaw: count < 3 ? rawCoverage(0) : nil)
         }
         var clean = [Bool](repeating: false, count: count)
         for index in 0..<count {
@@ -512,7 +527,8 @@ enum SleepStager {
         let rmssd: Double? = pairs >= max(1, minPairs) ? sqrt(sumSquares / Double(pairs)) : nil
         let sdnn: Double? = cleanCount >= max(2, minPairs) ? Stats.sampleStdev(cleanRR) : nil
         return RRQuality(rmssd: rmssd, sdnn: sdnn, pairs: pairs, nnBeats: cleanCount,
-                         artifactFraction: artifact, nnCoverage: coverage(cleanCount))
+                         artifactFraction: artifact, nnCoverage: coverage(cleanCount),
+                         nnCoverageRaw: rawCoverage(cleanCount))
     }
 
     private struct RawFeature {
@@ -546,6 +562,8 @@ enum SleepStager {
         let nnBeats: Int
         let rrArtifactFraction: Double?
         let nnCoverage: Double?
+        let nnCoverageRaw: Double?
+        let nnOverDelivery: Bool?
         let clock: Double
         let jerkScale: Double
         let dynamicMotionFraction: Double?
@@ -682,6 +700,8 @@ enum SleepStager {
                 nnBeats: raw.rr?.nnBeats ?? 0,
                 rrArtifactFraction: raw.rr?.artifactFraction,
                 nnCoverage: raw.rr?.nnCoverage,
+                nnCoverageRaw: raw.rr?.nnCoverageRaw,
+                nnOverDelivery: raw.rr?.nnOverDelivery,
                 clock: raw.clock,
                 jerkScale: jerkScale,
                 dynamicMotionFraction: raw.dynamicMotionFraction,
@@ -1104,6 +1124,8 @@ enum SleepStager {
                 item.nnBeats = epoch.nnBeats
                 item.rrArtifactFraction = epoch.rrArtifactFraction
                 item.nnCoverage = epoch.nnCoverage
+                item.nnCoverageRaw = epoch.nnCoverageRaw
+                item.nnOverDelivery = epoch.nnOverDelivery
                 item.clock = epoch.clock
                 item.lightEmission = emissions[index][.light] ?? 0
                 item.wakeEmission = emissions[index][.wake] ?? 0
