@@ -846,7 +846,9 @@ class V22ResearchRecord:
 
     @property
     def has_known_layout(self) -> bool:
-        return self.tag in V22_KNOWN_TAGS or self.queued_optical is not None
+        # A familiar tag does not establish an unknown subversion's layout.
+        # Match the actual supported decoders while retaining every raw body.
+        return self.tagged_fields is not None or self.queued_optical is not None
 
 
 def decode_v22(inner: bytes) -> V22ResearchRecord | None:
