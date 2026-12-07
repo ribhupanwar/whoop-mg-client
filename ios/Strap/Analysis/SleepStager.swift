@@ -24,6 +24,10 @@ import Foundation
 ///
 /// Four-class agreement for rules of this family on wrist data is low, so treat
 /// the hypnogram as a plausible shape, never as a clinical reading.
+///
+/// V2 shadow candidate (opt-in): `V2Options` switches. `V2Options()` reproduces
+/// production V1 exactly (asserted by tests). Every non-default switch is a
+/// hypothesis to be ablated against retained nights, never a tuned constant.
 enum SleepStager {
     static let epochS = 30
     static let minHRCoverage = 0.5
@@ -59,10 +63,77 @@ enum SleepStager {
         .wake: [.deep: 0.0, .rem: 0.0, .light: 0.10, .wake: 0.90]
     ]
 
+    // MARK: - V2 shadow options
+
+    /// Opt-in V2 candidate / ablation switches. All defaults reproduce V1.
+    struct V2Options: Equatable {
+        /// Bounded multi-night HR baseline. Ignored below 5 nights; blend weight
+        /// is min(0.5, nights / 28) so the night's own data always dominates.
+        struct PersonalHRBaseline: Equatable {
+            var medianHR: Double
+            var madHR: Double
+            var nights: Int
+        }
+
+        /// false removes the V1 subtraction of up to 3.0 from Deep during the
+        /// first 20 minutes after session onset (ablation of audit finding 3).
+        var deepLatencyGuardEnabled = true
+        /// true gives an epoch with no 11-minute HR-flatness value no Deep gate
+        /// penalty instead of V1's median-rank penalty of 1.25 (finding 7).
+        var missingFlatnessNeutral = false
+        /// Multiplies the rank-based flatness gate (finding 2). 1 = V1.
+        var flatnessGateScale = 1.0
+        /// Additive Deep log-prior offset (finding 3). 0 = V1.
+        var deepPriorOffset = 0.0
+        /// Scales Light->Deep transition probability, renormalised against
+        /// Light->Light (finding 4). 1 = V1.
+        var lightToDeepTransitionScale = 1.0
+        /// Weight of a robust, quiescence-gated relative-HR term for Deep.
+        /// Term = -weight * clamp((HR - centre) / scale, -3, 3). 0 = off.
+        var robustHRDeepWeight = 0.0
+        var personalBaseline: PersonalHRBaseline?
+        /// Weight of a quality-gated epoch RMSSD z-score for Deep. 0 = off.
+        var rmssdDeepWeight = 0.0
+        var minRMSSDPairs = 20
+        var maxRRArtifactFraction = 0.2
+
+        /// Hypothesis candidate. Chosen from physiology and the source audit,
+        /// NOT fitted to any night. Requires multi-night validation.
+        static var candidate: V2Options {
+            var options = V2Options()
+            options.missingFlatnessNeutral = true
+            options.robustHRDeepWeight = 0.4
+            options.rmssdDeepWeight = 0.3
+            return options
+        }
+
+        /// One-factor-at-a-time ablations plus the combined candidate. The
+        /// first entry must equal V1; replay asserts that.
+        static var ablations: [(name: String, options: V2Options)] {
+            func with(_ change: (inout V2Options) -> Void) -> V2Options {
+                var options = V2Options()
+                change(&options)
+                return options
+            }
+            return [
+                ("v2_defaults_equal_v1", V2Options()),
+                ("no_deep_latency_guard", with { $0.deepLatencyGuardEnabled = false }),
+                ("missing_flatness_neutral", with { $0.missingFlatnessNeutral = true }),
+                ("flatness_gate_half", with { $0.flatnessGateScale = 0.5 }),
+                ("deep_prior_plus_0_6", with { $0.deepPriorOffset = 0.6 }),
+                ("light_to_deep_x2", with { $0.lightToDeepTransitionScale = 2.0 }),
+                ("robust_hr_deep_0_4", with { $0.robustHRDeepWeight = 0.4 }),
+                ("rmssd_deep_0_3", with { $0.rmssdDeepWeight = 0.3 }),
+                ("candidate_v2", candidate)
+            ]
+        }
+    }
+
     // MARK: - Public entry
 
     /// Observation-only trace of this classifier's actual decisions, not
-    /// reference-product or PSG ground truth. Scores are log-emissions.
+    /// reference-product or PSG ground truth. Scores are log-emissions, not
+    /// calibrated probabilities. `localMargin` is a heuristic score gap.
     struct StageDecisionEvidence: Encodable {
         let startUnix: Int
         let endUnixExclusive: Int
@@ -75,6 +146,35 @@ enum SleepStager {
         let deepLatencyPenalty: Double
         let remLatencyPenalty: Double
         let respiratoryFeaturePresent: Bool
+        // Extended epoch diagnostics (additive; nil/default when not measured).
+        var hr: Double? = nil
+        var hrVar: Double? = nil
+        var hrFlat11: Double? = nil
+        var moveFrac: Double? = nil
+        var dynamicMotionFraction: Double? = nil
+        var jerkMax: Double = 0
+        var respReg: Double? = nil
+        var rmssd: Double? = nil
+        var rrPairs: Int = 0
+        var rrArtifactFraction: Double? = nil
+        var localHRZ: Double = 0
+        var robustHRZ: Double? = nil
+        var flatPercentile: Double? = nil
+        var deepGatePenalty: Double = 0
+        var zVar: Double = 0
+        var zMove: Double = 0
+        var clock: Double = 0
+        var cycleDeepPrior: Double = 0
+        var cycleRemPrior: Double = 0
+        var v2DeepHRTerm: Double = 0
+        var v2DeepRMSSDTerm: Double = 0
+        var lightEmission: Double = 0
+        var wakeEmission: Double = 0
+        var localMargin: Double = 0
+        var missingFeatures: [String] = []
+        var bandState3Epoch: Bool = false
+        var overrideReason: String? = nil
+        var v2Enabled: Bool = false
     }
 
     static func stage(samples: [V18Sample], period: SleepPeriod) -> SleepStaging {
@@ -83,7 +183,8 @@ enum SleepStager {
 
     static func stage(samples: [V18Sample], period: SleepPeriod,
                       decisionSink: (([StageDecisionEvidence]) -> Void)?,
-                      shadowV16: Bool = false) -> SleepStaging {
+                      shadowV16: Bool = false,
+                      v2: V2Options? = nil) -> SleepStaging {
         let start = period.startUnix
         let end = period.endUnix + 1  // SleepPeriod's end is inclusive
         guard end > start else {
@@ -118,7 +219,8 @@ enum SleepStager {
 
         let epochs = features(
             start: start, end: end, secHR: secHR, secGravity: secGravity,
-            secDynamicAccel: secDynamicAccel, rrBySecond: rrBySecond, shadowV16: shadowV16
+            secDynamicAccel: secDynamicAccel, rrBySecond: rrBySecond, shadowV16: shadowV16,
+            v2: v2
         )
         let coverage = Double(secHR.count) / Double(end - start)
         let validEpochCount = epochs.filter { $0.hr != nil }.count
@@ -137,7 +239,7 @@ enum SleepStager {
         }
 
         var evidence: [Int: StageDecisionEvidence]? = decisionSink == nil ? nil : [:]
-        var labels = labelsForValidRuns(epochs, evidence: &evidence, shadowV16: shadowV16)
+        var labels = labelsForValidRuns(epochs, evidence: &evidence, shadowV16: shadowV16, v2: v2)
         guard labels.count == epochs.count else {
             return SleepStaging(
                 segments: [], deepMinutes: 0, lightMinutes: 0, remMinutes: 0,
@@ -166,6 +268,7 @@ enum SleepStager {
             guard duration > 0 else { return false }
             return Double(upSecondsByEpoch[index, default: 0]) / Double(duration) >= 0.8
         }
+        var state3Override = Set<Int>()
         var runStart: Int?
         for index in 0...upEpochs.count {
             let isUp = index < upEpochs.count && upEpochs[index]
@@ -182,7 +285,10 @@ enum SleepStager {
                         let active = (epoch.dynamicMotionFraction ?? 0) >= 0.25
                             || (epoch.moveFrac ?? 0) >= 0.20
                             || epoch.jerkMax > epoch.jerkScale * jerkFloorGateMult
-                        if active && (!shadowV16 || epoch.hr != nil) { labels[stageIndex] = .wake }
+                        if active && (!shadowV16 || epoch.hr != nil) {
+                            if labels[stageIndex] != .wake { state3Override.insert(stageIndex) }
+                            labels[stageIndex] = .wake
+                        }
                     }
                 }
                 runStart = nil
@@ -191,7 +297,14 @@ enum SleepStager {
 
         if let decisionSink, var trace = evidence {
             for (index, epoch) in epochs.enumerated() {
-                if let final = labels[index] { trace[epoch.start]?.finalStage = final }
+                if let final = labels[index] {
+                    trace[epoch.start]?.finalStage = final
+                    trace[epoch.start]?.bandState3Epoch = upEpochs[index]
+                    if let sequence = trace[epoch.start]?.sequenceWinner, sequence != final {
+                        trace[epoch.start]?.overrideReason =
+                            state3Override.contains(index) ? "state3_up_run" : "pre_onset_wake"
+                    }
+                }
             }
             decisionSink(trace.values.sorted { $0.startUnix < $1.startUnix })
         }
@@ -322,6 +435,45 @@ enum SleepStager {
         }
     }
 
+    /// Quality-gated beat-interval statistics. Never repairs or invents beats:
+    /// a pair needs two consecutive measured, artifact-free beats within one
+    /// packet-second step. RMSSD is withheld below `minPairs` pairs.
+    struct RRQuality: Equatable {
+        let rmssd: Double?
+        let pairs: Int
+        let artifactFraction: Double?
+    }
+
+    static func rrQuality(_ beats: [(t: Double, rr: Double)], minPairs: Int = 20) -> RRQuality {
+        let count = beats.count
+        guard count > 0 else { return RRQuality(rmssd: nil, pairs: 0, artifactFraction: nil) }
+        guard count >= 3, count <= 2048 else {
+            return RRQuality(rmssd: nil, pairs: 0, artifactFraction: count < 3 ? nil : 1)
+        }
+        var clean = [Bool](repeating: false, count: count)
+        for index in 0..<count {
+            let rr = beats[index].rr
+            guard rr.isFinite, beats[index].t.isFinite, (rrMinMS...rrMaxMS).contains(rr) else { continue }
+            let lo = max(0, index - 2)
+            let hi = min(count - 1, index + 2)
+            let median = Stats.median(beats[lo...hi].map(\.rr))
+            clean[index] = abs(rr - median) <= 0.20 * median
+        }
+        var sumSquares = 0.0
+        var pairs = 0
+        for index in 1..<count where clean[index] && clean[index - 1] {
+            guard beats[index].t > beats[index - 1].t,
+                  floor(beats[index].t) - floor(beats[index - 1].t) <= 1 else { continue }
+            let diff = beats[index].rr - beats[index - 1].rr
+            sumSquares += diff * diff
+            pairs += 1
+        }
+        let cleanCount = clean.filter { $0 }.count
+        let artifact = 1 - Double(cleanCount) / Double(count)
+        let rmssd: Double? = pairs >= max(1, minPairs) ? sqrt(sumSquares / Double(pairs)) : nil
+        return RRQuality(rmssd: rmssd, pairs: pairs, artifactFraction: artifact)
+    }
+
     private struct RawFeature {
         let start: Int
         let end: Int
@@ -333,6 +485,7 @@ enum SleepStager {
         let jerkMax: Double
         let dynamicMotionFraction: Double?
         let respReg: Double?
+        let rr: RRQuality?
         let clock: Double
         let minutes: Double
     }
@@ -346,10 +499,27 @@ enum SleepStager {
         let moveFrac: Double?
         let jerkMax: Double
         let respReg: Double?
+        let rmssd: Double?
+        let rrPairs: Int
+        let rrArtifactFraction: Double?
         let clock: Double
         let jerkScale: Double
         let dynamicMotionFraction: Double?
         let minutes: Double
+    }
+
+    private struct EmissionDetail {
+        var localHRZ = 0.0
+        var robustHRZ: Double? = nil
+        var flatPercentile: Double? = nil
+        var gatePenalty = 0.0
+        var zVar = 0.0
+        var zMove = 0.0
+        var cycleDeepPrior = 0.0
+        var cycleRemPrior = 0.0
+        var hrTerm = 0.0
+        var rmssdTerm = 0.0
+        var missing: [String] = []
     }
 
     private static func features(
@@ -358,7 +528,8 @@ enum SleepStager {
         secHR: [Int: Double],
         secGravity: [Int: (Double, Double, Double)],
         secDynamicAccel: [Int: Double],
-        rrBySecond: [Int: [Double]], shadowV16: Bool
+        rrBySecond: [Int: [Double]], shadowV16: Bool,
+        v2: V2Options?
     ) -> [Epoch] {
         let span = Double(end - start)
 
@@ -426,6 +597,7 @@ enum SleepStager {
                     jerkMax: jerks.max() ?? 0,
                     dynamicMotionFraction: dynamicMotionFraction,
                     respReg: valid ? (shadowV16 ? shadowRespRegularity(beats) : respRegularity(beats)) : nil,
+                    rr: (valid && v2 != nil) ? rrQuality(beats, minPairs: v2?.minRMSSDPairs ?? 20) : nil,
                     clock: midpoint / span,
                     minutes: midpoint / 60.0
                 )
@@ -454,6 +626,9 @@ enum SleepStager {
                                                   expected: raw.end - raw.start - 1),
                 jerkMax: raw.jerkMax,
                 respReg: raw.respReg,
+                rmssd: raw.rr?.rmssd,
+                rrPairs: raw.rr?.pairs ?? 0,
+                rrArtifactFraction: raw.rr?.artifactFraction,
                 clock: raw.clock,
                 jerkScale: jerkScale,
                 dynamicMotionFraction: raw.dynamicMotionFraction,
@@ -675,10 +850,19 @@ enum SleepStager {
         ]
     }
 
-    private static func viterbi(_ emissions: [[SleepStage: Double]]) -> [SleepStage] {
+    private static func viterbi(_ emissions: [[SleepStage: Double]],
+                                lightToDeepScale: Double = 1.0) -> [SleepStage] {
         guard !emissions.isEmpty else { return [] }
+        var table = transition
+        if lightToDeepScale != 1.0, var row = table[.light] {
+            let base = row[.deep] ?? 0
+            let delta = base * (lightToDeepScale - 1)
+            row[.deep] = base + delta
+            row[.light] = (row[.light] ?? 0) - delta
+            table[.light] = row
+        }
         var logTransition: [SleepStage: [SleepStage: Double]] = [:]
-        for (source, row) in transition {
+        for (source, row) in table {
             var logged: [SleepStage: Double] = [:]
             for (target, value) in row {
                 logged[target] = log(max(value, 1e-9))
@@ -758,7 +942,8 @@ enum SleepStager {
     }
 
     private static func labelsForValidRuns(_ epochs: [Epoch],
-                                          evidence: inout [Int: StageDecisionEvidence]?, shadowV16: Bool) -> [SleepStage?] {
+                                          evidence: inout [Int: StageDecisionEvidence]?,
+                                          shadowV16: Bool, v2: V2Options?) -> [SleepStage?] {
         let population = epochs.filter { $0.hr != nil }
         var labels = [SleepStage?](repeating: nil, count: epochs.count)
         // HMM state restarts at each unclassified gap. A gapped session shares one
@@ -781,7 +966,9 @@ enum SleepStager {
         }
 
         let runEpochs = runs.map { Array(epochs[$0]) }
-        let provisionalRuns = runEpochs.map { provisionalStages($0, population: population, shadowV16: shadowV16) }
+        let provisionalRuns = runEpochs.map {
+            provisionalStages($0, population: population, shadowV16: shadowV16, v2: v2)
+        }
         let sessionOnset: Double?
         if runs.count == 1 {
             // Preserve the established no-gap behavior. A single contiguous run
@@ -799,31 +986,41 @@ enum SleepStager {
         }
         for (runIndex, range) in runs.enumerated() {
             let runLabels = stageEpochs(runEpochs[runIndex], population: population,
-                                        onsetMinutes: sessionOnset, evidence: &evidence, shadowV16: shadowV16)
+                                        onsetMinutes: sessionOnset, evidence: &evidence,
+                                        shadowV16: shadowV16, v2: v2)
             for (offset, label) in runLabels.enumerated() { labels[range.lowerBound + offset] = label }
         }
         return labels
     }
 
-    private static func provisionalStages(_ epochs: [Epoch], population: [Epoch], shadowV16: Bool) -> [SleepStage] {
-        viterbi(baseEmissions(epochs, population: population, shadowV16: shadowV16))
+    private static func provisionalStages(_ epochs: [Epoch], population: [Epoch],
+                                          shadowV16: Bool, v2: V2Options?) -> [SleepStage] {
+        let base = baseEmissions(epochs, population: population, shadowV16: shadowV16,
+                                 v2: v2, wantDetails: false)
+        return viterbi(base.emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0)
     }
 
     private static func stageEpochs(
         _ epochs: [Epoch], population: [Epoch], onsetMinutes: Double?,
-        evidence: inout [Int: StageDecisionEvidence]?, shadowV16: Bool
+        evidence: inout [Int: StageDecisionEvidence]?, shadowV16: Bool, v2: V2Options?
     ) -> [SleepStage] {
         guard !epochs.isEmpty else { return [] }
-        var emissions = baseEmissions(epochs, population: population, shadowV16: shadowV16)
+        let base = baseEmissions(epochs, population: population, shadowV16: shadowV16,
+                                 v2: v2, wantDetails: evidence != nil)
+        var emissions = base.emissions
+        let details = base.details
         let originalEmissions = evidence == nil ? nil : emissions
+        let deepGuardOn = v2?.deepLatencyGuardEnabled ?? true
         if let onsetMinutes {
             for index in epochs.indices {
                 let sinceOnset = epochs[index].minutes - onsetMinutes
                 emissions[index][.rem] = (emissions[index][.rem] ?? 0) - remGuard(sinceOnset)
-                emissions[index][.deep] = (emissions[index][.deep] ?? 0) - deepGuard(sinceOnset)
+                if deepGuardOn {
+                    emissions[index][.deep] = (emissions[index][.deep] ?? 0) - deepGuard(sinceOnset)
+                }
             }
         }
-        var labels = viterbi(emissions)
+        var labels = viterbi(emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0)
         if let originalEmissions {
             func winner(_ scores: [SleepStage: Double]) -> SleepStage {
                 stageOrder.max { (scores[$0] ?? -.infinity) < (scores[$1] ?? -.infinity) } ?? .light
@@ -831,16 +1028,47 @@ enum SleepStager {
             for index in epochs.indices {
                 let epoch = epochs[index]
                 let sinceOnset = onsetMinutes.map { epoch.minutes - $0 }
-                evidence?[epoch.start] = StageDecisionEvidence(
+                var item = StageDecisionEvidence(
                     startUnix: epoch.start, endUnixExclusive: epoch.end,
                     localWinnerBeforeGuard: winner(originalEmissions[index]),
                     localWinnerAfterGuard: winner(emissions[index]),
                     sequenceWinner: labels[index], finalStage: labels[index],
                     deepEmission: emissions[index][.deep] ?? 0,
                     remEmission: emissions[index][.rem] ?? 0,
-                    deepLatencyPenalty: sinceOnset.map { deepGuard($0) } ?? 0,
+                    deepLatencyPenalty: deepGuardOn ? (sinceOnset.map { deepGuard($0) } ?? 0) : 0,
                     remLatencyPenalty: sinceOnset.map { remGuard($0) } ?? 0,
                     respiratoryFeaturePresent: epoch.respReg != nil)
+                item.hr = epoch.hr
+                item.hrVar = epoch.hrVar
+                item.hrFlat11 = epoch.hrFlat11
+                item.moveFrac = epoch.moveFrac
+                item.dynamicMotionFraction = epoch.dynamicMotionFraction
+                item.jerkMax = epoch.jerkMax
+                item.respReg = epoch.respReg
+                item.rmssd = epoch.rmssd
+                item.rrPairs = epoch.rrPairs
+                item.rrArtifactFraction = epoch.rrArtifactFraction
+                item.clock = epoch.clock
+                item.lightEmission = emissions[index][.light] ?? 0
+                item.wakeEmission = emissions[index][.wake] ?? 0
+                let ranked = stageOrder.map { emissions[index][$0] ?? -.infinity }.sorted(by: >)
+                item.localMargin = ranked.count >= 2 ? ranked[0] - ranked[1] : 0
+                item.v2Enabled = v2 != nil
+                if index < details.count {
+                    let detail = details[index]
+                    item.localHRZ = detail.localHRZ
+                    item.robustHRZ = detail.robustHRZ
+                    item.flatPercentile = detail.flatPercentile
+                    item.deepGatePenalty = detail.gatePenalty
+                    item.zVar = detail.zVar
+                    item.zMove = detail.zMove
+                    item.cycleDeepPrior = detail.cycleDeepPrior
+                    item.cycleRemPrior = detail.cycleRemPrior
+                    item.v2DeepHRTerm = detail.hrTerm
+                    item.v2DeepRMSSDTerm = detail.rmssdTerm
+                    item.missingFeatures = detail.missing
+                }
+                evidence?[epoch.start] = item
             }
         }
         if let onsetMinutes, onsetMinutes > epochs[0].minutes {
@@ -877,19 +1105,57 @@ enum SleepStager {
         return out
     }
 
-    private static func baseEmissions(_ epochs: [Epoch], population: [Epoch], shadowV16: Bool) -> [[SleepStage: Double]] {
-        guard !epochs.isEmpty else { return [] }
+    /// Robust night centre/scale for HR level, optionally blended with a
+    /// bounded personal baseline. Returns nil with too little data.
+    private static func robustHRReference(_ population: [Epoch], baseline: V2Options.PersonalHRBaseline?)
+        -> (center: Double, scale: Double)? {
+        let hrs = population.compactMap(\.hr)
+        guard hrs.count >= 20 else { return nil }
+        let median = Stats.median(hrs)
+        let mad = Stats.median(hrs.map { abs($0 - median) })
+        var center = median
+        var scale = max(2.0, 1.4826 * mad)
+        if let baseline, baseline.nights >= 5, baseline.medianHR.isFinite,
+           baseline.madHR.isFinite, baseline.madHR >= 0 {
+            let weight = min(0.5, Double(baseline.nights) / 28.0)
+            center = (1 - weight) * median + weight * baseline.medianHR
+            scale = max(2.0, (1 - weight) * 1.4826 * mad + weight * 1.4826 * baseline.madHR)
+        }
+        return (center, scale)
+    }
+
+    private static func qualifiedRMSSD(_ epoch: Epoch, _ options: V2Options) -> Double? {
+        guard let value = epoch.rmssd, value.isFinite,
+              epoch.rrPairs >= options.minRMSSDPairs,
+              let artifact = epoch.rrArtifactFraction,
+              artifact <= options.maxRRArtifactFraction else { return nil }
+        return value
+    }
+
+    private static func baseEmissions(_ epochs: [Epoch], population: [Epoch], shadowV16: Bool,
+                                      v2: V2Options?, wantDetails: Bool)
+        -> (emissions: [[SleepStage: Double]], details: [EmissionDetail]) {
+        guard !epochs.isEmpty else { return ([], []) }
         let localHRZ = localHRZScores(epochs)
         let zVar = zScorer(population.map { $0.hrVar })
         let zMove = zScorer(population.map(\.moveFrac))
         let zResp = zScorer(population.map { $0.respReg })
         let flatSorted = population.compactMap { $0.hrFlat11 }.sorted()
+        let hrReference = v2 == nil ? nil : robustHRReference(population, baseline: v2?.personalBaseline)
+        let zRMSSD: ((Double?) -> Double)? = v2.map { options in
+            zScorer(population.map { qualifiedRMSSD($0, options) })
+        }
 
         var emissions: [[SleepStage: Double]] = []
+        var details: [EmissionDetail] = []
         for (index, epoch) in epochs.enumerated() {
             let lhr = localHRZ[index]
-            let gate = deepGateSlope
+            var gate = deepGateSlope
                 * max(0, percentileRank(flatSorted, epoch.hrFlat11) - deepGateThreshold)
+            if let v2 {
+                if epoch.hrFlat11 == nil && v2.missingFlatnessNeutral { gate = 0 }
+                gate *= v2.flatnessGateScale
+            }
             var awakeCardiac = 0.8 * zVar(epoch.hrVar) + 0.4 * lhr
             if motionQuiescent(epoch) {
                 awakeCardiac = shadowV16 ? shadowQuietWake(zVar: zVar(epoch.hrVar), localHRZ: lhr) : min(0, awakeCardiac)
@@ -921,9 +1187,48 @@ enum SleepStager {
                 emission[.deep]! += respWeight * value
                 emission[.rem]! -= respWeight * value
             }
+
+            var detail = EmissionDetail()
+            if let v2 {
+                emission[.deep]! += v2.deepPriorOffset
+                // Relative-HR evidence needs positive evidence of quiescence;
+                // a missing or active motion channel contributes nothing.
+                if v2.robustHRDeepWeight != 0, let reference = hrReference,
+                   let hr = epoch.hr, motionQuiescent(epoch) {
+                    let z = min(3, max(-3, (hr - reference.center) / reference.scale))
+                    detail.robustHRZ = z
+                    detail.hrTerm = -v2.robustHRDeepWeight * z
+                    emission[.deep]! += detail.hrTerm
+                } else if let reference = hrReference, let hr = epoch.hr {
+                    detail.robustHRZ = min(3, max(-3, (hr - reference.center) / reference.scale))
+                }
+                if v2.rmssdDeepWeight != 0, let zRMSSD, let value = qualifiedRMSSD(epoch, v2) {
+                    detail.rmssdTerm = v2.rmssdDeepWeight * min(3, max(-3, zRMSSD(value)))
+                    emission[.deep]! += detail.rmssdTerm
+                }
+            }
             emissions.append(emission)
+
+            if wantDetails {
+                detail.localHRZ = lhr
+                detail.flatPercentile = epoch.hrFlat11 == nil ? nil : percentileRank(flatSorted, epoch.hrFlat11)
+                detail.gatePenalty = gate
+                detail.zVar = zVar(epoch.hrVar)
+                detail.zMove = zMove(epoch.moveFrac)
+                detail.cycleDeepPrior = prior[.deep] ?? 0
+                detail.cycleRemPrior = prior[.rem] ?? 0
+                if epoch.hrVar == nil { detail.missing.append("hr_var") }
+                if epoch.hrFlat11 == nil { detail.missing.append("hr_flat11") }
+                if epoch.moveFrac == nil { detail.missing.append("gravity_motion") }
+                if epoch.dynamicMotionFraction == nil { detail.missing.append("dynamic_accel") }
+                if epoch.respReg == nil { detail.missing.append("resp_regularity") }
+                if v2 != nil, epoch.rmssd == nil || (v2.map { qualifiedRMSSD(epoch, $0) } ?? nil) == nil {
+                    detail.missing.append("rmssd_qualified")
+                }
+                details.append(detail)
+            }
         }
 
-        return emissions
+        return (emissions, details)
     }
 }
