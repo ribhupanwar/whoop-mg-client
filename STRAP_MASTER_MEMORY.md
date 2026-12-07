@@ -13,7 +13,7 @@ Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a
 
 ## Product intent
 
-Local-first WHOOP-compatible iOS application, with reliable BLE history, physiological metrics, automatic sleep/activity detection, and consistent WHOOP-like UI. Correct measured results and provenance take precedence over visual parity. The user expects automatic operation, not repeated manual workarounds.
+Local-first, independent WHOOP-band-compatible iOS application, with reliable BLE history, physiological metrics, automatic sleep/activity detection, and STRAP's own consistent interface. On 2026-12-07 the owner clarified that they do not want a copied app or dependence on the official app. They do want similarly reliable measurements and nearby comparable results. Measure and explain agreement on retained observations; do not force agreement with offsets, fitted synthetic weights, or borrowed labels presented as independent truth. Correct measured results and provenance take precedence over visual parity. The user expects automatic operation, not repeated manual workarounds.
 
 ## P0 current regression: SLEEP-UPGRADE-20261206
 
@@ -50,3 +50,13 @@ Local-first WHOOP-compatible iOS application, with reliable BLE history, physiol
 - Changes and regression tests:
 - Remaining blockers / next action:
 - Device acceptance status:
+
+## Reliability work in progress (2026-12-07 IST)
+
+- Base inspected: main `8d226f5c7a53ac6d262edb821a5755a4a39b8e09`. Isolated branch `fix/sleep-recording-reliability`; keep classification work in #515/#516 separate.
+- Confirmed software regressions: qualifying short first nocturnal fragment blocked before merging; floating-point rejection at exact near-complete duration limits; exact-night lookup after a calendar change; respiratory reason lost between calculation and active UI; incorrect duration/window explanation. Changes and bounds are recorded in `docs/handoff/SLEEP_RELIABILITY_FIXES_2026_12_07.md`.
+- Native Swift 6.0.3 Linux focused checks: 29 detector + 7 estimate + 15 vitals tests pass on the integrated source. These are documented source-level harnesses, not the complete app, hardware or PSG. Exact source hashes and before/after failures are in `tools/research/sleep_reliability/`.
+- Sleep algorithm version advances to 15 for the detector change. Existing manual corrections, history retention, cache fingerprinting, quality gates and guard files remain relevant; retained-database upgrade acceptance is still outstanding.
+- SpO2 remains an unvalidated candidate, not an implemented calibrated measurement. A general cause of every missing score or delayed device publication is not established without the affected records.
+- Owner clarifies the earlier capture route was direct PC Bluetooth plus a Python script. The app Bridge option was not used. The owner will provide full data after this active run; attachment is unavailable while the assistant is running. Do not repeatedly request a bridge URL or another capture during this phase. See `docs/handoff/DIRECT_BAND_CAPTURE_ACCEPTANCE.md`.
+- Keep this work draft pending exact-head CI and device/retained-night acceptance. No merge or release is represented by these local test results. Historical owner-reported WHOOP agreement above is preserved, not contradicted by absent local captures.

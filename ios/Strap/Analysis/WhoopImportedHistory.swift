@@ -36,6 +36,8 @@ struct WhoopImportedDay {
             sleepPerformancePct: protectedSleep ? local.sleepPerformancePct : local.sleepPerformancePct ?? performance,
             zoneSeconds: local.zoneSeconds, awakeLnRMSSD: local.awakeLnRMSSD, awakeRestingHR: local.awakeRestingHR,
             restingHRWindowSeconds: local.restingHRWindowSeconds, respiratoryWindows: local.respiratoryWindows,
+            // A chart-only imported rate must not inherit the local estimator's failure reason.
+            respiratoryReason: local.respiratoryRate == nil && respiratoryRate != nil ? nil : local.respiratoryReason,
             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
             skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.oxygenCandidatePct,
             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)

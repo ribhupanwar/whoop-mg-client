@@ -12,6 +12,7 @@ struct HealthReading {
     var nightlyTemperatureCandidate: Double? = nil
     // Research-only candidate; deliberately excluded from measured vital counts.
     var nightlyOxygenCandidate: Double? = nil
+    var unavailableReason: String? = nil
     var verifiedWithinRange: Bool { status == .withinRange }
     var statusText: String {
         switch status {
@@ -74,6 +75,7 @@ struct HealthReading {
     }
     var referenceText: String {
         if vital == .oxygen { return "Research estimate only — not a validated oxygen reading" }
+        if value == nil, let unavailableReason { return unavailableReason }
         guard let reference else { return "Personal baseline: \(baselineDays)/7 prior nights" }
         let format = vital == .temperature ? "%+.1f to %+.1f °C" :
             (vital == .respiration ? "%.1f–%.1f rpm" : (vital == .rhr ? "%.0f–%.0f bpm" : "%.0f–%.0f ms"))
@@ -100,17 +102,33 @@ enum HealthMonitor {
     static func make(days: [DayMetrics], session: SleepSession?,
                      analyzing: Bool = false,
                      calendar: Calendar = .current) -> HealthMonitorSnapshot {
-        let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
+        let recordedCalendar = session.map {
+            SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
+        } ?? calendar
+        let key = session.map {
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: recordedCalendar)
+        }
+        let fallbackKey = session.map {
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar)
+        }
         // A day's vitals belong to the exact sleep window they were calculated
         // from. Analysis in progress never widens this match: a same-date row
         // with different (or unknown) bounds can hold HRV, RHR, respiration,
         // temperature and oxygen from a superseded window.
-        let current = days.first { day in
-            guard day.dateKey == key, day.state == "sleep", let session,
+        func belongsToSession(_ day: DayMetrics) -> Bool {
+            guard day.state == "sleep", let session,
                   let start = day.sleepStartUnix, let end = day.sleepEndUnix else { return false }
             return start == session.startUnix && end == session.endUnix - 1
         }
-        let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
+        let matching = days.filter(belongsToSession)
+        // Prefer the recorded wake date; a legacy/full-analysis row may have
+        // been keyed in the supplied calendar. Exact physical bounds are still
+        // mandatory, so this fallback cannot select another night's values.
+        let current = matching.first { $0.dateKey == key }
+            ?? matching.first { $0.dateKey == fallbackKey }
+        let prior = days.filter {
+            $0.state == "sleep" && $0.dateKey < (key ?? "") && !belongsToSession($0)
+        }
         let readings = HealthVital.allCases.map { vital -> HealthReading in
             let value = current.flatMap { measurement($0, vital: vital) }
             let qualified = prior.filter { measurement($0, vital: vital) != nil }
@@ -146,7 +164,9 @@ enum HealthMonitor {
             let status: HealthReading.Status
             if let value { status = range.map { $0.contains(value) ? .withinRange : .outsideRange } ?? .calibrating }
             else { status = .unavailable }
-            return HealthReading(vital: vital, value: value, status: status, baselineDays: values.count, reference: range)
+            let reason = vital == .respiration && value == nil ? current?.respiratoryReason : nil
+            return HealthReading(vital: vital, value: value, status: status,
+                                 baselineDays: values.count, reference: range, unavailableReason: reason)
         }
         return HealthMonitorSnapshot(readings: readings,
                                      freshness: analyzing ? .recalculating : .current)

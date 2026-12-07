@@ -1556,6 +1556,7 @@ final class BandLink: NSObject, ObservableObject {
                 let respiration = Respiration.estimate(segment)
                 freshDays[index].respiratoryRate = respiration.breathsPerMinute
                 freshDays[index].respiratoryWindows = respiration.windows
+                freshDays[index].respiratoryReason = respiration.reason
                 let datedNights = Array(allDays.map { existing in
                     freshDays.first(where: { $0.dateKey == existing.dateKey }) ?? existing
                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
@@ -2306,6 +2307,7 @@ final class BandLink: NSObject, ObservableObject {
                     let respiration = Respiration.estimate(nightRows)
                     nightlyDay?.respiratoryRate = respiration.breathsPerMinute
                     nightlyDay?.respiratoryWindows = respiration.windows
+                    nightlyDay?.respiratoryReason = respiration.reason
                 }
                 // A stale row for this day must not supply another window's
                 // nightly HRV, consistency, or sleep duration.
@@ -2576,6 +2578,7 @@ final class BandLink: NSObject, ObservableObject {
                     awakeRestingHR: old.awakeRestingHR,
                     restingHRWindowSeconds: old.restingHRWindowSeconds,
                     respiratoryWindows: old.respiratoryWindows,
+                    respiratoryReason: old.respiratoryReason,
                     skinTemperatureC: old.skinTemperatureC,
                     skinTemperatureSeconds: old.skinTemperatureSeconds,
                     skinTemperatureSource: old.skinTemperatureSource,

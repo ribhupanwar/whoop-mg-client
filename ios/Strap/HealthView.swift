@@ -154,7 +154,7 @@ struct HealthView: View {
             .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if demo || reading.reference == nil || reading.status == .candidate {
+            if demo || reading.reference == nil || reading.status == .candidate || reading.unavailableReason != nil {
                 Text(demo ? "Design preview" : reading.referenceText)
                     .font(StrapTypography.body(10)).foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
