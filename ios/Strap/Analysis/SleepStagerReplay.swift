@@ -52,6 +52,7 @@ enum SleepStagerReplay {
             guard let first = variants.first(where: { $0.name == "v2_defaults_equal_v1" }) else { return false }
             return first.staging == v1.staging
         }
+        var allResults: [Result] { [v1] + variants }
     }
 
     static func summarize(_ staging: SleepStaging, period: SleepPeriod) -> Summary {
@@ -186,6 +187,38 @@ enum SleepStagerReplay {
         return out
     }
 
+    // MARK: - Multi-night ablation aggregation
+
+    /// Signed errors for one night, keyed by variant name then metric.
+    static func variantErrors(_ comparison: Comparison, reference: Reference)
+        -> [String: [String: Double]] {
+        var out: [String: [String: Double]] = [:]
+        for result in comparison.allResults {
+            out[result.name] = signedErrors(result.summary, reference: reference)
+        }
+        return out
+    }
+
+    /// Aggregate per-variant errors across independent nights. Only an
+    /// aggregate over several nights is evidence; one night is an anecdote.
+    static func ablationAggregateCSV(nights: [[String: [String: Double]]]) -> String {
+        var variants = Set<String>()
+        for night in nights { variants.formUnion(night.keys) }
+        var lines = ["variant,metric,nights,mean_abs_error_min,median_abs_error_min,signed_bias_min,worst_abs_error_min"]
+        for variant in variants.sorted() {
+            let aggregated = aggregate(nights.compactMap { $0[variant] })
+            for metric in aggregated.keys.sorted() {
+                guard let item = aggregated[metric] else { continue }
+                lines.append([
+                    field(variant), metric, String(item.nights), number(item.meanAbsoluteError),
+                    number(item.medianAbsoluteError), number(item.signedBias),
+                    number(item.worstAbsoluteError)
+                ].joined(separator: ","))
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
     // MARK: - CSV (deterministic; latency is opt-in)
 
     private static func number(_ value: Double?) -> String {
@@ -202,16 +235,17 @@ enum SleepStagerReplay {
     static let traceHeader = [
         "epoch_start_unix", "epoch_end_unix_exclusive", "timezone", "session_id", "algorithm_version",
         "variant", "hr_bpm", "hr_sd_5min", "hr_sd_11min", "flat_percentile", "move_fraction",
-        "dynamic_motion_fraction", "jerk_max", "resp_regularity", "rmssd_ms", "rr_pairs",
-        "rr_artifact_fraction", "local_hr_z", "robust_hr_z", "z_hr_var", "z_move", "clock",
-        "cycle_deep_prior", "cycle_rem_prior", "deep_gate_penalty", "deep_latency_penalty",
-        "rem_latency_penalty", "v2_deep_hr_term", "v2_deep_rmssd_term", "deep_score", "rem_score",
-        "light_score", "wake_score", "local_margin", "local_winner_before_guard",
-        "local_winner_after_guard", "sequence_winner", "final_stage", "override_reason",
-        "band_state3_epoch", "missing_features", "v1_final_stage", "v2_enabled"
+        "dynamic_motion_fraction", "jerk_max", "resp_regularity", "rmssd_ms", "sdnn_ms", "rr_pairs",
+        "nn_beats", "rr_artifact_fraction", "nn_coverage", "local_hr_z", "robust_hr_z", "z_hr_var",
+        "z_move", "clock", "cycle_deep_prior", "cycle_rem_prior", "deep_gate_penalty",
+        "deep_latency_penalty", "rem_latency_penalty", "v2_deep_hr_term", "v2_deep_rmssd_term",
+        "deep_score", "rem_score", "light_score", "wake_score", "local_margin",
+        "local_winner_before_guard", "local_winner_after_guard", "sequence_winner", "final_stage",
+        "override_reason", "band_state3_epoch", "missing_features", "v1_final_stage", "v2_enabled"
     ].joined(separator: ",")
 
-    /// Epoch decision trace. Scores are log-emissions, not probabilities. Health
+    /// Epoch decision trace. Scores are log-emissions, not probabilities. RR
+    /// statistics (rmssd, sdnn, nn_*) span the epoch +-90 s, not 30 s. Health
     /// data: keep local; the owner decides whether to share an export.
     static func traceCSV(trace: [SleepStager.StageDecisionEvidence], variant: String,
                          algorithmVersion: String, timezoneIdentifier: String, sessionID: String,
@@ -224,8 +258,9 @@ enum SleepStagerReplay {
                 field(sessionID), field(algorithmVersion), field(variant),
                 number(row.hr), number(row.hrVar), number(row.hrFlat11), number(row.flatPercentile),
                 number(row.moveFrac), number(row.dynamicMotionFraction), number(row.jerkMax),
-                number(row.respReg), number(row.rmssd), String(row.rrPairs),
-                number(row.rrArtifactFraction), number(row.localHRZ), number(row.robustHRZ),
+                number(row.respReg), number(row.rmssd), number(row.sdnn), String(row.rrPairs),
+                String(row.nnBeats), number(row.rrArtifactFraction), number(row.nnCoverage),
+                number(row.localHRZ), number(row.robustHRZ),
                 number(row.zVar), number(row.zMove), number(row.clock), number(row.cycleDeepPrior),
                 number(row.cycleRemPrior), number(row.deepGatePenalty), number(row.deepLatencyPenalty),
                 number(row.remLatencyPenalty), number(row.v2DeepHRTerm), number(row.v2DeepRMSSDTerm),
