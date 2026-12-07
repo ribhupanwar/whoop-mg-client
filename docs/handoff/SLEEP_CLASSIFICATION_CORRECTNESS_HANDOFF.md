@@ -113,9 +113,9 @@ Base remains `feat/sleep-staging-v2-shadow-validation`; main/#515 are untouched.
 | Native V1 vs reference `c9ebda6` | **21/21** exact staging outputs and all original trace fields | `native_{reference,current}.json.gz`, `v1_reference_equivalence.json` in the same directory |
 | Swift vs Python raw-input comparison | **17/21** exact segment outputs; 12 nonempty cases match all compared fields; four label mismatches retained | `tools/research/sleep_classification_audit/results/native_parity.json` |
 | New Python reference regressions | Before: 8 failures/1 pass; after: **9/9 pass** | Audit results directory |
-| Entire Python protocol suite | **861 tests**, OK; 2 skips, 7 expected failures | `sleep_classification_native/results/python_protocol_tests.txt` |
+| Local Python protocol suite | **861 tests**, OK; 2 skips, 7 expected failures; final CI count below | `sleep_classification_native/results/python_protocol_tests.txt` |
 | Actual standalone Swift replay wrapper | Before: compile failure; after: all **21 variants** execute, defaults equal V1 and all conserve duration | `sleep_classification_audit/results/replay_smoke*` |
-| PSG evaluator regression suite | **13 passed**, also included in the full Python run | `psg_validation/results/test_results.json` |
+| PSG evaluator regression suite | **13 passed** separately; final CI includes the added label-mapping test | `psg_validation/results/test_results.json` |
 | Algorithm regression guard | All **16** protected test files present; guard policy unchanged | Run against trusted `c9ebda6` policy |
 
 These are native Linux/CPU and reference-software results, not device or clinical
@@ -211,3 +211,25 @@ handoff update record the exact final-head runs after checkpoint 2 is pushed.
    The existing Windows bridge can supply data; no live connection is claimed.
 4. Validate selected physiological candidates on suitable held-out PSG subjects
    and real device signal semantics before proposing any production promotion.
+
+
+### Final protocol-count clarification and committed checkpoint
+
+Checkpoint 2 was committed and pushed as
+**`8f08429f4095c337a474ea0b3a14f1e212750fad`**. The local named branch now tracks
+that remote branch. The earlier local same-tree commit is preserved as
+`local/sleep-classification-checkpoint-7fc6ddee`; it was not reset or discarded.
+
+Actual logs for checkpoint-2 jobs `146721552149` (Ubuntu/Python 3.13) and
+`146721552046` (macOS/Python 3.11) each report **862 tests OK**, with two skips and
+seven expected failures. This differs from the retained local 861-test run by
+exactly one later-added regression:
+`test_source_defined_n4_and_unscored_labels_are_explicit`. Comparing all named
+tests confirms no local test is absent from CI. The 13 PSG tests also passed
+separately. The local 861-test log is retained as actually executed, not relabeled.
+
+At this annotation's assembly, checkpoint-2 protocol had five of six jobs green,
+the algorithm guard was green, iOS/watch were queued and visual captures running.
+This documentation-only clarification does not change tested executable files;
+consult draft PR #516 for the containing commit's live exact-head CI status.
+No installed-device or final Apple-target pass is asserted.
