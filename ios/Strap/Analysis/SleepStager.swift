@@ -1017,11 +1017,12 @@ enum SleepStager {
                                 deepToLightScale: Double = 1.0) -> [SleepStage] {
         guard !emissions.isEmpty else { return [] }
         var table = transition
-        if lightToDeepScale != 1.0, var row = table[.light] {
+        if lightToDeepScale != 1.0, lightToDeepScale.isFinite, var row = table[.light] {
             let base = row[.deep] ?? 0
-            let delta = base * (lightToDeepScale - 1)
-            row[.deep] = base + delta
-            row[.light] = (row[.light] ?? 0) - delta
+            let available = base + (row[.light] ?? 0)
+            let next = min(available, max(0, base * lightToDeepScale))
+            row[.deep] = next
+            row[.light] = available - next
             table[.light] = row
         }
         if deepToLightScale != 1.0, deepToLightScale.isFinite, var row = table[.deep] {
