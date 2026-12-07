@@ -239,6 +239,14 @@ enum HistoricalRecordSelection {
         let candidateHasMotion = candidate.dynamicAccelG != nil
         let currentHasMotion = current.dynamicAccelG != nil
         if candidateHasMotion != currentHasMotion { return candidateHasMotion }
+        // Preserve an eligible oxygen candidate only when the physiological
+        // priorities above are equivalent. Never trade valid HR/RR evidence
+        // for an unvalidated candidate or promote off-wrist/diagnostic codes.
+        let candidateHasOxygen = candidate.wearing && candidate.spo2CandidateKind == .pct
+            && candidate.spo2CandidatePct.map { (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains($0) } == true
+        let currentHasOxygen = current.wearing && current.spo2CandidateKind == .pct
+            && current.spo2CandidatePct.map { (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains($0) } == true
+        if candidateHasOxygen != currentHasOxygen { return candidateHasOxygen }
         if candidate.header.recordIndex != current.header.recordIndex {
             return candidate.header.recordIndex < current.header.recordIndex
         }

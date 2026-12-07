@@ -156,6 +156,9 @@ enum VitalAccuracyV3 {
         let alignedOpticalWindows: [FusionWindow]
         let agreeingOpticalWindows: Int
         let fusedCandidateRPM: Double?
+        let phase5Respiration: RespirationV4Evidence.Result?
+        let phase5OxygenQuality: OxygenHighSignalEvidence?
+        let phase5OpticalPolicy = "V26 fusion remains separate; no automatic blend into V4"
     }
 
     static func consensus(_ rates: [Double], attempts: Int, minimum: Int,
@@ -220,6 +223,8 @@ enum VitalAccuracyV3 {
             opticalObservedSeconds: optical.observedSeconds.filter { start <= Int($0) && Int($0) < end }.count,
             opticalUsableSeconds: optical.usableSeconds.filter { start <= Int($0) && Int($0) < end }.count,
             opticalCoverageTruncated: optical.coverageTruncated,
-            alignedOpticalWindows: aligned, agreeingOpticalWindows: fusion.0, fusedCandidateRPM: fusion.1)
+            alignedOpticalWindows: aligned, agreeingOpticalWindows: fusion.0, fusedCandidateRPM: fusion.1,
+            phase5Respiration: validNight && session.isComplete ? RespirationV4Evidence.evaluate(sleepRows, start: start, end: end, stages: session.staging.segments) : nil,
+            phase5OxygenQuality: validNight && session.isComplete ? OxygenHighSignalEvidence.calculate(sleepRows) : nil)
     }
 }

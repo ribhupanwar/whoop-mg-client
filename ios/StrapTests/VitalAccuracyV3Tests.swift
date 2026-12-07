@@ -96,3 +96,56 @@ extension VitalAccuracyV3Tests {
         }
     }
 }
+
+
+extension VitalAccuracyV3Tests {
+    func testPhase5SlowHRRetainsObservedEmptySeconds() throws {
+        // Synthetic 50-bpm train with a respiratory modulation at 15 rpm.
+        // Empty rows describe still, observed seconds, not missing packets.
+        var beats: [Int: [Int]] = [:]
+        var t = 0.0
+        while t < 720 {
+            let rr = Int(1200 + 65 * sin(2 * Double.pi * 0.25 * t))
+            t += Double(rr) / 1000
+            if t < 720 { beats[Int(t), default: []].append(rr) }
+        }
+        let full = (0..<720).map { i in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 128,
+                recordIndex: UInt32(start + i), unix: UInt32(start + i), subsecQ15: 0),
+                heartRate: 50, rrIntervalsMS: beats[i] ?? [], dynamicAccelG: 0.01, sleepState: 2)
+        }
+        XCTAssertTrue(full.contains { $0.rrIntervalsMS.isEmpty })
+        let result = RespirationV4Evidence.evaluate(full, start: start, end: start + 720)
+        XCTAssertEqual(try XCTUnwrap(result.candidateRPM), 15, accuracy: 1.0)
+        XCTAssertEqual(result.attemptedWindows, 6)
+        XCTAssertEqual(RespirationV4Evidence.evaluate(full + full, start: start, end: start + 720), result)
+        XCTAssertNil(RespirationV4Evidence.evaluate(full.filter { $0.unix % 120 != 30 },
+            start: start, end: start + 720).candidateRPM)
+    }
+
+    func testPhase5OxygenQualityRejectsMissingMotionAndReplay() {
+        func sample(_ i: Int, _ pct: Int, _ motion: Double?, _ psnr: Int?) -> V18Sample {
+            V18Sample(header: BandRecordHeader(version: 18, flags: 128,
+                recordIndex: UInt32(start + i), unix: UInt32(start + i), subsecQ15: 0),
+                heartRate: 60, dynamicAccelG: motion, spo2CandidateRaw: pct,
+                spo2CandidatePct: pct, spo2CandidateKind: .pct, psnrA: psnr)
+        }
+        let valid = (0..<5).map { sample($0, 94, 0.01, 40) }
+        let mixed = valid + valid + [sample(6, 99, nil, 40), sample(7, 99, 0.01, nil),
+            sample(8, 99, 0.05, 40)]
+        let result = OxygenHighSignalEvidence.calculate(mixed)
+        XCTAssertEqual(result.acceptedSeconds, 5)
+        XCTAssertEqual(result.candidateMean, 94)
+        XCTAssertNil(OxygenHighSignalEvidence.calculate(mixed + [sample(0, 99, 0.01, 40)]).candidateMean)
+    }
+}
+
+extension VitalAccuracyV3Tests {
+    func testPhase5CycleCorroborationAndWrongFrequency() throws {
+        let signal = (0..<480).map { 60 * sin(2 * Double.pi * 0.25 * Double($0) / 4) }
+        let value = try XCTUnwrap(RespirationV4Evidence.cycleEvidence(signal, spectralRPM: 15))
+        XCTAssertLessThan(value, 10)
+        XCTAssertNil(RespirationV4Evidence.cycleEvidence(signal, spectralRPM: 24))
+        XCTAssertNil(RespirationV4Evidence.cycleEvidence(Array(repeating: 1000, count: 480), spectralRPM: 15))
+    }
+}

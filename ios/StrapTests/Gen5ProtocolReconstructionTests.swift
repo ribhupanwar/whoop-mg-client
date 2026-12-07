@@ -144,13 +144,16 @@ final class Gen5ProtocolReconstructionTests: XCTestCase {
 
 extension Gen5ProtocolReconstructionTests {
     func testPhase4NativeStepsOfflineVector() throws {
-        let bytes: [UInt8] = [49,1,1,4,0,0,0,120,231,104,0,64,225,16,1,0,0,0,0,0,0,0,0,0]
+        let bytes: [UInt8] = [41,1,1,4,0,0,0,120,231,104,0,64,225,16,1,0,0,0,0,0,0,0,0,0]
         let packet = try XCTUnwrap(RealtimeStepsResearchPacket.decodeOffline(bytes))
         XCTAssertEqual(packet.sequence, 1025)
         XCTAssertEqual(packet.timestamp, 1760000000.5)
         XCTAssertEqual(packet.stepCount, 4321)
         XCTAssertTrue(packet.onBodyCandidate)
         var invalid = bytes
+        invalid[0] = 0x31
+        XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid), "History metadata is not steps")
+        invalid = bytes
         invalid[23] = 1
         XCTAssertNil(RealtimeStepsResearchPacket.decodeOffline(invalid))
         invalid = bytes; invalid[11] = 128
@@ -184,5 +187,109 @@ extension Gen5ProtocolReconstructionTests {
         XCTAssertEqual(Gen5HelloInfo.decode(body: body)?.sigprocVersion, "3.4.5")
         body[0] = 2
         XCTAssertNil(Gen5HelloInfo.decode(body: body))
+    }
+}
+
+
+final class ConnectionTelemetryGuardianTests: XCTestCase {
+    func testBatteryPrefersFreshVendorThenExpiresToGATT() {
+        let now = Date(timeIntervalSince1970: 10000)
+        var evidence = BandBatteryEvidence()
+        evidence.record(39.2, source: .hello, at: now)
+        evidence.record(81, source: .standardGATT, at: now.addingTimeInterval(60))
+        XCTAssertNil(evidence.best(at: now.addingTimeInterval(60), authenticated: false))
+        XCTAssertEqual(evidence.best(at: now.addingTimeInterval(60), authenticated: true)?.percent, 39)
+        XCTAssertTrue(evidence.disagreement(at: now.addingTimeInterval(60), authenticated: true))
+        XCTAssertEqual(evidence.best(at: now.addingTimeInterval(901), authenticated: true)?.source, .standardGATT)
+        XCTAssertNil(evidence.best(at: now.addingTimeInterval(961), authenticated: true))
+    }
+
+    func testBatteryRejectsInvalidOutOfOrderAndFutureReadings() {
+        let now = Date(timeIntervalSince1970: 10000)
+        var evidence = BandBatteryEvidence()
+        evidence.record(47, source: .statusPacket, at: now)
+        evidence.record(12, source: .statusPacket, at: now.addingTimeInterval(-1))
+        evidence.record(101, source: .statusPacket, at: now)
+        evidence.record(.nan, source: .statusPacket, at: now)
+        XCTAssertEqual(evidence.best(at: now, authenticated: true)?.percent, 47)
+        XCTAssertNil(evidence.best(at: now.addingTimeInterval(-1), authenticated: true))
+        XCTAssertNil(BandBatteryEvidence().best(at: now, authenticated: true))
+    }
+
+    func testHelloNonSuccessIsCorrelatedAndCannotConfirm() {
+        var exchange = BandHelloExchange(sequence: 7)
+        exchange.writeCompleted = true
+        exchange.receive([0x24, 1, 0x91, 8, 2])
+        exchange.receive([0x24, 1, 0x03, 7, 2])
+        XCTAssertNil(exchange.lastNonSuccessResult)
+        exchange.receive([0x24, 1, 0x91, 7, 2])
+        XCTAssertEqual(exchange.lastNonSuccessResult, 2)
+        XCTAssertFalse(exchange.isConfirmed)
+        exchange.receive([0x24, 1, 0x91, 7, 1])
+        XCTAssertTrue(exchange.isConfirmed)
+    }
+}
+
+
+final class HyperSyncBoundedDrainTests: XCTestCase {
+    func testAbsoluteOffsetsAndCapacityAcrossEvictions() {
+        var buffer = HistoryDrainBuffer<Int>(capacity: 3)
+        XCTAssertTrue(buffer.append(1))
+        XCTAssertTrue(buffer.append(2))
+        XCTAssertTrue(buffer.append(3))
+        XCTAssertFalse(buffer.append(4))
+        XCTAssertFalse(buffer.evictDurablePrefix(through: 4))
+        XCTAssertEqual(buffer.suffix(from: 0), [1, 2, 3])
+        XCTAssertTrue(buffer.evictDurablePrefix(through: 2))
+        XCTAssertEqual(buffer.count, 3)
+        XCTAssertEqual(buffer.retainedCount, 1)
+        XCTAssertTrue(buffer.append(4))
+        XCTAssertEqual(buffer.suffix(from: 2), [3, 4])
+        XCTAssertEqual(buffer.suffix(from: 3), [4])
+        XCTAssertFalse(buffer.evictDurablePrefix(through: 1))
+        XCTAssertTrue(buffer.evictDurablePrefix(through: 4))
+        XCTAssertEqual(buffer.count, 4)
+        XCTAssertEqual(buffer.retainedCount, 0)
+    }
+
+    func testTenMillionSyntheticRecordsBoundedAcrossDurableBatches() {
+        var buffer = HistoryDrainBuffer<Int>(capacity: 1024)
+        let total = 10_000_000
+        var peak = 0
+        for index in 0..<total {
+            guard buffer.append(index) else { XCTFail("unexpected overflow"); return }
+            peak = max(peak, buffer.retainedCount)
+            if buffer.retainedCount == 1024 {
+                let batch = buffer.suffix(from: buffer.base)
+                guard batch.first == index - 1023, batch.last == index else {
+                    XCTFail("offset regression"); return
+                }
+                // This simulates a successful durable commit; no hardware ACK.
+                guard buffer.evictDurablePrefix(through: buffer.count) else {
+                    XCTFail("eviction failed"); return
+                }
+            }
+        }
+        XCTAssertEqual(buffer.count, total)
+        XCTAssertLessThanOrEqual(peak, 1024)
+        XCTAssertEqual(buffer.suffix(from: buffer.base).last, total - 1)
+    }
+}
+
+extension Gen5ProtocolReconstructionTests {
+    func testIncrementalHistoryCoverageRetainsDuplicateAndBackwardsEvidence() throws {
+        let sample = try XCTUnwrap(V18Decoder.decode(realV18Inner()))
+        var changed = realV18Inner()
+        // Advance the little-endian unix timestamp by two seconds.
+        changed[7] = changed[7] &+ 2
+        let later = try XCTUnwrap(V18Decoder.decode(changed))
+        var accumulator = HistoryCoverage.Accumulator()
+        for row in [sample, later, sample] { accumulator.ingest(row) }
+        let coverage = accumulator.snapshot
+        XCTAssertEqual(coverage, HistoryCoverage([sample, later, sample]))
+        XCTAssertEqual(coverage.observedSeconds, 2)
+        XCTAssertEqual(coverage.missingSeconds, 1)
+        XCTAssertEqual(coverage.repeatedSecondRecords, 1)
+        XCTAssertEqual(coverage.backwardsTransitions, 1)
     }
 }

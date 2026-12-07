@@ -162,10 +162,10 @@ extension BandLink {
     func batteryPresentation(at now: Date) -> BandBatteryPresentation {
         let percent = preferredBandID != nil || isConnected ? batteryPercent : nil
         return BandBatteryPresentation(percent: percent, currentLinkObservedAt: batteryObservedAt,
-                               cachedObservedAt: cachedBatteryObservedAt, connected: isConnected, now: now)
+                               cachedObservedAt: nil, connected: isConnected, now: now)
     }
 
     var chargingPresentation: Bool? {
-        isConnected && hasObservedChargingState ? isCharging : nil
+        isConnected ? observedChargingState : nil
     }
 }

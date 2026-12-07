@@ -88,6 +88,7 @@ enum BandHardwareEvent: UInt8 {
     case batteryPackInfo = 0x6D            // 109: Puffin battery pack info event
     case temperatureLevel = 0x6F           // 111: Skin temperature level update (Gen5; not 17)
     case genericFirmwareEvent = 0x7B       // 123: Generic firmware event (u16 sub-id at body[1])
+    case genericFirmwareEvent0x7C = 0x7C // 124: Generic firmware event 0x7C (opaque; do not assign semantic meaning)
 }
 
 enum BandPacket {

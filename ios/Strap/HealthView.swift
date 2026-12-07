@@ -15,6 +15,13 @@ struct HealthView: View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
                 hrPanel
+                if !demo && monitor.freshness == .recalculating {
+                    Label("Updating health metrics…", systemImage: "arrow.triangle.2.circlepath")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                        .padding(.bottom, 10)
+                        .accessibilityIdentifier("health.metrics.updating")
+                }
                 fiveMetricGrid
                 if !demo {
                     NavigationLink {

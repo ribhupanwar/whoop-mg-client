@@ -29,9 +29,15 @@ enum SleepStageDisplay {
         var allocation = fractions.map { Int(floor($0)) }
         var difference = target - allocation.reduce(0, +)
         // Assign each residual minute to the largest fractional 30-second
-        // epoch. This keeps the displayed stage total equal to displayed
-        // time in bed without changing measured/raw durations.
+        // epoch. Sub-half-minute (< 30 s) unknown tails do not outrank
+        // measured sleep stages so a small clipped boundary cannot inflate
+        // into a spurious 1-minute "UNCLASSIFIED" row. Genuine >= 30 s gaps
+        // retain normal remainder ranking and remain visible.
+        let suppressSubHalfUnknown = unknown > 0 && unknown < 0.5
         let ranked = fractions.indices.sorted {
+            if suppressSubHalfUnknown, ($0 == 4) != ($1 == 4) {
+                return $1 == 4
+            }
             let left = fractions[$0] - floor(fractions[$0])
             let right = fractions[$1] - floor(fractions[$1])
             return left == right ? $0 < $1 : left > right

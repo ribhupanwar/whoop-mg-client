@@ -37,6 +37,8 @@ final class AppStore: ObservableObject {
     private let settingsKey = "strap.settings.v1"
     private var bandCancellable: AnyCancellable?
     private var summaryCancellable: AnyCancellable?
+    private var sleepScoringCancellable: AnyCancellable?
+    private var calendarZoneCancellable: AnyCancellable?
     private var healthCancellable: AnyCancellable?
     private var monitorCancellable: AnyCancellable?
     private var healthWidgetCancellable: AnyCancellable?
@@ -106,14 +108,31 @@ final class AppStore: ObservableObject {
             self?.syncDetectedActivities(fresh)
             self?.syncSleepLifecycle(fresh)
         }
+        sleepScoringCancellable = Publishers.CombineLatest(band.$lastSleepAnalysis, band.$estimatedSleepPerformance)
+            .dropFirst()
+            .sink { [weak self] _, _ in
+                guard let self else { return }
+                self.syncSleepLifecycle(self.band.summary)
+            }
+        calendarZoneCancellable = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+            .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.band.refreshRecordedTodaySteps()
+                self.syncSleepLifecycle(self.band.summary)
+                self.refreshHealthWidget()
+            }
         healthCancellable = health.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        monitorCancellable = Publishers.CombineLatest3(band.$days, band.$summary, band.$isAnalyzingHistory)
-            .filter { _, _, analyzing in !analyzing }
-            .map { days, summary, _ in
-                HealthMonitor.make(days: days, session: summary?.latestSleepSession)
-            }
+        // Both analysis and IPA upgrade reconciliation drive monitor freshness.
+        monitorCancellable = AppStore.healthMonitorPublisher(
+            days: band.$days.eraseToAnyPublisher(),
+            summary: band.$summary.eraseToAnyPublisher(),
+            analyzing: band.$isAnalyzingHistory.eraseToAnyPublisher(),
+            reconciling: band.$isReconcilingSleepUpgrade.eraseToAnyPublisher(),
+            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher())
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
                 DispatchQueue.main.async {
@@ -308,6 +327,16 @@ final class AppStore: ObservableObject {
         }
     }
 
+    var sleepObservationStage: SleepReliabilityV5.ObservationStage {
+        SleepReliabilityV5.observationStage(
+            phase: sleepLifecycle.phase,
+            session: band.latestSleepSession,
+            wakePending: band.summary?.latestSleepWakePending == true,
+            onsetPending: band.summary?.latestSleepOnsetPending == true,
+            isAnalyzing: band.isAnalyzingHistory
+        )
+    }
+
     /// Issue #160: Keep the published sleep lifecycle synchronized with confirmed
     /// sensor sessions without prematurely finalizing or reopening past nights.
     private func syncSleepLifecycle(_ fresh: CaptureSummary?) {
@@ -318,14 +347,19 @@ final class AppStore: ObservableObject {
         let isOngoing = !fresh.latestSleepOnsetPending && boundariesPending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.band.latestSleepSession?.lifecycleID == sessionID else { return }
+            guard let self, self.band.latestSleepSession?.lifecycleID == sessionID,
+                  self.band.summary?.latestSleepWakePending == fresh.latestSleepWakePending,
+                  self.band.summary?.latestSleepOnsetPending == fresh.latestSleepOnsetPending else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
                 session.sourcePeriod, id: sessionID, isEdited: session.isEdited, isOngoing: boundariesPending
             )
             self.sleepLifecycle.completeWhenSuperseded(by: session.startUnix)
-            if boundariesPending, !fresh.latestSleepOnsetPending {
+            if fresh.latestSleepWakePending {
+                self.sleepLifecycle.reopenIfWakePending(sessionID: sessionID, startUnix: session.startUnix, isOngoing: isOngoing)
+            }
+            if fresh.latestSleepWakePending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
                 if isOngoing {
                     // Ongoing sleep stays in .detected (CONFIRMED_SLEEP); do not
@@ -343,6 +377,8 @@ final class AppStore: ObservableObject {
                 guard !isOngoing else { return }
                 self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
                 self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
+            } else if !boundariesPending, session.isEdited, self.sleepLifecycle.phase == .processing {
+                self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
             }
             if self.sleepLifecycle != previous {
                 BLEDiagnosticLog.shared.log(
@@ -357,32 +393,45 @@ final class AppStore: ObservableObject {
 
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
     func endSleepNow(expectedSessionID: String?) {
-        guard let summary = band.summary, let session = summary.latestSleepSession,
-              !session.isEdited, session.lifecycleID == expectedSessionID else { return }
-
-        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: expectedSessionID) {
-            sleepLifecyclePersistence.save(sleepLifecycle)
-        } else {
-            // Wake can be confirmed independently while onset evidence is still pending
-            // or when the current session has already entered processing.
-            guard summary.latestSleepWakePending,
-                  summary.latestSleepOnsetPending ||
-                    (sleepLifecycle.phase == .processing && sleepLifecycle.sessionID == session.lifecycleID)
-            else { return }
+        let session = band.summary?.latestSleepSession
+        let verdict = SleepReliabilityV5.validateManualEnd(expectedSessionID: expectedSessionID, latestSession: session)
+        guard case .accepted = verdict, let session else {
+            let feedback = verdict.userFeedback ?? "End Sleep unavailable right now."
+            band.noteSleepActionFeedback(feedback)
+            BLEDiagnosticLog.shared.log("sleepEnd rejected: \(verdict)")
+            return
         }
-        band.confirmManualSleepEnd(sessionID: session.lifecycleID)
+
+        // The band owns manual wake validation and persistence. Do not advance
+        // the local lifecycle if it rejects the displayed session.
+        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return }
+        if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
+            _ = sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: session.lifecycleID)
+            sleepLifecycle.end(sessionID: session.lifecycleID, at: session.endUnix)
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        } else if sleepLifecycle.phase == .idle || sleepLifecycle.phase == .completed {
+            // Confirm + transition into processing immediately even when onset
+            // evidence is still settling or a prior night completed earlier.
+            sleepLifecycle.beginManualEnd(sessionID: session.lifecycleID, startUnix: session.startUnix, at: session.endUnix)
+            sleepLifecyclePersistence.save(sleepLifecycle)
+        }
+        // An explicit confirmation belongs to the currently displayed session,
+        // even if the asynchronous lifecycle has not reached .detected yet.
+        // Repeated taps are safe and never change measured sleep bounds.
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
     }
 
     /// Manually trigger immediate final processing for a detected sleep window.
     func processSleepNow() {
-        guard let session = band.latestSleepSession else { return }
-        let sessionID = session.lifecycleID
-        sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
-        let hasQuestions = !journalEntries.isEmpty
-        sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: hasQuestions)
-        sleepLifecyclePersistence.save(sleepLifecycle)
-        band.notifySleepCorrectionChanged()
+        guard let session = band.latestSleepSession else {
+            band.noteSleepActionFeedback("No active sleep session to process yet.")
+            return
+        }
+        // Use the validated End Sleep path. An unrelated non-nil cached report
+        // must not immediately finish this night's processing.
+        endSleepNow(expectedSessionID: session.lifecycleID)
     }
 
     /// Acknowledge the morning journal prompt to complete the sleep lifecycle.
@@ -622,13 +671,14 @@ final class AppStore: ObservableObject {
     /// Band-detected sessions for a local day. Merges the persisted log with
     /// the latest capture so a session appears the moment a drain lands.
     func detectedActivities(on dateKey: String) -> [ActivitySession] {
-        var seen = Set<Int>()
         let merged = (band.summary?.activities ?? []) + detectedBandActivities
-        return merged
+        let filtered = merged
             .filter { !activities.isDetectedDeleted($0) }
             .filter { JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval($0.startUnix))) == dateKey }
-            .filter { seen.insert($0.startUnix).inserted }
-            .sorted { $0.startUnix < $1.startUnix }
+        // Only genuine duplicates collapse (same identity, or same kind with
+        // substantial overlap). Consecutive and differently typed activities
+        // are preserved; see ActivityDeduplication.
+        return ActivityDeduplication.deduplicate(filtered)
     }
 
     // MARK: - Measured values shared by the health screens
@@ -879,6 +929,33 @@ struct SleepLifecycleSnapshot: Codable, Equatable {
               phase == .detected || phase == .provisionalWake else { return false }
         end(sessionID: id, at: session.endUnix)
         return phase == .processing
+    }
+
+    /// Recovers from a stranded `.processing` phase when wake is still pending
+    /// (for example after relaunch or a resumed bathroom awakening past an
+    /// earlier premature manual End Sleep).
+    mutating func reopenIfWakePending(sessionID: String, startUnix: Int, isOngoing: Bool) {
+        guard phase == .processing, !sessionID.isEmpty, startUnix > 0 else { return }
+        if self.sessionID != sessionID {
+            guard let ended = endedAtUnix,
+                  let newEnd = sessionID.split(separator: "-").last.flatMap({ Int($0) }),
+                  newEnd > ended else { return }
+        }
+        self.sessionID = sessionID
+        confirmedStartUnix = startUnix
+        endedAtUnix = nil
+        phase = isOngoing ? .detected : .provisionalWake
+    }
+
+    /// Explicit manual-end entry when the UI card is still in `.idle` or `.completed`
+    /// while a new morning session is awaiting wake confirmation.
+    mutating func beginManualEnd(sessionID: String, startUnix: Int, at unix: Int) {
+        guard !sessionID.isEmpty, startUnix > 0, unix > startUnix else { return }
+        self.sessionID = sessionID
+        confirmedStartUnix = startUnix
+        endedAtUnix = unix
+        journalPresented = false
+        phase = .processing
     }
 
     /// Both automatic and manual End Sleep use this idempotent transition.

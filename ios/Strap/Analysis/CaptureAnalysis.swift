@@ -80,7 +80,7 @@ struct CaptureSummary: Codable, Equatable {
         guard let session = latestSleepSession, !session.isEdited else { return }
         if session.bandSleepConfirmed == true
             || SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: samples)
-            || (priorOnset == session.lifecycleID && (firstUnix ?? 0) > session.startUnix) {
+            || (session.matchesPreviouslyObservedOnset(priorOnset) && (firstUnix ?? 0) > session.startUnix) {
             confirmedOnsetSessionID = session.lifecycleID
         }
         if let firstUnix, firstUnix > session.endUnix, priorWake == session.lifecycleID {
@@ -93,9 +93,9 @@ struct CaptureSummary: Codable, Equatable {
 
     private static func latestPrimaryOvernight(_ sessions: [SleepSession]) -> SleepSession? {
         let overnight = sessions.filter { $0.classification == .overnight && $0.endUnix > $0.startUnix }
-        guard let lastEnd = overnight.map(\.endUnix).max() else { return nil }
-        let calendar = Calendar.current
-        let lastWake = Date(timeIntervalSince1970: Double(lastEnd - 1))
+        guard let lastSession = overnight.max(by: { $0.endUnix < $1.endUnix }) else { return nil }
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: lastSession)
+        let lastWake = Date(timeIntervalSince1970: Double(lastSession.endUnix - 1))
         let sameDay = sessions.filter {
             $0.endUnix > $0.startUnix &&
             calendar.isDate(Date(timeIntervalSince1970: Double($0.endUnix - 1)), inSameDayAs: lastWake)
@@ -147,7 +147,8 @@ struct CaptureSummary: Codable, Equatable {
         analysisCache: HistoryAnalysisCache? = nil,
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
         sleepTraceSink: SleepDetect.TraceSink? = nil,
-        reuseStressCalibration: Bool = false
+        reuseStressCalibration: Bool = false,
+        previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current
     ) -> CaptureSummary {
         let ordered = samples.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else { return .empty }
@@ -174,9 +175,10 @@ struct CaptureSummary: Codable, Equatable {
         let resting = Hrv.restingHeartRate(ordered)
         let restingWindow = Hrv.restingHRV(ordered)
 
-        let periods = SleepDetect.detect(ordered, traceSink: sleepTraceSink)
+        let periods = SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
-                                            cache: analysisCache, progress: sleepProgress)
+                                            cache: analysisCache, progress: sleepProgress,
+                                            previous: previousSleepSessions, calendar: sleepCalendar)
         // Sleep duration, nightly biometrics and awake load must share the
         // canonical edited bounds. The measurements remain sensor-derived.
         let canonicalPeriods = sessions.map {
@@ -536,8 +538,29 @@ enum DailyAnalysis {
 
     /// A corrected night owns its biometric inputs, including unavailable ones.
     /// Keep unrelated recorded totals when a partial sync cannot replace them.
+    ///
+    /// Every session-bound metric (RHR, HRV, respiratory rate and windows,
+    /// Sleep Performance, skin temperature and its provenance, oxygen candidate)
+    /// comes from exactly one sleep window. Each group is taken from `fresh`
+    /// or from `previous` as a unit, never field by field, so values calculated
+    /// from different windows cannot be combined. A legacy gap in `previous`
+    /// is filled from `fresh` only when both rows carry the same known sleep
+    /// bounds, and only for a group that is entirely absent in `previous`.
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool) -> DayMetrics {
-        return DayMetrics(
+        let sameSession: Bool = {
+            guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
+            return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
+        }()
+        let legacyFillAllowed = !replacesSleep && sameSession
+        let useFreshRespiratory = replacesSleep || (legacyFillAllowed
+            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil)
+        let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
+            && previous.sleepPerformancePct == nil)
+        let useFreshTemperature = replacesSleep || (legacyFillAllowed
+            && previous.skinTemperatureC == nil && previous.skinTemperatureSeconds == nil
+            && previous.skinTemperatureSource == nil)
+        let useFreshOxygen = replacesSleep || (legacyFillAllowed && previous.oxygenCandidatePct == nil)
+        var merged = DayMetrics(
                 dateKey: fresh.dateKey,
                 state: replacesSleep || fresh.state == "sleep" ? fresh.state : previous.state,
                 restingHR: replacesSleep ? fresh.restingHR : previous.restingHR,
@@ -558,20 +581,22 @@ enum DailyAnalysis {
                 steps: fresh.steps == nil && previous.steps == nil ? nil :
                     max(fresh.steps ?? 0, previous.steps ?? 0),
                 sleepDurationReliable: replacesSleep ? fresh.sleepDurationReliable : previous.sleepDurationReliable,
-                respiratoryRate: replacesSleep ? fresh.respiratoryRate : previous.respiratoryRate,
-                sleepPerformancePct: replacesSleep ? fresh.sleepPerformancePct : previous.sleepPerformancePct,
+                respiratoryRate: useFreshRespiratory ? fresh.respiratoryRate : previous.respiratoryRate,
+                sleepPerformancePct: useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct,
                 zoneSeconds: fresh.zoneSeconds ?? previous.zoneSeconds,
                 awakeLnRMSSD: fresh.awakeLnRMSSD ?? previous.awakeLnRMSSD,
                 awakeRestingHR: fresh.awakeRestingHR ?? previous.awakeRestingHR,
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
-                respiratoryWindows: replacesSleep ? fresh.respiratoryWindows : previous.respiratoryWindows,
-                skinTemperatureC: replacesSleep ? fresh.skinTemperatureC : previous.skinTemperatureC,
-                skinTemperatureSeconds: replacesSleep ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
-                skinTemperatureSource: replacesSleep ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
-                oxygenCandidatePct: replacesSleep ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
+                respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
+                skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
+                skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
+                skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
+                oxygenCandidatePct: useFreshOxygen ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
                 zoneCoverageStartUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageStartUnix : fresh.zoneCoverageStartUnix,
                 zoneCoverageEndUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageEndUnix : fresh.zoneCoverageEndUnix
             )
+        merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
+        return merged
     }
 
     /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
@@ -609,11 +634,20 @@ enum DailyAnalysis {
     static func replacesSleep(
         previous: DayMetrics, fresh: DayMetrics, coverageStart: Int?, coverageEnd: Int?,
         isEdited: Bool = false,
-        previousIsEdited: Bool = false
+        previousIsEdited: Bool = false,
+        upgradeReconcile: Bool = false
     ) -> Bool {
         guard fresh.sleepDurationReliable != nil else { return false }
         if isEdited && fresh.sleepStartUnix != nil { return true }
         if previousIsEdited && !isEdited { return false }
+        if upgradeReconcile,
+           let freshStart = fresh.sleepStartUnix,
+           let freshEnd = fresh.sleepEndUnix,
+           let first = coverageStart,
+           let last = coverageEnd,
+           first <= freshStart && freshEnd <= last {
+            return true
+        }
         guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else {
             return fresh.sleepStartUnix != nil
         }

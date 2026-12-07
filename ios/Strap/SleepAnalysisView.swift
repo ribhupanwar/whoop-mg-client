@@ -31,7 +31,9 @@ struct SleepAnalysisView: View {
         demo || sleepPending ? nil : store.band.lastSleepAnalysis
     }
 
-    private var sleepPending: Bool { !demo && store.band.summary?.latestSleepPublicationPending == true }
+    private var sleepPending: Bool {
+        !demo && (store.band.isReconcilingSleepUpgrade || store.band.summary?.latestSleepPublicationPending == true)
+    }
 
     private var session: SleepSession? { demo ? nil : store.band.latestSleepSession }
 
@@ -162,6 +164,16 @@ struct SleepAnalysisView: View {
         } message: {
             Text("Set the sleep end to the selected time? Only confirm if you have finished sleeping. This creates a manual correction; later band history will not extend it automatically. You can remove it using Automatic Detection.")
         }
+        .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
+            Button("Cancel", role: .cancel) { endSleepNowSessionID = nil }
+            Button("End Sleep") {
+                let requestedID = endSleepNowSessionID
+                endSleepNowSessionID = nil
+                store.endSleepNow(expectedSessionID: requestedID)
+            }
+        } message: {
+            Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
+        }
         .navigationTitle("Sleep")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -261,12 +273,6 @@ struct SleepAnalysisView: View {
                 .buttonStyle(.bordered)
                 .tint(Color.appSleep)
                 .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
-                .alert("End Sleep?", isPresented: $confirmEndSleepNow) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("End Sleep") { store.endSleepNow(expectedSessionID: endSleepNowSessionID) }
-                } message: {
-                    Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
-                }
                 .padding(.top, 12)
             }
         }
@@ -305,7 +311,12 @@ struct SleepAnalysisView: View {
 
     private var performanceCaption: String {
         if demo { return "Sample night" }
-        if sleepPending { return "Waiting for band history to confirm sleep." }
+        if store.band.isReconcilingSleepUpgrade { return "Updating the saved night…" }
+        if sleepPending {
+            return store.band.summary?.latestSleepWakePending == false
+                ? "Wake confirmed. Verifying sleep onset."
+                : "Waiting for band history to confirm sleep."
+        }
         if store.band.isAnalyzingHistory { return "Updating the saved night…" }
         if let analysis {
             return "\(CoachFormat.duration(analysis.needHours)) baseline sleep need"
@@ -396,14 +407,13 @@ struct SleepAnalysisView: View {
 
     // MARK: Last night
 
-    private var lastNightDurationText: String { sleepPending ? "—" : (session?.displayAsleepDuration ?? "—") }
+    private var lastNightDurationText: String { session?.displayAsleepDuration ?? "—" }
     private var asleepHours: Double? { session?.asleepHours }
     private var awakeHours: Double? { session?.awakeHours }
     private var reconciledHoursVsNeededPct: Double? { analysis?.hoursVsNeededPct }
     private var reconciledEfficiencyPct: Double? { session?.efficiencyPct }
 
     private var editablePeriod: SleepPeriod? {
-        guard !store.band.isAnalyzingHistory else { return nil }
         // A corrected session may replace several detector fragments; edit its source, not the last fragment.
         if let session {
             return periods.first { $0.startUnix == session.sourceStartUnix } ?? session.sourcePeriod
@@ -437,9 +447,8 @@ struct SleepAnalysisView: View {
     }
 
     private var canEndSleepNow: Bool {
-        guard editablePeriod != nil, let session, !session.isEdited,
-              store.sleepLifecycle.sessionID == session.lifecycleID else { return false }
-        return store.sleepLifecycle.phase == .detected || store.sleepLifecycle.phase == .provisionalWake
+        guard let session, !session.isEdited else { return false }
+        return store.band.summary?.latestSleepWakePending == true
     }
 
     private func requestEndSleepNow() {
@@ -710,7 +719,7 @@ struct SleepAnalysisView: View {
                     HStack {
                         Text("Time in bed \(CoachFormat.duration(session.timeInBedHours))")
                         Spacer()
-                        if session.unclassifiedHours > 0 {
+                        if session.unclassifiedHours >= 30.0 / 3600 {
                             Text("Unknown \(CoachFormat.duration(session.unclassifiedHours))")
                         }
                     }
@@ -763,7 +772,7 @@ struct SleepAnalysisView: View {
                 stageRow(stage == .deep ? "Deep (SWS)" : stage.title, color: stage.color,
                          minutes: displayed.duration(displayed.stages[stage] ?? 0), fraction: (minutes[stage] ?? 0) / total)
             }
-            if let session, session.unclassifiedHours > 0 {
+            if let session, !session.isComplete, displayed.unclassified > 0 {
                 stageRow("Unclassified", color: .appSleepUnclassified,
                          minutes: displayed.duration(displayed.unclassified), fraction: session.unclassifiedHours * 60 / total,
                          unclassified: true)

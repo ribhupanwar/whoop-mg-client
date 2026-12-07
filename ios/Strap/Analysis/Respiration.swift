@@ -487,3 +487,202 @@ struct OpticalRRFusionEvidence: Equatable {
         return aggregate(comparisons)
     }
 }
+
+
+/// Phase 5 research candidate: preserve observed wall-clock timing at slow HR.
+/// Not a drop-in reproduction of the Python benchmark, and no production caller.
+/// Deliberately requires measured quiet seconds, rejects conflicting replays,
+/// and uses nonoverlapping windows for independent nightly consensus.
+enum RespirationV4Evidence {
+    struct Result: Equatable, Encodable {
+        let candidateRPM: Double?
+        let attemptedWindows: Int
+        let acceptedWindows: Int
+        let agreeingWindows: Int
+        let quietNREMCandidateRPM: Double?
+        let quietNREMWindows: Int
+        let cycleCorroboratedWindows: Int
+        let respiratoryCycleRMSSDMS: Double?
+    }
+
+    static func evaluate(_ samples: [V18Sample], start: Int, end: Int, stages: [SleepStageSegment] = []) -> Result {
+        let empty = Result(candidateRPM: nil, attemptedWindows: 0, acceptedWindows: 0, agreeingWindows: 0,
+                           quietNREMCandidateRPM: nil, quietNREMWindows: 0,
+                           cycleCorroboratedWindows: 0, respiratoryCycleRMSSDMS: nil)
+        guard start >= 0, end > start, end <= Int(UInt32.max), end - start <= 86400 else { return empty }
+        var seconds: [Int: V18Sample] = [:]
+        var conflicts = Set<Int>()
+        for row in samples where row.unix >= start && row.unix < end {
+            if let old = seconds[row.unix] {
+                if old.rrIntervalsMS != row.rrIntervalsMS || old.rrPaddingValid != row.rrPaddingValid ||
+                    old.wearing != row.wearing || old.heartRate != row.heartRate ||
+                    old.dynamicAccelG != row.dynamicAccelG {
+                    conflicts.insert(row.unix)
+                }
+            } else { seconds[row.unix] = row }
+        }
+        // Separate diagnostic candidate, not verified WHOOP sleep stages.
+        var stageMask = [UInt8](repeating: 0, count: end - start)
+        for segment in stages {
+            let lo = max(start, segment.startUnix), hi = min(end, segment.endUnix)
+            guard lo < hi else { continue }
+            let value: UInt8 = segment.stage == .deep ? 2 : (segment.stage == .light ? 1 : 3)
+            for u in lo..<hi {
+                let i = u - start
+                if stageMask[i] != 0 && stageMask[i] != value { stageMask[i] = 3 }
+                else { stageMask[i] = value }
+            }
+        }
+        let heartRates = seconds.values.filter {
+            !conflicts.contains($0.unix) && $0.wearing &&
+            (35...120).contains($0.heartRate) &&
+            ($0.dynamicAccelG.map { $0.isFinite && (0...0.06).contains($0) } ?? false)
+        }.map { Double($0.heartRate) }.sorted()
+        let p30: Double? = heartRates.isEmpty ? nil : heartRates[Int(Double(heartRates.count - 1) * 0.30)]
+        var rates: [Double] = [], quietRates: [Double] = [], cycleRMSSD: [Double] = []
+        var quietAttempts = 0
+        var attempted = 0
+        for begin in stride(from: start, to: end, by: 120) where begin + 120 <= end {
+            var times: [Double] = [], rr: [Double] = [], windowHR: [Double] = []
+            let nremSeconds = stageMask[(begin - start)..<(begin - start + 120)].filter { $0 == 1 || $0 == 2 }.count
+            let nremEligible = nremSeconds >= 108
+            var validSeconds = 0
+            var invalid = false
+            for u in begin..<(begin + 120) {
+                guard !conflicts.contains(u), let row = seconds[u] else { invalid = true; break }
+                guard row.wearing, row.rrPaddingValid, (35...120).contains(row.heartRate),
+                      let motion = row.dynamicAccelG, motion.isFinite, (0...0.08).contains(motion)
+                else { invalid = true; break }
+                if motion <= 0.06 { validSeconds += 1 }
+                windowHR.append(Double(row.heartRate))
+                let values = row.rrIntervalsMS
+                guard values.count <= 4, values.allSatisfy({ (320...1800).contains($0) }) else { invalid = true; break }
+                // Empty quiet observed seconds are not synthetic beats.
+                // Approximate within-second placement; native beat phase unknown.
+                for (i, value) in values.enumerated() {
+                    times.append(Double(u - begin) + (Double(i) + 0.5) / Double(values.count))
+                    rr.append(Double(value))
+                }
+            }
+            // Count only physically wearable, still, conflict-free candidate blocks
+            // as respiratory attempts; moving/unworn blocks must not inflate the
+            // denominator (fixes 8.3% -> 75.0% coverage on 12-night diag_nov28).
+            guard !invalid else { continue }
+            attempted += 1
+            if nremEligible { quietAttempts += 1 }
+            guard validSeconds >= 114, rr.count >= 72,
+                  let first = times.first, let last = times.last, last - first >= 98.4,
+                  zip(times.dropFirst(), times).allSatisfy({ $0.0 - $0.1 <= 4.5 })
+            else { continue }
+            let beatTime = rr.reduce(0, +) / 1000
+            guard beatTime >= 0.80 * 120, beatTime <= 1.05 * 120 else { continue }
+            // Reject artifact-rich windows rather than replacing ectopic beats
+            // with a fabricated normal interval. Median-edit is not promoted.
+            var outliers = 0
+            for i in rr.indices {
+                let med = Stats.median(Array(rr[max(0, i - 5)..<min(rr.count, i + 6)]))
+                if abs(rr[i] - med) > 0.22 * med { outliers += 1 }
+            }
+            guard Double(outliers) / Double(rr.count) <= 0.05 else { continue }
+            var grid: [Double] = []
+            var j = 0
+            var t = first
+            while t <= last {
+                while j + 1 < times.count - 1 && times[j + 1] < t { j += 1 }
+                let f = (t - times[j]) / (times[j + 1] - times[j])
+                grid.append(rr[j] + min(1, max(0, f)) * (rr[j + 1] - rr[j]))
+                t += 0.25
+            }
+            guard grid.count >= 394, Stats.populationStdev(grid) >= 1 else { continue }
+            let signal = Respiration.detrend(grid)
+            let n = signal.count
+            let tapered = signal.indices.map { i in signal[i] * (0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(n - 1))) }
+            let upper = min(0.44, 450 / Stats.median(rr))
+            var powers: [(hz: Double, power: Double)] = []
+            var hz = 0.165
+            while hz <= upper + 1e-9 {
+                // Goertzel: no per-sample trigonometry.
+                let omega = 2 * Double.pi * hz / 4
+                let c = cos(omega), sn = sin(omega), coeff = 2 * c
+                var s1 = 0.0, s2 = 0.0
+                for value in tapered {
+                    let s0 = value + coeff * s1 - s2
+                    s2 = s1; s1 = s0
+                }
+                let re = s1 - s2 * c, im = s2 * sn
+                powers.append((hz, re * re + im * im))
+                hz += 0.005
+            }
+            guard powers.count >= 10, let peak = powers.max(by: { $0.power < $1.power }),
+                  peak.hz > 0.17, peak.hz + 0.005 <= upper + 1e-9 else { continue }
+            let total = powers.reduce(0.0) { $0 + $1.power }
+            let noise = Stats.median(powers.map(\.power))
+            guard total.isFinite, total > 0, peak.power >= 3 * max(noise, 1e-12) else { continue }
+            var selected = peak
+            if peak.hz > 0.32, let fundamental = powers.filter({ abs($0.hz - peak.hz / 2) <= 0.02 })
+                .max(by: { $0.power < $1.power }), fundamental.power >= 0.7 * peak.power {
+                selected = fundamental
+            }
+            let concentration = powers.filter { abs($0.hz - selected.hz) <= 0.022 }
+                .reduce(0.0) { $0 + $1.power } / total
+            let rpm = selected.hz * 60
+            guard concentration >= 0.25, (8...25).contains(rpm) else { continue }
+            rates.append(rpm)
+            if let cycle = cycleEvidence(signal, spectralRPM: rpm) { cycleRMSSD.append(cycle) }
+            if nremEligible, let p30, Stats.median(windowHR) <= p30 + 1.5,
+               Stats.populationStdev(windowHR) <= 3 { quietRates.append(rpm) }
+        }
+        let consensus = VitalAccuracyV3.consensus(rates, attempts: attempted, minimum: 5, fraction: 0.5)
+        let quiet = VitalAccuracyV3.consensus(quietRates, attempts: quietAttempts, minimum: 5, fraction: 0.5)
+        return Result(candidateRPM: consensus.1, attemptedWindows: attempted,
+                      acceptedWindows: rates.count, agreeingWindows: consensus.0,
+                      quietNREMCandidateRPM: quiet.1, quietNREMWindows: quietRates.count,
+                      cycleCorroboratedWindows: cycleRMSSD.count,
+                      respiratoryCycleRMSSDMS: cycleRMSSD.isEmpty ? nil : Stats.median(cycleRMSSD))
+    }
+
+    /// Cycle onset from band-limited reconstruction of the same RSA signal.
+    /// Corroboration is diagnostic, not independent sensor evidence.
+    static func cycleEvidence(_ signal: [Double], spectralRPM: Double) -> Double? {
+        let n = signal.count
+        guard (100...480).contains(n), spectralRPM.isFinite, (8...25).contains(spectralRPM),
+              signal.allSatisfy({ $0.isFinite }), Stats.populationStdev(signal) >= 1 else { return nil }
+        let center = spectralRPM / 60
+        let lo = max(1, Int(ceil(max(0.165, center - 0.10) * Double(n) / 4)))
+        let hi = min(n / 2 - 1, Int(floor(min(0.44, center + 0.10) * Double(n) / 4)))
+        guard lo <= hi else { return nil }
+        var reconstructed = [Double](repeating: 0, count: n)
+        for k in lo...hi {
+            let omega = 2 * Double.pi * Double(k) / Double(n)
+            let c = cos(omega), sn = sin(omega)
+            var re = 0.0, im = 0.0, x = 1.0, y = 0.0
+            for value in signal {
+                re += value * x; im -= value * y
+                let next = x * c - y * sn
+                y = y * c + x * sn; x = next
+            }
+            x = 1; y = 0
+            for i in reconstructed.indices {
+                reconstructed[i] += 2 * (re * x - im * y) / Double(n)
+                let next = x * c - y * sn
+                y = y * c + x * sn; x = next
+            }
+        }
+        guard Stats.populationStdev(reconstructed) >= 1 else { return nil }
+        var onsets: [Double] = []
+        for i in 1..<n where reconstructed[i - 1] <= 0 && reconstructed[i] > 0 {
+            let fraction = -reconstructed[i - 1] / (reconstructed[i] - reconstructed[i - 1])
+            let t = (Double(i - 1) + fraction) / 4
+            if onsets.last.map({ t - $0 >= 1.8 }) ?? true { onsets.append(t) }
+        }
+        guard onsets.count >= 5 else { return nil }
+        let intervals = zip(onsets.dropFirst(), onsets).map { $0.0 - $0.1 }
+        guard intervals.allSatisfy({ (1.8...6.2).contains($0) }),
+              abs(60 / Stats.median(intervals) - spectralRPM) <= 1.2 else { return nil }
+        let squared = zip(intervals.dropFirst(), intervals).map { d in
+            let diff = d.0 - d.1
+            return diff * diff
+        }
+        return sqrt(Stats.mean(squared)) * 1000
+    }
+}

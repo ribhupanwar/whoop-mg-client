@@ -166,8 +166,15 @@ struct StrapAICoachView: View {
                         }
                     }.padding(.horizontal, 20).padding(.bottom, 15)
                 }
+                .accessibilityIdentifier("coach.transcript")
                 .onChange(of: messages.count) { _, _ in
-                    if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    // Sending also dismisses the keyboard. Avoid a competing
+                    // animated scroll while SwiftUI is updating the transcript
+                    // and its accessibility tree.
+                    guard let last = messages.last else { return }
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
             }
             if let attachmentSummary {
