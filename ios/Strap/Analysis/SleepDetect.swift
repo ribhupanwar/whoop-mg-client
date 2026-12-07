@@ -296,7 +296,27 @@ enum SleepDetect {
                 }
                 let transitionObserved = earlier.count >= 180
                     && Stats.median(earlier.map { Double($0.heartRate) }) >= confirmedHR + 6
-                if verifiedStart - cursor >= 5 * 60 && transitionObserved {
+                // A movement-delimited run can start immediately after measured
+                // settling, leaving no pre-onset reference inside fullRun.
+                // Rescue only a corroborated short nocturnal fragment that would
+                // otherwise be discarded after the delayed firmware hint. Require
+                // the existing independent onset evidence and a sustained quiet
+                // state-1 prefix; movement outside the run alone is insufficient.
+                let boundarySettlingObserved: Bool = {
+                    guard allowMergeFragment, duration < 90 * 60,
+                          run[run.count - 1].unix - verifiedStart + 1 < segmentMinSleepS,
+                          cursor - run[0].unix < 60,
+                          verifiedStart - cursor >= 5 * 60 else { return false }
+                    let still = prelude.filter {
+                        $0.unix >= cursor && $0.sleepState == 1 && $0.wearing
+                            && (35...220).contains($0.heartRate)
+                            && ($0.dynamicAccelG.map { $0.isFinite && (0...0.015).contains($0) } ?? false)
+                            && Double($0.heartRate) <= confirmedHR + 8
+                    }
+                    guard Hrv.contiguousRuns(still).contains(where: { $0.count >= 300 }) else { return false }
+                    return hasObservedSleepOnset(at: cursor, samples: ordered)
+                }()
+                if verifiedStart - cursor >= 5 * 60 && (transitionObserved || boundarySettlingObserved) {
                     verifiedStart = cursor
                 } else if calendar.component(.hour, from: Date(timeIntervalSince1970: Double(verifiedStart))) >= 22,
                           let onset = settledEveningOnset(in: run, before: verifiedStart, anchorHR: confirmedHR,
