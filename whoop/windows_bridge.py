@@ -103,6 +103,20 @@ VERIFIED_CLIENT_HELLO_FRAME = bytes.fromhex("aa0108000001e67123019101363e5c8d")
 HR_MEASUREMENT_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
 BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 
+# ATT bearer starts at 23 bytes before any MTU exchange. The negotiated MTU is
+# read from the live client (client.mtu_size) and is never hardcoded, so
+# diagnostics always reflect what the link actually agreed.
+ATT_DEFAULT_MTU = 23
+
+
+def mtu_report(client):
+    """Report the initial and negotiated ATT MTU separately."""
+    negotiated = getattr(client, "mtu_size", None)
+    return {
+        "initial_mtu": ATT_DEFAULT_MTU,
+        "negotiated_mtu": negotiated,
+    }
+
 DIS_CHAR_MAP = {
     "00002a29-0000-1000-8000-00805f9b34fb": "manufacturer",
     "00002a24-0000-1000-8000-00805f9b34fb": "model",
@@ -1308,12 +1322,15 @@ class WhoopWindowsBridgeSession:
     async def initialize(self) -> CommandAck | None:
         """Safe initialization: DIS read, subscribe, CLIENT_HELLO (0x91) + verified ACK."""
         dis = await self.read_device_info()
+        mtu = mtu_report(self.client)
         self.state.marker(
             "session_start",
             firmware=dis.get("firmware_revision", "unknown"),
             hardware=dis.get("hardware_revision", "unknown"),
             model=dis.get("model", "unknown"),
-            mtu=getattr(self.client, "mtu_size", None),
+            mtu=mtu["negotiated_mtu"],
+            initial_mtu=mtu["initial_mtu"],
+            negotiated_mtu=mtu["negotiated_mtu"],
         )
         print("=== Device Info ===")
         for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
@@ -1588,7 +1605,11 @@ async def run_windows_bridge(
                 ) from last_exc
 
             try:
-                print(f"Connected. MTU={getattr(client, 'mtu_size', '?')}")
+                _mtu = mtu_report(client)
+                print(
+                    f"Connected. MTU initial={_mtu['initial_mtu']} "
+                    f"negotiated={_mtu['negotiated_mtu']}"
+                )
                 session = WhoopWindowsBridgeSession(
                     client, state, ack_timeout=ack_timeout, verbose=verbose
                 )
