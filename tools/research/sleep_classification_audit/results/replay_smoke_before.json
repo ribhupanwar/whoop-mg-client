@@ -1,0 +1,14 @@
+{
+  "synthetic_only": true,
+  "source_ref": "5ef3e32d442843d3a469af88110c03565fad90c8",
+  "source_script_sha256": "ad71ba46e29cb511ec89bb39285114620d9e5623356c7ce668a25662eb693f8b",
+  "input_sha256": "8e5185d0a8eaf8f57afd0dd573722802fb727f5c5bc1251ecdeba8da4c4bc97f",
+  "start_unix": 1800000007,
+  "duration_seconds": 907,
+  "input_samples": 907,
+  "timezone": "UTC",
+  "exit_code": 1,
+  "defaults_reproduce_v1": false,
+  "conservation_ok_all": false,
+  "csv_outputs": []
+}

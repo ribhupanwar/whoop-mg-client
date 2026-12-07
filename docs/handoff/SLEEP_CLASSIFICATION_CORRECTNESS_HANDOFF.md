@@ -11,7 +11,7 @@
   an ancestor. No merge authorized. Classification only; another agent owns
   detection/sync/lifecycle/publication.
 
-## Checkpoint 1 — native, reproducible correctness (2026-12-08 IST)
+## Checkpoint 1 — native, reproducible correctness (2026-12-07 IST)
 
 Current commit at checkpoint start: `5ef3e32d442843d3a469af88110c03565fad90c8`.
 The containing commit records the completed checkpoint; use `git rev-parse HEAD`
@@ -55,8 +55,8 @@ Compiler was downloaded from Swift.org; no claim this is an iOS simulator.
 - After: native `SleepClassificationCorrectnessTests`: **20 tests, 0 failures**.
 - Logs and source hashes:
   `tools/research/sleep_classification_native/results/`.
-- Full existing native sleep test suite and current-vs-reference raw-fixture
-  comparison are running at this checkpoint. Do not report them as passed yet.
+- At checkpoint 1, the full native suite and raw-fixture equivalence were still
+  running. Their completed results are recorded in checkpoint 2 below.
 - No retained private STRAP captures were available. No PSG staging accuracy
   evaluation has been performed. Synthetic input is not clinical evidence.
 
@@ -92,3 +92,122 @@ python tools/test_sleep_classification.py
 - Other untracked work appeared concurrently in this workspace (an independent
   continuity review, lifecycle review and experimental-options test file). It
   is preserved, and is not blindly staged or rewritten by this task.
+
+
+## Checkpoint 2 — completed native and reference verification (2026-12-07 IST)
+
+Remote checkpoint 1 is **`87dae547c78f28668c7702e56892540724a6d6bd`**, tree
+`c4280a2a841752547480e5b588cc1a09fd8c8009`. Local checkpoint `7fc6ddee`
+had the exact same tree. The connector created the remote commit after CLI push
+was unavailable; the branch advanced normally from `5ef3e32d`, without a force
+push or branch reset. The containing checkpoint-2 commit records these additions.
+
+Draft PR: https://github.com/ribhupanwar/whoop-mg-client/pull/516
+Base remains `feat/sleep-staging-v2-shadow-validation`; main/#515 are untouched.
+
+### Completed and actually executed
+
+| Verification | Observed result | Evidence location |
+|---|---|---|
+| Full Foundation-compatible native staging/replay/personalization/export suite | **117 tests, 0 failures**, Swift 6.2.1 Linux | `tools/research/sleep_classification_native/results/native_all_tests.txt` |
+| Native V1 vs reference `c9ebda6` | **21/21** exact staging outputs and all original trace fields | `native_{reference,current}.json.gz`, `v1_reference_equivalence.json` in the same directory |
+| Swift vs Python raw-input comparison | **17/21** exact segment outputs; 12 nonempty cases match all compared fields; four label mismatches retained | `tools/research/sleep_classification_audit/results/native_parity.json` |
+| New Python reference regressions | Before: 8 failures/1 pass; after: **9/9 pass** | Audit results directory |
+| Entire Python protocol suite | **861 tests**, OK; 2 skips, 7 expected failures | `sleep_classification_native/results/python_protocol_tests.txt` |
+| Actual standalone Swift replay wrapper | Before: compile failure; after: all **21 variants** execute, defaults equal V1 and all conserve duration | `sleep_classification_audit/results/replay_smoke*` |
+| PSG evaluator regression suite | **13 passed**, also included in the full Python run | `psg_validation/results/test_results.json` |
+| Algorithm regression guard | All **16** protected test files present; guard policy unchanged | Run against trusted `c9ebda6` policy |
+
+These are native Linux/CPU and reference-software results, not device or clinical
+accuracy measurements. The iOS/watch/IPA workflows remain separate evidence.
+No implementation from a competitor app was added. User clarified the product
+objective: an independent standalone STRAP client using directly captured band
+signals and its own validated calculations, without needing the official app.
+
+### Python fixes and deterministic experiments
+
+`whoop/sleep_stage.py` now preserves clipped boundary epochs and unclassified
+intervals, measures HR coverage by unique observed seconds, splits HMM/onset
+runs at gaps, and does not interpret separated/missing gravity as measured quiet.
+The championship test now counts both clipped edge epochs (481) and additionally
+checks exact duration; its HRV/RHR assertions are unchanged. Python remains an
+older reference: HR acceptance/wear, duplicate policy, dynamic motion, RR timing
+and firmware override differences are explicitly retained in the parity matrix.
+
+The executable audit retains 648 HR plateau cases, 49 feature-sequence quiet-Wake
+cases, two full-input quiet cases, 75 transition cases, 144 quantization cases,
+four spike cases, 372 HR/RR-pair cases and 225 RSA cases. Inputs and full outputs
+are retained; large JSON traces use lossless deterministic gzip. No synthetic
+label was used as PSG truth or for promoting a feature.
+
+### Real PSG access and compatibility work
+
+All 31 public Sleep-Accel HR/label files were downloaded and checked against
+published SHA-256 checksums. The 27,211 label epochs contain **zero epochs with
+15 observed HR seconds**, because native HR is about one sample per five seconds.
+The unchanged Swift coverage gate therefore cannot produce a valid full
+comparison on these inputs. Interpolation would not create measured coverage.
+This is a real dataset compatibility result, not a staging accuracy score.
+DREAMT 2.2 remains blocked by registered-account/DUA access and uninspected
+restricted signal files. The offline evaluator enforces participant separation,
+retains abstentions, and computes confusion/per-stage metrics, duration/onset
+bias and participant-level bootstrap intervals. No V1/V2 PSG accuracy is claimed.
+
+### Broader reliability findings: coordinated ownership
+
+The user subsequently requested recording/start-time/UI/score/vital reliability.
+Independent native work reproduced three bounded issues: early rejection of a
+qualifying nocturnal fragment; exact-night vitals hidden after a timezone change;
+and false respiratory-unavailable wording for long or beat-duration-short input.
+These were implemented and tested locally. A live independent worker already
+owns overlapping production work on `fix/sleep-recording-reliability`, based on
+main. To avoid competing implementations, **#516 does not duplicate those four
+production-file edits**. Instead it preserves an executable candidate patch,
+new test fixtures and before/after evidence in
+`tools/research/reliability_handoff/`, with a shared handoff in
+`docs/handoff/INDEPENDENT_RELIABILITY_REVIEW.md`.
+
+Observed candidate evidence: detector 9/9 new and 28/28 combined native tests
+under UTC; respiration 5/5 native tests; timezone 13/13 source-subset checks
+against 6/13 before. The timezone subset explicitly uses fixture-only support
+types and is not a full app build. An ambient-timezone failure in an existing
+hardcoded-UTC bathroom test is retained, not hidden or fixed by weakening tests.
+The independently reconstructed temporary candidate subsequently passed all
+33 combined native XCTest cases and all 13 timezone subset checks, with all four
+candidate file hashes verified. Cache source review supports sleep algorithm
+version 15 with cache recipe 6;
+production integration/version tests belong to the reliability worker.
+
+SpO₂'s main value is intentionally absent; the candidate signal is not a
+calibrated measurement. Respiratory rate still requires supported, continuous,
+qualified RR evidence. No provided private night or reachable PC bridge was
+available in this session to establish the owner's individual failure. Existing
+Windows bridge code is present; actual bridge connection/capture details are
+requested non-blockingly while software work proceeds. Private captures must
+not be committed to this public repository.
+
+### CI observation at checkpoint assembly
+
+For remote checkpoint `87dae547`:
+
+- Algorithm guard succeeded: run `47842027195`.
+- Protocol run `47842027403`: Ubuntu 3.11/3.13 and Windows 3.11/3.13 succeeded;
+  both macOS jobs were still queued at inspection.
+- iOS run `47842027300`: simulator build in progress, watch queued.
+- Visual regression `47842027320`: queued.
+
+These are dated observations, not final-green claims. The PR and subsequent
+handoff update record the exact final-head runs after checkpoint 2 is pushed.
+
+### Remaining next exact action
+
+1. Inspect the containing commit's exact-head six protocol jobs, algorithm guard,
+   iOS simulator/XCTest/IPA and watch jobs; fix actionable compile/regression
+   failures and retain any external CI blockers. Do not merge.
+2. Reliability worker integrates its independently reviewed fixes and verifies
+   upgrade/cache/UI behavior in its own draft PR; do not apply both copies.
+3. Given a private affected-night export plus installed build, replay original
+   raw packets through decoder, coverage/quality, staging and published metrics.
+   The existing Windows bridge can supply data; no live connection is claimed.
+4. Validate selected physiological candidates on suitable held-out PSG subjects
+   and real device signal semantics before proposing any production promotion.

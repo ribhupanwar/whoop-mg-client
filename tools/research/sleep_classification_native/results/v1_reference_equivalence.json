@@ -1,0 +1,230 @@
+{
+  "reference_commit": "c9ebda6626ad8a70894ae9a84acac088692b3539",
+  "reference_uncompressed_sha256": "b9ede24a47c9f552ef3a401b3fa6a7387174f5d1a0a6635a4de7a49d9f9fd4d4",
+  "current_uncompressed_sha256": "1dd86ea7d9122a343266d2e45bdc6eb4cfd5e03f41a88eeed538d759fc7275cc",
+  "all_cases_pass": true,
+  "case_count": 21,
+  "cases": [
+    {
+      "case": "constant_hr_gravity",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "partial_boundaries",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "missing_motion",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "missing_hr_all",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": []
+    },
+    {
+      "case": "hr_below_swift_floor",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": []
+    },
+    {
+      "case": "hr_at_floor",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "hr_above_swift_ceiling",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": []
+    },
+    {
+      "case": "off_wrist",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": []
+    },
+    {
+      "case": "hr_variable",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "hr_middle_gap",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "sparse_hr",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": []
+    },
+    {
+      "case": "gap_during_onset",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "partial_motion",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "isolated_gravity_spike",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "dynamic_accel_only",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "rr_one_per_second",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "rr_multiple_per_second",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "rr_packet_gaps",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "rr_invalid",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "timestamp_discontinuity",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    },
+    {
+      "case": "duplicate_packets",
+      "staging_exact_equal": true,
+      "trace_rows_equal": true,
+      "reference_trace_fields_exact_equal": true,
+      "missing_reference_fields": [],
+      "differing_fields": [],
+      "added_diagnostic_fields": [
+        "rrEligibleAdjacentPairs"
+      ]
+    }
+  ]
+}

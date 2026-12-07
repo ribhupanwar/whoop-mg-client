@@ -1,0 +1,53 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/20] Compiling Strap Respiration.swift
+[5/20] Compiling Strap SleepDetect.swift
+[6/20] Emitting module Strap
+[7/20] Compiling Strap AnalysisTypes.swift
+[8/20] Compiling Strap BandChecksums.swift
+[9/20] Compiling Strap Gen5Frame.swift
+[10/20] Compiling Strap Hrv.swift
+[11/22] Compiling Strap SupportingTypes.swift
+[12/22] Compiling Strap V18Record.swift
+[13/23] Wrapping AST for Strap for debugging
+[15/25] Emitting module StrapTests
+[16/25] Compiling StrapTests RespirationUnavailableReasonTests.swift
+[17/26] /tmp/strap-reliability-native-laan7xsi/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[18/26] Write sources
+[19/26] Wrapping AST for StrapTests for debugging
+[21/29] Compiling StrapReliabilityNativePackageDiscoveredTests all-discovered-tests.swift
+[22/29] Compiling StrapReliabilityNativePackageDiscoveredTests StrapTests.swift
+[23/29] Emitting module StrapReliabilityNativePackageDiscoveredTests
+[24/30] /tmp/strap-reliability-native-laan7xsi/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageTests.derived/runner.swift
+[25/30] Write sources
+[26/30] Wrapping AST for StrapReliabilityNativePackageDiscoveredTests for debugging
+[28/32] Emitting module StrapReliabilityNativePackageTests
+[29/32] Compiling StrapReliabilityNativePackageTests runner.swift
+[30/33] Wrapping AST for StrapReliabilityNativePackageTests for debugging
+[31/33] Write Objects.LinkFileList
+[32/33] Linking StrapReliabilityNativePackageTests.xctest
+Build complete! (27.23s)
+Test Suite 'All tests' started at 2026-12-07 20:01:00.273
+Test Suite 'debug.xctest' started at 2026-12-07 20:01:00.275
+Test Suite 'RespirationUnavailableReasonTests' started at 2026-12-07 20:01:00.275
+Test Case 'RespirationUnavailableReasonTests.testActuallyShortRRWindowRetainsDurationExplanation' started at 2026-12-07 20:01:00.275
+Test Case 'RespirationUnavailableReasonTests.testActuallyShortRRWindowRetainsDurationExplanation' passed (0.002 seconds)
+Test Case 'RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort' started at 2026-12-07 20:01:00.277
+Test Case 'RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort' passed (0.059 seconds)
+Test Case 'RespirationUnavailableReasonTests.testKnownModulationStillReturnsExistingRateAndWindowCount' started at 2026-12-07 20:01:00.337
+Test Case 'RespirationUnavailableReasonTests.testKnownModulationStillReturnsExistingRateAndWindowCount' passed (0.013 seconds)
+Test Case 'RespirationUnavailableReasonTests.testMissingRRRetainsBeatRequirementExplanation' started at 2026-12-07 20:01:00.350
+Test Case 'RespirationUnavailableReasonTests.testMissingRRRetainsBeatRequirementExplanation' passed (0.009 seconds)
+Test Case 'RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort' started at 2026-12-07 20:01:00.359
+Test Case 'RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort' passed (0.001 seconds)
+Test Suite 'RespirationUnavailableReasonTests' passed at 2026-12-07 20:01:00.360
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.085 (0.085) seconds
+Test Suite 'debug.xctest' passed at 2026-12-07 20:01:00.360
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.085 (0.085) seconds
+Test Suite 'All tests' passed at 2026-12-07 20:01:00.360
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.085 (0.085) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

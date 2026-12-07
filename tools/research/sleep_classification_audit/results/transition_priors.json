@@ -1,0 +1,558 @@
+{
+  "stage_order": [
+    "deep",
+    "rem",
+    "light",
+    "awake"
+  ],
+  "transition": [
+    [
+      0.86,
+      0.007,
+      0.126,
+      0.007
+    ],
+    [
+      0.005,
+      0.88,
+      0.1,
+      0.015
+    ],
+    [
+      0.06,
+      0.06,
+      0.85,
+      0.03
+    ],
+    [
+      0.0,
+      0.0,
+      0.1,
+      0.9
+    ]
+  ],
+  "row_sums": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "stationary": {
+    "deep": 0.187675946199562,
+    "rem": 0.22070691273068518,
+    "light": 0.4195182984047544,
+    "awake": 0.17209884266499842
+  },
+  "raw_emission_prior": {
+    "deep": 0.15,
+    "rem": 0.22,
+    "light": 0.5,
+    "awake": 0.10000000000000002
+  },
+  "normalized_emission_prior": {
+    "deep": 0.15463917525773196,
+    "rem": 0.2268041237113402,
+    "light": 0.5154639175257733,
+    "awake": 0.10309278350515466
+  },
+  "stationary_residual": 2.7755575615628914e-17,
+  "interpretation": "Handcrafted emissions are unnormalized potentials, not established conditional likelihoods. Adding a stationary potential is an analytic sensitivity case, not empirical recalibration or recommended change.",
+  "comparisons": [
+    {
+      "scenario": "quiet",
+      "prior_strategy": "retained",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 0.0,
+        "light": 120.0,
+        "awake": 0.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ]
+    },
+    {
+      "scenario": "quiet",
+      "prior_strategy": "removed",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 65.0,
+        "light": 0.5,
+        "awake": 54.5
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 109,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 109,
+          "end_epoch_exclusive": 110,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 110,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 109,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 109,
+          "end_epoch_exclusive": 110,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 110,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ]
+    },
+    {
+      "scenario": "quiet",
+      "prior_strategy": "stationary_potential",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 0.0,
+        "light": 120.0,
+        "awake": 0.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ]
+    },
+    {
+      "scenario": "bathroom",
+      "prior_strategy": "retained",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 9.5,
+        "light": 105.5,
+        "awake": 5.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 120,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 130,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 130,
+          "end_epoch_exclusive": 131,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 131,
+          "end_epoch_exclusive": 150,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 150,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 120,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 130,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 130,
+          "end_epoch_exclusive": 131,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 131,
+          "end_epoch_exclusive": 150,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 150,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ]
+    },
+    {
+      "scenario": "bathroom",
+      "prior_strategy": "removed",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 54.5,
+        "light": 60.5,
+        "awake": 5.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 120,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 130,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 130,
+          "end_epoch_exclusive": 131,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 131,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 120,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 130,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 130,
+          "end_epoch_exclusive": 131,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 131,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ]
+    },
+    {
+      "scenario": "bathroom",
+      "prior_strategy": "stationary_potential",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 9.5,
+        "light": 105.5,
+        "awake": 5.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 120,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 130,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 130,
+          "end_epoch_exclusive": 131,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 131,
+          "end_epoch_exclusive": 150,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 150,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 120,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 130,
+          "stage": "awake"
+        },
+        {
+          "start_epoch": 130,
+          "end_epoch_exclusive": 131,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 131,
+          "end_epoch_exclusive": 150,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 150,
+          "end_epoch_exclusive": 240,
+          "stage": "light"
+        }
+      ]
+    },
+    {
+      "scenario": "variable_hr",
+      "prior_strategy": "retained",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 20.0,
+        "light": 100.0,
+        "awake": 0.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 180,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 180,
+          "end_epoch_exclusive": 200,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 200,
+          "end_epoch_exclusive": 220,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 220,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 180,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 180,
+          "end_epoch_exclusive": 200,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 200,
+          "end_epoch_exclusive": 220,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 220,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ]
+    },
+    {
+      "scenario": "variable_hr",
+      "prior_strategy": "removed",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 40.0,
+        "light": 80.0,
+        "awake": 0.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 100,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 100,
+          "end_epoch_exclusive": 120,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 140,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 140,
+          "end_epoch_exclusive": 160,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 160,
+          "end_epoch_exclusive": 180,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 180,
+          "end_epoch_exclusive": 200,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 200,
+          "end_epoch_exclusive": 220,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 220,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 100,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 100,
+          "end_epoch_exclusive": 120,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 120,
+          "end_epoch_exclusive": 140,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 140,
+          "end_epoch_exclusive": 160,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 160,
+          "end_epoch_exclusive": 180,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 180,
+          "end_epoch_exclusive": 200,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 200,
+          "end_epoch_exclusive": 220,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 220,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ]
+    },
+    {
+      "scenario": "variable_hr",
+      "prior_strategy": "stationary_potential",
+      "durations_minutes": {
+        "deep": 0.0,
+        "rem": 30.0,
+        "light": 90.0,
+        "awake": 0.0
+      },
+      "sequence": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 140,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 140,
+          "end_epoch_exclusive": 160,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 160,
+          "end_epoch_exclusive": 180,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 180,
+          "end_epoch_exclusive": 200,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 200,
+          "end_epoch_exclusive": 220,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 220,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ],
+      "final": [
+        {
+          "start_epoch": 0,
+          "end_epoch_exclusive": 140,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 140,
+          "end_epoch_exclusive": 160,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 160,
+          "end_epoch_exclusive": 180,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 180,
+          "end_epoch_exclusive": 200,
+          "stage": "rem"
+        },
+        {
+          "start_epoch": 200,
+          "end_epoch_exclusive": 220,
+          "stage": "light"
+        },
+        {
+          "start_epoch": 220,
+          "end_epoch_exclusive": 240,
+          "stage": "rem"
+        }
+      ]
+    }
+  ]
+}

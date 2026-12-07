@@ -1,0 +1,118 @@
+diff --git a/ios/Strap/Analysis/CaptureAnalysis.swift b/ios/Strap/Analysis/CaptureAnalysis.swift
+index e43311c8..d90a450d 100644
+--- a/ios/Strap/Analysis/CaptureAnalysis.swift
++++ b/ios/Strap/Analysis/CaptureAnalysis.swift
+@@ -323,11 +323,18 @@ enum DailyAnalysis {
+     static func recoveryDay(for session: SleepSession, in days: [DayMetrics],
+                             calendar: Calendar = .current) -> DayMetrics? {
+         let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+-        let key = JournalStore.dayKey(for: wake, calendar: calendar)
+-        return days.last {
+-            $0.dateKey == key && $0.state == "sleep"
++        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
++        let recordedKey = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
++        let fallbackKey = JournalStore.dayKey(for: wake, calendar: calendar)
++        let matching = days.filter {
++            $0.state == "sleep"
+                 && $0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1
+         }
++        // Bounded morning analysis uses the recorded sleep timezone. Full-history
++        // and legacy rows may use the caller's calendar. Travel must not hide an
++        // exact-window measurement or permit another night's values to replace it.
++        return matching.last { $0.dateKey == recordedKey }
++            ?? matching.last { $0.dateKey == fallbackKey }
+     }
+ 
+     static func metrics(
+diff --git a/ios/Strap/Analysis/HealthMonitor.swift b/ios/Strap/Analysis/HealthMonitor.swift
+index 17e0e8eb..8a0bf53f 100644
+--- a/ios/Strap/Analysis/HealthMonitor.swift
++++ b/ios/Strap/Analysis/HealthMonitor.swift
+@@ -100,17 +100,23 @@ enum HealthMonitor {
+     static func make(days: [DayMetrics], session: SleepSession?,
+                      analyzing: Bool = false,
+                      calendar: Calendar = .current) -> HealthMonitorSnapshot {
+-        let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
++        let current = session.flatMap { DailyAnalysis.recoveryDay(for: $0, in: days, calendar: calendar) }
++        let key = current?.dateKey ?? session.map {
++            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)),
++                               calendar: SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar))
++        }
+         // A day's vitals belong to the exact sleep window they were calculated
+         // from. Analysis in progress never widens this match: a same-date row
+         // with different (or unknown) bounds can hold HRV, RHR, respiration,
+         // temperature and oxygen from a superseded window.
+-        let current = days.first { day in
+-            guard day.dateKey == key, day.state == "sleep", let session,
+-                  let start = day.sleepStartUnix, let end = day.sleepEndUnix else { return false }
+-            return start == session.startUnix && end == session.endUnix - 1
++        let prior = days.filter { day in
++            guard day.state == "sleep", day.dateKey < (key ?? "") else { return false }
++            // The same window can exist under both calendar keys during travel
++            // reconciliation. Its other dated row is never a prior-night baseline.
++            if let session, day.sleepStartUnix == session.startUnix,
++               day.sleepEndUnix == session.endUnix - 1 { return false }
++            return true
+         }
+-        let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
+         let readings = HealthVital.allCases.map { vital -> HealthReading in
+             let value = current.flatMap { measurement($0, vital: vital) }
+             let qualified = prior.filter { measurement($0, vital: vital) != nil }
+diff --git a/ios/Strap/Analysis/Respiration.swift b/ios/Strap/Analysis/Respiration.swift
+index f1e5eda8..f5ceb1fb 100644
+--- a/ios/Strap/Analysis/Respiration.swift
++++ b/ios/Strap/Analysis/Respiration.swift
+@@ -94,13 +94,25 @@ enum Respiration {
+                 return l.unix - f.unix + 1
+             }.max() ?? 0
+             let minRequiredS = Int(windowS / 2.0)
++            let noPeakReason: String
++            if attemptedWindows > 0 {
++                // A sufficiently long but flat/noisy RR signal can produce no
++                // accepted peak. Its recording duration is not the failure.
++                noPeakReason = "no usable RSA peak train — no accepted respiratory peak in eligible R-R windows"
++            } else if longestUnbrokenS < minRequiredS {
++                noPeakReason = "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"
++            } else {
++                // Wall-clock span alone does not establish enough continuous
++                // beat duration for a window; keep that distinction explicit.
++                noPeakReason = "no usable RSA peak train — no continuous R-R segment met the \(minRequiredS) s analysis window requirements"
++            }
+             return RespRate(
+                 breathsPerMinute: nil,
+                 reason: overcountedSegments > 0
+                     ? "no usable RSA peak train — RR beat duration exceeded elapsed recording time"
+                     : (undercoveredSegments > 0
+                         ? "no usable RSA peak train — insufficient RR beat-time coverage"
+-                        : "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"),
++                        : noPeakReason),
+                 beats: totalBeats,
+                 windows: 0
+             )
+diff --git a/ios/Strap/Analysis/SleepDetect.swift b/ios/Strap/Analysis/SleepDetect.swift
+index d9ffae90..0b562e65 100644
+--- a/ios/Strap/Analysis/SleepDetect.swift
++++ b/ios/Strap/Analysis/SleepDetect.swift
+@@ -104,11 +104,20 @@ enum SleepDetect {
+             let end = index
+             let fullRun = Array(ordered[start..<end])
+             let fullDuration = fullRun[fullRun.count - 1].unix - fullRun[0].unix + 1
+-            guard fullDuration >= minSleepS else {
++            // Admit the same nocturnal fragments that the downstream segment
++            // policy permits. This is only candidate admission: all HR, wear,
++            // motion, onset and merge gates still apply, and an unmerged short
++            // fragment is pruned by the final minSleepS filter below.
++            let fullStartHour = calendar.component(
++                .hour, from: Date(timeIntervalSince1970: TimeInterval(fullRun[0].unix))
++            )
++            let candidateMinSleepS = minSleepS >= 3600 && (fullStartHour >= 20 || fullStartHour < 8)
++                ? 45 * 60 : minSleepS
++            guard fullDuration >= candidateMinSleepS else {
+                 if fullDuration >= 15 * 60 {
+                     traceSink?(["gate": "preSplitMinSleep", "verdict": "dropped",
+                                 "start": fullRun[0].unix, "end": fullRun[fullRun.count - 1].unix,
+-                                "duration": fullDuration, "min": minSleepS])
++                                "duration": fullDuration, "min": candidateMinSleepS])
+                 }
+                 continue
+             }

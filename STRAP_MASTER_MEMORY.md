@@ -50,3 +50,36 @@ Local-first WHOOP-compatible iOS application, with reliable BLE history, physiol
 - Changes and regression tests:
 - Remaining blockers / next action:
 - Device acceptance status:
+
+
+## Classification correctness handoff (2026-12-07 IST)
+
+- Audited `c9ebda6626ad8a70894ae9a84acac088692b3539`, resumed
+  `fix/sleep-classification-correctness` from `5ef3e32d`; remote checkpoint
+  `87dae547c78f28668c7702e56892540724a6d6bd`. Draft
+  [#516](https://github.com/ribhupanwar/whoop-mg-client/pull/516) targets #515's
+  feature branch. No merge, main edit or #515 edit.
+- Completed numerical V2 safeguards, conservative opt-in RR continuity and
+  midrank ablations, explicit RR-pair retention diagnostics, replay gap counting
+  and standalone replay build repair. Corrected obsolete Python gap/coverage
+  behavior with regressions; no production V1 physiological tuning.
+- Executed: 117 native Swift tests pass; 21 V1 fixture outputs and original trace
+  fields exactly match reference; Python suite 861 tests OK (2 skips, 7 expected
+  failures). Swift/Python label agreement is only 17/21 fixtures, not full parity.
+  Actual replay wrapper executes all 21 variants and conserves duration.
+- Public Sleep-Accel files inspected with checksum verification: signal cadence
+  is incompatible with unchanged observed-HR coverage gates. Offline participant-
+  independent evaluator implemented/tested; no PSG accuracy claim. No private
+  hardware captures or reachable PC bridge available for independent replay.
+- Owner now explicitly wants an independent standalone STRAP app, its own
+  calculations/design and direct band data. Matching or copying the official
+  app is not the accuracy target; this clarification supersedes earlier visual-
+  parity assumptions for new work. Scientific validity remains required.
+- A separate worker owns `fix/sleep-recording-reliability`. Tested duplicate
+  detector/timezone/respiration candidates are preserved as research patches
+  and evidence, not applied again in #516. Coordinate via
+  `docs/handoff/INDEPENDENT_RELIABILITY_REVIEW.md`.
+- Full progress, reproduction, source references and current CI observations:
+  `docs/handoff/SLEEP_CLASSIFICATION_CORRECTNESS_HANDOFF.md`. Exact-head iOS,
+  watch, IPA and six-platform protocol completion must be checked before any
+  integration; Linux tests are not device acceptance.
