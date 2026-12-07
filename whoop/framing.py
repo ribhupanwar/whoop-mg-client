@@ -106,6 +106,7 @@ class FrameReassembler:
         self._buffer = bytearray()
         self.dropped_bytes = 0
         self.bad_frames = 0
+        self.unsupported_format_headers = 0
 
     def feed(self, chunk: bytes) -> list[bytes]:
         self._buffer.extend(chunk)
@@ -118,6 +119,16 @@ class FrameReassembler:
                 del self._buffer[0]
                 self.dropped_bytes += 1
                 continue
+            if self.profile.name == "gen5" and self._buffer[1] != 0x01:
+                # Unknown formats do not establish format-1 length semantics.
+                # Reject the header before an arbitrary declared size can hold
+                # later valid frames. Preserve the observation for diagnostics.
+                if self.profile.header_valid(self._buffer):
+                    self.unsupported_format_headers += 1
+                del self._buffer[0]
+                self.dropped_bytes += 1
+                self.bad_frames += 1
+                continue
             if not self.profile.header_valid(self._buffer):
                 del self._buffer[0]
                 self.dropped_bytes += 1
@@ -125,7 +136,10 @@ class FrameReassembler:
                 continue
             declared = self.profile.declared_len(self._buffer)
             total = self.profile.total_len(declared)
-            if declared < 4 or total > 65535:
+            invalid_gen5_length = self.profile.name == "gen5" and (
+                declared < 8 or declared % 4 != 0
+            )
+            if declared < 4 or total > 65535 or invalid_gen5_length:
                 del self._buffer[0]
                 self.dropped_bytes += 1
                 continue
