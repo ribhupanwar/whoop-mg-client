@@ -1,91 +1,124 @@
 # Sleep Staging V2 — engineering handoff
 
 Branch: feat/sleep-staging-v2-shadow-validation. Draft PR: #515. Base main: 8d226f5c7a53ac6d262edb821a5755a4a39b8e09 (includes #485, #502, #509, #514).
-Updated: 2026-12-07 (fourth session). Head at start of this session: 5ad5fa78a00e9e1e6ebddc90a0d687be03a0f26a (ChatGPT: UI export). Latest head after this session's commits: see commit log below.
-Tooling: GitHub read/write via connector only. No Swift compiler, no Xcode, no test execution, no real-night data here. The connector shows job status and IDs, not job logs. Compile and XCTest results must be read from GitHub Actions by the owner or ChatGPT.
+Updated: 2026-12-07 (fifth session). Head at start of session: 0fe70db4b0a45ceb0c0396a2ef08d85b17b5af9c (ChatGPT). Latest head after this session: see commit log.
+Tooling: GitHub read/write via connector only. No Swift compiler, no Xcode, no test execution, no real-night data here. The connector shows job status and IDs, not logs. Compile and XCTest results must be read from GitHub Actions by the owner or ChatGPT.
 
 ## Source of truth
-This file is a log, not the spec. Re-read the code and the PR diff before relying on it. Research: docs/research/SLEEP_STAGING_V2_RESEARCH.md (round 1) and docs/research/SLEEP_STAGING_V2_RESEARCH_ROUND2.md (round 2). Audit: docs/research/SLEEP_STAGING_V2_SOURCE_AUDIT.md.
+This file is a log, not the spec. Re-read the code and the PR diff before relying on it.
+Research: docs/research/SLEEP_STAGING_V2_RESEARCH.md (round 1), docs/research/SLEEP_STAGING_V2_RESEARCH_ROUND2.md (round 2, corrected in 2af7738).
+Audit: docs/research/SLEEP_STAGING_V2_SOURCE_AUDIT.md.
 
 ## Commit log (this branch, recent)
-- 9987199 personal HR baseline builder, V2 feature tests, offline replay CLI, research round 1, handoff.
-- 712f2e8 bounded deterministic diagnostics exporter (new file `ios/Strap/Analysis/SleepStagingDiagnosticsExport.swift`).
-- e9f76b6 export-to-replay round-trip test (new file `ios/StrapTests/SleepStagingDiagnosticsExportTests.swift`).
+- 9987199 personal HR baseline builder, V2 feature tests, offline replay CLI, research round 1.
+- 712f2e8 diagnostics exporter (new file).
+- e9f76b6 export-to-replay round-trip test (new file).
 - 593bf97 merge of main 8d226f5.
-- 8b13c46 handoff (third session).
-- 5ad5fa7 ChatGPT: opt-in export from the saved archive. Changes:
-  - `SleepStagingDiagnosticsExport.swift`: sensor CSV computed once; `write` uses `[.atomic, .completeFileProtection]`.
-  - `BandLink.swift`: new `exportSleepStagingDiagnostics()` reads `archiveWriter.samples(from:through:)`, runs the diagnostics in `Task.detached(priority: .utility)`, writes to Caches/sleep-staging-exports/<UUID>, adds provenance.txt, and cancels if the session changes.
-  - `SleepAnalysisView.swift`: button "Export Sleep Staging Diagnostics" (accessibility id `sleep.exportStagingDiagnostics`), ShareLink for the CSV files, hint about privacy.
-- 0074995 research round 2 (new file `docs/research/SLEEP_STAGING_V2_RESEARCH_ROUND2.md`).
+- 8b13c46, 7f18936 handoff updates.
+- 0074995 research round 2.
+- 5ad5fa7 ChatGPT: opt-in UI export from saved archive (BandLink.swift, SleepAnalysisView.swift, exporter).
+- 0fe70db ChatGPT: unclamped NN coverage ratio, over-delivery flag, prior-night CLI baseline, RMSSD coverage-only and quiescence-only ablations, test updates.
+- 2af7738 research round 2 corrections and new sections (REM/Light/Awake, transitions).
+- 4297e89 cleanup policy for export folders (new file `ios/Strap/Analysis/SleepStagingExportCleanup.swift`).
+- 3d16468 cleanup policy tests (new file `ios/StrapTests/SleepStagingExportCleanupTests.swift`).
 - (this session) handoff update: this file.
 
-## Review of ChatGPT commit 5ad5fa7 (read from diff, not compiled)
-- UI export is opt-in, runs off the main thread, is cancelled when the session changes, and is labelled as experimental. Production V1 is not touched.
-- UNVERIFIED compile dependencies: `archiveWriter.samples(from:through:)` with a `Result`-based completion (`continuation.resume(with:)`), `session.lifecycleID`, `session.movementBouts` used as `wakeEvents`, and `SleepPeriod` argument types. Compile result must be checked on the exact head.
-- Bounded memory: the export reads up to 24 hours of samples into one array and then runs 10+ replay variants. The bound is the 24-hour cap, not a streaming design. "Bounded" is therefore true only in the sense of a fixed cap. Not measured.
-- Storage gap: each export creates a UUID folder under Caches and nothing deletes old folders. Add a cleanup policy (delete on next export or keep the last N).
-- Privacy: the sensor CSV contains raw per-second HR, accelerometry and gravity for the night. The hint in the view warns about this. Keep it.
-
 ## CI status
-- Head e9f76b6, run 47751632686: protocol-tests (5 of 6 jobs) SUCCESS, protected-algorithms SUCCESS. The windows 3.11 protocol job was in progress at the last check.
-- iOS build-test-ipa and build-test-watch: not seen on e9f76b6 or 8b13c46. Earlier, on 9987199, build-test-watch passed and build-test-ipa was in progress. No check runs were visible on 8b13c46 at the last check (total_count 0). Whether iOS jobs ran on 5ad5fa7 or later heads is UNVERIFIED.
-- Algorithm-freeze job: not visible in any check-run list read this session. UNVERIFIED.
-- Action for owner or ChatGPT: confirm iOS build-test-ipa, build-test-watch and algorithm-freeze on the exact head. Report failing run and job IDs. The connector cannot read the logs.
+- Head e9f76b6, run 47751632686: protocol-tests (5 of 6) SUCCESS, protected-algorithms SUCCESS. Windows 3.11 protocol job was in progress at last check.
+- Head 0fe70db and later: no check runs visible to the connector at last check.
+- iOS build-test-ipa, build-test-watch and algorithm-freeze: NOT visible on any head this session. UNVERIFIED.
+- Action for owner or ChatGPT: confirm the iOS and algorithm-freeze jobs on head 4297e89 or later. Report failing run and job IDs. ChatGPT handles log inspection.
 
-## Done and verified by reading code (not executed)
-- Production V1 default path: `V2Options()` adds exact zeros/ones, keeps the original transition table, and keeps latency guards on. V2 features are computed but scored only when a non-default option is set. `stage(v2: nil)` and `stage(v2: V2Options())` are asserted equal by tests.
-- RR features (SleepStager.rrQuality): RMSSD is the root mean square of successive differences between consecutive clean beats within one packet-second step (floor difference <= 1), withheld below 20 pairs. SDNN is the sample SD of clean NN beats over a ±90 s window, withheld below 20 beats. Artifact rule: beat outside 300–2000 ms, or more than 20% from the median of its ±2 neighbours. Rejected beats break pairs. Nothing is bridged.
-- Packet semantics (V18Decoder, read this session): at most 4 RR slots per second (`maxRRCount = 4`). Decoder accepts RR in 200–3000 ms; the stager further filters to 300–2000 ms. Identical consecutive RR values are legitimate and are NOT deduplicated at beat level. Record-level dedupe keeps one packet per second (SleepStager.preferRecord).
-- NN coverage (current behaviour): clean beats / beats implied by measured HR over the same ±90 s window. CLAMPED to 1, so over-delivery is hidden. Raw-ratio field NOT yet added (see Not done).
-- RMSSD Deep term is gated on artifact fraction, optional NN coverage and optional positive motion quiescence. The z-score population uses the same gate.
-- SDNN and NN count: computed and exported; NOT used in any emission. Diagnostic only. Round-2 research supports keeping SDNN diagnostic.
-- Respiratory regularity (RSA peakedness, 0.15–0.40 Hz) IS used in V1 (weight 0.6 on Deep versus REM). It is RR-derived and contributes to production V1 classification.
-- Non-causal normalization: per-night z-scores of HR, HR SD, motion and RSA use the whole night, including future epochs. Local HR z uses ±45 min. The in-night reference is non-causal. These are retrospective-analysis properties, not real-time inference. The 30 s grid is also whole-night.
-- Personal HR baseline: `nightHRSummary`, `personalBaseline` (>=5 usable nights, median of medians, median of MADs), `priorNightBaselines` (only earlier nights, 28-night window), `leaveOneOutBaselines` (retrospective only). Blend weight min(0.5, nights/28) in the scorer.
-- Personal baseline in the replay CLI: NOT connected. `tools/replay_staging_v2.swift` runs only `SleepStagerReplay.standardVariants`. `personalizedVariants` is not called by the CLI.
-- Trace CSV (`SleepStagerReplay.traceCSV`): per-epoch HR, HR SD, flatness percentile, motion, RSA, RMSSD, SDNN, NN count/coverage, local and robust HR z, gate and latency penalties, V2 terms, per-stage scores, local margin, overrides and missing-feature flags.
-- Ablations present (default off): deep latency guard, missing flatness neutral, flatness gate scale, Deep log-prior offset, Light->Deep transition scale, robust relative-HR Deep term, RMSSD Deep term, and bundled `rmssd_deep_0_3_gated` (weight + NN coverage + quiescence together).
-- Ablations still missing (mission list): NN coverage alone, quiescence alone, SDNN evidence (intentionally not added per round-2 research), Deep entry and exit transition costs separately (only Light->Deep scale exists), REM temporal prior, Awake override behaviour.
-- Diagnostic exporter: `sensorCSV` writes raw per-second input in the replay CLI schema, unmodified records, refuses empty windows and >200,000 rows. `diagnostics()` bundles sensor.csv, trace CSVs and summary.csv. Round-trip test added (synthetic).
-- UI export: present (ChatGPT, 5ad5fa7). See review above.
+## Physiological review of 0fe70db (read from diff, not compiled)
+- NN coverage raw ratio: computed before clamping. Over-delivery flag = raw > 1. Correct. The clamped gate (>= minNNCoverage) is unchanged, so production and candidate decisions are unchanged.
+- Coverage denominator: beats implied by measured HR in the same ±90 s window. Over-delivery means more clean beats than HR implies. This can indicate HR under-counting, duplicated beats, or RR from a neighbouring second. It is a diagnostic, not a classification input. Keep it so.
+- Prior-night baseline in the CLI: each prior night is staged with production V1 and reduced to a small HR summary. Validation rejects prior windows that overlap or follow the target night, and rejects overlapping priors. Only summaries are retained. No future data enters the baseline. Correct.
+- Caveat: prior nights are staged on the same device with V1, so a systematic V1 bias would also be inside the baseline. Acceptable for a baseline; note it when reporting results.
+- Minor: the CLI accepts at most 28 priors and passes the trace-derived summary into `priorNightBaselines`, which uses only the last 28. Consistent.
+- Compile dependency: the replay script now compiles `SleepStagerPersonalization.swift`. Verify in CI that the script compile list matches file names exactly.
+- No issue found that changes V1 output. No issue found in the RMSSD ablations.
 
 ## Research status
-- Round 1 (`SLEEP_STAGING_V2_RESEARCH.md`): excerpt-level. PhysioNet multi-night HR+accelerometry dataset identified (no RR, so only HR-level terms can be tested on it).
-- Round 2 (`SLEEP_STAGING_V2_RESEARCH_ROUND2.md`): excerpt-level. Key findings:
-  - RMSSD outperforms SDNN in ultra-short windows (PLoS One 2015 PMC4586373; PMC6932379).
-  - Coverage correlates with PPG-based staging agreement (PMC7653690, ρ≈0.25).
-  - WHOOP breathing-variability idea is a secondary report only (UNVERIFIED).
-  - NOOP repository README confirms a comparable project with cited methods. Its stager source was NOT read.
-- Research corrections (must be fixed in round 2):
-  1. PMC7653690 is labelled "Sleep Breath / PMC" in the doc. The journal name was not verified. Treat as unknown until checked.
-  2. The row "RSA and HRV by sleep stage" cites PMC10244431 and PMC8923916. The LF/HF and RSA statement actually comes from the Dovepress article "It is All in the Wrist" (https://dovepress.com/it-is-all-in-the-wrist-wearable-sleep-staging-in-a-clinical-population-peer-reviewed-fulltext-article-NSS). Correct the citation.
-  3. The attribution "Altini and Kinnunen" for PMC8271886 is inferred from a different article's text. Verify the authors from the PMC record.
-- Not done in research: full-text reading of any source; NOOP stager source; Atria source; OpenStrap sleep-stager source; WHOOP patent claims; PhysioNet data itself.
+- Round 2 corrections applied in the document (not only here): PMC7653690 journal unverified and title given; RSA/LF attribution moved to the Dovepress article; Altini and Kinnunen marked UNVERIFIED; PMC6932379 identifier mismatch flagged; WHOOP 2.0 validation title given.
+- Round 2 new findings:
+  - SDNN weaker than RMSSD at 10–120 s windows (PLoS One 2015; PMC6932379 identifier unverified).
+  - NN coverage correlates with PPG staging agreement (PMC7653690, rho ~0.25, excerpt).
+  - REM is the weakest class in wrist staging (Nat Sci Sleep 2021, kappa 0.55 for REM vs 0.62 overall).
+  - Main confusions are light/REM and light/wake (Embletta study, PMC IOP 10.1088/1361-6579/aa9047).
+  - Quiet wake is the main actigraphy failure; HR rise during quiet periods is the cue to use (review excerpts).
+  - Transition matrices: STRAP's current values are not literature values. Literature table PMC6592508 still to read.
+- Still UNVERIFIED: WHOOP breathing-variability report, patents 10321871 / 9655559 / 11207021 / 11877861 assignees and claims, NOOP and Atria stager source.
+- Not done: full-text reading of any source; NOOP/Atria/OpenStrap stager source.
 
-## Not done / blocked (this session)
-- Raw NN coverage ratio and over-delivery diagnostic in `SleepStager.rrQuality`. Requires editing the 1000-line `SleepStager.swift`. The connector can only rewrite whole files, and a full rewrite of that file in one call is too error-prone without a compiler.
-- Personal baseline in the replay CLI. Needs a multi-night input design (CLI takes one export). Requires a deliberate rewrite of the CLI file and a test.
-- Remaining default-off ablations (listed above). Same blocker as the NN raw ratio: they require hooks inside `SleepStager.baseEmissions` and `stageEpochs`.
-- REM, Light and Awake candidates: no evidence-backed term added. Round-2 research suggests REM-specific terms should come from LF, HR-level and RSA differences, tested separately. No retained-night traces are available.
-- UI cleanup for old export folders (see Review above).
+## Export memory analysis (estimate, not measured)
+Worst case, 24-hour window (86,400 seconds):
+- `archiveWriter` result: ~86,400 V18Sample values, each with several arrays and optionals. Rough estimate 200–400 bytes each, so ~17–35 MB.
+- `SleepStagingDiagnosticsExport.sensorCSV`: one string of ~86,400 lines of ~100 bytes, so ~9 MB, plus the array of formatted line strings before joining (roughly 2x peak during join).
+- `SleepStagerReplay.run`: 10–13 variants, each with a trace of ~2,880 StageDecisionEvidence rows (~300 bytes each), all retained in `comparison.allResults` until the function returns. ~8–10 MB.
+- `traceCSV` per variant: builds a line array and a joined string, ~1 MB each at peak; all trace CSV strings are held in the `files` dictionary before writing.
+- Estimated peak: ~60–90 MB in the worst case, dominated by the sample array and the simultaneous retention of all variant traces and CSV strings. Not measured on device.
 
-## Recommended next steps (in order)
-1. Owner or ChatGPT: check iOS build-test-ipa, build-test-watch and algorithm-freeze on the exact head. Report run and job IDs for any failure.
-2. Owner or ChatGPT: inspect the compile dependencies in BandLink export (see review).
-3. Owner or ChatGPT: add a cleanup policy for `sleep-staging-exports` in Caches.
-4. Connector or next session: add the raw NN coverage field and over-delivery flag to `SleepStager.rrQuality`, as new fields only, with a test that default output is unchanged. Do this from a local checkout if possible, to avoid rewriting the whole file.
-5. Connector or next session: connect `personalizedVariants` to the CLI using `priorNightBaselines`. Needs a CLI design: accept a directory of prior-night exports.
-6. Add the missing ablation switches one at a time, each default-off, each with a test and a row in `ablations`.
-7. Only after owner-run replay on retained nights: REM, Light and Awake hypotheses, default-off.
-8. Fix the three research citation corrections above.
-9. Keep V2 shadow-only. No promotion without independent real-night multi-night validation and owner approval.
+Bounded-processing opportunities (in order of value):
+1. Write each variant's trace CSV to disk as soon as it is produced, and release that variant's trace. Removes the simultaneous retention of all variants.
+2. Stream the sensor CSV to a FileHandle in chunks instead of building the full string and joining. Removes the ~2x join peak.
+3. Compute the summary CSV from the per-variant summaries as they are produced, not from retained results.
+4. Hold the raw sample array only as long as the sensor CSV and the replay run need it. Release it before writing trace files.
+5. Keep the 24-hour cap, but add a tighter default (for example 14 hours) and report the cap in provenance.txt when it trims a window.
+6. Keep `Task.detached(priority: .utility)` as is. Measure the wall-clock time on device before tuning.
+
+These changes touch `SleepStagingDiagnosticsExport.swift` (owned by this branch) and the call site in BandLink (owned by ChatGPT). Do items 1–4 in the exporter first, which is safe to do here.
+
+## Cleanup policy (new)
+- `SleepStagingExportCleanup.prune(root:keepCount:keep:)` keeps the newest N UUID folders (default 3), never deletes folders in `keep`, ignores non-UUID entries, files and symlinks, and returns the removed URLs. Tests added (3d16468).
+- Not yet called. BandLink should call it after a successful export, with the folder just created in `keep`, and run it off the main thread. This is a one-line call in BandLink (ChatGPT's file).
+
+## Done and verified by reading code (not executed)
+- Production V1 default path: `V2Options()` adds exact zeros/ones, keeps the transition table, and keeps latency guards on. `stage(v2: nil)` and `stage(v2: V2Options())` asserted equal by tests.
+- RR features: RMSSD over consecutive clean beats within one packet-second step (floor difference <= 1), withheld below 20 pairs. SDNN over clean NN beats in ±90 s, withheld below 20. Artifact rule: beat outside 300–2000 ms or >20% from the median of ±2 neighbours. Rejected beats break pairs.
+- Packet semantics: at most 4 RR slots per second. Identical consecutive RR values are kept (not deduplicated). Record-level dedupe keeps one packet per second.
+- NN coverage: clamped gate plus raw ratio and over-delivery flag (0fe70db).
+- RMSSD ablations: `rmssd_deep_0_3`, `rmssd_deep_0_3_coverage_only`, `rmssd_deep_0_3_quiescence_only`, `rmssd_deep_0_3_gated`.
+- Respiratory regularity is used in V1 (weight 0.6, Deep versus REM).
+- SDNN and NN count: diagnostic only. No weight. Research supports keeping it so.
+- Non-causal normalization: per-night z-scores and in-night HR reference use the whole night. Retrospective analysis only, not real-time.
+- Personal HR baseline: built from prior nights only (CLI and library). Blend weight min(0.5, nights/28).
+- Personalized variants in the CLI: connected by ChatGPT (0fe70db) when at least five usable prior nights are supplied.
+- Export: sensor CSV in replay schema; round-trip test (synthetic); UI export by ChatGPT.
+
+## Ablations still missing (default-off, require SleepStager edit)
+- NN coverage gate alone (exists as coverage-only variant; treated as done for RMSSD).
+- Quiescence gate alone (done for RMSSD).
+- Deep exit cost (separate from entry, which exists as `lightToDeepTransitionScale`).
+- Deep dwell guard (minimum-run requirement for Deep, applied in a post-pass so V1 is untouched when off).
+- REM temporal prior off.
+- Awake override behaviour off (state-3 override).
+- Cardiac wake evidence kept on when quiet and HR clearly above baseline (candidate from section 4 of the research).
+- Missing-flatness handling: exists as `missingFlatnessNeutral`. Done.
+
+These need hooks inside `SleepStager.baseEmissions`, `stageEpochs` and `viterbi`. The connector cannot safely edit that 1000-line file. Next session with a local checkout, or ChatGPT, should implement them one at a time, each with a test.
+
+## Not done in this session
+- Ablations listed above (need SleepStager edit).
+- Memory changes in the exporter (items 1–4 above). Could be done next session in the exporter file.
+- Calling the cleanup policy from BandLink (ChatGPT).
+- Reading NOOP / Atria / OpenStrap stager source.
+- Reading PMC6592508 transition table values.
+- Device measurement of export memory and wall-clock time.
 
 ## Known limitations to keep in mind
 - RR statistics use synthetic within-second beat times. Pairs break across seconds with no beat start (more often at low HR).
 - RMSSD and SDNN windows (±90 s, about 3.5 minutes) are not comparable to published epoch-level or 5-minute values.
 - `percentileRank` of a missing flatness value returns 0.5 in V1 (Deep penalty 1.25). `missingFlatnessNeutral` is the V2 ablation.
 - NN coverage denominator comes from measured HR, which can itself be a sensor artifact.
+- Non-causal in-night normalization. Not usable for real-time inference without redesign.
 - The Dec 7 comparison is agreement with a consumer product on one night. Do not tune to it.
 - Agreement with a consumer wearable is agreement, not accuracy.
-- Non-causal in-night normalization. Not usable for real-time inference without redesign.
+
+## Recommended next steps (in order)
+1. Owner or ChatGPT: check iOS build-test-ipa, build-test-watch and algorithm-freeze on head 4297e89 or later. Report failing run and job IDs.
+2. ChatGPT: call `SleepStagingExportCleanup.prune` from BandLink after a successful export, off the main thread, with the new folder in `keep`.
+3. Exporter memory items 1–4 (safe to do in `SleepStagingDiagnosticsExport.swift`), with a test that output is unchanged.
+4. SleepStager ablation hooks (deep exit cost, Deep dwell guard, REM prior off, Awake override off, cardiac wake when quiet), one at a time, each default-off, each with a test. Local checkout or ChatGPT.
+5. Read PMC6592508 transition values and the NOOP stager source before any change to transition values.
+6. Device run: measure export peak memory and wall-clock time on a real night, and record the numbers here.
+7. Keep V2 shadow-only. No promotion without independent real-night multi-night validation and owner approval.
