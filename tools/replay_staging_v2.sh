@@ -27,7 +27,6 @@ extract_type() {
 cp tools/replay_staging_v2.swift "$scratch/main.swift"
 "${SWIFTC:-swiftc}" -O -module-cache-path "$scratch/modules" \
     ios/Strap/Protocol/{V18Record,Gen5Frame,BandChecksums}.swift \
-    ios/Strap/Band/HistoricalCaptureRecovery.swift \
-    ios/Strap/Analysis/{Hrv,SleepDetect,SleepStager,SleepStagerReplay,SleepStagerPersonalization}.swift \
+    ios/Strap/Analysis/{Hrv,SleepStager,SleepStagerReplay,SleepStagerPersonalization}.swift \
     "$scratch/"*.swift -o "$scratch/replay"
 "$scratch/replay" "$capture" "$output" "$@"

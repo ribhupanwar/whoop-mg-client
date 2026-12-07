@@ -12,7 +12,7 @@ import Foundation
 /// reimplemented here from the description (no code copied):
 ///   1. per-night z-scores of HR, 5-minute HR variability, movement fraction
 ///      and R-R RSA regularity;
-///   2. a deep gate on the night's own 11-minute HR-flatness percentile;
+///   2. a deep gate on the night's own 12-minute HR-flatness percentile;
 ///   3. a soft sleep-cycle prior (deep early, REM rising) plus REM/deep latency
 ///      guards measured from one session-level sustained onset;
 ///   4. a wake gate on peak jerk relative to the night's own quiescent floor;
@@ -78,7 +78,7 @@ enum SleepStager {
         /// false removes the V1 subtraction of up to 3.0 from Deep during the
         /// first 20 minutes after session onset (ablation of audit finding 3).
         var deepLatencyGuardEnabled = true
-        /// true gives an epoch with no 11-minute HR-flatness value no Deep gate
+        /// true gives an epoch with no 12-minute HR-flatness value no Deep gate
         /// penalty instead of V1's median-rank penalty of 1.25 (finding 7).
         var missingFlatnessNeutral = false
         /// Multiplies the rank-based flatness gate (finding 2). 1 = V1.
@@ -104,14 +104,61 @@ enum SleepStager {
         var rmssdDeepWeight = 0.0
         var minRMSSDPairs = 20
         var maxRRArtifactFraction = 0.2
-        /// Minimum fraction of the beats expected from the window's measured HR
-        /// that must survive as clean NN beats before RMSSD may score. 0 = no
+        /// Minimum fraction of the beats expected from the window's measured
+        /// HR that must survive as clean NN beats before RMSSD may score. 0 = no
         /// coverage gate (neutral default).
         var minNNCoverage = 0.0
         /// true lets the RMSSD term score only epochs with positive evidence of
         /// motion quiescence, like the relative-HR term. Wrist-PPG interbeat
         /// intervals are least reliable during movement.
         var rmssdRequiresQuiescence = false
+        /// Shadow-only. Percentile for the flatness gate uses the midrank
+        /// (values below plus half the ties) instead of V1's upper bound, so a
+        /// tied low group is not ranked as if it sat above the 75th percentile.
+        var midrankFlatnessRank = false
+        /// Shadow-only. Preserve staging-rejected RR slots as boundaries and
+        /// split RSA at rejected beats. Never infer beat continuity from HR in
+        /// an empty RR second: V18 packet anchor/order remain unverified.
+        var strictRRContinuity = false
+
+        /// Replaces non-finite or out-of-domain experimental values with the V1
+        /// neutral setting. Without this, one NaN reaches the Viterbi scores and
+        /// selects stages silently.
+        func sanitized() -> V2Options {
+            // Arithmetic safety, not a physiological weight limit. Even a
+            // representable Int-sized epoch array can accumulate these bounded
+            // coefficients without overflowing Double. Finite alone is unsafe
+            // (e.g. greatestFiniteMagnitude * the 3.75 flatness penalty).
+            let arithmeticLimit = sqrt(Double.greatestFiniteMagnitude)
+            func coefficient(_ value: Double, _ neutral: Double) -> Double {
+                value.isFinite && abs(value) <= arithmeticLimit ? value : neutral
+            }
+            func nonNegative(_ value: Double, _ neutral: Double) -> Double {
+                value.isFinite && value >= 0 ? value : neutral
+            }
+            var options = self
+            options.flatnessGateScale = coefficient(nonNegative(flatnessGateScale, 1.0), 1.0)
+            options.deepPriorOffset = coefficient(deepPriorOffset, 0)
+            options.lightToDeepTransitionScale = nonNegative(lightToDeepTransitionScale, 1.0)
+            options.deepToLightTransitionScale = nonNegative(deepToLightTransitionScale, 1.0)
+            options.robustHRDeepWeight = coefficient(robustHRDeepWeight, 0)
+            options.rmssdDeepWeight = coefficient(rmssdDeepWeight, 0)
+            // A larger positive requirement intentionally withholds the feature.
+            options.minRMSSDPairs = minRMSSDPairs > 0 ? minRMSSDPairs : 20
+            options.maxRRArtifactFraction = maxRRArtifactFraction.isFinite
+                && (0...1).contains(maxRRArtifactFraction) ? maxRRArtifactFraction : 0.2
+            // Values >1 intentionally withhold RMSSD (existing gate ablation).
+            // Keep that fail-closed sentinel instead of turning the gate off.
+            options.minNNCoverage = nonNegative(minNNCoverage, 0)
+            if let baseline = personalBaseline,
+               baseline.nights < 0 || !baseline.medianHR.isFinite || !baseline.madHR.isFinite
+                || !(35...220).contains(baseline.medianHR) || !(0...185).contains(baseline.madHR) {
+                // Summaries originate from the same accepted HR range. These
+                // bounds reject malformed inputs; they do not change HR gates.
+                options.personalBaseline = nil
+            }
+            return options
+        }
 
         /// Hypothesis candidate. Chosen from physiology and the source audit,
         /// NOT fitted to any night. Requires multi-night validation.
@@ -137,6 +184,8 @@ enum SleepStager {
                 ("v2_defaults_equal_v1", V2Options()),
                 ("no_deep_latency_guard", with { $0.deepLatencyGuardEnabled = false }),
                 ("missing_flatness_neutral", with { $0.missingFlatnessNeutral = true }),
+                ("flatness_midrank", with { $0.midrankFlatnessRank = true }),
+                ("strict_rr_continuity", with { $0.strictRRContinuity = true }),
                 ("flatness_gate_half", with { $0.flatnessGateScale = 0.5 }),
                 ("deep_prior_plus_0_6", with { $0.deepPriorOffset = 0.6 }),
                 ("light_to_deep_x2", with { $0.lightToDeepTransitionScale = 2.0 }),
@@ -194,6 +243,8 @@ enum SleepStager {
         var rmssd: Double? = nil
         var sdnn: Double? = nil
         var rrPairs: Int = 0
+        var rrEligibleAdjacentPairs: Int = 0
+        var rrAdjacentPairRetention: Double? = nil
         var nnBeats: Int = 0
         var rrArtifactFraction: Double? = nil
         var nnCoverage: Double? = nil
@@ -227,6 +278,7 @@ enum SleepStager {
                       decisionSink: (([StageDecisionEvidence]) -> Void)?,
                       shadowV16: Bool = false,
                       v2: V2Options? = nil) -> SleepStaging {
+        let v2 = v2.map { $0.sanitized() }
         let start = period.startUnix
         let end = period.endUnix + 1  // SleepPeriod's end is inclusive
         guard end > start else {
@@ -253,7 +305,8 @@ enum SleepStager {
         for (second, sample) in records {
             secHR[second] = Double(sample.heartRate)
             secGravity[second] = finiteGravity(sample)
-            rrBySecond[second] = validRR(sample)
+            rrBySecond[second] = (v2?.strictRRContinuity ?? false)
+                ? sample.rrIntervalsMS.map(Double.init) : validRR(sample)
             if let accel = sample.dynamicAccelG, accel.isFinite, accel >= 0 {
                 secDynamicAccel[second] = accel
             }
@@ -493,11 +546,31 @@ enum SleepStager {
         let artifactFraction: Double?
         let nnCoverage: Double?
         let nnCoverageRaw: Double?
+        /// Adjacent clean array entries before the timestamp continuity gate.
+        /// This is an observed candidate-pair denominator, NOT true beat count.
+        var eligibleAdjacentPairs: Int = 0
+        var adjacentPairRetention: Double? {
+            eligibleAdjacentPairs > 0 ? Double(pairs) / Double(eligibleAdjacentPairs) : nil
+        }
         var nnOverDelivery: Bool? { nnCoverageRaw.map { $0 > 1 } }
     }
 
+    private static func cleanRRMask(_ beats: [(t: Double, rr: Double)]) -> [Bool] {
+        var clean = [Bool](repeating: false, count: beats.count)
+        for index in beats.indices {
+            let rr = beats[index].rr
+            guard rr.isFinite, beats[index].t.isFinite, (rrMinMS...rrMaxMS).contains(rr) else { continue }
+            let neighbors = beats[max(0, index - 2)...min(beats.count - 1, index + 2)]
+                .map(\.rr).filter { $0.isFinite && (rrMinMS...rrMaxMS).contains($0) }
+            let median = Stats.median(neighbors)
+            clean[index] = abs(rr - median) <= 0.20 * median
+        }
+        return clean
+    }
+
     static func rrQuality(_ beats: [(t: Double, rr: Double)], minPairs: Int = 20,
-                          expectedBeats: Double? = nil) -> RRQuality {
+                          expectedBeats: Double? = nil,
+                          observedSeconds: Set<Int>? = nil) -> RRQuality {
         let count = beats.count
         func rawCoverage(_ clean: Int) -> Double? {
             guard let expected = expectedBeats, expected.isFinite, expected > 0 else { return nil }
@@ -515,20 +588,15 @@ enum SleepStager {
                              nnCoverage: count < 3 ? coverage(0) : nil,
                              nnCoverageRaw: count < 3 ? rawCoverage(0) : nil)
         }
-        var clean = [Bool](repeating: false, count: count)
-        for index in 0..<count {
-            let rr = beats[index].rr
-            guard rr.isFinite, beats[index].t.isFinite, (rrMinMS...rrMaxMS).contains(rr) else { continue }
-            let lo = max(0, index - 2)
-            let hi = min(count - 1, index + 2)
-            let median = Stats.median(beats[lo...hi].map(\.rr))
-            clean[index] = abs(rr - median) <= 0.20 * median
-        }
+        let clean = cleanRRMask(beats)
         var sumSquares = 0.0
         var pairs = 0
+        var eligiblePairs = 0
         for index in 1..<count where clean[index] && clean[index - 1] {
+            eligiblePairs += 1
             guard beats[index].t > beats[index - 1].t,
-                  floor(beats[index].t) - floor(beats[index - 1].t) <= 1 else { continue }
+                  beatSecondsContiguous(beats[index - 1].t, beats[index].t, observed: observedSeconds)
+            else { continue }
             let diff = beats[index].rr - beats[index - 1].rr
             sumSquares += diff * diff
             pairs += 1
@@ -541,7 +609,22 @@ enum SleepStager {
         let sdnn: Double? = cleanCount >= max(2, minPairs) ? Stats.sampleStdev(cleanRR) : nil
         return RRQuality(rmssd: rmssd, sdnn: sdnn, pairs: pairs, nnBeats: cleanCount,
                          artifactFraction: artifact, nnCoverage: coverage(cleanCount),
-                         nnCoverageRaw: rawCoverage(cleanCount))
+                         nnCoverageRaw: rawCoverage(cleanCount), eligibleAdjacentPairs: eligiblePairs)
+    }
+
+    /// The V1 floor-second rule is a conservative packet-continuity check, not
+    /// proof of adjacent physiological beats. Measured HR in an empty RR second
+    /// must NEVER relax it. An observed set may only restrict the endpoints.
+    static func beatSecondsContiguous(_ before: Double, _ after: Double, observed: Set<Int>?) -> Bool {
+        guard before.isFinite, after.isFinite, after > before else { return false }
+        let lo = floor(before)
+        let hi = floor(after)
+        guard hi - lo <= 1 else { return false }
+        if let observed {
+            guard let first = Int(exactly: lo), let last = Int(exactly: hi),
+                  observed.contains(first), observed.contains(last) else { return false }
+        }
+        return true
     }
 
     private struct RawFeature {
@@ -572,6 +655,8 @@ enum SleepStager {
         let rmssd: Double?
         let sdnn: Double?
         let rrPairs: Int
+        let rrEligibleAdjacentPairs: Int
+        let rrAdjacentPairRetention: Double?
         let nnBeats: Int
         let rrArtifactFraction: Double?
         let nnCoverage: Double?
@@ -612,6 +697,9 @@ enum SleepStager {
         func windowStd(_ lo: Int, _ hi: Int) -> Double? {
             moments.standardDeviation(lo: max(start, lo), hi: min(end, hi))
         }
+        // Optional shadow restriction, never permission to bridge empty RR.
+        let strictRR = v2?.strictRRContinuity ?? false
+        let observedSet: Set<Int>? = strictRR ? Set(secHR.keys) : nil
 
         var raws: [RawFeature] = []
         var allJerks: [Double] = []
@@ -675,9 +763,15 @@ enum SleepStager {
                     gravityPairCount: jerks.count,
                     jerkMax: jerks.max() ?? 0,
                     dynamicMotionFraction: dynamicMotionFraction,
-                    respReg: valid ? (shadowV16 ? shadowRespRegularity(beats) : respRegularity(beats)) : nil,
+                    respReg: valid
+                        ? (shadowV16
+                            ? shadowRespRegularity(beats)
+                            : (strictRR ? strictRespRegularity(beats)
+                                : respRegularity(beats)))
+                        : nil,
                     rr: (valid && v2 != nil)
-                        ? rrQuality(beats, minPairs: v2?.minRMSSDPairs ?? 20, expectedBeats: expectedBeats)
+                        ? rrQuality(beats, minPairs: v2?.minRMSSDPairs ?? 20,
+                                    expectedBeats: expectedBeats, observedSeconds: observedSet)
                         : nil,
                     clock: midpoint / span,
                     minutes: midpoint / 60.0
@@ -710,6 +804,8 @@ enum SleepStager {
                 rmssd: raw.rr?.rmssd,
                 sdnn: raw.rr?.sdnn,
                 rrPairs: raw.rr?.pairs ?? 0,
+                rrEligibleAdjacentPairs: raw.rr?.eligibleAdjacentPairs ?? 0,
+                rrAdjacentPairRetention: raw.rr?.adjacentPairRetention,
                 nnBeats: raw.rr?.nnBeats ?? 0,
                 rrArtifactFraction: raw.rr?.artifactFraction,
                 nnCoverage: raw.rr?.nnCoverage,
@@ -724,7 +820,10 @@ enum SleepStager {
     }
 
     /// Peakedness of RSA power in 0.15-0.40 Hz over a 4 Hz resampled tachogram.
-    static func respRegularity(_ beats: [(t: Double, rr: Double)]) -> Double? {
+    /// `observedSeconds` may restrict known endpoints but never permit bridging
+    /// empty seconds. The default keeps the V1 rule.
+    static func respRegularity(_ beats: [(t: Double, rr: Double)],
+                               observedSeconds: Set<Int>? = nil) -> Double? {
         // The packet's second is known even when within-second beat timing is
         // approximate. Empty RR packets or missing seconds are not measured RSA:
         // do not interpolate a tachogram across them, including long dropouts.
@@ -732,7 +831,8 @@ enum SleepStager {
         for beat in beats {
             guard beat.t.isFinite, beat.rr.isFinite else { continue }
             if let previous = runs.last?.last,
-               beat.t > previous.t, floor(beat.t) - floor(previous.t) <= 1 {
+               beat.t > previous.t,
+               beatSecondsContiguous(previous.t, beat.t, observed: observedSeconds) {
                 runs[runs.count - 1].append(beat)
             } else {
                 runs.append([beat])
@@ -746,6 +846,34 @@ enum SleepStager {
         }
         for run in ordered {
             if let value = contiguousRespRegularity(run.element) { return value }
+        }
+        return nil
+    }
+
+    /// One-factor shadow candidate: same V1 spectral statistic and band, but
+    /// split at every range/artifact rejection before interpolation. No new
+    /// beat times are inferred. Decoder-discarded slots cannot be recovered.
+    static func strictRespRegularity(_ beats: [(t: Double, rr: Double)]) -> Double? {
+        guard beats.count >= minBeatsPerEpoch, beats.count <= 2048 else { return nil }
+        let clean = cleanRRMask(beats)
+        var runs: [[(t: Double, rr: Double)]] = []
+        var current: [(t: Double, rr: Double)] = []
+        func flush() {
+            if !current.isEmpty { runs.append(current); current.removeAll(keepingCapacity: true) }
+        }
+        for index in beats.indices {
+            let beat = beats[index]
+            guard clean[index] else { flush(); continue }
+            if let previous = current.last,
+               !beatSecondsContiguous(previous.t, beat.t, observed: nil) { flush() }
+            current.append(beat)
+        }
+        flush()
+        for run in runs.enumerated().sorted(by: {
+            $0.element.count == $1.element.count ? $0.offset < $1.offset
+                : $0.element.count > $1.element.count
+        }) {
+            if let value = contiguousRespRegularity(run.element), value.isFinite { return value }
         }
         return nil
     }
@@ -881,7 +1009,14 @@ enum SleepStager {
         }
     }
 
-    private static func percentileRank(_ sorted: [Double], _ value: Double?) -> Double {
+    /// Percentile rank of `value` among `sorted` (ascending).
+    ///
+    /// V1 (`midrank: false`) returns the upper bound: the share of values less
+    /// than or equal to `value`. A tied group therefore takes its highest rank,
+    /// so the flattest tied epochs receive the largest Deep gate penalty.
+    /// `midrank: true` returns (values below + values at or below) / (2 n),
+    /// which gives a tied group its centre rank.
+    static func percentileRank(_ sorted: [Double], _ value: Double?, midrank: Bool = false) -> Double {
         guard let value, !sorted.isEmpty else { return 0.5 }
         var low = 0
         var high = sorted.count
@@ -889,7 +1024,14 @@ enum SleepStager {
             let mid = (low + high) / 2
             if sorted[mid] <= value { low = mid + 1 } else { high = mid }
         }
-        return Double(low) / Double(sorted.count)
+        guard midrank else { return Double(low) / Double(sorted.count) }
+        var lowerBound = 0
+        var upperBound = sorted.count
+        while lowerBound < upperBound {
+            let mid = (lowerBound + upperBound) / 2
+            if sorted[mid] < value { lowerBound = mid + 1 } else { upperBound = mid }
+        }
+        return (Double(lowerBound) + Double(low)) / Double(2 * sorted.count)
     }
 
     /// Missing motion is unknown, not measured stillness. Partial edge epochs
@@ -936,19 +1078,24 @@ enum SleepStager {
         ]
     }
 
-    private static func viterbi(_ emissions: [[SleepStage: Double]],
-                                lightToDeepScale: Double = 1.0,
-                                deepToLightScale: Double = 1.0) -> [SleepStage] {
-        guard !emissions.isEmpty else { return [] }
+    /// Experimental changes redistribute only the available row mass. Invalid
+    /// scales use the V1 row; even the largest finite scale cannot make a
+    /// negative self-transition or a row with probability above one.
+    static func transitionProbabilities(lightToDeepScale: Double = 1.0,
+                                        deepToLightScale: Double = 1.0)
+        -> [SleepStage: [SleepStage: Double]] {
         var table = transition
-        if lightToDeepScale != 1.0, var row = table[.light] {
+        if lightToDeepScale != 1.0, lightToDeepScale.isFinite, lightToDeepScale >= 0,
+           var row = table[.light] {
             let base = row[.deep] ?? 0
-            let delta = base * (lightToDeepScale - 1)
-            row[.deep] = base + delta
-            row[.light] = (row[.light] ?? 0) - delta
+            let available = base + (row[.light] ?? 0)
+            let next = min(available, max(0, base * lightToDeepScale))
+            row[.deep] = next
+            row[.light] = available - next
             table[.light] = row
         }
-        if deepToLightScale != 1.0, deepToLightScale.isFinite, var row = table[.deep] {
+        if deepToLightScale != 1.0, deepToLightScale.isFinite, deepToLightScale >= 0,
+           var row = table[.deep] {
             let base = row[.light] ?? 0
             let available = base + (row[.deep] ?? 0)
             let next = min(available, max(0, base * deepToLightScale))
@@ -956,6 +1103,15 @@ enum SleepStager {
             row[.deep] = available - next
             table[.deep] = row
         }
+        return table
+    }
+
+    static func viterbi(_ emissions: [[SleepStage: Double]],
+                       lightToDeepScale: Double = 1.0,
+                       deepToLightScale: Double = 1.0) -> [SleepStage] {
+        guard !emissions.isEmpty else { return [] }
+        let table = transitionProbabilities(lightToDeepScale: lightToDeepScale,
+                                            deepToLightScale: deepToLightScale)
         var logTransition: [SleepStage: [SleepStage: Double]] = [:]
         for (source, row) in table {
             var logged: [SleepStage: Double] = [:]
@@ -1145,6 +1301,8 @@ enum SleepStager {
                 item.rmssd = epoch.rmssd
                 item.sdnn = epoch.sdnn
                 item.rrPairs = epoch.rrPairs
+                item.rrEligibleAdjacentPairs = epoch.rrEligibleAdjacentPairs
+                item.rrAdjacentPairRetention = epoch.rrAdjacentPairRetention
                 item.nnBeats = epoch.nnBeats
                 item.rrArtifactFraction = epoch.rrArtifactFraction
                 item.nnCoverage = epoch.nnCoverage
@@ -1255,6 +1413,7 @@ enum SleepStager {
         let zMove = zScorer(population.map(\.moveFrac))
         let zResp = zScorer(population.map { $0.respReg })
         let flatSorted = population.compactMap { $0.hrFlat11 }.sorted()
+        let midrank = v2?.midrankFlatnessRank ?? false
         let hrReference = v2 == nil ? nil : robustHRReference(population, baseline: v2?.personalBaseline)
         let zRMSSD: ((Double?) -> Double)? = v2.map { options in
             zScorer(population.map { gatedRMSSD($0, options) })
@@ -1265,7 +1424,7 @@ enum SleepStager {
         for (index, epoch) in epochs.enumerated() {
             let lhr = localHRZ[index]
             var gate = deepGateSlope
-                * max(0, percentileRank(flatSorted, epoch.hrFlat11) - deepGateThreshold)
+                * max(0, percentileRank(flatSorted, epoch.hrFlat11, midrank: midrank) - deepGateThreshold)
             if let v2 {
                 if epoch.hrFlat11 == nil && v2.missingFlatnessNeutral { gate = 0 }
                 gate *= v2.flatnessGateScale
@@ -1326,7 +1485,8 @@ enum SleepStager {
 
             if wantDetails {
                 detail.localHRZ = lhr
-                detail.flatPercentile = epoch.hrFlat11 == nil ? nil : percentileRank(flatSorted, epoch.hrFlat11)
+                detail.flatPercentile = epoch.hrFlat11 == nil
+                    ? nil : percentileRank(flatSorted, epoch.hrFlat11, midrank: midrank)
                 detail.gatePenalty = gate
                 detail.zVar = zVar(epoch.hrVar)
                 detail.zMove = zMove(epoch.moveFrac)

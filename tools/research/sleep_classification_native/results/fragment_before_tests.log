@@ -1,0 +1,65 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/20] Compiling Strap Gen5Frame.swift
+[5/20] Compiling Strap Hrv.swift
+[6/22] Compiling Strap SupportingTypes.swift
+[7/22] Compiling Strap V18Record.swift
+[8/22] Emitting module Strap
+[9/22] Compiling Strap Respiration.swift
+[10/22] Compiling Strap SleepDetect.swift
+[11/22] Compiling Strap AnalysisTypes.swift
+[12/22] Compiling Strap BandChecksums.swift
+[13/23] Wrapping AST for Strap for debugging
+[15/25] Emitting module StrapTests
+[16/25] Compiling StrapTests SleepNocturnalFragmentAdmissionTests.swift
+[17/26] /tmp/strap-reliability-native-w7tpd1tx/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[18/26] Write sources
+[19/26] Wrapping AST for StrapTests for debugging
+[21/29] Emitting module StrapReliabilityNativePackageDiscoveredTests
+[22/29] Compiling StrapReliabilityNativePackageDiscoveredTests all-discovered-tests.swift
+[23/29] Compiling StrapReliabilityNativePackageDiscoveredTests StrapTests.swift
+[24/30] /tmp/strap-reliability-native-w7tpd1tx/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageTests.derived/runner.swift
+[25/30] Write sources
+[26/30] Wrapping AST for StrapReliabilityNativePackageDiscoveredTests for debugging
+[28/32] Emitting module StrapReliabilityNativePackageTests
+[29/32] Compiling StrapReliabilityNativePackageTests runner.swift
+[30/33] Wrapping AST for StrapReliabilityNativePackageTests for debugging
+[31/33] Write Objects.LinkFileList
+[32/33] Linking StrapReliabilityNativePackageTests.xctest
+Build complete! (25.27s)
+Test Suite 'All tests' started at 2026-12-07 20:00:35.737
+Test Suite 'debug.xctest' started at 2026-12-07 20:00:35.740
+Test Suite 'SleepNocturnalFragmentAdmissionTests' started at 2026-12-07 20:00:35.740
+Test Case 'SleepNocturnalFragmentAdmissionTests.testActiveWorkoutInterruptionDoesNotBridgeShortFragment' started at 2026-12-07 20:00:35.740
+Test Case 'SleepNocturnalFragmentAdmissionTests.testActiveWorkoutInterruptionDoesNotBridgeShortFragment' passed (0.791 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testDaytimeFiftyMinuteRestDoesNotGainNocturnalAdmission' started at 2026-12-07 20:00:36.531
+Test Case 'SleepNocturnalFragmentAdmissionTests.testDaytimeFiftyMinuteRestDoesNotGainNocturnalAdmission' passed (0.471 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy' started at 2026-12-07 20:00:37.002
+/tmp/strap-reliability-native-w7tpd1tx/Tests/StrapTests/SleepNocturnalFragmentAdmissionTests.swift:57: error: SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy : XCTAssertEqual failed: ("1796495400") is not equal to ("1796491800") - The qualified first 50 minutes must reach merging; trace: [["verdict": "dropped", "start": 1796491800, "end": 1796494799, "duration": 3000, "min": 3600, "gate": "preSplitMinSleep"], ["verdict": "candidate", "segmentStart": 1796495400, "awakeHR": 90.0, "start": 1796495400, "segmentEnd": 1796509799, "gate": "actigraphy"], ["verdict": "passed", "runMedianHR": 55.0, "gate": "hrConfirm", "effectiveThreshold": 85.0, "primaryThreshold": 85.0, "adaptiveThreshold": 103.49999999999999, "deeplyQuiescent": true], ["restingHR": 55.0, "terminalStart": 1796509500, "gate": "terminalWake", "elevated": 0, "moving": 0, "verdict": "insufficient"], ["verdict": "candidateAccepted", "wake": 1796509800, "actigraphyStart": 1796495400, "version": 1, "segmentStart": 1796495400, "selected": 1796495400, "gate": "onsetBoundary"], ["gate": "shortResumption", "verdict": "strongInterruption", "strongMotion": 180, "wake": 1796509800, "moderateMotion": 180, "elevated": 180, "observed": 180], ["start": 1796509800, "verdict": "wakeAnchor", "observed": 60, "gate": "resumptionMinute"], ["quiet": 0, "gate": "resumptionMinute", "nightHR": 55.0, "start": 1796509860, "observed": 60, "verdict": "rejected"], ["start": 1796509920, "observed": 60, "gate": "resumptionMinute", "verdict": "rejected", "nightHR": 55.0, "quiet": 0], ["start": 1796509980, "gate": "resumptionMinute", "verdict": "rejected", "observed": 60, "quiet": 0, "nightHR": 55.0], ["nightHR": 55.0, "gate": "resumptionMinute", "start": 1796510040, "verdict": "rejected", "observed": 60, "quiet": 0], ["gate": "resumptionMinute", "start": 1796510100, "observed": 60, "quiet": 0, "verdict": "rejected", "nightHR": 55.0], ["start": 1796510160, "observed": 60, "nightHR": 55.0, "quiet": 0, "gate": "resumptionMinute", "verdict": "rejected"], ["observed": 60, "nightHR": 55.0, "gate": "resumptionMinute", "start": 1796510220, "verdict": "rejected", "quiet": 0], ["gate": "resumptionMinute", "verdict": "rejected", "start": 1796510280, "quiet": 0, "observed": 60, "nightHR": 55.0], ["start": 1796510340, "quiet": 0, "gate": "resumptionMinute", "observed": 60, "verdict": "rejected", "nightHR": 55.0], ["start": 1796510400, "gate": "resumptionMinute", "observed": 60, "verdict": "rejected", "quiet": 0, "nightHR": 55.0], ["verdict": "noSustainedResettling", "wake": 1796509800, "gate": "shortResumption"]]
+/tmp/strap-reliability-native-w7tpd1tx/Tests/StrapTests/SleepNocturnalFragmentAdmissionTests.swift:60: error: SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy : XCTAssertEqual failed: ("14400") is not equal to ("18000") - 
+/tmp/strap-reliability-native-w7tpd1tx/Tests/StrapTests/SleepNocturnalFragmentAdmissionTests.swift:61: error: SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy : XCTAssertGreaterThanOrEqual failed: ("0") is less than ("1") - 
+/tmp/strap-reliability-native-w7tpd1tx/Tests/StrapTests/SleepNocturnalFragmentAdmissionTests.swift:62: error: SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy : XCTAssertFalse failed - 
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy' failed (0.52 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFortyFourMinuteFragmentRemainsBelowExistingFragmentMinimum' started at 2026-12-07 20:00:37.522
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFortyFourMinuteFragmentRemainsBelowExistingFragmentMinimum' passed (0.506 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testHalfCoveredInterruptionStillFailsSixtyPercentMergeCoverage' started at 2026-12-07 20:00:38.028
+Test Case 'SleepNocturnalFragmentAdmissionTests.testHalfCoveredInterruptionStillFailsSixtyPercentMergeCoverage' passed (0.517 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testIsolatedFiftyMinuteNocturnalFragmentStillFailsFinalMinimum' started at 2026-12-07 20:00:38.545
+Test Case 'SleepNocturnalFragmentAdmissionTests.testIsolatedFiftyMinuteNocturnalFragmentStillFailsFinalMinimum' passed (0.073 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristFirstFragmentCannotEstablishEarlierOnset' started at 2026-12-07 20:00:38.618
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristFirstFragmentCannotEstablishEarlierOnset' passed (0.599 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristInterruptionDoesNotBridgeShortFragment' started at 2026-12-07 20:00:39.217
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristInterruptionDoesNotBridgeShortFragment' passed (0.518 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testUnobservedInterruptionDoesNotBridgeShortFragment' started at 2026-12-07 20:00:39.735
+Test Case 'SleepNocturnalFragmentAdmissionTests.testUnobservedInterruptionDoesNotBridgeShortFragment' passed (0.498 seconds)
+Test Suite 'SleepNocturnalFragmentAdmissionTests' failed at 2026-12-07 20:00:40.233
+	 Executed 9 tests, with 4 failures (0 unexpected) in 4.493 (4.493) seconds
+Test Suite 'debug.xctest' failed at 2026-12-07 20:00:40.233
+	 Executed 9 tests, with 4 failures (0 unexpected) in 4.493 (4.493) seconds
+Test Suite 'All tests' failed at 2026-12-07 20:00:40.233
+	 Executed 9 tests, with 4 failures (0 unexpected) in 4.493 (4.493) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

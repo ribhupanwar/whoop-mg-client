@@ -1,0 +1,9 @@
+{
+  "command": "python -m unittest tests.test_psg_evaluation -v",
+  "tests_run": 13,
+  "failures": 0,
+  "errors": 0,
+  "skipped": 0,
+  "successful": true,
+  "evidence": "synthetic software regression tests, not PSG staging validation"
+}

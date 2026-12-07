@@ -1,0 +1,108 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/21] Emitting module Strap
+[5/23] Compiling Strap SupportingTypes.swift
+[6/23] Compiling Strap V18Record.swift
+[7/23] Compiling Strap AnalysisTypes.swift
+[8/23] Compiling Strap BandChecksums.swift
+[9/23] Compiling Strap Gen5Frame.swift
+[10/23] Compiling Strap SleepDetect.swift
+[11/23] Compiling Strap SleepStager.swift
+[12/23] Compiling Strap Hrv.swift
+[13/23] Compiling Strap Respiration.swift
+[14/24] Wrapping AST for Strap for debugging
+[16/26] Emitting module StrapTests
+[17/26] Compiling StrapTests DetectorExistingRegressionTests.swift
+[18/27] /tmp/strap-reliability-native-vzcq8zyt/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[19/27] Write sources
+[20/27] Wrapping AST for StrapTests for debugging
+[22/30] Emitting module StrapReliabilityNativePackageDiscoveredTests
+[23/30] Compiling StrapReliabilityNativePackageDiscoveredTests all-discovered-tests.swift
+[24/30] Compiling StrapReliabilityNativePackageDiscoveredTests StrapTests.swift
+[25/31] /tmp/strap-reliability-native-vzcq8zyt/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageTests.derived/runner.swift
+[26/31] Write sources
+[27/31] Wrapping AST for StrapReliabilityNativePackageDiscoveredTests for debugging
+[29/33] Emitting module StrapReliabilityNativePackageTests
+[30/33] Compiling StrapReliabilityNativePackageTests runner.swift
+[31/34] Wrapping AST for StrapReliabilityNativePackageTests for debugging
+[32/34] Write Objects.LinkFileList
+[33/34] Linking StrapReliabilityNativePackageTests.xctest
+Build complete! (26.91s)
+Test Suite 'All tests' started at 2026-12-07 20:03:14.351
+Test Suite 'debug.xctest' started at 2026-12-07 20:03:14.353
+Test Suite 'SleepBathroomBreakMergingTests' started at 2026-12-07 20:03:14.354
+Test Case 'SleepBathroomBreakMergingTests.testDetectorRejoinsConfirmedQuietThirtyTwoMinuteInterruption' started at 2026-12-07 20:03:14.354
+Test Case 'SleepBathroomBreakMergingTests.testDetectorRejoinsConfirmedQuietThirtyTwoMinuteInterruption' passed (0.413 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testExtendedQuietNocturnalResumptionRequiresPositiveEvidence' started at 2026-12-07 20:03:14.767
+Test Case 'SleepBathroomBreakMergingTests.testExtendedQuietNocturnalResumptionRequiresPositiveEvidence' passed (0.183 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testGapWithMostlyOffWristSamplesDoesNotMerge' started at 2026-12-07 20:03:14.950
+Test Case 'SleepBathroomBreakMergingTests.testGapWithMostlyOffWristSamplesDoesNotMerge' passed (0.612 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testGenuineSleepExceedingTwelveHoursIsPreserved' started at 2026-12-07 20:03:15.562
+Test Case 'SleepBathroomBreakMergingTests.testGenuineSleepExceedingTwelveHoursIsPreserved' passed (1.585 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testHRSurgeCannotSplitCorroboratedQuietSleep' started at 2026-12-07 20:03:17.147
+Test Case 'SleepBathroomBreakMergingTests.testHRSurgeCannotSplitCorroboratedQuietSleep' passed (0.157 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testInterruptedArchiveDoesNotMergeTwoSleepPeriods' started at 2026-12-07 20:03:17.304
+Test Case 'SleepBathroomBreakMergingTests.testInterruptedArchiveDoesNotMergeTwoSleepPeriods' passed (0.988 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testLeadingAwakeUpIsTrimmedFromOvernightOnset' started at 2026-12-07 20:03:18.292
+Test Case 'SleepBathroomBreakMergingTests.testLeadingAwakeUpIsTrimmedFromOvernightOnset' passed (1.004 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testLongAwakeningDoesNotMergeIntoSingleSession' started at 2026-12-07 20:03:19.296
+Test Case 'SleepBathroomBreakMergingTests.testLongAwakeningDoesNotMergeIntoSingleSession' passed (0.59 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testLongCorroboratedHRRiseDoesNotEraseQualifyingSleep' started at 2026-12-07 20:03:19.886
+Test Case 'SleepBathroomBreakMergingTests.testLongCorroboratedHRRiseDoesNotEraseQualifyingSleep' passed (1.063 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testMorningLieInExclusionAfter0600' started at 2026-12-07 20:03:20.949
+Test Case 'SleepBathroomBreakMergingTests.testMorningLieInExclusionAfter0600' passed (0.006 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testNocturnalBathroomBreakMergesIntoSingleSleepSession' started at 2026-12-07 20:03:20.954
+Test Case 'SleepBathroomBreakMergingTests.testNocturnalBathroomBreakMergesIntoSingleSleepSession' passed (2.627 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testOffWristGapDoesNotMergeAsBathroomBreak' started at 2026-12-07 20:03:23.581
+Test Case 'SleepBathroomBreakMergingTests.testOffWristGapDoesNotMergeAsBathroomBreak' passed (0.532 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testTelemetryDiscontinuitySplitsNight' started at 2026-12-07 20:03:24.114
+Test Case 'SleepBathroomBreakMergingTests.testTelemetryDiscontinuitySplitsNight' passed (0.0 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min' started at 2026-12-07 20:03:24.114
+/tmp/strap-reliability-native-vzcq8zyt/Tests/StrapTests/DetectorExistingRegressionTests.swift:517: error: SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min : XCTAssertEqual failed: ("2") is not equal to ("1") - 90-minute WASO with valid on-wrist coverage must merge
+/tmp/strap-reliability-native-vzcq8zyt/Tests/StrapTests/DetectorExistingRegressionTests.swift:519: error: SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min : XCTAssertEqual failed: ("Optional(1700017200)") is not equal to ("Optional(1700033400)") - 
+Test Case 'SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min' failed (0.01 seconds)
+Test Suite 'SleepBathroomBreakMergingTests' failed at 2026-12-07 20:03:24.124
+	 Executed 14 tests, with 2 failures (0 unexpected) in 9.77 (9.77) seconds
+Test Suite 'SleepDetectInvalidMotionTests' started at 2026-12-07 20:03:24.124
+Test Case 'SleepDetectInvalidMotionTests.testDeepStillnessWithoutHeartRateDropIsNotSleep' started at 2026-12-07 20:03:24.124
+Test Case 'SleepDetectInvalidMotionTests.testDeepStillnessWithoutHeartRateDropIsNotSleep' passed (0.07 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testInvalidAccelerationCannotBecomeQuietSleepEvidence' started at 2026-12-07 20:03:24.194
+Test Case 'SleepDetectInvalidMotionTests.testInvalidAccelerationCannotBecomeQuietSleepEvidence' passed (0.021 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testMissingMotionDoesNotSupplyActiveReference' started at 2026-12-07 20:03:24.216
+Test Case 'SleepDetectInvalidMotionTests.testMissingMotionDoesNotSupplyActiveReference' passed (0.053 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testSleepReplayAndMissingMotionDoNotInventDisturbances' started at 2026-12-07 20:03:24.268
+Test Case 'SleepDetectInvalidMotionTests.testSleepReplayAndMissingMotionDoNotInventDisturbances' passed (0.38 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testTwoHourDaytimeRestNeedsPositiveBandSleepEvidence' started at 2026-12-07 20:03:24.648
+Test Case 'SleepDetectInvalidMotionTests.testTwoHourDaytimeRestNeedsPositiveBandSleepEvidence' passed (0.098 seconds)
+Test Suite 'SleepDetectInvalidMotionTests' passed at 2026-12-07 20:03:24.746
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.622 (0.622) seconds
+Test Suite 'SleepNocturnalFragmentAdmissionTests' started at 2026-12-07 20:03:24.746
+Test Case 'SleepNocturnalFragmentAdmissionTests.testActiveWorkoutInterruptionDoesNotBridgeShortFragment' started at 2026-12-07 20:03:24.746
+Test Case 'SleepNocturnalFragmentAdmissionTests.testActiveWorkoutInterruptionDoesNotBridgeShortFragment' passed (0.422 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testDaytimeFiftyMinuteRestDoesNotGainNocturnalAdmission' started at 2026-12-07 20:03:25.168
+Test Case 'SleepNocturnalFragmentAdmissionTests.testDaytimeFiftyMinuteRestDoesNotGainNocturnalAdmission' passed (0.366 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy' started at 2026-12-07 20:03:25.534
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFiftyMinuteNocturnalFragmentReachesExistingMergePolicy' passed (0.437 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFortyFourMinuteFragmentRemainsBelowExistingFragmentMinimum' started at 2026-12-07 20:03:25.971
+Test Case 'SleepNocturnalFragmentAdmissionTests.testFortyFourMinuteFragmentRemainsBelowExistingFragmentMinimum' passed (0.403 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testHalfCoveredInterruptionStillFailsSixtyPercentMergeCoverage' started at 2026-12-07 20:03:26.374
+Test Case 'SleepNocturnalFragmentAdmissionTests.testHalfCoveredInterruptionStillFailsSixtyPercentMergeCoverage' passed (0.635 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testIsolatedFiftyMinuteNocturnalFragmentStillFailsFinalMinimum' started at 2026-12-07 20:03:27.009
+Test Case 'SleepNocturnalFragmentAdmissionTests.testIsolatedFiftyMinuteNocturnalFragmentStillFailsFinalMinimum' passed (0.107 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristFirstFragmentCannotEstablishEarlierOnset' started at 2026-12-07 20:03:27.116
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristFirstFragmentCannotEstablishEarlierOnset' passed (0.402 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristInterruptionDoesNotBridgeShortFragment' started at 2026-12-07 20:03:27.518
+Test Case 'SleepNocturnalFragmentAdmissionTests.testOffWristInterruptionDoesNotBridgeShortFragment' passed (0.403 seconds)
+Test Case 'SleepNocturnalFragmentAdmissionTests.testUnobservedInterruptionDoesNotBridgeShortFragment' started at 2026-12-07 20:03:27.921
+Test Case 'SleepNocturnalFragmentAdmissionTests.testUnobservedInterruptionDoesNotBridgeShortFragment' passed (0.402 seconds)
+Test Suite 'SleepNocturnalFragmentAdmissionTests' passed at 2026-12-07 20:03:28.323
+	 Executed 9 tests, with 0 failures (0 unexpected) in 3.577 (3.577) seconds
+Test Suite 'debug.xctest' failed at 2026-12-07 20:03:28.324
+	 Executed 28 tests, with 2 failures (0 unexpected) in 13.969 (13.969) seconds
+Test Suite 'All tests' failed at 2026-12-07 20:03:28.324
+	 Executed 28 tests, with 2 failures (0 unexpected) in 13.969 (13.969) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

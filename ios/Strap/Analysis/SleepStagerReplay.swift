@@ -60,7 +60,9 @@ enum SleepStagerReplay {
         let ordered = staging.segments.sorted { $0.startUnix < $1.startUnix }
         var transitions = 0
         if ordered.count > 1 {
-            for index in 1..<ordered.count where ordered[index].stage != ordered[index - 1].stage {
+            for index in 1..<ordered.count
+                where ordered[index].startUnix == ordered[index - 1].endUnix
+                    && ordered[index].stage != ordered[index - 1].stage {
                 transitions += 1
             }
         }
@@ -241,7 +243,8 @@ enum SleepStagerReplay {
         "deep_latency_penalty", "rem_latency_penalty", "v2_deep_hr_term", "v2_deep_rmssd_term",
         "deep_score", "rem_score", "light_score", "wake_score", "local_margin",
         "local_winner_before_guard", "local_winner_after_guard", "sequence_winner", "final_stage",
-        "override_reason", "band_state3_epoch", "missing_features", "v1_final_stage", "v2_enabled"
+        "override_reason", "band_state3_epoch", "missing_features", "v1_final_stage", "v2_enabled",
+        "rr_eligible_adjacent_pairs", "rr_adjacent_pair_retention"
     ].joined(separator: ",")
 
     /// Epoch decision trace. Scores are log-emissions, not probabilities. RR
@@ -270,7 +273,8 @@ enum SleepStagerReplay {
                 row.localWinnerBeforeGuard.rawValue, row.localWinnerAfterGuard.rawValue,
                 row.sequenceWinner.rawValue, row.finalStage.rawValue, row.overrideReason ?? "",
                 row.bandState3Epoch ? "1" : "0", row.missingFeatures.joined(separator: "|"),
-                v1Final?[row.startUnix]?.rawValue ?? "", row.v2Enabled ? "1" : "0"
+                v1Final?[row.startUnix]?.rawValue ?? "", row.v2Enabled ? "1" : "0",
+                String(row.rrEligibleAdjacentPairs), number(row.rrAdjacentPairRetention)
             ]
             lines.append(columns.joined(separator: ","))
         }
