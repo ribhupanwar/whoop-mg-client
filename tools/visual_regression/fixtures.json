@@ -1,0 +1,29 @@
+{
+  "fixtures": {
+    "connection-sync": {},
+    "device-status": {},
+    "first-launch": {},
+    "health-hub": {},
+    "health-monitor": {},
+    "healthspan": {"dynamic_anchors": ["week-range", "countdown"]},
+    "home-empty": {},
+    "home-scores": {},
+    "humans": {"dynamic_anchors": ["app-open-streak"]},
+    "journal": {"dynamic_anchors": ["journal-heading"]},
+    "more": {},
+    "pair-band": {},
+    "profile": {},
+    "recovery": {},
+    "sleep-analysis": {},
+    "sleep-planner": {},
+    "sleep-timeline": {},
+    "strain": {},
+    "stress-monitor": {},
+    "training-plan": {}
+  },
+  "thresholds": {
+    "minimum_ssim": 0.98,
+    "maximum_delta_e_2000_p95": 2.0,
+    "maximum_geometry_points": 1.0
+  }
+}

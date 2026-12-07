@@ -1,95 +1,6 @@
 import SwiftUI
-import CoreText
 import UIKit
 
-
-// MARK: - Typography
-// Bundled Proxima Nova and DIN Pro; keep font weight explicit to avoid thin fallbacks.
-enum StrapTypography {
-    private static let files = ["ProximaNova-Regular", "ProximaNova-Bold", "ProximaNova-Light",
-        "ProximaNova-RegularIt", "ProximaNova-BoldIt", "ProximaNova-LightIt",
-        "proxima-nova-medium", "proxima-nova-semibold", "DINPro-Regular", "DINPro-Light", "DINPro-Bold"]
-    private static let descriptors: [String: CTFontDescriptor] = {
-        var result: [String: CTFontDescriptor] = [:]
-        for file in files {
-            guard let url = Bundle.main.url(forResource: file, withExtension: "ttf", subdirectory: "Fonts")
-                ?? Bundle.main.url(forResource: file, withExtension: "ttf"),
-                let list = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
-                let descriptor = list.first else { continue }
-            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-            result[file] = descriptor
-        }
-        return result
-    }()
-    private final class ResolvedFont: NSObject {
-        let coreText: CTFont
-        let swiftUI: Font
-        init(_ descriptor: CTFontDescriptor, size: CGFloat) {
-            let font = CTFontCreateWithFontDescriptor(descriptor, size, nil)
-            coreText = font
-            swiftUI = Font(font)
-            super.init()
-        }
-    }
-    private static let cache = NSCache<NSString, ResolvedFont>()
-    private static let cacheLock = NSLock()
-
-    private static func resolved(_ file: String, size: CGFloat) -> ResolvedFont? {
-        let key = "\(file):\(size)" as NSString
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if let cached = cache.object(forKey: key) { return cached }
-        guard let descriptor = descriptors[file] else { return nil }
-        let result = ResolvedFont(descriptor, size: size)
-        cache.setObject(result, forKey: key)
-        return result
-    }
-    /// Inspect the actual CoreText face handed to SwiftUI, not a successful
-    /// UIFont name lookup that can conceal a substituted family or weight.
-    static func resolvedPostScriptName(_ file: String, size: CGFloat = 15) -> String? {
-        resolved(file, size: size).map { CTFontCopyPostScriptName($0.coreText) as String }
-    }
-    static var missingBundledFaces: [String] {
-        files.filter { file in
-            let expected = file == "proxima-nova-medium" ? "ProximaNova-Medium"
-                : file == "proxima-nova-semibold" ? "ProximaNova-Semibold" : file
-            return resolvedPostScriptName(file) != expected
-        }
-    }
-    static func configureUIKitAppearance() {
-        guard let regularName = resolvedPostScriptName("ProximaNova-Regular"),
-              let boldName = resolvedPostScriptName("ProximaNova-Bold"),
-              let regular = UIFont(name: regularName, size: 17),
-              let bold = UIFont(name: boldName, size: 17) else { return }
-        let navigation = UINavigationBarAppearance()
-        navigation.configureWithDefaultBackground()
-        navigation.titleTextAttributes = [.font: bold, .foregroundColor: UIColor.label, .kern: 1.3]
-        navigation.largeTitleTextAttributes = [.font: UIFont(name: boldName, size: 34) ?? bold,
-                                               .foregroundColor: UIColor.label]
-        UINavigationBar.appearance().standardAppearance = navigation
-        UINavigationBar.appearance().compactAppearance = navigation
-        UINavigationBar.appearance().scrollEdgeAppearance = navigation
-        UINavigationBar.appearance().tintColor = UIColor(Color.appAccent)
-        UIBarButtonItem.appearance().setTitleTextAttributes([.font: regular], for: .normal)
-        UISegmentedControl.appearance().setTitleTextAttributes([.font: regular], for: .normal)
-        UISegmentedControl.appearance().setTitleTextAttributes([.font: bold], for: .selected)
-        UIRefreshControl.appearance().tintColor = .clear
-    }
-    private static func bodyFile(_ weight: Font.Weight) -> String {
-        if weight == .bold || weight == .heavy || weight == .black { return "ProximaNova-Bold" }
-        if weight == .semibold { return "proxima-nova-semibold" }
-        if weight == .medium { return "proxima-nova-medium" }
-        if weight == .light || weight == .ultraLight { return "ProximaNova-Light" }
-        return "ProximaNova-Regular"
-    }
-    static func body(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        resolved(bodyFile(weight), size: size)?.swiftUI ?? .system(size: size, weight: weight)
-    }
-    static func metric(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
-        let face = weight == .regular ? "Regular" : (weight == .light || weight == .ultraLight) ? "Light" : "Bold"
-        return (resolved("DINPro-\(face)", size: size)?.swiftUI ?? .system(size: size, weight: weight)).monospacedDigit()
-    }
-}
 
 // MARK: - Screen scaffolding
 
@@ -112,8 +23,8 @@ struct Screen<Content: View>: View {
                 content
             }
             .padding(.horizontal, AppLayout.screenInset)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+            .padding(.top, AppLayout.screenTop)
+            .padding(.bottom, AppLayout.screenBottom)
         }
         .scrollIndicators(.hidden)
         .font(StrapTypography.body(15))
@@ -289,7 +200,7 @@ struct RingView: View {
         ZStack {
             Circle()
                 .strokeBorder(Color.appRingTrack, lineWidth: lineWidth)
-            if let progress, progress > 0 {
+            if let progress, progress.isFinite, progress > 0 {
                 Circle()
                     .trim(from: 0, to: min(max(progress, 0), 1))
                     .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
@@ -306,8 +217,7 @@ struct RingView: View {
 }
 
 /// Numeric score typography shared by score rings and the full-size score hero.
-/// WHOOP-style score values use the bundled DIN Pro face; percent signs are
-/// intentionally smaller than the score digits. Labels remain Proxima Nova.
+/// Percent signs share the first baseline and use a smaller numeric size.
 struct ScoreValueText: View {
     let value: String
     let size: CGFloat
@@ -317,9 +227,9 @@ struct ScoreValueText: View {
         if value.hasSuffix("%"), value.count > 1 {
             HStack(alignment: .firstTextBaseline, spacing: 0.5) {
                 Text(String(value.dropLast()))
-                    .font(StrapTypography.metric(size, weight: .bold))
+                    .font(StrapTypography.metric(size, weight: weight))
                 Text("%")
-                    .font(StrapTypography.metric(size * AppLayout.percentSignScale, weight: .bold))
+                    .font(StrapTypography.metric(size * AppLayout.percentSignScale, weight: weight))
             }
             .monospacedDigit()
         } else {
@@ -379,7 +289,7 @@ struct LineChart: View {
     var color: Color = .appAccent
     var minY: Double? = nil
     var maxY: Double? = nil
-    var height: CGFloat = 120
+    var height: CGFloat = AppLayout.chartPlotHeight
     var yLabels: [String] = []
     var xLabels: [String] = []
 
@@ -390,8 +300,8 @@ struct LineChart: View {
             let lo = minY ?? (values.min() ?? 0)
             let hi = maxY ?? (values.max() ?? 1)
             let range = max(hi - lo, 0.0001)
-            let leftPad: CGFloat = yLabels.isEmpty ? 0 : 26
-            let bottomPad: CGFloat = xLabels.isEmpty ? 0 : 14
+            let leftPad: CGFloat = yLabels.isEmpty ? 0 : AppLayout.chartAxisWidth
+            let bottomPad: CGFloat = xLabels.isEmpty ? 0 : AppLayout.chartAxisHeight
             let plotW = max(w - leftPad, 1)
             let plotH = max(h - bottomPad, 1)
             let gridFractions: [CGFloat] = yLabels.isEmpty
@@ -1119,7 +1029,7 @@ private struct StrapTabTypography: ViewModifier {
                 ToolbarItem(placement: .principal) {
                     Text(title.uppercased())
                         .font(StrapTypography.body(12, weight: .bold))
-                        .tracking(1)
+                        .tracking(StrapTypography.headingTracking)
                         .foregroundStyle(Color.appFG)
                         .accessibilityAddTraits(.isHeader)
                 }

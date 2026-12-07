@@ -4,6 +4,7 @@ import SwiftUI
 /// keeps missing days as gaps in the chart.
 struct MetricHistoryView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let metric: DetailMetric
     @State private var selectedMetric: DetailMetric
     @State private var window = 30
@@ -55,11 +56,7 @@ struct MetricHistoryView: View {
     }
 
     private var selectedKey: String { JournalStore.dayKey(for: ending) }
-    private var eligiblePoints: [MetricDay] {
-        points.filter { dayOffset != 0 || $0.key < selectedKey }
-    }
-    private var readings: [Double] { eligiblePoints.compactMap { $0.value(selectedMetric) } }
-    private var average: Double? {
+    private func average(of readings: [Double]) -> Double? {
         guard !readings.isEmpty else { return nil }
         if selectedMetric.isTime {
             // Normalize to the selected calendar range, including an unrecorded
@@ -68,13 +65,13 @@ struct MetricHistoryView: View {
         }
         return Stats.mean(readings)
     }
-    private var rangeTitle: String {
+    private func rangeTitle(for points: [MetricDay]) -> String {
         guard let first = points.first?.date, let last = points.last?.date else { return "" }
         let formatter = DateFormatter()
         formatter.dateFormat = "MMM d"
         return "\(formatter.string(from: first)) - \(formatter.string(from: last)), \(last.formatted(.dateTime.year(.twoDigits)))"
     }
-    private var rangeDescription: String {
+    private func rangeDescription(for average: Double?) -> String {
         guard let average else { return "Wear your band and save readings to see your \(selectedMetric.title.lowercased()) trend here." }
         let period = window == 7 ? "week" : window <= 30 ? "month" : "six-month period"
         switch selectedMetric {
@@ -100,11 +97,13 @@ struct MetricHistoryView: View {
         default: return ""
         }
     }
-    private var buckets: [MetricDurationBucket] {
-        MetricTimeline.durationBuckets(points, metric: selectedMetric, daysPerBucket: window == 7 ? 1 : 7)
-    }
-
     var body: some View {
+        let points = self.points
+        let selectedKey = self.selectedKey
+        let eligiblePoints = points.filter { dayOffset != 0 || $0.key < selectedKey }
+        let readings = eligiblePoints.compactMap { $0.value(selectedMetric) }
+        let average = self.average(of: readings)
+        let rangeDescription = self.rangeDescription(for: average)
         Screen {
             VStack(alignment: .leading, spacing: 0) {
                 metricMenu
@@ -128,12 +127,12 @@ struct MetricHistoryView: View {
                         HStack(spacing: 8) {
                             Button { dayOffset -= window } label: {
                                 Image(systemName: "chevron.left").font(.system(size: 15, weight: .bold))
-                            }.frame(width: 20, height: 28).accessibilityLabel("Previous period")
-                            Text(rangeTitle.uppercased()).font(StrapTypography.body(10, weight: .bold)).tracking(0.7)
+                            }.frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight).accessibilityLabel("Previous period")
+                            Text(rangeTitle(for: points).uppercased()).font(StrapTypography.body(10, weight: .bold)).tracking(0.7)
                                 .foregroundStyle(Color.appFG).lineLimit(1).minimumScaleFactor(0.75)
                             Button { dayOffset = min(0, dayOffset + window) } label: {
                                 Image(systemName: "chevron.right").font(.system(size: 15, weight: .bold))
-                            }.frame(width: 20, height: 28).disabled(dayOffset == 0).accessibilityLabel("Next period")
+                            }.frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight).disabled(dayOffset == 0).accessibilityLabel("Next period")
                         }.foregroundStyle(Color.appMuted)
                     }.frame(width: 178)
                 }.padding(.top, 28)
@@ -143,9 +142,13 @@ struct MetricHistoryView: View {
                     .padding(.top, 22).padding(.bottom, 24)
 
                 if selectedMetric.isTime {
-                    DurationTrendChart(metric: selectedMetric, buckets: buckets,
-                                       average: window == 7 ? average.map { $0 / 7 } : average)
-                    zoneBreakdown
+                    DurationTrendChart(
+                        metric: selectedMetric,
+                        buckets: MetricTimeline.durationBuckets(points, metric: selectedMetric,
+                                                                daysPerBucket: window == 7 ? 1 : 7),
+                        average: window == 7 ? average.map { $0 / 7 } : average
+                    )
+                    zoneBreakdown(eligiblePoints)
                     if selectedMetric == .zonesLow || selectedMetric == .zonesHigh {
                         Button { showLogger = true } label: {
                             HStack {
@@ -164,8 +167,8 @@ struct MetricHistoryView: View {
                         }.buttonStyle(.plain).padding(.top, 12)
                     }
                 } else {
-                    TrendMetricChart(metric: selectedMetric, points: points,
-                                     selectedKey: selectedKey, average: chartAverage)
+                    TrendMetricChart(metric: selectedMetric, points: points, selectedKey: selectedKey)
+                        .id("\(selectedMetric)-\(window)-\(selectedKey)")
                     learnMore
                 }
                 DisclosureGroup("Daily history") {
@@ -226,7 +229,7 @@ struct MetricHistoryView: View {
         }.buttonStyle(.plain).padding(.top, 12)
     }
 
-    private var zoneBreakdown: some View {
+    private func zoneBreakdown(_ eligiblePoints: [MetricDay]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Zone time is derived from recorded samples and logged activities", systemImage: "info.circle")
                 .font(StrapTypography.body(10)).foregroundStyle(Color.appMuted).padding(.vertical, 16)
@@ -275,24 +278,17 @@ struct MetricHistoryView: View {
 
     private func periodButton(_ title: String, days: Int) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) { window = days }
+            withAnimation(reduceMotion ? nil : StrapMotion.selection) { window = days }
         } label: {
             Text(title)
                 .font(StrapTypography.body(11, weight: window == days ? .semibold : .medium))
                 .foregroundStyle(window == days ? Color.appFG : Color.appMuted)
-                .frame(maxWidth: .infinity, minHeight: 31)
+                .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
                 .background {
                     if window == days { RoundedRectangle(cornerRadius: 10).fill(Color.appRaised) }
                 }
         }
         .buttonStyle(.plain)
-    }
-
-    /// The graph is plotted per day. Time-metric headline values are weekly
-    /// totals, so keep the dashed reference on the same daily scale as its bars.
-    private var chartAverage: Double? {
-        guard !readings.isEmpty else { return nil }
-        return Stats.mean(readings)
     }
 
     private var historyNote: String {
@@ -322,7 +318,7 @@ private struct TrendMetricChart: View {
     let metric: DetailMetric
     let points: [MetricDay]
     let selectedKey: String?
-    let average: Double?
+    @State private var inspectedIndex: Int?
 
     private var bounds: (low: Double, high: Double) {
         let values = points.compactMap { $0.value(metric) }
@@ -342,7 +338,14 @@ private struct TrendMetricChart: View {
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 12) {
+        let typicalRange = self.typicalRange
+        let bounds = self.bounds
+        VStack(alignment: .trailing, spacing: StrapDesign.Layout.itemSpacing) {
+            Text(inspectionText)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Color.appMuted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(true)
             if typicalRange != nil {
                 HStack(spacing: 8) {
                     Rectangle().fill(Color.appMuted.opacity(0.18)).frame(width: 8, height: 8)
@@ -381,7 +384,8 @@ private struct TrendMetricChart: View {
                         .offset(x: left, y: topY)
                 }
 
-                if let selectedKey, let index = points.firstIndex(where: { $0.key == selectedKey }) {
+                if let index = inspectedIndex ?? points.firstIndex(where: { $0.key == selectedKey }),
+                   points.indices.contains(index) {
                     let x = left + plotWidth * (CGFloat(index) + 0.5) / CGFloat(max(1, points.count))
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Color.appFG.opacity(0.07))
@@ -437,10 +441,46 @@ private struct TrendMetricChart: View {
                     }
                 }
             }
+            .contentShape(Rectangle())
+            .gesture(SpatialTapGesture().onEnded { tap in
+                inspect(x: tap.location.x, left: left, width: plotWidth)
+            })
+            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { drag in
+                if abs(drag.translation.width) > abs(drag.translation.height) {
+                    inspect(x: drag.location.x, left: left, width: plotWidth)
+                }
+            })
         }
         .frame(height: 238)
         }
-        .accessibilityLabel(metric.title + " trend chart, with gaps for days without readings")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(metric.title + " trend chart")
+        .accessibilityValue(inspectionText)
+        .accessibilityAdjustableAction { direction in
+            guard !points.isEmpty else { return }
+            let index = inspectedIndex ?? points.count - 1
+            switch direction {
+            case .increment: inspectedIndex = min(points.count - 1, index + 1)
+            case .decrement: inspectedIndex = max(0, index - 1)
+            @unknown default: break
+            }
+        }
+    }
+
+    private var inspectionText: String {
+        guard let inspectedIndex, points.indices.contains(inspectedIndex) else {
+            return "Select a day to inspect its reading."
+        }
+        let day = points[inspectedIndex]
+        let value = day.value(metric).map { metric.text($0) } ?? "No reading"
+        return day.date.formatted(date: .abbreviated, time: .omitted) + " · " + value
+    }
+
+    private func inspect(x: CGFloat, left: CGFloat, width: CGFloat) {
+        guard !points.isEmpty else { return }
+        let fraction = min(1, max(0, (x - left) / width))
+        let index = min(points.count - 1, Int(fraction * CGFloat(points.count)))
+        if inspectedIndex != index { inspectedIndex = index }
     }
 
     private var axisIndices: [Int] {

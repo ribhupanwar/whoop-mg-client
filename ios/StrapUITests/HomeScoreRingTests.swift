@@ -78,7 +78,7 @@ final class HomeScoreRingTests: XCTestCase {
         XCTAssertTrue(device.waitForExistence(timeout: 15))
         XCTAssertTrue(device.isHittable)
         device.tap()
-        XCTAssertTrue(app.staticTexts["DEVICE SETTINGS"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["DEVICE SETTINGS"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["STATUS"].waitForExistence(timeout: 5))
         capture("Device settings status", in: app)
     }

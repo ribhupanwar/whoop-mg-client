@@ -3,9 +3,7 @@ import UIKit
 
 /// Centralized Icon Registry for STRAP.
 ///
-/// Provides a unified, high-fidelity iconography system based on the WHOOP 5.80.2 forensic inventory.
-/// Maps all supported domain concepts to licensed, accessible SF Symbols, clean-room vector artwork,
-/// and bundled original Assets.xcassets image sets.
+/// Maps domain concepts to accessible SF Symbols and original STRAP asset catalog images.
 enum StrapIcon {
 
     // MARK: - Health & Biometric Metrics
@@ -45,7 +43,6 @@ enum StrapIcon {
 
     // MARK: - Device & Battery
     enum Device {
-        static let bandHardware = "WhoopBandHardware"
         /// Screenless wrist sensor glyph, replacing mismatched Apple Watch icon.
         static let bandSensor = "sensor.fill"
         static let bluetoothConnected = "antenna.radiowaves.left.and.right"

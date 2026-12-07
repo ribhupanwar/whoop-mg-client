@@ -22,8 +22,8 @@ struct MoreSettingsCard<Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(AppLayout.cardInset)
-        .background(RoundedRectangle(cornerRadius: 14).fill(LinearGradient.dashboardCard))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(LinearGradient.dashboardCard))
+        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
     }
 }
 
@@ -45,7 +45,7 @@ struct MoreSettingsPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background {
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: AppLayout.controlRadius)
                     .fill(Color.appAccent.opacity(configuration.isPressed ? 0.12 : 0))
             }
             .opacity(configuration.isPressed ? 0.85 : 1)
@@ -76,11 +76,11 @@ struct MoreSettingsDetailRow: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(StrapTypography.body(13, weight: .bold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(titleColor)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(subtitle)
-                    .font(StrapTypography.body(11.5))
+                    .font(.footnote)
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -88,7 +88,7 @@ struct MoreSettingsDetailRow: View {
             accessoryView
         }
         .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
 

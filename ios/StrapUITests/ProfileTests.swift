@@ -39,7 +39,8 @@ final class ProfileTests: XCTestCase {
         let moreTab = app.buttons["tab.more"]
         XCTAssertTrue(moreTab.waitForExistence(timeout: 5))
         moreTab.tap()
-        let selected = NSPredicate(format: "value == %@", "Selected")
+        // RootView exposes the selected accessibility trait, not a string value.
+        let selected = NSPredicate(format: "isSelected == true")
         expectation(for: selected, evaluatedWith: moreTab)
         waitForExpectations(timeout: 10)
         let profile = app.buttons["more.profile"]
