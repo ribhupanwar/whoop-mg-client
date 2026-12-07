@@ -14,8 +14,6 @@ struct StrapApp: App {
                 documents: fm.urls(for: .documentDirectory, in: .userDomainMask)[0])
             restoreIssue = nil
         } catch { restoreIssue = error.localizedDescription }
-        // Resolve/register the bundled Proxima Nova and DIN Pro files before
-        // SwiftUI creates text and native UIKit controls for the first screen.
         StrapTypography.configureUIKitAppearance()
         BackgroundSyncScheduler.shared.registerIfNeeded()
     }

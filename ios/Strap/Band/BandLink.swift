@@ -219,6 +219,8 @@ final class BandLink: NSObject, ObservableObject {
     static let drainMaxSeconds: TimeInterval = 3600
 
     @Published private(set) var status: BandStatus = .idle
+    @Published private(set) var deviceSetupPhase: BandDeviceSetupPhase?
+    @Published private(set) var pairingFailure: String?
     @Published private(set) var bandName: String?
     @Published private(set) var firmwareRevision: String?
     @Published private(set) var hardwareRevision: String?
@@ -1666,6 +1668,18 @@ final class BandLink: NSObject, ObservableObject {
     // MARK: - Derived values
 
     var isConnected: Bool { peripheral?.state == .connected }
+    var isBandPickerActive: Bool { pickerMode || pendingPairID != nil }
+
+    var bluetoothAvailability: BandBluetoothAvailability {
+        guard let state = central?.state else { return .initializing }
+        switch state {
+        case .poweredOn: return .available
+        case .poweredOff: return .poweredOff
+        case .unauthorized: return .permissionDenied
+        case .unsupported: return .unsupported
+        default: return .initializing
+        }
+    }
 
     var baseline: Baseline? {
         DailyAnalysis.baseline(from: Array(days.suffix(DailyAnalysis.rollingBaselineDays)))
@@ -2652,8 +2666,10 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Connect to a strap the picker found and remember it for next launch.
     func connect(to band: DiscoveredBand) {
+        pairingFailure = nil
         guard pendingPairID == nil, central.state == .poweredOn else {
             lastMessage = status.title
+            pairingFailure = lastMessage
             return
         }
         explicitlyDisconnected = false
@@ -2663,12 +2679,14 @@ final class BandLink: NSObject, ObservableObject {
         if band.id != preferredBandID,
            drainStartedAt != nil || isSavingHistory || isAnalyzingHistory {
             lastMessage = "History sync is finishing. Select the other band again after it completes."
+            pairingFailure = lastMessage
             return
         }
         let target = discoveredPeripherals[band.id]
             ?? central.retrievePeripherals(withIdentifiers: [band.uuid]).first
         guard let target else {
             lastMessage = "That strap is out of range now — search again."
+            pairingFailure = lastMessage
             return
         }
         pickerTimeout?.cancel()
@@ -2755,6 +2773,7 @@ final class BandLink: NSObject, ObservableObject {
         batteryPercent = nil
         status = .failed(message)
         lastMessage = message
+        pairingFailure = message
         if restorePrevious, preferredBandID != nil, !explicitlyDisconnected {
             // The old association was never overwritten. Re-arm it now, not
             // only when the user closes the picker.
@@ -2888,6 +2907,7 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         guard pendingPairID == nil else { return }
+        pairingFailure = nil
         stopPicker()
         reconnectWork?.cancel()
         reconnectWork = nil
@@ -3621,6 +3641,7 @@ final class BandLink: NSObject, ObservableObject {
         handshakeDeadline?.cancel()
         handshakeDeadline = nil
         handshakeStarted = false
+        deviceSetupPhase = nil
         helloAttempts = 0
         commandQueue.forEach { $0.onFailure?("Band disconnected. Reconnect and try again.") }
         commandQueue = []
@@ -3649,6 +3670,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         helloBondProbe = bondProbe
         handshakeStarted = true
+        if deviceSetupPhase != .awaitingSystemPairing { deviceSetupPhase = .authenticating }
         status = .authenticating
         BLEDiagnosticLog.shared.log("CLIENT_HELLO enqueue gen=\(linkGeneration) bondProbe=\(bondProbe)")
         enqueue(BandCommand.clientHello.rawValue, body: [0x01])
@@ -3686,6 +3708,7 @@ final class BandLink: NSObject, ObservableObject {
         handshakeDeadline = nil
         helloExchange = nil
         hrBondConfirmed = true
+        deviceSetupPhase = nil
         handshakeFailureCountedOnLink = false
         handshakeFailures = 0
         bondRecoveryPausedAt = nil
@@ -5485,6 +5508,7 @@ extension BandLink: CBCentralManagerDelegate {
         self.peripheral = peripheral
         armHandshakeDeadline(seconds: 40)
         bandName = peripheral.name ?? preferredBandName ?? bandName
+        deviceSetupPhase = .discoveringServices
         status = .authenticating
         refreshRecordedTodaySteps()
         lastMessage = "Bluetooth connected; discovering WHOOP services…"
@@ -5664,6 +5688,10 @@ extension BandLink: CBPeripheralDelegate {
                 }
             }
         }
+        if service.uuid == BandUUID.service, commandCharacteristic != nil,
+           deviceSetupPhase == .discoveringServices {
+            deviceSetupPhase = .preparingNotifications
+        }
         maybeBeginHandshake()
         confirmHelloIfReady()
     }
@@ -5686,6 +5714,7 @@ extension BandLink: CBPeripheralDelegate {
             if isAuthenticationError(error) {
                 lastMessage = "The strap needs pairing before it will stream. Accept the prompt, then reconnect."
                 if characteristic.uuid == BandUUID.commandFrom || characteristic.uuid == BandUUID.data {
+                    if !hrBondConfirmed { deviceSetupPhase = .awaitingSystemPairing }
                     maybeBeginHandshake(bondProbe: true)
                 }
             } else {
@@ -5802,6 +5831,7 @@ extension BandLink: CBPeripheralDelegate {
             if commandQueue.first?.opcode == BandCommand.clientHello.rawValue { helloExchange = nil }
             if isAuthenticationError(error), helloAttempts < 2 {
                 helloAttempts += 1
+                if !hrBondConfirmed { deviceSetupPhase = .awaitingSystemPairing }
                 lastMessage = "Waiting for the pairing prompt — accept it to authenticate the strap."
                 let generation = linkGeneration
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -5845,6 +5875,7 @@ extension BandLink: CBPeripheralDelegate {
         completeCommandSent()
         onWrite?()
         if finished == BandCommand.clientHello.rawValue {
+            if !hrBondConfirmed { deviceSetupPhase = .authenticating }
             armHandshakeDeadline(seconds: 10)
             resubscribeNotifyCharacteristics()
             if helloBondProbe {

@@ -24,6 +24,7 @@ struct JournalView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                     .padding(.bottom, 10)
+                    .accessibilityIdentifier("journal.date")
                 questionsPanel
                 moodPanel
                 saveButton

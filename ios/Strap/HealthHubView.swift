@@ -1,33 +1,32 @@
 import Foundation
 import SwiftUI
 
-/// Health tab landing — an overview hub, matching the approved layout.
-/// The vitals detail (HealthView) is a drill-in opened only from a Health
-/// Monitor card (here and on Home), never the tab itself.
-/// Only metrics this client actually measures are shown; blood pressure is
-/// absent, respiratory rate is an RSA estimate from R-R, and SpO₂ is the
-/// band's labelled candidate rather than a clinical percentage.
+/// Daily vitals, stress and longer-term health trends.
 struct HealthHubView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var demo: Bool { store.isPreview }
 
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
-                healthspanHero
-                advancedLabsCard
                 healthMonitorCard
-                bloodPressureCard
+                stressMonitorCard
+                healthspanHero
                 if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel) {
                     passiveECGCard
                 }
-                stressMonitorCard
-                Text("Healthspan, Health Monitor, and Stress Monitor are wellness estimates, not medical devices. Blood pressure is not measured by STRAP. Consult a doctor for health concerns.")
-                    .font(StrapTypography.body(11))
-                    .foregroundStyle(Color.appMuted)
-                    .padding(.top, 22)
-                    .padding(.bottom, 72)
+                Panel {
+                    DisclosureGroup("Available health measurements") {
+                        Text("Blood pressure and laboratory results are unavailable in STRAP.")
+                            .font(.footnote)
+                            .foregroundStyle(Color.appMuted)
+                            .padding(.top, StrapDesign.Layout.itemSpacing)
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .tint(.appAccent)
+                }
             }
         }
         .strapTabTypography("Health")
@@ -63,186 +62,43 @@ struct HealthHubView: View {
         .padding(.bottom, 14)
     }
 
-    // MARK: Health tab hero, modelled on the supplied reference
-
     private var healthspanHero: some View {
-        VStack(spacing: 14) {
-            HealthspanOrb(years: demo ? 25 : fitnessSnapshot?.years,
-                          chronologicalYears: demo ? 30 : fitnessSnapshot?.comparisonAge)
-                .frame(height: 310)
-                .padding(.top, 4)
-            if !demo, fitnessSnapshot == nil {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "hourglass")
-                        .foregroundStyle(Color(hex: 0x70BDE4))
-                    Text("Fitness Age needs your confirmed profile, four resting nights, four days with recorded steps and a qualifying workout.")
-                        .font(StrapTypography.body(12))
-                        .foregroundStyle(Color(hex: 0x8FC6E7))
-                    Spacer(minLength: 0)
-                }
-                .padding(16)
-                .background(RoundedRectangle(cornerRadius: 13).fill(Color(hex: 0x20303F)))
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("PACE OF AGING")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .tracking(1)
+        NavigationLink(value: Route.healthspan) {
+            Panel {
+                HStack(spacing: StrapDesign.Layout.itemSpacing) {
+                    Image(systemName: StrapIcon.Metric.healthspan)
+                        .foregroundStyle(Color.appAccent)
+                        .accessibilityHidden(true)
+                    Text("Healthspan").font(.headline)
                     Spacer()
-                    Text("Awaiting validated trend")
-                        .font(StrapTypography.body(10))
+                    Image(systemName: StrapIcon.Navigation.chevronRight)
                         .foregroundStyle(Color.appMuted)
+                        .accessibilityHidden(true)
                 }
-                HStack {
-                    Text("Slow")
-                    Spacer()
-                    Text("—")
-                        .font(StrapTypography.metric(28, weight: .bold))
-                    Spacer()
-                    Text("Fast")
-                }
-                .font(StrapTypography.body(12))
-                .foregroundStyle(Color.appMuted)
-                HStack(spacing: 3) {
-                    ForEach(0..<60, id: \.self) { _ in
-                        Capsule().fill(Color.appMuted.opacity(0.28)).frame(height: 24)
+                VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
+                    Text("Fitness age").font(.subheadline)
+                    if let years = demo ? 25 : fitnessSnapshot?.years {
+                        Text(years, format: .number.precision(.fractionLength(1)))
+                            .font(StrapTypography.metric(30))
+                            .accessibilityLabel("Fitness age " + years.formatted(.number.precision(.fractionLength(1))) + " years")
+                    } else {
+                        Text("Building your baseline")
+                            .font(.footnote)
+                            .foregroundStyle(Color.appMuted)
                     }
-                }
-                HStack {
-                    Text("-1.0x")
-                    Spacer()
-                    Text("1.0x")
-                    Spacer()
-                    Text("3.0x")
-                }
-                .font(StrapTypography.body(10))
-                .foregroundStyle(Color.appMuted)
-                Hint(HealthspanInsights.paceExplanation)
-                NavigationLink { HealthspanView() } label: {
-                    Text("GO TO HEALTHSPAN")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .tracking(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.10)))
-                }
-                .accessibilityIdentifier("healthspan.open")
-                .buttonStyle(.plain)
-            }
-            .padding(17)
-            .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.bottom, 22)
-    }
-
-    private var advancedLabsCard: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 15) {
-                Text("ADVANCED LABS")
-                    .font(StrapTypography.body(12, weight: .bold))
-                    .tracking(1)
-                Text("Add laboratory results to understand your health alongside wearable trends.")
-                    .font(StrapTypography.body(12))
-                    .foregroundStyle(Color.appMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("NOT CONNECTED")
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .foregroundStyle(Color(hex: 0x72C4E8))
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "testtube.2")
-                .font(.system(size: 48, weight: .ultraLight))
-                .foregroundStyle(Color(hex: 0x4DE0B3))
-                .frame(width: 88)
-        }
-        .padding(19)
-        .frame(maxWidth: .infinity, minHeight: 146, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(
-            LinearGradient(colors: [Color(hex: 0x292D30), Color(hex: 0x155B50)],
-                           startPoint: .leading, endPoint: .trailing)))
-        .padding(.bottom, 20)
-    }
-
-    private var bloodPressureCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("BLOOD PRESSURE INSIGHTS")
-                    .font(StrapTypography.body(12, weight: .bold))
-                    .tracking(1)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(Color.appMuted)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("TODAY'S ESTIMATE")
-                        .font(StrapTypography.body(10, weight: .bold))
+                    Text("Pace of aging requires a validated trend.")
+                        .font(.footnote)
                         .foregroundStyle(Color.appMuted)
-                    Text("— / —")
-                        .font(StrapTypography.metric(30, weight: .bold))
                 }
-                Spacer()
-                Image("health_hrv")
-                    .font(.system(size: 40, weight: .ultraLight))
-                    .foregroundStyle(Color.appMuted)
+                .padding(.top, StrapDesign.Layout.itemSpacing)
             }
-            .padding(.vertical, 12)
-            Text("Unavailable · STRAP cannot estimate blood pressure from the verified band data.")
-                .font(StrapTypography.body(10))
-                .foregroundStyle(Color.appMuted)
         }
-        .padding(17)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-        .padding(.bottom, 18)
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.appFG)
+        .accessibilityIdentifier("healthspan.open")
     }
-
-    // MARK: Baseline progress
-
-    private var baselinePanel: some View {
-        Panel {
-            CardHead(title: "Personal baseline",
-                     trailing: demo ? "\(SampleData.baselineDaysDone)/\(SampleData.baselineDaysTarget)"
-                                    : "\(min(store.recordedDayCount, SampleData.baselineDaysTarget))/\(SampleData.baselineDaysTarget)")
-            MiniProgress(fraction: demo
-                         ? Double(SampleData.baselineDaysDone) / Double(SampleData.baselineDaysTarget)
-                         : min(Double(store.recordedDayCount) / Double(SampleData.baselineDaysTarget), 1.0))
-            Hint(demo
-                 ? "Sample: \(SampleData.baselineDaysTarget - SampleData.baselineDaysDone) more days to unlock your personal baseline and recovery score."
-                 : store.hasRecoveryBaseline
-                    ? "Baseline ready — recovery and stress compare today against your own \(store.recordedDayCount) recorded days."
-                    : "\(max(0, SampleData.baselineDaysTarget - store.recordedDayCount)) more recorded days unlock recovery and stress. Each history capture adds its days.")
-        }
-    }
-
-    // MARK: Independent fitness-age comparison
 
     private var fitnessSnapshot: FitnessAgeSnapshot? { store.fitnessSnapshot }
-
-    private var fitnessAgePanel: some View {
-        NavigationLink { HealthspanView() } label: {
-            Panel {
-                HStack {
-                    Text("HEALTHSPAN").font(StrapTypography.body(12, weight: .bold)).tracking(1)
-                    Spacer()
-                    Image(systemName: "chevron.right").foregroundStyle(Color.appMuted)
-                }
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Your fitness age").font(StrapTypography.body(20, weight: .semibold))
-                        Text(demo ? "25 years · sample" : fitnessSnapshot.map { String(format: "%.0f years", $0.years) } ?? "Building your baseline")
-                            .font(StrapTypography.body(14)).foregroundStyle(Color(hex: 0x55DDA6))
-                        Text("See your age trend and what's moving it")
-                            .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                    }
-                    Spacer(minLength: 0)
-                    HealthspanOrb(years: demo ? 25 : fitnessSnapshot?.years)
-                        .scaleEffect(0.6).frame(width: 100, height: 112)
-                }.padding(.top, 12)
-            }
-        }.buttonStyle(.plain).foregroundStyle(Color.appFG)
-    }
 
     // MARK: Health Monitor card (drill-in)
 
@@ -255,7 +111,9 @@ struct HealthHubView: View {
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(Color.appMuted)
                 }
-                HStack(alignment: .top, spacing: 0) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: StrapDesign.Layout.itemSpacing),
+                                           count: typeSize.isAccessibilitySize ? 2 : 3),
+                          spacing: AppLayout.cardSpacing) {
                     TimelineView(.periodic(from: .now, by: 3)) { context in
                         let bpm = LiveHeartRateState.fresh(store.band.liveHeartRate, receivedAt: store.band.lastLiveHRAt,
                             connected: store.band.isConnected, now: context.date)
@@ -267,11 +125,12 @@ struct HealthHubView: View {
                     monitorCheck("SPO₂", icon: StrapIcon.Metric.bloodOxygen, reading: store.healthMonitor[.oxygen])
                     monitorCheck("RHR", icon: StrapIcon.Metric.restingHeartRate, reading: store.healthMonitor[.rhr])
                     monitorCheck("HRV", icon: StrapIcon.Metric.hrv, reading: store.healthMonitor[.hrv])
+                    monitorCheck("Skin temp", icon: StrapIcon.Metric.skinTemp, reading: store.healthMonitor[.temperature])
                 }
                 HStack(spacing: 10) {
-                    Image(systemName: monitorCount == 4 ? "checkmark.square.fill" : "exclamationmark.square")
-                        .foregroundStyle(monitorCount == 4 ? Color.appGood : Color.appMuted)
-                    Text("\(monitorCount)/4 nightly metrics within personal range")
+                    Image(systemName: monitorCount == HealthVital.allCases.count ? "checkmark.square.fill" : "exclamationmark.square")
+                        .foregroundStyle(monitorCount == HealthVital.allCases.count ? Color.appGood : Color.appMuted)
+                    Text("\(monitorCount) of \(HealthVital.allCases.count) nightly metrics within personal range")
                         .font(StrapTypography.body(12, weight: .semibold))
                     Spacer()
                 }
@@ -284,40 +143,16 @@ struct HealthHubView: View {
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+            .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
+            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine, lineWidth: AppLayout.cardStroke))
         }
+        .accessibilityIdentifier("healthHub.monitor")
         .buttonStyle(.plain)
         .padding(.bottom, 11)
     }
 
-    private var respirationAvailable: Bool {
-        demo || store.lastCapture?.respiration.breathsPerMinute != nil
-    }
-    private var oxygenAvailable: Bool {
-        demo || store.lastCapture?.spo2.pct != nil
-    }
-    // Match the Health Monitor detail's validated overnight source. A daytime
-    // capture must not light up the nightly HRV/RHR indicators.
-    private var latestNightMetrics: DayMetrics? {
-        guard let session = store.band.latestSleepSession else { return nil }
-        let day = JournalStore.dayKey(
-            for: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)))
-        return store.band.days.first { $0.dateKey == day && $0.state == "sleep" }
-    }
-    private var restingAvailable: Bool {
-        demo || latestNightMetrics?.restingHR != nil
-    }
-    private var hrvAvailable: Bool {
-        guard !demo else { return true }
-        guard let lnRMSSD = latestNightMetrics?.lnRMSSD else { return false }
-        return lnRMSSD.isFinite
-    }
-    private var temperatureAvailable: Bool {
-        demo || store.lastCapture?.skinTempMean != nil
-    }
     private var monitorCount: Int {
-        store.healthMonitor.readings.filter { $0.vital != .temperature && $0.verifiedWithinRange }.count
+        store.healthMonitor.readings.filter(\.verifiedWithinRange).count
     }
 
     private func monitorCheck(_ label: String, icon: String, reading: HealthReading, status: String? = nil) -> some View {
@@ -326,14 +161,14 @@ struct HealthHubView: View {
         return VStack(spacing: 9) {
             ZStack {
                 Circle()
-                    .fill(present ? Color(hex: 0x163C4B) : Color.appRaised)
+                    .fill(present ? Color.appAccent.opacity(0.14) : Color.appRaised)
                     .frame(width: 43, height: 43)
                 Circle()
-                    .strokeBorder(present ? Color(hex: 0x59D5E8) : Color.appLine,
+                    .strokeBorder(present ? Color.appAccent : Color.appLine,
                                   lineWidth: 1)
                     .frame(width: 43, height: 43)
                 StrapIconView(icon, asset: StrapIconView.healthAsset(for: reading.vital),
-                              size: 19, frameWidth: 23, color: present ? Color(hex: 0x7CE3F1) : .appMuted)
+                              size: 19, frameWidth: 23, color: present ? .appAccent : .appMuted)
                     .accessibilityHidden(true)
             }
             Text(label)
@@ -394,9 +229,10 @@ struct HealthHubView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+            .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
+            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine, lineWidth: AppLayout.cardStroke))
         }
+        .accessibilityIdentifier("healthHub.stress")
         .buttonStyle(.plain)
         .padding(.bottom, 11)
     }
