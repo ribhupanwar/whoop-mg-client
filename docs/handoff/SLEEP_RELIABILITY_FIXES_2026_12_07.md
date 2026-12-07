@@ -51,6 +51,18 @@ The lookup now prefers the session's recorded timezone. A legacy row keyed in th
 
 Regression: `HealthMonitorNightBindingRegressionTests.swift` covers travel, legacy keys, conflicting aliases, invalid or missing recorded timezone, unrelated bounds, and unchanged metric qualification.
 
+### R3 follow-through — Recovery must use the selected night's date and prior history
+
+The calibration review found a second step after `recoveryDay`: `BandLink.recoveryAssessment` supplied the current calendar to `DatedRecovery.evaluate`, which could discard the correctly selected recorded-timezone row. With seven valid synthetic prior days, the same night's score changed from 62 to nil after an India-to-Los-Angeles calendar change. An earlier-date alias of that physical night could also enter its own baseline: six true prior days became seven, or a conflicting alias changed a ready fixture's score from 62 to 59.4.
+
+The composed `DailyAnalysis.recoveryAssessment` now resolves the exact saved/immediate row, keeps saved-row precedence, chooses the calendar matching that accepted recorded or legacy key, and excludes current-window aliases. The underlying `DatedRecovery.evaluate` also excludes exact known current-window aliases so direct historical-chart callers receive the same protection. Unknown/partial legacy bounds remain eligible. Recovery arithmetic, weights, qualification thresholds, and the separate awake/sleep-stress baseline paths are unchanged.
+
+The reachable Dashboard's former “scored days” count included every display-history row, including imported/missing-value rows. Its readiness reference also used the last 28 rows before filtering instead of the score's last 28 eligible pairs. BandLink display baseline, qualified day count and Recovery now share the same assessment; AppStore and Dashboard use that count. One eligible day displays as one even before two observations support a variance estimate. A missing session with seven valid prior days produces a missing-current-input explanation, not a false calibration-wait explanation. Pending-publication withholding remains first.
+
+`RecoveryNightBindingRegressionTests.swift` contains 21 methods. The immutable published predecessor `5da692107f6b3ddb1dff8a67560916fab212b9cc` fails 22 assertions across eight of the 17 applicable tests. The final integrated source passes all 21, including four new optional-session readiness cases absent from the predecessor API. The harness executes the actual BandLink delegation, actual helper, real session constructor and scoring sources; its app container bypasses Bluetooth/Combine initialization. Eight source-wiring assertions verify the readiness/UI path. Raw outputs, historical revisions and limitations are in `tools/research/sleep_reliability/calibration/`.
+
+These are synthetic software failures, not evidence of the owner's actual retained-day count. Valid older paired days survive a JSON round trip and 30 more recent missing-value rows. There is no universal seven-day timer for Sleep Performance or for the measured nightly HRV/RHR/respiratory values. A calibrated oxygen result still requires evidence independent of elapsed wear time.
+
 ### R4 — respiratory unavailability lost its explanation
 
 **Evidence: confirmed source fact and reproducible native synthetic failure.**

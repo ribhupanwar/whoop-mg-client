@@ -1,0 +1,30 @@
+{
+  "head": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+  "source_sha256": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+    "ios/Strap/Analysis/CaptureAnalysis.swift": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab",
+    "ios/Strap/Analysis/Recovery.swift": "1f55f33660354cf1e0f8537affe9fd9d7cd6bfbbd4ae721bfc67b6bee45ba3d0",
+    "ios/Strap/Analysis/RecoveryDiagnostics.swift": "9ccd1ef129c81fa8ad97443fe7a8446cf85cabd33875bd6874299a7a4187673e",
+    "ios/Strap/Band/BandLink.swift": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff",
+    "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8",
+    "ios/Strap/JournalStore.swift": "bd2b1d1500786b4aec3fd6fb0a1b8218c0a9e09bfc150e19b864de2d5a05b74b"
+  },
+  "swift_version": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "test_count": 12,
+  "adapters": [
+    "SleepSession stores only the three fields used by these source functions.",
+    "BandLinkAdapter copies the current private method body verbatim without CoreBluetooth/Combine.",
+    "DayMetrics, Baseline, DatedRecovery, scoring, date key and selected-row functions are extracted unchanged.",
+    "No UIKit, actual UserDefaults file, BLE transport, capture physiology or PSG was executed."
+  ],
+  "runs": {
+    "baseline": {
+      "returncode": 1,
+      "generated_sha256": "9c9df2f934e514aca2c2da4f00aa1b36223e6e590519d3eb0880c49626f573a7"
+    },
+    "proposal": {
+      "returncode": 1,
+      "generated_sha256": "a444cc15126ba563fb840058f5574087d2a40faffa0d1c76ccbe565667f5eda1"
+    }
+  }
+}

@@ -1683,7 +1683,12 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var baseline: Baseline? {
-        DailyAnalysis.baseline(from: Array(days.suffix(DailyAnalysis.rollingBaselineDays)))
+        recoveryAssessment(for: latestSleepSession).baseline
+    }
+
+    /// Count the qualified prior rows even before two observations support variance.
+    var recoveryBaselineDayCount: Int {
+        recoveryAssessment(for: latestSleepSession).baselineDays.count
     }
 
     /// Stress uses verified awake-quiet windows; overnight HRV is a separate baseline.
@@ -2465,8 +2470,7 @@ final class BandLink: NSObject, ObservableObject {
             return RecoveryResult(score: nil, reason: "Waiting for band history to confirm sleep",
                                   hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)
         }
-        return latestSleepSession.map { recoveryAssessment(for: $0).result }
-            ?? Recovery.score(lnRMSSD: nil, rhr: nil, sleepHours: nil, sleepNeedHours: needHours, baseline: nil)
+        return recoveryAssessment(for: latestSleepSession).result
     }
 
     var recoveryNight: DayMetrics? {
@@ -2475,11 +2479,10 @@ final class BandLink: NSObject, ObservableObject {
             ?? DailyAnalysis.recoveryDay(for: session, in: immediateRecoveryDay.map { [$0] } ?? [])
     }
 
-    private func recoveryAssessment(for session: SleepSession, calendar: Calendar = .current) -> DatedRecovery {
-        let date = Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1))
-        return DatedRecovery.evaluate(day: DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
-            ?? DailyAnalysis.recoveryDay(for: session, in: immediateRecoveryDay.map { [$0] } ?? [], calendar: calendar), priorDays: days,
-                                      date: date, sleepNeedHours: needHours, calendar: calendar)
+    private func recoveryAssessment(for session: SleepSession?, date: Date = Date(),
+                                    calendar: Calendar = .current) -> DatedRecovery {
+        DailyAnalysis.recoveryAssessment(for: session, in: days, immediateDay: immediateRecoveryDay,
+                                        sleepNeedHours: needHours, date: date, calendar: calendar)
     }
 
     func exportRecoveryDiagnostics(upcomingSleepPlan: SleepRecommendation? = nil) async throws -> URL {

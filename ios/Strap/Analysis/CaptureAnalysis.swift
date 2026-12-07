@@ -334,6 +334,30 @@ enum DailyAnalysis {
             ?? matching.last { $0.dateKey == fallbackKey }
     }
 
+    /// Keep exact-night lookup and scoring on the same recorded date. A legacy
+    /// current-calendar row remains valid only after recoveryDay checks its bounds.
+    static func recoveryAssessment(
+        for session: SleepSession?, in days: [DayMetrics], immediateDay: DayMetrics? = nil,
+        sleepNeedHours: Double, date: Date = Date(), calendar: Calendar = .current
+    ) -> DatedRecovery {
+        guard let session else {
+            return DatedRecovery.evaluate(day: nil, priorDays: days, date: date,
+                sleepNeedHours: sleepNeedHours, calendar: calendar)
+        }
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let selected = recoveryDay(for: session, in: days, calendar: calendar)
+            ?? recoveryDay(for: session, in: immediateDay.map { [$0] } ?? [], calendar: calendar)
+        let recordedKey = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
+        let scoreCalendar = selected?.dateKey == recordedKey ? recordedCalendar : calendar
+        // A timezone alias of the current physical night is not a prior night.
+        let prior = days.filter {
+            !($0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1)
+        }
+        return DatedRecovery.evaluate(day: selected, priorDays: prior, date: wake,
+            sleepNeedHours: sleepNeedHours, calendar: scoreCalendar)
+    }
+
     static func metrics(
         from samples: [V18Sample],
         sex: Sex,

@@ -722,7 +722,7 @@ struct HealthView: View {
     private var baselineChip: String {
         store.hasRecoveryBaseline
             ? "vs personal norm"
-            : "baseline \(store.recordedDayCount)/7 days"
+            : "baseline \(store.recoveryBaselineDayCount)/\(Recovery.minBaselineDays) days"
     }
 
     // A favourable trend means better than the person's own baseline, not

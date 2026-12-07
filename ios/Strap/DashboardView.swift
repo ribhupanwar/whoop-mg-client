@@ -521,9 +521,9 @@ struct DashboardView: View {
 
     private var baselinePanel: some View {
         Panel {
-            SectionTitle("Baseline progress")
+            SectionTitle("Recovery baseline")
             HStack(spacing: 5) {
-                ForEach(1...7, id: \.self) { day in
+                ForEach(1...Recovery.minBaselineDays, id: \.self) { day in
                     let filled = day <= filledDays
                     Text("\(day)")
                         .font(StrapTypography.body(11))
@@ -536,12 +536,12 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
 
-            Hint("\(filledDays)/7 scored days. The small number under each metric is your comparison value — it stays absent until there is history to compare against, which is the whole point of a personal baseline.")
+            Hint("\(filledDays)/\(Recovery.minBaselineDays) prior days with measured HRV and resting heart rate. A new Recovery also needs valid measurements from the current night.")
         }
         .padding(.top, 12)
     }
 
     private var filledDays: Int {
-        demo ? 1 : min(store.recordedDayCount, 7)
+        demo ? 1 : min(store.recoveryBaselineDayCount, Recovery.minBaselineDays)
     }
 }

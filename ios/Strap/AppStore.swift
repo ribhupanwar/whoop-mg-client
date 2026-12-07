@@ -693,8 +693,10 @@ final class AppStore: ObservableObject {
 
     var recordedDayCount: Int { historyDays.count }
 
+    var recoveryBaselineDayCount: Int { band.recoveryBaselineDayCount }
+
     var hasRecoveryBaseline: Bool {
-        (band.baseline?.days ?? 0) >= Recovery.minBaselineDays
+        recoveryBaselineDayCount >= Recovery.minBaselineDays
     }
 
     /// Uth 2004 (15.3 × HRmax / HRrest). Uses a measured max HR when one is

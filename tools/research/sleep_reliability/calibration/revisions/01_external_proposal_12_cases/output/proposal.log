@@ -1,0 +1,33 @@
+Test Suite 'All tests' started at 2026-12-07 20:55:25.542
+Test Suite 'strap-calibration-history-phzyrlpm.xctest' started at 2026-12-07 20:55:25.544
+Test Suite 'RecoveryNightBindingRegressionTests' started at 2026-12-07 20:55:25.544
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' started at 2026-12-07 20:55:25.544
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' passed (0.005 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' started at 2026-12-07 20:55:25.549
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' started at 2026-12-07 20:55:25.550
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' started at 2026-12-07 20:55:25.552
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' started at 2026-12-07 20:55:25.554
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' started at 2026-12-07 20:55:25.554
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' passed (0.102 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' started at 2026-12-07 20:55:25.656
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' passed (0.003 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' started at 2026-12-07 20:55:25.659
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' started at 2026-12-07 20:55:25.660
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' started at 2026-12-07 20:55:25.661
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' passed (0.011 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' started at 2026-12-07 20:55:25.672
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' started at 2026-12-07 20:55:25.674
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' passed (0.001 seconds)
+Test Suite 'RecoveryNightBindingRegressionTests' passed at 2026-12-07 20:55:25.674
+	 Executed 12 tests, with 0 failures (0 unexpected) in 0.13 (0.13) seconds
+Test Suite 'strap-calibration-history-phzyrlpm.xctest' passed at 2026-12-07 20:55:25.674
+	 Executed 12 tests, with 0 failures (0 unexpected) in 0.13 (0.13) seconds
+Test Suite 'All tests' passed at 2026-12-07 20:55:25.674
+	 Executed 12 tests, with 0 failures (0 unexpected) in 0.13 (0.13) seconds

@@ -1,0 +1,43 @@
+Test Suite 'All tests' started at 2026-12-07 21:00:08.631
+Test Suite 'strap-recovery-binding-0wvnkl6r.xctest' started at 2026-12-07 21:00:08.634
+Test Suite 'RecoveryNightBindingRegressionTests' started at 2026-12-07 21:00:08.634
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' started at 2026-12-07 21:00:08.634
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' passed (0.108 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' started at 2026-12-07 21:00:08.742
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' started at 2026-12-07 21:00:08.744
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' started at 2026-12-07 21:00:08.745
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' started at 2026-12-07 21:00:08.747
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' started at 2026-12-07 21:00:08.748
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' started at 2026-12-07 21:00:08.749
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' started at 2026-12-07 21:00:08.750
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' started at 2026-12-07 21:00:08.751
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' passed (0.101 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' started at 2026-12-07 21:00:08.853
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' passed (0.003 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' started at 2026-12-07 21:00:08.856
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' started at 2026-12-07 21:00:08.857
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testExclusiveMidnightWakeUsesTheLastObservedDay' started at 2026-12-07 21:00:08.858
+Test Case 'RecoveryNightBindingRegressionTests.testExclusiveMidnightWakeUsesTheLastObservedDay' passed (0.0 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias' started at 2026-12-07 21:00:08.859
+Test Case 'RecoveryNightBindingRegressionTests.testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline' started at 2026-12-07 21:00:08.860
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline' started at 2026-12-07 21:00:08.861
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory' started at 2026-12-07 21:00:08.863
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory' passed (0.005 seconds)
+Test Suite 'RecoveryNightBindingRegressionTests' passed at 2026-12-07 21:00:08.867
+	 Executed 17 tests, with 0 failures (0 unexpected) in 0.233 (0.233) seconds
+Test Suite 'strap-recovery-binding-0wvnkl6r.xctest' passed at 2026-12-07 21:00:08.867
+	 Executed 17 tests, with 0 failures (0 unexpected) in 0.233 (0.233) seconds
+Test Suite 'All tests' passed at 2026-12-07 21:00:08.867
+	 Executed 17 tests, with 0 failures (0 unexpected) in 0.233 (0.233) seconds

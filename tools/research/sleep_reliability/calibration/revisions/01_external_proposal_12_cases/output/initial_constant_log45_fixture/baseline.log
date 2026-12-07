@@ -1,0 +1,51 @@
+Test Suite 'All tests' started at 2026-12-07 20:55:00.486
+Test Suite 'strap-calibration-history-y_rro80c.xctest' started at 2026-12-07 20:55:00.493
+Test Suite 'RecoveryNightBindingRegressionTests' started at 2026-12-07 20:55:00.493
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' started at 2026-12-07 20:55:00.493
+/tmp/strap-calibration-history-y_rro80c/main.swift:409: error: RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore : XCTAssertEqual failed: ("Optional(72.8)") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' failed (0.013 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' started at 2026-12-07 20:55:00.506
+/tmp/strap-calibration-history-y_rro80c/main.swift:417: error: RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel : XCTAssertEqual failed: ("2026-12-06") is not equal to ("2026-12-07") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:418: error: RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel : XCTAssertEqual failed: ("nil") is not equal to ("Optional("2026-12-07")") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:419: error: RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel : XCTAssertEqual failed: ("nil") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' failed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' started at 2026-12-07 20:55:00.508
+/tmp/strap-calibration-history-y_rro80c/main.swift:425: error: RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted : XCTAssertEqual failed: ("Optional(72.8)") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' failed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' started at 2026-12-07 20:55:00.509
+/tmp/strap-calibration-history-y_rro80c/main.swift:433: error: RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists : XCTAssertEqual failed: ("nil") is not equal to ("Optional(baseline.DayMetrics(dateKey: "2026-12-07", state: "sleep", restingHR: Optional(55.0), lnRMSSD: Optional(3.8066624897703196), hrvWindowSeconds: 300, sleepHours: 8.0, sleepStartUnix: Optional(1796576400), sleepEndUnix: Optional(1796605199), strain: nil, steps: nil, sleepDurationReliable: Optional(true), respiratoryRate: Optional(15.0), sleepPerformancePct: Optional(90.0), zoneSeconds: nil, awakeLnRMSSD: nil, awakeRestingHR: nil, restingHRWindowSeconds: Optional(300), respiratoryWindows: Optional(3), respiratoryReason: nil, skinTemperatureC: nil, skinTemperatureSeconds: nil, skinTemperatureSource: nil, oxygenCandidatePct: nil, zoneCoverageStartUnix: nil, zoneCoverageEndUnix: nil))") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:435: error: RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists : XCTAssertEqual failed: ("nil") is not equal to ("Optional(62.0)") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:433: error: RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists : XCTAssertEqual failed: ("nil") is not equal to ("Optional(baseline.DayMetrics(dateKey: "2026-12-07", state: "sleep", restingHR: Optional(55.0), lnRMSSD: Optional(3.8066624897703196), hrvWindowSeconds: 300, sleepHours: 8.0, sleepStartUnix: Optional(1796576400), sleepEndUnix: Optional(1796605199), strain: nil, steps: nil, sleepDurationReliable: Optional(true), respiratoryRate: Optional(15.0), sleepPerformancePct: Optional(90.0), zoneSeconds: nil, awakeLnRMSSD: nil, awakeRestingHR: nil, restingHRWindowSeconds: Optional(300), respiratoryWindows: Optional(3), respiratoryReason: nil, skinTemperatureC: nil, skinTemperatureSeconds: nil, skinTemperatureSource: nil, oxygenCandidatePct: nil, zoneCoverageStartUnix: nil, zoneCoverageEndUnix: nil))") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:435: error: RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists : XCTAssertEqual failed: ("nil") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' failed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' started at 2026-12-07 20:55:00.512
+/tmp/strap-calibration-history-y_rro80c/main.swift:442: error: RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline : XCTAssertEqual failed: ("Optional(7)") is not equal to ("Optional(6)") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:443: error: RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline : XCTAssertNil failed: "72.8" - 
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' failed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' started at 2026-12-07 20:55:00.513
+/tmp/strap-calibration-history-y_rro80c/main.swift:450: error: RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline : XCTAssertEqual failed: ("Optional(baseline.Baseline(lnRMSSDMean: 4.043802487881054, lnRMSSDSD: 0.6707332030186636, rhrMean: 73.125, rhrSD: 51.2652416360247, days: 8))") is not equal to ("Optional(baseline.Baseline(lnRMSSDMean: 3.8066624897703187, lnRMSSDSD: 9.593423386663633e-16, rhrMean: 55.0, rhrSD: 0.0, days: 7))") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:451: error: RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline : XCTAssertEqual failed: ("RecoveryResult(score: Optional(59.4), reason: nil, hrvComponent: Optional(41.3), rhrComponent: Optional(58.7), sleepComponent: Optional(90.0))") is not equal to ("RecoveryResult(score: Optional(72.8), reason: nil, hrvComponent: Optional(71.6), rhrComponent: Optional(50.0), sleepComponent: Optional(90.0))") - 
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' failed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' started at 2026-12-07 20:55:00.514
+/tmp/strap-calibration-history-y_rro80c/main.swift:457: error: RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar : XCTAssertEqual failed: ("Optional(72.8)") is not equal to ("Optional(62.0)") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:457: error: RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar : XCTAssertEqual failed: ("Optional(72.8)") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' failed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' started at 2026-12-07 20:55:00.516
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' started at 2026-12-07 20:55:00.517
+/tmp/strap-calibration-history-y_rro80c/main.swift:471: error: RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar : XCTAssertEqual failed: ("nil") is not equal to ("Optional("2026-12-07")") - 
+/tmp/strap-calibration-history-y_rro80c/main.swift:472: error: RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar : XCTAssertEqual failed: ("nil") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' failed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' started at 2026-12-07 20:55:00.518
+/tmp/strap-calibration-history-y_rro80c/main.swift:483: error: RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows : XCTAssertEqual failed: ("Optional(72.8)") is not equal to ("Optional(62.0)") - 
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' failed (0.008 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' started at 2026-12-07 20:55:00.526
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' started at 2026-12-07 20:55:00.528
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' passed (0.003 seconds)
+Test Suite 'RecoveryNightBindingRegressionTests' failed at 2026-12-07 20:55:00.530
+	 Executed 12 tests, with 18 failures (0 unexpected) in 0.037 (0.037) seconds
+Test Suite 'strap-calibration-history-y_rro80c.xctest' failed at 2026-12-07 20:55:00.530
+	 Executed 12 tests, with 18 failures (0 unexpected) in 0.037 (0.037) seconds
+Test Suite 'All tests' failed at 2026-12-07 20:55:00.530
+	 Executed 12 tests, with 18 failures (0 unexpected) in 0.037 (0.037) seconds
