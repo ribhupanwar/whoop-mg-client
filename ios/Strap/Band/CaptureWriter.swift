@@ -50,15 +50,18 @@ final class CaptureWriter {
         self.handle = handle
     }
 
-    func chunk(_ chunk: Data, uuid: String) {
+    /// Share this writer-local time with the notification's frame mirrors.
+    @discardableResult
+    func chunk(_ chunk: Data, uuid: String) -> Double {
         let time = elapsed
         enqueue(cost: chunk.count + uuid.utf8.count + 256) {
             self.record(["t": time, "uuid": uuid, "chunk": Self.hex([UInt8](chunk))])
         }
+        return time
     }
 
-    func frame(_ inner: [UInt8], uuid: String) {
-        let time = elapsed
+    func frame(_ inner: [UInt8], uuid: String, notificationTime: Double? = nil) {
+        let time = notificationTime ?? elapsed
         enqueue(cost: inner.count + uuid.utf8.count + 256) {
             let frame: [String: Any] = [
                 "t": time,

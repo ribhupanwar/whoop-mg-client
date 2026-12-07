@@ -4706,13 +4706,15 @@ final class BandLink: NSObject, ObservableObject {
         let charID = uuid.uuidString.lowercased()
         if drainStartedAt != nil, uuid == BandUUID.data { transferBytes += value.count }
         var wroteChunk = false
+        var captureNotificationTime: Double?
+        var rawNotificationTime: Double?
         if let writer = captureWriter, writer.acceptsWrites {
-            writer.chunk(value, uuid: charID)
+            captureNotificationTime = writer.chunk(value, uuid: charID)
             wroteChunk = true
         }
         if let rawWriter = rawCaptureWriter {
             if rawWriter.acceptsWrites {
-                rawWriter.chunk(value, uuid: charID)
+                rawNotificationTime = rawWriter.chunk(value, uuid: charID)
                 wroteChunk = wroteChunk || rawWriter.acceptsWrites
             }
             if !rawWriter.acceptsWrites {
@@ -4760,21 +4762,24 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("history frame integrity failed gen=\(linkGeneration)")
         }
         for inner in frames {
-            handleFrame(inner, uuid: uuid)
+            handleFrame(inner, uuid: uuid, captureNotificationTime: captureNotificationTime,
+                        rawNotificationTime: rawNotificationTime)
         }
         publishPipelineDiagnostics()
     }
 
-    private func handleFrame(_ inner: [UInt8], uuid: CBUUID) {
+    private func handleFrame(_ inner: [UInt8], uuid: CBUUID,
+                             captureNotificationTime: Double?, rawNotificationTime: Double?) {
         let charID = uuid.uuidString.lowercased()
         var wroteFrame = false
+        // Each writer has its own elapsed clock; retain its originating chunk time.
         if let writer = captureWriter, writer.acceptsWrites {
-            writer.frame(inner, uuid: charID)
+            writer.frame(inner, uuid: charID, notificationTime: captureNotificationTime)
             wroteFrame = true
         }
         if let rawWriter = rawCaptureWriter {
             if rawWriter.acceptsWrites {
-                rawWriter.frame(inner, uuid: charID)
+                rawWriter.frame(inner, uuid: charID, notificationTime: rawNotificationTime)
                 wroteFrame = wroteFrame || rawWriter.acceptsWrites
             }
             if !rawWriter.acceptsWrites {
