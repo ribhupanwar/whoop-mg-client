@@ -3,12 +3,13 @@ import CoreText
 import Foundation
 import UIKit
 
-/// Owner-supplied licensed faces. No network, bundled commercial files,
-/// or font export. Changes apply at launch, not during live tracking.
+/// Owner-supplied licensed faces from local imports or an opt-in private build.
+/// Changes apply at launch, outside live tracking.
 enum PrivateTypography {
     static let supportedNames: Set<String> = [
         "ProximaNova-Regular", "ProximaNova-Light", "ProximaNova-Medium",
         "ProximaNova-Semibold", "ProximaNova-Bold",
+        "ProximaNova-LightIt", "ProximaNova-RegularIt", "ProximaNova-BoldIt",
         "DINPro-Regular", "DINPro-Light", "DINPro-Bold"
     ]
     private static let extensions = ["ttf", "otf"]
@@ -62,24 +63,43 @@ enum PrivateTypography {
         return supportedPostScriptName(data)
     }
 
-    /// Resolve real UIFont identity after process-only registration.
-    static let activeNames: Set<String> = {
-        var active = Set<String>()
+    enum Source: String {
+        case imported = "Imported"
+        case privateBuild = "Private build"
+    }
+
+    static let bundledDirectory = Bundle.main.url(forResource: "PrivateFontResources", withExtension: nil)
+
+    /// Report a face as active only when registration and both resolution paths succeed.
+    static let activeSources: [String: Source] = {
+        var active: [String: Source] = [:]
         for name in supportedNames.sorted() {
             for ext in extensions {
-                let url = fileURL(name: name, ext: ext)
-                guard verifiedName(at: url) == name else { continue }
-                var error: Unmanaged<CFError>?
-                _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
-                if let error { _ = error.takeRetainedValue() }
-                if UIFont(name: name, size: 16)?.fontName == name {
-                    active.insert(name)
+                if register(name, at: fileURL(name: name, ext: ext)) {
+                    active[name] = .imported
                     break
                 }
+            }
+            if active[name] == nil, let folder = bundledDirectory {
+                let url = folder.appendingPathComponent(name).appendingPathExtension("ttf")
+                if register(name, at: url) { active[name] = .privateBuild }
             }
         }
         return active
     }()
+
+    static let activeNames = Set(activeSources.keys)
+
+    private static func register(_ name: String, at url: URL) -> Bool {
+        guard verifiedName(at: url) == name,
+              CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) else { return false }
+        return resolvesInCoreTextAndUIKit(name)
+    }
+
+    static func resolvesInCoreTextAndUIKit(_ name: String) -> Bool {
+        let font = CTFontCreateWithName(name as CFString, 16, nil)
+        return CTFontCopyPostScriptName(font) as String == name && UIFont(name: name, size: 16)?.fontName == name
+    }
 
     static func pendingNames() -> [String] {
         supportedNames.sorted().filter { name in

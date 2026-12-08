@@ -70,6 +70,8 @@ private final class AppStoreOwner: ObservableObject {
 struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .caption2) private var navigationLabelSize: CGFloat = 11
     @AppStorage("strap.bandWelcomeComplete") private var bandWelcomeComplete = false
     @AppStorage("strap.appearanceMode") private var appearanceMode = "system"
     @AppStorage("strap.navigationGlass") private var navigationGlass = false
@@ -262,7 +264,10 @@ struct RootView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background {
-                if navigationGlass {
+                if reduceTransparency {
+                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+                        .fill(Color.appNavBarBG)
+                } else if navigationGlass {
                     RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
                         .fill(.regularMaterial)
                 } else {
@@ -319,12 +324,19 @@ struct RootView: View {
                 .font(.system(size: AppLayout.navIconSize, weight: .medium))
                 .accessibilityHidden(true)
             Text(title)
-                .font(.caption2.weight(selected ? .semibold : .regular))
+                .font(StrapTypography.body(navigationLabelSize, weight: selected ? .semibold : .regular))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
         }
         .foregroundStyle(selected ? Color.appFG : Color.appMuted)
-        .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
+        .frame(maxWidth: .infinity, minHeight: max(44, AppLayout.navHeight))
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.appAccent.opacity(0.14))
+                    .padding(.horizontal, 2)
+            }
+        }
         .contentShape(Rectangle())
     }
 }

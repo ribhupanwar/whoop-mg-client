@@ -1,7 +1,45 @@
-# Owner-supplied licensed typography
+# Owner-supplied typography for STRAP
 
-Historical commit cad1338d0504faa86886ee8af2e897cfaff3b158 contains the font files. The SFNT name table confirms ProximaNova-Regular, ProximaNova-Light, ProximaNova-Bold, DINPro-Regular, DINPro-Light and DINPro-Bold. Medium and semibold have inconsistent platform-specific name ID 6 metadata (OTS-derived-font versus ProximaNova-Medium / ProximaNova-Semibold); verify actual CoreText and UIFont resolution. The owner reports purchasing these faces; app embedding and public redistribution rights are not independently verified.
+The source files are in `ios/Strap/Fonts/` at historical commit
+`cad1338d0504faa86886ee8af2e897cfaff3b158`. The 11 faces include Proxima
+Nova light, regular, medium, semibold, bold and three italic weights, plus DIN
+Pro light, regular and bold. Use only files licensed for the intended use.
 
-More > App Preferences > Private Typography accepts individual TTF/OTF files. Import is bounded and verifies actual CGFont PostScript identity before saving private copies in Application Support, excluded from backup. The existing STRAP backup allowlist excludes these paths. No font bytes are committed, shared or downloaded. At launch CoreText registers the files for this process and UIFont confirms their names. Shared body/heading roles use Proxima Nova and numeric roles use DIN Pro. Missing faces fall back to the listed nearest weight or the existing system font. Restart required; no live store recreation.
+## Private iPhone build
 
-The public IPA remains free of commercial fonts. Exact licensed-font rendering and medium/semibold registration need native and on-device verification. System chrome, direct system-font calls, Watch and widget are not claimed to use custom fonts. User must install their own authorized files. Tests cover name/role mapping, invalid fonts, backup exclusion and public bundle invariants; not yet executed on this head.
+From the repository root, with FontTools installed on the build machine:
+
+```sh
+python scripts/prepare_private_typography.py /path/to/authorized/Fonts
+(cd ios && xcodegen generate --spec project.private.yml)
+```
+
+The preparer stages the 11 faces in the Git-ignored `ios/PrivateFontResources/`
+folder. It copies nine matching files byte for byte. The remaining two
+historical files use `OTS-derived-font` in their Mac PostScript name record and
+the correct name in their Windows record. The preparer recognizes their exact
+SHA-256 hashes and makes the name records consistent in the local copies,
+leaving the glyphs and metrics intact. The private project includes that folder
+as a resource. Running ordinary `xcodegen generate` uses the public
+configuration, which omits it even when the staging directory exists.
+
+More → App Preferences → Private Typography shows the active PostScript names
+and their source after launch. Run the `TypographyTests` suite using the
+private spec to require all eleven names to resolve in both CoreText and UIKit.
+Then open the signed private build on iPhone to check its rendered typography.
+GitHub Actions uses the public configuration.
+
+## On-device import
+
+The ordinary build can also import individual licensed TTF/OTF files through
+the same settings panel. For the two historical files with inconsistent names,
+import the prepared copies. STRAP checks the font's Core Graphics identity when
+saving it in Application Support. Imports are excluded from backup, stay on
+the device across in-place IPA upgrades, and take precedence over private build
+resources on restart. Removing the app also removes its imports.
+
+At launch, STRAP registers each file with CoreText, then confirms the requested
+PostScript name resolves in both CoreText and UIKit before reporting it active.
+The shared body, italic and numeric roles use the corresponding active face.
+Navigation labels use the body role and respect Dynamic Type. System chrome,
+Watch, and widgets keep their existing fonts.

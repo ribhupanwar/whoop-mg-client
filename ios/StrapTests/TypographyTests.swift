@@ -18,7 +18,23 @@ final class TypographyTests: XCTestCase {
         XCTAssertFalse(StrapBackup.allowedPath("PrivateTypography/DINPro-Bold.ttf"))
     }
 
-    func testDistributableAppUsesSystemTypography() {
+    func testItalicUsesLicensedFaceForEachSupportedWeight() {
+        XCTAssertEqual(StrapTypography.bodyCandidates(.light, italic: true).first, "ProximaNova-LightIt")
+        XCTAssertEqual(StrapTypography.bodyCandidates(.regular, italic: true), ["ProximaNova-RegularIt"])
+        XCTAssertEqual(StrapTypography.bodyCandidates(.bold, italic: true).first, "ProximaNova-BoldIt")
+        XCTAssertFalse(PrivateTypography.resolvesInCoreTextAndUIKit("STRAP-UnavailableTestFace"))
+    }
+
+    func testPrivateBundleResolvesLicensedFacesOrDistributableBundleOmitsThem() {
+        if Bundle.main.object(forInfoDictionaryKey: "StrapPrivateTypographyEnabled") as? Bool == true {
+            XCTAssertNotNil(PrivateTypography.bundledDirectory)
+            XCTAssertEqual(PrivateTypography.activeNames, PrivateTypography.supportedNames)
+            for name in PrivateTypography.supportedNames {
+                XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
+            }
+            return
+        }
+        XCTAssertNil(PrivateTypography.bundledDirectory)
         XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "UIAppFonts"))
         XCTAssertNil(Bundle.main.url(forResource: "ProximaNova-Regular", withExtension: "ttf"))
         XCTAssertNil(Bundle.main.url(forResource: "DINPro-Bold", withExtension: "ttf"))

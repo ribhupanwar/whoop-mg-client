@@ -2,11 +2,17 @@ import SwiftUI
 import UIKit
 
 enum StrapTypography {
-    /// No commercial data in public IPA. Use the owner's locally installed
-    /// exact PostScript faces when available, otherwise retain system fallback.
+    /// Use the owner's active PostScript faces when available.
     static let headingTracking: CGFloat = 1.0
 
-    static func bodyCandidates(_ weight: Font.Weight) -> [String] {
+    static func bodyCandidates(_ weight: Font.Weight, italic: Bool = false) -> [String] {
+        if italic {
+            switch weight {
+            case .ultraLight, .thin, .light: return ["ProximaNova-LightIt", "ProximaNova-RegularIt"]
+            case .semibold, .bold, .heavy, .black: return ["ProximaNova-BoldIt", "ProximaNova-RegularIt"]
+            default: return ["ProximaNova-RegularIt"]
+            }
+        }
         switch weight {
         case .ultraLight, .thin, .light: return ["ProximaNova-Light", "ProximaNova-Regular"]
         case .medium: return ["ProximaNova-Medium", "ProximaNova-Regular"]
@@ -24,11 +30,12 @@ enum StrapTypography {
         }
     }
 
-    static func body(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        if let name = PrivateTypography.firstAvailable(bodyCandidates(weight), available: PrivateTypography.activeNames) {
+    static func body(_ size: CGFloat, weight: Font.Weight = .regular, italic: Bool = false) -> Font {
+        if let name = PrivateTypography.firstAvailable(bodyCandidates(weight, italic: italic), available: PrivateTypography.activeNames) {
             return .custom(name, fixedSize: size)
         }
-        return .system(size: size, weight: weight)
+        let fallback = Font.system(size: size, weight: weight)
+        return italic ? fallback.italic() : fallback
     }
 
     static func metric(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
