@@ -288,3 +288,39 @@ extension Gen5V20V22Tests {
         XCTAssertNil(engine.candidate)
     }
 }
+
+extension Gen5V20V22Tests {
+    func testV22AdditionalMetadataRespectsTagGeometryAndStaleTail() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47; bytes[1] = 22; bytes[13] = 3
+        bytes[118] = 0x11; bytes[120] = 0xA5
+        bytes.replaceSubrange(127..<131, with: [0, 0, 128, 63])
+        bytes.replaceSubrange(131..<135, with: [0, 0, 128, 127])
+        bytes.replaceSubrange(135..<139, with: [0, 0, 0, 192])
+        var metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
+        XCTAssertEqual(metadata.flagsSnapshotRaw, 0xA5)
+        XCTAssertEqual(metadata.unnamedFloats, [1, nil, -2])
+        XCTAssertTrue(metadata.extendedMetricsRaw.isEmpty)
+        bytes[13] = 2
+        metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
+        XCTAssertEqual(metadata.flagsSnapshotRaw, 0x11)
+        XCTAssertEqual(metadata.extendedMetricsRaw, Array(bytes[144..<155]))
+        bytes[13] = 5
+        bytes[21] = 0x34; bytes[22] = 0x12; bytes[82] = 1
+        metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
+        XCTAssertEqual(metadata.embeddedPIPCounter, 0x1234)
+        XCTAssertEqual(metadata.embeddedMorphologyRaw, 1)
+        XCTAssertNil(metadata.flagsSnapshotRaw)
+        XCTAssertTrue(metadata.unnamedFloats.isEmpty)
+        XCTAssertTrue(metadata.extendedMetricsRaw.isEmpty)
+        bytes[13] = 6
+        bytes[168] = 42
+        metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
+        XCTAssertEqual(metadata.accelerationTailRaw, Array(bytes[168..<176]))
+        XCTAssertNil(metadata.embeddedPIPCounter)
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.metadata)
+        bytes[14] = 0; bytes[13] = 99
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.metadata)
+    }
+}
