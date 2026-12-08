@@ -1759,6 +1759,11 @@ final class BandLink: NSObject, ObservableObject {
 
     var isConnected: Bool { peripheral?.state == .connected }
     var isBandPickerActive: Bool { pickerMode || pendingPairID != nil }
+    var newestDurableUnixForContract: Int? { newestInsertedThisPass }
+    var isDrainActiveForContract: Bool { drainStartedAt != nil }
+    var isValidatingHistoryBurstForContract: Bool { pendingHistoryFlushes > 0 }
+    var hasIncompleteHistoryForContract: Bool { hasIncompleteHistory }
+    var latestRetainedSampleUnixForContract: Int? { retainedHistoricalSamples.last?.unix }
 
     var bluetoothAvailability: BandBluetoothAvailability {
         guard let state = central?.state else { return .initializing }
