@@ -40,7 +40,7 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         try chunks(Gen5Frame.build(valid), into: &content) // duplicate
         try chunks(Gen5Frame.build(record(22)), into: &content)
         try chunks(Gen5Frame.build(record(24)), into: &content) // opaque supported envelope
-        try chunks(Gen5Frame.build(record(23)), into: &content) // unknown envelope
+        try chunks(Gen5Frame.build(record(23)), into: &content) // unknown revision, valid envelope
         try chunks(Gen5Frame.build(record(26, index: 2, invalidSubsecond: true)), into: &content)
         var corrupt = Gen5Frame.build(record(26, index: 3))
         corrupt[corrupt.count - 1] ^= 1
@@ -59,9 +59,16 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertEqual(result.invalidEnvelopes, 1)
         XCTAssertEqual(result.unverifiedResearchMirrors, 1)
         XCTAssertGreaterThan(result.reassemblyBadFrames, 0)
-        XCTAssertEqual(result.insertedCount, 3)
+        XCTAssertEqual(result.observedByRevision[23], 1)
+        XCTAssertEqual(result.insertedByRevision[23], 1)
+        XCTAssertNil(result.structurallyDecodedByRevision[23])
+        XCTAssertEqual(result.insertedCount, 4)
         let source = RevisionEvidenceReplay.sourceKey(for: file)
         XCTAssertEqual(try db.revisionEvidenceLatest(source: source, revision: 26), 100)
+        XCTAssertEqual(try db.revisionEvidenceLatest(source: source, revision: 23), 100)
+        let report = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100, endUnix: 101)
+        XCTAssertEqual(report.archive.captures.first { $0.revision == 23 }?.opaqueRecords, 1)
+        XCTAssertEqual(report.archive.captures.first { $0.revision == 23 }?.decoded, 0)
         XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
         XCTAssertNil(try db.metadata("last_history_chunk"))
         XCTAssertNil(try db.metadata("raw-replay-v1:capture.jsonl"))
