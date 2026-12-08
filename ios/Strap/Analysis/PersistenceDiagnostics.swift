@@ -246,13 +246,19 @@ enum PersistenceDiagnostics {
                 })
             }
         }
-        let schema = try query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name").compactMap { $0[0] }
-        let bounds = try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM history_sample")[0]
+        let schema = try query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .compactMap { $0.first ?? nil }
+        let bounds = try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM history_sample").first ?? [nil, nil, nil]
         let hasRR = !(try query("SELECT name FROM sqlite_master WHERE type='table' AND name='live_rr_record'")).isEmpty
-        let rr = hasRR ? try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM live_rr_record")[0] : [nil, nil, nil]
-        return DatabaseRecord(schema: schema, rows: Int64(bounds[0] ?? "0") ?? 0,
-            oldestUnix: bounds[1].flatMap(Int64.init), latestUnix: bounds[2].flatMap(Int64.init),
-            liveRRRecords: rr[0].flatMap(Int64.init), liveRROldestUnix: rr[1].flatMap(Int64.init),
-            liveRRLatestUnix: rr[2].flatMap(Int64.init))
+        let rr = hasRR
+            ? (try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM live_rr_record").first ?? [nil, nil, nil])
+            : [nil, nil, nil]
+        func col(_ row: [String?], _ index: Int) -> String? {
+            row.indices.contains(index) ? row[index] : nil
+        }
+        return DatabaseRecord(schema: schema, rows: Int64(col(bounds, 0) ?? "0") ?? 0,
+            oldestUnix: col(bounds, 1).flatMap(Int64.init), latestUnix: col(bounds, 2).flatMap(Int64.init),
+            liveRRRecords: col(rr, 0).flatMap(Int64.init), liveRROldestUnix: col(rr, 1).flatMap(Int64.init),
+            liveRRLatestUnix: col(rr, 2).flatMap(Int64.init))
     }
 }

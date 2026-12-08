@@ -37,11 +37,12 @@ final class HistoricalArchiveWriter {
     }
 
     func mergeReportingProgress(_ incoming: [V18Sample],
+                                windowSeconds: Int = 72 * 3600,
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
         queue.async {
             let result = Result {
                 let progress = try self.commit(incoming, token: nil)
-                let samples = try self.open().recentSamples()
+                let samples = try self.open().recentSamples(windowSeconds: windowSeconds)
                 self.noteHydration()
                 return (samples: samples, progress: progress)
             }
