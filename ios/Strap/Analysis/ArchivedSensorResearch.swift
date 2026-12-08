@@ -19,6 +19,31 @@ enum ArchivedSensorResearch {
         }
     }
 
+    struct TaggedMetadataSummary: Codable, Equatable, Sendable {
+        var observations = 0
+        var flags: [Int: Int] = [:]
+        var embeddedMorphology: [Int: Int] = [:]
+        var extendedRegionRecords = 0
+        var accelerationTailRecords = 0
+        // One summary per unnamed slot and tag, not a physiological unit.
+        var rawFloatSlots = [RangeSummary(), RangeSummary(), RangeSummary()]
+
+        mutating func observe(_ metadata: Gen5V22Record.Metadata) {
+            observations += 1
+            if let flagsByte = metadata.flagsSnapshotRaw {
+                flags[Int(flagsByte), default: 0] += 1
+            }
+            if let morphology = metadata.embeddedMorphologyRaw {
+                embeddedMorphology[Int(morphology), default: 0] += 1
+            }
+            if !metadata.extendedMetricsRaw.isEmpty { extendedRegionRecords += 1 }
+            if !metadata.accelerationTailRaw.isEmpty { accelerationTailRecords += 1 }
+            for (index, value) in metadata.unnamedFloats.prefix(3).enumerated() {
+                rawFloatSlots[index].add(value)
+            }
+        }
+    }
+
     struct CaptureSummary: Codable, Equatable, Sendable {
         let source: String
         let revision: Int
@@ -47,6 +72,10 @@ enum ArchivedSensorResearch {
         var v22EmbeddedClockDifferenceSeconds = RangeSummary()
         var v22TagCounts: [Int: Int] = [:]
         var v22ChannelCounts: [Int: Int] = [:]
+        // Optional additions keep older private report exports decodable.
+        var v22MetadataByTag: [Int: TaggedMetadataSummary]?
+        var v20IlluminatedBlocks: Int?
+        var v20DarkBlocks: Int?
         var accelerationSamplesPerAxis = 0
         var gyroSamplesPerAxis = 0
         var opticalWindowCodeSpan = RangeSummary()
@@ -218,6 +247,15 @@ enum ArchivedSensorResearch {
                 summary.decoded += 1
                 var quality = Gen5V20DrainQuality()
                 quality.record(record)
+                // Counts are block observations with samples, not unique
+                // channels or comparable optical amplitudes.
+                for block in record.blocks where !block.detectorA.samples.isEmpty || !block.detectorB.samples.isEmpty {
+                    if block.hasActiveIllumination {
+                        summary.v20IlluminatedBlocks = (summary.v20IlluminatedBlocks ?? 0) + 1
+                    } else {
+                        summary.v20DarkBlocks = (summary.v20DarkBlocks ?? 0) + 1
+                    }
+                }
                 summary.declaredOpticalSamples += quality.declaredSamples
                 summary.validOpticalSamples += quality.validSamples
                 summary.invalidOpticalSamples += quality.invalidSamples
@@ -257,6 +295,13 @@ enum ArchivedSensorResearch {
                         opticalWindow(queued.sampleBits.map(Double.init), ambiguity: queued.firstAmbiguousIndex)
                     }
                 } else if let fields = record.taggedFields {
+                    if let metadata = record.metadata {
+                        var byTag = summary.v22MetadataByTag ?? [:]
+                        var tagged = byTag[Int(record.tag)] ?? TaggedMetadataSummary()
+                        tagged.observe(metadata)
+                        byTag[Int(record.tag)] = tagged
+                        summary.v22MetadataByTag = byTag
+                    }
                     summary.v22MotionDeltaRaw.add(fields.motionDeltaRaw)
                     if let embedded = fields.embeddedUnix {
                         summary.v22EmbeddedClockDifferenceSeconds.add(Double(embedded) - Double(record.header.unix))
