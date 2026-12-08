@@ -37,10 +37,11 @@ final class HistoricalArchiveWriter {
     }
 
     func mergeReportingProgress(_ incoming: [V18Sample],
+                                checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
         queue.async {
             let result = Result {
-                let progress = try self.commit(incoming, token: nil)
+                let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint)
                 let samples = try self.open().recentSamples()
                 self.noteHydration()
                 return (samples: samples, progress: progress)
@@ -51,9 +52,10 @@ final class HistoricalArchiveWriter {
 
     /// Persist without loading the analysis window, especially in background.
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
+                                         checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: nil) }
+            let result = Result { try self.commit(incoming, token: nil, checkpoint: checkpoint) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -65,9 +67,10 @@ final class HistoricalArchiveWriter {
     }
 
     func persistChunkReportingProgress(_ incoming: [V18Sample], token: String,
+                                       checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: token) }
+            let result = Result { try self.commit(incoming, token: token, checkpoint: checkpoint) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -129,13 +132,14 @@ final class HistoricalArchiveWriter {
         return opened
     }
 
-    private func commit(_ incoming: [V18Sample], token: String?) throws -> HistoryDatabase.CommitProgress {
+    private func commit(_ incoming: [V18Sample], token: String?,
+                        checkpoint: HistoryDatabase.SyncCheckpoint? = nil) throws -> HistoryDatabase.CommitProgress {
         for sample in incoming {
             if let old = pending[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
             pending[sample.unix] = sample
         }
         do {
-            let progress = try open().commitReportingProgress(Array(pending.values), token: token)
+            let progress = try open().commitReportingProgress(Array(pending.values), token: token, checkpoint: checkpoint)
             pending.removeAll(keepingCapacity: true)
             return progress
         } catch {

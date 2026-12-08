@@ -46,6 +46,22 @@ final class HistoryDatabase {
                 // unchanged completed work is reused on replay.
                 try execute("CREATE TABLE IF NOT EXISTS stress_minute (model_version INTEGER NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (model_version, unix))")
                 try execute("CREATE INDEX IF NOT EXISTS stress_minute_unix ON stress_minute(unix)")
+                // Transactional history sync checkpoint committed atomically with rows.
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS history_sync_checkpoint (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        last_token TEXT,
+                        durable_records INTEGER NOT NULL,
+                        record_epoch INTEGER NOT NULL,
+                        last_record_index INTEGER,
+                        newest_unix INTEGER,
+                        oldest_unix INTEGER,
+                        missing_packets INTEGER NOT NULL,
+                        sequence_gaps INTEGER NOT NULL,
+                        incomplete_reason TEXT,
+                        updated_unix INTEGER NOT NULL
+                    )
+                    """)
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
@@ -62,11 +78,25 @@ final class HistoryDatabase {
         var newestInserted: Int?
     }
 
-    func commitReportingProgress(_ rows: [V18Sample], token: String?) throws -> CommitProgress {
+    struct SyncCheckpoint: Equatable {
+        var lastToken: String?
+        var durableRecords: Int
+        var recordEpoch: UInt64
+        var lastRecordIndex: UInt32?
+        var newestUnix: Int?
+        var oldestUnix: Int?
+        var missingPackets: Int
+        var sequenceGaps: Int
+        var incompleteReason: String?
+        var updatedUnix: Int
+    }
+
+    func commitReportingProgress(_ rows: [V18Sample], token: String?, checkpoint: SyncCheckpoint? = nil) throws -> CommitProgress {
         func commitBatch() throws -> CommitProgress {
             try transaction {
                 let progress = try insert(rows)
                 if let token { try setMetadata("last_history_chunk", value: token) }
+                if let checkpoint { try writeSyncCheckpoint(checkpoint) }
                 return progress
             }
         }
@@ -75,6 +105,81 @@ final class HistoryDatabase {
 #else
         return try commitBatch()
 #endif
+    }
+
+    func commitSyncCheckpoint(_ checkpoint: SyncCheckpoint) throws {
+        try transaction {
+            try writeSyncCheckpoint(checkpoint)
+        }
+    }
+
+    func latestSyncCheckpoint() throws -> SyncCheckpoint? {
+        let s = try prepare("""
+            SELECT last_token, durable_records, record_epoch, last_record_index,
+                   newest_unix, oldest_unix, missing_packets, sequence_gaps,
+                   incomplete_reason, updated_unix
+            FROM history_sync_checkpoint WHERE id = 1
+            """)
+        defer { sqlite3_finalize(s) }
+        let status = sqlite3_step(s)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let token = sqlite3_column_type(s, 0) == SQLITE_NULL ? nil : sqlite3_column_text(s, 0).map { String(cString: $0) }
+        let durableRecords = Int(sqlite3_column_int64(s, 1))
+        let recordEpoch = UInt64(bitPattern: sqlite3_column_int64(s, 2))
+        let lastRecordIndex: UInt32? = sqlite3_column_type(s, 3) == SQLITE_NULL
+            ? nil : UInt32(truncatingIfNeeded: sqlite3_column_int64(s, 3))
+        let newestUnix: Int? = sqlite3_column_type(s, 4) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(s, 4))
+        let oldestUnix: Int? = sqlite3_column_type(s, 5) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(s, 5))
+        let missingPackets = Int(sqlite3_column_int64(s, 6))
+        let sequenceGaps = Int(sqlite3_column_int64(s, 7))
+        let incompleteReason = sqlite3_column_type(s, 8) == SQLITE_NULL ? nil : sqlite3_column_text(s, 8).map { String(cString: $0) }
+        let updatedUnix = Int(sqlite3_column_int64(s, 9))
+        return SyncCheckpoint(
+            lastToken: token,
+            durableRecords: durableRecords,
+            recordEpoch: recordEpoch,
+            lastRecordIndex: lastRecordIndex,
+            newestUnix: newestUnix,
+            oldestUnix: oldestUnix,
+            missingPackets: missingPackets,
+            sequenceGaps: sequenceGaps,
+            incompleteReason: incompleteReason,
+            updatedUnix: updatedUnix
+        )
+    }
+
+    private func writeSyncCheckpoint(_ cp: SyncCheckpoint) throws {
+        let s = try prepare("""
+            INSERT INTO history_sync_checkpoint (
+                id, last_token, durable_records, record_epoch, last_record_index,
+                newest_unix, oldest_unix, missing_packets, sequence_gaps,
+                incomplete_reason, updated_unix
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                last_token = COALESCE(excluded.last_token, history_sync_checkpoint.last_token),
+                durable_records = excluded.durable_records,
+                record_epoch = excluded.record_epoch,
+                last_record_index = COALESCE(excluded.last_record_index, history_sync_checkpoint.last_record_index),
+                newest_unix = COALESCE(excluded.newest_unix, history_sync_checkpoint.newest_unix),
+                oldest_unix = COALESCE(excluded.oldest_unix, history_sync_checkpoint.oldest_unix),
+                missing_packets = excluded.missing_packets,
+                sequence_gaps = excluded.sequence_gaps,
+                incomplete_reason = excluded.incomplete_reason,
+                updated_unix = excluded.updated_unix
+            """)
+        defer { sqlite3_finalize(s) }
+        if let token = cp.lastToken { sqlite3_bind_text(s, 1, token, -1, transient) } else { sqlite3_bind_null(s, 1) }
+        sqlite3_bind_int64(s, 2, Int64(cp.durableRecords))
+        sqlite3_bind_int64(s, 3, Int64(bitPattern: cp.recordEpoch))
+        if let idx = cp.lastRecordIndex { sqlite3_bind_int64(s, 4, Int64(idx)) } else { sqlite3_bind_null(s, 4) }
+        if let newest = cp.newestUnix { sqlite3_bind_int64(s, 5, Int64(newest)) } else { sqlite3_bind_null(s, 5) }
+        if let oldest = cp.oldestUnix { sqlite3_bind_int64(s, 6, Int64(oldest)) } else { sqlite3_bind_null(s, 6) }
+        sqlite3_bind_int64(s, 7, Int64(cp.missingPackets))
+        sqlite3_bind_int64(s, 8, Int64(cp.sequenceGaps))
+        if let reason = cp.incompleteReason { sqlite3_bind_text(s, 9, reason, -1, transient) } else { sqlite3_bind_null(s, 9) }
+        sqlite3_bind_int64(s, 10, Int64(cp.updatedUnix))
+        guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }
     }
 
     /// Keep the original JSON intact. The migration marker commits with its
@@ -322,18 +427,20 @@ final class HistoryDatabase {
     func commitStressMinutes(_ minutes: [StressEngineV2.StressMinute],
                              modelVersion: Int) throws -> Int {
         guard !minutes.isEmpty else { return 0 }
-        let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload) VALUES (?, ?, ?)")
-        defer { sqlite3_finalize(statement) }
-        var changed = 0
-        for minute in minutes {
-            sqlite3_reset(statement); sqlite3_clear_bindings(statement)
-            sqlite3_bind_int64(statement, 1, Int64(modelVersion))
-            sqlite3_bind_int64(statement, 2, Int64(minute.unix))
-            bind(try encoder.encode(minute), to: statement, column: 3)
-            guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
-            changed += Int(sqlite3_changes(db))
+        return try transaction {
+            let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload) VALUES (?, ?, ?)")
+            defer { sqlite3_finalize(statement) }
+            var changed = 0
+            for minute in minutes {
+                sqlite3_reset(statement); sqlite3_clear_bindings(statement)
+                sqlite3_bind_int64(statement, 1, Int64(modelVersion))
+                sqlite3_bind_int64(statement, 2, Int64(minute.unix))
+                bind(try encoder.encode(minute), to: statement, column: 3)
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            return changed
         }
-        return changed
     }
 
     /// Load durable stress minutes for a model version within an inclusive
