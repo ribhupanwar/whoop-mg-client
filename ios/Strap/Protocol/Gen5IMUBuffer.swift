@@ -228,6 +228,64 @@ struct DedicatedIMURawRecord: Equatable {
 }
 
 
+/// WHOOP iOS 5.83.0 build 805928 IMUPacket.ValueBlueprint structural
+/// layout. Keep distinct from the historical 20-byte candidate until
+/// retained hardware packets establish which route/revision uses it.
+/// Unscaled signed sensor codes only; no clock conversion or score input.
+struct App583DedicatedIMUEvidence: Equatable {
+    let packetType: UInt8
+    let revision: UInt8
+    let flags: UInt8
+    let reserved: UInt8
+    let epochSecondsRaw: UInt32
+    let epochSubsecondsRaw: UInt16
+    let metricSequence: UInt32
+    let subSequence: UInt16
+    let accelerationRangeRaw: UInt8
+    let gyroRangeRaw: UInt8
+    let sampleRateRaw: UInt16
+    let acceleration: [[Int16]]
+    let gyroscope: [[Int16]]
+    let padding: [UInt8]
+
+    /// Explicit research decoder. Caller supplies a CRC-verified inner
+    /// frame. Shape agreement does not establish the firmware revision.
+    static func decodeVerifiedInner(_ b: [UInt8]) -> Self? {
+        guard b.count >= 24, b.count <= 65_520, b[0] == 51 || b[0] == 52 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(b[i]) | UInt16(b[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        let a = Int(u16(20)), g = Int(u16(22))
+        guard a > 0 || g > 0 else { return nil }
+        let capacity = b.count - 24
+        guard a <= capacity / 6, g <= (capacity - 6 * a) / 6 else { return nil }
+        let gyroStart = 24 + 6 * a
+        let end = gyroStart + 6 * g
+        guard (end + 3) / 4 * 4 == b.count,
+              b[end..<b.count].allSatisfy({ $0 == 0 }) else { return nil }
+        func axes(_ start: Int, _ count: Int) -> [[Int16]] {
+            (0..<3).map { axis in
+                (0..<count).map { i in Int16(bitPattern: u16(start + 2 * (axis * count + i))) }
+            }
+        }
+        return Self(packetType: b[0], revision: b[1], flags: b[2], reserved: b[3],
+                    epochSecondsRaw: u32(4), epochSubsecondsRaw: u16(8),
+                    metricSequence: u32(10), subSequence: u16(14),
+                    accelerationRangeRaw: b[16], gyroRangeRaw: b[17], sampleRateRaw: u16(18),
+                    acceleration: axes(24, a), gyroscope: axes(gyroStart, g),
+                    padding: Array(b[end..<b.count]))
+    }
+
+    static func decodeVerifiedFrame(_ frame: [UInt8]) -> Self? {
+        guard let inner = Gen5Frame.parse(frame) else { return nil }
+        return decodeVerifiedInner(inner)
+    }
+}
+
+
 /// Compact per-second observations for comparing native motion with the
 /// existing classifiers. A dense buffer is required; no imputed seconds.
 /// The mean-axis angle is a GGIR-inspired proxy, not the GGIR classifier.
