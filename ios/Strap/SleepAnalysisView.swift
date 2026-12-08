@@ -1587,6 +1587,18 @@ struct RecordedSensorWindowPanel: View {
             if archive.pulseCandidates > 0 || archive.respirationCandidates > 0 {
                 Hint("Optical research windows accepted: \(archive.pulseCandidates) pulse · \(archive.respirationCandidates) respiration. These are not calibrated vital signs.")
             }
+            if let alignment = result.opticalAlignment {
+                let paired = alignment.reduce(0) { $0 + $1.pairedPulseWindows }
+                let agreeing = alignment.reduce(0) { $0 + $1.withinFiveBPM }
+                let copies = alignment.reduce(0) { $0 + $1.identicalPIPSeconds }
+                let totalPIP = alignment.reduce(0) { $0 + $1.embeddedPIPSeconds }
+                if paired > 0 {
+                    Hint("V20/V26: \(agreeing)/\(paired) exact same-capture pulse-window comparisons within 5 bpm. Shared optics, not independent validation.")
+                }
+                if totalPIP > 0 {
+                    Hint("V22/V26: \(copies)/\(totalPIP) embedded PIP seconds have a byte-identical twin in the same capture. Copies are not additional pulse evidence.")
+                }
+            }
             Hint("Header-time packet counts may include repeated observations across captures. ECG and opaque revisions are retained separately. No score or sleep stage is changed.")
         }
     }
