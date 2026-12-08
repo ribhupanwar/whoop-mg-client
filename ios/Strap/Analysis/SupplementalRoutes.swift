@@ -59,13 +59,8 @@ enum SupplementalRoutes {
             guard SupplementalRoutes.accepts(b) else { return }
             let type = Int(b[0])
             observedByType[type, default: 0] += 1
-            if (type == 51 || type == 52) && b[1] == 1 {
-                // Never fall back to the incompatible 20-byte geometry on a
-                // malformed revision-one frame.
-                guard let imu = App583DedicatedIMUEvidence.decodeVerifiedInner(b) else {
-                    opaqueRecords += 1
-                    return
-                }
+            let dedicated = DedicatedIMURawRecord.decodeVerifiedInner(b)
+            if let imu = dedicated?.revisionOne {
                 app583IMUFrames = (app583IMUFrames ?? 0) + 1
                 app583SignedAccelSamplesPerAxis = (app583SignedAccelSamplesPerAxis ?? 0) + (imu.acceleration.first?.count ?? 0)
                 app583SignedGyroSamplesPerAxis = (app583SignedGyroSamplesPerAxis ?? 0) + (imu.gyroscope.first?.count ?? 0)
@@ -78,7 +73,7 @@ enum SupplementalRoutes {
                 var gyroRanges = app583GyroRangeWords ?? [:]
                 gyroRanges[Int(imu.gyroRangeRaw), default: 0] += 1
                 app583GyroRangeWords = gyroRanges
-            } else if let raw = DedicatedIMURawRecord.decodeVerifiedInner(b) {
+            } else if let raw = dedicated {
                 accelerationSamplesPerAxis += raw.accelerometer.first?.count ?? 0
                 gyroSamplesPerAxis += raw.gyroscope.first?.count ?? 0
                 for a in raw.accelerometer {
