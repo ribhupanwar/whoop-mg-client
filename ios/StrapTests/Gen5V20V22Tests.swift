@@ -49,6 +49,9 @@ final class Gen5V20V22Tests: XCTestCase {
         let block = record.blocks[4]
         XCTAssertEqual(block.sourceA, 2)
         XCTAssertEqual(block.driveA, 200)
+        XCTAssertTrue(block.hasActiveIllumination)
+        XCTAssertEqual(block.driveAMicroamps, 2000)
+        XCTAssertEqual(block.detectorA.offsetNanoamps, -8000)
         XCTAssertEqual(block.reserved, 0xA5)
         XCTAssertEqual(block.detectorA.selector, 3)
         XCTAssertEqual(block.detectorA.range, 32)
@@ -184,7 +187,8 @@ final class Gen5V20V22Tests: XCTestCase {
 
 extension Gen5V20V22Tests {
     private func opticalFixture(_ second: UInt32, activeBlocks: Set<Int> = [0, 3],
-                                changedRange: Bool = false, corruptBlock: Int? = nil) -> Gen5V20Record {
+                                changedRange: Bool = false, corruptBlock: Int? = nil,
+                                darkBlocks: Set<Int> = []) -> Gen5V20Record {
         let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
                                       unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
@@ -198,7 +202,7 @@ extension Gen5V20V22Tests {
             }
             let detector = Gen5V20Record.Detector(selector: 1, range: changedRange ? 33 : 32,
                                                   offset: 0, samples: samples)
-            return Gen5V20Record.Block(sourceA: 1, driveA: 100, sourceB: 0, driveB: 0,
+            return Gen5V20Record.Block(sourceA: 1, driveA: darkBlocks.contains(index) ? 0 : 100, sourceB: 0, driveB: 0,
                                        detectorA: detector, detectorB: detector, reserved: 0)
         }
         return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks)
@@ -226,6 +230,21 @@ extension Gen5V20V22Tests {
         XCTAssertEqual(engine.attemptedWindows, 1)
         XCTAssertEqual(engine.acceptedWindows, 0)
         XCTAssertNil(engine.lastAccepted)
+    }
+
+    func testV20DarkReferenceCannotSupplyAnIndependentPulseVote() {
+        // Even a pulse-shaped waveform on a dark block is not an independent
+        // illuminated optical measurement. Real captures change dark block index.
+        var dark = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 { dark.ingest(opticalFixture(i, darkBlocks: [3])) }
+        XCTAssertEqual(dark.attemptedWindows, 1)
+        XCTAssertEqual(dark.acceptedWindows, 0)
+        XCTAssertNil(dark.lastAccepted)
+
+        var lit = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 { lit.ingest(opticalFixture(i, activeBlocks: [0, 3, 4], darkBlocks: [3])) }
+        XCTAssertEqual(lit.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(lit.lastAccepted?.agreeingSlots, 4)
     }
 
     func testV20DoesNotStitchAcrossMissingSecond() {
