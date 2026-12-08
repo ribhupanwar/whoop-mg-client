@@ -1515,6 +1515,12 @@ struct RecordedSensorWindowPanel: View {
     @State private var loaded: Loaded?
     @State private var failed: Request?
 
+    init(band: BandLink, startUnix: Int, endUnix: Int) {
+        self.band = band
+        self.startUnix = startUnix
+        self.endUnix = endUnix
+    }
+
     private var request: Request {
         Request(start: startUnix, end: endUnix, generation: generation)
     }
