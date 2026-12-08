@@ -4793,6 +4793,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.startDraining(continuing: true)
             } else {
                 self.recalculateRetainedMetrics()
+            }
             if let followUp = self.urgentFollowUpReason,
                self.status.isReady, self.isConnected, self.drainStartedAt == nil {
                 self.urgentFollowUpReason = nil
