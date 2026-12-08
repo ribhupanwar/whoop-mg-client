@@ -10,9 +10,9 @@ final class MetricTimelineTests: XCTestCase {
     private func date(_ day: Int) -> Date {
         calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: 12))!
     }
-    private func day(_ number: Int, steps: Int? = 0, zones: [Int]? = nil) -> DayMetrics {
+    private func day(_ number: Int, steps: Int? = 0, zones: [Int]? = nil, hrvMS: Double = 44) -> DayMetrics {
         DayMetrics(dateKey: JournalStore.dayKey(for: date(number), calendar: calendar), state: "sleep",
-                   restingHR: 60, lnRMSSD: log(44), hrvWindowSeconds: 300, sleepHours: 8,
+                   restingHR: 60, lnRMSSD: log(hrvMS), hrvWindowSeconds: 300, sleepHours: 8,
                    sleepStartUnix: nil, sleepEndUnix: nil, strain: 4.7, steps: steps,
                    sleepDurationReliable: true, zoneSeconds: zones)
     }
@@ -23,9 +23,8 @@ final class MetricTimelineTests: XCTestCase {
     func testLatestNightDisplayReplacesOnlyPresentationNotArchive() throws {
         var stale = day(10, steps: 321)
         stale.sleepPerformancePct = 52
-        var fresh = day(10)
+        var fresh = day(10, hrvMS: 50)
         fresh.sleepPerformancePct = 77
-        fresh.lnRMSSD = log(50)
         fresh.respiratoryRate = 16
         let history = timeline([day(9), stale])
         let presentation = LatestNightDisplay(dateKey: stale.dateKey, pending: false,
