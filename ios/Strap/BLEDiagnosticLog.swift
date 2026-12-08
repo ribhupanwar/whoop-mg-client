@@ -6,8 +6,13 @@ final class BLEDiagnosticLog {
     private let maxBytes = 1_000_000
     private let url: URL
     private init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        url = docs.appendingPathComponent("ble-diagnostics.log")
+        // Fall back to the caches directory if the documents directory is
+        // unavailable (e.g. during early startup or in a restricted sandbox).
+        // A force unwrap here would crash the app before any UI appears.
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        url = base.appendingPathComponent("ble-diagnostics.log")
     }
     func log(_ message: String) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"

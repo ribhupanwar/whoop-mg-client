@@ -42,6 +42,14 @@ jobs:
           if [ "$code" -ne 0 ]; then exit "$code"; fi
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$RUNNER_TEMP/Strap.xcarchive/Products/Applications/Strap.app" "$RUNNER_TEMP/ipa/Payload/Strap.app"
+          # Verify the Watch companion is embedded before packaging. A missing
+          # Watch app in the release IPA is a silent install-time failure.
+          WATCH="$RUNNER_TEMP/ipa/Payload/Strap.app/Watch/StrapWatch.app"
+          test -d "$WATCH" || { echo "::error::Missing watchOS companion in release IPA"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :WKCompanionAppBundleIdentifier" "$WATCH/Info.plist" \
+            | grep -qx com.ribhupanwar.strap \
+            || { echo "::error::Watch companion bundle identifier mismatch"; exit 1; }
+          echo "Watch companion verified: $WATCH"
           cd "$RUNNER_TEMP/ipa"
           /usr/bin/zip -qry "Strap-${version}-unsigned.ipa" Payload
           shasum -a 256 "Strap-${version}-unsigned.ipa"
