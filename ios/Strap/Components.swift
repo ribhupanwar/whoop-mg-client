@@ -992,49 +992,54 @@ struct YesNoRow: View {
     }
 }
 
-// MARK: - Stress gauge (0â€“3 semicircle)
+// MARK: - Stress gauge (0–3)
 
 struct StressGauge: View {
-    /// nil == unavailable (no baseline): arcs only, no needle.
     let value: Double?
 
-    private let cx: CGFloat = 115
-    private let cy: CGFloat = 100
-    private let radius: CGFloat = 80
+    static let width: CGFloat = 230
+    static let height: CGFloat = 168
+    static let lowTint = Color.adaptive(dark: 0x68AFE0, light: 0x276991)
+    static let highTint = Color.adaptive(dark: 0xFFAA28, light: 0xB06012)
+    private let center = CGPoint(x: 115, y: 116)
+    private let radius: CGFloat = 111
+    private let start = 160.0
+    private let sweep = 220.0
+
+    private let spectrum = LinearGradient(
+        stops: [.init(color: StressGauge.lowTint, location: 0.05),
+                .init(color: .appGood, location: 0.39),
+                .init(color: .appGood, location: 0.63),
+                .init(color: StressGauge.highTint, location: 0.93)],
+        startPoint: .leading, endPoint: .trailing
+    )
 
     var body: some View {
         ZStack {
-            arc(180, 240)
-                .stroke(Color(hex: 0x00E676), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            arc(240, 300)
-                .stroke(Color(hex: 0xFFDE00), lineWidth: 11)
-            arc(300, 360)
-                .stroke(Color(hex: 0xFF3B30), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            if let value {
-                let angle = (180.0 + min(max(value, 0), 3) / 3.0 * 180.0) * .pi / 180.0
-                Path { p in
-                    p.move(to: CGPoint(x: cx, y: cy))
-                    p.addLine(to: CGPoint(x: cx + 68 * cos(angle), y: cy + 68 * sin(angle)))
-                }
-                .stroke(Color.appFG, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
-                Circle()
-                    .fill(Color.appFG)
-                    .frame(width: 10, height: 10)
-                    .position(x: cx, y: cy)
+            arc(radius: radius - 4)
+                .stroke(spectrum, style: StrokeStyle(lineWidth: 10, lineCap: .round))
+                .opacity(0.24)
+            arc(radius: radius)
+                .stroke(spectrum, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            if let value, value.isFinite {
+                let angle = Angle.degrees(start + min(max(value, 0), 3) / 3 * sweep)
+                let markerRadius = radius - 15
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(LinearGradient(colors: [.clear, .appFG],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(width: 36, height: 6)
+                    .rotationEffect(angle)
+                    .position(x: center.x + markerRadius * CGFloat(cos(angle.radians)),
+                              y: center.y + markerRadius * CGFloat(sin(angle.radians)))
             }
         }
-        .frame(width: 230, height: 124)
+        .frame(width: Self.width, height: Self.height)
     }
 
-    private func arc(_ start: Double, _ end: Double) -> Path {
-        Path { p in
-            p.addArc(
-                center: CGPoint(x: cx, y: cy),
-                radius: radius,
-                startAngle: .degrees(start),
-                endAngle: .degrees(end),
-                clockwise: false
-            )
+    private func arc(radius: CGFloat) -> Path {
+        Path { path in
+            path.addArc(center: center, radius: radius, startAngle: .degrees(start),
+                        endAngle: .degrees(start + sweep), clockwise: false)
         }
     }
 }

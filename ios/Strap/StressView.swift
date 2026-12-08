@@ -223,45 +223,54 @@ struct StressView: View {
     }
 
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
-        Panel {
-            VStack(spacing: 0) {
-                StressGauge(value: demo ? SampleData.stressGauge : display.index)
+        let value: Double? = demo ? SampleData.stressGauge : display.index
+        let band = demo ? "HIGH · SAMPLE" : display.band
+        return VStack(spacing: 8) {
+            ZStack {
+                StressGauge(value: value)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Stress dial")
                     .accessibilityIdentifier("stress.gauge")
                 VStack(spacing: 5) {
-                    Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
-                         display.index.map { String(format: "%.1f", $0) } ?? "—")
-                        .font(StrapTypography.metric(36, weight: .bold))
+                    Text(value.map { String(format: "%.1f", $0) } ?? "—")
+                        .font(StrapTypography.metric(49))
                         .foregroundStyle(Color.appFG)
-                    Text(demo ? "HIGH · SAMPLE" : display.band)
-                        .font(StrapTypography.body(11, weight: .medium))
-                        .tracking(1.0)
-                        .foregroundStyle(demo ? Color.appWarn : Color.appMuted)
+                    Text(band)
+                        .font(StrapTypography.body(13, weight: .bold))
+                        .tracking(1.2)
+                        .foregroundStyle(stressDialTint(band))
                 }
+                .offset(y: 18)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("stress.readout")
             }
-            .frame(width: 230)
-            .frame(maxWidth: .infinity)
             HStack {
-                Text("0.0 low")
+                Text("0.0")
                 Spacer()
-                Text("1.5")
-                Spacer()
-                Text("3.0 high")
+                Text("3.0")
             }
-            .font(StrapTypography.body(10))
+            .font(StrapTypography.metric(11))
             .foregroundStyle(Color.appMuted)
-            .padding(.horizontal, 6)
-            .padding(.top, 2)
+            .padding(.horizontal, 12)
+            .frame(width: StressGauge.width)
             if !demo {
                 Text(display.status)
                     .font(StrapTypography.body(12, weight: .medium))
                     .foregroundStyle(display.isRecent ? Color.appGood : Color.appWarn)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 10)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
             }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, AppLayout.cardSpacing)
+    }
+
+    private func stressDialTint(_ band: String) -> Color {
+        switch band {
+        case "LOW": return StressGauge.lowTint
+        case "MEDIUM": return .appGood
+        case "HIGH", "HIGH · SAMPLE": return StressGauge.highTint
+        default: return .appMuted
         }
     }
 

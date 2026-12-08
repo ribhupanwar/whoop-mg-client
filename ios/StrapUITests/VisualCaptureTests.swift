@@ -307,8 +307,8 @@ final class VisualCaptureTests: XCTestCase {
         let readout = element("stress.readout", in: app)
         XCTAssertTrue(gauge.waitForExistence(timeout: 5))
         XCTAssertTrue(readout.exists)
-        XCTAssertGreaterThanOrEqual(readout.frame.minY, gauge.frame.maxY,
-                                    "The stress needle must not cross the numeric readout")
+        XCTAssertTrue(gauge.frame.contains(readout.frame), "The readout must fit inside the dial")
+        XCTAssertEqual(readout.frame.midX, gauge.frame.midX, accuracy: 1)
         try capture("stress-monitor", in: app, anchors: ["navigation": stressTitle,
                                                        "gauge": gauge, "readout": readout])
         goBack(in: app)
