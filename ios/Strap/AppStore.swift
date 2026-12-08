@@ -471,6 +471,25 @@ final class AppStore: ObservableObject {
         band.recalculateRetainedMetrics()
     }
 
+    /// Current-night display values follow the exact same session as Home.
+    /// A pending or stale daily row must not win over the canonical summary.
+    var latestNightDisplay: LatestNightDisplay? {
+        guard !isPreview, let session = band.latestSleepSession else { return nil }
+        let pending = band.isReconcilingSleepUpgrade || band.summary?.latestSleepPublicationPending == true
+        let day = band.recoveryNight
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: session)
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let key = day?.dateKey ?? JournalStore.dayKey(for: wake, calendar: calendar)
+        return LatestNightDisplay(dateKey: key, pending: pending,
+            recoveryScore: pending ? nil : band.recovery.score,
+            sleepPerformance: pending ? nil : band.lastSleepAnalysis?.performancePct,
+            day: day)
+    }
+
+    func applyingLatestNight(to points: [MetricDay]) -> [MetricDay] {
+        MetricTimeline.applyingLatestNight(points, latestNight: latestNightDisplay)
+    }
+
     /// Display-only union. It never writes WHOOP fields over band history.
     var historyDays: [DayMetrics] {
         var result = Dictionary(band.days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })

@@ -85,8 +85,10 @@ struct MetricDetailView: View {
     }
     private var points: [MetricDay] {
         if store.isPreview { return MetricTimeline.preview(ending: endDate) }
-        return MetricTimeline.make(days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
-                            caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours, imported: store.whoopImportedDays)
+        return store.applyingLatestNight(to: MetricTimeline.make(
+            days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
+            caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours,
+            imported: store.whoopImportedDays))
     }
 
     var body: some View {

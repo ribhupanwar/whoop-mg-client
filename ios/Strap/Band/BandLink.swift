@@ -2481,6 +2481,12 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var recovery: RecoveryResult {
+        // Like Sleep Performance, withhold the current score until the
+        // upgrade's canonical night and persisted metrics have settled.
+        if isReconcilingSleepUpgrade {
+            return RecoveryResult(score: nil, reason: "Updating the saved sleep window",
+                                  hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)
+        }
         if summary?.latestSleepPublicationPending == true {
             return RecoveryResult(score: nil, reason: "Waiting for band history to confirm sleep",
                                   hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)

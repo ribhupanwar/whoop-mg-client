@@ -42,7 +42,7 @@ struct MetricHistoryView: View {
         if store.isPreview {
             return MetricTimeline.preview(ending: ending, count: window)
         }
-        return MetricTimeline.make(
+        return store.applyingLatestNight(to: MetricTimeline.make(
             days: store.band.days,
             live: store.liveActivities,
             manual: store.manualActivities,
@@ -52,7 +52,7 @@ struct MetricHistoryView: View {
             sleepNeedHours: store.settings.sleepNeedHours,
             maxHR: store.settings.profileMaxHeartRate(on: ending),
             imported: store.whoopImportedDays
-        )
+        ))
     }
 
     private var selectedKey: String { JournalStore.dayKey(for: ending) }
