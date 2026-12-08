@@ -30,6 +30,25 @@ enum RawIMUCommandSequence {
     }
 }
 
+/// Opt-in foreground sampling. This budget is an engineering guard, not
+/// a claim that the firmware supports continuous recording or calibrated vitals.
+enum AutomaticRawCollectionPolicy {
+    static let duration: TimeInterval = 15
+    static let minimumInterval: TimeInterval = 6 * 60 * 60
+    static let minimumBatteryPercent = 30
+    static let maximumBatteryAge: TimeInterval = 30 * 60
+
+    static func allows(now: Date, lastAttempt: Date?, eligible: Bool,
+                       batteryPercent: Int?, batteryObservedAt: Date?) -> Bool {
+        guard eligible, let batteryPercent,
+              (minimumBatteryPercent...100).contains(batteryPercent),
+              let batteryObservedAt else { return false }
+        let age = now.timeIntervalSince(batteryObservedAt)
+        guard age >= 0, age <= maximumBatteryAge else { return false }
+        return lastAttempt.map { now.timeIntervalSince($0) >= minimumInterval } ?? true
+    }
+}
+
 /// Passive per-layer telemetry diagnostics tracking BLE notification -> reassembly/CRC ->
 /// parsed inner -> raw JSONL write -> decoder outcome without storing identifiers or secrets.
 struct RawPipelineDiagnostics: Equatable, Codable {
