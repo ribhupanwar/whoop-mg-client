@@ -53,6 +53,33 @@ enum StrapDesign {
         static let detailDiameter: CGFloat = 180
         static let detailStroke: CGFloat = 12
         static let detailValueSize: CGFloat = 48
+
+        // Owner-provided native-size dark screenshot: 1320 px wide. At 3x,
+        // its 440 pt viewport has 408 pt of content within the 16 pt insets.
+        // Only the Home and score-detail roles opt in; other ring users keep
+        // their existing tokens. Scale down to fit smaller screens, not up
+        // beyond the measured reference on large screens.
+        static let referenceContentWidth: CGFloat = 408
+        static let referenceHomeDiameter: CGFloat = 88
+        static let referenceHomeStroke: CGFloat = 6
+        static let referenceHomeColumnSpacing: CGFloat = 2
+        static let referenceHomeValueSize: CGFloat = 28
+        static let referenceDetailDiameter: CGFloat = 260
+        static let referenceDetailStroke: CGFloat = 16
+        static let referenceDetailValueSize: CGFloat = 68
+
+        static func referenceScale(contentWidth: CGFloat) -> CGFloat {
+            guard contentWidth.isFinite, contentWidth > 0 else { return 1 }
+            return min(1, contentWidth / referenceContentWidth)
+        }
+
+        static func homeDiameter(contentWidth: CGFloat) -> CGFloat {
+            referenceHomeDiameter * referenceScale(contentWidth: contentWidth)
+        }
+
+        static func scoreDetailDiameter(contentWidth: CGFloat) -> CGFloat {
+            referenceDetailDiameter * referenceScale(contentWidth: contentWidth)
+        }
     }
 
     enum Navigation {

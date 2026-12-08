@@ -7,6 +7,7 @@ struct SleepAnalysisView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showMetricInfo = false
+    @State private var scoreContentWidth: CGFloat = 388
     @State private var showNeedInfo = false
     @State private var coachExpanded = false
     @State private var historyRange: SleepHistoryRange = .week
@@ -280,12 +281,16 @@ struct SleepAnalysisView: View {
 
     private var sleepSummaryRing: some View {
         let estimated = analysis == nil && estimatedPerformancePct != nil
+        let factor = StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth)
+        let diameter = StrapDesign.Ring.scoreDetailDiameter(contentWidth: scoreContentWidth)
+        let stroke = StrapDesign.Ring.referenceDetailStroke * factor
         return ZStack {
-            Circle().stroke(Color.appRingTrack, lineWidth: 12)
+            Circle().strokeBorder(Color.appRingTrack, lineWidth: stroke)
             if let performancePct, performancePct.isFinite {
                 Circle()
                     .trim(from: 0, to: CGFloat(min(1, max(0, performancePct / 100))))
-                    .stroke(Color.appSleep, style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                    .stroke(Color.appSleep, style: StrokeStyle(lineWidth: stroke, lineCap: .round))
+                    .padding(stroke / 2)
                     .rotationEffect(.degrees(-90))
             }
             VStack(spacing: 4) {
@@ -293,8 +298,7 @@ struct SleepAnalysisView: View {
                     .font(StrapTypography.body(12, weight: .light))
                     .tracking(3)
                     .foregroundStyle(Color.appMuted)
-                Text(performanceScoreText)
-                    .font(StrapTypography.metric(40, weight: .bold))
+                ScoreValueText(value: performanceScoreText, size: StrapDesign.Ring.referenceDetailValueSize * factor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Text(estimated ? "ESTIMATED\nSLEEP PERFORMANCE" : "SLEEP\nPERFORMANCE")
@@ -304,12 +308,18 @@ struct SleepAnalysisView: View {
             }
             .padding(18)
         }
-        .frame(width: 180, height: 180)
+        .frame(width: diameter, height: diameter)
         .foregroundStyle(Color.appFG)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Sleep performance")
         .accessibilityValue(estimated ? "Estimated \(performanceScoreText)" : performanceScoreText)
         .accessibilityIdentifier("sleep.summary")
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 0 { scoreContentWidth = width }
+        }
     }
 
     private var performanceCaption: String {

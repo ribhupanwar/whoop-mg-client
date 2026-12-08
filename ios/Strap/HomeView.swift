@@ -23,6 +23,7 @@ struct HomeView: View {
 
     @State private var appStreak = AppOpenStreak.stored().current
     @State private var compactScores = false
+    @State private var scoreContentWidth: CGFloat = 388
     @State private var pullProgress: CGFloat = 0
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
@@ -161,14 +162,14 @@ struct HomeView: View {
             }
         }
         .safeAreaInset(edge: .top) {
-            Group {
+            VStack(spacing: 0) {
+                // The supplied collapsed reference retains profile, date and
+                // device controls; compact scores occupy a separate second row.
+                topBar.frame(height: 44)
                 if compactScores {
-                    compactRingRow
-                } else {
-                    topBar
+                    compactRingRow.frame(height: 44)
                 }
             }
-            .frame(height: 44)
             .padding(.horizontal, AppLayout.screenInset)
             // Keep the control row inside the safe-area hit region. The
             // canvas remains continuous; do not paint a separate opaque bar.
@@ -530,8 +531,8 @@ struct HomeView: View {
                 .padding(.top, (isRefreshingVisible && !compactScores) ? 0 : 8)
                 .padding(.bottom, HomeRefreshConstants.titleToRingsGap)
                 .accessibilityLabel("STRAP")
-            let diameter: CGFloat = AppLayout.heroRingDiameter
-            HStack(spacing: AppLayout.ringGap) {
+            let diameter = StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)
+            HStack(spacing: StrapDesign.Ring.referenceHomeColumnSpacing) {
                 NavigationLink(value: sleepScoreRoute) {
                     trioItem(
                         label: "SLEEP",
@@ -572,6 +573,12 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .frame(minHeight: diameter + 24)
+        }
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 0 { scoreContentWidth = width }
         }
         .padding(.bottom, 18)
     }
@@ -631,7 +638,10 @@ struct HomeView: View {
 
     private func trioItem(label: String, text: String, progress: Double?, color: Color, ringSize: CGFloat) -> some View {
         VStack(spacing: 8) {
-            RingView(progress: progress, color: color, size: ringSize, centerText: text)
+            RingView(progress: progress, color: color,
+                     lineWidth: StrapDesign.Ring.referenceHomeStroke * StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth),
+                     size: ringSize, centerText: text,
+                     centerFont: StrapDesign.Ring.referenceHomeValueSize * StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth))
                 .accessibilityHidden(true)
             HStack(spacing: 3) {
                 Text(label)
@@ -1542,7 +1552,7 @@ struct HomeView: View {
     private func compactRing(_ title: String, route: Route, progress: Double?, color: Color) -> some View {
         NavigationLink(value: route) {
             HStack(spacing: 6) {
-                RingView(progress: progress, color: color, lineWidth: 3.0, size: 25, centerText: "")
+                RingView(progress: progress, color: color, lineWidth: 2.5, size: 24, centerText: "")
                 Text(title)
                     .font(StrapTypography.body(11, weight: .bold))
                     .tracking(0.6)

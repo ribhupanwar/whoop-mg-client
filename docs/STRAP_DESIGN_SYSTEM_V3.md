@@ -34,6 +34,8 @@ Uppercase section/metric labels, first-baseline-aligned units and split percenta
 
 ## Geometry
 
+**Owner native-size supplement (2026-12-08):** the [redacted measurement audit](research/ui_parity_v3/OWNER_NATIVE_REFERENCE_20261208.md) supersedes the old Home/detail estimates below for those specific roles. 264 px Home and 780 px detail outer diameters, 18 px/48 px strokes, and 48 px insets were measured; conditional 3× points are 88/6 and 260/16. New Home and detail roles adapt to available content width (capped at reference size), while legacy generic ring tokens are retained for other components. Native verification remains pending; these measurements do not establish exact WHOOP 5.81.0 parity. The old table is retained as the pre-supplement source record.
+
 | Component | Tokens / decision | Evidence |
 |---|---|---|
 | Screen inset / card inset | 16 pt | Existing STRAP grid retained |

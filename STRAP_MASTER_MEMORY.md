@@ -2,6 +2,10 @@
 
 Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a substitute for source code, CI or private replay evidence.
 
+## Owner native-size reference follow-up — 2026-12-08 IST
+
+- New owner reference: 40 unique 1320 × 2868 PNGs. See [redacted geometry audit](docs/research/ui_parity_v3/OWNER_NATIVE_REFERENCE_20261208.md); personal imagery and values remain private. This follow-up changes only Home/detail presentation and associated tests, not algorithms or storage. Parent `a75f42e5037ffd13ef5b9318304f0aff59f5a8b6` had green protocol/freeze/iOS/Watch and two Watch captures, with phone visual jobs still running when inspected. New head must independently pass CI. No merge or full parity claim.
+
 ## Current UI acceptance checkpoint — 2026-12-08 IST
 
 - Published predecessor: `253325d1c1b14f6cd2b6b1c35a645ca441c71128`, PR [#520](https://github.com/ribhupanwar/whoop-mg-client/pull/520), preserving the original `161bda82` evidence below. The final capture batch is not yet assigned a published SHA; its actual native results belong in the PR body after publication.

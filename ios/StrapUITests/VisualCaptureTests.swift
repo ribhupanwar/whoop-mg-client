@@ -54,13 +54,21 @@ final class VisualCaptureTests: XCTestCase {
         let compact = element("home.compact.sleep", in: app)
         for _ in 0..<3 where !compact.exists { app.scrollViews.firstMatch.swipeUp() }
         XCTAssertTrue(compact.waitForExistence(timeout: 5))
-        try capture("home-collapsed", in: app, anchors: ["sleep": compact, "coach": coach])
+        let persistentDate = app.staticTexts["home.today"]
+        let persistentDevice = app.buttons["home.deviceSettings"]
+        XCTAssertTrue(persistentDate.isHittable)
+        XCTAssertTrue(persistentDevice.isHittable)
+        XCTAssertLessThanOrEqual(persistentDate.frame.maxY, compact.frame.minY + 1)
+        XCTAssertLessThanOrEqual(persistentDevice.frame.maxY, compact.frame.minY + 1)
+        try capture("home-collapsed", in: app, anchors: ["sleep": compact, "coach": coach,
+                    "date": persistentDate, "device": persistentDevice])
         for _ in 0..<5 where compact.exists { app.scrollViews.firstMatch.swipeDown() }
         XCTAssertTrue(compact.waitForNonExistence(timeout: 5))
 
         try XCTUnwrap(anchors["sleep"]).tap()
         let summary = element("sleep.summary", in: app)
         XCTAssertTrue(summary.waitForExistence(timeout: 10))
+        assertReferenceDetailRing(summary, in: app)
         try capture("sleep-analysis", in: app, anchors: ["score": summary])
 
         let heartRate = element("sleep.heartRate", in: app)
@@ -88,6 +96,7 @@ final class VisualCaptureTests: XCTestCase {
             link.tap()
             let score = element("metricDetail.score", in: app)
             XCTAssertTrue(score.waitForExistence(timeout: 8))
+            assertReferenceDetailRing(score, in: app)
             let row = name == "strain" ? "strength" : "respiration"
             let title = app.staticTexts["metricDetail.summary." + row + ".title"]
             let value = app.staticTexts["metricDetail.summary." + row + ".value"]
@@ -624,6 +633,14 @@ final class VisualCaptureTests: XCTestCase {
         app.launch()
         if preview { XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 15)) }
         return app
+    }
+
+    private func assertReferenceDetailRing(_ ring: XCUIElement, in app: XCUIApplication,
+                                           file: StaticString = #filePath, line: UInt = #line) {
+        let expected = 260 * min(1, max(0, (app.frame.width - 32) / 408))
+        XCTAssertEqual(ring.frame.width, expected, accuracy: 2, file: file, line: line)
+        XCTAssertEqual(ring.frame.height, expected, accuracy: 2, file: file, line: line)
+        XCTAssertTrue(app.frame.contains(ring.frame), file: file, line: line)
     }
 
     private func homeAnchors(in app: XCUIApplication) -> [String: XCUIElement] {
