@@ -347,3 +347,77 @@ final class SleepEarlyEveningAndWakeGapRegressionTests: XCTestCase {
         XCTAssertGreaterThan(monitor.availableCount, 0, "Health Monitor must not stay stuck at 0/5")
     }
 }
+
+extension SleepEarlyEveningAndWakeGapRegressionTests {
+    // Synthetic elapsed-time fixture, deliberately unrelated to any personal night.
+    func testWakeDominatedRestCannotBorrowLaterConfirmedSleepOnset() {
+        let early = makeUnix(2025, 2, 1, 22, 0)
+        let restEnd = early + 50 * 60
+        let onset = restEnd + 10 * 60
+        let wake = onset + 3 * 3600
+        let rest = SleepPeriod(startUnix: early, endUnix: restEnd - 1,
+            quietFraction: 1, meanHR: 76, wakeEvents: 0)
+        let night = SleepPeriod(startUnix: onset, endUnix: wake - 1,
+            quietFraction: 1, meanHR: 65, wakeEvents: 0)
+        let prefix = (early..<restEnd).map { row($0, hr: 76, state: 0) }
+        let gap = (restEnd..<onset).map { row($0, hr: 76, state: 0) }
+        let sleep = (onset..<wake).map { row($0, hr: 65, state: 2) }
+        XCTAssertTrue(SleepDetect.hasWakeDominatedPrefix(from: early, to: restEnd,
+            samples: prefix))
+        let merged = SleepDetect.mergeNocturnalPeriods([rest, night],
+            samples: prefix + gap + sleep, calendar: istCalendar)
+        XCTAssertEqual(merged.map(\.startUnix), [early, onset])
+        XCTAssertEqual(merged.last?.endUnix, wake - 1)
+
+        // Genuine corroborated early sleep remains eligible for short-gap merge.
+        let confirmed = (early..<restEnd).map { row($0, hr: 65, state: 2) }
+        let legitimate = SleepDetect.mergeNocturnalPeriods([rest, night],
+            samples: confirmed + gap + sleep, calendar: istCalendar)
+        XCTAssertEqual(legitimate.count, 1)
+        XCTAssertEqual(legitimate.first?.startUnix, early)
+    }
+
+    func testUnknownOrRepeatedSparsePrefixDoesNotEstablishWakeCoverage() {
+        let start = makeUnix(2025, 2, 1, 22, 0)
+        let end = start + 50 * 60
+        let sparse = (start..<start + 60).map { row($0, state: 0) }
+        let replay = Array(repeating: sparse, count: 50).flatMap { $0 }
+        XCTAssertFalse(SleepDetect.hasWakeDominatedPrefix(from: start, to: end,
+            samples: replay))
+        let unknown = (start..<end).map { row($0, state: nil) }
+        XCTAssertFalse(SleepDetect.hasWakeDominatedPrefix(from: start, to: end,
+            samples: unknown))
+    }
+
+    func testReopenedConfirmedNightRejectsWakeDominatedEarlierReplay() throws {
+        let onset = makeUnix(2025, 2, 1, 23, 0)
+        let wake = onset + 3 * 3600
+        let early = onset - 50 * 60
+        let staging = SleepStaging(segments: [
+            SleepStageSegment(startUnix: onset, endUnix: wake, stage: .light)
+        ], deepMinutes: 0, lightMinutes: 180, remMinutes: 0,
+           wakeMinutes: 0, epochs: 360, hrCoverage: 1, reason: nil)
+        let saved = SleepSession(version: 15, sourceStartUnix: onset,
+            startUnix: onset, endUnix: wake, staging: staging, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: wake,
+            bandSleepConfirmed: true, timezoneIdentifier: "Asia/Kolkata")
+        let reopened = try JSONDecoder().decode(SleepSession.self,
+            from: JSONEncoder().encode(saved))
+        XCTAssertTrue(reopened.isComplete)
+        let expanded = SleepPeriod(startUnix: early, endUnix: wake - 1,
+            quietFraction: 1, meanHR: 70, wakeEvents: 0)
+        let prefix = (early..<onset).map { row($0, hr: 76, state: 0) }
+        let sleep = (onset..<wake).map { row($0, hr: 65, state: 2) }
+        let sessions = SleepSession.makeAll(samples: prefix + sleep,
+            periods: [expanded], overrides: [:], previous: [reopened], calendar: istCalendar)
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions.first?.startUnix, onset)
+        XCTAssertEqual(sessions.first?.endUnix, wake)
+        XCTAssertEqual(sessions.first?.isEdited, false)
+
+        let confirmedPrefix = (early..<onset).map { row($0, hr: 65, state: 2) }
+        let refined = SleepSession.protectingObservedOnset(expanded,
+            previous: [reopened], samples: confirmedPrefix + sleep)
+        XCTAssertEqual(refined.startUnix, early, "Do not permanently lock genuine earlier sleep")
+    }
+}
