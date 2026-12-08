@@ -74,6 +74,11 @@ class LegacyRecordTests(unittest.TestCase):
         r = decode(b)
         self.assertEqual(r.accel_axes_raw[0][0], -100)
         self.assertEqual(r.gyro_axes_raw[2][0], -32768)
+        b[0] = 0x2F
+        archived = decode(b)
+        self.assertEqual(archived.accel_axes_raw, r.accel_axes_raw)
+        self.assertEqual(archived.gyro_axes_raw, r.gyro_axes_raw)
+        self.assertIsNone(decode(inner(10, 96)))
         c = inner(11, 440, 0x2B)
         struct.pack_into("<50i", c, 38, *range(-50, 0))
         struct.pack_into("<50i", c, 238, *range(50))
