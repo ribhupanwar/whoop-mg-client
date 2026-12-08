@@ -98,10 +98,12 @@ struct HealthHubView: View {
                     }
                 }
                 .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(Color.appFG)
             .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens Healthspan details")
             .accessibilityIdentifier("healthspan.open")
 
             NavigationLink(value: Route.healthspan) {
