@@ -1351,7 +1351,7 @@ struct HomeView: View {
                 .accessibilityLabel("Open Sleep Planner")
             }
             .padding(.top, -8)
-            .padding(.bottom, 7)
+            .padding(.bottom, 4)
 
             HStack(alignment: .top, spacing: 6) {
                 VStack(spacing: 6) {
@@ -1387,13 +1387,20 @@ struct HomeView: View {
             .padding(.bottom, 16)
 
             NavigationLink(value: Route.sleepCoach) {
-                Label("EDIT ALARM", systemImage: "pencil")
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(Color.appFG)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Color.adaptive(dark: 0x3B4144, light: 0xDDE8EA),
-                                in: RoundedRectangle(cornerRadius: 9))
+                Label {
+                    Text("EDIT ALARM")
+                        .font(StrapTypography.body(11, weight: .bold))
+                        .tracking(0.8)
+                } icon: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 15, weight: .medium))
+                }
+                .foregroundStyle(Color.appFG)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(Color.adaptive(dark: 0x3B4144, light: 0xDDE8EA),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("home.sleepPlanner")
@@ -1405,6 +1412,7 @@ struct HomeView: View {
         Text(label)
             .font(StrapTypography.body(11, weight: .bold))
             .tracking(0.8)
+            .lineSpacing(2)
             .multilineTextAlignment(.center)
             .foregroundStyle(color)
     }
@@ -1413,27 +1421,23 @@ struct HomeView: View {
         HStack(spacing: 6) {
             ReferencePictogram(symbol: symbol, size: 24)
                 .foregroundStyle(Color.appMuted)
-            sleepClockText(clock)
+            Text(sleepClockDigits(clock))
+                .font(StrapTypography.metric(22, compactFallback: true))
                 .foregroundStyle(Color.appFG)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
+                .fixedSize()
                 .accessibilityLabel(clock)
                 .accessibilityIdentifier(identifier)
         }
     }
 
-    private func sleepClockText(_ clock: String) -> Text {
-        let timeFont = StrapTypography.metric(22, compactFallback: true)
+    private func sleepClockDigits(_ clock: String) -> String {
         let formatter = DateFormatter()
         formatter.locale = .autoupdatingCurrent
-        let symbols = [formatter.amSymbol, formatter.pmSymbol].compactMap { $0 }
+        let symbols = [formatter.amSymbol, formatter.pmSymbol].compactMap { $0 }.filter { !$0.isEmpty }
         guard let period = symbols.lazy.compactMap({ clock.range(of: $0, options: .caseInsensitive) }).first else {
-            return Text(clock).font(timeFont)
+            return clock
         }
-        let leading = Text(String(clock[..<period.lowerBound])).font(timeFont)
-        let suffix = Text(String(clock[period])).font(StrapTypography.body(11, weight: .semibold))
-        let trailing = Text(String(clock[period.upperBound...])).font(timeFont)
-        return Text("\(leading)\(suffix)\(trailing)")
+        return clock.replacingCharacters(in: period, with: "").trimmingCharacters(in: .whitespaces)
     }
 
     private var lastNightText: String {

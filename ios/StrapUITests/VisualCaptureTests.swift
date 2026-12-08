@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import UIKit
 import XCTest
 
@@ -141,6 +142,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(bedtime.isHittable)
         XCTAssertTrue(wakeTime.isHittable)
         XCTAssertEqual(bedtime.frame.midY, wakeTime.frame.midY, accuracy: 1)
+        XCTAssertEqual(bedtime.frame.height, wakeTime.frame.height, accuracy: 1)
         try capture("home-tonight-sleep", in: app, anchors: [
             "bedtime": bedtime, "wake-time": wakeTime, "edit-alarm": alarm
         ])
@@ -357,10 +359,14 @@ final class VisualCaptureTests: XCTestCase {
         }
         // Preserve the rendered fixture even when a subsequent layout assertion fails.
         try capture("health-monitor", in: app, anchors: anchors)
+        let fontURL = try XCTUnwrap(Bundle(for: VisualCaptureTests.self)
+            .url(forResource: "ProximaNova-Bold", withExtension: "ttf"))
+        CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+        let headingFont = try XCTUnwrap(UIFont(name: "ProximaNova-Bold", size: 10))
         for (metric, expected) in headings {
             let title = try XCTUnwrap(anchors[metric + "-title"])
             let value = try XCTUnwrap(anchors[metric + "-value"])
-            assertHealthHeadingFits(title, expected: expected)
+            assertHealthHeadingFits(title, expected: expected, font: headingFont)
             XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
                                      "The \(metric) heading must not overlap its value")
         }
@@ -557,13 +563,13 @@ final class VisualCaptureTests: XCTestCase {
                            ("authenticating", "Authenticating"), ("ready", "Connected"),
                            ("syncing", "Synchronizing"), ("reconnecting", "Reconnecting"),
                            ("disconnected", "Disconnected"), ("permission", "Bluetooth permission denied")]
-        reveal(element("deviceGlyphs.connection.permission", in: app), in: app)
+        reveal(element("deviceGlyphs.connection.permission", in: app), in: app, fullyVisible: true)
         var connectionAnchors: [String: XCUIElement] = [:]
         for (name, expected) in connections {
             let status = element("deviceGlyphs.connection." + name, in: app)
             XCTAssertTrue(status.exists)
             XCTAssertTrue(status.label.contains(expected), "Connection presentation must name its actual state")
-            XCTAssertTrue(app.frame.contains(status.frame))
+            XCTAssertTrue(app.frame.contains(status.frame), "\(expected) must fit fully in the viewport")
             connectionAnchors[name] = status
         }
         try capture("device-connection-states", in: app, anchors: connectionAnchors)
@@ -703,17 +709,15 @@ final class VisualCaptureTests: XCTestCase {
          "strain": app.buttons["home.score.strain"]]
     }
 
-    private func assertHealthHeadingFits(_ title: XCUIElement, expected: String,
+    private func assertHealthHeadingFits(_ title: XCUIElement, expected: String, font: UIFont,
                                         file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(title.label, expected, file: file, line: line)
-        // HealthView uses a 10-point bold system font with 0.6-point tracking.
-        // A full respiration heading fits one line on the actual 402-point profile;
-        // oxygen needs two. Validate text fit instead of imposing a line count.
+        // Measure with the app's 10-point Proxima Nova Bold and 0.6-point tracking.
         // One point covers fractional glyph bounds and trailing-kern differences
         // between UIKit measurement and SwiftUI accessibility frames.
         let tolerance: CGFloat = 1
         let text = NSAttributedString(string: expected, attributes: [
-            .font: UIFont.systemFont(ofSize: 10, weight: .bold), .kern: 0.6
+            .font: font, .kern: 0.6
         ])
         let required = text.boundingRect(
             with: CGSize(width: title.frame.width + tolerance, height: .greatestFiniteMagnitude),
