@@ -278,8 +278,19 @@ struct HealthHubView: View {
 
     // MARK: Stress Monitor card (drill-in)
 
+    private var stressDisplay: StressMonitorPresentation {
+        StressMonitorPresentation(
+            v2: store.band.stressEngineV2,
+            legacy: store.band.stress,
+            legacySeries: store.band.summary?.stressSeries ?? [],
+            now: Date(),
+            provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil
+        )
+    }
+
     private var stressMonitorCard: some View {
-        NavigationLink(value: Route.stress) {
+        let display = stressDisplay
+        return NavigationLink(value: Route.stress) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("STRESS MONITOR")
@@ -294,7 +305,7 @@ struct HealthHubView: View {
                             .font(StrapTypography.body(9.5)).tracking(0.6)
                             .foregroundStyle(Color.appMuted)
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(demo ? String(format: "%.1f", SampleData.stressGauge) : stressText)
+                            Text(demo ? String(format: "%.1f", SampleData.stressGauge) : stressText(display))
                                 .font(StrapTypography.metric(26, weight: .bold))
                                 .foregroundStyle(Color.appFG)
                             Text("/ 3")
@@ -306,14 +317,13 @@ struct HealthHubView: View {
                         LineChart(values: SampleData.stressMiniSeries, color: .appGood,
                                   minY: 0, maxY: 3, height: 60)
                             .frame(width: 150)
-                    } else if let series = store.band.summary?.stressSeries,
-                              !StressDayChart.todayPoints(series).isEmpty {
-                        StressDayChart(points: series)
+                    } else if !StressDayChart.todayPoints(display.series).isEmpty {
+                        StressDayChart(points: display.series)
                             .frame(width: 120)
                     }
                 }
                 if !demo {
-                    Text(stressDetail)
+                    Text(display.status)
                         .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
                 }
             }
@@ -327,14 +337,9 @@ struct HealthHubView: View {
         .padding(.bottom, 11)
     }
 
-    private var stressText: String {
-        guard let index = store.band.stress.index else { return "—" }
+    private func stressText(_ display: StressMonitorPresentation) -> String {
+        guard let index = display.index else { return "—" }
         return String(format: "%.1f", index)
-    }
-
-    private var stressDetail: String {
-        if let reason = store.band.stress.reason { return reason }
-        return "\(store.band.stress.band) — SD of lnRMSSD below your awake norm."
     }
 
     // MARK: Honest limitations

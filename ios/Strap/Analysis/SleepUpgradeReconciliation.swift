@@ -219,15 +219,18 @@ enum SleepUpgradeReconciliation {
 
     /// Determines whether upgrade reconciliation has genuinely settled and is safe
     /// to acknowledge alongside persisted snapshot durability.
+    /// Bounded morning calculations must never mark historical reconciliation
+    /// complete, so settlement requires `fullHistoryReconciled == true`.
     static func evaluateSettlement(
         summary: CaptureSummary?,
         days: [DayMetrics],
         samples: [V18Sample],
         hasUnsavedArchiveRecords: Bool,
         hasIncompleteHistory: Bool,
-        hasPendingLocalWork: Bool
+        hasPendingLocalWork: Bool,
+        fullHistoryReconciled: Bool
     ) -> UpgradeSettlement {
-        let settled = !hasPendingLocalWork && shouldPersistReconciledStamp(
+        let settled = fullHistoryReconciled && !hasPendingLocalWork && shouldPersistReconciledStamp(
             summary: summary,
             days: days,
             samples: samples,

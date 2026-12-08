@@ -333,7 +333,8 @@ struct GPSRunView: View {
                                                 Text(battery.compactText)
                                             }
                                                 .font(StrapTypography.body(15, weight: .medium))
-                                                .foregroundStyle(.black.opacity(0.67))
+                                                .foregroundStyle(.white.opacity(0.9))
+                                                .environment(\.colorScheme, .dark)
                                                 .accessibilityElement(children: .ignore)
                                                 .accessibilityLabel(battery.accessibilityText)
                                         }
@@ -399,7 +400,8 @@ struct GPSRunView: View {
                         .overlay(alignment: .top) {
                             Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.75)
                         }
-                        .foregroundStyle(Color.appFG)
+                        .foregroundStyle(.white)
+                        .environment(\.colorScheme, .dark)
                     }
                 }
             }

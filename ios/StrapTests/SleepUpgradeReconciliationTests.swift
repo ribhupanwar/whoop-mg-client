@@ -487,11 +487,25 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
             samples: rows,
             hasUnsavedArchiveRecords: false,
             hasIncompleteHistory: false,
-            hasPendingLocalWork: true
+            hasPendingLocalWork: true,
+            fullHistoryReconciled: true
         )
         XCTAssertFalse(pendingWork.persistReconciledStamp)
         XCTAssertFalse(pendingWork.clearUpgradePending)
         XCTAssertFalse(pendingWork.clearReconcilingFlag, "isReconcilingSleepUpgrade must remain true until work settles")
+
+        let boundedOnly = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: summary,
+            days: [],
+            samples: rows,
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false,
+            fullHistoryReconciled: false
+        )
+        XCTAssertFalse(boundedOnly.persistReconciledStamp)
+        XCTAssertFalse(boundedOnly.clearUpgradePending)
+        XCTAssertFalse(boundedOnly.clearReconcilingFlag, "Bounded morning pass must never settle upgrade reconciliation")
 
         var unresolvedWakeSummary = summary
         unresolvedWakeSummary.confirmedWakeSessionID = nil
@@ -501,7 +515,8 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
             samples: rows,
             hasUnsavedArchiveRecords: false,
             hasIncompleteHistory: false,
-            hasPendingLocalWork: false
+            hasPendingLocalWork: false,
+            fullHistoryReconciled: true
         )
         XCTAssertFalse(pendingWake.persistReconciledStamp)
         XCTAssertFalse(pendingWake.clearReconcilingFlag)
@@ -512,7 +527,8 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
             samples: rows,
             hasUnsavedArchiveRecords: false,
             hasIncompleteHistory: false,
-            hasPendingLocalWork: false
+            hasPendingLocalWork: false,
+            fullHistoryReconciled: true
         )
         XCTAssertTrue(settled.persistReconciledStamp)
         XCTAssertTrue(settled.clearUpgradePending)
@@ -601,15 +617,84 @@ extension SleepUpgradeReconciliationTests {
             summary: summary, days: [stale], calendar: calendar))
         let blocked = SleepUpgradeReconciliation.evaluateSettlement(summary: summary,
             days: [stale], samples: rows, hasUnsavedArchiveRecords: false,
-            hasIncompleteHistory: false, hasPendingLocalWork: false)
+            hasIncompleteHistory: false, hasPendingLocalWork: false, fullHistoryReconciled: true)
         XCTAssertFalse(blocked.persistReconciledStamp)
         XCTAssertFalse(blocked.clearReconcilingFlag)
         XCTAssertFalse(SleepUpgradeReconciliation.hasStaleCanonicalSleepDay(
             summary: summary, days: [correct], calendar: calendar))
+        let blockedBeforeFullHistory = SleepUpgradeReconciliation.evaluateSettlement(summary: summary,
+            days: [correct], samples: rows, hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false, hasPendingLocalWork: false, fullHistoryReconciled: false)
+        XCTAssertFalse(blockedBeforeFullHistory.persistReconciledStamp)
+        XCTAssertFalse(blockedBeforeFullHistory.clearUpgradePending)
+        XCTAssertFalse(blockedBeforeFullHistory.clearReconcilingFlag,
+                       "Matching DayMetrics bounds from an older build must not settle until full history completes")
         let settled = SleepUpgradeReconciliation.evaluateSettlement(summary: summary,
             days: [correct], samples: rows, hasUnsavedArchiveRecords: false,
-            hasIncompleteHistory: false, hasPendingLocalWork: false)
+            hasIncompleteHistory: false, hasPendingLocalWork: false, fullHistoryReconciled: true)
         XCTAssertTrue(settled.persistReconciledStamp)
         XCTAssertTrue(settled.clearReconcilingFlag)
+    }
+
+    func testCleanInstallVsInPlaceUpgradeAndEmptyArchiveSettlement() throws {
+        let current = SleepUpgradeReconciliation.BuildStamp(
+            buildRevision: "newrev123",
+            bundleVersion: "0.1.0-1",
+            sleepAlgorithmVersion: SleepSession.algorithmVersion,
+            historyCacheRecipe: HistoryAnalysisCache.recipe
+        )
+        XCTAssertEqual(
+            SleepUpgradeReconciliation.evaluateLaunch(
+                previousStamp: nil,
+                currentStamp: current,
+                savedSummary: nil,
+                savedDays: [],
+                savedSleepAnalysis: nil,
+                savedEstimatedPerformance: nil
+            ),
+            .upToDate,
+            "Clean install with no prior data must not block in upgrade reconciliation"
+        )
+
+        let previousBuild = SleepUpgradeReconciliation.BuildStamp(
+            buildRevision: "oldrev000",
+            bundleVersion: "0.1.0-1",
+            sleepAlgorithmVersion: SleepSession.algorithmVersion,
+            historyCacheRecipe: HistoryAnalysisCache.recipe
+        )
+        XCTAssertTrue(
+            SleepUpgradeReconciliation.evaluateLaunch(
+                previousStamp: previousBuild,
+                currentStamp: current,
+                savedSummary: nil,
+                savedDays: [],
+                savedSleepAnalysis: nil,
+                savedEstimatedPerformance: nil
+            ).needsReconciliation
+        )
+
+        let emptyArchivePending = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: nil,
+            days: [],
+            samples: [],
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false,
+            fullHistoryReconciled: false
+        )
+        XCTAssertFalse(emptyArchivePending.persistReconciledStamp)
+
+        let emptyArchiveSettled = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: nil,
+            days: [],
+            samples: [],
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false,
+            fullHistoryReconciled: true
+        )
+        XCTAssertTrue(emptyArchiveSettled.persistReconciledStamp)
+        XCTAssertTrue(emptyArchiveSettled.clearUpgradePending)
+        XCTAssertTrue(emptyArchiveSettled.clearReconcilingFlag)
     }
 }
