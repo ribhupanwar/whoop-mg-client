@@ -244,7 +244,7 @@ struct DedicatedIMURawRecord: Equatable {
 /// WHOOP iOS 5.83.0 build 805928 IMUPacket.ValueBlueprint structural
 /// layout. Keep distinct from the historical 20-byte candidate until
 /// retained hardware packets establish which route/revision uses it.
-/// Unscaled signed sensor codes only; no clock conversion or score input.
+/// Unscaled signed sensor codes and Unix timestamp; no physiological score input.
 struct App583DedicatedIMUEvidence: Equatable {
     let packetType: UInt8
     let revision: UInt8
@@ -260,6 +260,14 @@ struct App583DedicatedIMUEvidence: Equatable {
     let acceleration: [[Int16]]
     let gyroscope: [[Int16]]
     let padding: [UInt8]
+
+    /// WHOOP 5.83.0 EpochWith16BitSubseconds converts the stored word
+    /// using a Q15 divisor and Foundation.Date(timeIntervalSince1970:).
+    /// Preserve the full wire word, including a fractional carry >= 1.
+    /// This is device time, never the phone's BLE receipt time.
+    var timestampSeconds: Double {
+        Double(epochSecondsRaw) + Double(epochSubsecondsRaw) / 32768.0
+    }
 
     /// Explicit research decoder. Caller supplies a CRC-verified inner
     /// frame. The app parser requires packet revision 1. Hardware replay remains required.
