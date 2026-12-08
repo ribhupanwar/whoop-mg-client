@@ -224,37 +224,40 @@ struct StressView: View {
 
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
         Panel {
-            VStack(spacing: 0) {
-                StressGauge(value: demo ? SampleData.stressGauge : display.index)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Stress dial")
-                    .accessibilityIdentifier("stress.gauge")
-                VStack(spacing: 5) {
-                    Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
-                         display.index.map { String(format: "%.1f", $0) } ?? "—")
-                        .font(StrapTypography.metric(36, weight: .bold))
-                        .foregroundStyle(Color.appFG)
-                    Text(demo ? "HIGH · SAMPLE" : display.band)
-                        .font(StrapTypography.body(11, weight: .medium))
-                        .tracking(1.0)
-                        .foregroundStyle(demo ? Color.appWarn : Color.appMuted)
+            VStack(spacing: 4) {
+                ZStack(alignment: .bottom) {
+                    StressGauge(value: demo ? SampleData.stressGauge : display.index)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Stress dial")
+                        .accessibilityIdentifier("stress.gauge")
+                    VStack(spacing: 4) {
+                        Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
+                             display.index.map { String(format: "%.1f", $0) } ?? "—")
+                            .font(StrapTypography.metric(42, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                        Text(demo ? "HIGH · SAMPLE" : display.band)
+                            .font(StrapTypography.body(11, weight: .bold))
+                            .tracking(1.1)
+                            .foregroundStyle(demo ? Color.appStressHigh :
+                                             display.band == "LOW" ? Color.appStressLow :
+                                             display.band == "MEDIUM" ? Color.appStressMedium :
+                                             display.band == "HIGH" ? Color.appStressHigh : Color.appMuted)
+                    }
+                    .padding(.bottom, 18)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("stress.readout")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("stress.readout")
+                HStack {
+                    Text("0.0")
+                    Spacer()
+                    Text("3.0")
+                }
+                .font(StrapTypography.metric(11, weight: .medium))
+                .foregroundStyle(Color.appMuted)
+                .padding(.horizontal, 18)
             }
-            .frame(width: 230)
+            .frame(width: 248)
             .frame(maxWidth: .infinity)
-            HStack {
-                Text("0.0 low")
-                Spacer()
-                Text("1.5")
-                Spacer()
-                Text("3.0 high")
-            }
-            .font(StrapTypography.body(10))
-            .foregroundStyle(Color.appMuted)
-            .padding(.horizontal, 6)
-            .padding(.top, 2)
             if !demo {
                 Text(display.status)
                     .font(StrapTypography.body(12, weight: .medium))
@@ -468,8 +471,8 @@ struct StressDayChart: View {
                 let x = size.width * CGFloat((Double(reading.unix) - day.start.timeIntervalSince1970) / day.duration)
                 let y = 3 + max(0, size.height - 6) * CGFloat(1 - reading.index / 3)
                 let position = CGPoint(x: x, y: y)
-                let color: Color = reading.index >= highThreshold ? .appWarn :
-                    (reading.index >= mediumThreshold ? .appAccent : .appGood)
+                let color: Color = reading.index >= highThreshold ? .appStressHigh :
+                    (reading.index >= mediumThreshold ? .appStressMedium : .appStressLow)
                 if let previous, let previousPosition,
                    reading.unix - previous.unix == cadenceSeconds {
                     var line = Path()

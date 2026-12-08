@@ -29,6 +29,16 @@ struct HealthHubView: View {
                 }
             }
         }
+        .background(alignment: .topTrailing) {
+            RadialGradient(
+                colors: [Color(hex: 0x214144).opacity(0.65), Color.clear],
+                center: UnitPoint(x: 0.92, y: 0.08),
+                startRadius: 10,
+                endRadius: 340
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
         .strapTabTypography("Health")
     }
 
@@ -77,19 +87,28 @@ struct HealthHubView: View {
                     }
                     HealthspanOrb(years: demo ? 25 : fitnessSnapshot?.years,
                                   chronologicalYears: demo ? 30 : fitnessSnapshot?.comparisonAge,
-                                  showsComparison: false)
+                                  showsComparison: demo || fitnessSnapshot != nil)
                         .frame(height: typeSize.isAccessibilitySize ? 280 : 310)
                     if !demo && fitnessSnapshot == nil {
-                        Text("Building your baseline")
-                            .font(StrapTypography.body(16, weight: .semibold))
-                        Text("Collect qualifying resting heart rate and activity data to reveal your fitness-age estimate.")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appMuted)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            Image(systemName: "hourglass")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(Color(hex: 0x77ACE1))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Building your baseline")
+                                    .font(StrapTypography.body(14, weight: .semibold))
+                                    .foregroundStyle(Color(hex: 0x77ACE1))
+                                Text("Collect qualifying resting heart rate and activity data to reveal your fitness-age estimate.")
+                                    .font(StrapTypography.body(12))
+                                    .foregroundStyle(Color(hex: 0x77ACE1).opacity(0.9))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(14)
+                        .background(Color(hex: 0x222D38).opacity(0.92), in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
+                        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color(hex: 0x77ACE1).opacity(0.22), lineWidth: 0.75))
                     } else {
-                        Text("Your fitness-age estimate")
-                            .font(StrapTypography.body(14, weight: .semibold))
                         Text("STRAP’s independent estimate · not a clinical biological-age measurement")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
@@ -113,19 +132,53 @@ struct HealthHubView: View {
                             .font(StrapTypography.body(12, weight: .bold))
                             .tracking(StrapTypography.headingTracking)
                         Spacer()
-                        Image(systemName: StrapIcon.Navigation.chevronRight)
-                            .foregroundStyle(Color.appMuted)
-                            .accessibilityHidden(true)
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.appMuted).frame(width: 5, height: 5)
+                            Text("Pending validation")
+                                .font(StrapTypography.body(11, weight: .semibold))
+                                .foregroundStyle(Color.appFG)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.appInsetPill, in: Capsule())
                     }
-                    Text("—")
-                        .font(StrapTypography.metric(36))
-                    Text("Pending validation")
-                        .font(StrapTypography.body(13, weight: .semibold))
-                        .foregroundStyle(Color.appMuted)
-                    Text("A validated long-term trend is required.")
+                    .padding(.bottom, 12)
+                    HStack {
+                        Label("Slow", systemImage: "circle")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                        Spacer()
+                        Text("—")
+                            .font(StrapTypography.metric(28, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Text("Fast")
+                            Image(systemName: "flame")
+                        }
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.bottom, 8)
+                    PaceOfAgingRuler()
+                        .padding(.bottom, 6)
+                    HStack {
+                        Text("-1.0x")
+                        Spacer()
+                        Text("1.0x")
+                        Spacer()
+                        Text("3.0x")
+                    }
+                    .font(StrapTypography.metric(10))
+                    .foregroundStyle(Color.appMuted)
+                    .padding(.bottom, 14)
+                    Text("GO TO HEALTHSPAN")
+                        .font(StrapTypography.body(11, weight: .bold))
+                        .tracking(0.8)
+                        .foregroundStyle(Color.appFG)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Color.appNestedSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
                 }
             }
             .buttonStyle(.plain)
@@ -181,7 +234,7 @@ struct HealthHubView: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
-            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine, lineWidth: AppLayout.cardStroke))
+            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
         }
         .accessibilityIdentifier("healthHub.monitor")
         .buttonStyle(.plain)
@@ -267,7 +320,7 @@ struct HealthHubView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
-            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine, lineWidth: AppLayout.cardStroke))
+            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
         }
         .accessibilityIdentifier("healthHub.stress")
         .buttonStyle(.plain)
@@ -295,5 +348,24 @@ struct HealthHubView: View {
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+struct PaceOfAgingRuler: View {
+    var body: some View {
+        Canvas { context, size in
+            let ticks = 65
+            let spacing = size.width / CGFloat(max(1, ticks - 1))
+            for i in 0..<ticks {
+                let x = CGFloat(i) * spacing
+                let major = i.isMultiple(of: 16)
+                let h: CGFloat = major ? 20 : 12
+                let y = (size.height - h) / 2
+                let rect = CGRect(x: x - 0.5, y: y, width: major ? 1.5 : 1.0, height: h)
+                context.fill(Path(rect), with: .color(Color.white.opacity(major ? 0.30 : 0.16)))
+            }
+        }
+        .frame(height: 22)
+        .accessibilityHidden(true)
     }
 }

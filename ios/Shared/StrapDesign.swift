@@ -6,11 +6,11 @@ import Foundation
 /// not implied by these independent, platform-native components.
 enum StrapDesign {
     enum Palette {
-        static let canvasTop: UInt32 = 0x283339
-        static let canvasMid: UInt32 = 0x191F23
-        static let canvas: UInt32 = 0x101518
-        static let surface: UInt32 = 0x202528
-        static let raised: UInt32 = 0x2C2F34
+        static let canvasTop: UInt32 = 0x262F36
+        static let canvasMid: UInt32 = 0x181E22
+        static let canvas: UInt32 = 0x0F1316
+        static let surface: UInt32 = 0x22272B
+        static let raised: UInt32 = 0x2D3237
         static let border: UInt32 = 0x3B4247
         static let text: UInt32 = 0xF5F6F7
         static let secondary: UInt32 = 0xA7AFB5
@@ -28,17 +28,20 @@ enum StrapDesign {
         static let light: UInt32 = 0xA4A3F1
         static let deep: UInt32 = 0xFA96F9
         static let rem: UInt32 = 0xAA5CEA
-        static let track: UInt32 = 0x353D40
+        static let track: UInt32 = 0x373E44
         static let chartGrid: UInt32 = 0x4B555C
         static let healthspanAccent: UInt32 = 0x54D7E9
         static let healthspanText: UInt32 = 0x9DE5F0
+        static let stressLow: UInt32 = 0x63B1E4
+        static let stressMedium: UInt32 = 0x00F29F
+        static let stressHigh: UInt32 = 0xFFA620
     }
 
     enum Layout {
         static let compactSpacing: CGFloat = 4
         static let itemSpacing: CGFloat = 8
         static let cardInset: CGFloat = 16
-        static let cardRadius: CGFloat = 12
+        static let cardRadius: CGFloat = 14
         static let minimumTarget: CGFloat = 44
     }
 
@@ -83,12 +86,13 @@ enum StrapDesign {
     }
 
     enum Navigation {
-        static let height: CGFloat = 52
-        static let iconSize: CGFloat = 19
+        static let height: CGFloat = 62
+        static let iconSize: CGFloat = 20
         static let spacing: CGFloat = 10
-        static let pillRadius: CGFloat = 28
-        static let coachSize: CGFloat = 52
-        static let coachRadius: CGFloat = 17
+        static let horizontalInset: CGFloat = 12
+        static let pillRadius: CGFloat = 31
+        static let coachSize: CGFloat = 62
+        static let coachRadius: CGFloat = 21
     }
 
     enum Chart {

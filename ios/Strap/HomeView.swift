@@ -177,7 +177,11 @@ struct HomeView: View {
             .overlay(alignment: .bottom) {
                 if isRefreshingVisible && compactScores {
                     refreshIndicator
-                        .offset(y: 38)
+                        .padding(5)
+                        .background(Circle().fill(Color(hex: 0x1A2126).opacity(0.94)))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                        .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
+                        .offset(y: 42)
                         .allowsHitTesting(false)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
                 }
@@ -187,9 +191,12 @@ struct HomeView: View {
                 // When expanded, let the unified screen canvas show through continuously without an abrupt bar.
                 if compactScores {
                     LinearGradient(
-                        colors: [Color.appCanvasTop, Color.adaptive(dark: 0x22292E, light: 0xE8EDF0)],
+                        colors: [Color.appCanvasTop, Color.adaptive(dark: 0x1E252A, light: 0xE8EDF0)],
                         startPoint: .top, endPoint: .bottom
                     )
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(Color.appCardStroke).frame(height: 0.5)
+                    }
                     .ignoresSafeArea(edges: .top)
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -406,25 +413,26 @@ struct HomeView: View {
     // MARK: Top bar
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             NavigationLink(value: Route.profile) {
                 ProfileAvatarView(size: 32)
             }.buttonStyle(.plain).accessibilityLabel("Profile")
             NavigationLink(value: Route.dayStreak) {
                 HStack(spacing: 4) {
-                    Image("health_strain").resizable().aspectRatio(contentMode: .fit).frame(width: 14, height: 14).foregroundStyle(Color.orange)
+                    Image("health_strain").resizable().aspectRatio(contentMode: .fit).frame(width: 13, height: 13).foregroundStyle(Color.orange)
                     Text(appStreak.formatted())
-                        .font(StrapTypography.metric(14, weight: .bold))
+                        .font(StrapTypography.metric(13, weight: .bold))
                         .foregroundStyle(Color.appFG)
                 }
-                .padding(.horizontal, 8).padding(.vertical, 7)
-                .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 9).padding(.vertical, 6)
+                .background(Color.appNestedSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.appCardStroke, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Day Streak")
             .accessibilityValue("\(appStreak) days")
 
-            Spacer()
+            Spacer(minLength: 4)
 
             HStack(spacing: 0) {
                 Button {
@@ -432,8 +440,12 @@ struct HomeView: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 11, weight: .semibold))
-                        .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
-                        .contentShape(Rectangle())
+                        .frame(width: 30, height: 30)
+                        .background {
+                            Color.clear
+                                .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
+                                .contentShape(Rectangle())
+                        }
                 }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
@@ -447,7 +459,7 @@ struct HomeView: View {
                     .font(StrapTypography.body(11, weight: .bold))
                     .tracking(0.9)
                     .foregroundStyle(Color.appFG)
-                    .frame(minWidth: 58)
+                    .frame(minWidth: 52)
                     .accessibilityIdentifier("home.today")
 
                 Button {
@@ -455,8 +467,12 @@ struct HomeView: View {
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
-                        .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
-                        .contentShape(Rectangle())
+                        .frame(width: 30, height: 30)
+                        .background {
+                            Color.clear
+                                .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
+                                .contentShape(Rectangle())
+                        }
                 }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
@@ -466,10 +482,12 @@ struct HomeView: View {
                 .accessibilityIdentifier("home.nextDay")
                 .foregroundStyle(dayOffset >= 0 ? Color.appLine : Color.appFG)
             }
-            .padding(2)
-            .background(Capsule().fill(Color.appRaised))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.appNestedSurface))
+            .overlay(Capsule().strokeBorder(Color.appCardStroke, lineWidth: 0.5))
 
-            Spacer()
+            Spacer(minLength: 4)
 
             BandBatteryReading(band: store.band) { reading in
                 let charging = !demo && store.band.chargingPresentation == true
@@ -843,8 +861,8 @@ struct HomeView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 83, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(LinearGradient.appCard))
+        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
     }
 
     // MARK: My Day
@@ -868,24 +886,24 @@ struct HomeView: View {
             }
             Button(action: openInsights) {
                 HStack(spacing: 10) {
-                    Image(systemName: "moon")
+                    Image(systemName: "sun.max")
                         .font(.system(size: 16))
-                        .foregroundStyle(Color(hex: 0x89B9DD))
+                        .foregroundStyle(Color.adaptive(dark: 0xEAE3D5, light: 0x625038))
                     Text(dayInReviewTitle)
-                        .font(StrapTypography.body(13.5, weight: .medium))
+                        .font(StrapTypography.body(13.5, weight: .semibold))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x89B9DD))
+                        .foregroundStyle(Color.adaptive(dark: 0xD2C7B5, light: 0x625038))
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.vertical, 13)
                 .background(
-                    LinearGradient(colors: [Color.adaptive(dark: 0x302751, light: 0xECE8F5), Color.adaptive(dark: 0x234C58, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    LinearGradient(colors: [Color.adaptive(dark: 0x5D574C, light: 0xECE8F5), Color.adaptive(dark: 0x394552, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
+                        .clipShape(RoundedRectangle(cornerRadius: AppLayout.cardRadius))
                 )
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
+                .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
         }
@@ -1042,20 +1060,21 @@ struct HomeView: View {
                 Button { showLogger = true } label: {
                     Label("ADD ACTIVITY", systemImage: "plus")
                         .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.appNestedSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
                 }
                 Button { showLiveSession = true } label: {
                     Label("START ACTIVITY", systemImage: "stopwatch")
                         .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.appNestedSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
                 }
                 .accessibilityIdentifier("home.startActivity")
             }
-            .font(StrapTypography.body(10, weight: .bold))
+            .font(StrapTypography.body(10.5, weight: .bold))
             .tracking(0.7)
             .buttonStyle(.plain)
             .foregroundStyle(Color.appFG)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
@@ -1385,8 +1404,9 @@ struct HomeView: View {
                     .font(StrapTypography.body(12, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(Color.appFG)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 9))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Color.appNestedSurface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("home.sleepPlanner")
@@ -1468,8 +1488,9 @@ struct HomeView: View {
             NavigationLink(value: Route.journal) {
                 Label("BEHAVIOR INSIGHTS", systemImage: "lightbulb")
                     .font(StrapTypography.body(11, weight: .bold)).foregroundStyle(Color.appFG)
-                    .frame(maxWidth: .infinity, minHeight: 40)
-                    .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 9))
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .background(Color.appNestedSurface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
             }.buttonStyle(.plain)
             Text(journalStateText)
                 .font(StrapTypography.body(11))

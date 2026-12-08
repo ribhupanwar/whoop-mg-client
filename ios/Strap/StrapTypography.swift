@@ -19,23 +19,24 @@ enum StrapTypography {
     static func metricCandidates(_ weight: Font.Weight) -> [String] {
         switch weight {
         case .ultraLight, .thin, .light: return ["DINPro-Light", "DINPro-Regular"]
-        case .medium, .regular: return ["DINPro-Regular"]
-        default: return ["DINPro-Bold"]
+        case .regular: return ["DINPro-Regular"]
+        case .medium: return ["DINPro-Medium", "DINPro-Regular"]
+        default: return ["DINPro-Bold", "DINPro-Medium"]
         }
     }
 
     static func body(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         if let name = PrivateTypography.firstAvailable(bodyCandidates(weight), available: PrivateTypography.activeNames) {
-            return .custom(name, fixedSize: size)
+            return .custom(name, size: size)
         }
         return .system(size: size, weight: weight)
     }
 
     static func metric(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
         if let name = PrivateTypography.firstAvailable(metricCandidates(weight), available: PrivateTypography.activeNames) {
-            return Font.custom(name, fixedSize: size).monospacedDigit()
+            return Font.custom(name, size: size).monospacedDigit()
         }
-        return .system(size: size, weight: weight).monospacedDigit()
+        return .system(size: size, weight: weight).width(.condensed).monospacedDigit()
     }
 
     static func configureUIKitAppearance() {

@@ -23,7 +23,7 @@ struct MoreSettingsCard<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(AppLayout.cardInset)
         .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(LinearGradient.dashboardCard))
-        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
+        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
     }
 }
 

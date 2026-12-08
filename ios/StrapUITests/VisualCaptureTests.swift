@@ -266,8 +266,10 @@ final class VisualCaptureTests: XCTestCase {
         let readout = element("stress.readout", in: app)
         XCTAssertTrue(gauge.waitForExistence(timeout: 5))
         XCTAssertTrue(readout.exists)
-        XCTAssertGreaterThanOrEqual(readout.frame.minY, gauge.frame.maxY,
-                                    "The stress needle must not cross the numeric readout")
+        XCTAssertTrue(gauge.frame.contains(readout.frame),
+                      "The stress readout must stay centered inside the horseshoe gauge")
+        XCTAssertGreaterThanOrEqual(readout.frame.minY, gauge.frame.minY + 34,
+                                    "The upper arc rim and indicator must not overlap the readout")
         try capture("stress-monitor", in: app, anchors: ["navigation": stressTitle,
                                                        "gauge": gauge, "readout": readout])
         goBack(in: app)

@@ -259,55 +259,99 @@ struct RootView: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 8)
+            .frame(height: StrapDesign.Navigation.height)
             .background {
                 if navigationGlass {
                     RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
                         .fill(.regularMaterial)
                 } else {
-                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                        .fill(Color.appNavBarBG.opacity(0.96))
+                    ZStack {
+                        RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+                            .fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+                            .fill(Color(hex: 0x1D2228).opacity(0.66))
+                    }
                 }
             }
             .overlay {
                 RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                    .strokeBorder(Color.appLine, lineWidth: 0.5)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.05)],
+                            startPoint: .top, endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
             }
+            .shadow(color: Color.black.opacity(0.35), radius: 14, y: 6)
 
             coachButton
         }
-        .padding(.horizontal, AppLayout.screenInset)
+        .padding(.horizontal, StrapDesign.Navigation.horizontalInset)
         .padding(.top, 4)
-        .padding(.bottom, 5)
+        .padding(.bottom, 4)
         .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
     }
 
     private var coachButton: some View {
         Button { showCoach = true } label: {
             ZStack {
+                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
+                    .fill(.ultraThinMaterial)
+                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color(hex: 0x263B6B).opacity(0.82),
+                                Color(hex: 0x2F2657).opacity(0.76),
+                                Color(hex: 0x181C26).opacity(0.92)
+                            ],
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: 42
+                        )
+                    )
                 Circle()
-                    .strokeBorder(Color.appAccent.opacity(0.35), lineWidth: 1)
-                    .frame(width: 36, height: 36)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color(hex: 0x76CEFF), Color(hex: 0x787BFF), Color(hex: 0x4E92E8)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 3.0
+                    )
+                    .frame(width: 38, height: 38)
+                    .blur(radius: 3)
+                    .opacity(0.36)
                 Circle()
-                    .trim(from: 0.05, to: 0.79)
-                    .stroke(Color.appAccent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 36, height: 36)
-                // Original STRAP presentation; no vendor glyph or asset.
-                Image(systemName: "sparkles")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(Color.appFG)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color(hex: 0x76CEFF), Color(hex: 0x7D7CFF), Color(hex: 0x529CF0)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.5
+                    )
+                    .frame(width: 38, height: 38)
+                // Original geometric STRAP Coach monogram; no vendor glyph or asset.
+                StrapCoachGlyph()
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+                    .frame(width: 17, height: 15)
             }
             .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
-            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
             .overlay {
                 RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
-                    .strokeBorder(Color.appAccent.opacity(0.25), lineWidth: 0.5)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.22), Color(hex: 0x6280FF).opacity(0.24)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.8
+                    )
             }
+            .shadow(color: Color(hex: 0x283B78).opacity(0.42), radius: 12, y: 5)
             .contentShape(RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CoachOrbButtonStyle())
         .accessibilityLabel("STRAP AI Coach")
         .accessibilityHint("Open coaching chat and model settings")
         .accessibilityIdentifier("nav.aiCoach")
@@ -316,16 +360,43 @@ struct RootView: View {
     private func navigationItem(_ title: String, icon: String, selected: Bool) -> some View {
         VStack(spacing: StrapDesign.Layout.compactSpacing) {
             Image(systemName: icon)
-                .font(.system(size: AppLayout.navIconSize, weight: .medium))
+                .font(.system(size: AppLayout.navIconSize, weight: selected ? .semibold : .regular))
                 .accessibilityHidden(true)
             Text(title)
-                .font(.caption2.weight(selected ? .semibold : .regular))
-                .lineLimit(2)
+                .font(StrapTypography.body(10, weight: selected ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .multilineTextAlignment(.center)
         }
         .foregroundStyle(selected ? Color.appFG : Color.appMuted)
         .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
         .contentShape(Rectangle())
+    }
+}
+
+private struct CoachOrbButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(reduceMotion || StrapMotion.capturingFixture ? nil : .spring(response: 0.24, dampingFraction: 0.72),
+                       value: configuration.isPressed)
+    }
+}
+
+private struct StrapCoachGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Stylized double-pulse S emblem unique to STRAP Coach.
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        p.move(to: CGPoint(x: w * 0.10, y: h * 0.56))
+        p.addLine(to: CGPoint(x: w * 0.28, y: h * 0.56))
+        p.addLine(to: CGPoint(x: w * 0.41, y: h * 0.12))
+        p.addLine(to: CGPoint(x: w * 0.59, y: h * 0.88))
+        p.addLine(to: CGPoint(x: w * 0.72, y: h * 0.44))
+        p.addLine(to: CGPoint(x: w * 0.90, y: h * 0.44))
+        return p
     }
 }
 
