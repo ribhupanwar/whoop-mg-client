@@ -787,13 +787,29 @@ final class BandLink: NSObject, ObservableObject {
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("captures", isDirectory: true)
         let databaseURL = archiveWriter.databaseURL
+        // Reference archive is optional and stays local. A reference read
+        // failure must not prevent recovery of raw research records.
+        let sources = try? await ReferenceAccuracyArchive.shared.read()
         let task = Task.detached(priority: .utility) {
             let database = try HistoryDatabase(url: databaseURL)
             var report = try RevisionEvidenceReplay.replay(directory: directory, database: database,
                 shouldContinue: { !Task.isCancelled })
             if !Task.isCancelled && !report.cancelled {
-                report.archivedAnalysis = try ArchivedSensorResearch.run(database: database,
+                var analysis = try ArchivedSensorResearch.run(database: database,
                     shouldContinue: { !Task.isCancelled })
+                if !Task.isCancelled {
+                    if let sources {
+                        do {
+                            analysis.nightVitals = try NightVitalReferenceAudit.run(sources: sources,
+                                database: database, shouldContinue: { !Task.isCancelled })
+                        } catch {
+                            analysis.nightVitalsUnavailableReason = "Local night comparison could not be completed; raw records retained."
+                        }
+                    } else {
+                        analysis.nightVitalsUnavailableReason = "Reference archive could not be read."
+                    }
+                }
+                report.archivedAnalysis = analysis
             }
             return report
         }

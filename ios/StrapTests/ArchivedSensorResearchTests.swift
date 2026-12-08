@@ -4,7 +4,14 @@ import XCTest
 final class ArchivedSensorResearchTests: XCTestCase {
     private func frame(_ revision: UInt8, second: UInt8, index: UInt8 = 1) -> [UInt8] {
         let size: Int
-        switch revision { case 20: size = 2128; case 21: size = 1232; case 22: size = 176; default: size = 76 }
+        switch revision {
+        case 16: size = 1572
+        case 17: size = 228
+        case 20: size = 2128
+        case 21: size = 1232
+        case 22: size = 176
+        default: size = 76
+        }
         var bytes = [UInt8](repeating: 0, count: size)
         bytes[0] = 0x2f; bytes[1] = revision; bytes[2] = 0x80
         bytes[3] = index; bytes[7] = second
@@ -48,6 +55,33 @@ final class ArchivedSensorResearchTests: XCTestCase {
         XCTAssertNil(try db.metadata("last_history_chunk"))
         let encoded = try JSONEncoder().encode(report)
         XCTAssertEqual(try JSONDecoder().decode(ArchivedSensorResearch.Report.self, from: encoded), report)
+    }
+
+    func testECGAndOpaqueHistoricalRevisionsRemainDistinct() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+        var raw = frame(16, second: 100)
+        raw[24] = 1
+        raw[1526] = 1
+        var filtered = frame(17, second: 100)
+        filtered[24] = 2
+        filtered[28] = 12
+        var filtered2 = filtered
+        filtered2[3] = 2
+        let opaque: [UInt8] = [9,10,11,12,19,24,25]
+        _ = try db.commitRevisionEvidence(source: "capture:a", frames:
+            [raw, filtered, filtered2] + opaque.map { frame($0, second: 100) })
+        let report = try ArchivedSensorResearch.run(database: db)
+        XCTAssertEqual(report.scannedRecords, 10)
+        XCTAssertEqual(report.decodedRecords, 3)
+        XCTAssertEqual(report.ecgSamples, 5)
+        XCTAssertEqual(report.opaqueRecords, 7)
+        XCTAssertEqual(report.captures.first(where: { $0.revision == 16 })?.ecgLeadPairs, 1)
+        XCTAssertEqual(report.captures.first(where: { $0.revision == 17 })?.decoded, 2)
+        XCTAssertEqual(report.captures.first(where: { $0.revision == 24 })?.packetLengths[76], 1)
+        XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
     }
 
     func testBudgetAndCancellationDoNotPromoteAnUnfinishedSecond() throws {

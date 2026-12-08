@@ -1301,6 +1301,23 @@ struct DiagnosticsSupportView: View {
                             Text("Pulse candidate windows: \(analysis.pulseCandidates) · Respiratory bursts: \(analysis.respirationCandidates) · Motion records: \(analysis.motionRecords)")
                                 .font(StrapTypography.body(11))
                                 .foregroundStyle(Color.appMuted)
+                            Text("ECG sample codes: \(analysis.ecgSamples) · Opaque records: \(analysis.opaqueRecords)")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            if let vitals = analysis.nightVitals {
+                                Text("Same-window reference audit · \(vitals.nights.count)/\(vitals.overlappingArchiveNights) nights scanned")
+                                    .font(StrapTypography.body(12, weight: .semibold))
+                                Text("Skin-temperature pairs: \(vitals.skinComparison.pairedNights) · High-signal oxygen pairs: \(vitals.oxygenHighSignalComparison.pairedNights)")
+                                    .font(StrapTypography.body(11))
+                                    .foregroundStyle(Color.appMuted)
+                                if !vitals.complete {
+                                    Text("Night comparison partial; not an accuracy certification.")
+                                        .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                                }
+                            }
+                            if let reason = analysis.nightVitalsUnavailableReason {
+                                Text(reason).font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                            }
                             Text("Research candidates only. Not clinical measurements or sleep-stage results.")
                                 .font(StrapTypography.body(11))
                                 .foregroundStyle(Color.appMuted)

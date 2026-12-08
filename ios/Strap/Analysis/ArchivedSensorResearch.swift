@@ -34,6 +34,17 @@ enum ArchivedSensorResearch {
         var flatlineSlots = 0
         var ambiguousOpticalWindows = 0
         var opaqueRecords = 0
+        var packetLengths: [Int: Int] = [:]
+        var ecgSamples = 0
+        var ecgLeadPairs = 0
+        var ecgContactFrames = 0
+        var ecgQualityCodes: [Int: Int] = [:]
+        var ecgUnreadableFrames = 0
+        var ecgTerminalProgressFrames = 0
+        var ecgRawCodeSpan = RangeSummary()
+        var ecgSuccessiveDifferenceRaw = RangeSummary()
+        var v22MotionDeltaRaw = RangeSummary()
+        var v22EmbeddedClockDifferenceSeconds = RangeSummary()
         var v22TagCounts: [Int: Int] = [:]
         var v22ChannelCounts: [Int: Int] = [:]
         var accelerationSamplesPerAxis = 0
@@ -53,16 +64,20 @@ enum ArchivedSensorResearch {
     }
 
     struct Report: Codable, Equatable, Sendable {
-        let modelVersion = 1
+        let modelVersion = 2
         var captures: [CaptureSummary] = []
+        var nightVitals: NightVitalReferenceAudit.Report? = nil
+        var nightVitalsUnavailableReason: String? = nil
         var scannedRecords = 0
         var complete = true
         var decodedRecords: Int { captures.reduce(0) { $0 + $1.decoded } }
         var pulseCandidates: Int { captures.reduce(0) { $0 + $1.pulseCandidatesBPM.count } }
         var respirationCandidates: Int { captures.reduce(0) { $0 + $1.respiratoryCandidatesRPM.count } }
         var motionRecords: Int { captures.reduce(0) { $0 + $1.accelerationVariationG.count } }
+        var opaqueRecords: Int { captures.reduce(0) { $0 + $1.opaqueRecords } }
+        var ecgSamples: Int { captures.reduce(0) { $0 + $1.ecgSamples } }
 
-        private enum CodingKeys: String, CodingKey { case modelVersion, captures, scannedRecords, complete }
+        private enum CodingKeys: String, CodingKey { case modelVersion, captures, scannedRecords, complete, nightVitals, nightVitalsUnavailableReason }
         init() {}
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -72,6 +87,8 @@ enum ArchivedSensorResearch {
             captures = try c.decode([CaptureSummary].self, forKey: .captures)
             scannedRecords = try c.decode(Int.self, forKey: .scannedRecords)
             complete = try c.decode(Bool.self, forKey: .complete)
+            nightVitals = try c.decodeIfPresent(NightVitalReferenceAudit.Report.self, forKey: .nightVitals)
+            nightVitalsUnavailableReason = try c.decodeIfPresent(String.self, forKey: .nightVitalsUnavailableReason)
         }
     }
 
@@ -96,11 +113,13 @@ enum ArchivedSensorResearch {
 
         mutating func accept(_ bytes: [UInt8], unix: Int) {
             summary.records += 1
+            summary.packetLengths[bytes.count, default: 0] += 1
             summary.firstUnix = summary.firstUnix ?? unix
             summary.lastUnix = unix
-            if summary.revision == 22 {
-                // Tagged V22 may legitimately contain multiple channels per second.
-                // No inter-record optical timing assumption is made here.
+            if ![20, 21, 26].contains(summary.revision) {
+                // ECG and tagged V22 can contain multiple records per second.
+                // Opaque revisions are counted without imposing a time grid.
+                // Only the qualified one-second waveform models need conflict gating.
                 analyze(bytes)
                 return
             }
@@ -157,8 +176,39 @@ enum ArchivedSensorResearch {
             }
         }
 
+        mutating func ecgStatus(_ status: NativeECGStatus?) {
+            guard let status else { return }
+            summary.ecgQualityCodes[status.quality, default: 0] += 1
+            if status.presence { summary.ecgContactFrames += 1 }
+            if status.unreadable != 0 { summary.ecgUnreadableFrames += 1 }
+            if status.hasCompletedProgress { summary.ecgTerminalProgressFrames += 1 }
+        }
+
         mutating func analyze(_ bytes: [UInt8]) {
             switch summary.revision {
+            case 16:
+                guard let packet = MGRawECGPacket.decodeVerifiedInner(bytes) else {
+                    summary.opaqueRecords += 1; return
+                }
+                summary.decoded += 1
+                summary.ecgSamples += packet.samples.count
+                summary.ecgLeadPairs += min(packet.leadI.count, packet.leadQ.count)
+                ecgStatus(packet.status)
+                let codes = packet.samples.map { Double($0.code) }
+                if let lo = codes.min(), let hi = codes.max(), codes.count > 1 {
+                    summary.ecgRawCodeSpan.add(hi - lo)
+                }
+            case 17:
+                guard let packet = MGEcgPacket.decodeVerifiedInner(bytes) else {
+                    summary.opaqueRecords += 1; return
+                }
+                summary.decoded += 1
+                summary.ecgSamples += packet.samples.count
+                ecgStatus(packet.status)
+                summary.ecgSuccessiveDifferenceRaw.add(packet.rmsSuccessiveDifference)
+                if let lo = packet.samples.min(), let hi = packet.samples.max(), packet.samples.count > 1 {
+                    summary.ecgRawCodeSpan.add(Double(hi) - Double(lo))
+                }
             case 20:
                 guard let record = Gen5V20Record.decode(bytes) else {
                     summary.opaqueRecords += 1; resetTemporal(); return
@@ -205,6 +255,10 @@ enum ArchivedSensorResearch {
                         opticalWindow(queued.sampleBits.map(Double.init), ambiguity: queued.firstAmbiguousIndex)
                     }
                 } else if let fields = record.taggedFields {
+                    summary.v22MotionDeltaRaw.add(fields.motionDeltaRaw)
+                    if let embedded = fields.embeddedUnix {
+                        summary.v22EmbeddedClockDifferenceSeconds.add(Double(embedded) - Double(record.header.unix))
+                    }
                     for window in fields.windows {
                         opticalWindow(window.approximateCodes.map(Double.init), ambiguity: window.firstAmbiguousIndex)
                     }
@@ -249,7 +303,10 @@ enum ArchivedSensorResearch {
                     summary.pulseMorphologyRiseADCPerSecond.add(m.medianRiseSlopeADCPerSecond)
                     summary.pulseMorphologyHalfWidthSeconds.add(m.medianHalfWidthSeconds)
                 }
-            default: break
+            default:
+                // A shared envelope does not establish a revision's sensor
+                // layout. Keep the packet length/count and raw payload in SQLite.
+                summary.opaqueRecords += 1
             }
         }
     }

@@ -114,6 +114,18 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(start)); sqlite3_bind_int64(s, 2, Int64(end))
         return try readSamples(s)
     }
+    /// Research-only archive bounds; not a continuous coverage assertion.
+    func researchSampleBounds() throws -> ClosedRange<Int>? {
+        let s = try prepare("SELECT MIN(unix), MAX(unix) FROM history_sample")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        guard sqlite3_column_type(s, 0) != SQLITE_NULL,
+              sqlite3_column_type(s, 1) != SQLITE_NULL else { return nil }
+        let first = Int(sqlite3_column_int64(s, 0))
+        let last = Int(sqlite3_column_int64(s, 1))
+        return first <= last ? first...last : nil
+    }
+
     func metadata(_ key: String) throws -> String? {
         let s = try prepare("SELECT value FROM history_meta WHERE key = ?")
         defer { sqlite3_finalize(s) }
@@ -315,7 +327,7 @@ final class HistoryDatabase {
     /// Ordered streaming research reader. No score, cache or ACK consumer.
     /// The callback may stop early; false means an incomplete read.
     func visitRevisionEvidence(_ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
-        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision IN (20,21,22,26) ORDER BY source, revision, epoch, subsec, sequence, payload")
+        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision != 18 ORDER BY source, revision, epoch, subsec, sequence, payload")
         defer { sqlite3_finalize(st) }
         while true {
             let status = sqlite3_step(st)

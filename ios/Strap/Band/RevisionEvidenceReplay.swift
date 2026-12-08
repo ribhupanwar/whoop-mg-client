@@ -198,6 +198,8 @@ enum RevisionEvidenceReplay {
     static func structurallyDecoded(_ inner: [UInt8]) -> Bool {
         guard inner.count >= 2, inner[0] == 0x2f else { return false }
         switch inner[1] {
+        case 16: return MGRawECGPacket.decodeVerifiedInner(inner) != nil
+        case 17: return MGEcgPacket.decodeVerifiedInner(inner) != nil
         case 20: return Gen5V20Record.decode(inner) != nil
         case 21: return Gen5IMUBuffer.decode(inner) != nil
         case 22: return Gen5V22Record.decode(inner)?.hasKnownLayout == true
