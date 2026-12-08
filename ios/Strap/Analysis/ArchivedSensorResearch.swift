@@ -237,9 +237,129 @@ enum ArchivedSensorResearch {
         }
     }
 
+    /// Compare complete, nonconflicting V21 acceleration with the canonical
+    /// V18 history on exact record identity. The V18 database has no capture
+    /// source field, so a header match is corroboration, not device identity.
+    /// Gyro warm-up cannot discard valid acceleration. No stage/score changes.
+    struct MotionAlignment: Codable, Equatable, Sendable {
+        struct Epoch: Codable, Equatable, Sendable {
+            let startUnix: Int
+            let endUnix: Int
+            var pairedSeconds = 0
+            var accelerationVariationG = RangeSummary()
+            var adjacentMagnitudeDeltaG = RangeSummary()
+            var v18AbsoluteDifferenceG = RangeSummary()
+            var zAngleDegrees = RangeSummary()
+            var angularSpeedDPS = RangeSummary()
+        }
+        let source: String
+        var fullAccelerationSeconds = 0
+        var missingCanonicalSeconds = 0
+        var mismatchedHeaderSeconds = 0
+        var unusableCanonicalSeconds = 0
+        var pairedSeconds = 0
+        var v18AbsoluteDifferenceG = RangeSummary()
+        var epochs: [Epoch] = []
+    }
+
+    struct MotionAlignmentAccumulator {
+        private struct Source {
+            var summary: MotionAlignment
+            var epochs: [Int: MotionAlignment.Epoch] = [:]
+        }
+        private var sources: [String: Source] = [:]
+        private let canonical: [Int: V18Sample]
+        let startUnix: Int
+        let endUnix: Int
+
+        init(startUnix: Int, endUnix: Int, samples: [V18Sample]) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+            self.canonical = Dictionary(samples.filter { $0.header.version == 18 }.map { ($0.unix, $0) },
+                                        uniquingKeysWith: { first, _ in first })
+        }
+
+        // Caller supplies only the already conflict-gated, decoded V21 second.
+        // Use a full acceleration block even when the gyroscope is absent.
+        mutating func ingest(source: String, record: Gen5IMUBuffer) {
+            let unix = Int(record.unix)
+            guard record.version == 21, record.rawSubsecond < 32768,
+                  unix >= startUnix, unix < endUnix,
+                  record.timestampSeconds + 1 <= Double(endUnix),
+                  record.accelerationG.count == 3,
+                  record.accelerationG.allSatisfy({ axis in
+                      axis.count == 100 && axis.allSatisfy { $0.isFinite && $0 > -8 && $0 < Double(32767) / 4096 }
+                  }) else { return }
+            var group = sources.removeValue(forKey: source) ?? Source(summary: MotionAlignment(source: source))
+            defer { sources[source] = group }
+            group.summary.fullAccelerationSeconds += 1
+            guard let sample = canonical[unix] else {
+                group.summary.missingCanonicalSeconds += 1; return
+            }
+            guard sample.header.recordIndex == record.recordIndex,
+                  sample.header.subsecQ15 == Int(record.rawSubsecond) else {
+                group.summary.mismatchedHeaderSeconds += 1; return
+            }
+            guard sample.wearing, (35...220).contains(sample.heartRate) else {
+                group.summary.unusableCanonicalSeconds += 1; return
+            }
+            let a = record.accelerationG
+            let magnitudes = (0..<100).map { i in
+                sqrt(a[0][i] * a[0][i] + a[1][i] * a[1][i] + a[2][i] * a[2][i])
+            }
+            let delta = zip(magnitudes.dropFirst(), magnitudes).map { abs($0.0 - $0.1) }.max() ?? 0
+            let mean = Stats.mean(magnitudes)
+            let variation = sqrt(Stats.mean(magnitudes.map { ($0 - mean) * ($0 - mean) }))
+            let x = Stats.mean(a[0]), y = Stats.mean(a[1]), z = Stats.mean(a[2])
+            let gravity = sqrt(x*x + y*y + z*z)
+            let angle: Double? = (0.7...1.3).contains(gravity)
+                ? atan2(z, sqrt(x*x + y*y)) * 180 / .pi : nil
+            let gyro = record.angularVelocityDPS
+            let angular: Double?
+            if gyro.count == 3, gyro.allSatisfy({ axis in
+                axis.count == 100 && axis.allSatisfy { $0.isFinite && $0 > -2000 && $0 < Double(32767) * 2000 / 32768 }
+            }) {
+                angular = Stats.mean((0..<100).map { i in
+                    sqrt(gyro[0][i] * gyro[0][i] + gyro[1][i] * gyro[1][i] + gyro[2][i] * gyro[2][i])
+                })
+            } else {
+                angular = nil
+            }
+            group.summary.pairedSeconds += 1
+            let epochStart = startUnix + (unix - startUnix) / 30 * 30
+            let epochEnd = min(endUnix, epochStart + 30)
+            // Do not assign a fractional block that straddles two epochs
+            // to either epoch. Whole-window matched coverage remains valid.
+            guard record.timestampSeconds + 1 <= Double(epochEnd) else { return }
+            var epoch = group.epochs.removeValue(forKey: epochStart)
+                ?? MotionAlignment.Epoch(startUnix: epochStart, endUnix: epochEnd)
+            epoch.pairedSeconds += 1
+            epoch.accelerationVariationG.add(variation)
+            epoch.adjacentMagnitudeDeltaG.add(delta)
+            epoch.zAngleDegrees.add(angle)
+            epoch.angularSpeedDPS.add(angular)
+            if let motion = sample.dynamicAccelG, motion.isFinite, motion >= 0 {
+                let error = abs(motion - delta)
+                epoch.v18AbsoluteDifferenceG.add(error)
+                group.summary.v18AbsoluteDifferenceG.add(error)
+            }
+            group.epochs[epochStart] = epoch
+        }
+
+        func finish() -> [MotionAlignment] {
+            sources.keys.sorted().compactMap { source in
+                guard let group = sources[source] else { return nil }
+                var summary = group.summary
+                summary.epochs = group.epochs.values.sorted { $0.startUnix < $1.startUnix }
+                return summary
+            }
+        }
+    }
+
     private struct Stream {
         var summary: CaptureSummary
         var pulseSink: ((String, BandRecordHeader, Int, Double) -> Void)? = nil
+        var motionSink: ((String, Gen5IMUBuffer) -> Void)? = nil
         var pulse20 = V20MultiChannelPulseEvidence()
         var pulse26 = V26PulseEvidence()
         var respiration26 = V26RespiratoryEvidence()
@@ -389,6 +509,7 @@ enum ArchivedSensorResearch {
                 }
                 summary.decoded += 1
                 // Acceleration remains usable if the gyro was warming up.
+                motionSink?(summary.source, record)
                 motion(record.accelerationG)
                 motion(record.angularVelocityDPS, gyro: true)
                 rhythm21.ingest(record)
@@ -486,6 +607,7 @@ enum ArchivedSensorResearch {
         // 100 Hz accel + gyro blocks. Never aggregate duplicate captures.
         let motion: ArchivedSleepMotion?
         var opticalAlignment: [OpticalAlignment]? = nil
+        var motionAlignment: [MotionAlignment]? = nil
     }
 
     static func runWindow(database: HistoryDatabase, startUnix: Int, endUnix: Int,
@@ -496,6 +618,10 @@ enum ArchivedSensorResearch {
         }
         var motion = ArchivedSleepMotion.Accumulator(startUnix: startUnix, endUnix: endUnix)
         var optical = OpticalAlignmentAccumulator(startUnix: startUnix, endUnix: endUnix)
+        // The same bounded read-only database supplies canonical V18 rows.
+        // No new BLE requests or change to the archive acknowledgement path.
+        let samples = try database.samples(from: startUnix, through: endUnix - 1)
+        var alignedMotion = MotionAlignmentAccumulator(startUnix: startUnix, endUnix: endUnix, samples: samples)
         let report = try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
             shouldContinue: shouldContinue, window: startUnix..<endUnix,
             observeRecord: { source, bytes in
@@ -503,12 +629,15 @@ enum ArchivedSensorResearch {
                 optical.record(source: source, bytes: bytes)
             }, observePulse: { source, header, duration, bpm in
                 optical.pulse(source: source, header: header, duration: duration, bpm: bpm)
+            }, observeMotion: { source, record in
+                alignedMotion.ingest(source: source, record: record)
             })
         // A budget or cancellation can stop before conflicting payloads
         // are read. Do not publish an incomplete motion result.
         return WindowReport(startUnix: startUnix, endUnix: endUnix, archive: report,
                             motion: report.complete ? motion.finish() : nil,
-                            opticalAlignment: report.complete ? optical.finish() : nil)
+                            opticalAlignment: report.complete ? optical.finish() : nil,
+                            motionAlignment: report.complete ? alignedMotion.finish() : nil)
     }
 
     /// One stream at a time. No raw sample arrays retained beyond the existing
@@ -522,7 +651,8 @@ enum ArchivedSensorResearch {
     private static func scan(database: HistoryDatabase, recordLimit: Int, groupLimit: Int,
                              shouldContinue: () -> Bool, window: Range<Int>? = nil,
                              observeRecord: ((String, [UInt8]) -> Void)? = nil,
-                             observePulse: ((String, BandRecordHeader, Int, Double) -> Void)? = nil) throws -> Report {
+                             observePulse: ((String, BandRecordHeader, Int, Double) -> Void)? = nil,
+                             observeMotion: ((String, Gen5IMUBuffer) -> Void)? = nil) throws -> Report {
         var report = Report()
         var stream: Stream?
         func finish() {
@@ -539,7 +669,7 @@ enum ArchivedSensorResearch {
                 finish()
                 guard report.captures.count < max(1, groupLimit) else { return false }
                 stream = Stream(summary: CaptureSummary(source: source, revision: header.version),
-                                pulseSink: observePulse)
+                                pulseSink: observePulse, motionSink: observeMotion)
             }
             stream?.accept(bytes, unix: Int(header.unix))
             observeRecord?(source, bytes)
