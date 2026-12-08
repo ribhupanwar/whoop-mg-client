@@ -304,9 +304,7 @@ enum ArchivedSensorResearch {
                 group.summary.unusableCanonicalSeconds += 1; return
             }
             let a = record.accelerationG
-            let magnitudes = (0..<100).map { i in
-                sqrt(a[0][i] * a[0][i] + a[1][i] * a[1][i] + a[2][i] * a[2][i])
-            }
+            let magnitudes = Self.magnitudes(a)
             let delta = zip(magnitudes.dropFirst(), magnitudes).map { abs($0.0 - $0.1) }.max() ?? 0
             let mean = Stats.mean(magnitudes)
             let variation = sqrt(Stats.mean(magnitudes.map { ($0 - mean) * ($0 - mean) }))
@@ -319,13 +317,16 @@ enum ArchivedSensorResearch {
             if gyro.count == 3, gyro.allSatisfy({ axis in
                 axis.count == 100 && axis.allSatisfy { $0.isFinite && $0 > -2000 && $0 < Double(32767) * 2000 / 32768 }
             }) {
-                angular = Stats.mean((0..<100).map { i in
-                    sqrt(gyro[0][i] * gyro[0][i] + gyro[1][i] * gyro[1][i] + gyro[2][i] * gyro[2][i])
-                })
+                angular = Stats.mean(Self.magnitudes(gyro))
             } else {
                 angular = nil
             }
             group.summary.pairedSeconds += 1
+            let difference = sample.dynamicAccelG.flatMap { motion -> Double? in
+                guard motion.isFinite, motion >= 0 else { return nil }
+                return abs(motion - delta)
+            }
+            group.summary.v18AbsoluteDifferenceG.add(difference)
             let epochStart = startUnix + (unix - startUnix) / 30 * 30
             let epochEnd = min(endUnix, epochStart + 30)
             // Do not assign a fractional block that straddles two epochs
@@ -338,12 +339,15 @@ enum ArchivedSensorResearch {
             epoch.adjacentMagnitudeDeltaG.add(delta)
             epoch.zAngleDegrees.add(angle)
             epoch.angularSpeedDPS.add(angular)
-            if let motion = sample.dynamicAccelG, motion.isFinite, motion >= 0 {
-                let error = abs(motion - delta)
-                epoch.v18AbsoluteDifferenceG.add(error)
-                group.summary.v18AbsoluteDifferenceG.add(error)
-            }
+            epoch.v18AbsoluteDifferenceG.add(difference)
             group.epochs[epochStart] = epoch
+        }
+
+        private static func magnitudes(_ axes: [[Double]]) -> [Double] {
+            (0..<100).map { i in
+                let x = axes[0][i], y = axes[1][i], z = axes[2][i]
+                return sqrt(x*x + y*y + z*z)
+            }
         }
 
         func finish() -> [MotionAlignment] {
