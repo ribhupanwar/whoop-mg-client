@@ -273,8 +273,19 @@ final class VisualCaptureTests: XCTestCase {
         goBack(in: app)
 
         let healthspanLink = app.buttons["healthspan.open"]
-        reveal(healthspanLink, in: app)
+        // The hero is above the previously opened Stress card. Preserve
+        // the user's scroll position on Back and navigate back toward it.
+        let healthScroll = app.scrollViews.firstMatch
+        XCTAssertTrue(healthScroll.waitForExistence(timeout: 8))
+        for _ in 0..<8 {
+            if healthspanLink.isHittable, app.frame.contains(healthspanLink.frame) { break }
+            healthScroll.swipeDown()
+        }
+        XCTAssertTrue(healthspanLink.isHittable, "Healthspan must be reachable after returning from Stress")
+        XCTAssertTrue(app.frame.contains(healthspanLink.frame), "Restore the complete hero before tapping")
         healthspanLink.tap()
+        XCTAssertTrue(app.navigationBars["HEALTHSPAN"].waitForExistence(timeout: 8),
+                      "Tapping the hero must open the actual Healthspan destination")
         let previous = app.buttons["Previous week"]
         let next = app.buttons["Next week"]
         XCTAssertTrue(previous.waitForExistence(timeout: 8))
