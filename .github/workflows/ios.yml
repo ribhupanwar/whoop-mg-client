@@ -155,26 +155,20 @@ jobs:
           /usr/bin/zip -qry STRAP-iPhone-Only.ipa Payload
           shasum -a 256 STRAP-iPhone-Only.ipa STRAP-Elite-Watch.ipa
 
-      - name: Verify vendor resources are absent from the IPA
-        run: |
-          set -euo pipefail
-          APP="$RUNNER_TEMP/ipa/Payload/Strap.app"
-          if find "$APP" -type f \( -iname '*proximanova*' -o -iname '*proxima-nova*' -o -iname '*dinpro*' -o -iname '*.ipa' \) -print -quit | grep -q .; then
-            echo "::error::Unexpected vendor resource in the app payload"
-            exit 1
-          fi
-
-      - name: Verify release metadata and revision inside both IPAs
+      - name: Verify revision and licensed font payload inside both IPAs
         run: |
           python3 - "$RUNNER_TEMP/ipa" "$SOURCE_REVISION" <<'PY'
           import plistlib
           import sys
           import zipfile
           from pathlib import Path
+          from scripts.prepare_private_typography import FACES
 
           directory, revision = sys.argv[1:]
           app = "Payload/Strap.app/"
           watch = app + "Watch/StrapWatch.app/Info.plist"
+          staging = Path("ios/PrivateFontResources")
+          expected_fonts = {app + f"PrivateFontResources/{face}.ttf" for face in FACES}
           for name, includes_watch in (("STRAP-iPhone-Only.ipa", False), ("STRAP-Elite-Watch.ipa", True)):
               with zipfile.ZipFile(Path(directory) / name) as ipa:
                   info = plistlib.loads(ipa.read(app + "Info.plist"))
@@ -191,7 +185,14 @@ jobs:
                           info.get(key) for key in ("NSBluetoothAlwaysUsageDescription",
                                                   "NSHealthShareUsageDescription", "NSHealthUpdateUsageDescription")
                       ),
-                      "system typography": "UIAppFonts" not in info,
+                      "no embedded IPA": not any(file.lower().endswith(".ipa") for file in names),
+                      "only approved font resources": expected_fonts == {
+                          file for file in names if file.lower().endswith((".ttf", ".otf"))
+                      },
+                      "original font files": all(
+                          file in names and ipa.read(file) == (staging / Path(file).name).read_bytes()
+                          for file in expected_fonts
+                      ),
                   }
                   invalid = [key for key, passed in checks.items() if not passed]
                   if invalid:
@@ -430,18 +431,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Generate the simulator-only private project
+      - name: Generate the simulator-only project
         run: |
           set -euo pipefail
-          revision=cad1338d0504faa86886ee8af2e897cfaff3b158
-          git fetch --depth=1 origin "$revision"
-          git archive "$revision" ios/Strap/Fonts | tar -x -C "$RUNNER_TEMP"
-          python -m pip install fonttools
-          python scripts/prepare_private_typography.py "$RUNNER_TEMP/ios/Strap/Fonts"
           HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           sips -z 1024 1024 ios/Strap/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png >/dev/null
           (cd ios && xcodegen generate --spec project.private.yml)
-          test "$(/usr/libexec/PlistBuddy -c 'Print :StrapPrivateTypographyEnabled' ios/Strap/Info.plist)" = true
       - name: Verify the original faces through CoreText and UIKit
         run: |
           set -euo pipefail
@@ -449,5 +444,5 @@ jobs:
             -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.2' \
             -derivedDataPath "$RUNNER_TEMP/PrivateTypographyBuild" \
             -parallel-testing-enabled NO \
-            -only-testing:StrapTests/TypographyTests/testPrivateBundleResolvesLicensedFacesOrDistributableBundleOmitsThem \
+            -only-testing:StrapTests/TypographyTests/testAppBundleRegistersEveryLicensedFaceInCoreTextAndUIKit \
             CODE_SIGNING_ALLOWED=NO test

@@ -127,3 +127,5 @@ The following entry preserves the earlier 43-capture/15-method checkpoint, subse
 
 - Based on merged #520 at `f173fe3d33ed7f8014c7accc916d4878dfdcf200` and the owner's new paired screenshots. Score digits and percent share a line and retain DIN Pro in the licensed build. The reviewed Home layout advances the score row, corrects the sleeping and haptic alarm pictograms, aligns monitor cards, and uses shared sizing and fill for Dashboard rows.
 - Added native evidence for the Tonight's Sleep and Dashboard sections. The optional owner-dispatched iOS job verifies all licensed fonts against the native registration paths in a disposable simulator with no artifact upload. Public and private builds retain separate font resources. No sensor or metric calculations were modified.
+
+- The owner confirmed public IPA embedding rights for both type families. Standard and private iPhone builds now stage the same exact eleven faces from pinned Git history. Native tests require active bundle registrations through CoreText and UIKit, and both IPA variants are checked for the licensed files.
