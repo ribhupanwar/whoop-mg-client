@@ -741,6 +741,20 @@ extension NativeBandUtilizationTests {
             XCTAssertEqual(decoded.acceleration, [[1, -32768], [32767, -1], [4660, -21555]])
             XCTAssertEqual(decoded.gyroscope, [[-32768], [16], [-1]])
             XCTAssertEqual(decoded.padding, [0, 0])
+            // Exercise the exact decoder used by BandLink, not just the
+            // isolated ValueBlueprint parser.
+            let routed = try XCTUnwrap(DedicatedIMURawRecord.decodeVerifiedFrame(frame))
+            XCTAssertEqual(routed.revisionOne, decoded)
+            XCTAssertEqual(routed.accelerometer, [[1, 32768], [32767, 65535], [4660, 43981]])
+            XCTAssertEqual(routed.gyroscope, [[32768], [16], [65535]])
+            var summary = SupplementalRoutes.Summary()
+            summary.observe(inner)
+            XCTAssertEqual(summary.decodedByType[Int(type)], 1)
+            XCTAssertEqual(summary.app583IMUFrames, 1)
+            XCTAssertEqual(summary.app583SignedAccelSamplesPerAxis, 2)
+            XCTAssertEqual(summary.app583SignedGyroSamplesPerAxis, 1)
+            XCTAssertEqual(summary.app583SampleRateWords?[100], 1)
+            XCTAssertEqual(summary.accelerationSamplesPerAxis, 0)
             var bad = frame; bad[bad.count - 1] ^= 1
             XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedFrame(bad))
             var unsupported = inner; unsupported[1] = 2
@@ -752,6 +766,19 @@ extension NativeBandUtilizationTests {
             var padding = inner; padding[43] = 1
             XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(padding))
             XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(Array(inner.dropLast())))
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(bad))
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(malformed))
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(padding))
+            // A valid legacy shape mislabeled revision one cannot be accepted.
+            var legacy = [UInt8](repeating: 0, count: 28)
+            legacy[0] = type; legacy[16] = 1
+            XCTAssertNotNil(DedicatedIMURawRecord.decodeVerifiedInner(legacy))
+            legacy[1] = 1
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(legacy))
+            var rejected = SupplementalRoutes.Summary()
+            rejected.observe(legacy)
+            XCTAssertEqual(rejected.opaqueRecords, 1)
+            XCTAssertNil(rejected.decodedByType[Int(type)])
         }
     }
 }
