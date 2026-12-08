@@ -27,6 +27,9 @@ enum SupplementalRoutes {
         var app583SignedAccelSamplesPerAxis: Int? = nil
         var app583SignedGyroSamplesPerAxis: Int? = nil
         var app583SampleRateWords: [Int: Int]? = nil
+        // Device epoch extrema are observed timestamps, not continuity or ACK.
+        var app583FirstObservedTimestamp: Double? = nil
+        var app583LastObservedTimestamp: Double? = nil
         var app583AccelRangeWords: [Int: Int]? = nil
         var app583GyroRangeWords: [Int: Int]? = nil
         var accelerationSamplesPerAxis = 0
@@ -62,6 +65,8 @@ enum SupplementalRoutes {
             let dedicated = DedicatedIMURawRecord.decodeVerifiedInner(b)
             if let imu = dedicated?.revisionOne {
                 app583IMUFrames = (app583IMUFrames ?? 0) + 1
+                app583FirstObservedTimestamp = min(app583FirstObservedTimestamp ?? imu.timestampSeconds, imu.timestampSeconds)
+                app583LastObservedTimestamp = max(app583LastObservedTimestamp ?? imu.timestampSeconds, imu.timestampSeconds)
                 app583SignedAccelSamplesPerAxis = (app583SignedAccelSamplesPerAxis ?? 0) + (imu.acceleration.first?.count ?? 0)
                 app583SignedGyroSamplesPerAxis = (app583SignedGyroSamplesPerAxis ?? 0) + (imu.gyroscope.first?.count ?? 0)
                 var rates = app583SampleRateWords ?? [:]
