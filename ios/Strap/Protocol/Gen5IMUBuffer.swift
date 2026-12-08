@@ -187,18 +187,30 @@ struct IMURhythmWindow: Equatable {
 }
 
 
-/// Dedicated Type 51/52 candidate layout (NOOP and whoop-rs). Input is
-/// CRC-validated padded Gen5 inner, not a complete frame. The physical
-/// scale, signedness, cadence and timestamp are not independently verified.
+/// Dedicated Type 51/52 decoder. Revision one uses the 5.83.0 binary-backed
+/// header and signed samples; other revisions retain the pre-existing raw
+/// candidate path. Physical scaling and sensor-clock calibration are unverified.
 struct DedicatedIMURawRecord: Equatable {
     let packetType: UInt8
     let accelerometer: [[UInt16]]
     let gyroscope: [[UInt16]]
     let alignmentBytes: [UInt8]
+    /// Revision-one metadata and signed sample codes from the 24-byte
+    /// ValueBlueprint. The original u16 views preserve wire compatibility.
+    let revisionOne: App583DedicatedIMUEvidence?
 
     static func decodeVerifiedInner(_ bytes: [UInt8]) -> Self? {
         guard bytes.count >= 20, bytes.count <= 65_520,
               bytes[0] == 51 || bytes[0] == 52 else { return nil }
+        if bytes[1] == 1 {
+            // One ingress for live BandLink and archive consumers. A malformed
+            // revision-one packet must never fall through to legacy offsets.
+            guard let packet = App583DedicatedIMUEvidence.decodeVerifiedInner(bytes) else { return nil }
+            return Self(packetType: packet.packetType,
+                        accelerometer: packet.acceleration.map { $0.map { UInt16(bitPattern: $0) } },
+                        gyroscope: packet.gyroscope.map { $0.map { UInt16(bitPattern: $0) } },
+                        alignmentBytes: packet.padding, revisionOne: packet)
+        }
         func word(_ index: Int) -> UInt16 {
             UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
         }
@@ -217,7 +229,8 @@ struct DedicatedIMURawRecord: Equatable {
             }
         }
         return Self(packetType: bytes[0], accelerometer: axes(20, a),
-                    gyroscope: axes(gyroStart, g), alignmentBytes: Array(bytes[end..<aligned]))
+                    gyroscope: axes(gyroStart, g), alignmentBytes: Array(bytes[end..<aligned]),
+                    revisionOne: nil)
     }
 
     /// Validate full Gen5 Puffin wire framing (CRC16 + CRC32) before slicing offset 28+.
