@@ -280,8 +280,8 @@ enum SleepUpgradeReconciliation {
         return min(maxUpgradeHydrationWindowSeconds, max(steadyHydrationWindowSeconds, needed))
     }
 
-    /// Only genuine upgrade or cross-store mismatch reasons should mask
-    /// current/historical display behind `isReconcilingSleepUpgrade`.
+    /// Only genuine upgrade or cross-store mismatch reasons arm score
+    /// withholding on launch before current-night re-validation runs.
     /// Normal ongoing/provisional sleep (`incomplete_or_pending_latest_sleep`)
     /// is already governed by `latestSleepPublicationPending`, preserving
     /// provisional duration display and immediate End Sleep score publication.
@@ -289,28 +289,111 @@ enum SleepUpgradeReconciliation {
         reason != "incomplete_or_pending_latest_sleep"
     }
 
-    /// An explicit End Sleep tap whose bounded morning pass just produced a
-    /// complete current-version session (with no remaining pre-upgrade sessions
-    /// in `summary`) may reveal the user's fresh morning scores immediately
-    /// while keeping `upgradeReconciliationPending` armed until canonical
-    /// full-history DayMetrics persistence settles.
-    static func canRevealScoresAfterManualEndMorningPublish(
-        reason: String,
+    /// True when the in-memory current night's Sleep and Recovery come from a
+    /// complete (or explicitly edited), non-pending, current-algorithm session
+    /// whose Sleep score and exact-bounds DayMetrics (canonical `days` or
+    /// bounded `immediateRecoveryDay`) are both present and finite.
+    static func isCurrentNightPublicationValid(
         summary: CaptureSummary?,
-        publishedSession: SleepSession,
-        hasScore: Bool
+        days: [DayMetrics],
+        immediateRecoveryDay: DayMetrics?,
+        sleepAnalysis: SleepAnalysis?,
+        estimatedSleepPerformance: Double?,
+        calendar: Calendar = .current
     ) -> Bool {
-        guard reason == "manual_end",
-              hasScore,
-              publishedSession.isComplete,
-              publishedSession.version >= SleepSession.algorithmVersion,
-              let summary,
-              !summary.latestSleepPublicationPending else {
+        guard let summary,
+              !summary.latestSleepPublicationPending,
+              let session = summary.latestSleepSession,
+              session.version >= SleepSession.algorithmVersion,
+              session.isComplete || session.isEdited else {
             return false
         }
-        return !(summary.sleepSessions ?? []).contains {
-            !$0.isEdited && $0.version < SleepSession.algorithmVersion
+        let score = sleepAnalysis?.performancePct ?? estimatedSleepPerformance
+        guard let score, score.isFinite, (0...100).contains(score) else {
+            return false
         }
+        let matchedDay = DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
+            ?? DailyAnalysis.recoveryDay(
+                for: session,
+                in: immediateRecoveryDay.map { [$0] } ?? [],
+                calendar: calendar
+            )
+        guard let matchedDay else { return false }
+        if session.isComplete && matchedDay.sleepDurationReliable != true {
+            return false
+        }
+        return true
+    }
+
+    /// Validates that the current night was computed in the current runtime
+    /// execution at the exact current `sleepPublicationGeneration` (never a
+    /// stale pre-upgrade snapshot loaded from preferences and never a night
+    /// superseded by a subsequent sleep edit, reset or wake mutation).
+    static func hasValidatedCurrentNightPublication(
+        summary: CaptureSummary?,
+        days: [DayMetrics],
+        immediateRecoveryDay: DayMetrics?,
+        sleepAnalysis: SleepAnalysis?,
+        estimatedSleepPerformance: Double?,
+        currentRuntimeValidatedGeneration: Int?,
+        currentSleepGeneration: Int,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard let currentRuntimeValidatedGeneration,
+              currentRuntimeValidatedGeneration == currentSleepGeneration else {
+            return false
+        }
+        return isCurrentNightPublicationValid(
+            summary: summary,
+            days: days,
+            immediateRecoveryDay: immediateRecoveryDay,
+            sleepAnalysis: sleepAnalysis,
+            estimatedSleepPerformance: estimatedSleepPerformance,
+            calendar: calendar
+        )
+    }
+
+    /// Separates current-night Sleep/Recovery presentation from background
+    /// historical reconciliation and durable upgrade settlement. Current-night
+    /// scores are withheld while an upgrade is pending ONLY until a validated,
+    /// current-generation, correctly dated current-night result is published.
+    static func shouldWithholdCurrentNightScores(
+        upgradePending: Bool,
+        withholdArmedAtLaunch: Bool,
+        hasValidatedCurrentNight: Bool
+    ) -> Bool {
+        upgradePending && withholdArmedAtLaunch && !hasValidatedCurrentNight
+    }
+
+    /// Associates a completed canonical full-history reconciliation with the
+    /// exact sleep mutation revisions and retained-history revision/bounds from
+    /// which it was computed. Any subsequent sleep mutation or newly committed
+    /// history invalidates settlement eligibility immediately.
+    struct CanonicalReconciliationStamp: Equatable, Sendable {
+        let sleepPublicationGeneration: Int
+        let sleepCorrectionRevision: Int
+        let manualWakeRevision: Int
+        let retainedHistoryRevision: Int
+        let analyzedFirstUnix: Int?
+        let analyzedLastUnix: Int?
+    }
+
+    static func isCanonicalReconciliationCurrent(
+        stamp: CanonicalReconciliationStamp?,
+        currentSleepGeneration: Int,
+        currentCorrectionRevision: Int,
+        currentWakeRevision: Int,
+        currentHistoryRevision: Int,
+        retainedFirstUnix: Int?,
+        retainedLastUnix: Int?
+    ) -> Bool {
+        guard let stamp else { return false }
+        return stamp.sleepPublicationGeneration == currentSleepGeneration
+            && stamp.sleepCorrectionRevision == currentCorrectionRevision
+            && stamp.manualWakeRevision == currentWakeRevision
+            && stamp.retainedHistoryRevision == currentHistoryRevision
+            && stamp.analyzedFirstUnix == retainedFirstUnix
+            && stamp.analyzedLastUnix == retainedLastUnix
     }
 
     /// A bounded morning publication is transient and never rewrites canonical

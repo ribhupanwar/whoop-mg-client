@@ -975,8 +975,105 @@ extension SleepUpgradeReconciliationTests {
         )
     }
 
-    func testManualEndSleepPreservesImmediateVisibilityWhileKeepingUpgradePendingUntilCanonicalPersistence() {
-        // 1. Normal ongoing sleep launch reason never masks provisional display or End Sleep behind upgrade banner.
+    func testFullHistoryCompletionInvalidatedBySubsequentSleepMutationOrAsyncHistoryArrival() {
+        let start = nightStart
+        let end = start + 6 * 3600
+        let rows = makeRows(from: start, to: end)
+        let session = SleepSession.make(samples: rows, period: SleepPeriod(
+            startUnix: start, endUnix: end - 1, quietFraction: 1,
+            meanHR: 54, wakeEvents: 0))
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [session]
+        summary.confirmedOnsetSessionID = session.lifecycleID
+        summary.confirmedWakeSessionID = session.lifecycleID
+        let matchingDay = makeMatchingDay(for: session)
+
+        // 1. Canonical full-history reconciliation completes at exact tuple:
+        //    sleepGen=2, correctionRev=1, wakeRev=1, historyRev=4, bounds=[start, end-1].
+        let stamp = SleepUpgradeReconciliation.CanonicalReconciliationStamp(
+            sleepPublicationGeneration: 2,
+            sleepCorrectionRevision: 1,
+            manualWakeRevision: 1,
+            retainedHistoryRevision: 4,
+            analyzedFirstUnix: rows.first?.unix,
+            analyzedLastUnix: rows.last?.unix
+        )
+        XCTAssertTrue(
+            SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
+                stamp: stamp,
+                currentSleepGeneration: 2,
+                currentCorrectionRevision: 1,
+                currentWakeRevision: 1,
+                currentHistoryRevision: 4,
+                retainedFirstUnix: rows.first?.unix,
+                retainedLastUnix: rows.last?.unix
+            )
+        )
+
+        // 2. Any subsequent sleep mutation (morning score/summary generation bump, sleep edit/reset,
+        //    or End Sleep manual wake bump) invalidates the completed canonical reconciliation
+        //    immediately — preventing a sticky boolean from settling stale historical state.
+        XCTAssertFalse(
+            SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
+                stamp: stamp,
+                currentSleepGeneration: 3,
+                currentCorrectionRevision: 1,
+                currentWakeRevision: 1,
+                currentHistoryRevision: 4,
+                retainedFirstUnix: rows.first?.unix,
+                retainedLastUnix: rows.last?.unix
+            )
+        )
+        XCTAssertFalse(
+            SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
+                stamp: stamp,
+                currentSleepGeneration: 2,
+                currentCorrectionRevision: 2,
+                currentWakeRevision: 1,
+                currentHistoryRevision: 4,
+                retainedFirstUnix: rows.first?.unix,
+                retainedLastUnix: rows.last?.unix
+            )
+        )
+        XCTAssertFalse(
+            SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
+                stamp: stamp,
+                currentSleepGeneration: 2,
+                currentCorrectionRevision: 1,
+                currentWakeRevision: 2,
+                currentHistoryRevision: 4,
+                retainedFirstUnix: rows.first?.unix,
+                retainedLastUnix: rows.last?.unix
+            )
+        )
+
+        // 3. New history arriving during asynchronous persistence (advancing retainedHistoryRevision
+        //    or retainedLastUnix before the async writer callback runs) invalidates settlement.
+        let newHistoryCurrent = SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
+            stamp: stamp,
+            currentSleepGeneration: 2,
+            currentCorrectionRevision: 1,
+            currentWakeRevision: 1,
+            currentHistoryRevision: 5,
+            retainedFirstUnix: rows.first?.unix,
+            retainedLastUnix: (rows.last?.unix ?? 0) + 60
+        )
+        XCTAssertFalse(newHistoryCurrent)
+        let rejectedCallbackSettlement = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: summary,
+            days: [matchingDay],
+            samples: rows,
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false,
+            canonicalPublicationCurrent: newHistoryCurrent
+        )
+        XCTAssertFalse(rejectedCallbackSettlement.persistReconciledStamp)
+        XCTAssertFalse(rejectedCallbackSettlement.clearUpgradePending)
+    }
+
+    func testImmediateSleepAndRecoveryPublicationSeparatedFromHistoricalReconciliationAndDurableSettlement() throws {
+        // 1. Normal ongoing sleep launch reason never masks provisional display or End Sleep.
         XCTAssertFalse(
             SleepUpgradeReconciliation.shouldWithholdScoresDuringReconciliation(
                 reason: "incomplete_or_pending_latest_sleep"
@@ -987,88 +1084,323 @@ extension SleepUpgradeReconciliationTests {
                 reason: "build_revision_changed"
             )
         )
-        XCTAssertTrue(
-            SleepUpgradeReconciliation.shouldWithholdScoresDuringReconciliation(
-                reason: "mismatched_saved_sleep_day"
+
+        // Build 7 prior baseline days plus an unreconciled pre-upgrade historical session (5 days ago)
+        // so historical reconciliation is genuinely incomplete while End Sleep finishes today's night.
+        var priorBaselineDays: [DayMetrics] = []
+        for offset in 1...7 {
+            let dayStart = nightStart - offset * 24 * 3600
+            let dayEnd = dayStart + 7 * 3600
+            let cal = Calendar.current
+            let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(dayEnd - 1)), calendar: cal)
+            priorBaselineDays.append(
+                DayMetrics(
+                    dateKey: key,
+                    state: "sleep",
+                    restingHR: 55 + Double(offset % 2),
+                    lnRMSSD: 4.0 + Double(offset % 3) * 0.05,
+                    hrvWindowSeconds: 300,
+                    sleepHours: 7.0,
+                    sleepStartUnix: dayStart,
+                    sleepEndUnix: dayEnd - 1,
+                    strain: nil,
+                    steps: nil,
+                    sleepDurationReliable: true,
+                    sleepPerformancePct: 85
+                )
             )
+        }
+        priorBaselineDays.sort { $0.dateKey < $1.dateKey }
+
+        let oldStart = nightStart - 5 * 24 * 3600
+        let oldEnd = oldStart + 6 * 3600
+        let oldRows = makeRows(from: oldStart, to: oldEnd)
+        let oldStaged = SleepSession.make(samples: oldRows, period: SleepPeriod(
+            startUnix: oldStart, endUnix: oldEnd - 1, quietFraction: 1,
+            meanHR: 56, wakeEvents: 0))
+        let unreconciledHistoricalSession = SleepSession(
+            version: SleepSession.algorithmVersion - 1,
+            sourceStartUnix: oldStaged.sourceStartUnix,
+            startUnix: oldStaged.startUnix,
+            endUnix: oldStaged.endUnix,
+            staging: oldStaged.staging,
+            heartRate: oldStaged.heartRate,
+            movementBouts: oldStaged.movementBouts,
+            isEdited: false,
+            sourceEndUnix: oldStaged.endUnix
         )
 
-        // 2. During an active build upgrade, an explicit manual_end morning publish of a current-version
-        //    complete session reveals scores immediately, while automatic foreground morning passes do not,
-        //    and remaining stale-version sessions block premature reveal & stamp persistence.
-        let start = nightStart
-        let end = start + 6 * 3600
-        let rows = makeRows(from: start, to: end)
-        let currentSession = SleepSession.make(samples: rows, period: SleepPeriod(
-            startUnix: start, endUnix: end - 1, quietFraction: 1,
-            meanHR: 54, wakeEvents: 0))
+        let todayStart = nightStart
+        let todayEnd = todayStart + 7 * 3600
+        let todayRows = makeRows(from: todayStart, to: todayEnd)
+        let todaySession = SleepSession.make(samples: todayRows, period: SleepPeriod(
+            startUnix: todayStart, endUnix: todayEnd - 1, quietFraction: 1,
+            meanHR: 53, wakeEvents: 0))
+
+        // 2. Immediately on upgrade launch (before current-runtime validation):
+        //    Even with cached summary/score, currentRuntimeValidatedGeneration is nil -> current night withheld.
         var summary = CaptureSummary.empty
-        summary.sleepSessions = [currentSession]
-        summary.confirmedOnsetSessionID = currentSession.lifecycleID
-        summary.confirmedWakeSessionID = currentSession.lifecycleID
+        summary.sleepSessions = [unreconciledHistoricalSession, todaySession]
+        summary.confirmedOnsetSessionID = todaySession.lifecycleID
+        summary.confirmedWakeSessionID = todaySession.lifecycleID
+        var immediateDay = makeMatchingDay(for: todaySession)
+        immediateDay.sleepPerformancePct = 88
 
-        XCTAssertFalse(
-            SleepUpgradeReconciliation.canRevealScoresAfterManualEndMorningPublish(
-                reason: "foreground",
-                summary: summary,
-                publishedSession: currentSession,
-                hasScore: true
-            )
-        )
-        XCTAssertTrue(
-            SleepUpgradeReconciliation.canRevealScoresAfterManualEndMorningPublish(
-                reason: "manual_end",
-                summary: summary,
-                publishedSession: currentSession,
-                hasScore: true
-            )
-        )
-
-        // Settlement still stays blocked until canonical DayMetrics row is written and canonical generation catches up.
-        let settlementBeforeCanonical = SleepUpgradeReconciliation.evaluateSettlement(
+        let validAtLaunch = SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
             summary: summary,
-            days: [],
-            samples: rows,
+            days: priorBaselineDays,
+            immediateRecoveryDay: immediateDay,
+            sleepAnalysis: nil,
+            estimatedSleepPerformance: 88,
+            currentRuntimeValidatedGeneration: nil,
+            currentSleepGeneration: 0
+        )
+        XCTAssertFalse(validAtLaunch)
+        XCTAssertTrue(
+            SleepUpgradeReconciliation.shouldWithholdCurrentNightScores(
+                upgradePending: true,
+                withholdArmedAtLaunch: true,
+                hasValidatedCurrentNight: validAtLaunch
+            )
+        )
+
+        // 3. End Sleep (or bounded morning pass) validates today's v18 session + immediateRecoveryDay at generation 1,
+        //    EVEN WHILE `summary.sleepSessions` still contains `unreconciledHistoricalSession` (v17)
+        //    and `days` is still missing today's canonical wake-day row!
+        let validAfterMorningPublish = SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
+            summary: summary,
+            days: priorBaselineDays,
+            immediateRecoveryDay: immediateDay,
+            sleepAnalysis: nil,
+            estimatedSleepPerformance: 88,
+            currentRuntimeValidatedGeneration: 1,
+            currentSleepGeneration: 1
+        )
+        XCTAssertTrue(validAfterMorningPublish)
+        XCTAssertFalse(
+            SleepUpgradeReconciliation.shouldWithholdCurrentNightScores(
+                upgradePending: true,
+                withholdArmedAtLaunch: true,
+                hasValidatedCurrentNight: validAfterMorningPublish
+            ),
+            "Valid current-generation Sleep and Recovery must be visible immediately while historical reconciliation continues"
+        )
+
+        // Verify actual Recovery scoring produces a finite valid 0...100 score from immediateRecoveryDay + prior baseline,
+        // and rejects any overlapping pre-upgrade bounds alias of today's physical night from contaminating priorDays.
+        let staleOverlappingAlias = DayMetrics(
+            dateKey: JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(todayStart))),
+            state: "sleep",
+            restingHR: 95,
+            lnRMSSD: 1.5,
+            hrvWindowSeconds: 300,
+            sleepHours: 8,
+            sleepStartUnix: todayStart - 1800,
+            sleepEndUnix: todayEnd - 1,
+            strain: nil,
+            steps: nil,
+            sleepDurationReliable: true
+        )
+        let cleanAssessment = DailyAnalysis.recoveryAssessment(
+            for: todaySession,
+            in: priorBaselineDays,
+            immediateDay: immediateDay,
+            sleepNeedHours: 8
+        )
+        let aliasedAssessment = DailyAnalysis.recoveryAssessment(
+            for: todaySession,
+            in: priorBaselineDays + [staleOverlappingAlias],
+            immediateDay: immediateDay,
+            sleepNeedHours: 8
+        )
+        let recoveryScore = try XCTUnwrap(cleanAssessment.result.score)
+        XCTAssertTrue(recoveryScore.isFinite && (0...100).contains(recoveryScore))
+        XCTAssertEqual(aliasedAssessment.result.score, cleanAssessment.result.score,
+                       "Overlapping pre-upgrade alias of current physical night must never enter prior baseline")
+
+        // 4. Meanwhile, durable upgrade settlement MUST remain blocked (both missing today's row in canonical `days`
+        //    and covered pre-upgrade `unreconciledHistoricalSession` in `summary`).
+        let stillUnsettled = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: summary,
+            days: priorBaselineDays,
+            samples: oldRows + todayRows,
             hasUnsavedArchiveRecords: false,
             hasIncompleteHistory: false,
             hasPendingLocalWork: false,
             canonicalPublicationCurrent: false
         )
-        XCTAssertFalse(settlementBeforeCanonical.persistReconciledStamp)
-        XCTAssertFalse(settlementBeforeCanonical.clearUpgradePending)
+        XCTAssertFalse(stillUnsettled.persistReconciledStamp)
+        XCTAssertFalse(stillUnsettled.clearUpgradePending)
 
-        // A covered pre-upgrade session version also blocks stamp persistence until restaged.
-        let staleVersionSession = SleepSession(
-            version: SleepSession.algorithmVersion - 1,
-            sourceStartUnix: currentSession.sourceStartUnix,
-            startUnix: currentSession.startUnix,
-            endUnix: currentSession.endUnix,
-            staging: currentSession.staging,
-            heartRate: currentSession.heartRate,
-            movementBouts: currentSession.movementBouts,
-            isEdited: false,
-            sourceEndUnix: currentSession.endUnix
-        )
-        var staleSummary = CaptureSummary.empty
-        staleSummary.sleepSessions = [staleVersionSession]
-        staleSummary.confirmedOnsetSessionID = staleVersionSession.lifecycleID
-        staleSummary.confirmedWakeSessionID = staleVersionSession.lifecycleID
+        // 5. Stale mismatched or pre-upgrade current-night session must NEVER pass validation.
+        var mismatchedImmediate = immediateDay
+        mismatchedImmediate.sleepStartUnix = todayStart - 1800
         XCTAssertFalse(
-            SleepUpgradeReconciliation.canRevealScoresAfterManualEndMorningPublish(
-                reason: "manual_end",
-                summary: staleSummary,
-                publishedSession: staleVersionSession,
-                hasScore: true
+            SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
+                summary: summary,
+                days: priorBaselineDays,
+                immediateRecoveryDay: mismatchedImmediate,
+                sleepAnalysis: nil,
+                estimatedSleepPerformance: 88,
+                currentRuntimeValidatedGeneration: 1,
+                currentSleepGeneration: 1
+            ),
+            "Mismatched DayMetrics bounds must never expose current-night scores"
+        )
+
+        var staleCurrentSummary = CaptureSummary.empty
+        staleCurrentSummary.sleepSessions = [unreconciledHistoricalSession]
+        staleCurrentSummary.confirmedOnsetSessionID = unreconciledHistoricalSession.lifecycleID
+        staleCurrentSummary.confirmedWakeSessionID = unreconciledHistoricalSession.lifecycleID
+        XCTAssertFalse(
+            SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
+                summary: staleCurrentSummary,
+                days: [makeMatchingDay(for: unreconciledHistoricalSession)],
+                immediateRecoveryDay: nil,
+                sleepAnalysis: nil,
+                estimatedSleepPerformance: 88,
+                currentRuntimeValidatedGeneration: 1,
+                currentSleepGeneration: 1
+            ),
+            "Pre-upgrade algorithm version session must never expose unvalidated scores"
+        )
+
+        // 6. If a subsequent sleep mutation advances currentSleepGeneration to 2 before re-validation,
+        //    current-night withholding re-arms so invalidated scores are not left exposed.
+        let afterInvalidatingEdit = SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
+            summary: summary,
+            days: priorBaselineDays,
+            immediateRecoveryDay: nil,
+            sleepAnalysis: nil,
+            estimatedSleepPerformance: nil,
+            currentRuntimeValidatedGeneration: 1,
+            currentSleepGeneration: 2
+        )
+        XCTAssertFalse(afterInvalidatingEdit)
+        XCTAssertTrue(
+            SleepUpgradeReconciliation.shouldWithholdCurrentNightScores(
+                upgradePending: true,
+                withholdArmedAtLaunch: true,
+                hasValidatedCurrentNight: afterInvalidatingEdit
+            )
+        )
+    }
+
+    func testStaleCanonicalCalculationAfterNewerMorningAndRepeatedEndSleepAndCleanInstallLifecycle() {
+        let start = nightStart
+        let end = start + 6 * 3600
+        let rows = makeRows(from: start, to: end)
+        let session = SleepSession.make(samples: rows, period: SleepPeriod(
+            startUnix: start, endUnix: end - 1, quietFraction: 1,
+            meanHR: 54, wakeEvents: 0))
+
+        // 1. Stale canonical calculation completing after a newer morning calculation (same tail or newer tail)
+        //    is rejected by SleepPublicationGuard.fullResultDecision and boundedly capped without infinite retries.
+        XCTAssertEqual(
+            SleepPublicationGuard.fullResultDecision(
+                sleepGenerationChanged: true,
+                tailStale: false,
+                retainedAdvanced: false,
+                retryAttempts: 0
+            ),
+            .retryFromFreshSnapshot
+        )
+        XCTAssertEqual(
+            SleepPublicationGuard.fullResultDecision(
+                sleepGenerationChanged: true,
+                tailStale: true,
+                retainedAdvanced: false,
+                retryAttempts: 0
+            ),
+            .deferToNextTrigger
+        )
+        XCTAssertEqual(
+            SleepPublicationGuard.fullResultDecision(
+                sleepGenerationChanged: true,
+                tailStale: false,
+                retainedAdvanced: true,
+                retryAttempts: SleepPublicationGuard.maxFullRecalcRetries
+            ),
+            .deferToNextTrigger,
+            "Full-history retries must terminate strictly at maxFullRecalcRetries without infinite loops"
+        )
+
+        // 2. Repeated End Sleep confirmation preserves original wake boundary and suppresses duplicate BLE pulls.
+        let tapUnix = end + 120
+        XCTAssertTrue(session.matchesManualWake(sessionID: session.lifecycleID, confirmedAtUnix: tapUnix))
+        let now = Date(timeIntervalSince1970: Double(end + 300))
+        XCTAssertTrue(
+            HistorySyncPolicy.shouldRefreshForManualSleepEnd(
+                now: now,
+                latestRetainedUnix: end,
+                lastAttempt: nil,
+                alreadyAcknowledged: false
             )
         )
         XCTAssertFalse(
-            SleepUpgradeReconciliation.shouldPersistReconciledStamp(
-                summary: staleSummary,
-                days: [makeMatchingDay(for: staleVersionSession)],
-                samples: rows,
-                hasUnsavedArchiveRecords: false,
-                hasIncompleteHistory: false
-            )
+            HistorySyncPolicy.shouldRefreshForManualSleepEnd(
+                now: now,
+                latestRetainedUnix: end,
+                lastAttempt: nil,
+                alreadyAcknowledged: true
+            ),
+            "Repeated End Sleep taps must not trigger duplicate BLE history pulls"
+        )
+
+        // 3. Clean installation returns .upToDate without reconciliation loop; once stamped at install,
+        //    recording Night 1 with coherent DayMetrics and relaunching stays .upToDate.
+        let currentStamp = SleepUpgradeReconciliation.BuildStamp.current(infoRevisionOverride: "cleaninstall01")
+        XCTAssertEqual(
+            SleepUpgradeReconciliation.evaluateLaunch(
+                previousStamp: nil,
+                currentStamp: currentStamp,
+                savedSummary: nil,
+                savedDays: [],
+                savedSleepAnalysis: nil,
+                savedEstimatedPerformance: nil
+            ),
+            .upToDate
+        )
+        let emptySettled = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: nil,
+            days: [],
+            samples: [],
+            hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false,
+            hasPendingLocalWork: false,
+            canonicalPublicationCurrent: true
+        )
+        XCTAssertTrue(emptySettled.persistReconciledStamp)
+
+        var night1Summary = CaptureSummary.empty
+        night1Summary.sleepSessions = [session]
+        night1Summary.confirmedOnsetSessionID = session.lifecycleID
+        night1Summary.confirmedWakeSessionID = session.lifecycleID
+
+        // Force-close mid-reconciliation (before DayMetrics row is written): relaunch resumes reconciliation.
+        XCTAssertEqual(
+            SleepUpgradeReconciliation.evaluateLaunch(
+                previousStamp: currentStamp,
+                currentStamp: currentStamp,
+                savedSummary: night1Summary,
+                savedDays: [],
+                savedSleepAnalysis: nil,
+                savedEstimatedPerformance: 82
+            ),
+            .reconcileNeeded(reason: "mismatched_saved_sleep_day")
+        )
+
+        // After canonical DayMetrics persists, relaunch is .upToDate with zero unnecessary recalculation.
+        XCTAssertEqual(
+            SleepUpgradeReconciliation.evaluateLaunch(
+                previousStamp: currentStamp,
+                currentStamp: currentStamp,
+                savedSummary: night1Summary,
+                savedDays: [makeMatchingDay(for: session)],
+                savedSleepAnalysis: nil,
+                savedEstimatedPerformance: 82
+            ),
+            .upToDate
         )
     }
 }

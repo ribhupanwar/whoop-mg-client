@@ -357,13 +357,22 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastSleepAnalysis: SleepAnalysis?
     @Published private(set) var estimatedSleepPerformance: Double?
     @Published private(set) var immediateRecoveryDay: DayMetrics?
+    /// True only while current-night Sleep/Recovery is still awaiting a validated
+    /// current-generation publication during an upgrade reconciliation.
     @Published private(set) var isReconcilingSleepUpgrade = false
+    /// True while background historical DayMetrics reconciliation and durable
+    /// build-stamp settlement remain pending after an upgrade or mismatch launch.
+    @Published private(set) var isHistoricalUpgradeReconciling = false
     private var upgradeReconciliationPending = false
+    private var upgradeWithholdsStaleScores = false
     private var upgradeSettlementToken = 0
     private var canonicalSleepGeneration = 0
-    /// `sleepPublicationGeneration` observed at the latest canonical full-history
-    /// publication. Upgrade settlement requires it to still be current.
-    private var canonicalPublicationGeneration: Int?
+    private var retainedHistoryRevision = 0
+    private var validatedCurrentNightGeneration: Int?
+    /// Exact sleep and retained-history revisions observed at the latest
+    /// canonical full-history publication. Durable settlement requires all of
+    /// them to remain current through persistence completion.
+    private var lastCanonicalReconciliation: SleepUpgradeReconciliation.CanonicalReconciliationStamp?
     private var immediateSleepRequest = 0
     private var manualWakeRevision = 0
     private var morningPassRunning = false
@@ -921,6 +930,9 @@ final class BandLink: NSObject, ObservableObject {
                 switch result {
                 case .success(let progress):
                     self.hasUnsavedArchiveRecords = false
+                    if progress.newestInserted != nil || progress.changed > 0 || !incoming.isEmpty {
+                        self.retainedHistoryRevision &+= 1
+                    }
                     self.ingestDurableStepSamples(incoming)
                     if historyGeneration == self.historySyncGeneration { self.noteInsertedHistory(progress) }
                     completion()
@@ -958,8 +970,18 @@ final class BandLink: NSObject, ObservableObject {
             switch result {
             case .success(let merged):
                 self.hasUnsavedArchiveRecords = false
+                let previousCount = self.retainedHistoricalSamples.count
+                let previousFirst = self.retainedHistoricalSamples.first?.unix
+                let previousLast = self.retainedHistoricalSamples.last?.unix
                 self.retainedHistoricalSamples = merged.samples
                 self.lastHistoryRecordCount = merged.samples.count
+                if merged.progress.newestInserted != nil
+                    || merged.progress.changed > 0
+                    || merged.samples.count != previousCount
+                    || merged.samples.first?.unix != previousFirst
+                    || merged.samples.last?.unix != previousLast {
+                    self.retainedHistoryRevision &+= 1
+                }
                 // On startup, hydrate from durable history even if no new
                 // packets arrived. Subsequent checkpoints ingest only new
                 // packets; replays are idempotent inside DailyStepLedger.
@@ -1071,6 +1093,10 @@ final class BandLink: NSObject, ObservableObject {
         ) {
             upgradeReconciliationPending = true
             let withholdScores = SleepUpgradeReconciliation.shouldWithholdScoresDuringReconciliation(reason: reason)
+            upgradeWithholdsStaleScores = withholdScores
+            validatedCurrentNightGeneration = nil
+            lastCanonicalReconciliation = nil
+            isHistoricalUpgradeReconciling = withholdScores
             isReconcilingSleepUpgrade = withholdScores
             if withholdScores {
                 lastSleepAnalysis = nil
@@ -1084,6 +1110,12 @@ final class BandLink: NSObject, ObservableObject {
                 "sleepUpgradeReconciliationQueued reason=\(reason) revision=\(currentStamp.buildRevision) " +
                 "hadSnapshot=\(savedSnapshot != nil)"
             )
+        } else if previousStamp == nil, summary == nil, days.isEmpty {
+            // Stamp a genuinely clean installation immediately so recording the
+            // first night and restarting never triggers legacy_install_without_stamp.
+            if let encoded = try? JSONEncoder().encode(currentStamp) {
+                UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
+            }
         }
         if let data = UserDefaults.standard.data(forKey: Keys.liveRRArchive),
            let saved = try? JSONDecoder().decode([LiveSample].self, from: data) {
@@ -1239,7 +1271,17 @@ final class BandLink: NSObject, ObservableObject {
     /// Called only by the active UI lifecycle, not BLE background restoration.
     func historyForegroundDidBecomeActive() {
         historyForegroundActive = true
-        scheduleMorningMetrics(reason: "foreground", force: true)
+        let cached = latestSleepSession
+        let today = JournalStore.dayKey(for: Date())
+        let cachedToday = cached.map {
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)),
+                                calendar: SleepReliabilityV5.wakeDayCalendar(for: $0)) == today
+        } == true
+        let needsMorningPublish = upgradeReconciliationPending || !cachedToday ||
+            (summary?.latestSleepPublicationPending != false) ||
+            (lastSleepAnalysis == nil && estimatedSleepPerformance == nil) ||
+            recoveryNight == nil
+        scheduleMorningMetrics(reason: "foreground", force: needsMorningPublish)
         if historyPersistenceStalled { historyRecoveryPending = true }
         if drainStartedAt == nil {
             if historyRecoveryPending { recoverSavedCaptures() }
@@ -1335,14 +1377,22 @@ final class BandLink: NSObject, ObservableObject {
         guard !retainedHistoricalSamples.isEmpty else {
             isAnalyzingHistory = false
             metricsRefreshPending = false
-            canonicalPublicationGeneration = sleepPublicationGeneration
+            lastCanonicalReconciliation = SleepUpgradeReconciliation.CanonicalReconciliationStamp(
+                sleepPublicationGeneration: sleepPublicationGeneration,
+                sleepCorrectionRevision: sleepCorrectionRevision,
+                manualWakeRevision: manualWakeRevision,
+                retainedHistoryRevision: retainedHistoryRevision,
+                analyzedFirstUnix: nil,
+                analyzedLastUnix: nil
+            )
             attemptUpgradeSettlementIfReady(samples: [])
             if upgradeReconciliationPending,
                !hasUnsavedArchiveRecords,
                !hasIncompleteHistory,
                !upgradeSettlementLocalWorkPending {
                 upgradeReconciliationPending = false
-                isReconcilingSleepUpgrade = false
+                upgradeWithholdsStaleScores = false
+                refreshUpgradePresentationFlags()
             }
             return
         }
@@ -1355,6 +1405,7 @@ final class BandLink: NSObject, ObservableObject {
         let sleepGenerationAtStart = sleepPublicationGeneration
         let correctionRevision = sleepCorrectionRevision
         let wakeRevision = manualWakeRevision
+        let historyRevisionAtStart = retainedHistoryRevision
         let syncGeneration = historySyncGeneration
         let upgradeReconcile = upgradeReconciliationPending
         metricsRefreshPending = false
@@ -1641,8 +1692,9 @@ final class BandLink: NSObject, ObservableObject {
                     shownTail: shownTail,
                     morningTail: morningTail
                 )
+                let historyRevisionChanged = self.retainedHistoryRevision != historyRevisionAtStart
                 let decision = SleepPublicationGuard.fullResultDecision(
-                    sleepGenerationChanged: self.sleepPublicationGeneration != sleepGenerationAtStart,
+                    sleepGenerationChanged: (self.sleepPublicationGeneration != sleepGenerationAtStart) || historyRevisionChanged,
                     tailStale: tailStale,
                     retainedAdvanced: retainedAdvanced,
                     retryAttempts: self.fullRecalcRetryAttempts
@@ -1696,8 +1748,10 @@ final class BandLink: NSObject, ObservableObject {
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
                            editedDays: editedDays, upgradeReconcile: upgradeReconcile)
                 self.summary = finalFresh
+                if !finalFresh.latestSleepPublicationPending {
+                    self.lastMorningEvaluatedTailUnix = max(self.lastMorningEvaluatedTailUnix ?? Int.min, resultTail)
+                }
                 self.canonicalSleepGeneration += 1
-                self.canonicalPublicationGeneration = self.sleepPublicationGeneration
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
                 self.immediateSleepRequest += 1
@@ -1706,6 +1760,15 @@ final class BandLink: NSObject, ObservableObject {
                 self.estimatedSleepPerformance = estimatedPerformance
                 self.isAnalyzingHistory = false
                 self.historyProgress = nil
+                self.recordValidatedCurrentNightIfEligible()
+                self.lastCanonicalReconciliation = SleepUpgradeReconciliation.CanonicalReconciliationStamp(
+                    sleepPublicationGeneration: self.sleepPublicationGeneration,
+                    sleepCorrectionRevision: self.sleepCorrectionRevision,
+                    manualWakeRevision: self.manualWakeRevision,
+                    retainedHistoryRevision: historyRevisionAtStart,
+                    analyzedFirstUnix: samples.first?.unix,
+                    analyzedLastUnix: samples.last?.unix
+                )
                 self.persistSnapshotAndAttemptUpgradeSettlement(samples: samples)
                 if let checkpointError {
                     self.historySyncError = "Results updated, but analysis checkpoints could not be saved: \(checkpointError)"
@@ -1864,6 +1927,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.summary = saved
                 self.lastSleepAnalysis = nil
                 self.estimatedSleepPerformance = nil
+                self.refreshUpgradePresentationFlags()
                 self.persistMetricsSnapshot()
                 self.recalculateRetainedMetrics()
             case .success:
@@ -1881,6 +1945,7 @@ final class BandLink: NSObject, ObservableObject {
         immediateRecoveryDay = nil
         analysisCancellation?.cancel()
         applySavedSleepBounds()
+        refreshUpgradePresentationFlags()
         guard let session = latestSleepSession else { recalculateRetainedMetrics(); return }
         let revision = sleepCorrectionRevision
         // Load the edited night's own durable samples, including edits
@@ -1899,8 +1964,16 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func mergeSleepReplayRows(_ rows: [V18Sample]) {
+        let previousCount = retainedHistoricalSamples.count
+        let previousFirst = retainedHistoricalSamples.first?.unix
+        let previousLast = retainedHistoricalSamples.last?.unix
         retainedHistoricalSamples = HistoricalCaptureRecovery.merged(retainedHistoricalSamples + rows)
             .values.sorted { $0.unix < $1.unix }
+        if retainedHistoricalSamples.count != previousCount
+            || retainedHistoricalSamples.first?.unix != previousFirst
+            || retainedHistoricalSamples.last?.unix != previousLast {
+            retainedHistoryRevision &+= 1
+        }
     }
 
     private func applySavedSleepBounds() {
@@ -1944,7 +2017,13 @@ final class BandLink: NSObject, ObservableObject {
         // Repeated acknowledgements cannot extend the original tap boundary.
         let alreadyAcknowledged = session.matchesManualWake(sessionID: previousID, confirmedAtUnix: previousTap)
         if alreadyAcknowledged, !fresh.latestSleepWakePending {
-            scheduleMorningMetrics(reason: "manual_retry", force: lastSleepAnalysis == nil && estimatedSleepPerformance == nil)
+            let needsPublication = (lastSleepAnalysis == nil && estimatedSleepPerformance == nil)
+                || recoveryNight == nil
+                || isReconcilingSleepUpgrade
+            scheduleMorningMetrics(reason: "manual_retry", force: needsPublication)
+            if needsPublication && !retainedHistoricalSamples.isEmpty {
+                recalculateRetainedMetrics()
+            }
             return true
         }
         if !alreadyAcknowledged {
@@ -2360,6 +2439,7 @@ final class BandLink: NSObject, ObservableObject {
                             ) {
                                 self.sleepPublicationGeneration += 1
                             }
+                            self.refreshUpgradePresentationFlags()
                             self.cancelMorningRecovery(resetEpisodes: true)
                         }
                         self.lastMorningEvaluatedTailUnix = rowTailUnix
@@ -2500,6 +2580,7 @@ final class BandLink: NSObject, ObservableObject {
                         ) {
                             self.sleepPublicationGeneration += 1
                         }
+                        self.recordValidatedCurrentNightIfEligible()
                         self.cancelMorningRecovery(resetEpisodes: true)
                     }
                     self.lastMorningEvaluatedTailUnix = rowTailUnix
@@ -2517,15 +2598,6 @@ final class BandLink: NSObject, ObservableObject {
                     }
                     if DailyAnalysis.recoveryDay(for: session, in: self.days, calendar: wakeCal) == nil {
                         self.immediateRecoveryDay = completedDay
-                    }
-                    if self.isReconcilingSleepUpgrade,
-                       SleepUpgradeReconciliation.canRevealScoresAfterManualEndMorningPublish(
-                           reason: reason,
-                           summary: self.summary,
-                           publishedSession: session,
-                           hasScore: self.lastSleepAnalysis != nil || self.estimatedSleepPerformance != nil
-                       ) {
-                        self.isReconcilingSleepUpgrade = false
                     }
                     // Persist the bounded summary and its matching score together.
                     // The transient immediateRecoveryDay is intentionally not canonical history.
@@ -4617,6 +4689,7 @@ final class BandLink: NSObject, ObservableObject {
             if summary != previousSummary || latestSleepSession != previousSession {
                 sleepPublicationGeneration += 1
             }
+            refreshUpgradePresentationFlags()
         }
         let encoder = JSONEncoder()
         if let previous = summary {
@@ -4664,10 +4737,52 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private var upgradeCanonicalPublicationCurrent: Bool {
-        SleepUpgradeReconciliation.canonicalPublicationIsCurrent(
-            canonicalPublicationGeneration: canonicalPublicationGeneration,
-            currentPublicationGeneration: sleepPublicationGeneration
+        SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
+            stamp: lastCanonicalReconciliation,
+            currentSleepGeneration: sleepPublicationGeneration,
+            currentCorrectionRevision: sleepCorrectionRevision,
+            currentWakeRevision: manualWakeRevision,
+            currentHistoryRevision: retainedHistoryRevision,
+            retainedFirstUnix: retainedHistoricalSamples.first?.unix,
+            retainedLastUnix: retainedHistoricalSamples.last?.unix
         )
+    }
+
+    private func recordValidatedCurrentNightIfEligible() {
+        if SleepUpgradeReconciliation.isCurrentNightPublicationValid(
+            summary: summary,
+            days: days,
+            immediateRecoveryDay: immediateRecoveryDay,
+            sleepAnalysis: lastSleepAnalysis,
+            estimatedSleepPerformance: estimatedSleepPerformance
+        ) {
+            validatedCurrentNightGeneration = sleepPublicationGeneration
+        }
+        refreshUpgradePresentationFlags()
+    }
+
+    private func refreshUpgradePresentationFlags() {
+        let historicalPending = upgradeReconciliationPending && upgradeWithholdsStaleScores
+        if isHistoricalUpgradeReconciling != historicalPending {
+            isHistoricalUpgradeReconciling = historicalPending
+        }
+        let hasValidatedCurrentNight = SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
+            summary: summary,
+            days: days,
+            immediateRecoveryDay: immediateRecoveryDay,
+            sleepAnalysis: lastSleepAnalysis,
+            estimatedSleepPerformance: estimatedSleepPerformance,
+            currentRuntimeValidatedGeneration: validatedCurrentNightGeneration,
+            currentSleepGeneration: sleepPublicationGeneration
+        )
+        let withholdCurrentNight = SleepUpgradeReconciliation.shouldWithholdCurrentNightScores(
+            upgradePending: upgradeReconciliationPending,
+            withholdArmedAtLaunch: upgradeWithholdsStaleScores,
+            hasValidatedCurrentNight: hasValidatedCurrentNight
+        )
+        if isReconcilingSleepUpgrade != withholdCurrentNight {
+            isReconcilingSleepUpgrade = withholdCurrentNight
+        }
     }
 
     private func attemptUpgradeSettlementIfReady(samples: [V18Sample]) {
@@ -4690,6 +4805,7 @@ final class BandLink: NSObject, ObservableObject {
         let settlementToken = upgradeSettlementToken
         let publishedGeneration = sleepPublicationGeneration
         let canonicalGeneration = canonicalSleepGeneration
+        let expectedCanonicalStamp = lastCanonicalReconciliation
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
         let initialSettlement = SleepUpgradeReconciliation.evaluateSettlement(
             summary: summary,
@@ -4703,12 +4819,13 @@ final class BandLink: NSObject, ObservableObject {
         persistMetricsSnapshot { [weak self] saved in
             guard let self, self.upgradeSettlementToken == settlementToken,
                   self.sleepPublicationGeneration == publishedGeneration,
-                  self.canonicalSleepGeneration == canonicalGeneration else { return }
+                  self.canonicalSleepGeneration == canonicalGeneration,
+                  self.lastCanonicalReconciliation == expectedCanonicalStamp else { return }
             guard saved, initialSettlement.persistReconciledStamp else { return }
             let finalSettlement = SleepUpgradeReconciliation.evaluateSettlement(
                 summary: self.summary,
                 days: self.days,
-                samples: samples,
+                samples: self.retainedHistoricalSamples,
                 hasUnsavedArchiveRecords: self.hasUnsavedArchiveRecords,
                 hasIncompleteHistory: self.hasIncompleteHistory,
                 hasPendingLocalWork: self.upgradeSettlementLocalWorkPending,
@@ -4723,9 +4840,10 @@ final class BandLink: NSObject, ObservableObject {
             )
             if finalSettlement.clearUpgradePending {
                 self.upgradeReconciliationPending = false
+                self.upgradeWithholdsStaleScores = false
             }
             if finalSettlement.clearReconcilingFlag {
-                self.isReconcilingSleepUpgrade = false
+                self.refreshUpgradePresentationFlags()
             }
         }
     }
