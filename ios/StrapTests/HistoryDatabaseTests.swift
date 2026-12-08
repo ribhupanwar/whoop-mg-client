@@ -552,11 +552,17 @@ extension HistoryDatabaseTests {
         XCTAssertNil(try database.revisionEvidenceLatest(source: "other-device", revision: 24))
         XCTAssertNil(try database.revisionEvidenceLatest(source: "test-device", revision: 18))
         var newer = frame; newer[7] = 101
-        var invalid = frame; invalid[1] = 23
+        // Future revisions are now intentionally retained as opaque evidence.
+        // Keep the atomic rollback test on a genuinely invalid header.
+        var invalid = frame; invalid[12] = 0x80
         XCTAssertThrowsError(try database.commitRevisionEvidence(source: "test-device", frames: [newer,invalid]))
         XCTAssertEqual(try database.revisionEvidenceLatest(source: "test-device", revision: 24), 100.5)
         XCTAssertEqual(try database.commitRevisionEvidence(source: "test-device", frames: [newer]), 1)
         XCTAssertEqual(try database.revisionEvidenceLatest(source: "test-device", revision: 24), 101.5)
+        var future = frame; future[1] = 23
+        XCTAssertEqual(try database.commitRevisionEvidence(source: "test-device", frames: [future]), 1)
+        XCTAssertEqual(try database.revisionEvidenceLatest(source: "test-device", revision: 23), 100.5)
+        XCTAssertTrue(try database.samples(from: 0, through: 1000).isEmpty)
         XCTAssertNil(try database.metadata("last_history_chunk"))
     }
 }
