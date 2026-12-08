@@ -3567,6 +3567,7 @@ final class BandLink: NSObject, ObservableObject {
                 "reason": reason,
                 "label": rawIMUCaptureLabel,
                 "missing_stage": pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue,
+                "live_producer_result": pendingPipelineDiagnostics.producerDiagnosis,
             ])
             closeAndIndexSensorCapture(writer)
             rawCaptureWriter = nil
@@ -3574,7 +3575,8 @@ final class BandLink: NSObject, ObservableObject {
         rawIMUCaptureActive = false
         if wasActive {
             let stage = pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue
-            rawIMUCaptureStatus = "Stopped (\(reason)) · stage: \(stage)"
+            let producer = pendingPipelineDiagnostics.producerDiagnosis
+            rawIMUCaptureStatus = "Stopped (\(reason)) · live producer: \(producer) · session coverage: \(stage)"
             publishPipelineDiagnostics(force: true)
         }
         reconcileIMUProducer()
@@ -5091,7 +5093,9 @@ final class BandLink: NSObject, ObservableObject {
             // the previous producer session's response.
             pendingPipelineDiagnostics.recordProducerResponse(cmdResult)
             if rawIMUCaptureActive && pendingPipelineDiagnostics.rawIMUStartAcknowledged {
-                rawIMUCaptureStatus = "Band ACKed both raw producer commands — awaiting actual 0x2B/0x33/0x34 frames..."
+                rawIMUCaptureStatus = pendingPipelineDiagnostics.producerDiagnosis == "live_imu_observed"
+                    ? "Live IMU received."
+                    : "Band ACKed both raw producer commands — awaiting actual realtime IMU (0x2B/0x33) frames..."
             }
             if !cmdResult.isSuccess {
                 commandFailureCount += 1
