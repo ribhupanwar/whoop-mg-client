@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-// Use the same cool cyan accent as the Healthspan orb and Health Monitor.
-private let healthspanMint = Color(hex: 0x54D7E9)
+// Shared palette keeps the existing Healthspan accent legible in both themes.
+private let healthspanMint = Color.appHealthspanAccent
 
 struct HealthspanPoint: Identifiable, Sendable {
     let date: Date
@@ -109,6 +109,9 @@ struct HealthspanView: View {
                 Text(selectedStart.formatted(.dateTime.month(.abbreviated).day()) + " – "
                      + selectedEnd.formatted(.dateTime.month(.abbreviated).day()))
                     .font(StrapTypography.body(17, weight: .bold))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                     .accessibilityIdentifier("healthspan.weekRange")
                 Spacer()
                 Button { weekOffset += 1 } label: {
@@ -136,6 +139,8 @@ struct HealthspanView: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(snapshot.map { String(format: "%.1f", $0.years) } ?? "—")
                     .font(StrapTypography.metric(48, weight: .light))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                 Text("years").font(StrapTypography.body(13)).foregroundStyle(Color.appMuted)
             }
             if let snapshot {
@@ -154,16 +159,18 @@ struct HealthspanView: View {
     }
     private var trendCard: some View {
         Panel {
-            HStack {
-                Text("YOUR AGE TREND").font(StrapTypography.body(11, weight: .bold)).tracking(0.8)
-                Spacer()
-                Picker("Trend period", selection: $window) {
-                    Text("1M").tag(30)
-                    Text("3M").tag(90)
-                    Text("6M").tag(180)
-                }.pickerStyle(.segmented).frame(width: 156)
-                    .accessibilityIdentifier("healthspan.trendPeriod")
-            }.padding(.bottom, 16)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    trendTitle.fixedSize()
+                    Spacer(minLength: 0)
+                    trendPeriodPicker.frame(width: 156)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    trendTitle
+                    trendPeriodPicker
+                }
+            }
+            .padding(.bottom, 16)
             HStack(spacing: 14) {
                 legend("Fitness age", color: healthspanMint)
                 legend("Your age", color: .appMuted)
@@ -181,6 +188,23 @@ struct HealthspanView: View {
             }
         }
     }
+
+    private var trendTitle: some View {
+        Text("YOUR AGE TREND")
+            .font(StrapTypography.body(11, weight: .bold))
+            .tracking(0.8)
+    }
+
+    private var trendPeriodPicker: some View {
+        Picker("Trend period", selection: $window) {
+            Text("1M").tag(30)
+            Text("3M").tag(90)
+            Text("6M").tag(180)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("healthspan.trendPeriod")
+    }
+
     private func legend(_ title: String, color: Color) -> some View {
         HStack(spacing: 6) {
             Capsule().fill(color).frame(width: 12, height: 3)
@@ -213,12 +237,7 @@ struct HealthspanView: View {
                     .foregroundStyle(Color.appMuted)
                     .padding(.vertical, 6)
                 } label: {
-                    HStack {
-                        Text(reading.id)
-                        Spacer()
-                        Text(display(reading.value, unit: reading.unit))
-                            .font(StrapTypography.metric(17, weight: .medium))
-                    }
+                    contributionLabel(reading)
                 }
                 .padding(.vertical, 7)
                 if let value = reading.value, let range = reading.observedReference,
@@ -232,6 +251,24 @@ struct HealthspanView: View {
                         .foregroundStyle(Color.appMuted)
                         .padding(.bottom, 10)
                 }
+            }
+        }
+    }
+
+    private func contributionLabel(_ reading: HealthspanInsights.Reading) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(reading.id).fixedSize()
+                Spacer(minLength: 0)
+                Text(display(reading.value, unit: reading.unit))
+                    .font(StrapTypography.metric(17, weight: .medium))
+                    .fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(reading.id).fixedSize(horizontal: false, vertical: true)
+                Text(display(reading.value, unit: reading.unit))
+                    .font(StrapTypography.metric(17, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -286,13 +323,23 @@ struct HealthspanView: View {
             baselineRow("Days with steps", observed: baselineCoverage.stepDays,
                         required: FitnessAgeModel.minCapturedDays)
             if let estimate = snapshot, let impact = estimate.impact {
-                Text(String(format: "Measured median %.1f bpm · Activity index %.2f",
-                            estimate.restingHeartRate, estimate.physicalActivityIndex))
-                Text("Model reference · 65 bpm and activity index 5")
-                Text(String(format: "RHR %+.1f years · Exercise %+.1f years", impact.restingHeartRate, impact.activity))
-                if abs(impact.boundaryAdjustment) > 0.01 {
-                    Text(String(format: "Model bounds %+.1f years", impact.boundaryAdjustment))
+                DisclosureGroup("Model details") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(String(format: "Measured median %.1f bpm · Activity index %.2f",
+                                    estimate.restingHeartRate, estimate.physicalActivityIndex))
+                        Text("Model reference · 65 bpm and activity index 5")
+                        Text(String(format: "RHR %+.1f years · Exercise %+.1f years", impact.restingHeartRate, impact.activity))
+                        if abs(impact.boundaryAdjustment) > 0.01 {
+                            Text(String(format: "Model bounds %+.1f years", impact.boundaryAdjustment))
+                        }
+                    }
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .padding(.vertical, 8)
                 }
+                .font(StrapTypography.body(13, weight: .medium))
+                .tint(Color.appMuted)
+                .padding(.vertical, 8)
             }
             Text("The estimate requires a confirmed age and sex and a workout of at least 10 minutes with recorded heart rate.")
                 .font(StrapTypography.body(13)).foregroundStyle(Color.appMuted)
@@ -305,8 +352,10 @@ struct HealthspanView: View {
     private func baselineRow(_ title: String, observed: Int, required: Int) -> some View {
         ProgressView(value: Double(min(observed, required)), total: Double(required)) {
             Text(title)
+                .fixedSize(horizontal: false, vertical: true)
         } currentValueLabel: {
             Text("\(observed) recorded · \(required) needed")
+                .fixedSize(horizontal: false, vertical: true)
         }
         .font(StrapTypography.body(12))
         .tint(healthspanMint)
@@ -370,16 +419,20 @@ struct HealthspanOrb: View {
                     Text(years.map { String(format: "%.1f", $0) } ?? "—")
                         .font(StrapTypography.metric(47, weight: .bold))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                     Text("FITNESS AGE")
                         .font(StrapTypography.body(12, weight: .bold))
                         .tracking(1.3)
                         .foregroundStyle(.white)
                     Text(ageGapText)
                         .font(StrapTypography.body(14, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x9DE5F0))
+                        .foregroundStyle(Color.appHealthspanText)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 7)
                 }
                 .multilineTextAlignment(.center)
+                .frame(maxWidth: diameter * 0.75)
             }
             .frame(width: diameter, height: diameter)
             .position(x: geometry.size.width / 2, y: geometry.size.height / 2)

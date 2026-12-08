@@ -2,7 +2,9 @@ import SwiftUI
 import UIKit
 
 enum StrapTypography {
-    static let headingTracking: CGFloat = 0.55
+    /// Platform fonts are the permitted fallback in the public design guide.
+    /// No extracted Proxima Nova or DIN Pro font data is bundled.
+    static let headingTracking: CGFloat = 1.0
 
     static func body(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight)

@@ -53,6 +53,9 @@ enum Route: Hashable {
     case healthspan
     case iconGallery
     case metricHistory(DetailMetric)
+    #if DEBUG
+    case activityFixture
+    #endif
 }
 
 private final class AppStoreOwner: ObservableObject {
@@ -197,6 +200,10 @@ struct RootView: View {
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
             if args.contains("--preview-health-monitor") { homePath = [.health] }
+            else if args.contains("--preview-activity") { homePath = [.gpsRun] }
+            else if args.contains("--preview-activity-detail"), store.isPreview, StrapMotion.capturingFixture {
+                homePath = [.activityFixture]
+            }
             else if args.contains("--preview-recovery") { homePath = [.recovery] }
             else if args.contains("--preview-strain") { homePath = [.strain] }
             else if args.contains("--preview-sleep") { homePath = [.sleepAnalysis] }
@@ -222,41 +229,76 @@ struct RootView: View {
     }
 
     private var navigationBar: some View {
-        HStack(spacing: StrapDesign.Layout.compactSpacing) {
-            ForEach(AppTab.allCases, id: \.self) { item in
-                let selected = tab == item
-                Button {
-                    guard !selected else { return }
-                    StrapFeedback.selection()
-                    tab = item
-                } label: {
-                    navigationItem(item.label, icon: selected ? item.selectedIcon : item.icon, selected: selected)
+        HStack(alignment: .bottom, spacing: StrapDesign.Navigation.spacing) {
+            HStack(spacing: 0) {
+                ForEach(AppTab.allCases, id: \.self) { item in
+                    let selected = tab == item
+                    Button {
+                        guard !selected else { return }
+                        StrapFeedback.selection()
+                        tab = item
+                    } label: {
+                        navigationItem(item.label, icon: selected ? item.selectedIcon : item.icon, selected: selected)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.label)
+                    .accessibilityHint("Switch to \(item.label) tab")
+                    .accessibilityIdentifier("tab.\(item.rawValue)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("tab.\(item.rawValue)")
-                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background {
+                if navigationGlass {
+                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+                        .fill(.regularMaterial)
+                } else {
+                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+                        .fill(Color.appNavBarBG.opacity(0.96))
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+                    .strokeBorder(Color.appLine, lineWidth: 0.5)
             }
 
-            Button { showCoach = true } label: {
-                navigationItem("Coach", icon: "bubble.left.and.text.bubble.right", selected: false)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("STRAP AI Coach")
-            .accessibilityIdentifier("nav.aiCoach")
+            coachButton
         }
-        .padding(.horizontal, AppLayout.navInset)
-        .padding(.vertical, StrapDesign.Layout.compactSpacing)
-        .background {
-            if navigationGlass {
-                Rectangle().fill(.regularMaterial).ignoresSafeArea(edges: .bottom)
-            } else {
-                Color.appNavBarBG.ignoresSafeArea(edges: .bottom)
-            }
-        }
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.appLine).frame(height: AppLayout.navBorder)
-        }
+        .padding(.horizontal, AppLayout.screenInset)
+        .padding(.top, 4)
+        .padding(.bottom, 5)
         .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
+    }
+
+    private var coachButton: some View {
+        Button { showCoach = true } label: {
+            ZStack {
+                Circle()
+                    .strokeBorder(Color.appAccent.opacity(0.35), lineWidth: 1)
+                    .frame(width: 36, height: 36)
+                Circle()
+                    .trim(from: 0.05, to: 0.79)
+                    .stroke(Color.appAccent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 36, height: 36)
+                // Original STRAP presentation; no vendor glyph or asset.
+                Image(systemName: "sparkles")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(Color.appFG)
+            }
+            .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
+            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
+                    .strokeBorder(Color.appAccent.opacity(0.25), lineWidth: 0.5)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("STRAP AI Coach")
+        .accessibilityHint("Open coaching chat and model settings")
+        .accessibilityIdentifier("nav.aiCoach")
     }
 
     private func navigationItem(_ title: String, icon: String, selected: Bool) -> some View {
@@ -269,14 +311,8 @@ struct RootView: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
         }
-        .foregroundStyle(selected ? Color.appAccent : Color.appMuted)
+        .foregroundStyle(selected ? Color.appFG : Color.appMuted)
         .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: AppLayout.controlRadius)
-                    .fill(Color.appAccent.opacity(0.13))
-            }
-        }
         .contentShape(Rectangle())
     }
 }
@@ -305,10 +341,28 @@ extension View {
             case .iconGallery: IconGalleryView()
             case .metricHistory(let metric):
                 MetricHistoryView(metric: metric)
+            #if DEBUG
+            case .activityFixture:
+                ActivityCaptureDetail()
+            #endif
             }
         }
     }
 }
+
+#if DEBUG
+private struct ActivityCaptureDetail: View {
+    @EnvironmentObject private var store: AppStore
+    var body: some View {
+        if store.isPreview,
+           let session = VisualCaptureFixtures.savedActivity(captureMode: StrapMotion.capturingFixture) {
+            ActivityDetailView(workout: session)
+        } else {
+            ContentUnavailableView("Visual fixture unavailable", systemImage: "eye.slash")
+        }
+    }
+}
+#endif
 
 private struct DailyInsightsView: View {
     @EnvironmentObject private var store: AppStore

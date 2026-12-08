@@ -90,6 +90,7 @@ struct StressMonitorPresentation {
 struct StressView: View {
     @EnvironmentObject private var store: AppStore
     private var demo: Bool { store.isPreview }
+    @State private var showsMethod = false
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 30)) { context in
@@ -116,8 +117,27 @@ struct StressView: View {
                             Hint("Reference at " + timestamp.formatted(date: .omitted, time: .shortened) + " · differences only for estimates within 60 seconds.")
                         }
                     }
-                    if !demo { v3ResearchPanel(now: context.date) }
+                    if !demo {
+                        Panel {
+                            DisclosureGroup("Stress research") {
+                                v3ResearchPanel(now: context.date)
+                                    .padding(.top, 12)
+                            }
+                            .font(StrapTypography.body(14, weight: .medium))
+                            .tint(Color.appMuted)
+                        }
+                    }
                     if !demo { sleepStressPanel; stressDiagnosticsPanel }
+                }
+            }
+            .sheet(isPresented: $showsMethod) {
+                NavigationStack {
+                    methodInformation(display)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showsMethod = false }
+                            }
+                        }
                 }
             }
         }
@@ -129,6 +149,38 @@ struct StressView: View {
             }
         }
         .navigationTitle("STRESS MONITOR")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showsMethod = true } label: {
+                    Image(systemName: "info.circle")
+                }
+                .accessibilityLabel("About stress estimates")
+            }
+        }
+    }
+
+    private func methodInformation(_ display: StressMonitorPresentation) -> some View {
+        Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionTitle("About this estimate")
+                    if demo {
+                        Text("The design preview shows sample values and a sample trace, not a measured stress result.")
+                    } else {
+                        Text(display.status)
+                        Text(display.usesV2
+                             ? "Hybrid HRV / HR estimate, not WHOOP's algorithm. Recent means qualifying retained evidence, not continuous live measurement."
+                             : "Legacy awake R-R estimate — used when V2 has no eligible current-day evidence.")
+                    }
+                    Text("This is an estimate of physiological stress. Missing intervals remain gaps. A last estimate is historical; a provisional live estimate remains low confidence with motion unverified.")
+                    Text("V2 distributions describe scored minutes, not elapsed duration. Research results are separate from the production stress score.")
+                }
+                .font(StrapTypography.body(14))
+                .foregroundStyle(Color.appMuted)
+            }
+        }
+        .navigationTitle("About stress")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -145,7 +197,7 @@ struct StressView: View {
                   point.index.isFinite, (0...3).contains(point.index) else { return nil }
             return point
         }
-        return Panel {
+        return VStack(alignment: .leading, spacing: 10) {
             SectionTitle("Stress V3 · research only")
             if let live {
                 Text(String(format: "%.1f", live.index) + " · provisional live estimate")
@@ -210,8 +262,6 @@ struct StressView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 10)
             }
-            Hint(display.usesV2 ? "Hybrid HRV / HR estimate, not WHOOP's algorithm. Recent means qualifying retained evidence, not continuous live measurement."
-                 : "Legacy awake R-R estimate — used when V2 has no eligible current-day evidence.")
         }
     }
 
@@ -320,20 +370,26 @@ struct StressView: View {
 
     private var stressDiagnosticsPanel: some View {
         Panel {
-            SectionTitle("Stress data status")
-            let result = store.band.stress
-            let baseline = result.diagnostics?.baselineDays ?? 0
-            Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
-                .font(StrapTypography.body(12))
-            Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
-                .font(StrapTypography.body(12))
-            if let sync = store.band.lastHistorySyncAt {
-                Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
+            DisclosureGroup("Signal diagnostics") {
+                VStack(alignment: .leading, spacing: 8) {
+                    let result = store.band.stress
+                    let baseline = result.diagnostics?.baselineDays ?? 0
+                    Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
+                        .font(StrapTypography.body(12))
+                    Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
+                        .font(StrapTypography.body(12))
+                    if let sync = store.band.lastHistorySyncAt {
+                        Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    Hint(store.band.liveRRQualityDiagnostic)
+                    if let reason = result.reason { Hint(reason) }
+                    Button("Refresh band history") { store.band.retryHistorySync() }
+                        .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
+                }
+                .padding(.top, 12)
             }
-            Hint(store.band.liveRRQualityDiagnostic)
-            if let reason = result.reason { Hint(reason) }
-            Button("Refresh band history") { store.band.retryHistorySync() }
-                .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
+            .font(StrapTypography.body(14, weight: .medium))
+            .tint(Color.appMuted)
         }
     }
 

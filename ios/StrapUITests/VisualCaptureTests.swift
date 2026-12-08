@@ -46,10 +46,29 @@ final class VisualCaptureTests: XCTestCase {
         let anchors = homeAnchors(in: app)
         try capture("home-scores", in: app, anchors: anchors)
 
+        let coach = app.buttons["nav.aiCoach"]
+        XCTAssertGreaterThanOrEqual(coach.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(coach.frame.height, 44)
+        XCTAssertLessThanOrEqual(app.buttons["tab.more"].frame.maxX, coach.frame.minX,
+                                 "Floating tabs must not overlap Coach")
+        let compact = element("home.compact.sleep", in: app)
+        for _ in 0..<3 where !compact.exists { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(compact.waitForExistence(timeout: 5))
+        try capture("home-collapsed", in: app, anchors: ["sleep": compact, "coach": coach])
+        for _ in 0..<5 where compact.exists { app.scrollViews.firstMatch.swipeDown() }
+        XCTAssertTrue(compact.waitForNonExistence(timeout: 5))
+
         try XCTUnwrap(anchors["sleep"]).tap()
         let summary = element("sleep.summary", in: app)
         XCTAssertTrue(summary.waitForExistence(timeout: 10))
         try capture("sleep-analysis", in: app, anchors: ["score": summary])
+
+        let heartRate = element("sleep.heartRate", in: app)
+        reveal(heartRate, in: app)
+        try capture("sleep-hours", in: app, anchors: ["heart-rate": heartRate])
+        let restorative = element("sleep.restorative", in: app)
+        reveal(restorative, in: app)
+        try capture("sleep-distribution", in: app, anchors: ["restorative": restorative])
 
         let timeline = element("sleep.timeline", in: app)
         reveal(timeline, in: app)
@@ -77,6 +96,14 @@ final class VisualCaptureTests: XCTestCase {
             XCTAssertLessThanOrEqual(title.frame.maxX, value.frame.minX,
                                      "The \(row) heading must not overlap its number")
             try capture(name, in: app, anchors: ["score": score, "row-title": title, "row-value": value])
+            let previous = app.buttons["metricDetail.previousDay"]
+            let next = app.buttons["metricDetail.nextDay"]
+            XCTAssertTrue(previous.exists)
+            XCTAssertFalse(next.isEnabled)
+            previous.tap()
+            XCTAssertTrue(next.isEnabled)
+            next.tap()
+            XCTAssertFalse(next.isEnabled)
             goBack(in: app)
         }
     }
@@ -150,6 +177,79 @@ final class VisualCaptureTests: XCTestCase {
             XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
                                      "The \(metric) heading must not overlap its value")
         }
+        let respiration = app.buttons["health.metric.respiration.open"]
+        XCTAssertTrue(respiration.isHittable)
+        respiration.tap()
+        let details = app.staticTexts["health.metric.respiration.detail"]
+        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        try capture("health-metric-detail", in: app, anchors: ["explanation": details])
+        app.buttons["Done"].tap()
+
+        let skin = app.staticTexts["health.metric.temperature.title"]
+        reveal(skin, in: app)
+        XCTAssertTrue(skin.label.contains("SKIN TEMP"))
+        XCTAssertFalse(skin.label.contains("…"))
+        assertHealthHeadingFits(skin, expected: skin.label)
+        let skinValue = app.staticTexts["health.skinTemperature.delta"]
+        XCTAssertLessThanOrEqual(skin.frame.maxY, skinValue.frame.minY)
+        try capture("health-monitor-lower", in: app, anchors: ["skin-title": skin, "skin-value": skinValue])
+    }
+
+    func testRecoveryStatesAndDatedTrendControls() throws {
+        for (name, score) in [("green", 87), ("red", 23)] {
+            let app = launch(arguments: ["--preview-recovery", "--preview-recovery-score=\(score)"])
+            let ring = element("metricDetail.score", in: app)
+            XCTAssertTrue(ring.waitForExistence(timeout: 10))
+            XCTAssertTrue(ring.label.contains(String(score)))
+            try capture("recovery-" + name, in: app, anchors: ["score": ring])
+            app.terminate()
+        }
+        let app = launch(arguments: ["--preview-recovery", "--preview-chart=hrv"])
+        let header = element("metricHistory.header", in: app)
+        let range = app.staticTexts["metricHistory.dateRange"]
+        XCTAssertTrue(header.waitForExistence(timeout: 12))
+        XCTAssertTrue(range.exists)
+        let previous = app.buttons["metricHistory.previousPeriod"]
+        let next = app.buttons["metricHistory.nextPeriod"]
+        XCTAssertLessThanOrEqual(previous.frame.maxX, range.frame.minX)
+        XCTAssertLessThanOrEqual(range.frame.maxX, next.frame.minX)
+        try capture("metric-history", in: app, anchors: ["header": header, "date-range": range])
+        XCTAssertFalse(next.isEnabled)
+        previous.tap()
+        XCTAssertTrue(next.isEnabled)
+        next.tap()
+        XCTAssertFalse(next.isEnabled)
+    }
+
+    func testActivityPrestartAndSavedHistoryRemainReachable() throws {
+        let app = launch(arguments: ["--preview-activity"])
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        try capture("activity-prestart", in: app, anchors: ["start": start,
+                    "picker": app.buttons["running.activityPicker"]])
+        // Do not start a sensor/GPS workout merely to manufacture a live screen.
+        let history = app.buttons["running.history"]
+        XCTAssertTrue(history.isHittable)
+        history.tap()
+        let saved = element("running.savedActivities", in: app)
+        XCTAssertTrue(saved.waitForExistence(timeout: 8))
+        try capture("activity-history-empty", in: app, anchors: ["history": saved])
+    }
+
+    func testSavedActivityDetailsWithIsolatedSyntheticFixture() throws {
+        let app = launch(arguments: ["--preview-activity-detail"])
+        let duration = app.staticTexts["activityDetail.duration"]
+        XCTAssertTrue(duration.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["SAMPLE RUN · UI FIXTURE"].exists)
+        try capture("activity-detail", in: app, anchors: ["duration": duration])
+        let trace = element("activityDetail.heartRate", in: app)
+        reveal(trace, in: app)
+        try capture("activity-heart-rate", in: app, anchors: ["heart-rate": trace])
+        let export = app.buttons["activityDetail.prepareExport"]
+        reveal(export, in: app)
+        export.tap()
+        XCTAssertTrue(app.buttons["activityDetail.shareExport"].waitForExistence(timeout: 12))
+        // Prepare verifies the local writer; never invoke an external share destination.
     }
 
     func testDeviceStatusPairingAndConnectionSync() throws {

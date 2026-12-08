@@ -125,16 +125,18 @@ struct HomeView: View {
                         }
                     }
                 HistorySyncCard()
-                if showProvisionalSleepNotice {
+                switch homeSleepPresentation {
+                case .detected:
+                    sleepDetectedCard
+                case .wakePending:
                     provisionalSleepNotice
-                } else if dayOffset == 0 && !demo &&
-                            store.band.summary?.latestSleepOnsetPending == true {
+                case .onsetPending:
                     Text("Wake confirmed · Verifying sleep onset")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                         .accessibilityIdentifier("home.sleep.onsetPending")
-                } else if hasDetectedSleep {
-                    sleepDetectedCard
+                case .none:
+                    EmptyView()
                 }
                 monitorDuo
                 myDayOutlook
@@ -570,7 +572,7 @@ struct HomeView: View {
                 .accessibilityIdentifier("home.score.strain")
             }
             .frame(maxWidth: .infinity, alignment: .center)
-            .frame(height: 108)
+            .frame(minHeight: diameter + 24)
         }
         .padding(.bottom, 18)
     }
@@ -627,7 +629,7 @@ struct HomeView: View {
                 .accessibilityHidden(true)
             HStack(spacing: 3) {
                 Text(label)
-                    .font(StrapTypography.body(11, weight: .bold))
+                    .font(StrapTypography.body(StrapDesign.Ring.labelSize, weight: .bold))
                     .tracking(0.6)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .semibold))
@@ -884,8 +886,11 @@ struct HomeView: View {
         return "\(first)’s Day in Review"
     }
 
-    private var showProvisionalSleepNotice: Bool {
-        dayOffset == 0 && !demo && store.band.summary?.latestSleepWakePending == true
+    private var homeSleepPresentation: HomeSleepPresentation {
+        .resolve(isCurrentDay: dayOffset == 0, isPreview: demo,
+                 phase: store.sleepLifecycle.phase,
+                 wakePending: store.band.summary?.latestSleepWakePending == true,
+                 onsetPending: store.band.summary?.latestSleepOnsetPending == true)
     }
 
     private var provisionalSleepNotice: some View {
@@ -919,9 +924,7 @@ struct HomeView: View {
     // MARK: Sleep Detected (Issue #160)
 
     private var hasDetectedSleep: Bool {
-        dayOffset == 0 && !demo &&
-            store.sleepLifecycle.phase == .detected &&
-            store.band.summary?.latestSleepWakePending == true
+        homeSleepPresentation == .detected
     }
 
     private var sleepDetectedCard: some View {
@@ -931,14 +934,26 @@ struct HomeView: View {
                     Text("Sleep Detected")
                         .font(StrapTypography.body(16, weight: .medium))
                         .foregroundStyle(Color.appFG)
+                    if let session = store.band.latestSleepSession {
+                        Text(session.displayAsleepDuration ?? CoachFormat.duration(session.timeInBedHours) + " in bed")
+                            .font(StrapTypography.metric(22, weight: .bold))
+                            .foregroundStyle(Color.appSleep)
+                            .accessibilityIdentifier("home.sleep.detectedDuration")
+                        Text("Started " + Date(timeIntervalSince1970: Double(session.startUnix)).formatted(date: .omitted, time: .shortened))
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .accessibilityIdentifier("home.sleep.detectedStart")
+                    }
                     Text(store.sleepLifecycle.phase == .processing
                          ? "Calculating your sleep stats. Your results will appear automatically."
                          : "Ready to see your sleep stats? Process your sleep now, or we'll take care of it automatically.")
                         .font(StrapTypography.body(13, weight: .medium))
                         .foregroundStyle(Color.appMuted)
                         .fixedSize(horizontal: false, vertical: true)
-                    endSleepButton(sessionID: store.band.latestSleepSession?.lifecycleID,
-                                   identifier: "home.sleep.endSleep")
+                    if let session = store.band.latestSleepSession, !session.isEdited {
+                        endSleepButton(sessionID: session.lifecycleID,
+                                       identifier: "home.sleep.endSleep")
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 SleepDetectedMoon()
@@ -1015,17 +1030,22 @@ struct HomeView: View {
 
     // MARK: Today's activities
 
-    private var todayNaps: [SleepSession] {
+    private var selectedDayNaps: [SleepSession] {
         (store.band.summary?.sleepSessions ?? []).filter {
-            $0.classification == .nap && Calendar.current.isDateInToday(Date(timeIntervalSince1970: Double($0.endUnix - 1)))
+            $0.classification == .nap && HomeSleepPresentation.belongsToDay(endUnix: $0.endUnix, selectedDay: shiftedDate)
         }
+    }
+
+    private var latestSleepBelongsToSelectedDay: Bool {
+        guard let session = store.band.latestSleepSession else { return false }
+        return HomeSleepPresentation.belongsToDay(endUnix: session.endUnix, selectedDay: shiftedDate)
     }
 
     private var activitiesCard: some View {
         Panel {
-            CardHead(title: "TODAY'S ACTIVITIES", trailing: "⤢")
+            CardHead(title: dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES", trailing: "⤢")
 
-            if demo || store.band.latestSleepSession != nil {
+            if (demo && dayOffset == 0) || (!demo && latestSleepBelongsToSelectedDay) {
             NavigationLink(value: Route.sleepAnalysis) {
                 let provisional = !demo && store.band.summary?.latestSleepPublicationPending == true
                 let processing = !demo && store.sleepLifecycle.phase == .processing
@@ -1047,7 +1067,7 @@ struct HomeView: View {
             }
             VStack(spacing: 8) {
                 if !demo {
-                    ForEach(todayNaps, id: \.sourceStartUnix) { session in
+                    ForEach(selectedDayNaps, id: \.sourceStartUnix) { session in
                         activityRow(icon: ActivityIconRegistry.nap, name: "Nap", detail: "\(Self.sleepClock(session.startUnix, includeDay: false))–\(Self.sleepClock(session.endUnix, includeDay: false))")
                     }
                 }
@@ -1093,7 +1113,7 @@ struct HomeView: View {
                                 }
                             }
                     }
-                    if store.band.latestSleepSession == nil && todayNaps.isEmpty && detectedRows.isEmpty && liveRows.isEmpty && manualRows.isEmpty {
+                    if !latestSleepBelongsToSelectedDay && selectedDayNaps.isEmpty && detectedRows.isEmpty && liveRows.isEmpty && manualRows.isEmpty {
                         Text("No activities for this day yet.")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
