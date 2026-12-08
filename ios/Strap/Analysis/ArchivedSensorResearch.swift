@@ -313,10 +313,40 @@ enum ArchivedSensorResearch {
         }
     }
 
+    /// Exact canonical sleep or activity window. Archive records are selected
+    /// by their verified outer historical header, not by inferred optical
+    /// sample time (e.g. an embedded V22 timestamp). No score substitution.
+    struct WindowReport: Codable, Equatable, Sendable {
+        let startUnix: Int
+        let endUnix: Int
+        let archive: Report
+        // A single, strongest-coverage source of complete, nonconflicting
+        // 100 Hz accel + gyro blocks. Never aggregate duplicate captures.
+        let motion: ArchivedSleepMotion?
+    }
+
+    static func runWindow(database: HistoryDatabase, startUnix: Int, endUnix: Int,
+                          recordLimit: Int = 250_000, groupLimit: Int = 512,
+                          shouldContinue: @escaping () -> Bool = { true }) throws -> WindowReport {
+        guard startUnix >= 0, endUnix > startUnix, endUnix - startUnix <= 26 * 3600 else {
+            throw HistoryDatabase.Failure(message: "Invalid recorded sensor window")
+        }
+        var motion = ArchivedSleepMotion.Accumulator(startUnix: startUnix, endUnix: endUnix)
+        let report = try run(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
+            shouldContinue: shouldContinue, window: startUnix..<endUnix,
+            observeRecord: { source, bytes in motion.ingest(source: source, bytes: bytes) })
+        // A budget or cancellation can stop before conflicting payloads
+        // are read. Do not publish an incomplete motion result.
+        return WindowReport(startUnix: startUnix, endUnix: endUnix, archive: report,
+                            motion: report.complete ? motion.finish() : nil)
+    }
+
     /// One stream at a time. No raw sample arrays retained beyond the existing
     /// bounded estimators. Explicit budget and incomplete reporting.
     static func run(database: HistoryDatabase, recordLimit: Int = 250_000,
-                    groupLimit: Int = 512, shouldContinue: () -> Bool = { true }) throws -> Report {
+                    groupLimit: Int = 512, shouldContinue: @escaping () -> Bool = { true },
+                    window: Range<Int>? = nil,
+                    observeRecord: ((String, [UInt8]) -> Void)? = nil) throws -> Report {
         var report = Report()
         var stream: Stream?
         func finish() {
@@ -326,7 +356,7 @@ enum ArchivedSensorResearch {
                 stream = nil
             }
         }
-        let complete = try database.visitRevisionEvidence { source, bytes in
+        func visit(_ source: String, _ bytes: [UInt8]) throws -> Bool {
             guard shouldContinue(), report.scannedRecords < max(1, recordLimit) else { return false }
             guard let header = V18Decoder.header(of: bytes) else { return true }
             if stream?.summary.source != source || stream?.summary.revision != header.version {
@@ -335,8 +365,16 @@ enum ArchivedSensorResearch {
                 stream = Stream(summary: CaptureSummary(source: source, revision: header.version))
             }
             stream?.accept(bytes, unix: Int(header.unix))
+            observeRecord?(source, bytes)
             report.scannedRecords += 1
             return true
+        }
+        let complete: Bool
+        if let window {
+            complete = try database.visitRecordedSensorEvidence(startUnix: window.lowerBound,
+                endUnix: window.upperBound, visit)
+        } else {
+            complete = try database.visitRevisionEvidence(visit)
         }
         // At a budget/cancellation boundary an unfinished second may have a
         // conflicting record immediately after the stop; do not analyze it.
