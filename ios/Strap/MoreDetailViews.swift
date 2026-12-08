@@ -1051,6 +1051,7 @@ struct DiagnosticsSupportView: View {
     @State private var exportURL: URL?
     @State private var activityDecisionURL: URL?
     @State private var pipelineDiagnosticsURL: URL?
+    @State private var revisionReport: RevisionEvidenceReplay.Report?
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var anonymizeDiagnostics = true
@@ -1254,6 +1255,38 @@ struct DiagnosticsSupportView: View {
                     }
                     if let pipelineDiagnosticsURL {
                         ShareLink("Share Pipeline Diagnostics JSON", item: pipelineDiagnosticsURL)
+                    }
+
+                    Button("Recover raw research records") {
+                        preparingExport = true
+                        exportError = nil
+                        revisionReport = nil
+                        Task {
+                            defer { preparingExport = false }
+                            do { revisionReport = try await store.band.recoverRevisionEvidence() }
+                            catch { exportError = error.localizedDescription }
+                        }
+                    }
+                    .disabled(preparingExport || store.isPreview)
+                    .accessibilityIdentifier("diagnostics.recoverRevisionEvidence")
+                    Text("Local research only. Reads CRC-verified captures from the last seven days. No new band commands or changes to sleep, HRV or Recovery.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if let report = revisionReport {
+                        Text("New raw records: \(report.insertedCount) · Files scanned: \(report.scannedFiles) · Already indexed: \(report.unchangedFiles)")
+                            .font(StrapTypography.body(12, weight: .semibold))
+                        ForEach(report.observedByRevision.keys.sorted(), id: \.self) { revision in
+                            Text("V\(revision): \(report.observedByRevision[revision, default: 0]) observed · \(report.structurallyDecodedByRevision[revision, default: 0]) structurally decoded · \(report.insertedByRevision[revision, default: 0]) newly retained")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                        Text("Unverified frame mirrors: \(report.unverifiedResearchMirrors) · Invalid envelopes: \(report.invalidEnvelopes) · Reassembly errors: \(report.reassemblyBadFrames)")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                        if report.cancelled || report.changedFiles > 0 {
+                            Text("Import incomplete. Run again after captures stop changing.")
+                                .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                        }
                     }
 
                     if let rawPath = store.band.lastRawCapturePath ?? store.band.lastCapturePath,

@@ -777,6 +777,26 @@ final class BandLink: NSObject, ObservableObject {
     /// Export anonymized passive per-layer pipeline diagnostics (BLE notification ->
     /// reassembly/CRC -> parsed inner -> raw JSONL -> decoder) plus missing-frame stage
     /// without storing peripheral UUIDs, serial numbers, or personal biometrics.
+    /// User-initiated, local-only research evidence recovery. Does not send
+    /// BLE commands, change history ACKs, or recompute any physiological score.
+    func recoverRevisionEvidence() async throws -> RevisionEvidenceReplay.Report {
+        guard drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory,
+              !historyRecoveryRunning, !rawIMUCaptureActive else {
+            throw RevisionEvidenceReplay.Failure(message: "Finish the current sync or capture before importing research records.")
+        }
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("captures", isDirectory: true)
+        let databaseURL = archiveWriter.databaseURL
+        let task = Task.detached(priority: .utility) {
+            let database = try HistoryDatabase(url: databaseURL)
+            return try RevisionEvidenceReplay.replay(directory: directory, database: database,
+                shouldContinue: { !Task.isCancelled })
+        }
+        return try await withTaskCancellationHandler(operation: {
+            try await task.value
+        }, onCancel: { task.cancel() })
+    }
+
     func exportPipelineDiagnostics() throws -> URL {
         publishPipelineDiagnostics(force: true)
         struct ExportPayload: Codable {

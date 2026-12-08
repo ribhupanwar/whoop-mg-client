@@ -2,6 +2,10 @@
 
 Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a substitute for source code, CI or private replay evidence.
 
+## Retained research evidence follow-up — 2026-12-08 IST
+
+- New opt-in CRC-verified research import uses retained local captures and the existing revision evidence table, with independent checkpoints and no changes to BLE commands, ACKs or physiological algorithms. See [research import notes](docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md). Native CI and actual retained-capture replay must still be executed; no acquisition or accuracy claim.
+
 ## Mandatory start/end protocol
 
 1. Read AGENTS.md, this file and docs/ALGORITHM_FREEZE.md before making changes.
