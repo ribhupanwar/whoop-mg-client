@@ -535,9 +535,18 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let raw = store.band.dedicatedIMURaw {
-                Text("Type-\(raw.packetType) raw IMU candidate: \(raw.accelerometer.first?.count ?? 0) accel / \(raw.gyroscope.first?.count ?? 0) gyro words per axis · scale unverified")
-                    .font(StrapTypography.body(12))
-                    .foregroundStyle(Color.appMuted)
+                if let packet = raw.revisionOne {
+                    Text("Type-\(packet.packetType) revision 1: \(packet.acceleration.first?.count ?? 0) accel / \(packet.gyroscope.first?.count ?? 0) gyro signed samples per axis")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                    Text("Rate word \(packet.sampleRateRaw) · range words \(packet.accelerationRangeRaw)/\(packet.gyroRangeRaw) · physical units unverified")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                } else {
+                    Text("Type-\(raw.packetType) raw IMU candidate: \(raw.accelerometer.first?.count ?? 0) accel / \(raw.gyroscope.first?.count ?? 0) gyro words per axis · scale unverified")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
             }
             if let motion = store.band.liveIMUTelemetry {
                 let measuredAt = Date(timeIntervalSince1970: Double(motion.unix))
