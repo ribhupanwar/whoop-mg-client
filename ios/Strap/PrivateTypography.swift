@@ -3,13 +3,14 @@ import CoreText
 import Foundation
 import UIKit
 
-/// Owner-supplied licensed faces. No network, bundled commercial files,
-/// or font export. Changes apply at launch, not during live tracking.
+/// Owner-supplied licensed faces from local imports or an opt-in private build.
+/// Changes apply at launch, outside live tracking.
 enum PrivateTypography {
     static let supportedNames: Set<String> = [
         "ProximaNova-Regular", "ProximaNova-Light", "ProximaNova-Medium",
         "ProximaNova-Semibold", "ProximaNova-Bold",
-        "DINPro-Regular", "DINPro-Light", "DINPro-Medium", "DINPro-Bold"
+        "ProximaNova-LightIt", "ProximaNova-RegularIt", "ProximaNova-BoldIt",
+        "DINPro-Regular", "DINPro-Light", "DINPro-Bold", "DINPro-Medium"
     ]
     private static let extensions = ["ttf", "otf"]
     private static let maximumBytes = 4 * 1024 * 1024
@@ -37,131 +38,6 @@ enum PrivateTypography {
         return supportedNames.contains(name) ? name : nil
     }
 
-    /// Resolves an owner-supplied font, repairing Mac name ID 6 in the user's
-    /// local sandbox copy only when it reads "OTS-derived-font" and the Windows
-    /// SFNT name table already declares a supported PostScript face.
-    static func installableFace(from data: Data) -> (name: String, data: Data)? {
-        if let direct = supportedPostScriptName(data) {
-            return (direct, data)
-        }
-        guard !data.isEmpty, data.count <= maximumBytes,
-              let provider = CGDataProvider(data: data as CFData),
-              let font = CGFont(provider),
-              (font.postScriptName as String?) == "OTS-derived-font",
-              let repaired = repairOTSMacPostScriptName(in: data),
-              let verified = supportedPostScriptName(repaired) else {
-            return nil
-        }
-        return (verified, repaired)
-    }
-
-    private static func repairOTSMacPostScriptName(in data: Data) -> Data? {
-        guard data.count >= 12 else { return nil }
-        func u16(_ buf: Data, _ off: Int) -> UInt16 {
-            (UInt16(buf[off]) << 8) | UInt16(buf[off + 1])
-        }
-        func u32(_ buf: Data, _ off: Int) -> UInt32 {
-            (UInt32(buf[off]) << 24) | (UInt32(buf[off + 1]) << 16) | (UInt32(buf[off + 2]) << 8) | UInt32(buf[off + 3])
-        }
-        func putU16(_ buf: inout Data, _ off: Int, _ v: UInt16) {
-            buf[off] = UInt8((v >> 8) & 0xFF); buf[off + 1] = UInt8(v & 0xFF)
-        }
-        func putU32(_ buf: inout Data, _ off: Int, _ v: UInt32) {
-            buf[off] = UInt8((v >> 24) & 0xFF); buf[off + 1] = UInt8((v >> 16) & 0xFF)
-            buf[off + 2] = UInt8((v >> 8) & 0xFF); buf[off + 3] = UInt8(v & 0xFF)
-        }
-        func checksum(_ table: Data) -> UInt32 {
-            var sum: UInt32 = 0
-            var i = 0
-            while i < table.count {
-                let b0 = UInt32(table[i])
-                let b1 = i + 1 < table.count ? UInt32(table[i + 1]) : 0
-                let b2 = i + 2 < table.count ? UInt32(table[i + 2]) : 0
-                let b3 = i + 3 < table.count ? UInt32(table[i + 3]) : 0
-                sum = sum &+ ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
-                i += 4
-            }
-            return sum
-        }
-
-        let numTables = Int(u16(data, 4))
-        guard numTables > 0, data.count >= 12 + numTables * 16 else { return nil }
-        struct TableEntry { let tag: Data; var data: Data }
-        var tables: [TableEntry] = []
-        var nameIndex: Int?
-        var headIndex: Int?
-        for i in 0..<numTables {
-            let rec = 12 + i * 16
-            let tag = data.subdata(in: rec..<(rec + 4))
-            let offset = Int(u32(data, rec + 8))
-            let length = Int(u32(data, rec + 12))
-            guard offset >= 0, length >= 0, offset + length <= data.count else { return nil }
-            if tag == Data("name".utf8) { nameIndex = i }
-            if tag == Data("head".utf8) { headIndex = i }
-            tables.append(TableEntry(tag: tag, data: data.subdata(in: offset..<(offset + length))))
-        }
-        guard let nIdx = nameIndex else { return nil }
-        let nameTbl = tables[nIdx].data
-        guard nameTbl.count >= 6 else { return nil }
-        let count = Int(u16(nameTbl, 2))
-        let storageOffset = Int(u16(nameTbl, 4))
-        guard nameTbl.count >= 6 + count * 12, storageOffset <= nameTbl.count else { return nil }
-
-        var winPostScript: String?
-        var macPSIndex: Int?
-        for i in 0..<count {
-            let rec = 6 + i * 12
-            let pid = u16(nameTbl, rec)
-            let eid = u16(nameTbl, rec + 2)
-            let nid = u16(nameTbl, rec + 6)
-            let len = Int(u16(nameTbl, rec + 8))
-            let off = Int(u16(nameTbl, rec + 10))
-            let start = storageOffset + off
-            guard nid == 6, start + len <= nameTbl.count else { continue }
-            let slice = nameTbl.subdata(in: start..<(start + len))
-            if pid == 3 && eid == 1, let s = String(data: slice, encoding: .utf16BigEndian), supportedNames.contains(s) {
-                winPostScript = s
-            } else if pid == 1 && eid == 0, let s = String(data: slice, encoding: .macOSRoman), s == "OTS-derived-font" {
-                macPSIndex = i
-            }
-        }
-        guard let psName = winPostScript, let mIdx = macPSIndex,
-              let macBytes = psName.data(using: .macOSRoman) else { return nil }
-
-        var updatedName = nameTbl
-        let newOffset = UInt16(nameTbl.count - storageOffset)
-        let mRec = 6 + mIdx * 12
-        putU16(&updatedName, mRec + 8, UInt16(macBytes.count))
-        putU16(&updatedName, mRec + 10, newOffset)
-        updatedName.append(macBytes)
-        tables[nIdx].data = updatedName
-
-        if let hIdx = headIndex, tables[hIdx].data.count >= 12 {
-            putU32(&tables[hIdx].data, 8, 0)
-        }
-        var out = data.subdata(in: 0..<12)
-        let dirSize = tables.count * 16
-        out.append(Data(count: dirSize))
-        for i in 0..<tables.count {
-            let offset = out.count
-            let tData = tables[i].data
-            out.append(tData)
-            let pad = (4 - (tData.count % 4)) % 4
-            if pad > 0 { out.append(Data(count: pad)) }
-            let rec = 12 + i * 16
-            out.replaceSubrange(rec..<(rec + 4), with: tables[i].tag)
-            putU32(&out, rec + 4, checksum(tData))
-            putU32(&out, rec + 8, UInt32(offset))
-            putU32(&out, rec + 12, UInt32(tData.count))
-        }
-        if let hIdx = headIndex, tables[hIdx].data.count >= 12 {
-            let hOffset = Int(u32(out, 12 + hIdx * 16 + 8))
-            let adj = UInt32(0xB1B0AFBA) &- checksum(out)
-            putU32(&out, hOffset + 8, adj)
-        }
-        return out
-    }
-
     private static func fileURL(name: String, ext: String) -> URL {
         directory.appendingPathComponent(name).appendingPathExtension(ext)
     }
@@ -187,24 +63,43 @@ enum PrivateTypography {
         return supportedPostScriptName(data)
     }
 
-    /// Resolve real UIFont identity after process-only registration.
-    static let activeNames: Set<String> = {
-        var active = Set<String>()
+    enum Source: String {
+        case imported = "Imported"
+        case privateBuild = "Private build"
+    }
+
+    static let bundledDirectory = Bundle.main.url(forResource: "PrivateFontResources", withExtension: nil)
+
+    /// Report a face as active only when registration and both resolution paths succeed.
+    static let activeSources: [String: Source] = {
+        var active: [String: Source] = [:]
         for name in supportedNames.sorted() {
             for ext in extensions {
-                let url = fileURL(name: name, ext: ext)
-                guard verifiedName(at: url) == name else { continue }
-                var error: Unmanaged<CFError>?
-                _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
-                if let error { _ = error.takeRetainedValue() }
-                if UIFont(name: name, size: 16)?.fontName == name {
-                    active.insert(name)
+                if register(name, at: fileURL(name: name, ext: ext)) {
+                    active[name] = .imported
                     break
                 }
+            }
+            if active[name] == nil, let folder = bundledDirectory {
+                let url = folder.appendingPathComponent(name).appendingPathExtension("ttf")
+                if register(name, at: url) { active[name] = .privateBuild }
             }
         }
         return active
     }()
+
+    static let activeNames = Set(activeSources.keys)
+
+    private static func register(_ name: String, at url: URL) -> Bool {
+        guard verifiedName(at: url) == name,
+              CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) else { return false }
+        return resolvesInCoreTextAndUIKit(name)
+    }
+
+    static func resolvesInCoreTextAndUIKit(_ name: String) -> Bool {
+        let font = CTFontCreateWithName(name as CFString, 16, nil)
+        return CTFontCopyPostScriptName(font) as String == name && UIFont(name: name, size: 16)?.fontName == name
+    }
 
     static func pendingNames() -> [String] {
         supportedNames.sorted().filter { name in
@@ -230,12 +125,10 @@ enum PrivateTypography {
                 guard extensions.contains(ext) else {
                     result.rejected += 1; continue
                 }
-                let rawData = try readBounded(url)
-                guard let resolved = installableFace(from: rawData) else {
+                let data = try readBounded(url)
+                guard let name = supportedPostScriptName(data) else {
                     result.rejected += 1; continue
                 }
-                let name = resolved.name
-                let data = resolved.data
                 // Preserve the originally validated bytes in the app sandbox.
                 try data.write(to: fileURL(name: name, ext: ext),
                                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])

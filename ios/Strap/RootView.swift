@@ -70,6 +70,8 @@ private final class AppStoreOwner: ObservableObject {
 struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .caption2) private var navigationLabelSize: CGFloat = 11
     @AppStorage("strap.bandWelcomeComplete") private var bandWelcomeComplete = false
     @AppStorage("strap.appearanceMode") private var appearanceMode = "system"
     @AppStorage("strap.navigationGlass") private var navigationGlass = false
@@ -95,6 +97,26 @@ struct RootView: View {
     @State private var openPairingAfterWelcome = false
     @State private var showPairing = false
     @State private var homePath: [Route] = []
+    @State private var healthPath: [Route] = []
+    @State private var morePath: [Route] = []
+
+    private var showsTabCapsule: Bool {
+        let route: Route?
+        switch tab {
+        case .home: route = homePath.last
+        case .health: route = healthPath.last
+        case .more: route = morePath.last
+        default: return true
+        }
+
+        switch route {
+        case .health, .healthspan, .stress, .sleepAnalysis,
+             .recovery, .recoveryDay, .strain, .strainDay, .metricHistory, .metricHistoryDay:
+            return false
+        default:
+            return true
+        }
+    }
 
     private var fixtureWelcome: Bool {
         #if DEBUG
@@ -115,7 +137,7 @@ struct RootView: View {
             .tabItem { Label(AppTab.home.label, systemImage: AppTab.home.icon) }
             .tag(AppTab.home)
 
-            NavigationStack {
+            NavigationStack(path: $healthPath) {
                 HealthHubView()
                     .strapDestinations()
             }
@@ -131,7 +153,7 @@ struct RootView: View {
             .tabItem { Label(AppTab.humans.label, systemImage: AppTab.humans.icon) }
             .tag(AppTab.humans)
 
-            NavigationStack {
+            NavigationStack(path: $morePath) {
                 MoreView(openCoach: { showCoach = true })
                     .strapDestinations()
             }
@@ -242,161 +264,183 @@ struct RootView: View {
 
     private var navigationBar: some View {
         HStack(alignment: .bottom, spacing: StrapDesign.Navigation.spacing) {
-            HStack(spacing: 0) {
-                ForEach(AppTab.allCases, id: \.self) { item in
-                    let selected = tab == item
-                    Button {
-                        guard !selected else { return }
-                        StrapFeedback.selection()
-                        tab = item
-                    } label: {
-                        navigationItem(item.label, icon: selected ? item.selectedIcon : item.icon, selected: selected)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(item.label)
-                    .accessibilityHint("Switch to \(item.label) tab")
-                    .accessibilityIdentifier("tab.\(item.rawValue)")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
+            if showsTabCapsule {
+                tabCapsule
+            } else {
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .frame(height: StrapDesign.Navigation.height)
-            .background {
-                if navigationGlass {
-                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                        .fill(.regularMaterial)
-                } else {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                            .fill(.ultraThinMaterial)
-                        RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                            .fill(Color(hex: 0x1D2228).opacity(0.66))
-                    }
-                }
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.05)],
-                            startPoint: .top, endPoint: .bottom
-                        ),
-                        lineWidth: 0.75
-                    )
-            }
-            .shadow(color: Color.black.opacity(0.35), radius: 14, y: 6)
-
             coachButton
         }
-        .padding(.horizontal, StrapDesign.Navigation.horizontalInset)
-        .padding(.top, 4)
-        .padding(.bottom, 4)
+        .padding(.horizontal, StrapDesign.Navigation.inset)
+        .padding(.top, 3)
+        .padding(.bottom, 2)
         .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
     }
 
+    private var tabCapsule: some View {
+        let shape = RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+        return HStack(spacing: 0) {
+            ForEach(AppTab.allCases, id: \.self) { item in
+                let selected = tab == item
+                Button {
+                    guard !selected else { return }
+                    StrapFeedback.selection()
+                    tab = item
+                } label: {
+                    navigationItem(item, selected: selected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.label)
+                .accessibilityHint("Switch to \(item.label) tab")
+                .accessibilityIdentifier("tab.\(item.rawValue)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 3)
+        .background {
+            if reduceTransparency {
+                shape.fill(Color.appNavBarBG)
+            } else {
+                let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
+                shape.fill(material)
+                    .overlay {
+                        shape.fill(.linearGradient(
+                            colors: [Color.appRaised.opacity(0.70), Color.appBG.opacity(0.66)],
+                            startPoint: .top, endPoint: .bottom
+                        ))
+                    }
+            }
+        }
+        .overlay {
+            shape.strokeBorder(
+                .linearGradient(colors: [Color.appFG.opacity(0.20), Color.appFG.opacity(0.04)],
+                                startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.8
+            )
+            .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 9, y: 4)
+    }
+
     private var coachButton: some View {
-        Button { showCoach = true } label: {
+        let shape = RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
+        let glow = LinearGradient(colors: [Color(hex: 0x9281FF), Color(hex: 0x7594FF), Color(hex: 0x64D0F7)],
+                                  startPoint: .topLeading, endPoint: .bottomTrailing)
+        return Button {
+            showCoach = true
+        } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
-                    .fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                Color(hex: 0x263B6B).opacity(0.82),
-                                Color(hex: 0x2F2657).opacity(0.76),
-                                Color(hex: 0x181C26).opacity(0.92)
-                            ],
-                            center: .center,
-                            startRadius: 4,
-                            endRadius: 42
-                        )
-                    )
-                Circle()
-                    .stroke(
-                        LinearGradient(
-                            colors: [Color(hex: 0x76CEFF), Color(hex: 0x787BFF), Color(hex: 0x4E92E8)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 3.0
-                    )
-                    .frame(width: 38, height: 38)
-                    .blur(radius: 3)
-                    .opacity(0.36)
-                Circle()
-                    .stroke(
-                        LinearGradient(
-                            colors: [Color(hex: 0x76CEFF), Color(hex: 0x7D7CFF), Color(hex: 0x529CF0)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.5
-                    )
-                    .frame(width: 38, height: 38)
-                // Original geometric STRAP Coach monogram; no vendor glyph or asset.
+                Circle().strokeBorder(glow, lineWidth: 2)
+                    .blur(radius: reduceTransparency ? 0 : 5)
+                    .opacity(reduceTransparency ? 0 : 0.65)
+                    .frame(width: 30, height: 30)
+                Circle().strokeBorder(glow, lineWidth: 1.1)
+                    .frame(width: 30, height: 30)
                 StrapCoachGlyph()
                     .stroke(Color.white, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
                     .frame(width: 17, height: 15)
             }
             .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
-            .overlay {
-                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.22), Color(hex: 0x6280FF).opacity(0.24)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
+            .background {
+                if reduceTransparency {
+                    shape.fill(Color(hex: 0x29303C))
+                } else {
+                    shape.fill(.ultraThinMaterial)
+                        .overlay {
+                            shape.fill(RadialGradient(
+                                colors: [Color(hex: 0x263B6B).opacity(0.82),
+                                         Color(hex: 0x2F2657).opacity(0.76),
+                                         Color(hex: 0x181C26).opacity(0.92)],
+                                center: .center, startRadius: 4, endRadius: 42))
+                        }
+                }
             }
-            .shadow(color: Color(hex: 0x283B78).opacity(0.42), radius: 12, y: 5)
-            .contentShape(RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
+            .overlay {
+                shape.strokeBorder(glow.opacity(0.28), lineWidth: 0.8).allowsHitTesting(false)
+            }
+            .contentShape(shape)
         }
-        .buttonStyle(CoachOrbButtonStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel("STRAP AI Coach")
         .accessibilityHint("Open coaching chat and model settings")
         .accessibilityIdentifier("nav.aiCoach")
     }
 
-    private func navigationItem(_ title: String, icon: String, selected: Bool) -> some View {
-        VStack(spacing: StrapDesign.Layout.compactSpacing) {
-            Image(systemName: icon)
-                .font(.system(size: AppLayout.navIconSize, weight: selected ? .semibold : .regular))
+    private func navigationItem(_ item: AppTab, selected: Bool) -> some View {
+        VStack(spacing: 3) {
+            FloatingTabGlyph(tab: item)
+                .stroke(style: StrokeStyle(lineWidth: selected ? 1.55 : 1.35, lineCap: .round, lineJoin: .round))
+                .frame(width: AppLayout.navIconSize, height: AppLayout.navIconSize)
                 .accessibilityHidden(true)
-            Text(title)
-                .font(StrapTypography.body(10, weight: selected ? .semibold : .regular))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+            Text(item.label)
+                .font(StrapTypography.body(navigationLabelSize, weight: selected ? .semibold : .regular))
+                .lineLimit(2)
                 .multilineTextAlignment(.center)
         }
-        .foregroundStyle(selected ? Color.appFG : Color.appMuted)
+        .foregroundStyle(selected ? Color.appFG : Color.appMuted.opacity(0.82))
         .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
         .contentShape(Rectangle())
     }
 }
 
-private struct CoachOrbButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .animation(reduceMotion || StrapMotion.capturingFixture ? nil : .spring(response: 0.24, dampingFraction: 0.72),
-                       value: configuration.isPressed)
+private struct StrapCoachGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + rect.width * 0.10, y: rect.minY + rect.height * 0.56))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.28, y: rect.minY + rect.height * 0.56))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.41, y: rect.minY + rect.height * 0.12))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.59, y: rect.minY + rect.height * 0.88))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.72, y: rect.minY + rect.height * 0.44))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.90, y: rect.minY + rect.height * 0.44))
+        return p
     }
 }
 
-private struct StrapCoachGlyph: Shape {
+private struct FloatingTabGlyph: Shape {
+    let tab: AppTab
+
     func path(in rect: CGRect) -> Path {
-        // Stylized double-pulse S emblem unique to STRAP Coach.
-        let w = rect.width
-        let h = rect.height
-        var p = Path()
-        p.move(to: CGPoint(x: w * 0.10, y: h * 0.56))
-        p.addLine(to: CGPoint(x: w * 0.28, y: h * 0.56))
-        p.addLine(to: CGPoint(x: w * 0.41, y: h * 0.12))
-        p.addLine(to: CGPoint(x: w * 0.59, y: h * 0.88))
-        p.addLine(to: CGPoint(x: w * 0.72, y: h * 0.44))
-        p.addLine(to: CGPoint(x: w * 0.90, y: h * 0.44))
-        return p
+        var path = Path()
+
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width / 24, y: rect.minY + y * rect.height / 24)
+        }
+
+        func line(_ points: [(CGFloat, CGFloat)]) {
+            guard let first = points.first else { return }
+            path.move(to: point(first.0, first.1))
+            for (x, y) in points.dropFirst() { path.addLine(to: point(x, y)) }
+        }
+
+        switch tab {
+        case .home:
+            line([(1.5, 11), (12, 2), (22.5, 11)])
+            line([(5, 10), (5, 21.5), (19, 21.5), (19, 10)])
+            line([(8, 16.5), (10.5, 14), (13, 15.5), (16, 12)])
+        case .health:
+            path.move(to: point(12, 6))
+            path.addCurve(to: point(3, 12), control1: point(5.5, 0), control2: point(0, 6))
+            path.addQuadCurve(to: point(12, 22), control: point(9, 19.5))
+            path.addQuadCurve(to: point(21, 12), control: point(15, 19.5))
+            path.addCurve(to: point(12, 6), control1: point(24, 6), control2: point(18.5, 0))
+            line([(6, 12.5), (9, 12.5), (10.5, 9.5), (12.5, 16), (14, 11.5), (15.5, 12.5), (18, 12.5)])
+        case .humans:
+            let heads: [(CGFloat, CGFloat, CGFloat)] = [(12, 5.5, 2.4), (4.2, 8, 1.85), (19.8, 8, 1.85)]
+            for (x, y, radius) in heads {
+                let origin = point(x - radius, y - radius)
+                path.addEllipse(in: CGRect(origin: origin,
+                                           size: CGSize(width: rect.width * radius / 12,
+                                                        height: rect.height * radius / 12)))
+            }
+            line([(8.5, 21), (8.5, 12), (10, 10.5), (14, 10.5), (15.5, 12), (15.5, 21)])
+            line([(1.5, 19), (1.5, 13), (3, 11.8), (5.5, 11.8)])
+            line([(18.5, 11.8), (21, 11.8), (22.5, 13), (22.5, 19)])
+        default:
+            line([(2, 5), (22, 5)])
+            line([(2, 12), (22, 12)])
+            line([(2, 19), (22, 19)])
+        }
+        return path
     }
 }
 

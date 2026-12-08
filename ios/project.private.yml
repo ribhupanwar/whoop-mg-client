@@ -1,0 +1,13 @@
+# Opt-in specification for builds licensed to embed the private fonts.
+include:
+  - project.yml
+
+targets:
+  Strap:
+    sources:
+      - path: PrivateFontResources
+        type: folder
+        buildPhase: resources
+    info:
+      properties:
+        StrapPrivateTypographyEnabled: true

@@ -110,3 +110,15 @@ The following entry preserves the earlier 43-capture/15-method checkpoint, subse
 ## 2026-12-08 — private original typography
 
 - Verified font metadata in cad1338d; local licensed TTF/OTF import, exact PostScript registration and active-face status added to App Preferences. No commercial font files in public IPA. On-device import/restart required; native CI and original-font visual acceptance pending. See docs/research/ui_parity_v3/PRIVATE_TYPOGRAPHY_20261208.md. No physiological changes.
+
+## 2026-12-08 — STRAP accessibility and private font build
+
+- Started from PR #520 head `77aa50b6b87188cad108284d9aa999e38ec86f2f`. The optional private iPhone build stages licensed faces outside the public project, repairs the two known historical PostScript records during staging, and verifies active faces through CoreText and UIKit. Commercial font bytes and personal reference captures stay outside the change.
+- The floating navigation keeps the existing routes and gestures. Labels scale with Dynamic Type, the selected tab has a STRAP accent background, and Reduce Transparency uses a solid background. The tab responsiveness test checks that all five controls are hittable and at least 44 points in each direction.
+- This follows the existing STRAP design independently of the styling work in stacked PR #523. Physical iPhone font rendering and IPA upgrade acceptance require the owner's signed private build. No physiological logic, sync or persistence was edited.
+
+## 2026-12-08 — Reference calibration for PR #520
+
+- Continued from `578f8ab559444f08c34d79e4323a1bc9bbc3b2b5`. The supplied Home and detail screenshots informed the floating four-tab capsule, the Coach-only layout on pushed metric detail routes, and Home's centered date control, streak, battery indicator, monitor cards and outlook surface. The 402 pt viewport uses an 11 pt outer navigation inset, a 12 pt gap and a 58 pt Coach control. The reference dimensions were normalized by viewport width.
+- Extended the native fixture to record the date and tab geometry, require the centered date and exercise hiding and restoring the capsule on Sleep navigation. Raw owner screenshots and font binaries stay outside the commit. CI for the prior head passed on both phone profiles. Run the new head's full matrix and compare its new native captures before certifying this pass.
+- The owner authorized reference matching in this pass. Licensed faces use the existing private build and import paths. Physical iPhone validation of that private configuration and exact motion or pixel acceptance remain open. The changed paths are presentation and capture tests.

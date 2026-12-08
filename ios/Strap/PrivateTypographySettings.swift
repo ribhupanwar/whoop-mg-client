@@ -19,11 +19,12 @@ struct PrivateTypographySettings: View {
                 .font(StrapTypography.body(12, weight: .semibold))
                 .accessibilityIdentifier("typography.activeCount")
             ForEach(PrivateTypography.supportedNames.sorted(), id: \.self) { name in
+                let source = PrivateTypography.activeSources[name]
                 HStack {
                     Text(name).font(StrapTypography.body(11))
                     Spacer()
-                    Text(PrivateTypography.activeNames.contains(name) ? "Active" :
-                         staged.contains(name) ? "Stored / not active" : "Fallback")
+                    Text(source.map { "Active · \($0.rawValue)" } ??
+                         (staged.contains(name) ? "Stored / not active" : "Fallback"))
                         .font(StrapTypography.body(11, weight: .medium))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -37,6 +38,8 @@ struct PrivateTypographySettings: View {
             if let message {
                 Text(message).font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
             }
+            Text("Proxima Nova Italic")
+                .font(StrapTypography.body(15, italic: true))
             Text("0123456789 %")
                 .font(StrapTypography.metric(20))
                 .accessibilityLabel("Numeric typography sample")
@@ -54,7 +57,7 @@ struct PrivateTypographySettings: View {
                 do {
                     try PrivateTypography.removeInstalled()
                     staged = []
-                    message = "Removed. System fonts will be used after restarting STRAP."
+                    message = "Removed. Restart STRAP to update active fonts."
                 } catch { message = error.localizedDescription }
             }
         } message: {
