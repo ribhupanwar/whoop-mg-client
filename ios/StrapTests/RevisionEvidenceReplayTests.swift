@@ -76,6 +76,46 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertEqual(changed.insertedCount, 0)
     }
 
+    func testSupplementalRoutesCRCArchiveAndIdempotentClosedFileIndex() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("capture.jsonl")
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+        var live = [UInt8](repeating: 0, count: 1232)
+        live[0] = 0x2b; live[1] = 21; live[16] = 1
+        var raw = [UInt8](repeating: 0, count: 32)
+        raw[0] = 0x33; raw[16] = 1; raw[18] = 1
+        var historical = raw; historical[0] = 0x34
+        var ecg = [UInt8](repeating: 0, count: 228)
+        ecg[0] = 0x2b; ecg[1] = 17; ecg[24] = 2
+        var content = Data()
+        for bytes in [live, raw, historical, ecg] {
+            try chunks(Gen5Frame.build(bytes), into: &content)
+        }
+        var bad = Gen5Frame.build(raw); bad[bad.count - 1] ^= 1
+        try chunks(bad, into: &content)
+        try append(["frame": ["inner": hex(raw)]], to: &content)
+        try content.write(to: file)
+        let result = try RevisionEvidenceReplay.replay(directory: dir, database: db, onlyFile: file)
+        XCTAssertEqual(result.supplementalObservedByType[0x2b], 2)
+        XCTAssertEqual(result.supplementalInsertedByType[0x33], 1)
+        XCTAssertEqual(result.supplementalInsertedByType[0x34], 1)
+        let summary = try SupplementalRoutes.summarize(database: db)
+        XCTAssertEqual(summary.decodedByType[0x2b], 2)
+        XCTAssertEqual(summary.decodedByType[0x33], 1)
+        XCTAssertEqual(summary.decodedByType[0x34], 1)
+        XCTAssertEqual(summary.ecgSamples, 2)
+        XCTAssertEqual(summary.accelerationSamplesPerAxis, 3)
+        XCTAssertTrue(summary.complete)
+        XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
+        XCTAssertNil(try db.metadata("last_history_chunk"))
+        let repeatResult = try RevisionEvidenceReplay.replay(directory: dir, database: db, onlyFile: file)
+        XCTAssertEqual(repeatResult.unchangedFiles, 1)
+        XCTAssertTrue(repeatResult.supplementalInsertedByType.isEmpty)
+        XCTAssertEqual(try SupplementalRoutes.summarize(database: db), summary)
+    }
+
     func testInvalidChunkBreaksFrameContinuityAndCancelDoesNotCheckpoint() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

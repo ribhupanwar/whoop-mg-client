@@ -66,6 +66,7 @@ enum ArchivedSensorResearch {
     struct Report: Codable, Equatable, Sendable {
         let modelVersion = 2
         var captures: [CaptureSummary] = []
+        var supplementalRoutes: SupplementalRoutes.Summary? = nil
         var nightVitals: NightVitalReferenceAudit.Report? = nil
         var nightVitalsUnavailableReason: String? = nil
         var scannedRecords = 0
@@ -77,7 +78,7 @@ enum ArchivedSensorResearch {
         var opaqueRecords: Int { captures.reduce(0) { $0 + $1.opaqueRecords } }
         var ecgSamples: Int { captures.reduce(0) { $0 + $1.ecgSamples } }
 
-        private enum CodingKeys: String, CodingKey { case modelVersion, captures, scannedRecords, complete, nightVitals, nightVitalsUnavailableReason }
+        private enum CodingKeys: String, CodingKey { case modelVersion, captures, scannedRecords, complete, supplementalRoutes, nightVitals, nightVitalsUnavailableReason }
         init() {}
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -87,6 +88,7 @@ enum ArchivedSensorResearch {
             captures = try c.decode([CaptureSummary].self, forKey: .captures)
             scannedRecords = try c.decode(Int.self, forKey: .scannedRecords)
             complete = try c.decode(Bool.self, forKey: .complete)
+            supplementalRoutes = try c.decodeIfPresent(SupplementalRoutes.Summary.self, forKey: .supplementalRoutes)
             nightVitals = try c.decodeIfPresent(NightVitalReferenceAudit.Report.self, forKey: .nightVitals)
             nightVitalsUnavailableReason = try c.decodeIfPresent(String.self, forKey: .nightVitalsUnavailableReason)
         }

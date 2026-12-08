@@ -78,6 +78,17 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var decodedByRoute: [String: Int] = [:]
     private(set) var rejectedByRoute: [String: Int] = [:]
 
+    struct ProducerAttempt: Codable, Equatable {
+        var startSequence: UInt8?
+        var enableSequence: UInt8?
+        var startResult: UInt8?
+        var enableResult: UInt8?
+        var decodedBefore = 0
+        var parsedBefore = 0
+    }
+
+    private(set) var producerAttempt: ProducerAttempt?
+    private(set) var dataSubscribed: Bool?
     private(set) var rawIMUStartRequested = false
     private(set) var rawIMUStartAcknowledged = false
     private(set) var rawIMUStartFailed = false
@@ -193,6 +204,53 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         rawIMUStartRequested = true
         rawIMUStartAcknowledged = false
         rawIMUStartFailed = false
+        producerAttempt = ProducerAttempt(decodedBefore: liveIMUDecoded, parsedBefore: liveIMUParsed)
+    }
+
+    mutating func recordDataSubscription(_ subscribed: Bool) {
+        dataSubscribed = subscribed
+    }
+
+    private var liveIMUDecoded: Int {
+        decodedByRoute["type43_imu", default: 0] + decodedByRoute["type51_raw", default: 0]
+            + decodedByRoute["type52_raw", default: 0]
+    }
+
+    private var liveIMUParsed: Int {
+        parsedPacketTypeCounts["0x33", default: 0] + parsedPacketTypeCounts["0x34", default: 0]
+            + decodedByRoute["type43_imu", default: 0]
+            + rejectedByRoute["type43_unrecognized", default: 0]
+    }
+
+    mutating func recordProducerSend(opcode: UInt8, sequence: UInt8) {
+        if producerAttempt == nil { recordIMUStartRequested() }
+        if opcode == 0x51 { producerAttempt?.startSequence = sequence }
+        else if opcode == 0x6a { producerAttempt?.enableSequence = sequence }
+    }
+
+    mutating func recordProducerResponse(_ response: BandCommandResult) {
+        guard var attempt = producerAttempt else { return }
+        if response.commandOpcode == 0x51 && attempt.startSequence == response.originSequence {
+            attempt.startResult = response.resultCode
+        } else if response.commandOpcode == 0x6a && attempt.enableSequence == response.originSequence {
+            attempt.enableResult = response.resultCode
+        } else { return }
+        producerAttempt = attempt
+        rawIMUStartFailed = [attempt.startResult, attempt.enableResult].compactMap { $0 }.contains { $0 != 1 }
+        rawIMUStartAcknowledged = attempt.startResult == 1 && attempt.enableResult == 1
+    }
+
+    /// Independent of the lifetime aggregate. Prior historical V21 frames
+    /// and unrelated stop acknowledgements cannot satisfy a new attempt.
+    var producerDiagnosis: String {
+        guard let attempt = producerAttempt else { return "not_requested" }
+        if liveIMUDecoded > attempt.decodedBefore { return "live_imu_observed" }
+        if dataSubscribed == false { return "data_not_subscribed" }
+        if rawIMUStartFailed { return "producer_command_rejected" }
+        if liveIMUParsed > attempt.parsedBefore { return "raw_route_received_check_layout" }
+        if rawIMUStartAcknowledged { return "both_commands_acked_no_live_imu" }
+        if attempt.startSequence == nil || attempt.enableSequence == nil { return "producer_commands_not_both_sent" }
+        return "awaiting_producer_responses"
     }
 
     mutating func recordIMUCommandResult(success: Bool) {

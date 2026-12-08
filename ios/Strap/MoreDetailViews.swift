@@ -1101,6 +1101,7 @@ struct DiagnosticsSupportView: View {
                     Divider().background(Color.appLine)
                     let pipeline = store.band.rawPipelineDiagnostics
                     infoRow("Raw IMU Missing Stage", value: pipeline.diagnoseRawIMUPipeline().rawValue)
+                    infoRow("Raw Producer Attempt", store.band.rawPipelineDiagnostics.producerDiagnosis)
                     Divider().background(Color.appLine)
                     infoRow("BLE Chunks / Frames / Drops", value: "\(pipeline.totalDataNotifications) / \(pipeline.reassembledFramesByCharacteristic["fd4b0005_data", default: 0]) / \(pipeline.totalDataReassemblyDrops)")
                     Divider().background(Color.appLine)
@@ -1281,7 +1282,7 @@ struct DiagnosticsSupportView: View {
                     }
                     .disabled(preparingExport || store.isPreview)
                     .accessibilityIdentifier("diagnostics.recoverRevisionEvidence")
-                    Text("Local research only. Reads CRC-verified captures from the last seven days. No new band commands or changes to sleep, HRV or Recovery.")
+                    Text("Local research only. Reads retained CRC-verified captures. No new band commands or changes to sleep, HRV or Recovery.")
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                     if let report = revisionReport {
@@ -1291,6 +1292,12 @@ struct DiagnosticsSupportView: View {
                             Text("V\(revision): \(report.observedByRevision[revision, default: 0]) observed · \(report.structurallyDecodedByRevision[revision, default: 0]) structurally decoded · \(report.insertedByRevision[revision, default: 0]) newly retained")
                                 .font(StrapTypography.body(11))
                                 .foregroundStyle(Color.appMuted)
+                        }
+                        ForEach(report.supplementalObservedByType.keys.sorted(), id: \.self) { type in
+                            Text(String(format: "0x%02X: %d observed · %d newly archived", type,
+                                        report.supplementalObservedByType[type, default: 0],
+                                        report.supplementalInsertedByType[type, default: 0]))
+                                .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
                         }
                         Text("Unverified frame mirrors: \(report.unverifiedResearchMirrors) · Invalid envelopes: \(report.invalidEnvelopes) · Reassembly errors: \(report.reassemblyBadFrames)")
                             .font(StrapTypography.body(11))
@@ -1304,6 +1311,15 @@ struct DiagnosticsSupportView: View {
                             Text("ECG sample codes: \(analysis.ecgSamples) · Opaque records: \(analysis.opaqueRecords)")
                                 .font(StrapTypography.body(11))
                                 .foregroundStyle(Color.appMuted)
+                            if let routes = analysis.supplementalRoutes {
+                                Text("Supplemental routes · \(routes.observedByType.values.reduce(0, +)) observed · \(routes.decodedByType.values.reduce(0, +)) decoded")
+                                    .font(StrapTypography.body(12, weight: .semibold))
+                                Text("Acceleration samples/axis: \(routes.accelerationSamplesPerAxis) · Gyro: \(routes.gyroSamplesPerAxis) · ECG samples: \(routes.ecgSamples)")
+                                    .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                                if !routes.complete {
+                                    Text("Supplemental report partial").font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                                }
+                            }
                             if let vitals = analysis.nightVitals {
                                 Text("Same-window reference audit · \(vitals.nights.count)/\(vitals.overlappingArchiveNights) nights scanned")
                                     .font(StrapTypography.body(12, weight: .semibold))

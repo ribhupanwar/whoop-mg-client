@@ -31,6 +31,8 @@ enum RevisionEvidenceReplay {
         var reassemblyBadFrames = 0
         var reassemblyDroppedBytes = 0
         var oversizedRows = 0
+        var supplementalInsertedByType: [Int: Int] = [:]
+        var supplementalObservedByType: [Int: Int] = [:]
         var archivedAnalysis: ArchivedSensorResearch.Report? = nil
         var insertedCount: Int { insertedByRevision.values.reduce(0, +) }
     }
@@ -43,10 +45,13 @@ enum RevisionEvidenceReplay {
     }
 
     static func checkpointKey(for file: URL) -> String {
-        "research-revision-v1:" + sourceKey(for: file)
+        // Version bump ensures previously indexed captures gain live routes.
+        "research-revision-v2:" + sourceKey(for: file)
     }
 
     static func replay(directory: URL, database: HistoryDatabase, now: Date = Date(),
+                       onlyFile: URL? = nil, includeOlder: Bool = false,
+                       maximumFiles: Int = Int.max, minimumStableAge: TimeInterval = 0,
                        shouldContinue: () -> Bool = { true }) throws -> Report {
         var report = Report()
         let manager = FileManager.default
@@ -56,15 +61,25 @@ enum RevisionEvidenceReplay {
             guard let size = v.fileSize, let modified = v.contentModificationDate else { return nil }
             return "\(size):\(modified.timeIntervalSince1970)"
         }
-        let files = try manager.contentsOfDirectory(at: directory,
-            includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
-        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        try database.prepareSupplementalRoutes()
+        let files: [URL]
+        if let onlyFile {
+            guard onlyFile.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL else {
+                throw Failure(message: "Capture outside archive directory")
+            }
+            files = [onlyFile]
+        } else {
+            files = try manager.contentsOfDirectory(at: directory,
+                includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        }
+        for file in files.sorted(by: { $0.lastPathComponent > $1.lastPathComponent })
             where file.pathExtension.lowercased() == "jsonl" {
             guard shouldContinue() else { report.cancelled = true; break }
             let before = try file.resourceValues(forKeys: keys)
             guard before.isRegularFile == true, before.isSymbolicLink != true,
                   let modified = before.contentModificationDate,
-                  modified >= now.addingTimeInterval(-7 * 86_400),
+                  modified <= now.addingTimeInterval(-minimumStableAge),
+                  (includeOlder || onlyFile != nil || modified >= now.addingTimeInterval(-7 * 86_400)),
                   let signature = fingerprint(before) else { continue }
             report.eligibleFiles += 1
             let key = checkpointKey(for: file)
@@ -72,6 +87,7 @@ enum RevisionEvidenceReplay {
                 report.unchangedFiles += 1
                 continue
             }
+            if report.scannedFiles >= maximumFiles { break }
             report.scannedFiles += 1
             guard try scan(file: file, database: database, report: &report,
                            shouldContinue: shouldContinue) else {
@@ -103,6 +119,16 @@ enum RevisionEvidenceReplay {
         var discardingLongRow = false
         var batch: [[UInt8]] = []
         batch.reserveCapacity(128)
+        var supplemental: [SupplementalRoutes.Record] = []
+        var supplementalOrdinal = 0
+
+        func flushSupplemental(_ result: inout Report) throws {
+            for (type, records) in Dictionary(grouping: supplemental, by: { Int($0.bytes[0]) }) {
+                result.supplementalInsertedByType[type, default: 0] +=
+                    try database.commitSupplementalRoutes(source: source, records: records)
+            }
+            supplemental.removeAll(keepingCapacity: true)
+        }
 
         func flush(_ result: inout Report) throws {
             // Existing DB API caps every transaction at 256 records and 1 MiB.
@@ -138,6 +164,13 @@ enum RevisionEvidenceReplay {
                 parserResetPending = false
             }
             for inner in activeParser.feed(bytes) {
+                if SupplementalRoutes.accepts(inner) {
+                    supplementalOrdinal += 1
+                    result.supplementalObservedByType[Int(inner[0]), default: 0] += 1
+                    supplemental.append(.init(ordinal: supplementalOrdinal, bytes: inner))
+                    if supplemental.count >= 16 { try flushSupplemental(&result) }
+                    continue
+                }
                 guard inner.count >= 2, inner[0] == 0x2f, inner[1] != 18 else { continue }
                 let revision = Int(inner[1])
                 guard revisions.contains(inner[1]) else {
@@ -163,6 +196,7 @@ enum RevisionEvidenceReplay {
             if block.isEmpty {
                 if !discardingLongRow { try accept(pending, result: &report) }
                 try flush(&report)
+                try flushSupplemental(&report)
                 report.reassemblyBadFrames += activeParser.badFrames
                 report.reassemblyDroppedBytes += activeParser.droppedBytes + activeParser.pending
                 return true

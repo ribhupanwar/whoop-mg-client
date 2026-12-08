@@ -84,3 +84,7 @@ Local-first, independent WHOOP-band-compatible iOS application, with reliable BL
 ## 2026-12-08 — retained revision coverage and vital alignment
 
 - Extended research PR #521 to inventory all retained non-V18 versions, reuse strict R16/R17 ECG decoders, and preserve unresolved layouts as opaque. Added exact reference-night V18 temperature and three oxygen candidate comparisons against the owner's official physiological_cycles export. No new physiological calibration, sleep algorithm, BLE command or ACK behavior. Native and real replay validation pending; no merge while checks are incomplete. See docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md.
+
+## 2026-12-08 — automatic supplemental archive / acquisition diagnosis
+
+- PR #521: closed captures are automatically indexed off the morning-score/ACK path; bounded foreground backlog and explicit all-retained replay; separate raw live-route archive, source-order dedup and strict decoder summaries. Start and enable response tracking is sequence-matched, with separate data-subscription status. No persistent firmware flags or new commands, no score arithmetic changes. Private historical V20/V21 observations confirm acquisition is possible; latest non-transmission cause still requires paired command and notification capture. Native CI and device verification pending. See docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md.

@@ -146,7 +146,7 @@ final class CaptureWriter {
         stateLock.unlock()
     }
 
-    func close() {
+    func close(onDurablyClosed: ((URL) -> Void)? = nil) {
         stateLock.lock()
         guard !isClosed else { stateLock.unlock(); return }
         isClosed = true
@@ -162,6 +162,7 @@ final class CaptureWriter {
                 }
             }
             try? self.handle.close()
+            if !self.diskFailed { onDurablyClosed?(self.url) }
         }
         stateLock.unlock()
     }
