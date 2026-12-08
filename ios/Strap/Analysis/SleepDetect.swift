@@ -1447,6 +1447,44 @@ enum SleepDetect {
         return startHour >= 20 || startHour < 8 || endHour <= 12
     }
 
+    /// A dense, independently observed wake/still prefix can contradict an
+    /// earlier sleep candidate. Absence of a firmware hint alone is NOT a veto:
+    /// old firmware, missing records and delayed/latched hints remain eligible.
+    /// A distinct >=45-minute candidate with explicit wake in a majority of
+    /// elapsed seconds and no state-2 evidence must not borrow a later
+    /// independently confirmed night's onset. Never count retransmissions.
+    static func hasWakeDominatedPrefix(from start: Int, to end: Int,
+                                       samples: [V18Sample]) -> Bool {
+        let span = end - start
+        guard span >= 45 * 60 else { return false }
+        let rows = HistoricalCaptureRecovery.merged(samples.filter {
+            start <= $0.unix && $0.unix < end
+        }).values.filter {
+            $0.wearing && (35...220).contains($0.heartRate)
+                && $0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } == true
+        }
+        guard !rows.contains(where: { $0.sleepState == 2 }) else { return false }
+        let known = rows.filter { $0.sleepState == 0 || $0.sleepState == 1 }.count
+        let awake = rows.filter { $0.sleepState == 0 }.count
+        return known * 10 >= span * 9 && awake * 2 > span
+    }
+
+    private static func hasIndependentBandSleep(_ period: SleepPeriod,
+                                                 samples: [V18Sample]) -> Bool {
+        let seconds = Set(samples.lazy.filter {
+            period.startUnix <= $0.unix && $0.unix <= period.endUnix
+                && $0.wearing && (35...220).contains($0.heartRate) && $0.sleepState == 2
+        }.map(\.unix)).sorted()
+        var run = 0
+        var previous: Int?
+        for second in seconds {
+            run = previous.map { second == $0 + 1 ? run + 1 : 1 } ?? 1
+            if run >= 300 { return true }
+            previous = second
+        }
+        return false
+    }
+
     /// Merges consecutive nocturnal sleep candidates separated by a brief
     /// awakening (e.g. bathroom break, hydration, or restless wakefulness <= 30 minutes)
     /// into a single continuous overnight sleep session, preserving the awakening as
@@ -1517,6 +1555,22 @@ enum SleepDetect {
                                 "gap": gap, "nextDuration": next.durationS,
                                 "nextHasStrongBandSleep": nextHasStrongBandSleep])
                 }
+                merged.append(current)
+                current = next
+                continue
+            }
+            // Short gap coverage establishes that the band was worn, not
+            // that the earlier candidate was sleep. A later confirmed night
+            // cannot retroactively validate a separately detected wake-heavy
+            // rest. Keep the periods separate; ordinary confirmed fragments
+            // and unknown-state firmware retain the established merge rules.
+            if gap >= 0, gap <= maxAwakeningGapS,
+               current.durationS < next.durationS,
+               hasWakeDominatedPrefix(from: current.startUnix, to: current.endUnix + 1,
+                                      samples: samples),
+               hasIndependentBandSleep(next, samples: samples) {
+                traceSink?(["gate": "wakeDominatedPrefixMerge", "verdict": "dropped",
+                            "start": current.startUnix, "nextStart": next.startUnix, "gap": gap])
                 merged.append(current)
                 current = next
                 continue
