@@ -249,9 +249,10 @@ struct App583DedicatedIMUEvidence: Equatable {
     let padding: [UInt8]
 
     /// Explicit research decoder. Caller supplies a CRC-verified inner
-    /// frame. Shape agreement does not establish the firmware revision.
+    /// frame. The app parser requires packet revision 1. Hardware replay remains required.
     static func decodeVerifiedInner(_ b: [UInt8]) -> Self? {
-        guard b.count >= 24, b.count <= 65_520, b[0] == 51 || b[0] == 52 else { return nil }
+        guard b.count >= 24, b.count <= 65_520, b[1] == 1,
+              b[0] == 51 || b[0] == 52 else { return nil }
         func u16(_ i: Int) -> UInt16 {
             UInt16(b[i]) | UInt16(b[i + 1]) << 8
         }
