@@ -789,8 +789,13 @@ final class BandLink: NSObject, ObservableObject {
         let databaseURL = archiveWriter.databaseURL
         let task = Task.detached(priority: .utility) {
             let database = try HistoryDatabase(url: databaseURL)
-            return try RevisionEvidenceReplay.replay(directory: directory, database: database,
+            var report = try RevisionEvidenceReplay.replay(directory: directory, database: database,
                 shouldContinue: { !Task.isCancelled })
+            if !Task.isCancelled && !report.cancelled {
+                report.archivedAnalysis = try ArchivedSensorResearch.run(database: database,
+                    shouldContinue: { !Task.isCancelled })
+            }
+            return report
         }
         return try await withTaskCancellationHandler(operation: {
             try await task.value

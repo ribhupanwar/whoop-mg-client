@@ -1,0 +1,293 @@
+import Foundation
+
+/// Local archive replay of already implemented research analyzers.
+/// Outputs are diagnostic features, not new vital signs or stage labels.
+/// Never pools optical ADC units or temporal windows across captures.
+enum ArchivedSensorResearch {
+    struct RangeSummary: Codable, Equatable, Sendable {
+        private(set) var count = 0
+        private(set) var mean: Double?
+        private(set) var minimum: Double?
+        private(set) var maximum: Double?
+
+        mutating func add(_ value: Double?) {
+            guard let value, value.isFinite else { return }
+            count += 1
+            mean = (mean ?? value) + (value - (mean ?? value)) / Double(count)
+            minimum = min(minimum ?? value, value)
+            maximum = max(maximum ?? value, value)
+        }
+    }
+
+    struct CaptureSummary: Codable, Equatable, Sendable {
+        let source: String
+        let revision: Int
+        var records = 0
+        var decoded = 0
+        var conflictingSeconds = 0
+        var firstUnix: Int?
+        var lastUnix: Int?
+        var declaredOpticalSamples = 0
+        var validOpticalSamples = 0
+        var invalidOpticalSamples = 0
+        var saturatedOpticalSamples = 0
+        var flatlineSlots = 0
+        var ambiguousOpticalWindows = 0
+        var opaqueRecords = 0
+        var v22TagCounts: [Int: Int] = [:]
+        var v22ChannelCounts: [Int: Int] = [:]
+        var accelerationSamplesPerAxis = 0
+        var gyroSamplesPerAxis = 0
+        var opticalWindowCodeSpan = RangeSummary()
+        var accelerationVariationG = RangeSummary()
+        var angularSpeedDPS = RangeSummary()
+        var pulseCandidatesBPM = RangeSummary()
+        var rhythmCandidatesHz = RangeSummary()
+        var respiratoryCandidatesRPM = RangeSummary()
+        var pulseMorphologyAmplitudeADC = RangeSummary()
+        var pulseMorphologyRiseADCPerSecond = RangeSummary()
+        var pulseMorphologyHalfWidthSeconds = RangeSummary()
+        var pulseAttemptedWindows = 0
+        var respiratoryAttemptedBursts = 0
+        var morphologyBursts = 0
+    }
+
+    struct Report: Codable, Equatable, Sendable {
+        let modelVersion = 1
+        var captures: [CaptureSummary] = []
+        var scannedRecords = 0
+        var complete = true
+        var decodedRecords: Int { captures.reduce(0) { $0 + $1.decoded } }
+        var pulseCandidates: Int { captures.reduce(0) { $0 + $1.pulseCandidatesBPM.count } }
+        var respirationCandidates: Int { captures.reduce(0) { $0 + $1.respiratoryCandidatesRPM.count } }
+        var motionRecords: Int { captures.reduce(0) { $0 + $1.accelerationVariationG.count } }
+
+        private enum CodingKeys: String, CodingKey { case modelVersion, captures, scannedRecords, complete }
+        init() {}
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            guard try c.decode(Int.self, forKey: .modelVersion) == modelVersion else {
+                throw DecodingError.dataCorruptedError(forKey: .modelVersion, in: c, debugDescription: "Unsupported research report version")
+            }
+            captures = try c.decode([CaptureSummary].self, forKey: .captures)
+            scannedRecords = try c.decode(Int.self, forKey: .scannedRecords)
+            complete = try c.decode(Bool.self, forKey: .complete)
+        }
+    }
+
+    private struct Stream {
+        var summary: CaptureSummary
+        var pulse20 = V20MultiChannelPulseEvidence()
+        var pulse26 = V26PulseEvidence()
+        var respiration26 = V26RespiratoryEvidence()
+        var rhythm21 = IMURhythmWindow()
+        var previousChannel26: UInt16?
+        var pending: [UInt8]?
+        var pendingUnix: Int?
+        var pendingConflict = false
+
+        mutating func resetTemporal() {
+            pulse20 = V20MultiChannelPulseEvidence()
+            pulse26 = V26PulseEvidence()
+            respiration26 = V26RespiratoryEvidence()
+            rhythm21 = IMURhythmWindow()
+            previousChannel26 = nil
+        }
+
+        mutating func accept(_ bytes: [UInt8], unix: Int) {
+            summary.records += 1
+            summary.firstUnix = summary.firstUnix ?? unix
+            summary.lastUnix = unix
+            if summary.revision == 22 {
+                // Tagged V22 may legitimately contain multiple channels per second.
+                // No inter-record optical timing assumption is made here.
+                analyze(bytes)
+                return
+            }
+            if pendingUnix == unix {
+                if pending != bytes { pendingConflict = true }
+                return
+            }
+            finishSecond()
+            pending = bytes
+            pendingUnix = unix
+        }
+
+        mutating func finishSecond() {
+            if pendingConflict {
+                summary.conflictingSeconds += 1
+                resetTemporal()
+            } else if let bytes = pending {
+                analyze(bytes)
+            }
+            pending = nil
+            pendingUnix = nil
+            pendingConflict = false
+        }
+
+        mutating func motion(_ axes: [[Double]], gyro: Bool = false) {
+            guard axes.count == 3, let n = axes.first?.count, n > 0,
+                  axes.allSatisfy({ $0.count == n && $0.allSatisfy { $0.isFinite } }) else { return }
+            var magnitudes: [Double] = []
+            magnitudes.reserveCapacity(n)
+            for i in 0..<n {
+                let x = axes[0][i], y = axes[1][i], z = axes[2][i]
+                magnitudes.append(sqrt(x*x + y*y + z*z))
+            }
+            let mean = magnitudes.reduce(0, +) / Double(n)
+            if gyro {
+                summary.gyroSamplesPerAxis += n
+                summary.angularSpeedDPS.add(mean)
+            } else {
+                summary.accelerationSamplesPerAxis += n
+                let variance = magnitudes.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(n)
+                summary.accelerationVariationG.add(sqrt(variance))
+            }
+        }
+
+        mutating func opticalWindow(_ codes: [Double], ambiguity: Int?) {
+            let validCount = min(codes.count, max(0, ambiguity ?? codes.count))
+            summary.declaredOpticalSamples += codes.count
+            summary.validOpticalSamples += validCount
+            summary.invalidOpticalSamples += codes.count - validCount
+            if ambiguity != nil { summary.ambiguousOpticalWindows += 1 }
+            // Do not compute a span from a clipped/ambiguous suffix.
+            if ambiguity == nil, codes.count > 1, let lo = codes.min(), let hi = codes.max() {
+                summary.opticalWindowCodeSpan.add(hi - lo)
+            }
+        }
+
+        mutating func analyze(_ bytes: [UInt8]) {
+            switch summary.revision {
+            case 20:
+                guard let record = Gen5V20Record.decode(bytes) else {
+                    summary.opaqueRecords += 1; resetTemporal(); return
+                }
+                summary.decoded += 1
+                var quality = Gen5V20DrainQuality()
+                quality.record(record)
+                summary.declaredOpticalSamples += quality.declaredSamples
+                summary.validOpticalSamples += quality.validSamples
+                summary.invalidOpticalSamples += quality.invalidSamples
+                summary.saturatedOpticalSamples += quality.saturatedSamples
+                summary.flatlineSlots += quality.flatlineSlots
+                let before = pulse20.attemptedWindows
+                pulse20.ingest(record)
+                summary.pulseAttemptedWindows += pulse20.attemptedWindows - before
+                if let candidate = pulse20.lastAccepted, candidate.endUnix == record.header.unix {
+                    summary.pulseCandidatesBPM.add(candidate.bpm)
+                }
+            case 21:
+                guard let record = Gen5IMUBuffer.decode(bytes), record.version == 21 else {
+                    summary.opaqueRecords += 1; resetTemporal(); return
+                }
+                summary.decoded += 1
+                // Acceleration remains usable if the gyro was warming up.
+                motion(record.accelerationG)
+                motion(record.angularVelocityDPS, gyro: true)
+                rhythm21.ingest(record)
+                if let candidate = rhythm21.candidate, candidate.endUnix == record.unix {
+                    summary.rhythmCandidatesHz.add(candidate.frequencyHz)
+                }
+            case 22:
+                guard let record = Gen5V22Record.decode(bytes) else {
+                    summary.opaqueRecords += 1; return
+                }
+                summary.v22TagCounts[Int(record.tag), default: 0] += 1
+                guard record.hasKnownLayout else {
+                    summary.opaqueRecords += 1; return
+                }
+                summary.decoded += 1
+                if let queued = record.queuedOptical {
+                    summary.v22ChannelCounts[Int(queued.channel), default: 0] += 1
+                    // Channel zero is not a retained optical channel.
+                    if queued.isRetainedChannel {
+                        opticalWindow(queued.sampleBits.map(Double.init), ambiguity: queued.firstAmbiguousIndex)
+                    }
+                } else if let fields = record.taggedFields {
+                    for window in fields.windows {
+                        opticalWindow(window.approximateCodes.map(Double.init), ambiguity: window.firstAmbiguousIndex)
+                    }
+                    motion(fields.accelerationAxesG)
+                }
+            case 26:
+                guard let record = Gen5V26Record.decode(bytes) else {
+                    summary.opaqueRecords += 1; resetTemporal(); return
+                }
+                summary.decoded += 1
+                let reconstruction = record.reconstruction
+                summary.declaredOpticalSamples += reconstruction.codes.count
+                let prefixCount = reconstruction.firstAmbiguousIndex ?? reconstruction.codes.count
+                let prefix = reconstruction.codes.prefix(prefixCount)
+                let valid = prefix.filter { (-524_288...524_287).contains($0) }.count
+                summary.validOpticalSamples += valid
+                summary.invalidOpticalSamples += reconstruction.codes.count - valid
+                summary.saturatedOpticalSamples += prefix.filter { $0 == -524_288 || $0 == 524_287 }.count
+                if reconstruction.firstAmbiguousIndex != nil { summary.ambiguousOpticalWindows += 1 }
+                if reconstruction.firstAmbiguousIndex == nil, reconstruction.outOfRangeCount == 0,
+                   let lo = reconstruction.codes.min(), let hi = reconstruction.codes.max() {
+                    summary.opticalWindowCodeSpan.add(Double(hi - lo))
+                }
+                if let previousChannel26, previousChannel26 != record.channelStateWord { resetTemporal() }
+                previousChannel26 = record.channelStateWord
+                // Count only real contiguous eight-second candidate windows.
+                pulse26.ingest(record)
+                if let candidate = pulse26.candidate, candidate.unix == record.header.unix {
+                    summary.pulseCandidatesBPM.add(candidate.bpm)
+                }
+                let attempts = respiration26.attemptedBursts
+                let morphologies = respiration26.morphologyBursts
+                respiration26.ingest(record)
+                summary.respiratoryAttemptedBursts += respiration26.attemptedBursts - attempts
+                summary.morphologyBursts += respiration26.morphologyBursts - morphologies
+                if let candidate = respiration26.candidate, candidate.endUnix == record.header.unix {
+                    summary.respiratoryCandidatesRPM.add(candidate.breathsPerMinute)
+                }
+                if let m = respiration26.lastMorphology,
+                   respiration26.lastMorphologyEndUnix == record.header.unix {
+                    summary.pulseMorphologyAmplitudeADC.add(m.medianAmplitudeADC)
+                    summary.pulseMorphologyRiseADCPerSecond.add(m.medianRiseSlopeADCPerSecond)
+                    summary.pulseMorphologyHalfWidthSeconds.add(m.medianHalfWidthSeconds)
+                }
+            default: break
+            }
+        }
+    }
+
+    /// One stream at a time. No raw sample arrays retained beyond the existing
+    /// bounded estimators. Explicit budget and incomplete reporting.
+    static func run(database: HistoryDatabase, recordLimit: Int = 250_000,
+                    groupLimit: Int = 512, shouldContinue: () -> Bool = { true }) throws -> Report {
+        var report = Report()
+        var stream: Stream?
+        func finish() {
+            if var current = stream {
+                current.finishSecond()
+                report.captures.append(current.summary)
+                stream = nil
+            }
+        }
+        let complete = try database.visitRevisionEvidence { source, bytes in
+            guard shouldContinue(), report.scannedRecords < max(1, recordLimit) else { return false }
+            guard let header = V18Decoder.header(of: bytes) else { return true }
+            if stream?.summary.source != source || stream?.summary.revision != header.version {
+                finish()
+                guard report.captures.count < max(1, groupLimit) else { return false }
+                stream = Stream(summary: CaptureSummary(source: source, revision: header.version))
+            }
+            stream?.accept(bytes, unix: Int(header.unix))
+            report.scannedRecords += 1
+            return true
+        }
+        // At a budget/cancellation boundary an unfinished second may have a
+        // conflicting record immediately after the stop; do not analyze it.
+        if !complete {
+            stream?.pending = nil
+            stream?.pendingUnix = nil
+            stream?.pendingConflict = false
+        }
+        finish()
+        report.complete = complete
+        return report
+    }
+}

@@ -1052,6 +1052,7 @@ struct DiagnosticsSupportView: View {
     @State private var activityDecisionURL: URL?
     @State private var pipelineDiagnosticsURL: URL?
     @State private var revisionReport: RevisionEvidenceReplay.Report?
+    @State private var archivedResearchURL: URL?
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var anonymizeDiagnostics = true
@@ -1261,10 +1262,21 @@ struct DiagnosticsSupportView: View {
                         preparingExport = true
                         exportError = nil
                         revisionReport = nil
+                        archivedResearchURL = nil
                         Task {
                             defer { preparingExport = false }
-                            do { revisionReport = try await store.band.recoverRevisionEvidence() }
-                            catch { exportError = error.localizedDescription }
+                            do {
+                                let report = try await store.band.recoverRevisionEvidence()
+                                revisionReport = report
+                                if let analysis = report.archivedAnalysis {
+                                    let encoder = JSONEncoder()
+                                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                                    let url = FileManager.default.temporaryDirectory
+                                        .appendingPathComponent("STRAP-research-" + UUID().uuidString + ".json")
+                                    try encoder.encode(analysis).write(to: url, options: .atomic)
+                                    archivedResearchURL = url
+                                }
+                            } catch { exportError = error.localizedDescription }
                         }
                     }
                     .disabled(preparingExport || store.isPreview)
@@ -1283,6 +1295,23 @@ struct DiagnosticsSupportView: View {
                         Text("Unverified frame mirrors: \(report.unverifiedResearchMirrors) · Invalid envelopes: \(report.invalidEnvelopes) · Reassembly errors: \(report.reassemblyBadFrames)")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
+                        if let analysis = report.archivedAnalysis {
+                            Text("Archive analysis · \(analysis.decodedRecords) decoded records")
+                                .font(StrapTypography.body(12, weight: .semibold))
+                            Text("Pulse candidate windows: \(analysis.pulseCandidates) · Respiratory bursts: \(analysis.respirationCandidates) · Motion records: \(analysis.motionRecords)")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            Text("Research candidates only. Not clinical measurements or sleep-stage results.")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            if !analysis.complete {
+                                Text("Analysis stopped at its record budget or was cancelled. Report is partial.")
+                                    .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                            }
+                        }
+                        if let archivedResearchURL {
+                            ShareLink("Share private research feature report", item: archivedResearchURL)
+                        }
                         if report.cancelled || report.changedFiles > 0 {
                             Text("Import incomplete. Run again after captures stop changing.")
                                 .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)

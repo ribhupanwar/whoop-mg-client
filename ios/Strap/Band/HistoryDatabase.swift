@@ -312,6 +312,22 @@ final class HistoryDatabase {
         return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
     }
 
+    /// Ordered streaming research reader. No score, cache or ACK consumer.
+    /// The callback may stop early; false means an incomplete read.
+    func visitRevisionEvidence(_ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision IN (20,21,22,26) ORDER BY source, revision, epoch, subsec, sequence, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else {
+                throw Failure(message: "Invalid archived research record")
+            }
+            if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+        }
+    }
+
     // MARK: - Stress minute persistence
 
     /// Persist scored stress minutes for a model version. Idempotent: a minute

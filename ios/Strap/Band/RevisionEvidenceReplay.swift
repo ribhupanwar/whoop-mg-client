@@ -31,6 +31,7 @@ enum RevisionEvidenceReplay {
         var reassemblyBadFrames = 0
         var reassemblyDroppedBytes = 0
         var oversizedRows = 0
+        var archivedAnalysis: ArchivedSensorResearch.Report? = nil
         var insertedCount: Int { insertedByRevision.values.reduce(0, +) }
     }
 
