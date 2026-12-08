@@ -285,10 +285,12 @@ final class HistoryDatabase {
               frames.reduce(0, { $0 + $1.count }) <= 1_048_576 else {
             throw Failure(message: "Invalid revision evidence batch")
         }
-        let revisions: Set<UInt8> = [9,10,11,12,16,17,18,19,20,21,22,24,25,26]
+        // The historical envelope, not a known decoder number, authorizes
+        // raw evidence storage. Unknown revisions remain opaque and can
+        // never enter canonical V18 history or its ACK frontier.
         func u16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
         func u32(_ b: [UInt8], _ i: Int) -> UInt32 { UInt32(u16(b, i)) | UInt32(u16(b, i + 2)) << 16 }
-        guard frames.allSatisfy({ $0[0] == 0x2f && revisions.contains($0[1]) && u16($0, 11) < 32768 }) else {
+        guard frames.allSatisfy({ $0[0] == 0x2f && u16($0, 11) < 32768 }) else {
             throw Failure(message: "Unrecognized revision evidence envelope")
         }
         return try transaction {
