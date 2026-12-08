@@ -119,6 +119,42 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(diag.producerDiagnosis, "data_not_subscribed")
     }
 
+    func testHistoricalAndUnrelatedPacketsCannotConfirmLiveProducer() {
+        let dataUUID = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+        let commandUUID = "fd4b0003-cce1-4033-93ce-002d5875f58a"
+        var diag = RawPipelineDiagnostics()
+        diag.recordDataSubscription(true)
+        diag.recordDecoded("type51_raw") // Before the new attempt.
+        diag.recordIMUStartRequested()
+        diag.recordProducerSend(opcode: 0x51, sequence: 20)
+        diag.recordProducerSend(opcode: 0x6a, sequence: 21)
+        diag.recordProducerResponse(BandCommandResult.decode([0x24, 0, 0x51, 20, 1])!)
+        diag.recordProducerResponse(BandCommandResult.decode([0x24, 0, 0x6a, 21, 1])!)
+        XCTAssertEqual(diag.producerDiagnosis, "both_commands_acked_no_live_imu")
+
+        // A CRC-accepted historical route does not establish realtime production.
+        var historical = [UInt8](repeating: 0, count: 32)
+        historical[0] = 0x34
+        diag.recordParsedInner(characteristicUUID: dataUUID, inner: historical, wroteJSONL: true)
+        diag.recordDecoded("type52_raw")
+        diag.recordDecoded("v21_hist")
+        diag.recordRejected("type43_unrecognized")
+        XCTAssertEqual(diag.producerDiagnosis, "both_commands_acked_no_live_imu")
+        XCTAssertEqual(diag.diagnoseRawIMUPipeline(), .observed)
+
+        // A type byte on another characteristic is not a live data route.
+        var realtime = historical
+        realtime[0] = 0x33
+        diag.recordParsedInner(characteristicUUID: commandUUID, inner: realtime, wroteJSONL: true)
+        XCTAssertEqual(diag.producerDiagnosis, "both_commands_acked_no_live_imu")
+
+        // The dedicated data route has arrived, but decoding has not succeeded.
+        diag.recordParsedInner(characteristicUUID: dataUUID, inner: realtime, wroteJSONL: true)
+        XCTAssertEqual(diag.producerDiagnosis, "raw_route_received_check_layout")
+        diag.recordDecoded("type51_raw")
+        XCTAssertEqual(diag.producerDiagnosis, "live_imu_observed")
+    }
+
     func testBoundedRawIMUCaptureIsOffByDefaultAndStopsCleanly() throws {
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: "strap.raw_imu.feature_enabled.v1")
