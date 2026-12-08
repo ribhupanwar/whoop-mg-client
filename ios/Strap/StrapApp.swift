@@ -14,6 +14,7 @@ struct StrapApp: App {
                 documents: fm.urls(for: .documentDirectory, in: .userDomainMask)[0])
             restoreIssue = nil
         } catch { restoreIssue = error.localizedDescription }
+        _ = PrivateTypography.activeNames
         StrapTypography.configureUIKitAppearance()
         BackgroundSyncScheduler.shared.registerIfNeeded()
     }

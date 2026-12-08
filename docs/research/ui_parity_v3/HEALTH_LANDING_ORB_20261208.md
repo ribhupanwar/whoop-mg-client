@@ -9,3 +9,5 @@ The approved measured Home geometry was intentionally changed in cf894a85. Updat
 Public font files are absent from current head. Historical commit cad1338d records the commercial font families, but redistribution permission has not been established. Retain permitted system fallback; do not extract or redistribute binaries or weaken resource CI. Exact typography remains a blocker.
 
 No changes to health estimates, signal qualification, sleep or other algorithms.
+
+Update: [owner-supplied private typography](PRIVATE_TYPOGRAPHY_20261208.md) supports local licensed fonts; public builds continue to use fallback until private files are installed and verified.

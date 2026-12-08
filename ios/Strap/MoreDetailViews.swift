@@ -956,6 +956,8 @@ struct AppPreferencesView: View {
                         .foregroundStyle(Color.appMuted)
                         .padding(.top, 2)
                 }
+
+                PrivateTypographySettings()
             }
         }
         .navigationTitle("App Preferences")

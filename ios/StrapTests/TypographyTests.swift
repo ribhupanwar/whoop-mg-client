@@ -1,7 +1,23 @@
+import Foundation
+import SwiftUI
 import XCTest
 @testable import Strap
 
 final class TypographyTests: XCTestCase {
+    func testPrivateFontSelectionUsesExactRoleAndClosestAvailableWeight() {
+        XCTAssertEqual(StrapTypography.bodyCandidates(.regular), ["ProximaNova-Regular"])
+        XCTAssertEqual(StrapTypography.bodyCandidates(.semibold), ["ProximaNova-Semibold", "ProximaNova-Bold"])
+        XCTAssertEqual(StrapTypography.metricCandidates(.light), ["DINPro-Light", "DINPro-Regular"])
+        XCTAssertEqual(StrapTypography.metricCandidates(.bold), ["DINPro-Bold"])
+        XCTAssertEqual(PrivateTypography.firstAvailable(StrapTypography.bodyCandidates(.semibold),
+            available: ["ProximaNova-Bold"]), "ProximaNova-Bold")
+        XCTAssertNil(PrivateTypography.firstAvailable(StrapTypography.metricCandidates(.bold),
+            available: ["ProximaNova-Bold", "OTS-derived-font"]))
+        XCTAssertNil(PrivateTypography.supportedPostScriptName(Data([0, 1, 2, 3])))
+        XCTAssertFalse(PrivateTypography.supportedNames.contains("OTS-derived-font"))
+        XCTAssertFalse(StrapBackup.allowedPath("PrivateTypography/DINPro-Bold.ttf"))
+    }
+
     func testDistributableAppUsesSystemTypography() {
         XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "UIAppFonts"))
         XCTAssertNil(Bundle.main.url(forResource: "ProximaNova-Regular", withExtension: "ttf"))
