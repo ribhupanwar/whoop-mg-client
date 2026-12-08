@@ -733,6 +733,11 @@ extension NativeBandUtilizationTests {
             XCTAssertEqual(decoded.reserved, 7)
             XCTAssertEqual(decoded.epochSecondsRaw, 0x12345678)
             XCTAssertEqual(decoded.epochSubsecondsRaw, 0x1234)
+            XCTAssertEqual(decoded.timestampSeconds, Double(0x12345678) + Double(0x1234) / 32768.0, accuracy: 0.000001)
+            var carry = inner
+            carry[8] = 0; carry[9] = 0x80
+            let carried = try XCTUnwrap(DedicatedIMURawRecord.decodeVerifiedInner(carry)?.revisionOne)
+            XCTAssertEqual(carried.timestampSeconds, Double(0x12345678) + 1, accuracy: 0.000001)
             XCTAssertEqual(decoded.metricSequence, 0x89ABCDEF)
             XCTAssertEqual(decoded.subSequence, 0x4321)
             XCTAssertEqual(decoded.accelerationRangeRaw, 8)
