@@ -280,7 +280,8 @@ struct NativeDeepTelemetry: Equatable {
 /// Direct high-rate motion observations within one canonical sleep window.
 /// Never joins capture identities, fills missing seconds, or changes staging,
 /// wake-bout detection, steps or Recovery. Coverage is part of the result.
-struct ArchivedSleepMotion: Equatable, Sendable {
+struct ArchivedSleepMotion: Codable, Equatable, Sendable {
+    let source: String
     let startUnix: Int
     let endUnix: Int
     let observedSeconds: Int
@@ -308,15 +309,16 @@ struct ArchivedSleepMotion: Equatable, Sendable {
         // SQL supplies rows ordered by source, second and payload. Conflicting
         // payloads for a second are excluded entirely; identical replays count once.
         mutating func ingest(source newSource: String, bytes: [UInt8]) {
+            // Group by raw historical header before strict decoding. A malformed
+            // competing payload must not leave a valid-looking second behind.
+            guard let header = V18Decoder.header(of: bytes), header.version == 21,
+                  header.subsecQ15 < 32768 else { return }
+            let unix = Int(header.unix)
+            guard unix >= startUnix, unix < endUnix else { return }
             if source != newSource {
                 finishSource()
                 source = newSource
             }
-            guard bytes.count == 1232, bytes[0] == 0x2f, bytes[1] == 21,
-                  let record = Gen5IMUBuffer.decode(bytes) else { return }
-            let unix = Int(record.unix)
-            guard unix >= startUnix, unix < endUnix,
-                  record.rawSubsecond < 32768 else { return }
             if lastSecond != unix {
                 finishSecond()
                 lastSecond = unix
@@ -324,7 +326,8 @@ struct ArchivedSleepMotion: Equatable, Sendable {
                 conflict = false
                 // Full independent 100 Hz accel/gyro blocks, fully contained
                 // within the selected session; rail hits are not used.
-                if record.timestampSeconds >= Double(startUnix),
+                if let record = Gen5IMUBuffer.decode(bytes),
+                   record.timestampSeconds >= Double(startUnix),
                    record.timestampSeconds + 1 <= Double(endUnix),
                    record.accelerationG.allSatisfy({ axis in
                        axis.allSatisfy { $0 > -8 && $0 < Double(32767) / 4096 }
@@ -350,8 +353,8 @@ struct ArchivedSleepMotion: Equatable, Sendable {
 
         private mutating func finishSource() {
             finishSecond()
-            if count > 0, count > (best?.observedSeconds ?? 0) {
-                best = ArchivedSleepMotion(startUnix: startUnix, endUnix: endUnix,
+            if let source, count > 0, count > (best?.observedSeconds ?? 0) {
+                best = ArchivedSleepMotion(source: source, startUnix: startUnix, endUnix: endUnix,
                     observedSeconds: count,
                     meanAccelerationVariationG: accelerationSum / Double(count),
                     meanAngularSpeedDPS: rotationSum / Double(count))
