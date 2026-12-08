@@ -1584,6 +1584,16 @@ struct RecordedSensorWindowPanel: View {
                 Hint("Acceleration variation: " + String(format: "%.4f g", motion.meanAccelerationVariationG)
                     + " · Mean angular speed: " + String(format: "%.2f°/s", motion.meanAngularSpeedDPS))
             }
+            if let motion = result.motionAlignment?.max(by: { $0.pairedSeconds < $1.pairedSeconds }),
+               motion.fullAccelerationSeconds > 0 {
+                let epochSeconds = motion.epochs.reduce(0) { $0 + $1.pairedSeconds }
+                Hint("V21/V18: \(motion.pairedSeconds)/\(motion.fullAccelerationSeconds) full acceleration blocks match the saved V18 record identity and usable wear evidence, from one capture source.")
+                Hint("\(motion.epochs.count) observed 30-second epoch bins · \(epochSeconds) contained paired blocks. Gyroscope coverage is reported separately.")
+                if let difference = motion.v18AbsoluteDifferenceG.mean {
+                    Hint("Mean absolute adjacent-motion difference: " + String(format: "%.4f g", difference)
+                        + " across \(motion.v18AbsoluteDifferenceG.count) matched blocks.")
+                }
+            }
             if archive.pulseCandidates > 0 || archive.respirationCandidates > 0 {
                 Hint("Optical research windows accepted: \(archive.pulseCandidates) pulse · \(archive.respirationCandidates) respiration. These are not calibrated vital signs.")
             }
