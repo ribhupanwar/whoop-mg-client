@@ -1913,6 +1913,21 @@ final class BandLink: NSObject, ObservableObject {
             resumeHistoryProcessing()
         }
         scheduleMorningMetrics(reason: "manual_end", force: true)
+        // Run the existing durable latest-night calculation immediately.
+        // If the retained tail is stale, request the ordinary authenticated
+        // drain alongside it. Do not wait for the periodic 15-minute timer,
+        // force a wake boundary, or repeat a pull on repeated End Sleep taps.
+        if historyForegroundActive, status.isReady,
+           let peripheral, peripheral.state == .connected,
+           hrBondConfirmed, commandCharacteristic != nil,
+           drainStartedAt == nil, !hasUnsavedArchiveRecords, !isSavingHistory,
+           !historyRecoveryRunning, historyClock.permitsHistory(on: peripheral.identifier),
+           HistorySyncPolicy.shouldRefreshForManualSleepEnd(
+               now: Date(), latestRetainedUnix: retainedHistoricalSamples.last?.unix,
+               lastAttempt: lastSyncAttempt, alreadyAcknowledged: alreadyAcknowledged
+           ) {
+            readHistory()
+        }
         recalculateRetainedMetrics()
         return true
     }
