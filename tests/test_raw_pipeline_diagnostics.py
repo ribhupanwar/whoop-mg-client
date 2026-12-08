@@ -10,6 +10,7 @@ from whoop.constants import (
 )
 from whoop.framing import GEN5_PROFILE, build_frame
 from whoop.raw_pipeline_diagnostics import (
+    RawPipelineAudit,
     audit_capture_lines,
     decode_dedicated_imu_frame,
     decode_dedicated_imu_raw,
