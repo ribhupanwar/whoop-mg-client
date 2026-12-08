@@ -777,6 +777,49 @@ final class BandLink: NSObject, ObservableObject {
     /// Export anonymized passive per-layer pipeline diagnostics (BLE notification ->
     /// reassembly/CRC -> parsed inner -> raw JSONL -> decoder) plus missing-frame stage
     /// without storing peripheral UUIDs, serial numbers, or personal biometrics.
+    /// User-initiated, local-only research evidence recovery. Does not send
+    /// BLE commands, change history ACKs, or recompute any physiological score.
+    func recoverRevisionEvidence() async throws -> RevisionEvidenceReplay.Report {
+        guard drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory,
+              !historyRecoveryRunning, !rawIMUCaptureActive else {
+            throw RevisionEvidenceReplay.Failure(message: "Finish the current sync or capture before importing research records.")
+        }
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("captures", isDirectory: true)
+        let databaseURL = archiveWriter.databaseURL
+        // Reference archive is optional and stays local. A reference read
+        // failure must not prevent recovery of raw research records.
+        let sources = try? await ReferenceAccuracyArchive.shared.read()
+        let task = Task.detached(priority: .utility) {
+            let database = try HistoryDatabase(url: databaseURL)
+            var report = try RevisionEvidenceReplay.replay(directory: directory, database: database,
+                includeOlder: true, shouldContinue: { !Task.isCancelled })
+            if !Task.isCancelled && !report.cancelled {
+                var analysis = try ArchivedSensorResearch.run(database: database,
+                    shouldContinue: { !Task.isCancelled })
+                analysis.supplementalRoutes = try SupplementalRoutes.summarize(database: database,
+                    shouldContinue: { !Task.isCancelled })
+                if !Task.isCancelled {
+                    if let sources {
+                        do {
+                            analysis.nightVitals = try NightVitalReferenceAudit.run(sources: sources,
+                                database: database, shouldContinue: { !Task.isCancelled })
+                        } catch {
+                            analysis.nightVitalsUnavailableReason = "Local night comparison could not be completed; raw records retained."
+                        }
+                    } else {
+                        analysis.nightVitalsUnavailableReason = "Reference archive could not be read."
+                    }
+                }
+                report.archivedAnalysis = analysis
+            }
+            return report
+        }
+        return try await withTaskCancellationHandler(operation: {
+            try await task.value
+        }, onCancel: { task.cancel() })
+    }
+
     func exportPipelineDiagnostics() throws -> URL {
         publishPipelineDiagnostics(force: true)
         struct ExportPayload: Codable {
@@ -1222,10 +1265,27 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private func closeAndIndexSensorCapture(_ writer: CaptureWriter?) {
+        guard let writer else { return }
+        let databaseURL = archiveWriter.databaseURL
+        writer.close { url in
+            AutomaticSensorArchive.indexClosedCapture(url, databaseURL: databaseURL)
+        }
+    }
+
     /// Called only by the active UI lifecycle, not BLE background restoration.
     func historyForegroundDidBecomeActive() {
         historyForegroundActive = true
         scheduleMorningMetrics(reason: "foreground", force: true)
+        // Never await supplemental indexing before publishing morning scores.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.historyForegroundActive, self.drainStartedAt == nil,
+                  !self.isSavingHistory, !self.isAnalyzingHistory, !self.historyRecoveryRunning,
+                  !self.rawIMUCaptureActive else { return }
+            let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("captures", isDirectory: true)
+            AutomaticSensorArchive.indexRetained(directory: directory, databaseURL: self.archiveWriter.databaseURL)
+        }
         if historyPersistenceStalled { historyRecoveryPending = true }
         if drainStartedAt == nil {
             if historyRecoveryPending { recoverSavedCaptures() }
@@ -3444,7 +3504,6 @@ final class BandLink: NSObject, ObservableObject {
         UserDefaults.standard.set(writer.url.path, forKey: Keys.rawCapturePath)
         rawIMUCaptureLabel = cleanLabel
         rawIMUCaptureActive = true
-        pendingPipelineDiagnostics.recordIMUStartRequested()
         publishPipelineDiagnostics(force: true)
         rawIMUCaptureStatus = "Armed raw IMU (\(cleanLabel), \(Int(clamped))s limit). Waiting for band frames..."
 
@@ -3480,7 +3539,7 @@ final class BandLink: NSObject, ObservableObject {
                 "label": rawIMUCaptureLabel,
                 "missing_stage": pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue,
             ])
-            writer.close()
+            closeAndIndexSensorCapture(writer)
             rawCaptureWriter = nil
         }
         rawIMUCaptureActive = false
@@ -3517,6 +3576,10 @@ final class BandLink: NSObject, ObservableObject {
         // Hardware-verified WHOOP 5/MG raw IMU sequence:
         // Start: START_RAW_DATA (0x51) [0x01], then TOGGLE_IMU_MODE (0x6A) [0x01, 0x01].
         // Stop:  STOP_RAW_DATA  (0x52) [0x01], then TOGGLE_IMU_MODE (0x6A) [0x01, 0x00].
+        if wantProducer {
+            pendingPipelineDiagnostics.recordIMUStartRequested()
+            publishPipelineDiagnostics(force: true)
+        }
         let sequence = wantProducer ? RawIMUCommandSequence.startIMU : RawIMUCommandSequence.stopIMU
         for spec in sequence {
             enqueue(spec.opcode, body: spec.body)
@@ -3659,7 +3722,7 @@ final class BandLink: NSObject, ObservableObject {
         alarmWasDisabled = false
         lastAlarmAttempt = nil
         commandSeq = 1
-        captureWriter?.close()
+        closeAndIndexSensorCapture(captureWriter)
         captureWriter = nil
     }
 
@@ -4045,6 +4108,11 @@ final class BandLink: NSObject, ObservableObject {
         if next.opcode == BandCommand.setIMUStream.rawValue, next.body.count == 2, next.body[0] == 0x01 {
             workoutIMULastSent = (commandSeq, next.body[1] == 0x01)
         }
+        if next.opcode == BandCommand.startRawData.rawValue && next.body == [0x01] {
+            pendingPipelineDiagnostics.recordProducerSend(opcode: next.opcode, sequence: commandSeq)
+        } else if next.opcode == BandCommand.setIMUStream.rawValue && next.body == [0x01, 0x01] {
+            pendingPipelineDiagnostics.recordProducerSend(opcode: next.opcode, sequence: commandSeq)
+        }
         if next.opcode == BandCommand.clientHello.rawValue {
             helloExchange = BandHelloExchange(sequence: commandSeq)
         }
@@ -4177,7 +4245,7 @@ final class BandLink: NSObject, ObservableObject {
         nativeIMUClassifierReport = nil
         completedOpticalBursts = []
         opticalRRFusion = nil
-        captureWriter?.close()
+        closeAndIndexSensorCapture(captureWriter)
         captureWriter = CaptureWriter()
         lastCapturePath = captureWriter?.url.path
         if let path = lastCapturePath {
@@ -4263,7 +4331,7 @@ final class BandLink: NSObject, ObservableObject {
         drainTimer = nil
         drainStartedAt = nil
         if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
-        captureWriter?.close()
+        closeAndIndexSensorCapture(captureWriter)
         captureWriter = nil
 
         // Ordering belongs to the archive worker. Release the completed drain
@@ -4988,11 +5056,11 @@ final class BandLink: NSObject, ObservableObject {
         } else if let cmdResult = BandCommandResult.decode(inner) {
             pendingPipelineDiagnostics.recordDecoded("command_response")
             lastCommandResponse = cmdResult
-            if cmdResult.commandOpcode == BandCommand.setIMUStream.rawValue {
-                pendingPipelineDiagnostics.recordIMUCommandResult(success: cmdResult.isSuccess)
-                if cmdResult.isSuccess && rawIMUCaptureActive {
-                    rawIMUCaptureStatus = "Band ACKed IMU command — awaiting actual 0x2B/0x33/0x34 frames..."
-                }
+            // Match the actual start/enable sequence, never a stop ACK or
+            // the previous producer session's response.
+            pendingPipelineDiagnostics.recordProducerResponse(cmdResult)
+            if rawIMUCaptureActive && pendingPipelineDiagnostics.rawIMUStartAcknowledged {
+                rawIMUCaptureStatus = "Band ACKed both raw producer commands — awaiting actual 0x2B/0x33/0x34 frames..."
             }
             if !cmdResult.isSuccess {
                 commandFailureCount += 1
@@ -5714,6 +5782,10 @@ extension BandLink: CBPeripheralDelegate {
     ) {
         BLEDiagnosticLog.shared.log("notifyState uuid=\(characteristic.uuid.uuidString) notifying=\(characteristic.isNotifying) error=\(error?.localizedDescription ?? "none") gen=\(linkGeneration)")
         guard peripheral === self.peripheral else { return }
+        if characteristic.uuid == BandUUID.data {
+            pendingPipelineDiagnostics.recordDataSubscription(error == nil && characteristic.isNotifying)
+            publishPipelineDiagnostics(force: true)
+        }
         if let error {
             if characteristic.uuid == BandUUID.heartRateMeasurement {
                 hrResubscribePending = false

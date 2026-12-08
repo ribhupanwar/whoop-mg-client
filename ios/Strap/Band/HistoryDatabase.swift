@@ -114,6 +114,18 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(start)); sqlite3_bind_int64(s, 2, Int64(end))
         return try readSamples(s)
     }
+    /// Research-only archive bounds; not a continuous coverage assertion.
+    func researchSampleBounds() throws -> ClosedRange<Int>? {
+        let s = try prepare("SELECT MIN(unix), MAX(unix) FROM history_sample")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        guard sqlite3_column_type(s, 0) != SQLITE_NULL,
+              sqlite3_column_type(s, 1) != SQLITE_NULL else { return nil }
+        let first = Int(sqlite3_column_int64(s, 0))
+        let last = Int(sqlite3_column_int64(s, 1))
+        return first <= last ? first...last : nil
+    }
+
     func metadata(_ key: String) throws -> String? {
         let s = try prepare("SELECT value FROM history_meta WHERE key = ?")
         defer { sqlite3_finalize(s) }
@@ -310,6 +322,74 @@ final class HistoryDatabase {
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW else { throw failure() }
         return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
+    }
+
+    /// Ordered streaming research reader. No score, cache or ACK consumer.
+    /// The callback may stop early; false means an incomplete read.
+    func visitRevisionEvidence(_ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision != 18 ORDER BY source, revision, epoch, subsec, sequence, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else {
+                throw Failure(message: "Invalid archived research record")
+            }
+            if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+        }
+    }
+
+    /// Dedicated routes do not have a verified shared historical clock.
+    /// Preserve CRC-verified payloads in capture order, never as V18 samples.
+    func prepareSupplementalRoutes() throws {
+        try execute("CREATE TABLE IF NOT EXISTS supplemental_route (source TEXT NOT NULL, ordinal INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, ordinal, payload)) WITHOUT ROWID")
+    }
+
+    @discardableResult
+    func commitSupplementalRoutes(source: String, records: [SupplementalRoutes.Record]) throws -> Int {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              records.count <= 16,
+              records.allSatisfy({ $0.ordinal > 0 && (4...65_520).contains($0.bytes.count) && SupplementalRoutes.accepts($0.bytes) }),
+              records.reduce(0, { $0 + $1.bytes.count }) <= 1_048_576 else {
+            throw Failure(message: "Invalid supplemental route batch")
+        }
+        return try transaction {
+            let st = try prepare("INSERT OR IGNORE INTO supplemental_route(source, ordinal, payload) VALUES (?, ?, ?)")
+            defer { sqlite3_finalize(st) }
+            var changed = 0
+            for record in records {
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 2, Int64(record.ordinal)) == SQLITE_OK else { throw failure() }
+                let data = Data(record.bytes)
+                let status = data.withUnsafeBytes {
+                    sqlite3_bind_blob(st, 3, $0.baseAddress, Int32(data.count), transient)
+                }
+                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            return changed
+        }
+    }
+
+    func visitSupplementalRoutes(_ visit: (String, Int, [UInt8]) throws -> Bool) throws -> Bool {
+        let exists = try prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='supplemental_route'")
+        let status = sqlite3_step(exists)
+        sqlite3_finalize(exists)
+        if status == SQLITE_DONE { return true }
+        guard status == SQLITE_ROW else { throw failure() }
+        let st = try prepare("SELECT source, ordinal, payload FROM supplemental_route ORDER BY source, ordinal, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (4...65_520).contains(Int(sqlite3_column_bytes(st, 2))) else { throw failure() }
+            let ordinal = Int(sqlite3_column_int64(st, 1))
+            guard ordinal > 0 else { throw Failure(message: "Invalid supplemental route ordinal") }
+            if try !visit(String(cString: source), ordinal, [UInt8](blob(st, column: 2))) { return false }
+        }
     }
 
     // MARK: - Stress minute persistence

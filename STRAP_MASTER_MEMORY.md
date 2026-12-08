@@ -20,6 +20,10 @@ Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a
 
 Current capture counts, 13/15 local checks, literal scope result and unchanged model/project/packaging/policy hashes: [CAPTURE_EXTENSION_VALIDATION_20261208.json](docs/research/ui_parity_v3/CAPTURE_EXTENSION_VALIDATION_20261208.json).
 
+## Retained research evidence follow-up — 2026-12-08 IST
+
+- New opt-in CRC-verified research import uses retained local captures and the existing revision evidence table, with independent checkpoints and no changes to BLE commands, ACKs or physiological algorithms. The follow-up streams archived V20/V21/V22/V26 records through existing research analyzers and exports private per-capture feature summaries, without adding work to sleep publication. See [research import notes](docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md). Native CI and actual retained-capture replay must still be executed; no acquisition or accuracy claim.
+
 ## Mandatory start/end protocol
 
 1. Read AGENTS.md, this file and docs/ALGORITHM_FREEZE.md before making changes.
@@ -122,3 +126,11 @@ The following entry preserves the earlier 43-capture/15-method checkpoint, subse
 - Continued from `578f8ab559444f08c34d79e4323a1bc9bbc3b2b5`. The supplied Home and detail screenshots informed the floating four-tab capsule, the Coach-only layout on pushed metric detail routes, and Home's centered date control, streak, battery indicator, monitor cards and outlook surface. The 402 pt viewport uses an 11 pt outer navigation inset, a 12 pt gap and a 58 pt Coach control. The reference dimensions were normalized by viewport width.
 - Extended the native fixture to record the date and tab geometry, require the centered date and exercise hiding and restoring the capsule on Sleep navigation. Raw owner screenshots and font binaries stay outside the commit. CI for the prior head passed on both phone profiles. Run the new head's full matrix and compare its new native captures before certifying this pass.
 - The owner authorized reference matching in this pass. Licensed faces use the existing private build and import paths. Physical iPhone validation of that private configuration and exact motion or pixel acceptance remain open. The changed paths are presentation and capture tests.
+
+## 2026-12-08 — retained revision coverage and vital alignment
+
+- Extended research PR #521 to inventory all retained non-V18 versions, reuse strict R16/R17 ECG decoders, and preserve unresolved layouts as opaque. Added exact reference-night V18 temperature and three oxygen candidate comparisons against the owner's official physiological_cycles export. No new physiological calibration, sleep algorithm, BLE command or ACK behavior. Native and real replay validation pending; no merge while checks are incomplete. See docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md.
+
+## 2026-12-08 — automatic supplemental archive / acquisition diagnosis
+
+- PR #521: closed captures are automatically indexed off the morning-score/ACK path; bounded foreground backlog and explicit all-retained replay; separate raw live-route archive, source-order dedup and strict decoder summaries. Start and enable response tracking is sequence-matched, with separate data-subscription status. No persistent firmware flags or new commands, no score arithmetic changes. Private historical V20/V21 observations confirm acquisition is possible; latest non-transmission cause still requires paired command and notification capture. Native CI and device verification pending. See docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md.

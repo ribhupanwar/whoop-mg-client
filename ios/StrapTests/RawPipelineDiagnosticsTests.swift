@@ -94,6 +94,31 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(RawPipelineDiagnostics.shortCharacteristicName("A1B2C3D4-0000-0000-0000-111122223333"), "a1b2c3d4")
     }
 
+    func testProducerAttemptRequiresMatchingStartAndEnableResponses() {
+        var diag = RawPipelineDiagnostics()
+        XCTAssertEqual(diag.producerDiagnosis, "not_requested")
+        diag.recordDecoded("v21_hist")
+        diag.recordIMUStartRequested()
+        diag.recordDataSubscription(true)
+        diag.recordProducerSend(opcode: 0x51, sequence: 10)
+        diag.recordProducerSend(opcode: 0x6a, sequence: 11)
+        diag.recordProducerResponse(BandCommandResult.decode([0x24, 0, 0x6a, 12, 1])!)
+        XCTAssertFalse(diag.rawIMUStartAcknowledged)
+        diag.recordProducerResponse(BandCommandResult.decode([0x24, 0, 0x51, 10, 1])!)
+        XCTAssertEqual(diag.producerDiagnosis, "awaiting_producer_responses")
+        diag.recordProducerResponse(BandCommandResult.decode([0x24, 0, 0x6a, 11, 1])!)
+        XCTAssertEqual(diag.producerDiagnosis, "both_commands_acked_no_live_imu")
+        diag.recordDecoded("type43_imu")
+        XCTAssertEqual(diag.producerDiagnosis, "live_imu_observed")
+        diag.recordIMUStartRequested()
+        diag.recordProducerSend(opcode: 0x51, sequence: 13)
+        diag.recordProducerSend(opcode: 0x6a, sequence: 14)
+        diag.recordProducerResponse(BandCommandResult.decode([0x24, 0, 0x51, 13, 3])!)
+        XCTAssertEqual(diag.producerDiagnosis, "producer_command_rejected")
+        diag.recordDataSubscription(false)
+        XCTAssertEqual(diag.producerDiagnosis, "data_not_subscribed")
+    }
+
     func testBoundedRawIMUCaptureIsOffByDefaultAndStopsCleanly() throws {
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: "strap.raw_imu.feature_enabled.v1")

@@ -1053,6 +1053,8 @@ struct DiagnosticsSupportView: View {
     @State private var exportURL: URL?
     @State private var activityDecisionURL: URL?
     @State private var pipelineDiagnosticsURL: URL?
+    @State private var revisionReport: RevisionEvidenceReplay.Report?
+    @State private var archivedResearchURL: URL?
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var anonymizeDiagnostics = true
@@ -1101,6 +1103,7 @@ struct DiagnosticsSupportView: View {
                     Divider().background(Color.appLine)
                     let pipeline = store.band.rawPipelineDiagnostics
                     infoRow("Raw IMU Missing Stage", value: pipeline.diagnoseRawIMUPipeline().rawValue)
+                    infoRow("Raw Producer Attempt", value: store.band.rawPipelineDiagnostics.producerDiagnosis)
                     Divider().background(Color.appLine)
                     infoRow("BLE Chunks / Frames / Drops", value: "\(pipeline.totalDataNotifications) / \(pipeline.reassembledFramesByCharacteristic["fd4b0005_data", default: 0]) / \(pipeline.totalDataReassemblyDrops)")
                     Divider().background(Color.appLine)
@@ -1256,6 +1259,98 @@ struct DiagnosticsSupportView: View {
                     }
                     if let pipelineDiagnosticsURL {
                         ShareLink("Share Pipeline Diagnostics JSON", item: pipelineDiagnosticsURL)
+                    }
+
+                    Button("Recover raw research records") {
+                        preparingExport = true
+                        exportError = nil
+                        revisionReport = nil
+                        archivedResearchURL = nil
+                        Task {
+                            defer { preparingExport = false }
+                            do {
+                                let report = try await store.band.recoverRevisionEvidence()
+                                revisionReport = report
+                                if let analysis = report.archivedAnalysis {
+                                    let encoder = JSONEncoder()
+                                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                                    let url = FileManager.default.temporaryDirectory
+                                        .appendingPathComponent("STRAP-research-" + UUID().uuidString + ".json")
+                                    try encoder.encode(analysis).write(to: url, options: .atomic)
+                                    archivedResearchURL = url
+                                }
+                            } catch { exportError = error.localizedDescription }
+                        }
+                    }
+                    .disabled(preparingExport || store.isPreview)
+                    .accessibilityIdentifier("diagnostics.recoverRevisionEvidence")
+                    Text("Local research only. Reads retained CRC-verified captures. No new band commands or changes to sleep, HRV or Recovery.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if let report = revisionReport {
+                        Text("New raw records: \(report.insertedCount) · Files scanned: \(report.scannedFiles) · Already indexed: \(report.unchangedFiles)")
+                            .font(StrapTypography.body(12, weight: .semibold))
+                        ForEach(report.observedByRevision.keys.sorted(), id: \.self) { revision in
+                            Text("V\(revision): \(report.observedByRevision[revision, default: 0]) observed · \(report.structurallyDecodedByRevision[revision, default: 0]) structurally decoded · \(report.insertedByRevision[revision, default: 0]) newly retained")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                        ForEach(report.supplementalObservedByType.keys.sorted(), id: \.self) { type in
+                            Text(String(format: "0x%02X: %d observed · %d newly archived", type,
+                                        report.supplementalObservedByType[type, default: 0],
+                                        report.supplementalInsertedByType[type, default: 0]))
+                                .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                        }
+                        Text("Unverified frame mirrors: \(report.unverifiedResearchMirrors) · Invalid envelopes: \(report.invalidEnvelopes) · Reassembly errors: \(report.reassemblyBadFrames)")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                        if let analysis = report.archivedAnalysis {
+                            Text("Archive analysis · \(analysis.decodedRecords) decoded records")
+                                .font(StrapTypography.body(12, weight: .semibold))
+                            Text("Pulse candidate windows: \(analysis.pulseCandidates) · Respiratory bursts: \(analysis.respirationCandidates) · Motion records: \(analysis.motionRecords)")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            Text("ECG sample codes: \(analysis.ecgSamples) · Opaque records: \(analysis.opaqueRecords)")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            if let routes = analysis.supplementalRoutes {
+                                Text("Supplemental routes · \(routes.observedByType.values.reduce(0, +)) observed · \(routes.decodedByType.values.reduce(0, +)) decoded")
+                                    .font(StrapTypography.body(12, weight: .semibold))
+                                Text("Acceleration samples/axis: \(routes.accelerationSamplesPerAxis) · Gyro: \(routes.gyroSamplesPerAxis) · ECG samples: \(routes.ecgSamples)")
+                                    .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                                if !routes.complete {
+                                    Text("Supplemental report partial").font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                                }
+                            }
+                            if let vitals = analysis.nightVitals {
+                                Text("Same-window reference audit · \(vitals.nights.count)/\(vitals.overlappingArchiveNights) nights scanned")
+                                    .font(StrapTypography.body(12, weight: .semibold))
+                                Text("Skin-temperature pairs: \(vitals.skinComparison.pairedNights) · High-signal oxygen pairs: \(vitals.oxygenHighSignalComparison.pairedNights)")
+                                    .font(StrapTypography.body(11))
+                                    .foregroundStyle(Color.appMuted)
+                                if !vitals.complete {
+                                    Text("Night comparison partial; not an accuracy certification.")
+                                        .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                                }
+                            }
+                            if let reason = analysis.nightVitalsUnavailableReason {
+                                Text(reason).font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                            }
+                            Text("Research candidates only. Not clinical measurements or sleep-stage results.")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            if !analysis.complete {
+                                Text("Analysis stopped at its record budget or was cancelled. Report is partial.")
+                                    .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                            }
+                        }
+                        if let archivedResearchURL {
+                            ShareLink("Share private research feature report", item: archivedResearchURL)
+                        }
+                        if report.cancelled || report.changedFiles > 0 {
+                            Text("Import incomplete. Run again after captures stop changing.")
+                                .font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+                        }
                     }
 
                     if let rawPath = store.band.lastRawCapturePath ?? store.band.lastCapturePath,
