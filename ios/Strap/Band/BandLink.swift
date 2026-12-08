@@ -2122,7 +2122,16 @@ final class BandLink: NSObject, ObservableObject {
                     guard let self else { return }
                     self.morningPassRunning = false
                     if !self.morningPassPending && self.upgradeReconciliationPending && !self.isAnalyzingHistory {
-                        self.attemptUpgradeSettlementIfReady(samples: self.retainedHistoricalSamples)
+                        if SleepUpgradeReconciliation.hasStaleCanonicalSleepDay(
+                            summary: self.summary, days: self.days
+                        ) {
+                            // Bounded publication does not update canonical daily history.
+                            // Reconcile it on the existing full-history queue; never settle
+                            // the upgrade against stale daily bounds.
+                            self.recalculateRetainedMetrics()
+                        } else {
+                            self.attemptUpgradeSettlementIfReady(samples: self.retainedHistoricalSamples)
+                        }
                     }
                     guard self.morningPassPending else { return }
                     let coalescedReason = self.pendingMorningReason ?? "coalesced"
@@ -4591,6 +4600,8 @@ final class BandLink: NSObject, ObservableObject {
     private func persistSnapshotAndAttemptUpgradeSettlement(samples: [V18Sample]) {
         upgradeSettlementToken &+= 1
         let settlementToken = upgradeSettlementToken
+        let publishedGeneration = sleepPublicationGeneration
+        let canonicalGeneration = canonicalSleepGeneration
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
         let initialSettlement = SleepUpgradeReconciliation.evaluateSettlement(
             summary: summary,
@@ -4606,7 +4617,9 @@ final class BandLink: NSObject, ObservableObject {
                 || metricsRefreshPending
         )
         persistMetricsSnapshot { [weak self] saved in
-            guard let self, self.upgradeSettlementToken == settlementToken else { return }
+            guard let self, self.upgradeSettlementToken == settlementToken,
+                  self.sleepPublicationGeneration == publishedGeneration,
+                  self.canonicalSleepGeneration == canonicalGeneration else { return }
             guard saved, initialSettlement.persistReconciledStamp else { return }
             let finalSettlement = SleepUpgradeReconciliation.evaluateSettlement(
                 summary: self.summary,

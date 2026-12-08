@@ -82,11 +82,30 @@ enum SleepUpgradeReconciliation {
             if !latest.isComplete || savedSummary?.latestSleepPublicationPending == true {
                 return .reconcileNeeded(reason: "incomplete_or_pending_latest_sleep")
             }
+            if hasStaleCanonicalSleepDay(summary: savedSummary, days: savedDays) {
+                return .reconcileNeeded(reason: "mismatched_saved_sleep_day")
+            }
             if savedSleepAnalysis == nil && savedEstimatedPerformance == nil {
                 return .reconcileNeeded(reason: "missing_sleep_performance")
             }
         }
         return .upToDate
+    }
+
+    /// A bounded morning pass can publish a corrected SleepSession before
+    /// the full-history pass updates the saved DayMetrics for that wake day.
+    /// Never mark that inconsistent snapshot as a completed upgrade. An
+    /// empty/older-only day archive is not itself a conflicting saved score.
+    static func hasStaleCanonicalSleepDay(summary: CaptureSummary?, days: [DayMetrics],
+                                          calendar: Calendar = .current) -> Bool {
+        guard let latest = summary?.latestSleepSession, latest.isComplete else { return false }
+        let wake = Date(timeIntervalSince1970: Double(latest.endUnix - 1))
+        let recorded = SleepReliabilityV5.wakeDayCalendar(for: latest, fallback: calendar)
+        let key = JournalStore.dayKey(for: wake, calendar: recorded)
+        let fallback = JournalStore.dayKey(for: wake, calendar: calendar)
+        let current = days.filter { $0.dateKey == key || $0.dateKey == fallback }
+        guard !current.isEmpty else { return false }
+        return DailyAnalysis.recoveryDay(for: latest, in: current, calendar: calendar) == nil
     }
 
     /// Only persist the current build stamp once durable SQLite reconciliation
@@ -106,6 +125,7 @@ enum SleepUpgradeReconciliation {
         }
         guard let summary else { return samples.isEmpty && !days.isEmpty }
         if summary.latestSleepPublicationPending { return false }
+        if hasStaleCanonicalSleepDay(summary: summary, days: days) { return false }
         if let latest = summary.latestSleepSession {
             return latest.isComplete || latest.isEdited
         }

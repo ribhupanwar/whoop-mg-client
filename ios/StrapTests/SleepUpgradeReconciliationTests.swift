@@ -571,3 +571,45 @@ final class SleepUpgradeReconciliationTests: XCTestCase {
         )
     }
 }
+
+
+extension SleepUpgradeReconciliationTests {
+    func testUpgradeSettlementRejectsStaleWakeDayAfterBoundedRepair() throws {
+        let start = nightStart
+        let end = start + 6 * 3600
+        let rows = makeRows(from: start, to: end)
+        let session = SleepSession.make(samples: rows, period: SleepPeriod(
+            startUnix: start, endUnix: end - 1, quietFraction: 1,
+            meanHR: 54, wakeEvents: 0))
+        XCTAssertTrue(session.isComplete)
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [session]
+        summary.confirmedOnsetSessionID = session.lifecycleID
+        summary.confirmedWakeSessionID = session.lifecycleID
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: session)
+        let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(end - 1)),
+                                      calendar: calendar)
+        let stale = DayMetrics(dateKey: key, state: "sleep", restingHR: 64,
+            lnRMSSD: 4, hrvWindowSeconds: 300, sleepHours: 7,
+            sleepStartUnix: start - 3600, sleepEndUnix: end - 1,
+            strain: nil, steps: nil, sleepDurationReliable: true)
+        let correct = DayMetrics(dateKey: key, state: "sleep", restingHR: 54,
+            lnRMSSD: 4, hrvWindowSeconds: 300, sleepHours: 6,
+            sleepStartUnix: start, sleepEndUnix: end - 1,
+            strain: nil, steps: nil, sleepDurationReliable: true)
+        XCTAssertTrue(SleepUpgradeReconciliation.hasStaleCanonicalSleepDay(
+            summary: summary, days: [stale], calendar: calendar))
+        let blocked = SleepUpgradeReconciliation.evaluateSettlement(summary: summary,
+            days: [stale], samples: rows, hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false, hasPendingLocalWork: false)
+        XCTAssertFalse(blocked.persistReconciledStamp)
+        XCTAssertFalse(blocked.clearReconcilingFlag)
+        XCTAssertFalse(SleepUpgradeReconciliation.hasStaleCanonicalSleepDay(
+            summary: summary, days: [correct], calendar: calendar))
+        let settled = SleepUpgradeReconciliation.evaluateSettlement(summary: summary,
+            days: [correct], samples: rows, hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false, hasPendingLocalWork: false)
+        XCTAssertTrue(settled.persistReconciledStamp)
+        XCTAssertTrue(settled.clearReconcilingFlag)
+    }
+}
