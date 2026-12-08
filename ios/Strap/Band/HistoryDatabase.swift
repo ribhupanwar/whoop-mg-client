@@ -285,10 +285,12 @@ final class HistoryDatabase {
               frames.reduce(0, { $0 + $1.count }) <= 1_048_576 else {
             throw Failure(message: "Invalid revision evidence batch")
         }
-        let revisions: Set<UInt8> = [9,10,11,12,16,17,18,19,20,21,22,24,25,26]
+        // The historical envelope, not a known decoder number, authorizes
+        // raw evidence storage. Unknown revisions remain opaque and can
+        // never enter canonical V18 history or its ACK frontier.
         func u16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
         func u32(_ b: [UInt8], _ i: Int) -> UInt32 { UInt32(u16(b, i)) | UInt32(u16(b, i + 2)) << 16 }
-        guard frames.allSatisfy({ $0[0] == 0x2f && revisions.contains($0[1]) && u16($0, 11) < 32768 }) else {
+        guard frames.allSatisfy({ $0[0] == 0x2f && u16($0, 11) < 32768 }) else {
             throw Failure(message: "Unrecognized revision evidence envelope")
         }
         return try transaction {
@@ -336,6 +338,31 @@ final class HistoryDatabase {
                   (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else {
                 throw Failure(message: "Invalid archived research record")
             }
+            if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+        }
+    }
+
+    /// Read only the requested canonical time window; no raw replay, writes,
+    /// physiological calculations or changes to history acknowledgement state.
+    /// Preserve every retained non-V18 revision, including opaque layouts.
+    /// V18 already has its own canonical history_sample table. Header epoch
+    /// selects the half-open window; dedicated routes have no verified clock.
+    /// Preserve capture identity and order so decoders cannot stitch streams.
+    func visitRecordedSensorEvidence(startUnix: Int, endUnix: Int,
+                                     _ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        guard startUnix >= 0, endUnix > startUnix,
+              endUnix - startUnix <= 26 * 3600 else {
+            throw Failure(message: "Invalid recorded sensor window")
+        }
+        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision != 18 AND epoch >= ? AND epoch < ? ORDER BY source, revision, epoch, subsec, sequence, payload")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_int64(st, 1, Int64(startUnix)) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, Int64(endUnix)) == SQLITE_OK else { throw failure() }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else { throw failure() }
             if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
         }
     }

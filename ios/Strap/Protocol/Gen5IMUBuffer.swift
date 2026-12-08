@@ -187,18 +187,30 @@ struct IMURhythmWindow: Equatable {
 }
 
 
-/// Dedicated Type 51/52 candidate layout (NOOP and whoop-rs). Input is
-/// CRC-validated padded Gen5 inner, not a complete frame. The physical
-/// scale, signedness, cadence and timestamp are not independently verified.
+/// Dedicated Type 51/52 decoder. Revision one uses the 5.83.0 binary-backed
+/// header and signed samples; other revisions retain the pre-existing raw
+/// candidate path. Physical scaling and sensor-clock calibration are unverified.
 struct DedicatedIMURawRecord: Equatable {
     let packetType: UInt8
     let accelerometer: [[UInt16]]
     let gyroscope: [[UInt16]]
     let alignmentBytes: [UInt8]
+    /// Revision-one metadata and signed sample codes from the 24-byte
+    /// ValueBlueprint. The original u16 views preserve wire compatibility.
+    let revisionOne: App583DedicatedIMUEvidence?
 
     static func decodeVerifiedInner(_ bytes: [UInt8]) -> Self? {
         guard bytes.count >= 20, bytes.count <= 65_520,
               bytes[0] == 51 || bytes[0] == 52 else { return nil }
+        if bytes[1] == 1 {
+            // One ingress for live BandLink and archive consumers. A malformed
+            // revision-one packet must never fall through to legacy offsets.
+            guard let packet = App583DedicatedIMUEvidence.decodeVerifiedInner(bytes) else { return nil }
+            return Self(packetType: packet.packetType,
+                        accelerometer: packet.acceleration.map { $0.map { UInt16(bitPattern: $0) } },
+                        gyroscope: packet.gyroscope.map { $0.map { UInt16(bitPattern: $0) } },
+                        alignmentBytes: packet.padding, revisionOne: packet)
+        }
         func word(_ index: Int) -> UInt16 {
             UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
         }
@@ -217,10 +229,78 @@ struct DedicatedIMURawRecord: Equatable {
             }
         }
         return Self(packetType: bytes[0], accelerometer: axes(20, a),
-                    gyroscope: axes(gyroStart, g), alignmentBytes: Array(bytes[end..<aligned]))
+                    gyroscope: axes(gyroStart, g), alignmentBytes: Array(bytes[end..<aligned]),
+                    revisionOne: nil)
     }
 
     /// Validate full Gen5 Puffin wire framing (CRC16 + CRC32) before slicing offset 28+.
+    static func decodeVerifiedFrame(_ frame: [UInt8]) -> Self? {
+        guard let inner = Gen5Frame.parse(frame) else { return nil }
+        return decodeVerifiedInner(inner)
+    }
+}
+
+
+/// WHOOP iOS 5.83.0 build 805928 IMUPacket.ValueBlueprint structural
+/// layout. Keep distinct from the historical 20-byte candidate until
+/// retained hardware packets establish which route/revision uses it.
+/// Unscaled signed sensor codes and Unix timestamp; no physiological score input.
+struct App583DedicatedIMUEvidence: Equatable {
+    let packetType: UInt8
+    let revision: UInt8
+    let flags: UInt8
+    let reserved: UInt8
+    let epochSecondsRaw: UInt32
+    let epochSubsecondsRaw: UInt16
+    let metricSequence: UInt32
+    let subSequence: UInt16
+    let accelerationRangeRaw: UInt8
+    let gyroRangeRaw: UInt8
+    let sampleRateRaw: UInt16
+    let acceleration: [[Int16]]
+    let gyroscope: [[Int16]]
+    let padding: [UInt8]
+
+    /// WHOOP 5.83.0 EpochWith16BitSubseconds converts the stored word
+    /// using a Q15 divisor and Foundation.Date(timeIntervalSince1970:).
+    /// Preserve the full wire word, including a fractional carry >= 1.
+    /// This is device time, never the phone's BLE receipt time.
+    var timestampSeconds: Double {
+        Double(epochSecondsRaw) + Double(epochSubsecondsRaw) / 32768.0
+    }
+
+    /// Explicit research decoder. Caller supplies a CRC-verified inner
+    /// frame. The app parser requires packet revision 1. Hardware replay remains required.
+    static func decodeVerifiedInner(_ b: [UInt8]) -> Self? {
+        guard b.count >= 24, b.count <= 65_520, b[1] == 1,
+              b[0] == 51 || b[0] == 52 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(b[i]) | UInt16(b[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        let a = Int(u16(20)), g = Int(u16(22))
+        guard a > 0 || g > 0 else { return nil }
+        let capacity = b.count - 24
+        guard a <= capacity / 6, g <= (capacity - 6 * a) / 6 else { return nil }
+        let gyroStart = 24 + 6 * a
+        let end = gyroStart + 6 * g
+        guard (end + 3) / 4 * 4 == b.count,
+              b[end..<b.count].allSatisfy({ $0 == 0 }) else { return nil }
+        func axes(_ start: Int, _ count: Int) -> [[Int16]] {
+            (0..<3).map { axis in
+                (0..<count).map { i in Int16(bitPattern: u16(start + 2 * (axis * count + i))) }
+            }
+        }
+        return Self(packetType: b[0], revision: b[1], flags: b[2], reserved: b[3],
+                    epochSecondsRaw: u32(4), epochSubsecondsRaw: u16(8),
+                    metricSequence: u32(10), subSequence: u16(14),
+                    accelerationRangeRaw: b[16], gyroRangeRaw: b[17], sampleRateRaw: u16(18),
+                    acceleration: axes(24, a), gyroscope: axes(gyroStart, g),
+                    padding: Array(b[end..<b.count]))
+    }
+
     static func decodeVerifiedFrame(_ frame: [UInt8]) -> Self? {
         guard let inner = Gen5Frame.parse(frame) else { return nil }
         return decodeVerifiedInner(inner)

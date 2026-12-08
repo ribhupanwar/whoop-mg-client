@@ -30,6 +30,7 @@ struct HealthView: View {
                         .accessibilityIdentifier("health.metrics.updating")
                 }
                 fiveMetricGrid
+                if !demo { nightlyBandOxygenEstimate }
                 shareSummary
                 NavigationLink {
                     healthInformation
@@ -118,6 +119,45 @@ struct HealthView: View {
             skinTemperatureCard
         }
         .padding(.bottom, 18)
+    }
+
+    // A separate, unvalidated wearable estimate, not the measured SpO2
+    // tile. Preserve the existing safety contract and measured vital counts.
+    private var nightlyBandOxygenEstimate: some View {
+        let evidence = monitor[.oxygen].nightlyOxygenBurstSummary
+        let updating = monitor.freshness == .recalculating
+        return Panel {
+            CardHead(title: "Nightly band oxygen estimate")
+            if updating {
+                Text("Updating the saved night…")
+                    .font(StrapTypography.body(13))
+                    .foregroundStyle(Color.appMuted)
+            } else if let evidence, let estimate = evidence.displayEstimate {
+                Text(String(format: "%.1f%%", estimate))
+                    .font(StrapTypography.metric(28, weight: .bold))
+                    .foregroundStyle(Color.appFG)
+                    .monospacedDigit()
+                    .accessibilityLabel("Unvalidated band oxygen estimate " + String(format: "%.1f percent", estimate))
+                    .accessibilityIdentifier("health.oxygen.bandEstimate")
+                Text("\(evidence.qualifyingWindows) of \(evidence.observedWindows) bursts · \(evidence.validSeconds) valid seconds")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            } else {
+                Text("Not enough qualifying nighttime bursts")
+                    .font(StrapTypography.body(13))
+                    .foregroundStyle(Color.appMuted)
+                if let evidence {
+                    Text("\(evidence.qualifyingWindows) qualifying bursts · at least two needed")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
+            Text("V18 band estimate · median of burst medians. Unvalidated; not a calibrated oxygen measurement or for medical decisions.")
+                .font(StrapTypography.body(11))
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, 14)
     }
 
     // Show a baseline-relative *candidate* only after seven qualifying prior
@@ -719,9 +759,18 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let raw = store.band.dedicatedIMURaw {
-                Text("Type-\(raw.packetType) raw IMU candidate: \(raw.accelerometer.first?.count ?? 0) accel / \(raw.gyroscope.first?.count ?? 0) gyro words per axis · scale unverified")
-                    .font(StrapTypography.body(12))
-                    .foregroundStyle(Color.appMuted)
+                if let packet = raw.revisionOne {
+                    Text("Type-\(packet.packetType) revision 1: \(packet.acceleration.first?.count ?? 0) accel / \(packet.gyroscope.first?.count ?? 0) gyro signed samples per axis")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                    Text("Rate word \(packet.sampleRateRaw) · range words \(packet.accelerationRangeRaw)/\(packet.gyroRangeRaw) · physical units unverified")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                } else {
+                    Text("Type-\(raw.packetType) raw IMU candidate: \(raw.accelerometer.first?.count ?? 0) accel / \(raw.gyroscope.first?.count ?? 0) gyro words per axis · scale unverified")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
             }
             if let motion = store.band.liveIMUTelemetry {
                 let measuredAt = Date(timeIntervalSince1970: Double(motion.unix))

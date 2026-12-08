@@ -181,6 +181,50 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertEqual(after.withinCount, before.withinCount)
     }
 
+    func testNightlyBurstEstimatePersistsAndRemainsSeparateFromMeasuredOxygen() throws {
+        var current = day(0)
+        let bursts = DayMetrics.OxygenBurstSummary(medianOfWindowMedians: 96.5,
+            observedWindows: 4, qualifyingWindows: 3, validSeconds: 30)
+        current.oxygenBurstSummary = bursts
+        let restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(current))
+        let report = HealthMonitor.make(days: [restored], session: session, calendar: calendar)
+        XCTAssertEqual(report[.oxygen].nightlyOxygenBurstSummary?.displayEstimate, 96.5)
+        XCTAssertEqual(report[.oxygen].nightlyOxygenCandidate, 97)
+        XCTAssertNil(report[.oxygen].value)
+        XCTAssertFalse(report[.oxygen].verifiedWithinRange)
+        XCTAssertEqual(report.availableCount, HealthMonitor.make(days: [day(0)],
+            session: session, calendar: calendar).availableCount)
+        XCTAssertNil(HealthMonitor.make(days: [restored], session: nil,
+            calendar: calendar)[.oxygen].nightlyOxygenBurstSummary)
+        XCTAssertNil(HealthMonitor.make(days: [restored], session: SleepSession.make(samples: [],
+            period: SleepPeriod(startUnix: end - 3500, endUnix: end - 1,
+            quietFraction: 1, meanHR: 60, wakeEvents: 0)), calendar: calendar)[.oxygen].nightlyOxygenBurstSummary)
+    }
+
+    func testBurstSummaryRejectsInsufficientOrInvalidEvidence() {
+        XCTAssertNil(DayMetrics.OxygenBurstSummary(medianOfWindowMedians: 96,
+            observedWindows: 1, qualifyingWindows: 1, validSeconds: 30).displayEstimate)
+        XCTAssertNil(DayMetrics.OxygenBurstSummary(medianOfWindowMedians: 96,
+            observedWindows: 2, qualifyingWindows: 2, validSeconds: 9).displayEstimate)
+        XCTAssertNil(DayMetrics.OxygenBurstSummary(medianOfWindowMedians: 101,
+            observedWindows: 2, qualifyingWindows: 2, validSeconds: 10).displayEstimate)
+        XCTAssertNil(DayMetrics.OxygenBurstSummary(medianOfWindowMedians: 96,
+            observedWindows: 1, qualifyingWindows: 2, validSeconds: 10).displayEstimate)
+    }
+
+    func testExactNightMergeFillsBurstEvidenceWithoutChangingLegacyMean() {
+        let old = day(0)
+        var fresh = old
+        fresh.oxygenBurstSummary = .init(medianOfWindowMedians: 95,
+            observedWindows: 2, qualifyingWindows: 2, validSeconds: 10)
+        let merged = DailyAnalysis.mergeDay(previous: old, fresh: fresh, replacesSleep: false)
+        XCTAssertEqual(merged.oxygenBurstSummary, fresh.oxygenBurstSummary)
+        XCTAssertEqual(merged.oxygenCandidatePct, old.oxygenCandidatePct)
+        XCTAssertEqual(merged.restingHR, old.restingHR)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: fresh, fresh: day(1),
+            replacesSleep: true).oxygenBurstSummary)
+    }
+
     func testSavedOxygenCandidateRoundTripsWithoutBecomingMeasuredValue() throws {
         let restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(day(0)))
         XCTAssertEqual(restored.oxygenCandidatePct, 97)

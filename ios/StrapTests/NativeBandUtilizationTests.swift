@@ -474,6 +474,24 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(result.acceptedSeconds, 25)
     }
 
+    func testOxygenBurstRejectsConflictingValidSecondsAndKeepsStatusReplay() {
+        func row(_ unix: UInt32, _ raw: Int) -> V18Sample {
+            let decoded = V18Decoder.spo2Candidate(raw: raw)
+            return V18Sample(header: BandRecordHeader(version: 18, flags: 128,
+                recordIndex: unix, unix: unix, subsecQ15: 0), heartRate: 60,
+                spo2CandidateRaw: raw, spo2CandidatePct: decoded.pct, spo2CandidateKind: decoded.kind)
+        }
+        let burst1 = (0..<6).map { row(UInt32(100 + $0), 94) }
+        let burst2 = (0..<5).map { row(UInt32(200 + $0), 98) }
+        let rows = burst1 + burst2 + [row(100, 91), row(200, 128)]
+        let evidence = OxygenWindowEvidence.calculate(rows)
+        XCTAssertEqual(evidence.acceptedSeconds, 10)
+        XCTAssertEqual(evidence.acceptedWindows, 2)
+        XCTAssertEqual(evidence.nightlySummary.displayEstimate, 96)
+        XCTAssertEqual(OxygenWindowEvidence.calculate(Array(rows.reversed())), evidence)
+        XCTAssertNil(OxygenWindowEvidence.calculate(burst1).nightlySummary.displayEstimate)
+    }
+
     func testOxygenWindowNightMedianResistsAnOutlyingBurst() {
         func row(_ unix: UInt32, _ value: Int) -> V18Sample {
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: unix, unix: unix, subsecQ15: 0),
@@ -706,5 +724,84 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(request.identifier, BackgroundSyncScheduler.taskIdentifier)
         XCTAssertFalse(request.requiresNetworkConnectivity)
         XCTAssertFalse(request.requiresExternalPower)
+    }
+}
+
+extension NativeBandUtilizationTests {
+    func testApp583DedicatedIMUUsesRevisionOneAndTwentyFourByteHeader() throws {
+        for type: UInt8 in [51, 52] {
+            var inner = [UInt8](repeating: 0, count: 44)
+            inner[0] = type; inner[1] = 1; inner[2] = 0x80; inner[3] = 7
+            inner[4..<10] = [0x78, 0x56, 0x34, 0x12, 0x34, 0x12]
+            inner[10..<16] = [0xEF, 0xCD, 0xAB, 0x89, 0x21, 0x43]
+            inner[16] = 8; inner[17] = 2
+            inner[18] = 100
+            inner[20] = 2; inner[22] = 1
+            let words: [UInt16] = [0x0001, 0x8000, 0x7FFF, 0xFFFF,
+                                   0x1234, 0xABCD, 0x8000, 0x0010, 0xFFFF]
+            for (i, value) in words.enumerated() {
+                inner[24 + 2*i] = UInt8(truncatingIfNeeded: value)
+                inner[25 + 2*i] = UInt8(truncatingIfNeeded: value >> 8)
+            }
+            let frame = Gen5Frame.build(inner)
+            let decoded = try XCTUnwrap(App583DedicatedIMUEvidence.decodeVerifiedFrame(frame))
+            XCTAssertEqual(decoded.packetType, type)
+            XCTAssertEqual(decoded.revision, 1)
+            XCTAssertEqual(decoded.flags, 0x80)
+            XCTAssertEqual(decoded.reserved, 7)
+            XCTAssertEqual(decoded.epochSecondsRaw, 0x12345678)
+            XCTAssertEqual(decoded.epochSubsecondsRaw, 0x1234)
+            XCTAssertEqual(decoded.timestampSeconds, Double(0x12345678) + Double(0x1234) / 32768.0, accuracy: 0.000001)
+            var carry = inner
+            carry[8] = 0; carry[9] = 0x80
+            let carried = try XCTUnwrap(DedicatedIMURawRecord.decodeVerifiedInner(carry)?.revisionOne)
+            XCTAssertEqual(carried.timestampSeconds, Double(0x12345678) + 1, accuracy: 0.000001)
+            XCTAssertEqual(decoded.metricSequence, 0x89ABCDEF)
+            XCTAssertEqual(decoded.subSequence, 0x4321)
+            XCTAssertEqual(decoded.accelerationRangeRaw, 8)
+            XCTAssertEqual(decoded.gyroRangeRaw, 2)
+            XCTAssertEqual(decoded.sampleRateRaw, 100)
+            XCTAssertEqual(decoded.acceleration, [[1, -32768], [32767, -1], [4660, -21555]])
+            XCTAssertEqual(decoded.gyroscope, [[-32768], [16], [-1]])
+            XCTAssertEqual(decoded.padding, [0, 0])
+            // Exercise the exact decoder used by BandLink, not just the
+            // isolated ValueBlueprint parser.
+            let routed = try XCTUnwrap(DedicatedIMURawRecord.decodeVerifiedFrame(frame))
+            XCTAssertEqual(routed.revisionOne, decoded)
+            XCTAssertEqual(routed.accelerometer, [[1, 32768], [32767, 65535], [4660, 43981]])
+            XCTAssertEqual(routed.gyroscope, [[32768], [16], [65535]])
+            var summary = SupplementalRoutes.Summary()
+            summary.observe(inner)
+            XCTAssertEqual(summary.decodedByType[Int(type)], 1)
+            XCTAssertEqual(summary.app583IMUFrames, 1)
+            XCTAssertEqual(summary.app583SignedAccelSamplesPerAxis, 2)
+            XCTAssertEqual(summary.app583SignedGyroSamplesPerAxis, 1)
+            XCTAssertEqual(summary.app583SampleRateWords?[100], 1)
+            XCTAssertEqual(summary.accelerationSamplesPerAxis, 0)
+            var bad = frame; bad[bad.count - 1] ^= 1
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedFrame(bad))
+            var unsupported = inner; unsupported[1] = 2
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(unsupported))
+            var wrongType = inner; wrongType[0] = 43
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(wrongType))
+            var malformed = inner; malformed[20] = 255
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(malformed))
+            var padding = inner; padding[43] = 1
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(padding))
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(Array(inner.dropLast())))
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedFrame(bad))
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(malformed))
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(padding))
+            // A valid legacy shape mislabeled revision one cannot be accepted.
+            var legacy = [UInt8](repeating: 0, count: 28)
+            legacy[0] = type; legacy[16] = 1
+            XCTAssertNotNil(DedicatedIMURawRecord.decodeVerifiedInner(legacy))
+            legacy[1] = 1
+            XCTAssertNil(DedicatedIMURawRecord.decodeVerifiedInner(legacy))
+            var rejected = SupplementalRoutes.Summary()
+            rejected.observe(legacy)
+            XCTAssertEqual(rejected.opaqueRecords, 1)
+            XCTAssertNil(rejected.decodedByType[Int(type)])
+        }
     }
 }

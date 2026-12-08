@@ -251,7 +251,28 @@ struct OxygenWindowEvidence: Equatable {
     let acceptedWindows: Int
     let acceptedSeconds: Int
 
+    var nightlySummary: DayMetrics.OxygenBurstSummary {
+        .init(medianOfWindowMedians: candidateMean, observedWindows: observedWindows,
+              qualifyingWindows: acceptedWindows, validSeconds: acceptedSeconds)
+    }
+
     static func calculate(_ samples: [V18Sample]) -> Self {
+        // An absent/status replay must not displace a valid sample, but two
+        // disagreeing eligible readings at the same second are ambiguous.
+        func eligible(_ row: V18Sample) -> Int? {
+            guard row.header.version == 18, row.wearing, row.spo2CandidateKind == .pct,
+                  let pct = row.spo2CandidatePct, (70...100).contains(pct),
+                  row.spo2CandidateRaw == pct else { return nil }
+            return pct
+        }
+        var observedValues: [Int: Int] = [:]
+        var conflicts = Set<Int>()
+        for row in samples {
+            guard let value = eligible(row) else { continue }
+            if let previous = observedValues[row.unix], previous != value {
+                conflicts.insert(row.unix)
+            } else { observedValues[row.unix] = value }
+        }
         let rows = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
         var current: [Double] = []
         var last: Int?
@@ -273,15 +294,14 @@ struct OxygenWindowEvidence: Equatable {
             guard let raw = row.spo2CandidateRaw, raw != 0 else { continue }
             if let previous = last, row.unix - previous > 2 { finish() }
             last = row.unix
-            if row.spo2CandidateKind == .pct, let pct = row.spo2CandidatePct,
-               (70...100).contains(pct) {
+            if !conflicts.contains(row.unix), let pct = eligible(row) {
                 current.append(Double(pct))
             }
         }
         finish()
-        // Research-only evidence: each qualifying SpO2 burst receives equal weight,
-        // with a robust median across burst medians (LeonardSEO §13/§18).
-        // This does not change any protected recovery or production SpO2 score.
+        // Each qualifying burst receives equal weight (LeonardSEO sections
+        // 13 and 18). Exact-night callers persist this separately from the
+        // older per-second mean. No calibration, range or scoring claim.
         return Self(candidateMean: medians.isEmpty ? nil : Stats.rounded(Stats.median(medians), 1),
                     observedWindows: observed, acceptedWindows: medians.count, acceptedSeconds: seconds)
     }

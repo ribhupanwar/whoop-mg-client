@@ -19,6 +19,31 @@ enum ArchivedSensorResearch {
         }
     }
 
+    struct TaggedMetadataSummary: Codable, Equatable, Sendable {
+        var observations = 0
+        var flags: [Int: Int] = [:]
+        var embeddedMorphology: [Int: Int] = [:]
+        var extendedRegionRecords = 0
+        var accelerationTailRecords = 0
+        // One summary per unnamed slot and tag, not a physiological unit.
+        var rawFloatSlots = [RangeSummary(), RangeSummary(), RangeSummary()]
+
+        mutating func observe(_ metadata: Gen5V22Record.Metadata) {
+            observations += 1
+            if let flagsByte = metadata.flagsSnapshotRaw {
+                flags[Int(flagsByte), default: 0] += 1
+            }
+            if let morphology = metadata.embeddedMorphologyRaw {
+                embeddedMorphology[Int(morphology), default: 0] += 1
+            }
+            if !metadata.extendedMetricsRaw.isEmpty { extendedRegionRecords += 1 }
+            if !metadata.accelerationTailRaw.isEmpty { accelerationTailRecords += 1 }
+            for (index, value) in metadata.unnamedFloats.prefix(3).enumerated() {
+                rawFloatSlots[index].add(value)
+            }
+        }
+    }
+
     struct CaptureSummary: Codable, Equatable, Sendable {
         let source: String
         let revision: Int
@@ -47,6 +72,10 @@ enum ArchivedSensorResearch {
         var v22EmbeddedClockDifferenceSeconds = RangeSummary()
         var v22TagCounts: [Int: Int] = [:]
         var v22ChannelCounts: [Int: Int] = [:]
+        // Optional additions keep older private report exports decodable.
+        var v22MetadataByTag: [Int: TaggedMetadataSummary]?
+        var v20IlluminatedBlocks: Int?
+        var v20DarkBlocks: Int?
         var accelerationSamplesPerAxis = 0
         var gyroSamplesPerAxis = 0
         var opticalWindowCodeSpan = RangeSummary()
@@ -94,8 +123,247 @@ enum ArchivedSensorResearch {
         }
     }
 
+    /// Cross-revision optical evidence only. V20 and V26 may share a
+    /// sensor; agreement is not independent ground truth. V22 tag 5 can be
+    /// a byte-for-byte copy of a V26 PIP window, never an extra pulse vote.
+    struct OpticalAlignment: Codable, Equatable, Sendable {
+        let source: String
+        var pairedPulseWindows = 0
+        var absolutePulseDifferenceBPM = RangeSummary()
+        var withinFiveBPM = 0
+        var embeddedPIPSeconds = 0
+        var identicalPIPSeconds = 0
+        var differentPIPSeconds = 0
+        var missingPIPTwins = 0
+        var ambiguousPIPSeconds = 0
+    }
+
+    struct OpticalAlignmentAccumulator {
+        private struct Key: Hashable {
+            let unix: UInt32
+            let index: UInt32
+            let subsec: Int
+        }
+        private struct Packet {
+            var payload: Data?
+            var seen = false
+            var ambiguous = false
+            mutating func observe(_ data: Data?) {
+                if seen && payload != data { ambiguous = true }
+                if data == nil { ambiguous = true }
+                if !seen { payload = data; seen = true }
+            }
+        }
+        private struct Source {
+            var v20: [Key: Double] = [:]
+            var v26: [Key: Double] = [:]
+            var pip: [Int: Packet] = [:]
+            var embedded: [Int: Packet] = [:]
+        }
+        private var sources: [String: Source] = [:]
+        let startUnix: Int
+        let endUnix: Int
+
+        init(startUnix: Int, endUnix: Int) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+        }
+
+        mutating func pulse(source: String, header: BandRecordHeader,
+                            duration: Int, bpm: Double) {
+            guard bpm.isFinite, bpm > 0, (0..<32768).contains(header.subsecQ15),
+                  duration == (header.version == 20 ? 12 : 8),
+                  header.version == 20 || header.version == 26 else { return }
+            let finish = header.timestamp + 1
+            guard finish - Double(duration) >= Double(startUnix),
+                  finish <= Double(endUnix) else { return }
+            let key = Key(unix: header.unix, index: header.recordIndex, subsec: header.subsecQ15)
+            if header.version == 20 {
+                sources[source, default: Source()].v20[key] = bpm
+            } else {
+                sources[source, default: Source()].v26[key] = bpm
+            }
+        }
+
+        mutating func record(source: String, bytes: [UInt8]) {
+            guard let header = V18Decoder.header(of: bytes) else { return }
+            if header.version == 22, let row = Gen5V22Record.decode(bytes),
+               row.tag == 5, let embedded = row.taggedFields?.embeddedUnix {
+                let unix = Int(embedded)
+                guard startUnix <= unix, unix < endUnix else { return }
+                // Copied PIP body excludes carrier's stale tail.
+                let payload = Data(bytes[21..<83])
+                sources[source, default: Source()].embedded[unix, default: Packet()].observe(payload)
+            } else if header.version == 26 {
+                let unix = Int(header.unix)
+                guard startUnix <= unix, unix < endUnix else { return }
+                let payload = Gen5V26Record.decode(bytes).map { _ in Data(bytes[13..<75]) }
+                sources[source, default: Source()].pip[unix, default: Packet()].observe(payload)
+            }
+        }
+
+        func finish() -> [OpticalAlignment] {
+            sources.keys.sorted().compactMap { source in
+                guard let rows = sources[source] else { return nil }
+                var result = OpticalAlignment(source: source)
+                for (key, bpm) in rows.v20.sorted(by: {
+                    ($0.key.unix, $0.key.index, $0.key.subsec) < ($1.key.unix, $1.key.index, $1.key.subsec)
+                }) {
+                    guard let other = rows.v26[key] else { continue }
+                    let difference = abs(bpm - other)
+                    result.pairedPulseWindows += 1
+                    result.absolutePulseDifferenceBPM.add(difference)
+                    // Descriptive comparison threshold, not a calibration.
+                    if difference <= 5 { result.withinFiveBPM += 1 }
+                }
+                for (unix, copy) in rows.embedded {
+                    result.embeddedPIPSeconds += 1
+                    if copy.ambiguous {
+                        result.ambiguousPIPSeconds += 1
+                    } else if let twin = rows.pip[unix] {
+                        if twin.ambiguous {
+                            result.ambiguousPIPSeconds += 1
+                        } else if copy.payload == twin.payload {
+                            result.identicalPIPSeconds += 1
+                        } else {
+                            result.differentPIPSeconds += 1
+                        }
+                    } else {
+                        result.missingPIPTwins += 1
+                    }
+                }
+                return result
+            }
+        }
+    }
+
+    /// Compare complete, nonconflicting V21 acceleration with the canonical
+    /// V18 history on exact record identity. The V18 database has no capture
+    /// source field, so a header match is corroboration, not device identity.
+    /// Gyro warm-up cannot discard valid acceleration. No stage/score changes.
+    struct MotionAlignment: Codable, Equatable, Sendable {
+        struct Epoch: Codable, Equatable, Sendable {
+            let startUnix: Int
+            let endUnix: Int
+            var pairedSeconds = 0
+            var accelerationVariationG = RangeSummary()
+            var adjacentMagnitudeDeltaG = RangeSummary()
+            var v18AbsoluteDifferenceG = RangeSummary()
+            var zAngleDegrees = RangeSummary()
+            var angularSpeedDPS = RangeSummary()
+        }
+        let source: String
+        var fullAccelerationSeconds = 0
+        var missingCanonicalSeconds = 0
+        var mismatchedHeaderSeconds = 0
+        var unusableCanonicalSeconds = 0
+        var pairedSeconds = 0
+        var v18AbsoluteDifferenceG = RangeSummary()
+        var epochs: [Epoch] = []
+    }
+
+    struct MotionAlignmentAccumulator {
+        private struct Source {
+            var summary: MotionAlignment
+            var epochs: [Int: MotionAlignment.Epoch] = [:]
+        }
+        private var sources: [String: Source] = [:]
+        private let canonical: [Int: V18Sample]
+        let startUnix: Int
+        let endUnix: Int
+
+        init(startUnix: Int, endUnix: Int, samples: [V18Sample]) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+            self.canonical = Dictionary(samples.filter { $0.header.version == 18 }.map { ($0.unix, $0) },
+                                        uniquingKeysWith: { first, _ in first })
+        }
+
+        // Caller supplies only the already conflict-gated, decoded V21 second.
+        // Use a full acceleration block even when the gyroscope is absent.
+        mutating func ingest(source: String, record: Gen5IMUBuffer) {
+            let unix = Int(record.unix)
+            guard record.version == 21, record.rawSubsecond < 32768,
+                  unix >= startUnix, unix < endUnix,
+                  record.timestampSeconds + 1 <= Double(endUnix),
+                  record.accelerationG.count == 3,
+                  record.accelerationG.allSatisfy({ axis in
+                      axis.count == 100 && axis.allSatisfy { $0.isFinite && $0 > -8 && $0 < Double(32767) / 4096 }
+                  }) else { return }
+            var group = sources.removeValue(forKey: source) ?? Source(summary: MotionAlignment(source: source))
+            defer { sources[source] = group }
+            group.summary.fullAccelerationSeconds += 1
+            guard let sample = canonical[unix] else {
+                group.summary.missingCanonicalSeconds += 1; return
+            }
+            guard sample.header.recordIndex == record.recordIndex,
+                  sample.header.subsecQ15 == Int(record.rawSubsecond) else {
+                group.summary.mismatchedHeaderSeconds += 1; return
+            }
+            guard sample.wearing, (35...220).contains(sample.heartRate) else {
+                group.summary.unusableCanonicalSeconds += 1; return
+            }
+            let a = record.accelerationG
+            let magnitudes = Self.magnitudes(a)
+            let delta = zip(magnitudes.dropFirst(), magnitudes).map { abs($0.0 - $0.1) }.max() ?? 0
+            let mean = Stats.mean(magnitudes)
+            let variation = sqrt(Stats.mean(magnitudes.map { ($0 - mean) * ($0 - mean) }))
+            let x = Stats.mean(a[0]), y = Stats.mean(a[1]), z = Stats.mean(a[2])
+            let gravity = sqrt(x*x + y*y + z*z)
+            let angle: Double? = (0.7...1.3).contains(gravity)
+                ? atan2(z, sqrt(x*x + y*y)) * 180 / .pi : nil
+            let gyro = record.angularVelocityDPS
+            let angular: Double?
+            if gyro.count == 3, gyro.allSatisfy({ axis in
+                axis.count == 100 && axis.allSatisfy { $0.isFinite && $0 > -2000 && $0 < Double(32767) * 2000 / 32768 }
+            }) {
+                angular = Stats.mean(Self.magnitudes(gyro))
+            } else {
+                angular = nil
+            }
+            group.summary.pairedSeconds += 1
+            let difference = sample.dynamicAccelG.flatMap { motion -> Double? in
+                guard motion.isFinite, motion >= 0 else { return nil }
+                return abs(motion - delta)
+            }
+            group.summary.v18AbsoluteDifferenceG.add(difference)
+            let epochStart = startUnix + (unix - startUnix) / 30 * 30
+            let epochEnd = min(endUnix, epochStart + 30)
+            // Do not assign a fractional block that straddles two epochs
+            // to either epoch. Whole-window matched coverage remains valid.
+            guard record.timestampSeconds + 1 <= Double(epochEnd) else { return }
+            var epoch = group.epochs.removeValue(forKey: epochStart)
+                ?? MotionAlignment.Epoch(startUnix: epochStart, endUnix: epochEnd)
+            epoch.pairedSeconds += 1
+            epoch.accelerationVariationG.add(variation)
+            epoch.adjacentMagnitudeDeltaG.add(delta)
+            epoch.zAngleDegrees.add(angle)
+            epoch.angularSpeedDPS.add(angular)
+            epoch.v18AbsoluteDifferenceG.add(difference)
+            group.epochs[epochStart] = epoch
+        }
+
+        private static func magnitudes(_ axes: [[Double]]) -> [Double] {
+            (0..<100).map { i in
+                let x = axes[0][i], y = axes[1][i], z = axes[2][i]
+                return sqrt(x*x + y*y + z*z)
+            }
+        }
+
+        func finish() -> [MotionAlignment] {
+            sources.keys.sorted().compactMap { source in
+                guard let group = sources[source] else { return nil }
+                var summary = group.summary
+                summary.epochs = group.epochs.values.sorted { $0.startUnix < $1.startUnix }
+                return summary
+            }
+        }
+    }
+
     private struct Stream {
         var summary: CaptureSummary
+        var pulseSink: ((String, BandRecordHeader, Int, Double) -> Void)? = nil
+        var motionSink: ((String, Gen5IMUBuffer) -> Void)? = nil
         var pulse20 = V20MultiChannelPulseEvidence()
         var pulse26 = V26PulseEvidence()
         var respiration26 = V26RespiratoryEvidence()
@@ -218,6 +486,15 @@ enum ArchivedSensorResearch {
                 summary.decoded += 1
                 var quality = Gen5V20DrainQuality()
                 quality.record(record)
+                // Counts are block observations with samples, not unique
+                // channels or comparable optical amplitudes.
+                for block in record.blocks where !block.detectorA.samples.isEmpty || !block.detectorB.samples.isEmpty {
+                    if block.hasActiveIllumination {
+                        summary.v20IlluminatedBlocks = (summary.v20IlluminatedBlocks ?? 0) + 1
+                    } else {
+                        summary.v20DarkBlocks = (summary.v20DarkBlocks ?? 0) + 1
+                    }
+                }
                 summary.declaredOpticalSamples += quality.declaredSamples
                 summary.validOpticalSamples += quality.validSamples
                 summary.invalidOpticalSamples += quality.invalidSamples
@@ -228,6 +505,7 @@ enum ArchivedSensorResearch {
                 summary.pulseAttemptedWindows += pulse20.attemptedWindows - before
                 if let candidate = pulse20.lastAccepted, candidate.endUnix == record.header.unix {
                     summary.pulseCandidatesBPM.add(candidate.bpm)
+                    pulseSink?(summary.source, record.header, 12, candidate.bpm)
                 }
             case 21:
                 guard let record = Gen5IMUBuffer.decode(bytes), record.version == 21 else {
@@ -235,6 +513,7 @@ enum ArchivedSensorResearch {
                 }
                 summary.decoded += 1
                 // Acceleration remains usable if the gyro was warming up.
+                motionSink?(summary.source, record)
                 motion(record.accelerationG)
                 motion(record.angularVelocityDPS, gyro: true)
                 rhythm21.ingest(record)
@@ -257,6 +536,13 @@ enum ArchivedSensorResearch {
                         opticalWindow(queued.sampleBits.map(Double.init), ambiguity: queued.firstAmbiguousIndex)
                     }
                 } else if let fields = record.taggedFields {
+                    if let metadata = record.metadata {
+                        var byTag = summary.v22MetadataByTag ?? [:]
+                        var tagged = byTag[Int(record.tag)] ?? TaggedMetadataSummary()
+                        tagged.observe(metadata)
+                        byTag[Int(record.tag)] = tagged
+                        summary.v22MetadataByTag = byTag
+                    }
                     summary.v22MotionDeltaRaw.add(fields.motionDeltaRaw)
                     if let embedded = fields.embeddedUnix {
                         summary.v22EmbeddedClockDifferenceSeconds.add(Double(embedded) - Double(record.header.unix))
@@ -290,6 +576,7 @@ enum ArchivedSensorResearch {
                 pulse26.ingest(record)
                 if let candidate = pulse26.candidate, candidate.unix == record.header.unix {
                     summary.pulseCandidatesBPM.add(candidate.bpm)
+                    pulseSink?(summary.source, record.header, 8, candidate.bpm)
                 }
                 let attempts = respiration26.attemptedBursts
                 let morphologies = respiration26.morphologyBursts
@@ -313,10 +600,63 @@ enum ArchivedSensorResearch {
         }
     }
 
+    /// Exact canonical sleep or activity window. Archive records are selected
+    /// by their verified outer historical header, not by inferred optical
+    /// sample time (e.g. an embedded V22 timestamp). No score substitution.
+    struct WindowReport: Codable, Equatable, Sendable {
+        let startUnix: Int
+        let endUnix: Int
+        let archive: Report
+        // A single, strongest-coverage source of complete, nonconflicting
+        // 100 Hz accel + gyro blocks. Never aggregate duplicate captures.
+        let motion: ArchivedSleepMotion?
+        var opticalAlignment: [OpticalAlignment]? = nil
+        var motionAlignment: [MotionAlignment]? = nil
+    }
+
+    static func runWindow(database: HistoryDatabase, startUnix: Int, endUnix: Int,
+                          recordLimit: Int = 250_000, groupLimit: Int = 512,
+                          shouldContinue: () -> Bool = { true }) throws -> WindowReport {
+        guard startUnix >= 0, endUnix > startUnix, endUnix - startUnix <= 26 * 3600 else {
+            throw HistoryDatabase.Failure(message: "Invalid recorded sensor window")
+        }
+        var motion = ArchivedSleepMotion.Accumulator(startUnix: startUnix, endUnix: endUnix)
+        var optical = OpticalAlignmentAccumulator(startUnix: startUnix, endUnix: endUnix)
+        // The same bounded read-only database supplies canonical V18 rows.
+        // No new BLE requests or change to the archive acknowledgement path.
+        let samples = try database.samples(from: startUnix, through: endUnix - 1)
+        var alignedMotion = MotionAlignmentAccumulator(startUnix: startUnix, endUnix: endUnix, samples: samples)
+        let report = try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
+            shouldContinue: shouldContinue, window: startUnix..<endUnix,
+            observeRecord: { source, bytes in
+                motion.ingest(source: source, bytes: bytes)
+                optical.record(source: source, bytes: bytes)
+            }, observePulse: { source, header, duration, bpm in
+                optical.pulse(source: source, header: header, duration: duration, bpm: bpm)
+            }, observeMotion: { source, record in
+                alignedMotion.ingest(source: source, record: record)
+            })
+        // A budget or cancellation can stop before conflicting payloads
+        // are read. Do not publish an incomplete motion result.
+        return WindowReport(startUnix: startUnix, endUnix: endUnix, archive: report,
+                            motion: report.complete ? motion.finish() : nil,
+                            opticalAlignment: report.complete ? optical.finish() : nil,
+                            motionAlignment: report.complete ? alignedMotion.finish() : nil)
+    }
+
     /// One stream at a time. No raw sample arrays retained beyond the existing
     /// bounded estimators. Explicit budget and incomplete reporting.
     static func run(database: HistoryDatabase, recordLimit: Int = 250_000,
                     groupLimit: Int = 512, shouldContinue: () -> Bool = { true }) throws -> Report {
+        try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
+                 shouldContinue: shouldContinue)
+    }
+
+    private static func scan(database: HistoryDatabase, recordLimit: Int, groupLimit: Int,
+                             shouldContinue: () -> Bool, window: Range<Int>? = nil,
+                             observeRecord: ((String, [UInt8]) -> Void)? = nil,
+                             observePulse: ((String, BandRecordHeader, Int, Double) -> Void)? = nil,
+                             observeMotion: ((String, Gen5IMUBuffer) -> Void)? = nil) throws -> Report {
         var report = Report()
         var stream: Stream?
         func finish() {
@@ -326,17 +666,26 @@ enum ArchivedSensorResearch {
                 stream = nil
             }
         }
-        let complete = try database.visitRevisionEvidence { source, bytes in
+        func visit(_ source: String, _ bytes: [UInt8]) throws -> Bool {
             guard shouldContinue(), report.scannedRecords < max(1, recordLimit) else { return false }
             guard let header = V18Decoder.header(of: bytes) else { return true }
             if stream?.summary.source != source || stream?.summary.revision != header.version {
                 finish()
                 guard report.captures.count < max(1, groupLimit) else { return false }
-                stream = Stream(summary: CaptureSummary(source: source, revision: header.version))
+                stream = Stream(summary: CaptureSummary(source: source, revision: header.version),
+                                pulseSink: observePulse, motionSink: observeMotion)
             }
             stream?.accept(bytes, unix: Int(header.unix))
+            observeRecord?(source, bytes)
             report.scannedRecords += 1
             return true
+        }
+        let complete: Bool
+        if let window {
+            complete = try database.visitRecordedSensorEvidence(startUnix: window.lowerBound,
+                endUnix: window.upperBound, visit)
+        } else {
+            complete = try database.visitRevisionEvidence(visit)
         }
         // At a budget/cancellation boundary an unfinished second may have a
         // conflicting record immediately after the stop; do not analyze it.

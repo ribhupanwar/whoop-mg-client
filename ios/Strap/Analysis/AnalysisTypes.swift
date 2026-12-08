@@ -411,6 +411,25 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil
     var oxygenCandidatePct: Double? = nil
+    /// Separate, exact-night band estimate. Old snapshots have no burst
+    /// evidence; a legacy per-second mean cannot be called a burst median.
+    struct OxygenBurstSummary: Codable, Equatable {
+        let medianOfWindowMedians: Double?
+        let observedWindows: Int
+        let qualifyingWindows: Int
+        let validSeconds: Int
+
+        /// Conservative presentation policy, not a validated medical cutoff.
+        /// At least two distinct bursts with >=5 eligible seconds per burst.
+        var displayEstimate: Double? {
+            guard qualifyingWindows >= 2, observedWindows >= qualifyingWindows,
+                  validSeconds / 5 >= qualifyingWindows,
+                  let value = medianOfWindowMedians, value.isFinite,
+                  (70...100).contains(value) else { return nil }
+            return value
+        }
+    }
+    var oxygenBurstSummary: OxygenBurstSummary? = nil
     var zoneCoverageStartUnix: Int? = nil
     var zoneCoverageEndUnix: Int? = nil
 

@@ -276,3 +276,100 @@ struct NativeDeepTelemetry: Equatable {
         return true
     }
 }
+
+/// Direct high-rate motion observations within one canonical sleep window.
+/// Never joins capture identities, fills missing seconds, or changes staging,
+/// wake-bout detection, steps or Recovery. Coverage is part of the result.
+struct ArchivedSleepMotion: Codable, Equatable, Sendable {
+    let source: String
+    let startUnix: Int
+    let endUnix: Int
+    let observedSeconds: Int
+    let meanAccelerationVariationG: Double
+    let meanAngularSpeedDPS: Double
+
+    struct Accumulator {
+        private var source: String?
+        private var best: ArchivedSleepMotion?
+        private var lastSecond: Int?
+        private var lastPayload: [UInt8]?
+        private var conflict = false
+        private var pending: NativeIMUClassifierEvidence.Second?
+        private var count = 0
+        private var accelerationSum = 0.0
+        private var rotationSum = 0.0
+        let startUnix: Int
+        let endUnix: Int
+
+        init(startUnix: Int, endUnix: Int) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+        }
+
+        // SQL supplies rows ordered by source, second and payload. Conflicting
+        // payloads for a second are excluded entirely; identical replays count once.
+        mutating func ingest(source newSource: String, bytes: [UInt8]) {
+            // Group by raw historical header before strict decoding. A malformed
+            // competing payload must not leave a valid-looking second behind.
+            guard let header = V18Decoder.header(of: bytes), header.version == 21,
+                  header.subsecQ15 < 32768 else { return }
+            let unix = Int(header.unix)
+            guard unix >= startUnix, unix < endUnix else { return }
+            if source != newSource {
+                finishSource()
+                source = newSource
+            }
+            if lastSecond != unix {
+                finishSecond()
+                lastSecond = unix
+                lastPayload = bytes
+                conflict = false
+                // Full independent 100 Hz accel/gyro blocks, fully contained
+                // within the selected session; rail hits are not used.
+                if let record = Gen5IMUBuffer.decode(bytes),
+                   record.timestampSeconds >= Double(startUnix),
+                   record.timestampSeconds + 1 <= Double(endUnix),
+                   record.accelerationG.allSatisfy({ axis in
+                       axis.allSatisfy { $0 > -8 && $0 < Double(32767) / 4096 }
+                   }),
+                   record.angularVelocityDPS.allSatisfy({ axis in
+                       axis.allSatisfy { $0 > -2000 && $0 < Double(32767) * 2000 / 32768 }
+                   }) {
+                    pending = NativeIMUClassifierEvidence.Second(record)
+                }
+            } else if lastPayload != bytes {
+                conflict = true
+            }
+        }
+
+        private mutating func finishSecond() {
+            if !conflict, let row = pending {
+                count += 1
+                accelerationSum += row.magnitudeVariation
+                rotationSum += row.meanRotation
+            }
+            pending = nil
+        }
+
+        private mutating func finishSource() {
+            finishSecond()
+            if let source, count > 0, count > (best?.observedSeconds ?? 0) {
+                best = ArchivedSleepMotion(source: source, startUnix: startUnix, endUnix: endUnix,
+                    observedSeconds: count,
+                    meanAccelerationVariationG: accelerationSum / Double(count),
+                    meanAngularSpeedDPS: rotationSum / Double(count))
+            }
+            count = 0
+            accelerationSum = 0
+            rotationSum = 0
+            lastSecond = nil
+            lastPayload = nil
+            conflict = false
+        }
+
+        mutating func finish() -> ArchivedSleepMotion? {
+            finishSource()
+            return best
+        }
+    }
+}

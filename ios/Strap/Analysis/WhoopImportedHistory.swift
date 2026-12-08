@@ -40,6 +40,7 @@ struct WhoopImportedDay {
             respiratoryReason: local.respiratoryRate == nil && respiratoryRate != nil ? nil : local.respiratoryReason,
             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
             skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.oxygenCandidatePct,
+            oxygenBurstSummary: local.oxygenBurstSummary,
             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)
     }
 

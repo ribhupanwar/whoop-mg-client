@@ -40,7 +40,7 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         try chunks(Gen5Frame.build(valid), into: &content) // duplicate
         try chunks(Gen5Frame.build(record(22)), into: &content)
         try chunks(Gen5Frame.build(record(24)), into: &content) // opaque supported envelope
-        try chunks(Gen5Frame.build(record(23)), into: &content) // unknown envelope
+        try chunks(Gen5Frame.build(record(23)), into: &content) // unknown revision, valid envelope
         try chunks(Gen5Frame.build(record(26, index: 2, invalidSubsecond: true)), into: &content)
         var corrupt = Gen5Frame.build(record(26, index: 3))
         corrupt[corrupt.count - 1] ^= 1
@@ -59,9 +59,16 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertEqual(result.invalidEnvelopes, 1)
         XCTAssertEqual(result.unverifiedResearchMirrors, 1)
         XCTAssertGreaterThan(result.reassemblyBadFrames, 0)
-        XCTAssertEqual(result.insertedCount, 3)
+        XCTAssertEqual(result.observedByRevision[23], 1)
+        XCTAssertEqual(result.insertedByRevision[23], 1)
+        XCTAssertNil(result.structurallyDecodedByRevision[23])
+        XCTAssertEqual(result.insertedCount, 4)
         let source = RevisionEvidenceReplay.sourceKey(for: file)
         XCTAssertEqual(try db.revisionEvidenceLatest(source: source, revision: 26), 100)
+        XCTAssertEqual(try db.revisionEvidenceLatest(source: source, revision: 23), 100)
+        let report = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100, endUnix: 101)
+        XCTAssertEqual(report.archive.captures.first { $0.revision == 23 }?.opaqueRecords, 1)
+        XCTAssertEqual(report.archive.captures.first { $0.revision == 23 }?.decoded, 0)
         XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
         XCTAssertNil(try db.metadata("last_history_chunk"))
         XCTAssertNil(try db.metadata("raw-replay-v1:capture.jsonl"))
@@ -74,6 +81,29 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         let changed = try RevisionEvidenceReplay.replay(directory: directory, database: db)
         XCTAssertEqual(changed.scannedFiles, 1)
         XCTAssertEqual(changed.insertedCount, 0)
+    }
+
+    func testLegacyIdentifiersAndSpectrumAreNotGen5DecodedLayouts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+        let file = dir.appendingPathComponent("capture.jsonl")
+        let unsupported: [UInt8] = [9, 10, 11, 12, 19, 24, 25, 28]
+        var content = Data()
+        for revision in unsupported {
+            try chunks(Gen5Frame.build(record(revision)), into: &content)
+        }
+        try content.write(to: file)
+        let report = try RevisionEvidenceReplay.replay(directory: dir, database: db)
+        for revision in unsupported.map(Int.init) {
+            XCTAssertEqual(report.observedByRevision[revision], 1)
+            XCTAssertEqual(report.unsupportedByRevision[revision], 1)
+            XCTAssertEqual(report.insertedByRevision[revision], 1)
+            XCTAssertNil(report.structurallyDecodedByRevision[revision])
+        }
+        XCTAssertEqual(report.insertedCount, unsupported.count)
+        XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
     }
 
     func testSupplementalRoutesCRCArchiveAndIdempotentClosedFileIndex() throws {

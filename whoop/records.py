@@ -590,6 +590,10 @@ class V20Detector:
     samples: tuple[int | None, ...]
 
     @property
+    def offset_nanoamps(self) -> int:
+        return self.offset * 10
+
+    @property
     def saturated_sample_count(self) -> int:
         return sum(sample in (-524288, 524287) for sample in self.samples)
 
@@ -608,6 +612,18 @@ class V20OpticalBlock:
     detector_a: V20Detector
     detector_b: V20Detector
     reserved: int
+
+    @property
+    def has_active_illumination(self) -> bool:
+        return self.drive_a > 0 or self.drive_b > 0
+
+    @property
+    def drive_a_microamps(self) -> int:
+        return self.drive_a * 10
+
+    @property
+    def drive_b_microamps(self) -> int:
+        return self.drive_b * 10
 
 
 @dataclass
@@ -741,6 +757,16 @@ class V22TaggedFields:
 
 
 @dataclass
+class V22Metadata:
+    flags_snapshot_raw: int | None = None
+    unnamed_floats: tuple[float | None, ...] = ()
+    extended_metrics_raw: bytes = b""
+    acceleration_tail_raw: bytes = b""
+    embedded_pip_counter: int | None = None
+    embedded_morphology_raw: int | None = None
+
+
+@dataclass
 class V22ResearchRecord:
     header: RecordHeader
     tag: int
@@ -772,6 +798,37 @@ class V22ResearchRecord:
             first_ambiguous_index=ambiguous,
             packed_metadata=struct.unpack_from("<H", self.raw_body, 116)[0],
         )
+
+    @property
+    def metadata(self) -> V22Metadata | None:
+        """Tag-specific raw metadata, never decode the stale carrier tail."""
+        body = self.raw_body
+        if (len(body) != 163 or body[0] != self.tag or body[1] != 0
+                or self.tag not in V22_KNOWN_TAGS):
+            return None
+
+        def at(inner: int) -> int:
+            return inner - V22_TAG_OFFSET
+
+        def f32(inner: int) -> float | None:
+            value = struct.unpack_from("<f", body, at(inner))[0]
+            return value if math.isfinite(value) else None
+
+        if self.tag in (1, 2, 3, 4):
+            base = 119 if self.tag == 3 else 117
+            return V22Metadata(
+                flags_snapshot_raw=body[at(base + 1)],
+                unnamed_floats=tuple(f32(base + i) for i in (8, 12, 16)),
+                extended_metrics_raw=body[at(144):at(155)] if self.tag in (2, 4) else b"",
+            )
+        if self.tag == 5:
+            return V22Metadata(
+                embedded_pip_counter=struct.unpack_from("<H", body, at(21))[0],
+                embedded_morphology_raw=body[at(82)],
+            )
+        if self.tag == 6:
+            return V22Metadata(acceleration_tail_raw=body[at(168):at(176)])
+        return None
 
     @property
     def tagged_fields(self) -> V22TaggedFields | None:

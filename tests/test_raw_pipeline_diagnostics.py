@@ -10,6 +10,7 @@ from whoop.constants import (
 )
 from whoop.framing import GEN5_PROFILE, build_frame
 from whoop.raw_pipeline_diagnostics import (
+    RawPipelineAudit,
     audit_capture_lines,
     decode_dedicated_imu_frame,
     decode_dedicated_imu_raw,
@@ -148,6 +149,51 @@ class RawPipelineDiagnosticsTests(unittest.TestCase):
         huge_cnt[0] = 0x33
         struct.pack_into("<HH", huge_cnt, 16, 0xFFFF, 1)
         self.assertIsNone(decode_dedicated_imu_raw(bytes(huge_cnt)))
+
+    def test_revision_one_uses_live_24_byte_layout_without_legacy_fallback(self):
+        for pkt_type in (51, 52):
+            inner = bytearray(44)
+            inner[0:4] = bytes((pkt_type, 1, 0x80, 7))
+            struct.pack_into("<IHIHBBHHH", inner, 4,
+                             0x12345678, 0x1234, 0x89ABCDEF, 0x4321, 8, 2, 100, 2, 1)
+            words = (1, 32768, 32767, 65535, 4660, 43981, 32768, 16, 65535)
+            struct.pack_into("<9H", inner, 24, *words)
+            frame = build_frame(bytes(inner), GEN5_PROFILE)
+            rec = decode_dedicated_imu_frame(frame)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.accelerometer, [[1, 32768], [32767, 65535], [4660, 43981]])
+            self.assertEqual(rec.signed_accelerometer, [[1, -32768], [32767, -1], [4660, -21555]])
+            self.assertEqual(rec.signed_gyroscope, [[-32768], [16], [-1]])
+            self.assertEqual(rec.revision_one.epoch_seconds_raw, 0x12345678)
+            self.assertEqual(rec.revision_one.epoch_subseconds_raw, 0x1234)
+            self.assertEqual(rec.revision_one.timestamp_seconds, 0x12345678 + 0x1234 / 32768.0)
+            carry = bytearray(inner)
+            struct.pack_into("<H", carry, 8, 0x8000)
+            self.assertEqual(decode_dedicated_imu_raw(bytes(carry)).revision_one.timestamp_seconds,
+                             0x12345678 + 1.0)
+            self.assertEqual(rec.revision_one.metric_sequence, 0x89ABCDEF)
+            self.assertEqual(rec.revision_one.sub_sequence, 0x4321)
+            self.assertEqual(rec.revision_one.sample_rate_raw, 100)
+            self.assertEqual(rec.alignment_bytes, bytes(2))
+            self.assertIsNone(decode_dedicated_imu_frame(frame[:-1]))
+            bad = bytearray(frame)
+            bad[-1] ^= 1
+            self.assertIsNone(decode_dedicated_imu_frame(bytes(bad)))
+            malformed = bytearray(inner)
+            malformed[20] = 255
+            self.assertIsNone(decode_dedicated_imu_raw(bytes(malformed)))
+            malformed = bytearray(inner)
+            malformed[-1] = 1
+            self.assertIsNone(decode_dedicated_imu_raw(bytes(malformed)))
+            legacy = bytearray(_make_dedicated_imu_inner(pkt_type, a=1, g=0))
+            self.assertIsNotNone(decode_dedicated_imu_raw(bytes(legacy)))
+            legacy[1] = 1
+            self.assertIsNone(decode_dedicated_imu_raw(bytes(legacy)))
+            audit = RawPipelineAudit()
+            audit.ingest_inner("fd4b0005_data", bytes(inner))
+            audit.ingest_inner("fd4b0005_data", bytes(legacy))
+            self.assertEqual(audit.decoded_by_route[f"type{pkt_type}_raw"], 1)
+            self.assertEqual(audit.rejected_by_route[f"type{pkt_type}_invalid"], 1)
 
     def test_type51_52_full_frame_offset28_crc_raw_words_and_cross_type(self):
         # Build synthetic 0x33 / 0x34 Gen5 frame: full wire offset 28 == inner[20],

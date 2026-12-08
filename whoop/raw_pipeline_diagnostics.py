@@ -48,39 +48,66 @@ def short_characteristic_name(uuid_str: str) -> str:
 
 
 @dataclass(frozen=True)
-class DedicatedIMURawRecord:
-    """Strict clean-room Type 51 (0x33) / Type 52 (0x34) raw word extractor.
+class DedicatedIMURevisionOne:
+    """Binary-backed 5.83.0 revision-one header, not calibrated sensor units."""
 
-    Mirrors Swift DedicatedIMURawRecord.decodeVerifiedInner: validates counts
-    at inner[16:18] and inner[18:20] against word-aligned length without
-    fabricating physical scale, signedness, cadence, or timestamps.
-    """
+    flags: int
+    reserved: int
+    epoch_seconds_raw: int
+    epoch_subseconds_raw: int
+    metric_sequence: int
+    sub_sequence: int
+    acceleration_range_raw: int
+    gyro_range_raw: int
+    sample_rate_raw: int
+
+    @property
+    def timestamp_seconds(self) -> float:
+        """Binary-confirmed Unix epoch with Q15 fractional seconds."""
+        return self.epoch_seconds_raw + self.epoch_subseconds_raw / 32768.0
+
+
+@dataclass(frozen=True)
+class DedicatedIMURawRecord:
+    """Raw Type 51/52 packet; revision one uses the 24-byte header."""
 
     packet_type: int
     accelerometer: list[list[int]]
     gyroscope: list[list[int]]
     alignment_bytes: bytes
+    revision_one: DedicatedIMURevisionOne | None = None
+
+    @property
+    def signed_accelerometer(self) -> list[list[int]] | None:
+        if self.revision_one is None:
+            return None
+        return [[v - 65536 if v >= 32768 else v for v in axis] for axis in self.accelerometer]
+
+    @property
+    def signed_gyroscope(self) -> list[list[int]] | None:
+        if self.revision_one is None:
+            return None
+        return [[v - 65536 if v >= 32768 else v for v in axis] for axis in self.gyroscope]
 
 
 def decode_dedicated_imu_raw(inner: bytes) -> DedicatedIMURawRecord | None:
-    """Decode Type 51 (0x33) / Type 52 (0x34) inner payload preserving raw u16 words.
-
-    Per eugenehp/whoop-rs and OpenStrap/protocol, a Puffin Gen5 frame carries an
-    8-byte header before the inner packet, so inner[16:18], inner[18:20], and
-    inner[20:] correspond to full-frame offsets 24, 26, and 28.
-    """
+    """Match Swift ingress; never fall back from revision one to legacy geometry."""
     if len(inner) < 20 or len(inner) > 65520 or inner[0] not in (51, 52):
         return None
-    a, g = struct.unpack_from("<HH", inner, 16)
+    revision_one = inner[1] == 1
+    header_size = 24 if revision_one else 20
+    if len(inner) < header_size:
+        return None
+    a, g = struct.unpack_from("<HH", inner, header_size - 4)
     if a == 0 and g == 0:
         return None
-    payload_words_bytes = len(inner) - 20
+    payload_words_bytes = len(inner) - header_size
     if a > payload_words_bytes // 6 or g > (payload_words_bytes - 6 * a) // 6:
         return None
-    gyro_start = 20 + 6 * a
+    gyro_start = header_size + 6 * a
     end = gyro_start + 6 * g
     aligned = ((end + 3) // 4) * 4
-    if aligned != len(inner):
+    if aligned != len(inner) or (revision_one and any(inner[end:aligned])):
         return None
 
     def axes(start: int, count: int) -> list[list[int]]:
@@ -92,16 +119,26 @@ def decode_dedicated_imu_raw(inner: bytes) -> DedicatedIMURawRecord | None:
             for axis in range(3)
         ]
 
+    metadata = None
+    if revision_one:
+        seconds, subseconds, sequence, subsequence, accel_range, gyro_range, rate = (
+            struct.unpack_from("<IHIHBBH", inner, 4)
+        )
+        metadata = DedicatedIMURevisionOne(
+            inner[2], inner[3], seconds, subseconds, sequence, subsequence,
+            accel_range, gyro_range, rate,
+        )
+
     return DedicatedIMURawRecord(
         packet_type=inner[0],
-        accelerometer=axes(20, a),
+        accelerometer=axes(header_size, a),
         gyroscope=axes(gyro_start, g),
         alignment_bytes=bytes(inner[end:aligned]),
+        revision_one=metadata,
     )
 
-
 def decode_dedicated_imu_frame(frame: bytes) -> DedicatedIMURawRecord | None:
-    """Validate Gen5 Puffin CRC16/CRC32 framing and decode Type 51/52 from wire offset 28."""
+    """Validate Gen5 Puffin CRC16/CRC32 before revision-specific Type 51/52 decoding."""
     inner = parse_frame(frame, GEN5_PROFILE)
     if inner is None:
         return None
