@@ -19,12 +19,21 @@ class HomeRingGeometryGuardTests(unittest.TestCase):
 
     def test_primary_score_ring_stroke_and_center_font(self):
         source = HOME.read_text(encoding="utf-8")
-        self.assertIn("RingView(progress: progress, color: color, size: ringSize, centerText: text)", source)
+        self.assertIn("RingView(progress: progress, color: color,", source)
+        self.assertIn("size: ringSize, centerText: text,", source)
+        self.assertIn("lineWidth: StrapDesign.Ring.referenceHomeStroke * StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth)", source)
+        self.assertIn("centerFont: StrapDesign.Ring.referenceHomeValueSize * StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth)", source)
+        self.assertIn("StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)", source)
         self.assertEqual(source.count("ringSize: diameter"), 3)
+        tokens = (HOME.parent.parent / "Shared" / "StrapDesign.swift").read_text(encoding="utf-8")
+        for name, value in [("referenceHomeDiameter", 88), ("referenceHomeStroke", 6), ("referenceHomeValueSize", 28)]:
+            self.assertIn(f"static let {name}: CGFloat = {value}", tokens)
 
     def test_ring_row_uses_shared_spacing(self):
         source = HOME.read_text(encoding="utf-8")
-        self.assertIn("HStack(spacing: AppLayout.ringGap)", source)
+        self.assertIn("HStack(spacing: StrapDesign.Ring.referenceHomeColumnSpacing)", source)
+        tokens = (HOME.parent.parent / "Shared" / "StrapDesign.swift").read_text(encoding="utf-8")
+        self.assertIn("static let referenceHomeColumnSpacing: CGFloat = 2", tokens)
 
 
 if __name__ == "__main__":

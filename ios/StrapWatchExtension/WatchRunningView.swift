@@ -70,6 +70,7 @@ struct WatchRunningView: View {
 // MARK: - Timer Header
 
 private struct TimerHeader: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let elapsed: Int
     let phase: WorkoutPhase
     let status: String
@@ -88,7 +89,7 @@ private struct TimerHeader: View {
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
                     .opacity(0.5)
-                    .animation(.easeInOut(duration: 1).repeatForever(), value: phase)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 1).repeatForever(), value: phase)
             }
             Text(status)
                 .font(.caption2)

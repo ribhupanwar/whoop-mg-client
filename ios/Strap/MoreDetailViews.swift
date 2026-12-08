@@ -332,7 +332,7 @@ struct BandAlarmsView: View {
                 // Section 4: Emergency Backup Notification
                 Panel {
                     SectionTitle("EMERGENCY PHONE BACKUP")
-                    Text("A local notification alert is automatically scheduled as an emergency backup if your band battery is depleted at wake time.")
+                    Text("When notifications are allowed, your phone schedules an alert for every enabled wake time. This backup does not check the band's battery and can sound even when the band alarm is working.")
                         .font(StrapTypography.body(11.5))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -956,6 +956,8 @@ struct AppPreferencesView: View {
                         .foregroundStyle(Color.appMuted)
                         .padding(.top, 2)
                 }
+
+                PrivateTypographySettings()
             }
         }
         .navigationTitle("App Preferences")

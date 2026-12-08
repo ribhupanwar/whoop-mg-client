@@ -15,6 +15,7 @@ struct HomeView: View {
     @AppStorage(ProfileView.nameKey) private var profileName = ""
     let openPlan: () -> Void
     let openInsights: () -> Void
+    let openMore: () -> Void
 
     private let sleepRingColor = Color.appSleep
     private let strainRingColor = Color.appStrain
@@ -22,12 +23,14 @@ struct HomeView: View {
 
     @State private var appStreak = AppOpenStreak.stored().current
     @State private var compactScores = false
+    @State private var scoreContentWidth: CGFloat = 388
     @State private var pullProgress: CGFloat = 0
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
     @State private var syncSuccessDismissal: Task<Void, Never>?
     @State private var hasObservedInitialSync = false
     @State private var dayOffset = 0
+    @State private var historicalScores: HomeDatedScores?
     @State private var showLogger = false
     @State private var nextWake = WakeAlarm.nextWakeDate()
     @State private var showLiveSession = false
@@ -73,32 +76,13 @@ struct HomeView: View {
     }
 
     private var refreshIndicator: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || StrapMotion.capturingFixture || !syncIsActive)) { clock in
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: reduceMotion || StrapMotion.capturingFixture || !syncIsActive)) { clock in
             let turn: Double = clock.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.0) / 1.0
             let angle: Double = syncIsActive
                 ? (reduceMotion || StrapMotion.capturingFixture ? HomeRefreshConstants.arcGapStartAngleDegrees : turn * 360.0 + HomeRefreshConstants.arcGapStartAngleDegrees)
                 : Double(pullProgress) * 90.0 + HomeRefreshConstants.arcGapStartAngleDegrees
-            let trimEnd: Double = syncIsActive
-                ? HomeRefreshConstants.arcTrimFraction
-                : min(HomeRefreshConstants.arcTrimFraction, max(0.05, Double(pullProgress) * HomeRefreshConstants.arcTrimFraction))
-            let indicatorOpacity: Double = syncIsActive
-                ? 1.0
-                : min(1.0, max(0.0, Double(pullProgress - 0.10) / 0.50))
-            let indicatorColor = Color.appMuted.opacity(0.85)
-
-            ZStack {
-                Circle()
-                    .trim(from: 0, to: trimEnd)
-                    .stroke(indicatorColor, style: StrokeStyle(lineWidth: HomeRefreshConstants.arcStrokeWidth, lineCap: .round))
-                    .rotationEffect(.degrees(angle))
-
-                Image(systemName: "arrow.down")
-                    .font(.system(size: HomeRefreshConstants.glyphSize, weight: .semibold))
-                    .foregroundStyle(indicatorColor)
-                    .accessibilityHidden(true)
-            }
-            .frame(width: HomeRefreshConstants.diameter, height: HomeRefreshConstants.diameter)
-            .opacity(indicatorOpacity)
+            HomeRefreshGlyph(reveal: HomeRefreshReveal(active: syncIsActive, pullProgress: Double(pullProgress)),
+                             angle: angle)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(syncIsActive ? "Syncing band history" : "Pull to sync")
@@ -109,10 +93,11 @@ struct HomeView: View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
                 if dayOffset != 0 {
-                    Text("Activity history · scores show the latest recorded day")
+                    Text("Recorded scores and activities · Health, Stress and Day in Review show latest available data")
                         .font(StrapTypography.body(9))
                         .foregroundStyle(Color.appMuted)
                         .padding(.bottom, 5)
+                        .accessibilityIdentifier("home.history.scope")
                 }
                 if let completedAt = syncSuccessAt {
                     syncSuccessBanner(completedAt: completedAt)
@@ -125,16 +110,18 @@ struct HomeView: View {
                         }
                     }
                 HistorySyncCard()
-                if showProvisionalSleepNotice {
+                switch homeSleepPresentation {
+                case .detected:
+                    sleepDetectedCard
+                case .wakePending:
                     provisionalSleepNotice
-                } else if dayOffset == 0 && !demo &&
-                            store.band.summary?.latestSleepOnsetPending == true {
+                case .onsetPending:
                     Text("Wake confirmed · Verifying sleep onset")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                         .accessibilityIdentifier("home.sleep.onsetPending")
-                } else if hasDetectedSleep {
-                    sleepDetectedCard
+                case .none:
+                    EmptyView()
                 }
                 monitorDuo
                 myDayOutlook
@@ -146,6 +133,9 @@ struct HomeView: View {
                 CombinedLoadChart()
                 discoverSection
             }
+        }
+        .onChange(of: historicalScoreInput, initial: true) { _, input in
+            historicalScores = input.map(HomeDatedScores.make)
         }
         .onAppear {
             UIRefreshControl.appearance().tintColor = .clear
@@ -172,14 +162,14 @@ struct HomeView: View {
             }
         }
         .safeAreaInset(edge: .top) {
-            Group {
+            VStack(spacing: 0) {
+                // The supplied collapsed reference retains profile, date and
+                // device controls; compact scores occupy a separate second row.
+                topBar.frame(height: 44)
                 if compactScores {
-                    compactRingRow
-                } else {
-                    topBar
+                    compactRingRow.frame(height: 44)
                 }
             }
-            .frame(height: 44)
             .padding(.horizontal, AppLayout.screenInset)
             // Keep the control row inside the safe-area hit region. The
             // canvas remains continuous; do not paint a separate opaque bar.
@@ -416,88 +406,116 @@ struct HomeView: View {
     // MARK: Top bar
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            NavigationLink(value: Route.profile) {
-                ProfileAvatarView(size: 32)
-            }.buttonStyle(.plain).accessibilityLabel("Profile")
-            NavigationLink(value: Route.dayStreak) {
-                HStack(spacing: 4) {
-                    Image("health_strain").resizable().aspectRatio(contentMode: .fit).frame(width: 14, height: 14).foregroundStyle(Color.orange)
-                    Text(appStreak.formatted())
-                        .font(StrapTypography.metric(14, weight: .bold))
-                        .foregroundStyle(Color.appFG)
+        ZStack {
+            HStack {
+                HStack(spacing: 0) {
+                    NavigationLink(value: Route.profile) {
+                        ProfileAvatarView(size: 32)
+                            .frame(minHeight: AppLayout.actionMinHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Profile")
+
+                    NavigationLink(value: Route.dayStreak) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.orange)
+                            Text(appStreak.formatted())
+                                .font(StrapTypography.metric(13, weight: .bold))
+                                .foregroundStyle(Color.appFG)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 30)
+                        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 11))
+                        .frame(minHeight: AppLayout.actionMinHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Day Streak")
+                    .accessibilityValue("\(appStreak) days")
                 }
-                .padding(.horizontal, 8).padding(.vertical, 7)
-                .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: 10))
+
+                Spacer(minLength: 0)
+
+                BandBatteryReading(band: store.band) { reading in
+                    let charging = !demo && store.band.chargingPresentation == true
+                    let connection = store.band.connectionPresentation
+                    Button {
+                        showDeviceSettings = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(reading.compactText)
+                                .font(StrapTypography.metric(12, weight: .bold))
+                                .lineLimit(1)
+                            HomeBandStatusGlyph(battery: reading, connection: connection, charging: charging)
+                        }
+                        .foregroundStyle(Color.appMuted)
+                        .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("home.deviceSettings")
+                    .accessibilityLabel("\(reading.accessibilityText), \(connection.title), device settings")
+                    .accessibilityValue(charging ? "Charging" : "")
+                }
+            }
+
+            homeDateControl
+        }
+    }
+
+    private var homeDateControl: some View {
+        HStack(spacing: 0) {
+            Button {
+                if dayOffset > -6 { dayOffset -= 1 }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .bold))
+                    .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Day Streak")
-            .accessibilityValue("\(appStreak) days")
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .disabled(dayOffset <= -6)
+            .accessibilityLabel("Previous day")
+            .accessibilityIdentifier("home.previousDay")
+            .foregroundStyle(dayOffset <= -6 ? Color.appMuted.opacity(0.45) : Color.appFG)
 
-            Spacer()
+            Text(dayLabel)
+                .font(StrapTypography.body(11, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(Color.appFG)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .frame(width: 72, height: 28)
+                .background(Color.appMuted.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityIdentifier("home.today")
 
-            HStack(spacing: 0) {
-                Button {
-                    if dayOffset > -6 { dayOffset -= 1 }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .disabled(dayOffset <= -6)
-                .foregroundStyle(dayOffset <= -6 ? Color.appLine : Color.appFG)
-
-                Text(dayLabel)
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .tracking(0.9)
-                    .foregroundStyle(Color.appFG)
-                    .frame(minWidth: 58)
-                    .accessibilityIdentifier("home.today")
-
-                Button {
-                    if dayOffset < 0 { dayOffset += 1 }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .disabled(dayOffset >= 0)
-                .foregroundStyle(dayOffset >= 0 ? Color.appLine : Color.appFG)
-            }
-            .padding(2)
-            .background(Capsule().fill(Color.appRaised))
-
-            Spacer()
-
-            BandBatteryReading(band: store.band) { reading in
-                let charging = !demo && store.band.chargingPresentation == true
-                let connection = store.band.connectionPresentation
-                Button {
-                    showDeviceSettings = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(demo ? "\(SampleData.batteryPercent)%" : reading.compactText)
-                            .font(StrapTypography.metric(12, weight: .bold))
-                            .lineLimit(1)
-                        BandBatteryGlyph(battery: reading, charging: charging)
-                        Circle()
-                            .fill(connection.tint)
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                    }
-                    .foregroundStyle(Color.appMuted)
-                    .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+            Button {
+                if dayOffset < 0 { dayOffset += 1 }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .bold))
+                    .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
                     .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("home.deviceSettings")
-                .accessibilityLabel(demo ? "Sample band battery, device settings" : "\(reading.accessibilityText), \(connection.title), device settings")
-                .accessibilityValue(charging ? "Charging" : "")
             }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .disabled(dayOffset >= 0)
+            .accessibilityLabel("Next day")
+            .accessibilityIdentifier("home.nextDay")
+            .foregroundStyle(dayOffset >= 0 ? Color.appMuted.opacity(0.45) : Color.appFG)
         }
-        .padding(.bottom, 10)
+        .background {
+            RoundedRectangle(cornerRadius: 11)
+                .fill(Color.appRaised)
+                .frame(width: 132, height: 28)
+                .allowsHitTesting(false)
+        }
     }
 
     private var titleBlock: some View {
@@ -529,13 +547,13 @@ struct HomeView: View {
                 .padding(.top, (isRefreshingVisible && !compactScores) ? 0 : 8)
                 .padding(.bottom, HomeRefreshConstants.titleToRingsGap)
                 .accessibilityLabel("STRAP")
-            let diameter: CGFloat = AppLayout.heroRingDiameter
-            HStack(spacing: AppLayout.ringGap) {
-                NavigationLink(value: Route.sleepAnalysis) {
+            let diameter = StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)
+            HStack(spacing: StrapDesign.Ring.referenceHomeColumnSpacing) {
+                NavigationLink(value: sleepScoreRoute) {
                     trioItem(
                         label: "SLEEP",
-                        text: demo ? "\(SampleData.sleepRingPercent)%" : sleepScoreText,
-                        progress: demo ? Double(SampleData.sleepRingPercent) / 100 : sleepPercent.map { Double($0) / 100 },
+                        text: demo && dayOffset == 0 ? "\(SampleData.sleepRingPercent)%" : sleepScoreText,
+                        progress: demo && dayOffset == 0 ? Double(SampleData.sleepRingPercent) / 100 : sleepPercent.map { Double($0) / 100 },
                         color: sleepRingColor,
                         ringSize: diameter
                     )
@@ -543,12 +561,12 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("home.score.sleep")
 
-                NavigationLink(value: Route.recovery) {
+                NavigationLink(value: recoveryScoreRoute) {
                     trioItem(
                         label: "RECOVERY",
-                        text: demo ? "\(SampleData.recoveryRingPercent)%" : percentText(recoveryScore.map { Int($0.rounded()) }),
-                        progress: demo ? Double(SampleData.recoveryRingPercent) / 100 : recoveryScore.map { $0 / 100 },
-                        color: (demo ? Double(SampleData.recoveryRingPercent) : recoveryScore).map { score in
+                        text: demo && dayOffset == 0 ? "\(SampleData.recoveryRingPercent)%" : percentText(recoveryScore.map { Int($0.rounded()) }),
+                        progress: demo && dayOffset == 0 ? Double(SampleData.recoveryRingPercent) / 100 : recoveryScore.map { $0 / 100 },
+                        color: (demo && dayOffset == 0 ? Double(SampleData.recoveryRingPercent) : recoveryScore).map { score in
                             score >= 67 ? highRecoveryRingColor : DetailMetric.recovery.color(score)
                         } ?? DetailMetric.recovery.color(nil),
                         ringSize: diameter
@@ -557,11 +575,11 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("home.score.recovery")
 
-                NavigationLink(value: Route.strain) {
+                NavigationLink(value: strainScoreRoute) {
                     trioItem(
                         label: "STRAIN",
-                        text: demo ? String(format: "%.1f", SampleData.strain) : strain.map { String(format: "%.1f", $0) } ?? "—",
-                        progress: demo ? SampleData.strain / 21 : strain.map { $0 / 21 },
+                        text: demo && dayOffset == 0 ? String(format: "%.1f", SampleData.strain) : strain.map { String(format: "%.1f", $0) } ?? "—",
+                        progress: demo && dayOffset == 0 ? SampleData.strain / 21 : strain.map { $0 / 21 },
                         color: strainRingColor,
                         ringSize: diameter
                     )
@@ -570,7 +588,13 @@ struct HomeView: View {
                 .accessibilityIdentifier("home.score.strain")
             }
             .frame(maxWidth: .infinity, alignment: .center)
-            .frame(height: 108)
+            .frame(minHeight: diameter + 24)
+        }
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 0 { scoreContentWidth = width }
         }
         .padding(.bottom, 18)
     }
@@ -593,11 +617,14 @@ struct HomeView: View {
 
     private var sleepScoreText: String {
         guard let sleepPercent else { return "—" }
-        let prefix = store.band.lastSleepAnalysis == nil ? "~" : ""
+        let prefix = dayOffset == 0 && store.band.lastSleepAnalysis == nil ? "~" : ""
         return "\(prefix)\(sleepPercent)%"
     }
 
     private var sleepPercent: Int? {
+        if dayOffset != 0 {
+            return selectedHistoricalSleepPending ? nil : selectedHistoricalScores?.sleepPercent
+        }
         guard !store.band.isReconcilingSleepUpgrade,
               store.band.summary?.latestSleepPublicationPending != true,
               let score = store.band.lastSleepAnalysis?.performancePct ?? store.band.estimatedSleepPerformance,
@@ -605,9 +632,13 @@ struct HomeView: View {
         return Int(min(100, max(0, score)).rounded())
     }
 
-    private var recoveryScore: Double? { store.band.recovery.score }
+    private var recoveryScore: Double? {
+        dayOffset == 0 ? store.band.recovery.score
+            : selectedHistoricalSleepPending ? nil : selectedHistoricalScores?.recovery
+    }
 
     private var strain: Double? {
+        if dayOffset != 0 { return selectedHistoricalScores?.strain }
         // Keep the Home ring consistent with the daily Strain History bar while
         // updating reactively in real time as live heart rate is streamed.
         let today = JournalStore.dayKey(for: Date())
@@ -623,11 +654,14 @@ struct HomeView: View {
 
     private func trioItem(label: String, text: String, progress: Double?, color: Color, ringSize: CGFloat) -> some View {
         VStack(spacing: 8) {
-            RingView(progress: progress, color: color, size: ringSize, centerText: text)
+            RingView(progress: progress, color: color,
+                     lineWidth: StrapDesign.Ring.referenceHomeStroke * StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth),
+                     size: ringSize, centerText: text,
+                     centerFont: StrapDesign.Ring.referenceHomeValueSize * StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth))
                 .accessibilityHidden(true)
             HStack(spacing: 3) {
                 Text(label)
-                    .font(StrapTypography.body(11, weight: .bold))
+                    .font(StrapTypography.body(StrapDesign.Ring.labelSize, weight: .bold))
                     .tracking(0.6)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .semibold))
@@ -790,7 +824,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title.uppercased())
-                    .font(StrapTypography.body(11.5, weight: .bold))
+                    .font(StrapTypography.body(12, weight: .bold))
                     .tracking(0.6)
                     .foregroundStyle(Color.appFG)
                 Spacer()
@@ -827,7 +861,7 @@ struct HomeView: View {
             }
         }
         .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 83, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 85, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
     }
@@ -837,7 +871,7 @@ struct HomeView: View {
     private var myDayOutlook: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("My Day")
+                Text(dayOffset == 0 ? "My Day" : "Latest Day in Review")
                     .font(StrapTypography.body(22, weight: .bold))
                     .foregroundStyle(Color.appFG)
                 Spacer()
@@ -853,21 +887,21 @@ struct HomeView: View {
             }
             Button(action: openInsights) {
                 HStack(spacing: 10) {
-                    Image(systemName: "moon")
+                    Image(systemName: "sun.max")
                         .font(.system(size: 16))
-                        .foregroundStyle(Color(hex: 0x89B9DD))
+                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
                     Text(dayInReviewTitle)
                         .font(StrapTypography.body(13.5, weight: .medium))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x89B9DD))
+                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .background(
-                    LinearGradient(colors: [Color.adaptive(dark: 0x302751, light: 0xECE8F5), Color.adaptive(dark: 0x234C58, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(colors: [Color.adaptive(dark: 0x807765, light: 0xF2E5D8), Color.adaptive(dark: 0x324855, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 )
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
@@ -878,154 +912,74 @@ struct HomeView: View {
     }
 
     private var dayInReviewTitle: String {
+        if dayOffset != 0 { return "View latest day in review" }
         guard let first = profileName.split(whereSeparator: \.isWhitespace).first else {
             return "Day in Review"
         }
         return "\(first)’s Day in Review"
     }
 
-    private var showProvisionalSleepNotice: Bool {
-        dayOffset == 0 && !demo && store.band.summary?.latestSleepWakePending == true
+    private var homeSleepPresentation: HomeSleepPresentation {
+        .resolve(isCurrentDay: dayOffset == 0, isPreview: demo,
+                 phase: store.sleepLifecycle.phase,
+                 wakePending: store.band.summary?.latestSleepWakePending == true,
+                 onsetPending: store.band.summary?.latestSleepOnsetPending == true)
     }
 
     private var provisionalSleepNotice: some View {
-        Panel {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top, spacing: 12) {
-                    SleepCrescentGlyph(size: 16, color: Color.appSleep)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(store.band.summary?.latestSleepOnsetPending == true
-                             ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")
-                            .font(StrapTypography.body(12, weight: .bold))
-                            .foregroundStyle(Color.appSleep)
-                        Text("Waiting for more band history to confirm this sleep session.")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appMuted)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("home.sleep.provisionalWake")
-
-                if let session = store.band.latestSleepSession, !session.isEdited {
-                    endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ? session.lifecycleID : nil,
-                                   identifier: "home.sleep.pendingEndSleep")
-
-                }
+        let session = store.band.latestSleepSession
+        return HomeSleepStatusCard(style: .pending(onsetPending: store.band.summary?.latestSleepOnsetPending == true),
+            durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
+            startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
+            isProcessing: store.sleepLifecycle.phase == .processing) {
+            if let session, !session.isEdited {
+                endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ? session.lifecycleID : nil,
+                               identifier: "home.sleep.pendingEndSleep")
             }
         }
     }
 
     // MARK: Sleep Detected (Issue #160)
 
-    private var hasDetectedSleep: Bool {
-        dayOffset == 0 && !demo &&
-            store.sleepLifecycle.phase == .detected &&
-            store.band.summary?.latestSleepWakePending == true
-    }
-
     private var sleepDetectedCard: some View {
-        Panel {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Sleep Detected")
-                        .font(StrapTypography.body(16, weight: .medium))
-                        .foregroundStyle(Color.appFG)
-                    Text(store.sleepLifecycle.phase == .processing
-                         ? "Calculating your sleep stats. Your results will appear automatically."
-                         : "Ready to see your sleep stats? Process your sleep now, or we'll take care of it automatically.")
-                        .font(StrapTypography.body(13, weight: .medium))
-                        .foregroundStyle(Color.appMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    endSleepButton(sessionID: store.band.latestSleepSession?.lifecycleID,
-                                   identifier: "home.sleep.endSleep")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                SleepDetectedMoon()
-                    .frame(width: 88, height: 88)
-                    .accessibilityHidden(true)
+        let session = store.band.latestSleepSession
+        return HomeSleepStatusCard(style: .detected,
+            durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
+            startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
+            isProcessing: store.sleepLifecycle.phase == .processing) {
+            if let session, !session.isEdited {
+                endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.endSleep")
             }
-            .padding(.vertical, 4)
         }
-    }
-
-    private var detectedSleepActivityTile: some View {
-        let processing = store.sleepLifecycle.phase == .processing
-        return HStack(spacing: 10) {
-            SleepCrescentGlyph(size: 20, color: .white)
-                .frame(width: activityTileWidth * 96 / 84, height: 40)
-                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.appLine, lineWidth: 1))
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SLEEP DETECTED")
-                    .font(StrapTypography.body(13, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(Color.appFG)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.75)
-                if let session = store.band.latestSleepSession {
-                    Text(session.displayAsleepDuration ?? CoachFormat.duration(session.timeInBedHours) + " in bed")
-                        .font(StrapTypography.metric(15, weight: .bold))
-                        .foregroundStyle(Color.appSleep)
-                }
-            }
-            Spacer(minLength: 2)
-            Button {
-                store.processSleepNow()
-            } label: {
-                Text(processing ? "PROCESSING" : "PROCESS")
-                    .font(StrapTypography.body(10, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(Color.appFG)
-                    .padding(.horizontal, 10)
-                    .frame(minWidth: 84, minHeight: 44)
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appFG, lineWidth: 2))
-            }
-            .buttonStyle(.plain)
-            .disabled(processing || store.band.latestSleepSession == nil)
-            .accessibilityIdentifier("home.sleep.process")
-        }
-        .padding(7)
-        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 11))
-        .padding(.bottom, 10)
     }
 
     private func endSleepButton(sessionID: String?, identifier: String) -> some View {
-        Button {
+        HomeEndSleepButton(isEnabled: sessionID != nil,
+            isProcessing: store.sleepLifecycle.phase == .processing, identifier: identifier) {
             guard let sessionID else { return }
             endSleepSessionID = sessionID
             confirmHomeEndSleep = true
-        } label: {
-            HStack(spacing: 7) {
-                Text("END SLEEP")
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .tracking(0.7)
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .accessibilityHidden(true)
-            }
-            .foregroundStyle(sessionID == nil ? Color.appMuted : Color.appSleep)
-            .frame(minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(sessionID == nil)
-        .accessibilityIdentifier(identifier)
     }
 
     // MARK: Today's activities
 
-    private var todayNaps: [SleepSession] {
+    private var selectedDayNaps: [SleepSession] {
         (store.band.summary?.sleepSessions ?? []).filter {
-            $0.classification == .nap && Calendar.current.isDateInToday(Date(timeIntervalSince1970: Double($0.endUnix - 1)))
+            $0.classification == .nap && HomeSleepPresentation.belongsToDay(endUnix: $0.endUnix, selectedDay: shiftedDate)
         }
+    }
+
+    private var latestSleepBelongsToSelectedDay: Bool {
+        guard let session = store.band.latestSleepSession else { return false }
+        return HomeSleepPresentation.belongsToDay(endUnix: session.endUnix, selectedDay: shiftedDate)
     }
 
     private var activitiesCard: some View {
         Panel {
-            CardHead(title: "TODAY'S ACTIVITIES", trailing: "⤢")
+            CardHead(title: dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES", trailing: "⤢")
 
-            if demo || store.band.latestSleepSession != nil {
+            if (demo && dayOffset == 0) || (!demo && latestSleepBelongsToSelectedDay) {
             NavigationLink(value: Route.sleepAnalysis) {
                 let provisional = !demo && store.band.summary?.latestSleepPublicationPending == true
                 let processing = !demo && store.sleepLifecycle.phase == .processing
@@ -1047,7 +1001,7 @@ struct HomeView: View {
             }
             VStack(spacing: 8) {
                 if !demo {
-                    ForEach(todayNaps, id: \.sourceStartUnix) { session in
+                    ForEach(selectedDayNaps, id: \.sourceStartUnix) { session in
                         activityRow(icon: ActivityIconRegistry.nap, name: "Nap", detail: "\(Self.sleepClock(session.startUnix, includeDay: false))–\(Self.sleepClock(session.endUnix, includeDay: false))")
                     }
                 }
@@ -1093,7 +1047,7 @@ struct HomeView: View {
                                 }
                             }
                     }
-                    if store.band.latestSleepSession == nil && todayNaps.isEmpty && detectedRows.isEmpty && liveRows.isEmpty && manualRows.isEmpty {
+                    if !latestSleepBelongsToSelectedDay && selectedDayNaps.isEmpty && detectedRows.isEmpty && liveRows.isEmpty && manualRows.isEmpty {
                         Text("No activities for this day yet.")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
@@ -1112,6 +1066,7 @@ struct HomeView: View {
                     Label("START ACTIVITY", systemImage: "stopwatch")
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
+                .accessibilityIdentifier("home.startActivity")
             }
             .font(StrapTypography.body(10, weight: .bold))
             .tracking(0.7)
@@ -1594,18 +1549,18 @@ struct HomeView: View {
     private var compactRingRow: some View {
         // Use exactly the same progress and palette as the full-size rings.
         // Otherwise the sticky header changes colors/scores while scrolling.
-        let displayedRecovery = demo ? Double(SampleData.recoveryRingPercent) : recoveryScore
+        let displayedRecovery = demo && dayOffset == 0 ? Double(SampleData.recoveryRingPercent) : recoveryScore
         let recoveryColor = displayedRecovery.map { score in
             score >= 67 ? highRecoveryRingColor : DetailMetric.recovery.color(score)
         } ?? DetailMetric.recovery.color(nil)
         return HStack(spacing: 4) {
-            compactRing("SLEEP", route: .sleepAnalysis,
-                        progress: demo ? Double(SampleData.sleepRingPercent) / 100 : sleepPercent.map { Double($0) / 100 },
+            compactRing("SLEEP", route: sleepScoreRoute,
+                        progress: demo && dayOffset == 0 ? Double(SampleData.sleepRingPercent) / 100 : sleepPercent.map { Double($0) / 100 },
                         color: sleepRingColor)
-            compactRing("RECOVERY", route: .recovery,
+            compactRing("RECOVERY", route: recoveryScoreRoute,
                         progress: displayedRecovery.map { $0 / 100 }, color: recoveryColor)
-            compactRing("STRAIN", route: .strain,
-                        progress: demo ? SampleData.strain / 21 : strain.map { $0 / 21 },
+            compactRing("STRAIN", route: strainScoreRoute,
+                        progress: demo && dayOffset == 0 ? SampleData.strain / 21 : strain.map { $0 / 21 },
                         color: strainRingColor)
         }.frame(maxWidth: .infinity)
     }
@@ -1613,7 +1568,7 @@ struct HomeView: View {
     private func compactRing(_ title: String, route: Route, progress: Double?, color: Color) -> some View {
         NavigationLink(value: route) {
             HStack(spacing: 6) {
-                RingView(progress: progress, color: color, lineWidth: 3.0, size: 25, centerText: "")
+                RingView(progress: progress, color: color, lineWidth: 2.5, size: 24, centerText: "")
                 Text(title)
                     .font(StrapTypography.body(11, weight: .bold))
                     .tracking(0.6)
@@ -1662,9 +1617,7 @@ struct HomeView: View {
 
             HStack {
                 Spacer()
-                Button {
-                    // Discover More
-                } label: {
+                Button(action: openMore) {
                     Text("DISCOVER MORE")
                         .font(StrapTypography.body(12, weight: .bold))
                         .tracking(0.8)
@@ -1675,6 +1628,7 @@ struct HomeView: View {
                         .overlay(Capsule().strokeBorder(Color(hex: 0x3A4650), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("home.discoverMore")
                 Spacer()
             }
             .padding(.top, 10)
@@ -1695,8 +1649,40 @@ struct HomeView: View {
 
     // MARK: Day navigation helpers
 
+    private var historicalScoreInput: HomeDatedScoreInput? {
+        guard dayOffset != 0 else { return nil }
+        let calendar = Calendar.current
+        return HomeDatedScoreInput(date: calendar.startOfDay(for: shiftedDate),
+            days: demo ? [] : store.band.days, sleepNeedHours: store.settings.sleepNeedHours,
+            calendar: calendar,
+            previewToday: demo ? calendar.startOfDay(for: StrapPreviewClock.now(isPreview: true)) : nil)
+    }
+
+    private var selectedHistoricalScores: HomeDatedScores? {
+        historicalScores.flatMap { $0.dateKey == selectedDayKey ? $0 : nil }
+    }
+
+    private var selectedHistoricalSleepPending: Bool {
+        guard !demo else { return false }
+        if store.band.isReconcilingSleepUpgrade { return true }
+        return latestSleepBelongsToSelectedDay && store.band.summary?.latestSleepPublicationPending == true
+    }
+
+    private var sleepScoreRoute: Route {
+        dayOffset == 0 ? .sleepAnalysis : .metricHistoryDay(.sleepPerformance, dayOffset)
+    }
+
+    private var recoveryScoreRoute: Route {
+        dayOffset == 0 ? .recovery : .recoveryDay(dayOffset)
+    }
+
+    private var strainScoreRoute: Route {
+        dayOffset == 0 ? .strain : .strainDay(dayOffset)
+    }
+
     private var shiftedDate: Date {
-        Calendar.current.date(byAdding: .day, value: dayOffset, to: Date()) ?? Date()
+        let now = StrapPreviewClock.now(isPreview: demo)
+        return Calendar.current.date(byAdding: .day, value: dayOffset, to: now) ?? now
     }
 
     private var dayLabel: String {
@@ -1705,7 +1691,7 @@ struct HomeView: View {
 
     private var subtitle: String {
         if dayOffset != 0 {
-            return "Past day · activities only"
+            return "Past day · recorded scores and activities"
         }
         let date = Self.longDateFormatter.string(from: shiftedDate)
         if demo { return "\(date) · design preview" }
@@ -1775,6 +1761,8 @@ enum HomeRefreshConstants {
     static let arcTrimFraction: CGFloat = 0.84
     static let arcGapStartAngleDegrees: Double = -150.0
     static let glyphSize: CGFloat = 14.0
+    static let glyphHeight: CGFloat = 10.0
+    static let glyphStrokeWidth: CGFloat = 1.6
     static let indicatorToTitleGap: CGFloat = 14.0
     static let titleToRingsGap: CGFloat = 14.0
 }
@@ -1812,7 +1800,7 @@ struct SleepCrescentGlyph: View {
 }
 
 /// Scalable original vector artwork; no borrowed raster assets.
-private struct SleepDetectedMoon: View {
+struct SleepDetectedMoon: View {
     var body: some View {
         ZStack {
             SleepCrescentShape()

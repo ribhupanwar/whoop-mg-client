@@ -1,0 +1,120 @@
+{
+  "prior_published_head": "253325d1c1b14f6cd2b6b1c35a645ca441c71128",
+  "source_snapshot": "Capture extension commit containing this record; final SHA/results recorded in PR #520 body.",
+  "phone": {
+    "required_captures_per_profile": 45,
+    "visual_methods": 16,
+    "other_ui_methods": 14,
+    "native_execution": "PENDING new exact-head CI"
+  },
+  "watch": {
+    "required_captures_per_profile": 9,
+    "profiles": [
+      "compact",
+      "large"
+    ],
+    "mode": "DEBUG && targetEnvironment(simulator), explicit capture switch and known fixture",
+    "native_execution": "PENDING new exact-head CI",
+    "no_live_owner_initialization": true
+  },
+  "local_tests": {
+    "comparison_and_watch_capture_validation": {
+      "tests": 13,
+      "result": "passed",
+      "execution": "Watch capture implementation lane, isolated pinned requirements"
+    },
+    "existing_ui_source_checks": {
+      "tests": 15,
+      "result": "passed",
+      "scope": "Bounded source/command contracts; not native rendering"
+    }
+  },
+  "scope_equality": {
+    "checked": 178,
+    "unchanged": 176,
+    "changed": [
+      "ios/Strap/Band/BandDeviceComponents.swift",
+      "ios/StrapWatch/StrapWatchApp.swift"
+    ],
+    "literal_exit": 1,
+    "note": "Documented battery drawing and Watch presentation extraction/display-only exceptions; literal check is not passing."
+  },
+  "additional_unchanged_files": [
+    {
+      "path": "ios/StrapWatch/WatchWorkout.swift",
+      "unchanged_from_base": true,
+      "sha256": "2e20c44ab08f805c26fc88dee5c1d2ffd2cbb661d98364805b3ed579dbf72ac8"
+    },
+    {
+      "path": "ios/project.yml",
+      "unchanged_from_base": true,
+      "sha256": "6195d12e69888cbfe9aec71d280d0627c8f7889d3e3734743680dd9a8611caaa"
+    },
+    {
+      "path": ".github/workflows/ios.yml",
+      "unchanged_from_base": true,
+      "sha256": "00aa6f01f0ee25bd47c05b47799b7f802a738926ff3879a2f12d9f8cf258925d"
+    },
+    {
+      "path": "docs/algorithm-freeze.json",
+      "unchanged_from_base": true,
+      "sha256": "9f83414f874bad10828f10de04045caac1067e721305bdeb62f089d6edf9a5b9"
+    },
+    {
+      "path": "scripts/check_algorithm_freeze.py",
+      "unchanged_from_base": true,
+      "sha256": "974357faa6c851318c5f171b9099643b48978e9e939677f5714a0621bbd5bd72"
+    }
+  ],
+  "watch_presentation_limits": [
+    "Sample input receipts do not prove rendered text visibility or live GPS gating.",
+    "Top/lower scroll captures are partial viewports.",
+    "Effort, Route, Pacing and Coach are outside capture coverage.",
+    "Three uncaptured pager positions contain clear placeholders in fixtures only.",
+    "No tap navigation, physical GPS, HealthKit, save/delivery, or approved pixel baseline claim."
+  ],
+  "acceptance": "Capture implementation only. Exact-head CI, manual screenshots and baseline approval remain separate gates.",
+  "prior_head_visual_run_38": {
+    "source_sha": "253325d1c1b14f6cd2b6b1c35a645ca441c71128",
+    "run_id": 47976754149,
+    "url": "https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754149",
+    "result": "failure",
+    "profiles": [
+      {
+        "profile": "iPhone-Air",
+        "job_id": 147175900589,
+        "url": "https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754149/job/147175900589",
+        "methods": 15,
+        "failed_methods": 4,
+        "captures_produced": 39,
+        "captures_required": 43
+      },
+      {
+        "profile": "iPhone-17-Pro",
+        "job_id": 147175900087,
+        "url": "https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754149/job/147175900087",
+        "methods": 15,
+        "failed_methods": 3,
+        "captures_produced": 40,
+        "captures_required": 43
+      }
+    ],
+    "verified_resolved_checks": [
+      "Original #37 all-five Health card detail navigation and Saved Activities access issues pass at the checked interaction level.",
+      "Expanded/collapsed W refresh passes.",
+      "Shared Sleep-state method covering five sample states passes."
+    ],
+    "not_established": "Whole-suite success, complete capture coverage, approved baseline or WHOOP pixel parity."
+  },
+  "source_fixes_after_visual_run_38": {
+    "native_execution": "PENDING final published SHA",
+    "strong_assertions_preserved": true,
+    "fixes": [
+      "Expose the full 44 pt historical-day arrow accessibility target.",
+      "Prevent activity-picker ancestor from overwriting child accessibility identifiers; issue confirmed in failure hierarchy.",
+      "Assert the actual combined connection status accessibility label with state/content checks retained.",
+      "Reveal and require full Air skin-value capture bounds.",
+      "Preview Home battery text uses the actual reading, consistent with the existing glyph/connection instead of a hard-coded 99%; live path unchanged."
+    ]
+  }
+}

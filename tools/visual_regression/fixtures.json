@@ -1,21 +1,63 @@
 {
   "fixtures": {
+    "activity-detail": {},
+    "activity-heart-rate": {},
+    "activity-history-empty": {},
+    "activity-prestart": {},
+    "app-preferences": {},
     "connection-sync": {},
+    "device-battery-states": {},
+    "device-connection-states": {},
     "device-status": {},
     "first-launch": {},
     "health-hub": {},
+    "health-metric-detail": {},
     "health-monitor": {},
-    "healthspan": {"dynamic_anchors": ["week-range", "countdown"]},
+    "health-monitor-lower": {},
+    "healthspan": {
+      "dynamic_anchors": [
+        "week-range",
+        "countdown"
+      ]
+    },
+    "home-collapsed": {},
     "home-empty": {},
+    "home-history": {},
+    "home-refresh": {},
+    "home-refresh-collapsed": {},
     "home-scores": {},
-    "humans": {"dynamic_anchors": ["app-open-streak"]},
-    "journal": {"dynamic_anchors": ["journal-heading"]},
+    "humans": {
+      "dynamic_anchors": [
+        "app-open-streak"
+      ]
+    },
+    "journal": {
+      "dynamic_anchors": [
+        "journal-heading"
+      ]
+    },
+    "metric-history": {
+      "dynamic_anchors": [
+        "date-range"
+      ]
+    },
     "more": {},
     "pair-band": {},
     "profile": {},
     "recovery": {},
+    "recovery-green": {},
+    "recovery-red": {},
+    "refresh-sequence": {},
+    "settings": {},
     "sleep-analysis": {},
+    "sleep-distribution": {},
+    "sleep-hours": {},
     "sleep-planner": {},
+    "sleep-state-detected": {},
+    "sleep-state-edited": {},
+    "sleep-state-processing": {},
+    "sleep-state-unavailable": {},
+    "sleep-state-wake-pending": {},
     "sleep-timeline": {},
     "strain": {},
     "stress-monitor": {},
