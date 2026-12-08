@@ -708,3 +708,50 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(request.requiresExternalPower)
     }
 }
+
+extension NativeBandUtilizationTests {
+    func testApp583DedicatedIMUUsesRevisionOneAndTwentyFourByteHeader() throws {
+        for type: UInt8 in [51, 52] {
+            var inner = [UInt8](repeating: 0, count: 44)
+            inner[0] = type; inner[1] = 1; inner[2] = 0x80; inner[3] = 7
+            inner[4..<10] = [0x78, 0x56, 0x34, 0x12, 0x34, 0x12]
+            inner[10..<16] = [0xEF, 0xCD, 0xAB, 0x89, 0x21, 0x43]
+            inner[16] = 8; inner[17] = 2
+            inner[18] = 100
+            inner[20] = 2; inner[22] = 1
+            let words: [UInt16] = [0x0001, 0x8000, 0x7FFF, 0xFFFF,
+                                   0x1234, 0xABCD, 0x8000, 0x0010, 0xFFFF]
+            for (i, value) in words.enumerated() {
+                inner[24 + 2*i] = UInt8(truncatingIfNeeded: value)
+                inner[25 + 2*i] = UInt8(truncatingIfNeeded: value >> 8)
+            }
+            let frame = Gen5Frame.build(inner)
+            let decoded = try XCTUnwrap(App583DedicatedIMUEvidence.decodeVerifiedFrame(frame))
+            XCTAssertEqual(decoded.packetType, type)
+            XCTAssertEqual(decoded.revision, 1)
+            XCTAssertEqual(decoded.flags, 0x80)
+            XCTAssertEqual(decoded.reserved, 7)
+            XCTAssertEqual(decoded.epochSecondsRaw, 0x12345678)
+            XCTAssertEqual(decoded.epochSubsecondsRaw, 0x1234)
+            XCTAssertEqual(decoded.metricSequence, 0x89ABCDEF)
+            XCTAssertEqual(decoded.subSequence, 0x4321)
+            XCTAssertEqual(decoded.accelerationRangeRaw, 8)
+            XCTAssertEqual(decoded.gyroRangeRaw, 2)
+            XCTAssertEqual(decoded.sampleRateRaw, 100)
+            XCTAssertEqual(decoded.acceleration, [[1, -32768], [32767, -1], [4660, -21555]])
+            XCTAssertEqual(decoded.gyroscope, [[-32768], [16], [-1]])
+            XCTAssertEqual(decoded.padding, [0, 0])
+            var bad = frame; bad[bad.count - 1] ^= 1
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedFrame(bad))
+            var unsupported = inner; unsupported[1] = 2
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(unsupported))
+            var wrongType = inner; wrongType[0] = 43
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(wrongType))
+            var malformed = inner; malformed[20] = 255
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(malformed))
+            var padding = inner; padding[43] = 1
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(padding))
+            XCTAssertNil(App583DedicatedIMUEvidence.decodeVerifiedInner(Array(inner.dropLast())))
+        }
+    }
+}
