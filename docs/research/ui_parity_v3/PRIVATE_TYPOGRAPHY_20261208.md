@@ -27,7 +27,10 @@ More → App Preferences → Private Typography shows the active PostScript name
 and their source after launch. Run the `TypographyTests` suite using the
 private spec to require all eleven names to resolve in both CoreText and UIKit.
 Then open the signed private build on iPhone to check its rendered typography.
-GitHub Actions uses the public configuration.
+Standard CI uses the public configuration. The repository owner can dispatch the
+iOS workflow with `verify_private_typography` enabled to check all eleven faces
+on a disposable iPhone simulator. The verification job uploads no font files,
+screenshots, or build artifacts.
 
 ## On-device import
 

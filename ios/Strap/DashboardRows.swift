@@ -108,6 +108,7 @@ struct DashboardRows: View {
                                            @ViewBuilder content: () -> Content) -> some View {
         NavigationLink(value: Route.metricHistory(metric), label: content)
             .buttonStyle(.plain)
+            .accessibilityIdentifier("dashboard.metric." + metric.rawValue)
     }
 
     // MARK: Live values
@@ -178,14 +179,14 @@ struct DashboardRows: View {
     }
 
     private var stepsDetail: String {
-        guard todayRecordedSteps != nil else { return "needs band history sync" }
-        if !store.band.isConnected { return "recorded minimum · disconnected" }
+        guard todayRecordedSteps != nil else { return "Needs history sync" }
+        if !store.band.isConnected { return "Recorded minimum" }
         guard let observed = store.band.capturedTodayStepAt else {
-            return "recorded minimum · last historical sync"
+            return "Last synced steps"
         }
         return Date().timeIntervalSince(observed) > 10 * 60
-            ? "recorded minimum · stale history"
-            : "today · recorded minimum"
+            ? "Last synced steps"
+            : "Recorded minimum"
     }
 
     private func zoneText(high: Bool) -> String {
@@ -228,38 +229,19 @@ struct DashboardRows: View {
     }
 
     private var stressCaption: String {
-        store.band.stress.reason ?? "Awake-quiet baseline"
+        guard let stamp = store.band.stress.diagnostics?.lastUpdateUnix else { return "No recent reading" }
+        let date = Date(timeIntervalSince1970: Double(stamp))
+        return "Last updated " + date.formatted(date: .omitted, time: .shortened)
     }
 
     // MARK: VO₂ max — published estimate, never a strap reading
 
     private var vo2Block: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            NavigationLink(value: Route.metricHistory(.vo2)) {
-                HStack(spacing: 11) {
-                    DashboardMetricIcon(symbol: "lungs")
-                    Text("VO₂ MAX")
-                        .font(StrapTypography.body(12.5, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Color.appFG)
-                    Spacer()
-                    Text(demo ? String(format: "%.1f", SampleData.vo2) : vo2Text)
-                        .font(StrapTypography.metric(21, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.appFG)
-                    Text("›")
-                        .font(StrapTypography.body(15))
-                        .foregroundStyle(Color.appMuted)
-                }
-                .padding(.horizontal, AppLayout.cardInset)
-                .frame(minHeight: AppLayout.dashboardRowHeight)
-                .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
-                .overlay(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).strokeBorder(Color.appLine.opacity(0.25), lineWidth: 0.5))
-            }
-            .buttonStyle(.plain)
-
+        historyRow(.vo2) {
+            MetricRow(icon: "lungs", title: "VO₂ max",
+                      value: demo ? String(format: "%.1f", SampleData.vo2) : vo2Text,
+                      showsDisclosure: true)
         }
-        .padding(.bottom, AppLayout.dashboardRowSpacing)
     }
 
     // MARK: Stress monitor row
@@ -281,8 +263,7 @@ struct DashboardRows: View {
                         .foregroundStyle(Color.appMuted)
                     Spacer()
                     Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue)
-                        .font(StrapTypography.body(11, weight: .medium))
-                        .tracking(0.5)
+                        .font(StrapTypography.metric(13, compactFallback: true))
                         .foregroundStyle(demo ? Color.appAccent : Color.appFG)
                 }
                 if demo {

@@ -226,18 +226,14 @@ struct ScoreValueText: View {
     var weight: Font.Weight = .bold
 
     var body: some View {
+        let main = StrapTypography.metric(size, weight: weight, compactFallback: true)
         if value.hasSuffix("%"), value.count > 1 {
-            HStack(alignment: .firstTextBaseline, spacing: 0.5) {
-                Text(String(value.dropLast()))
-                    .font(StrapTypography.metric(size, weight: weight))
-                Text("%")
-                    .font(StrapTypography.metric(size * AppLayout.percentSignScale, weight: weight))
-            }
-            .monospacedDigit()
+            let digits = Text(String(value.dropLast())).font(main)
+            let sign = Text("%").font(StrapTypography.metric(size * AppLayout.percentSignScale,
+                                                             weight: weight, compactFallback: true))
+            Text("\(digits)\(sign)")
         } else {
-            Text(value)
-                .font(StrapTypography.metric(size, weight: weight))
-                .monospacedDigit()
+            Text(value).font(main)
         }
     }
 }
@@ -709,6 +705,26 @@ struct ReferencePictogram: View {
         case "arrow.triangle.2.circlepath":
             move(3, 10); curve(20, 8, 5, 2, 16, 2); move(16, 8); line(20, 8); line(20, 4)
             move(21, 14); curve(4, 16, 19, 22, 8, 22); move(8, 16); line(4, 16); line(4, 20)
+        case StrapIcon.Sleep.bedtime:
+            move(1, 18); line(23, 18)
+            move(5.1, 17.8); curve(15.6, 17.8, 5.1, 10.9, 15.6, 10.9)
+            move(2.1, 14); line(4, 15)
+            move(4.3, 10.3); line(5.9, 12)
+            move(8, 8.3); line(8.7, 10.6)
+            move(12.1, 8.3); line(11.8, 10.5)
+            move(15.7, 10); line(14.6, 11.8)
+            move(19.7, 8.1); line(19.7, 15.1)
+            move(17.2, 12.8); line(19.7, 15.1); line(22.2, 12.8)
+        case StrapIcon.Sleep.bandAlarm:
+            move(9, 2); line(15, 2)
+            curve(15, 22, 19.4, 2, 19.4, 22)
+            line(9, 22); curve(9, 2, 3.9, 22, 3.9, 2); p.closeSubpath()
+            move(14.5, 2.4); curve(13.9, 21.6, 11.4, 4.2, 10.9, 17.6)
+            move(7.1, 14.9); line(10, 14.9)
+            move(3.7, 4.4); line(2.1, 7.2); line(3, 9.6); line(1.8, 12)
+            line(3, 14.4); line(2.1, 16.8); line(3.7, 19.6)
+            move(20.3, 4.4); line(21.9, 7.2); line(21, 9.6); line(22.2, 12)
+            line(21, 14.4); line(21.9, 16.8); line(20.3, 19.6)
         case "alarm":
             oval(4, 5, 16, 16); move(12, 8); line(12, 13); line(15, 15)
             move(3, 5); line(6, 2); move(18, 2); line(21, 5)
@@ -777,7 +793,7 @@ struct DashboardMetricIcon: View {
 // MARK: - Metric rows and tiles
 
 struct MetricRow: View {
-    private let valueFontSize: CGFloat = 21
+    private let valueFontSize: CGFloat = 20
     let icon: String
     let title: String
     let value: String
@@ -786,12 +802,13 @@ struct MetricRow: View {
     var detailColor: Color = .appMuted
     var trendUp: Bool? = nil
     var trendFavourable: Bool? = nil
+    var showsDisclosure = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             DashboardMetricIcon(symbol: icon)
             Text(title.uppercased())
-                .font(StrapTypography.body(12.5, weight: .bold))
+                .font(StrapTypography.body(12, weight: .bold))
                 .tracking(0.6)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -800,8 +817,7 @@ struct MetricRow: View {
             VStack(alignment: .trailing, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(value)
-                        .font(StrapTypography.metric(valueFontSize, weight: .bold))
-                        .monospacedDigit()
+                        .font(StrapTypography.metric(valueFontSize, compactFallback: true))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .foregroundStyle(Color.appFG)
@@ -817,10 +833,16 @@ struct MetricRow: View {
                             .foregroundStyle(trendFavourable ? Color.appGood : Color.appWarn)
                             .accessibilityLabel(trendFavourable ? "Favourable trend" : "Unfavourable trend")
                     }
+                    if showsDisclosure {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(Color.appMuted)
+                            .accessibilityHidden(true)
+                    }
                 }
                 if let detail {
                     Text(detail)
-                        .font(StrapTypography.metric(12, weight: .regular))
+                        .font(StrapTypography.metric(11, weight: .regular, compactFallback: true))
                         .foregroundStyle(detailColor)
                         .multilineTextAlignment(.trailing)
                         .lineLimit(1)
@@ -830,10 +852,9 @@ struct MetricRow: View {
             }
             .layoutPriority(1)
         }
-        .padding(.horizontal, AppLayout.cardInset)
+        .padding(.horizontal, 14)
         .frame(minHeight: AppLayout.dashboardRowHeight)
         .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
-        .overlay(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).strokeBorder(Color.appLine.opacity(0.25), lineWidth: 0.5))
         .padding(.bottom, AppLayout.dashboardRowSpacing)
         .accessibilityElement(children: .combine)
     }

@@ -125,6 +125,37 @@ final class VisualCaptureTests: XCTestCase {
         }
     }
 
+    func testHomeMonitorCardsAndDashboardPresentation() throws {
+        let app = launch()
+        let health = app.buttons["home.monitor.health"]
+        let stress = app.buttons["home.monitor.stress"]
+        XCTAssertTrue(health.waitForExistence(timeout: 8))
+        XCTAssertTrue(stress.exists)
+        XCTAssertEqual(health.frame.height, stress.frame.height, accuracy: 1)
+        XCTAssertEqual(health.frame.minY, stress.frame.minY, accuracy: 1)
+
+        let alarm = app.buttons["home.sleepPlanner"]
+        reveal(alarm, in: app)
+        let bedtime = app.staticTexts["home.bedtime"]
+        let wakeTime = app.staticTexts["home.wakeTime"]
+        XCTAssertTrue(bedtime.isHittable)
+        XCTAssertTrue(wakeTime.isHittable)
+        XCTAssertEqual(bedtime.frame.midY, wakeTime.frame.midY, accuracy: 1)
+        try capture("home-tonight-sleep", in: app, anchors: [
+            "bedtime": bedtime, "wake-time": wakeTime, "edit-alarm": alarm
+        ])
+
+        let hrv = app.buttons["dashboard.metric.hrv"]
+        reveal(hrv, in: app)
+        let heading = app.staticTexts["home.dashboard.heading"]
+        let rhr = app.buttons["dashboard.metric.rhr"]
+        XCTAssertTrue(heading.exists)
+        XCTAssertTrue(rhr.exists)
+        XCTAssertEqual(hrv.frame.height, rhr.frame.height, accuracy: 1)
+        XCTAssertEqual(hrv.frame.width, rhr.frame.width, accuracy: 1)
+        try capture("home-dashboard", in: app, anchors: ["heading": heading, "hrv": hrv, "rhr": rhr])
+    }
+
     func testHomeRefreshPlacementAndCapturesAcrossHeaderStates() throws {
         let app = launch(arguments: ["--preview-home-refresh"])
         let today = app.staticTexts["home.today"]

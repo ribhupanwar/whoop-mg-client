@@ -73,7 +73,7 @@ enum AppLayout {
     static let cardStroke: CGFloat = 1
 
     static let dashboardRowHeight: CGFloat = 60
-    static let dashboardRowSpacing: CGFloat = 10
+    static let dashboardRowSpacing: CGFloat = 12
     static let dashboardRowRadius = controlRadius
 
     static let navHeight = StrapDesign.Navigation.height
@@ -144,7 +144,12 @@ extension LinearGradient {
                        startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    static var dashboardCard: LinearGradient { .appCard }
+    static var dashboardCard: LinearGradient {
+        LinearGradient(colors: [
+            Color.adaptive(dark: 0x343A3E, light: 0xFAFCFC),
+            Color.adaptive(dark: 0x292D30, light: 0xEDF3F4)
+        ], startPoint: .top, endPoint: .bottom)
+    }
 
     static var appCanvas: LinearGradient {
         LinearGradient(stops: [
