@@ -4908,7 +4908,9 @@ final class BandLink: NSObject, ObservableObject {
                 dedicatedIMURaw = raw
                 pendingPipelineDiagnostics.recordDecoded(
                     type == BandPacket.realtimeImuStream ? "type51_raw" : "type52_raw",
-                    rawIMUUnix: Int(Date().timeIntervalSince1970)
+                    // Historical delivery may occur hours after collection.
+                    // Legacy layouts do not establish a measurement clock.
+                    rawIMUUnix: raw.revisionOne.map { Int($0.timestampSeconds.rounded(.down)) }
                 )
             } else {
                 pendingPipelineDiagnostics.recordRejected(
