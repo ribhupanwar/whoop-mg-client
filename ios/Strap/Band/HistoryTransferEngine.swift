@@ -45,10 +45,10 @@ enum CanonicalRecordDigest {
         }
 
         // Fixed header + physiological payload
-        appendU8(sample.header.version)
-        appendU8(sample.header.flags)
+        appendU8(UInt8(truncatingIfNeeded: sample.header.version))
+        appendU8(UInt8(truncatingIfNeeded: sample.header.flags))
         appendU32(sample.header.unix)
-        appendU16(sample.header.subsecQ15)
+        appendU16(UInt16(truncatingIfNeeded: sample.header.subsecQ15))
         appendU64(UInt64(bitPattern: Int64(sample.heartRate)))
 
         appendU32(UInt32(sample.rrIntervalsMS.count))
@@ -306,7 +306,7 @@ struct HistoryRecordDedupTracker: Equatable {
         let idx = sample.header.recordIndex
         let digest = CanonicalRecordDigest.digest64(for: sample)
         let candidateSig = SlotQualitySignature(sample, digest64: digest)
-        let key = TimeSlotKey(unix: unix, subsecQ15: subsec)
+        let key = TimeSlotKey(unix: unix, subsecQ15: UInt16(truncatingIfNeeded: subsec))
 
         let wasGap = openSequenceGaps.remove(GapKey(epoch: currentEpoch, recordIndex: idx)) != nil
         if wasGap {
