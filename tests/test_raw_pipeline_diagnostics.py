@@ -165,6 +165,11 @@ class RawPipelineDiagnosticsTests(unittest.TestCase):
             self.assertEqual(rec.signed_gyroscope, [[-32768], [16], [-1]])
             self.assertEqual(rec.revision_one.epoch_seconds_raw, 0x12345678)
             self.assertEqual(rec.revision_one.epoch_subseconds_raw, 0x1234)
+            self.assertEqual(rec.revision_one.timestamp_seconds, 0x12345678 + 0x1234 / 32768.0)
+            carry = bytearray(inner)
+            struct.pack_into("<H", carry, 8, 0x8000)
+            self.assertEqual(decode_dedicated_imu_raw(bytes(carry)).revision_one.timestamp_seconds,
+                             0x12345678 + 1.0)
             self.assertEqual(rec.revision_one.metric_sequence, 0x89ABCDEF)
             self.assertEqual(rec.revision_one.sub_sequence, 0x4321)
             self.assertEqual(rec.revision_one.sample_rate_raw, 100)
