@@ -388,7 +388,7 @@ struct SleepAnalysisView: View {
 
     private var componentsPanel: some View {
         Panel {
-            componentRow(title: "Hours vs. needed", symbol: "moon.zzz", asset: .alarmSleepGoal, percent: demo ? Double(SampleData.hoursVsNeeded) : reconciledHoursVsNeededPct)
+            componentRow(title: "Hours vs. needed", symbol: "moon.zzz", percent: demo ? Double(SampleData.hoursVsNeeded) : reconciledHoursVsNeededPct)
             Divider().overlay(Color.appLine)
             componentRow(title: "Sleep consistency", symbol: "moon", percent: demo ? Double(SampleData.sleepConsistency) : analysis?.consistencyPct)
             Divider().overlay(Color.appLine)

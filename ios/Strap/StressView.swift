@@ -243,9 +243,9 @@ struct StressView: View {
                                              display.band == "MEDIUM" ? Color.appStressMedium :
                                              display.band == "HIGH" ? Color.appStressHigh : Color.appMuted)
                     }
-                    .padding(.bottom, 18)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("stress.readout")
+                    .padding(.bottom, 22)
                 }
                 HStack {
                     Text("0.0")

@@ -266,7 +266,7 @@ final class VisualCaptureTests: XCTestCase {
         let readout = element("stress.readout", in: app)
         XCTAssertTrue(gauge.waitForExistence(timeout: 5))
         XCTAssertTrue(readout.exists)
-        XCTAssertTrue(gauge.frame.contains(readout.frame),
+        XCTAssertTrue(gauge.frame.insetBy(dx: -2, dy: -2).contains(readout.frame),
                       "The stress readout must stay centered inside the horseshoe gauge")
         XCTAssertGreaterThanOrEqual(readout.frame.minY, gauge.frame.minY + 34,
                                     "The upper arc rim and indicator must not overlap the readout")

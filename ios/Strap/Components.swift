@@ -996,7 +996,7 @@ struct StressGauge: View {
             let side = min(proxy.size.width, proxy.size.height * 1.15)
             let radius = side * 0.44
             let cx = proxy.size.width / 2
-            let cy = proxy.size.height * 0.62
+            let cy = proxy.size.height * 0.58
             let arcGradient = AngularGradient(
                 stops: [
                     .init(color: Color.appStressLow, location: 0.0),
@@ -1046,7 +1046,7 @@ struct StressGauge: View {
                 }
             }
         }
-        .frame(width: 248, height: 158)
+        .frame(width: 248, height: 168)
     }
 
     private func arc(cx: CGFloat, cy: CGFloat, radius: CGFloat) -> Path {
