@@ -75,6 +75,50 @@ struct Gen5V22Record: Equatable {
         let accelerationAxesG: [[Double]]
     }
 
+    /// Additional capture-backed metadata, kept separate from physiological
+    /// units. A carrier's stale bytes must not be interpreted as new fields.
+    struct Metadata: Equatable {
+        let flagsSnapshotRaw: UInt8?
+        let unnamedFloats: [Double?]
+        let extendedMetricsRaw: [UInt8]
+        let accelerationTailRaw: [UInt8]
+        let embeddedPIPCounter: UInt16?
+        let embeddedMorphologyRaw: UInt8?
+    }
+
+    var metadata: Metadata? {
+        guard rawBody.count == 163, rawBody[0] == tag, rawBody[1] == 0,
+              Self.knownTags.contains(tag) else { return nil }
+        func byte(_ inner: Int) -> UInt8 { rawBody[inner - 13] }
+        func u16(_ inner: Int) -> UInt16 {
+            UInt16(byte(inner)) | UInt16(byte(inner + 1)) << 8
+        }
+        func f32(_ inner: Int) -> Double? {
+            let word = UInt32(u16(inner)) | UInt32(u16(inner + 2)) << 16
+            let value = Double(Float(bitPattern: word))
+            return value.isFinite ? value : nil
+        }
+        func bytes(_ lower: Int, _ upper: Int) -> [UInt8] {
+            Array(rawBody[(lower - 13)..<(upper - 13)])
+        }
+        switch tag {
+        case 1, 2, 4, 3:
+            let base = tag == 3 ? 119 : 117
+            return Metadata(flagsSnapshotRaw: byte(base + 1),
+                unnamedFloats: [f32(base + 8), f32(base + 12), f32(base + 16)],
+                extendedMetricsRaw: tag == 2 || tag == 4 ? bytes(144, 155) : [],
+                accelerationTailRaw: [], embeddedPIPCounter: nil, embeddedMorphologyRaw: nil)
+        case 5:
+            return Metadata(flagsSnapshotRaw: nil, unnamedFloats: [], extendedMetricsRaw: [],
+                accelerationTailRaw: [], embeddedPIPCounter: u16(21), embeddedMorphologyRaw: byte(82))
+        case 6:
+            return Metadata(flagsSnapshotRaw: nil, unnamedFloats: [], extendedMetricsRaw: [],
+                accelerationTailRaw: bytes(168, 176), embeddedPIPCounter: nil, embeddedMorphologyRaw: nil)
+        default:
+            return nil
+        }
+    }
+
     /// Capture-backed layouts 1...6 from OpenStrap. Treat a nonzero
     /// subversion as opaque. In particular, tag 5 carries the earlier PIP
     /// record's timestamp and must not reuse metadata from its stale tail.
