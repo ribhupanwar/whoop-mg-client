@@ -342,6 +342,9 @@ final class HistoryDatabase {
 
     /// Read only the requested canonical time window; no raw replay, writes,
     /// physiological calculations or changes to history acknowledgement state.
+    /// Preserve every retained non-V18 revision, including opaque layouts.
+    /// V18 already has its own canonical history_sample table. Header epoch
+    /// selects the half-open window; dedicated routes have no verified clock.
     /// Preserve capture identity and order so decoders cannot stitch streams.
     func visitRecordedSensorEvidence(startUnix: Int, endUnix: Int,
                                      _ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
@@ -349,7 +352,7 @@ final class HistoryDatabase {
               endUnix - startUnix <= 26 * 3600 else {
             throw Failure(message: "Invalid recorded sensor window")
         }
-        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision IN (21,22,26) AND epoch >= ? AND epoch < ? ORDER BY source, revision, epoch, subsec, sequence, payload")
+        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision != 18 AND epoch >= ? AND epoch < ? ORDER BY source, revision, epoch, subsec, sequence, payload")
         defer { sqlite3_finalize(st) }
         guard sqlite3_bind_int64(st, 1, Int64(startUnix)) == SQLITE_OK,
               sqlite3_bind_int64(st, 2, Int64(endUnix)) == SQLITE_OK else { throw failure() }
