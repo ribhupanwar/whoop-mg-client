@@ -8,7 +8,9 @@ final class TypographyTests: XCTestCase {
         XCTAssertEqual(StrapTypography.bodyCandidates(.regular), ["ProximaNova-Regular"])
         XCTAssertEqual(StrapTypography.bodyCandidates(.semibold), ["ProximaNova-Semibold", "ProximaNova-Bold"])
         XCTAssertEqual(StrapTypography.metricCandidates(.light), ["DINPro-Light", "DINPro-Regular"])
-        XCTAssertEqual(StrapTypography.metricCandidates(.bold), ["DINPro-Bold"])
+        XCTAssertEqual(StrapTypography.metricCandidates(.medium), ["DINPro-Medium", "DINPro-Regular"])
+        XCTAssertEqual(StrapTypography.metricCandidates(.bold), ["DINPro-Bold", "DINPro-Medium"])
+        XCTAssertTrue(PrivateTypography.supportedNames.contains("DINPro-Medium"))
         XCTAssertEqual(PrivateTypography.firstAvailable(StrapTypography.bodyCandidates(.semibold),
             available: ["ProximaNova-Bold"]), "ProximaNova-Bold")
         XCTAssertNil(PrivateTypography.firstAvailable(StrapTypography.metricCandidates(.bold),
@@ -28,8 +30,10 @@ final class TypographyTests: XCTestCase {
     func testPrivateBundleResolvesLicensedFacesOrDistributableBundleOmitsThem() {
         if Bundle.main.object(forInfoDictionaryKey: "StrapPrivateTypographyEnabled") as? Bool == true {
             XCTAssertNotNil(PrivateTypography.bundledDirectory)
-            XCTAssertEqual(PrivateTypography.activeNames, PrivateTypography.supportedNames)
-            for name in PrivateTypography.supportedNames {
+            let required = PrivateTypography.supportedNames.subtracting(["DINPro-Medium"])
+            XCTAssertTrue(required.isSubset(of: PrivateTypography.activeNames))
+            XCTAssertTrue(PrivateTypography.activeNames.isSubset(of: PrivateTypography.supportedNames))
+            for name in PrivateTypography.activeNames {
                 XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
             }
             return

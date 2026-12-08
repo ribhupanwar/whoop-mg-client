@@ -28,6 +28,27 @@ extension Color {
     static let appRaised = Color.adaptive(dark: StrapDesign.Palette.raised, light: 0xE2ECEE)
     static let appCardBorder = Color.adaptive(dark: StrapDesign.Palette.border, light: 0xAFC3C8)
     static let appLine = appCardBorder.opacity(0.55)
+    static let appCardTop = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .light ? .white : UIColor.white.withAlphaComponent(0.098)
+    })
+    static let appCardBottom = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .light ? .white : UIColor.white.withAlphaComponent(0.088)
+    })
+    static let appCardStroke = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .light
+            ? UIColor(red: 0.686, green: 0.765, blue: 0.784, alpha: 0.45)
+            : UIColor.white.withAlphaComponent(0.085)
+    })
+    static let appNestedSurface = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .light
+            ? UIColor(red: 0.886, green: 0.925, blue: 0.933, alpha: 1.0)
+            : UIColor.white.withAlphaComponent(0.09)
+    })
+    static let appInsetPill = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .light
+            ? UIColor(red: 0.886, green: 0.925, blue: 0.933, alpha: 1.0)
+            : UIColor.black.withAlphaComponent(0.32)
+    })
     static let appFG = Color.adaptive(dark: StrapDesign.Palette.text, light: 0x17282F)
     static let appMuted = Color.adaptive(dark: StrapDesign.Palette.secondary, light: 0x4B626B)
 
@@ -56,14 +77,17 @@ extension Color {
     static let appDemoFlagBG = Color.adaptive(dark: 0x3D2F20, light: 0xFFF0D8)
     static let appButtonFill = appRaised
     static let appNavBarBG = appSurface
-    static let appCustomizeStart = Color(hex: 0xFF9E80)
-    static let appCustomizeEnd = Color(hex: 0x8E24AA)
+    static let appCustomizeStart = Color(hex: 0xFFA585)
+    static let appCustomizeEnd = Color(hex: 0x9C27B0)
+    static let appStressLow = Color.adaptive(dark: StrapDesign.Palette.stressLow, light: 0x2675B5)
+    static let appStressMedium = Color.adaptive(dark: StrapDesign.Palette.stressMedium, light: 0x13764E)
+    static let appStressHigh = Color.adaptive(dark: StrapDesign.Palette.stressHigh, light: 0xB86A00)
 }
 
 enum AppLayout {
     static let screenInset = StrapDesign.Layout.cardInset
     static let screenTop: CGFloat = 12
-    static let screenBottom: CGFloat = 28
+    static let screenBottom: CGFloat = 86
     static let cardInset = StrapDesign.Layout.cardInset
     static let cardRadius = StrapDesign.Layout.cardRadius
     static let cardSpacing: CGFloat = 14
@@ -140,8 +164,8 @@ enum StrapPreviewClock {
 
 extension LinearGradient {
     static var appCard: LinearGradient {
-        LinearGradient(colors: [.appRaised, .appSurface, .appSurface],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
+        LinearGradient(colors: [.appCardTop, .appCardBottom],
+                       startPoint: .top, endPoint: .bottom)
     }
 
     static var dashboardCard: LinearGradient { .appCard }
@@ -149,8 +173,8 @@ extension LinearGradient {
     static var appCanvas: LinearGradient {
         LinearGradient(stops: [
             .init(color: .appCanvasTop, location: 0),
-            .init(color: .appCanvasMid, location: 0.36),
-            .init(color: .appBG, location: 0.82)
+            .init(color: .appCanvasMid, location: 0.38),
+            .init(color: .appBG, location: 0.84)
         ], startPoint: .top, endPoint: .bottom)
     }
 }

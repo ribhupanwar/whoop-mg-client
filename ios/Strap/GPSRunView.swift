@@ -389,14 +389,17 @@ struct GPSRunView: View {
                             }
                             .buttonStyle(.plain)
                             .padding(.horizontal, 72)
-                            .padding(.top, 42)
-                            .padding(.bottom, 22)
+                            .padding(.top, 36)
+                            .padding(.bottom, 16)
                             .accessibilityIdentifier("running.startActivity")
                         }
                         .padding(.top, 10)
-                        .padding(.bottom, 38)
-                        .background(Color(red: 0.965, green: 0.965, blue: 0.965), in: UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
-                        .foregroundStyle(.black)
+                        .padding(.bottom, 78)
+                        .background(Color(hex: 0x161B20).opacity(0.95), in: UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
+                        .overlay(alignment: .top) {
+                            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.75)
+                        }
+                        .foregroundStyle(Color.appFG)
                     }
                 }
             }
@@ -1288,21 +1291,18 @@ private struct TransparentPrestartToggleStyle: ToggleStyle {
         Button {
             configuration.isOn.toggle()
         } label: {
-            HStack(spacing: 8) {
-                configuration.label
-                Capsule()
-                    .fill(configuration.isOn ? Color.black.opacity(0.08) : Color.white.opacity(0.18))
-                    .overlay {
-                        Capsule().strokeBorder(Color.gray.opacity(0.20), lineWidth: 0.7)
-                    }
-                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                        Circle()
-                            .fill(configuration.isOn ? Color.black : Color.white)
-                            .frame(width: 30, height: 30)
-                            .padding(2)
-                    }
-                    .frame(width: 58, height: 34)
-            }
+            Capsule()
+                .fill(configuration.isOn ? Color.appAccent.opacity(0.32) : Color.white.opacity(0.18))
+                .overlay {
+                    Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                }
+                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 28, height: 28)
+                        .padding(3)
+                }
+                .frame(width: 56, height: 34)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(configuration.isOn ? .isSelected : [])

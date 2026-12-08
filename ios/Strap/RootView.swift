@@ -305,7 +305,7 @@ struct RootView: View {
                 shape.fill(material)
                     .overlay {
                         shape.fill(.linearGradient(
-                            colors: [Color.appRaised.opacity(0.82), Color.appBG.opacity(0.86)],
+                            colors: [Color.appRaised.opacity(0.70), Color.appBG.opacity(0.66)],
                             startPoint: .top, endPoint: .bottom
                         ))
                     }
@@ -336,19 +336,23 @@ struct RootView: View {
                     .frame(width: 30, height: 30)
                 Circle().strokeBorder(glow, lineWidth: 1.1)
                     .frame(width: 30, height: 30)
-                Image(systemName: "waveform")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.white)
+                StrapCoachGlyph()
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+                    .frame(width: 17, height: 15)
             }
             .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
             .background {
                 if reduceTransparency {
                     shape.fill(Color(hex: 0x29303C))
                 } else {
-                    shape.fill(.linearGradient(
-                        colors: [Color(hex: 0x38354D), Color(hex: 0x282F3B), Color(hex: 0x1C2831)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing
-                    ))
+                    shape.fill(.ultraThinMaterial)
+                        .overlay {
+                            shape.fill(RadialGradient(
+                                colors: [Color(hex: 0x263B6B).opacity(0.82),
+                                         Color(hex: 0x2F2657).opacity(0.76),
+                                         Color(hex: 0x181C26).opacity(0.92)],
+                                center: .center, startRadius: 4, endRadius: 42))
+                        }
                 }
             }
             .overlay {
@@ -376,6 +380,19 @@ struct RootView: View {
         .foregroundStyle(selected ? Color.appFG : Color.appMuted.opacity(0.82))
         .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
         .contentShape(Rectangle())
+    }
+}
+
+private struct StrapCoachGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + rect.width * 0.10, y: rect.minY + rect.height * 0.56))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.28, y: rect.minY + rect.height * 0.56))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.41, y: rect.minY + rect.height * 0.12))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.59, y: rect.minY + rect.height * 0.88))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.72, y: rect.minY + rect.height * 0.44))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.90, y: rect.minY + rect.height * 0.44))
+        return p
     }
 }
 

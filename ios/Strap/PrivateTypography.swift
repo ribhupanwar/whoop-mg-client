@@ -10,7 +10,7 @@ enum PrivateTypography {
         "ProximaNova-Regular", "ProximaNova-Light", "ProximaNova-Medium",
         "ProximaNova-Semibold", "ProximaNova-Bold",
         "ProximaNova-LightIt", "ProximaNova-RegularIt", "ProximaNova-BoldIt",
-        "DINPro-Regular", "DINPro-Light", "DINPro-Bold"
+        "DINPro-Regular", "DINPro-Light", "DINPro-Bold", "DINPro-Medium"
     ]
     private static let extensions = ["ttf", "otf"]
     private static let maximumBytes = 4 * 1024 * 1024

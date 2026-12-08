@@ -45,13 +45,16 @@ struct WatchVisualCaptureView: View {
                 content
                     .background(WatchStyle.canvas.ignoresSafeArea())
                     .tint(WatchStyle.accent)
-                    .overlay(alignment: .bottomTrailing) {
-                        Text("SAMPLE")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(3)
-                            .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
-                            .allowsHitTesting(false)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Text("SAMPLE")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
+                                .allowsHitTesting(false)
+                        }
                     }
             }
             .preferredColorScheme(.dark)

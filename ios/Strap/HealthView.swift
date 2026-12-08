@@ -148,7 +148,8 @@ struct HealthView: View {
                     .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                     .padding(.horizontal, 16)
                     .foregroundStyle(Color.appFG)
-                    .background(RoundedRectangle(cornerRadius: AppLayout.controlRadius).fill(LinearGradient.dashboardCard))
+                    .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(LinearGradient.dashboardCard))
+                    .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
             .disabled(demo)
@@ -253,8 +254,9 @@ struct HealthView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: AppLayout.controlRadius).fill(LinearGradient.dashboardCard))
-            .contentShape(RoundedRectangle(cornerRadius: AppLayout.controlRadius))
+            .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(LinearGradient.dashboardCard))
+            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
+            .contentShape(RoundedRectangle(cornerRadius: AppLayout.cardRadius))
         }
         .buttonStyle(.plain)
         // Keep the heading/value children available to VoiceOver and layout
@@ -494,7 +496,6 @@ struct HealthView: View {
         }
         .padding(.bottom, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.appBG)
     }
 
     private var rrDiagnosticPanel: some View {

@@ -25,8 +25,9 @@ enum StrapTypography {
     static func metricCandidates(_ weight: Font.Weight) -> [String] {
         switch weight {
         case .ultraLight, .thin, .light: return ["DINPro-Light", "DINPro-Regular"]
-        case .medium, .regular: return ["DINPro-Regular"]
-        default: return ["DINPro-Bold"]
+        case .regular: return ["DINPro-Regular"]
+        case .medium: return ["DINPro-Medium", "DINPro-Regular"]
+        default: return ["DINPro-Bold", "DINPro-Medium"]
         }
     }
 
@@ -42,7 +43,7 @@ enum StrapTypography {
         if let name = PrivateTypography.firstAvailable(metricCandidates(weight), available: PrivateTypography.activeNames) {
             return Font.custom(name, fixedSize: size).monospacedDigit()
         }
-        return .system(size: size, weight: weight).monospacedDigit()
+        return .system(size: size, weight: weight).width(.condensed).monospacedDigit()
     }
 
     static func configureUIKitAppearance() {

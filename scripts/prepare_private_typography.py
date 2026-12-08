@@ -57,6 +57,9 @@ def main() -> None:
     args = parser.parse_args()
     try:
         prepared = {face: prepare_face(args.source, face) for face in FACES}
+        # An owner-provided medium face is optional; do not require new font files.
+        if (args.source / "DINPro-Medium.ttf").is_file():
+            prepared["DINPro-Medium"] = prepare_face(args.source, "DINPro-Medium")
         args.output.mkdir(parents=True, exist_ok=True)
         for face, data in prepared.items():
             (args.output / f"{face}.ttf").write_bytes(data)

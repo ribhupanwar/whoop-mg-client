@@ -293,10 +293,10 @@ struct MetricDetailView: View {
             }
             .foregroundStyle(Color.appMuted)
             .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 6)).padding(.top, 10)
+            .background(Color.appInsetPill, in: RoundedRectangle(cornerRadius: 8)).padding(.top, 10)
         }
         .overlay(alignment: .top) {
-            SleepMetricNotch().fill(Color(hex: 0x2B3236)).frame(width: 20, height: 10).offset(y: -10)
+            SleepMetricNotch().fill(Color.appCardTop).frame(width: 20, height: 10).offset(y: -10)
         }
     }
 
@@ -515,7 +515,7 @@ struct WeeklyMetricChart: View {
     }
 }
 
-private struct SleepMetricNotch: Shape {
+struct SleepMetricNotch: Shape {
     func path(in rect: CGRect) -> Path {
         Path { path in
             path.move(to: CGPoint(x: 0, y: rect.maxY))

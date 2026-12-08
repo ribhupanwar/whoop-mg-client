@@ -71,6 +71,7 @@ struct Panel<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(AppLayout.cardInset)
         .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(gradient))
+        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
         .padding(.bottom, AppLayout.cardSpacing)
     }
 }
@@ -200,10 +201,10 @@ struct RingView: View {
     var body: some View {
         ZStack {
             Circle()
-                .strokeBorder(Color.appRingTrack, lineWidth: lineWidth)
+                .strokeBorder(Color.appRingTrack.opacity(0.85), lineWidth: lineWidth)
             if let progress, progress.isFinite, progress > 0 {
                 Circle()
-                    .trim(from: 0, to: min(max(progress, 0), 1))
+                    .trim(from: 0, to: min(1, max(0.006, progress)))
                     .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                     .padding(lineWidth / 2)
                     .rotationEffect(.degrees(-90))
@@ -797,43 +798,52 @@ struct MetricRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            VStack(alignment: .trailing, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(value)
-                        .font(StrapTypography.metric(valueFontSize, weight: .bold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .foregroundStyle(Color.appFG)
-                    if let unit {
-                        Text(unit)
-                            .font(StrapTypography.body(11))
-                            .foregroundStyle(Color.appMuted)
+            HStack(alignment: .center, spacing: 6) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(value)
+                            .font(StrapTypography.metric(valueFontSize, weight: .bold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .foregroundStyle(Color.appFG)
+                        if let unit {
+                            Text(unit)
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                        }
                     }
-                    if let trendUp, let trendFavourable {
-                        Image(systemName: "triangle.fill")
-                            .font(.system(size: 7, weight: .bold))
-                            .rotationEffect(.degrees(trendUp ? 0 : 180))
-                            .foregroundStyle(trendFavourable ? Color.appGood : Color.appWarn)
-                            .accessibilityLabel(trendFavourable ? "Favourable trend" : "Unfavourable trend")
+                    if let detail {
+                        Text(detail)
+                            .font(StrapTypography.metric(12, weight: .regular))
+                            .foregroundStyle(detailColor)
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: 95, alignment: .trailing)
                     }
                 }
-                if let detail {
-                    Text(detail)
-                        .font(StrapTypography.metric(12, weight: .regular))
-                        .foregroundStyle(detailColor)
-                        .multilineTextAlignment(.trailing)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(maxWidth: 95, alignment: .trailing)
+                if let trendUp, let trendFavourable {
+                    Image(systemName: "triangle.fill")
+                        .font(.system(size: 7, weight: .bold))
+                        .rotationEffect(.degrees(trendUp ? 0 : 180))
+                        .foregroundStyle(trendFavourable ? Color.appGood : Color.appWarn)
+                        .frame(width: 10, alignment: .center)
+                        .accessibilityLabel(trendFavourable ? "Favourable trend" : "Unfavourable trend")
+                } else if detail != nil {
+                    Circle()
+                        .fill(Color.appMuted.opacity(0.7))
+                        .frame(width: 5, height: 5)
+                        .frame(width: 10, alignment: .center)
+                        .accessibilityHidden(true)
                 }
             }
             .layoutPriority(1)
         }
         .padding(.horizontal, AppLayout.cardInset)
         .frame(minHeight: AppLayout.dashboardRowHeight)
-        .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
-        .overlay(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).strokeBorder(Color.appLine.opacity(0.25), lineWidth: 0.5))
+        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(LinearGradient.dashboardCard))
+        .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appCardStroke, lineWidth: 0.75))
         .padding(.bottom, AppLayout.dashboardRowSpacing)
         .accessibilityElement(children: .combine)
     }
@@ -974,44 +984,78 @@ struct YesNoRow: View {
 // MARK: - Stress gauge (0â€“3 semicircle)
 
 struct StressGauge: View {
-    /// nil == unavailable (no baseline): arcs only, no needle.
+    /// nil == unavailable (no baseline): arc only, no marker.
     let value: Double?
 
-    private let cx: CGFloat = 115
-    private let cy: CGFloat = 100
-    private let radius: CGFloat = 80
+    private let startAngle: Double = 145
+    private let endAngle: Double = 395
+    private let strokeWidth: CGFloat = 5.5
 
     var body: some View {
-        ZStack {
-            arc(180, 240)
-                .stroke(Color(hex: 0x00E676), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            arc(240, 300)
-                .stroke(Color(hex: 0xFFDE00), lineWidth: 11)
-            arc(300, 360)
-                .stroke(Color(hex: 0xFF3B30), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            if let value {
-                let angle = (180.0 + min(max(value, 0), 3) / 3.0 * 180.0) * .pi / 180.0
-                Path { p in
-                    p.move(to: CGPoint(x: cx, y: cy))
-                    p.addLine(to: CGPoint(x: cx + 68 * cos(angle), y: cy + 68 * sin(angle)))
+        GeometryReader { proxy in
+            let side = min(proxy.size.width, proxy.size.height * 1.25)
+            let radius = side * 0.44
+            let cx = proxy.size.width / 2
+            let cy = proxy.size.height * 0.56
+            let arcGradient = AngularGradient(
+                stops: [
+                    .init(color: Color.appStressLow, location: 0.0),
+                    .init(color: Color.appStressLow, location: 0.14),
+                    .init(color: Color.appStressMedium, location: 0.45),
+                    .init(color: Color.appStressHigh, location: 0.85),
+                    .init(color: Color.appStressHigh, location: 1.0)
+                ],
+                center: .center,
+                startAngle: .degrees(startAngle),
+                endAngle: .degrees(endAngle)
+            )
+
+            ZStack {
+                arc(cx: cx, cy: cy, radius: radius)
+                    .stroke(Color.white.opacity(0.08),
+                            style: StrokeStyle(lineWidth: strokeWidth + 3, lineCap: .round))
+                arc(cx: cx, cy: cy, radius: radius)
+                    .stroke(arcGradient,
+                            style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round))
+
+                if let value, value.isFinite {
+                    let fraction = min(max(value, 0), 3) / 3.0
+                    let deg = startAngle + fraction * (endAngle - startAngle)
+                    let rad = deg * .pi / 180.0
+                    let mx = cx + radius * cos(rad)
+                    let my = cy + radius * sin(rad)
+                    Path { p in
+                        p.move(to: CGPoint(x: cx + (radius - 26) * cos(rad), y: cy + (radius - 26) * sin(rad)))
+                        p.addLine(to: CGPoint(x: mx, y: my))
+                    }
+                    .stroke(
+                        LinearGradient(
+                            colors: [.clear, Color.white.opacity(0.32)],
+                            startPoint: UnitPoint(x: 0.5 + 0.35 * cos(rad + .pi), y: 0.5 + 0.35 * sin(rad + .pi)),
+                            endPoint: UnitPoint(x: 0.5 + 0.5 * cos(rad), y: 0.5 + 0.5 * sin(rad))
+                        ),
+                        style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                    )
+                    .blur(radius: 3)
+
+                    Capsule()
+                        .fill(Color.appFG)
+                        .frame(width: 14, height: 3.5)
+                        .rotationEffect(.degrees(deg))
+                        .position(x: mx, y: my)
                 }
-                .stroke(Color.appFG, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
-                Circle()
-                    .fill(Color.appFG)
-                    .frame(width: 10, height: 10)
-                    .position(x: cx, y: cy)
             }
         }
-        .frame(width: 230, height: 124)
+        .frame(width: 248, height: 174)
     }
 
-    private func arc(_ start: Double, _ end: Double) -> Path {
+    private func arc(cx: CGFloat, cy: CGFloat, radius: CGFloat) -> Path {
         Path { p in
             p.addArc(
                 center: CGPoint(x: cx, y: cy),
                 radius: radius,
-                startAngle: .degrees(start),
-                endAngle: .degrees(end),
+                startAngle: .degrees(startAngle),
+                endAngle: .degrees(endAngle),
                 clockwise: false
             )
         }

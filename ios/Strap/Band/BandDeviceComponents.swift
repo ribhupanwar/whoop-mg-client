@@ -159,9 +159,14 @@ struct HomeBandStatusGlyph: View {
                     .padding(.trailing, size * 0.25)
             }
             Circle()
-                .fill(connection.tint)
-                .frame(width: size * 0.23, height: size * 0.23)
-                .padding(.top, size * 0.14)
+                .fill(Color.appCanvasTop)
+                .frame(width: size * 0.36, height: size * 0.36)
+                .overlay {
+                    Circle()
+                        .fill(connection.tint)
+                        .frame(width: size * 0.25, height: size * 0.25)
+                }
+                .padding(.top, size * 0.12)
         }
         .frame(width: size, height: size * 26 / 24)
         .accessibilityHidden(true)

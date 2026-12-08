@@ -21,6 +21,8 @@ struct HealthspanView: View {
     @State private var weekOffset = 0
     @State private var insights: HealthspanInsights?
     @State private var showsMethod = false
+    @State private var heroOrbVisible = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var selectedEnd: Date {
         Calendar.current.date(byAdding: .day, value: weekOffset * 7, to: day) ?? day
     }
@@ -61,6 +63,11 @@ struct HealthspanView: View {
                 HealthspanOrb(years: snapshot?.years, chronologicalYears: snapshot?.comparisonAge)
                     .frame(height: 300)
                     .padding(.vertical, 10)
+                    .onScrollVisibilityChange(threshold: 0.08) { visible in
+                        withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : .easeInOut(duration: 0.18)) {
+                            heroOrbVisible = visible
+                        }
+                    }
                 ageCard
                 readiness
                 paceCard
@@ -77,6 +84,12 @@ struct HealthspanView: View {
             .foregroundStyle(Color.appFG)
         }
         .navigationTitle("HEALTHSPAN").navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !heroOrbVisible {
+                compactStickyHeader
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showsMethod = true } label: { Image(systemName: "info.circle") }
@@ -214,8 +227,64 @@ struct HealthspanView: View {
     private var paceCard: some View {
         Panel {
             CardHead(title: "Pace of Aging", trailing: "Pending validation")
+            PaceOfAgingRuler()
+                .padding(.vertical, 6)
             Hint(HealthspanInsights.paceExplanation)
         }
+    }
+
+    private var compactStickyHeader: some View {
+        HStack(spacing: 12) {
+            VStack(spacing: 2) {
+                if let snapshot {
+                    let gap = snapshot.years - snapshot.comparisonAge
+                    Text(String(format: "%.1f", abs(gap)))
+                        .font(StrapTypography.metric(18, weight: .bold))
+                        .foregroundStyle(gap <= 0 ? healthspanMint : Color.appWarn)
+                    Text(gap <= 0 ? "YEARS YOUNGER" : "YEARS OLDER")
+                        .font(StrapTypography.body(9.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(Color.appMuted)
+                } else {
+                    Text("—")
+                        .font(StrapTypography.metric(18, weight: .bold))
+                        .foregroundStyle(Color.appFG)
+                    Text("BASELINE")
+                        .font(StrapTypography.body(9.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            HealthspanOrb(years: snapshot?.years, chronologicalYears: snapshot?.comparisonAge,
+                          showsComparison: false, compact: true)
+                .frame(width: 104, height: 104)
+
+            VStack(spacing: 2) {
+                Text("—")
+                    .font(StrapTypography.metric(18, weight: .bold))
+                    .foregroundStyle(Color.appFG)
+                Text("PACE OF AGING")
+                    .font(StrapTypography.body(9.5, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(Color.appMuted)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal, AppLayout.screenInset)
+        .padding(.vertical, 8)
+        .background(
+            LinearGradient(
+                colors: [Color.appCanvasTop, Color.appCanvasMid.opacity(0.96)],
+                startPoint: .top, endPoint: .bottom
+            )
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
+            }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("healthspan.compactHeader")
     }
 
     private func contributionSection(_ title: String, readings: [HealthspanInsights.Reading]) -> some View {
@@ -400,6 +469,7 @@ struct HealthspanOrb: View {
     let years: Double?
     var chronologicalYears: Double? = nil
     var showsComparison = true
+    var compact = false
 
     private var ageGapText: String {
         guard let years, let chronologicalYears else { return "Building your baseline" }
@@ -416,17 +486,17 @@ struct HealthspanOrb: View {
                 // silhouettes and hid the changing edge.
                 HealthspanParticleField()
                     .accessibilityHidden(true)
-                VStack(spacing: 6) {
+                VStack(spacing: compact ? 2 : 6) {
                     Text(years.map { String(format: "%.1f", $0) } ?? "—")
-                        .font(StrapTypography.metric(47, weight: .bold))
+                        .font(StrapTypography.metric(compact ? 22 : 47, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                     Text("FITNESS AGE")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .tracking(1.3)
-                        .foregroundStyle(.white)
-                    if showsComparison {
+                        .font(StrapTypography.body(compact ? 8 : 12, weight: .bold))
+                        .tracking(compact ? 0.8 : 1.3)
+                        .foregroundStyle(.white.opacity(compact ? 0.85 : 1.0))
+                    if showsComparison && !compact {
                         Text(ageGapText)
                             .font(StrapTypography.body(14, weight: .semibold))
                             .foregroundStyle(Color.appHealthspanText)
@@ -435,7 +505,7 @@ struct HealthspanOrb: View {
                     }
                 }
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: diameter * 0.75)
+                .frame(maxWidth: diameter * 0.78)
             }
             .frame(width: diameter, height: diameter)
             .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
@@ -588,12 +658,16 @@ private struct HealthspanMetricScale: View {
             GeometryReader { proxy in
                 let width = proxy.size.width
                 ZStack(alignment: .leading) {
-                    HStack(spacing: 2) {
+                    HStack(spacing: 2.5) {
+                        let palette: [Color] = [
+                            Color(hex: 0xD98B2B), Color(hex: 0xCC8A32), Color(hex: 0xB8853A),
+                            Color(hex: 0x8F7941), Color(hex: 0x626A4A), Color(hex: 0x456958),
+                            Color(hex: 0x357E65), Color(hex: 0x309B72), Color(hex: 0x32BD7E), Color(hex: 0x35DB8C)
+                        ]
                         ForEach(0..<10, id: \.self) { index in
+                            let filled = Double(index) / 9.0 <= fraction(value) + 0.05
                             Rectangle()
-                                .fill(Color(red: 0.22 + 0.045 * Double(index),
-                                            green: 0.48 + 0.038 * Double(index),
-                                            blue: 0.54 + 0.015 * Double(index)))
+                                .fill(palette[index].opacity(filled ? 0.92 : 0.34))
                         }
                     }
                     .frame(height: 8)
