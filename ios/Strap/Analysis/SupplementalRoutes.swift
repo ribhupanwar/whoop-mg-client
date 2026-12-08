@@ -21,6 +21,14 @@ enum SupplementalRoutes {
         var observedByType: [Int: Int] = [:]
         var decodedByType: [Int: Int] = [:]
         var rawIMUCandidates = 0
+        // Separate the binary-backed revision-one geometry from the legacy
+        // candidate and do not mix uncalibrated spans across range settings.
+        var app583IMUFrames: Int? = nil
+        var app583SignedAccelSamplesPerAxis: Int? = nil
+        var app583SignedGyroSamplesPerAxis: Int? = nil
+        var app583SampleRateWords: [Int: Int]? = nil
+        var app583AccelRangeWords: [Int: Int]? = nil
+        var app583GyroRangeWords: [Int: Int]? = nil
         var accelerationSamplesPerAxis = 0
         var gyroSamplesPerAxis = 0
         var ecgSamples = 0
@@ -51,7 +59,26 @@ enum SupplementalRoutes {
             guard SupplementalRoutes.accepts(b) else { return }
             let type = Int(b[0])
             observedByType[type, default: 0] += 1
-            if let raw = DedicatedIMURawRecord.decodeVerifiedInner(b) {
+            if (type == 51 || type == 52) && b[1] == 1 {
+                // Never fall back to the incompatible 20-byte geometry on a
+                // malformed revision-one frame.
+                guard let imu = App583DedicatedIMUEvidence.decodeVerifiedInner(b) else {
+                    opaqueRecords += 1
+                    return
+                }
+                app583IMUFrames = (app583IMUFrames ?? 0) + 1
+                app583SignedAccelSamplesPerAxis = (app583SignedAccelSamplesPerAxis ?? 0) + (imu.acceleration.first?.count ?? 0)
+                app583SignedGyroSamplesPerAxis = (app583SignedGyroSamplesPerAxis ?? 0) + (imu.gyroscope.first?.count ?? 0)
+                var rates = app583SampleRateWords ?? [:]
+                rates[Int(imu.sampleRateRaw), default: 0] += 1
+                app583SampleRateWords = rates
+                var accelRanges = app583AccelRangeWords ?? [:]
+                accelRanges[Int(imu.accelerationRangeRaw), default: 0] += 1
+                app583AccelRangeWords = accelRanges
+                var gyroRanges = app583GyroRangeWords ?? [:]
+                gyroRanges[Int(imu.gyroRangeRaw), default: 0] += 1
+                app583GyroRangeWords = gyroRanges
+            } else if let raw = DedicatedIMURawRecord.decodeVerifiedInner(b) {
                 accelerationSamplesPerAxis += raw.accelerometer.first?.count ?? 0
                 gyroSamplesPerAxis += raw.gyroscope.first?.count ?? 0
                 for a in raw.accelerometer {
