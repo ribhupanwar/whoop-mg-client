@@ -45,8 +45,8 @@ enum RevisionEvidenceReplay {
     }
 
     static func checkpointKey(for file: URL) -> String {
-        // Version bump ensures previously indexed captures gain live routes.
-        "research-revision-v2:" + sourceKey(for: file)
+        // Revisit previous captures to index formerly unsupported revisions.
+        "research-revision-v3:" + sourceKey(for: file)
     }
 
     static func replay(directory: URL, database: HistoryDatabase, now: Date = Date(),
@@ -146,7 +146,7 @@ enum RevisionEvidenceReplay {
             if let mirror = row["frame"] as? [String: Any],
                let hex = mirror["inner"] as? String,
                let header = decodeHex(String(hex.prefix(4))), header.count == 2,
-               header[0] == 0x2f, revisions.contains(header[1]) {
+               header[0] == 0x2f, header[1] != 18 {
                 result.unverifiedResearchMirrors += 1
             }
             guard let uuid = row["uuid"] as? String,
@@ -173,14 +173,16 @@ enum RevisionEvidenceReplay {
                 }
                 guard inner.count >= 2, inner[0] == 0x2f, inner[1] != 18 else { continue }
                 let revision = Int(inner[1])
-                guard revisions.contains(inner[1]) else {
-                    result.unsupportedByRevision[revision, default: 0] += 1
-                    continue
-                }
                 guard (13...4096).contains(inner.count),
                       let header = V18Decoder.header(of: inner), header.subsecQ15 < 32768 else {
                     result.invalidEnvelopes += 1
                     continue
+                }
+                // Unknown historical revisions are indexed byte-for-byte,
+                // while the unsupported count remains explicit. No decoder
+                // or physiology is inferred from a shared envelope.
+                if !revisions.contains(inner[1]) {
+                    result.unsupportedByRevision[revision, default: 0] += 1
                 }
                 result.observedByRevision[revision, default: 0] += 1
                 if structurallyDecoded(inner) {
