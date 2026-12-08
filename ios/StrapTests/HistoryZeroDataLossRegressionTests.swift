@@ -333,10 +333,10 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
                 hasUnsavedArchiveRecords: false, hasIncompleteHistory: true
             )
         )
-        let hrv = Hrv.fromLiveSamples([
-            LiveSample(unix: base, heartRate: 60, rrIntervalsMS: [900, 950, 910, 940]),
-            LiveSample(unix: base + 1, heartRate: 60, rrIntervalsMS: [920, 930, 905, 935]),
-        ])
+        let liveSamples = (0..<25).map { idx in
+            LiveSample(unix: base + idx, heartRate: 60, rrIntervalsMS: [900 + (idx % 2) * 35])
+        }
+        let hrv = Hrv.fromLiveSamples(liveSamples)
         XCTAssertGreaterThan(hrv.rmssdMS ?? 0, 0)
     }
 }

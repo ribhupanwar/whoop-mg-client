@@ -328,9 +328,12 @@ final class HistoryDatabase {
 
         let stagedURL = parent.appendingPathComponent("staged-\(UUID().uuidString)-\(databaseURL.lastPathComponent)")
         let recoveredRows = replaySamples()
-        let staged = try HistoryDatabase(url: stagedURL)
-        if !recoveredRows.isEmpty {
-            _ = try staged.commit(recoveredRows, token: "recovered_from_raw")
+        do {
+            let staged = try HistoryDatabase(url: stagedURL)
+            if !recoveredRows.isEmpty {
+                _ = try staged.commit(recoveredRows, token: "recovered_from_raw")
+            }
+            try staged.checkpointTruncateAndClose()
         }
         // Only promote verified replacement once integrity passes cleanly.
         let stagedCheck = quickCheckIntegrity(at: stagedURL)
@@ -345,7 +348,17 @@ final class HistoryDatabase {
         if fm.fileExists(atPath: shmURL.path) { try? fm.removeItem(at: shmURL) }
         if fm.fileExists(atPath: databaseURL.path) { try fm.removeItem(at: databaseURL) }
         try fm.moveItem(at: stagedURL, to: databaseURL)
+        try? fm.removeItem(at: URL(fileURLWithPath: stagedURL.path + "-wal"))
+        try? fm.removeItem(at: URL(fileURLWithPath: stagedURL.path + "-shm"))
         return .recovered(quarantinedURL: quarantineURL, restoredRows: recoveredRows.count)
+    }
+
+    private func checkpointTruncateAndClose() throws {
+        guard let db else { return }
+        let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+        guard rc == SQLITE_OK else { throw failure() }
+        sqlite3_close(db)
+        self.db = nil
     }
 
     func clearDerivedAnalysisCachesOnly() throws {
