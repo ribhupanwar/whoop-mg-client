@@ -420,4 +420,56 @@ extension SleepEarlyEveningAndWakeGapRegressionTests {
             previous: [reopened], samples: confirmedPrefix + sleep)
         XCTAssertEqual(refined.startUnix, early, "Do not permanently lock genuine earlier sleep")
     }
+
+    func testReopenedConfirmedNightRejectsEarlierOnsetEvenWhenWakeContracts() throws {
+        // Synthetic relative timing, not private retained sensor data.
+        let onset = makeUnix(2025, 2, 1, 23, 0)
+        let wake = onset + 3 * 3600
+        let early = onset - 50 * 60
+        let staging = SleepStaging(segments: [
+            SleepStageSegment(startUnix: onset, endUnix: wake, stage: .light)
+        ], deepMinutes: 0, lightMinutes: 180, remMinutes: 0,
+           wakeMinutes: 0, epochs: 360, hrCoverage: 1, reason: nil)
+        let saved = SleepSession(version: 15, sourceStartUnix: onset,
+            startUnix: onset, endUnix: wake, staging: staging, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: wake,
+            bandSleepConfirmed: true, timezoneIdentifier: "Asia/Kolkata")
+        let reopened = try JSONDecoder().decode(SleepSession.self,
+            from: JSONEncoder().encode(saved))
+        XCTAssertTrue(reopened.isComplete)
+        let prefix = (early..<onset).map { row($0, hr: 76, state: 0) }
+        let sleep = (onset..<wake).map { row($0, hr: 65, state: 2) }
+        let rows = prefix + sleep
+        for contraction in [1, 18, 60, 300] {
+            let proposed = SleepPeriod(startUnix: early, endUnix: wake - 1 - contraction,
+                quietFraction: 1, meanHR: 70, wakeEvents: 0)
+            let protected = SleepSession.protectingObservedOnset(proposed,
+                previous: [reopened], samples: rows)
+            XCTAssertEqual(protected.startUnix, onset)
+            XCTAssertEqual(protected.endUnix, proposed.endUnix,
+                           "Onset guard must not invent a wake boundary")
+            // Both the full-history and bounded morning lanes use makeAll.
+            let staged = SleepSession.makeAll(samples: rows, periods: [proposed],
+                overrides: [:], previous: [reopened], calendar: istCalendar)
+            let morning = try XCTUnwrap(DailyAnalysis.primaryNight(staged))
+            XCTAssertEqual(morning.startUnix, onset)
+            XCTAssertEqual(morning.endUnix, wake - contraction)
+            let reconciled = SleepSession.retainingUncovered(previous: [reopened],
+                fresh: staged, coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix,
+                samples: rows, upgradeReconcile: true)
+            XCTAssertEqual(reconciled.count, 1)
+            XCTAssertEqual(reconciled.first?.startUnix, onset)
+        }
+        let short = SleepPeriod(startUnix: early, endUnix: onset + 600,
+            quietFraction: 1, meanHR: 70, wakeEvents: 0)
+        XCTAssertEqual(SleepSession.protectingObservedOnset(short,
+            previous: [reopened], samples: rows).startUnix, early,
+            "Do not attach a short overlapping fragment to the saved night")
+        let earlierSleep = (early..<onset).map { row($0, hr: 65, state: 2) }
+        let contracted = SleepPeriod(startUnix: early, endUnix: wake - 2,
+            quietFraction: 1, meanHR: 65, wakeEvents: 0)
+        XCTAssertEqual(SleepSession.protectingObservedOnset(contracted,
+            previous: [reopened], samples: earlierSleep + sleep).startUnix, early,
+            "New positive sleep evidence must remain eligible")
+    }
 }

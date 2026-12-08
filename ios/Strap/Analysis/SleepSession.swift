@@ -20,7 +20,8 @@ struct SleepSession: Codable, Equatable {
     // v15: let eligible short nocturnal fragments reach the existing merge
     // rules before applying the final minimum sleep duration.
     // v16: reject wake-dominated earlier fragments and protect corroborated onset on replay.
-    static let algorithmVersion = 16
+    // v17: onset protection is independent of modest wake contractions.
+    static let algorithmVersion = 17
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int
@@ -212,7 +213,13 @@ struct SleepSession: Codable, Equatable {
             !old.isEdited && old.isComplete && old.bandSleepConfirmed == true
                 && old.classification == .overnight
                 && period.startUnix < old.startUnix
-                && period.endUnix >= old.endUnix - 1
+                // Detector periods are inclusive; saved sessions are exclusive.
+                // A slightly earlier observed wake must not remove independent
+                // onset evidence. Require substantial retained sleep overlap
+                // (at least half the old window and the normal minimum night).
+                && period.endUnix >= old.startUnix
+                && period.endUnix - old.startUnix + 1 >= max(SleepDetect.minSleepS,
+                    (old.endUnix - old.startUnix) / 2)
                 && SleepDetect.hasWakeDominatedPrefix(from: period.startUnix,
                     to: old.startUnix, samples: samples)
         }
