@@ -21,7 +21,8 @@ struct SleepSession: Codable, Equatable {
     // rules before applying the final minimum sleep duration.
     // v16: reject wake-dominated earlier fragments and protect corroborated onset on replay.
     // v17: onset protection is independent of modest wake contractions.
-    static let algorithmVersion = 17
+    // v18: repair unsplit wake-heavy preludes independently of the saved sleep cache.
+    static let algorithmVersion = 18
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int

@@ -689,6 +689,11 @@ enum SleepDetect {
         }
         let merged = mergeNocturnalPeriods(periods, samples: ordered, quietAccelG: quietAccelG,
                                            calendar: calendar, traceSink: traceSink)
+            .map { period in
+                guard isNocturnalPeriod(period, calendar: calendar) else { return period }
+                return trimmingWakeDominatedPrefix(period, samples: ordered,
+                    quietAccelG: effectiveQuietAccelG, minSleepS: minSleepS, traceSink: traceSink)
+            }
             .filter { $0.durationS >= minSleepS }
         return merged.enumerated().map { index, period in
             let nextStart = index + 1 < merged.count ? merged[index + 1].startUnix : Int.max
@@ -1467,6 +1472,112 @@ enum SleepDetect {
         let known = rows.filter { $0.sleepState == 0 || $0.sleepState == 1 }.count
         let awake = rows.filter { $0.sleepState == 0 }.count
         return known * 10 >= span * 9 && awake * 2 > span
+    }
+
+    /// Repair an unsplit actigraphy run without relying on a correct saved
+    /// session. The firmware sleep hint is an anchor, not a bedtime.
+    static func trimmingWakeDominatedPrefix(
+        _ period: SleepPeriod, samples: [V18Sample],
+        quietAccelG: Double = SleepDetect.quietAccelG,
+        minSleepS: Int = SleepDetect.minSleepS, traceSink: TraceSink? = nil
+    ) -> SleepPeriod {
+        let rows = HistoricalCaptureRecovery.merged(samples.filter {
+            period.startUnix <= $0.unix && $0.unix <= period.endUnix
+        }).values.sorted { $0.unix < $1.unix }
+        func worn(_ row: V18Sample) -> Bool {
+            row.wearing && (35...220).contains(row.heartRate)
+        }
+        func quiet(_ row: V18Sample, threshold: Double) -> Bool {
+            worn(row) && row.dynamicAccelG.map {
+                $0.isFinite && (0...threshold).contains($0)
+            } == true
+        }
+        var count = 0
+        var previous: Int?
+        var hintIndex: Int?
+        for (index, row) in rows.enumerated() {
+            if worn(row) && row.sleepState == 2 {
+                count = previous.map { row.unix == $0 + 1 ? count + 1 : 1 } ?? 1
+                previous = row.unix
+                if count == 300 {
+                    hintIndex = index - 299
+                    break
+                }
+            } else {
+                count = 0
+                previous = nil
+            }
+        }
+        guard let hintIndex else { return period }
+        let hint = rows[hintIndex].unix
+        guard hint - period.startUnix >= 45 * 60 else { return period }
+        let anchor = rows[hintIndex..<(hintIndex + 300)]
+        guard anchor.filter({ quiet($0, threshold: quietAccelG) }).count >= 270 else {
+            return period
+        }
+        let anchorHR = Stats.median(anchor.map { Double($0.heartRate) })
+        var bridgeIndex = hintIndex
+        while bridgeIndex > 0 {
+            let prior = rows[bridgeIndex - 1]
+            guard prior.unix + 1 == rows[bridgeIndex].unix,
+                  worn(prior), prior.sleepState == 1 else { break }
+            bridgeIndex -= 1
+        }
+        let bridgeStart = rows[bridgeIndex].unix
+        // Reuse the existing dense wake-majority/no-state-2 predicate.
+        // Unknown, sparse, previously confirmed or long ambiguous bridges
+        // remain eligible for the established detector.
+        guard hint - bridgeStart <= 45 * 60,
+              hasWakeDominatedPrefix(from: period.startUnix, to: bridgeStart,
+                                     samples: rows) else { return period }
+
+        var onset = hint
+        if bridgeIndex < hintIndex {
+            // Retain the measured settling transition before a delayed flag.
+            // The contiguous bridge and 300-second anchor bound these slices.
+            var settled: Int?
+            for index in stride(from: bridgeIndex, to: hintIndex, by: 60) {
+                let minute = rows[index..<(index + 60)]
+                let window = rows[index..<(index + 300)]
+                guard minute.filter({ quiet($0, threshold: 0.015) }).count >= 45,
+                      Stats.median(minute.map { Double($0.heartRate) }) <= anchorHR + 7,
+                      window.filter({ quiet($0, threshold: 0.02) }).count >= 270,
+                      Stats.median(window.map { Double($0.heartRate) }) <= anchorHR + 6 else { continue }
+                settled = rows[index].unix
+                break
+            }
+            // No corroborated boundary: do not arbitrarily move bedtime.
+            guard let settled else { return period }
+            onset = settled
+        }
+        guard onset > period.startUnix, period.endUnix - onset + 1 >= minSleepS else {
+            return period
+        }
+        // Recompute the statistics over the retained interval using the
+        // detector's measured 15-second movement-bout rule.
+        let retained = rows.filter { $0.unix >= onset }
+        let valid = retained.filter(worn)
+        var movingSeconds = 0
+        var wakeEvents = 0
+        var lastMoving: Int?
+        for row in retained {
+            if worn(row), let motion = row.dynamicAccelG,
+               motion.isFinite, motion > quietAccelG {
+                movingSeconds = lastMoving.map { row.unix == $0 + 1 ? movingSeconds + 1 : 1 } ?? 1
+                lastMoving = row.unix
+                if movingSeconds == 15 { wakeEvents += 1 }
+            } else {
+                movingSeconds = 0
+                lastMoving = nil
+            }
+        }
+        traceSink?(["gate": "wakeDominatedPrefixTrim", "verdict": "trimmed",
+                    "oldStart": period.startUnix, "newStart": onset, "firstBandSleep": hint])
+        return SleepPeriod(startUnix: onset, endUnix: period.endUnix,
+            quietFraction: Double(retained.filter { quiet($0, threshold: quietAccelG) }.count)
+                / Double(max(1, retained.count)),
+            meanHR: Stats.mean(valid.map { Double($0.heartRate) }), wakeEvents: wakeEvents,
+            resumptionWakeUnix: period.resumptionWakeUnix.flatMap { $0 >= onset ? $0 : nil })
     }
 
     private static func hasIndependentBandSleep(_ period: SleepPeriod,
