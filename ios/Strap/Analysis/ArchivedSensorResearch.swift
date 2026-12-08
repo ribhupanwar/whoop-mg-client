@@ -327,12 +327,12 @@ enum ArchivedSensorResearch {
 
     static func runWindow(database: HistoryDatabase, startUnix: Int, endUnix: Int,
                           recordLimit: Int = 250_000, groupLimit: Int = 512,
-                          shouldContinue: @escaping () -> Bool = { true }) throws -> WindowReport {
+                          shouldContinue: () -> Bool = { true }) throws -> WindowReport {
         guard startUnix >= 0, endUnix > startUnix, endUnix - startUnix <= 26 * 3600 else {
             throw HistoryDatabase.Failure(message: "Invalid recorded sensor window")
         }
         var motion = ArchivedSleepMotion.Accumulator(startUnix: startUnix, endUnix: endUnix)
-        let report = try run(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
+        let report = try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
             shouldContinue: shouldContinue, window: startUnix..<endUnix,
             observeRecord: { source, bytes in motion.ingest(source: source, bytes: bytes) })
         // A budget or cancellation can stop before conflicting payloads
@@ -344,9 +344,14 @@ enum ArchivedSensorResearch {
     /// One stream at a time. No raw sample arrays retained beyond the existing
     /// bounded estimators. Explicit budget and incomplete reporting.
     static func run(database: HistoryDatabase, recordLimit: Int = 250_000,
-                    groupLimit: Int = 512, shouldContinue: @escaping () -> Bool = { true },
-                    window: Range<Int>? = nil,
-                    observeRecord: ((String, [UInt8]) -> Void)? = nil) throws -> Report {
+                    groupLimit: Int = 512, shouldContinue: () -> Bool = { true }) throws -> Report {
+        try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
+                 shouldContinue: shouldContinue)
+    }
+
+    private static func scan(database: HistoryDatabase, recordLimit: Int, groupLimit: Int,
+                             shouldContinue: () -> Bool, window: Range<Int>? = nil,
+                             observeRecord: ((String, [UInt8]) -> Void)? = nil) throws -> Report {
         var report = Report()
         var stream: Stream?
         func finish() {
