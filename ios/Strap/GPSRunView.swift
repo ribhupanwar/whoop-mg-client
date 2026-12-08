@@ -412,6 +412,7 @@ struct GPSRunView: View {
                 ZStack {
                     Map(position: $mapPosition) { UserAnnotation() }
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     Color.black.opacity(0.88)
                     VStack(spacing: 0) {
                     HStack(spacing: 10) {
@@ -507,7 +508,9 @@ struct GPSRunView: View {
                 .frame(maxHeight: .infinity)
                 .background(Color.black)
                 .foregroundStyle(.white)
-                .accessibilityIdentifier("running.activityPicker.overlay")
+                // Identify the overlay as a container, preserving the Search,
+                // category and activity controls' own accessibility identities.
+                .accessibilityElement(children: .contain)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

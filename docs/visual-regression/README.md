@@ -2,11 +2,13 @@
 
 The `visual-regression` workflow runs navigation and screenshot checks on iPhone 17 Pro and iPhone Air simulators using Xcode 26.2 and iOS 26.2. It captures the PR head revision directly. Each artifact contains the capture SHA, runtime build, Xcode version, language, appearance, screenshot dimensions, measured element frames in points, native test output, and a comparison report.
 
-The current follow-up requires 43 fixtures through 15 native visual methods. They exercise expanded/collapsed Home and W refresh, historical Home date ownership, full Health headings/detail, Recovery green/yellow/red, dated trends, populated saved-activity detail/HR and empty activity history, in addition to welcome and entry without a band, Home with and without sample data, Sleep details and timeline selection, Recovery, Strain, Health, live Monitor, Healthspan week navigation, Stress, device status, pairing entry, Connection & Sync, Humans, More, profile, Sleep Planner, Journal, and Training Plan. Shared component galleries add eight battery states, eight connection states, three refresh stages and five Sleep card/action states. Follow-up native execution is pending; see the [execution ledger](../STRAP_VISUAL_REGRESSION_REPORT.md).
+The current coverage batch requires 45 iPhone fixtures through 16 native visual methods, plus 14 other native UI methods (30 total). They exercise expanded/collapsed Home and W refresh, historical Home date ownership, full Health headings/detail, Recovery green/yellow/red, dated trends, populated saved-activity detail/HR and empty activity history, in addition to welcome and entry without a band, Home with and without sample data, Sleep details and timeline selection, Recovery, Strain, Health, live Monitor, Healthspan week navigation, Stress, device status, pairing entry, Connection & Sync, Humans, More, profile, Sleep Planner, Journal, Training Plan, Settings and App Preferences. The two settings captures use actual More routes and read-only shared-preference assertions. Shared component galleries add eight battery states, eight connection states, three refresh stages and five Sleep card/action states. Follow-up native execution is pending; see the [execution ledger](../STRAP_VISUAL_REGRESSION_REPORT.md).
 
-Captures use a new simulator with synthetic design-preview data where appropriate. Pairing entry and empty views use the simulator's actual unavailable/disconnected state. DEBUG component galleries use direct sample presentation inputs in the same production views; they never seed a band connection, change sleep lifecycle/session data or persist samples. Physical band events, actual charging/bonding, active GPS workouts, ongoing overnight operation and watchOS remain outside this capture suite. The populated saved activity is an explicit DEBUG-only in-memory fixture and is never saved to history; its map is omitted to avoid network tile nondeterminism.
+Captures use a new simulator with synthetic design-preview data where appropriate. Pairing entry and empty views use the simulator's actual unavailable/disconnected state. DEBUG component galleries use direct sample presentation inputs in the same production views; they never seed a band connection, change sleep lifecycle/session data or persist samples. Physical band events, actual charging/bonding, active GPS workouts, ongoing overnight operation and real Watch recording/delivery remain outside these fixtures. A separate native Watch screenshot lane is described below. The populated saved activity is an explicit DEBUG-only in-memory fixture and is never saved to history; its map is omitted to avoid network tile nondeterminism.
 
 The capture runner sets dark appearance and a fixed status bar, and the test selects English (US) and UTC. Capture mode requests reduced motion. Journal date, Humans streak text, and Healthspan’s current week range and countdown are masked. Their semantic anchors bound the masks independently on each render. The sampled fixture list and masks live in [fixtures.json](../../tools/visual_regression/fixtures.json).
+
+Current source/local evidence is in [CAPTURE_EXTENSION_VALIDATION_20261208.json](../research/ui_parity_v3/CAPTURE_EXTENSION_VALIDATION_20261208.json). This batch builds on published `253325d1c1b14f6cd2b6b1c35a645ca441c71128`. Native acceptance for the extension commit remains pending; that predecessor's CI is listed separately in the execution ledger.
 
 ## Run locally on macOS
 
@@ -23,6 +25,19 @@ python tools/visual_regression/compare.py \
 ```
 
 Run a second capture with `iPhone-Air` in a new output directory to check the other device profile. Install XcodeGen and select Xcode 26.2 with iOS 26.2 before running. The runner creates and deletes its own simulator. Use a new output path for each run so Xcode does not encounter an existing result bundle.
+
+## Watch screenshot lane
+
+The workflow also defines compact and large Watch jobs with [nine named fixtures](../../tools/visual_regression/watch_fixtures.json): prestart, metrics top/sensor windows, stale-GPS top/sensor windows, missing HR, paused controls, last summary and save retry. The runner selects a compatible installed Watch model (prefer 42/46 mm) and records its actual identity and runtime. Use fresh output directories:
+
+```sh
+tools/visual_regression/run_watch_capture.sh compact /tmp/strap-watch-compact
+tools/visual_regression/run_watch_capture.sh large /tmp/strap-watch-large
+```
+
+These DEBUG simulator samples reuse production page bodies and the pager but branch before `WatchWorkout.shared`; they cannot start HealthKit/GPS/audio/recording/sync or mutate production storage. The readiness receipt is temporary capture metadata. It records viewport/scale/safe area/Dynamic Type and sample inputs; artifacts also include source and binary identity. Validation checks complete nonblank native-size PNGs and input receipts, returning **captures-only**. It does not inspect rendered text, measure per-control geometry, approve a baseline or execute taps.
+
+The selected top/lower scroll windows are partial. Three uncaptured pager pages are clear placeholders, so no Effort/Route/Pacing/Coach, live GAP gate or whole-Watch coverage is implied. Real authorization/sensors/Always On/save/delivery still need runtime and hardware acceptance. All nine captures on both profiles remain pending for the next published batch; prior-head Watch model tests do not validate this new runner or extraction.
 
 ## Review and approve baselines
 

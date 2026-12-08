@@ -33,6 +33,8 @@ struct BandConnectionIndicator: View {
             .font(StrapTypography.body(14, weight: .semibold))
             .foregroundStyle(connection.tint)
             .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(connection.title)
     }
 }
 

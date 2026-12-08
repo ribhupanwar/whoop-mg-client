@@ -2,6 +2,16 @@
 
 Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a substitute for source code, CI or private replay evidence.
 
+## Current UI acceptance checkpoint — 2026-12-08 IST
+
+- Published predecessor: `253325d1c1b14f6cd2b6b1c35a645ca441c71128`, PR [#520](https://github.com/ribhupanwar/whoop-mg-client/pull/520), preserving the original `161bda82` evidence below. The final capture batch is not yet assigned a published SHA; its actual native results belong in the PR body after publication.
+- Coverage source now defines **45 iPhone captures / 16 visual methods + 14 other UI methods (30 total)** and **nine Watch states on compact/large profiles**. Settings/App Preferences follow real More routes and read values only. Watch shares production prestart/summary, metrics, controls and pager; the DEBUG simulator entry/recovery guard branches before `WatchWorkout.shared`. No HealthKit/GPS/audio, production storage, Keychain, recorder/sync or packaging behavior is changed; only temporary capture readiness JSON is written.
+- Watch evidence is partial top/lower scroll frames with three uncaptured clear pager pages. App receipts report sample inputs; no tap navigation, Effort/Route/Pacing/Coach, live GAP gate, Always On, real sensors or save/delivery acceptance is implied. Native images and manual review remain pending for this batch.
+- Observed CI for `253325d1`: [all six protocol jobs succeeded](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754168), [freeze succeeded](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754124), and [Watch passed 23 tests with zero failures](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754176/job/147175900809). iPhone Debug native compilation passed while archive and [phone visual #38](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754149) remained pending at the recorded checkpoint. None certifies the next commit's Watch extraction or Settings tests.
+- The final Watch lane reports 13/13 local comparator/validator tests (seven retained, six added), 15 bounded source/UI checks and syntax/manifest/isolation checks. The broad scope audit still has 176/178 unchanged paths and the two explicit battery/Watch UI exceptions; literal exit 1 is not relabeled success and no guard was weakened. Exact final-head CI, approved baselines, 5.81.0 IPA/font/reference measurements and hardware/Watch acceptance remain open. See [execution ledger](docs/STRAP_VISUAL_REGRESSION_REPORT.md).
+
+Current capture counts, 13/15 local checks, literal scope result and unchanged model/project/packaging/policy hashes: [CAPTURE_EXTENSION_VALIDATION_20261208.json](docs/research/ui_parity_v3/CAPTURE_EXTENSION_VALIDATION_20261208.json).
+
 ## Mandatory start/end protocol
 
 1. Read AGENTS.md, this file and docs/ALGORITHM_FREEZE.md before making changes.
@@ -77,7 +87,9 @@ Local-first, independent WHOOP-band-compatible iOS application, with reliable BL
 - The original red Actions jobs on #516/#517 had no runner and no steps. Retried protocol matrices passed; inspect the latest head for Apple builds. Do not substitute old green captures or IPA artifacts for the current revision.
 - Additional source review confirms main measured SpO2 is deliberately nil while the raw candidate is retained; this is not an elapsed-wear-time unlock. Public packet/score implementations and patent components are research evidence, not validated replacement coefficients. The owner's full private-night data and earlier supplied app executable remain unresolved in this session's accessible files; preserve prior reported success and supplied-file history.
 
-## UI parity continuation handoff (2026-12-08 IST)
+## UI parity continuation handoff (2026-12-08 IST; historical pre-publication checkpoint)
+
+The following entry preserves the earlier 43-capture/15-method checkpoint, subsequently published as `253325d1`; the current coverage/status is above.
 
 - Starting head: PR [#520](https://github.com/ribhupanwar/whoop-mg-client/pull/520), `161bda82ca8363c5f3e287c30e45ae2c7b9528c3`, on `feat/ui-pixel-parity-v3-max`; original base remains `b691b6aae15f76c8529c53ef4fc2ae1ae2729d79`. This handoff records the follow-up working tree. Publication SHA and exact-head iPhone/Watch/protocol/freeze/visual CI are **PENDING**; earlier green artifacts do not certify it.
 - Implemented: independent continuous-fill battery/charging artwork and shared freshness expiry; complete W-before-circle refresh; shared detected/pending sleep-status presentation and isolated DEBUG galleries. Existing refresh completion and sleep action/lifecycle ownership are retained. See [battery/refresh evidence](docs/research/ui_parity_v3/BATTERY_REFRESH_FOLLOWUP.md).

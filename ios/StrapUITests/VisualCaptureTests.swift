@@ -311,11 +311,16 @@ final class VisualCaptureTests: XCTestCase {
         app.buttons["Done"].tap()
 
         let skin = app.staticTexts["health.metric.temperature.title"]
-        reveal(skin, in: app)
+        let skinValue = app.staticTexts["health.skinTemperature.delta"]
+        // The heading can enter the viewport before the value below it.
+        // Scroll to the lower anchor so the entire measured card is captured.
+        reveal(skinValue, in: app, fullyVisible: true)
+        XCTAssertTrue(skin.isHittable)
+        XCTAssertTrue(app.frame.contains(skin.frame))
+        XCTAssertTrue(app.frame.contains(skinValue.frame))
         XCTAssertTrue(skin.label.contains("SKIN TEMP"))
         XCTAssertFalse(skin.label.contains("…"))
         assertHealthHeadingFits(skin, expected: skin.label)
-        let skinValue = app.staticTexts["health.skinTemperature.delta"]
         XCTAssertLessThanOrEqual(skin.frame.maxY, skinValue.frame.minY)
         try capture("health-monitor-lower", in: app, anchors: ["skin-title": skin, "skin-value": skinValue])
     }
@@ -391,6 +396,8 @@ final class VisualCaptureTests: XCTestCase {
         picker.tap()
         let search = app.textFields["running.activityPicker.search"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.isHittable)
+        XCTAssertEqual(app.textFields.matching(identifier: "running.activityPicker.search").count, 1)
         XCTAssertTrue(history.isHittable, "Saved activities must remain reachable while choosing an activity")
         history.tap()
         XCTAssertTrue(saved.waitForExistence(timeout: 8))
@@ -509,6 +516,64 @@ final class VisualCaptureTests: XCTestCase {
         try capture("refresh-sequence", in: app, anchors: refreshAnchors)
     }
 
+    func testSettingsAndAppPreferencesShareAppearanceWithoutChangingPreferences() throws {
+        let app = launch()
+        selectTab("more", in: app)
+
+        let settingsLink = app.buttons["more.healthActivitySettings"]
+        reveal(settingsLink, in: app)
+        XCTAssertGreaterThanOrEqual(settingsLink.frame.height, 44)
+        settingsLink.tap()
+        let settingsTitle = app.navigationBars["Settings"]
+        XCTAssertTrue(settingsTitle.waitForExistence(timeout: 8))
+        let settingsAppearance = element("settings.appearanceMode", in: app)
+        XCTAssertTrue(settingsAppearance.waitForExistence(timeout: 8))
+        for choice in ["System", "Dark", "Light"] {
+            XCTAssertTrue(settingsAppearance.buttons[choice].exists)
+        }
+        let selectedSettingsTheme = settingsAppearance.buttons.matching(
+            NSPredicate(format: "isSelected == true"))
+        XCTAssertEqual(selectedSettingsTheme.count, 1)
+        let initialTheme = selectedSettingsTheme.firstMatch.label
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        try capture("settings", in: app, anchors: ["navigation": settingsTitle,
+                    "appearance": settingsAppearance])
+        goBack(in: app)
+
+        let preferencesLink = app.buttons["more.appPreferences"]
+        reveal(preferencesLink, in: app)
+        XCTAssertGreaterThanOrEqual(preferencesLink.frame.height, 44)
+        preferencesLink.tap()
+        let preferencesTitle = app.navigationBars["App Preferences"]
+        XCTAssertTrue(preferencesTitle.waitForExistence(timeout: 8))
+        let preferencesAppearance = app.segmentedControls.firstMatch
+        XCTAssertTrue(preferencesAppearance.waitForExistence(timeout: 8))
+        for choice in ["System", "Light", "Dark"] {
+            XCTAssertTrue(preferencesAppearance.buttons[choice].exists)
+        }
+        let selectedPreferencesTheme = preferencesAppearance.buttons.matching(
+            NSPredicate(format: "isSelected == true"))
+        XCTAssertEqual(selectedPreferencesTheme.count, 1)
+        XCTAssertEqual(selectedPreferencesTheme.firstMatch.label, initialTheme,
+                       "Both settings routes must show the same stored appearance")
+        let keepAwake = app.switches["Keep workout screen awake"]
+        XCTAssertTrue(keepAwake.waitForExistence(timeout: 8))
+        let initialKeepAwake = try XCTUnwrap(keepAwake.value as? String)
+        try capture("app-preferences", in: app, anchors: ["navigation": preferencesTitle,
+                    "appearance": preferencesAppearance, "keep-awake": keepAwake])
+
+        // Navigation is read-only: do not toggle appearance, widget sharing,
+        // research capture or a workout setting merely to take screenshots.
+        goBack(in: app)
+        reveal(preferencesLink, in: app)
+        preferencesLink.tap()
+        XCTAssertTrue(preferencesTitle.waitForExistence(timeout: 8))
+        XCTAssertTrue(keepAwake.waitForExistence(timeout: 8))
+        XCTAssertEqual(keepAwake.value as? String, initialKeepAwake)
+        XCTAssertEqual(selectedPreferencesTheme.firstMatch.label, initialTheme)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+    }
+
     func testMoreAndDailyPlanningRoutes() throws {
         let app = launch()
         selectTab("humans", in: app)
@@ -600,12 +665,15 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 8), .completed)
     }
 
-    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
-        for _ in 0..<8 where !element.isHittable {
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
+        for _ in 0..<8 where !element.isHittable || (fullyVisible && !app.frame.contains(element.frame)) {
             let scroll = app.scrollViews.firstMatch
             if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
         }
         XCTAssertTrue(element.isHittable, "\(element) must be reachable in the scroll view")
+        if fullyVisible {
+            XCTAssertTrue(app.frame.contains(element.frame), "\(element) must fit fully in the viewport")
+        }
     }
 
     private func assertHittable(_ element: XCUIElement, _ message: String,

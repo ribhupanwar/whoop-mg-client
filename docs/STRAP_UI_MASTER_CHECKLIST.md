@@ -1,16 +1,19 @@
 # STRAP Master Checklist — Reconciled 2026-11-22
 
-## 2026-12-08 — UI V3 continuation checkpoint
+## 2026-12-08 — UI V3 final capture-coverage checkpoint
 
-This file retains historical engineering milestones below. Those entries do not establish the acceptance status of the current UI branch. Current screen coverage is tracked in [the parity matrix](STRAP_WHOOP_UI_MASTER_PARITY_MATRIX.md), with state behavior in [the state matrix](STRAP_COMPLETE_STATE_MATRIX.md) and validation in [the execution report](STRAP_FINAL_UI_PARITY_REPORT.md).
+Historical milestones below are preserved. Current implementation/acceptance belongs to [the parity matrix](STRAP_WHOOP_UI_MASTER_PARITY_MATRIX.md), [state matrix](STRAP_COMPLETE_STATE_MATRIX.md) and [execution report](STRAP_VISUAL_REGRESSION_REPORT.md). The next commit builds on published `253325d1c1b14f6cd2b6b1c35a645ca441c71128`; its SHA and native results are pending in the PR body.
 
-- [x] **VERIFIED:** Continue existing PR #520 on `feat/ui-pixel-parity-v3-max`, from `161bda82ca8363c5f3e287c30e45ae2c7b9528c3`; no competing UI pull request.
-- [x] **IMPLEMENTED:** Full independently drawn W refresh, continuous battery glyph, Health metric button access, visible activity history/close actions, historical Home score ownership, shared Sleep status controls, Journal/Plan date ownership and consistent chart strokes.
-- [x] **TESTED locally:** 856 protocol tests, with 2 skips and 7 existing expected failures; 7 comparator tests. These are not native render or hardware results.
-- [x] **VERIFIED source comparison:** 176 of 178 audited paths unchanged. Battery component and Watch pace presentation are explicitly reviewed UI exceptions; the literal equality check exits 1. The algorithm policy and guard are unchanged. See [follow-up source evidence](research/ui_parity_v3/FOLLOWUP_SCOPE_PRESERVATION_20261208.json).
-- [ ] **NOT VERIFIED at source checkpoint:** Exact follow-up commit native iPhone/Watch compilation, new native tests and 43 captures on each of two iPhone profiles. Previous-head green builds cannot satisfy this gate.
-- [ ] **BLOCKED:** Approved visual baselines and equivalent versioned WHOOP 5.81.0 reference captures. No whole-app SSIM, geometry, color or 60 FPS acceptance is asserted.
-- [ ] **NOT VERIFIED:** Real band sleep/pairing/charging, GPS and standalone Watch acceptance. Current mission freezes all production physiological algorithms, lifecycle, decoder and synchronization behavior.
+Current bounded evidence: [CAPTURE_EXTENSION_VALIDATION_20261208.json](research/ui_parity_v3/CAPTURE_EXTENSION_VALIDATION_20261208.json). It preserves the literal scope failure and unchanged model/project/packaging/policy hashes.
+
+- [x] **IMPLEMENTED:** Existing PR #520 continues from `161bda82`; W/battery, Health actions, activity history/close, dated Home/Journal/Plan, shared Sleep states and chart styling remain integrated.
+- [x] **IMPLEMENTED capture inputs:** 45 iPhone capture names / 16 visual methods + 14 other UI methods (30 total). Settings/App Preferences use actual More routes without changing preferences. Nine Watch states reuse shared prestart/summary, metrics, controls and pager on compact/large native profiles.
+- [x] **VERIFIED on `253325d1` only:** [Six protocol jobs](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754168), [freeze](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754124), and [23 Watch tests, zero failures](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754176/job/147175900809). iPhone Debug compilation passed; archive and [visual #38](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754149) remained pending at this checkpoint. This does not verify the final coverage batch.
+- [x] **TESTED locally:** Earlier 856 protocol tests (2 skips, 7 expected failures); final tooling 13 comparator/Watch-validator tests and 15 bounded source/UI checks. No native rendering is implied.
+- [x] **VERIFIED source boundary:** Same 176 of 178 audited paths unchanged; battery and Watch UI are deliberate exceptions. Literal equality check exits 1; guard/manifest unchanged. Watch capture branches before `WatchWorkout.shared` and avoids HealthKit/GPS/audio/recording/production storage/sync; only temporary readiness metadata is written.
+- [ ] **PENDING final-head native acceptance:** 45 phone captures on each iPhone profile, nine Watch states on each compact/large profile, builds/tests/IPA and freeze. Record exact final SHA/artifacts in the PR body.
+- [ ] **NOT COVERED by Watch samples:** Complete scroll content, taps, Effort/Route/Pacing/Coach, live GAP gating, Always On and actual authorization/sensors/save/delivery. Three uncaptured pager pages are clear placeholders; receipts are supplied-state evidence.
+- [ ] **BLOCKED/NOT VERIFIED:** Approved equivalent baselines, exact WHOOP 5.81.0 IPA/font/reference scale, whole-app pixel/60 FPS parity and real-band/installed-Watch acceptance.
 
 ## 2026-11-22 — Verified reconciliation and competitor comparison (supersedes older pending labels where noted)
 

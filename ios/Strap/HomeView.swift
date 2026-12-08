@@ -432,8 +432,11 @@ struct HomeView: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 11, weight: .semibold))
                         .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
                 .disabled(dayOffset <= -6)
                 .accessibilityLabel("Previous day")
                 .accessibilityIdentifier("home.previousDay")
@@ -452,8 +455,11 @@ struct HomeView: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
                         .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
                 .disabled(dayOffset >= 0)
                 .accessibilityLabel("Next day")
                 .accessibilityIdentifier("home.nextDay")
@@ -471,7 +477,9 @@ struct HomeView: View {
                     showDeviceSettings = true
                 } label: {
                     HStack(spacing: 6) {
-                        Text(demo ? "\(SampleData.batteryPercent)%" : reading.compactText)
+                        // Device telemetry keeps one source even while metric
+                        // samples are previewed; the glyph and text must agree.
+                        Text(reading.compactText)
                             .font(StrapTypography.metric(12, weight: .bold))
                             .lineLimit(1)
                         BandBatteryGlyph(battery: reading, charging: charging)
@@ -486,7 +494,7 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("home.deviceSettings")
-                .accessibilityLabel(demo ? "Sample band battery, device settings" : "\(reading.accessibilityText), \(connection.title), device settings")
+                .accessibilityLabel("\(reading.accessibilityText), \(connection.title), device settings")
                 .accessibilityValue(charging ? "Charging" : "")
             }
         }
