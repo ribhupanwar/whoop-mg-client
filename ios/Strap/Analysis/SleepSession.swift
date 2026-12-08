@@ -19,7 +19,10 @@ struct SleepSession: Codable, Equatable {
     // v13: corroborate low-motion overnight interruption with consecutive band-sleep evidence.
     // v15: let eligible short nocturnal fragments reach the existing merge
     // rules before applying the final minimum sleep duration.
-    static let algorithmVersion = 15
+    // v16: reject wake-dominated earlier fragments and protect corroborated onset on replay.
+    // v17: onset protection is independent of modest wake contractions.
+    // v18: repair unsplit wake-heavy preludes independently of the saved sleep cache.
+    static let algorithmVersion = 18
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int
@@ -199,6 +202,40 @@ struct SleepSession: Codable, Equatable {
         return overlapping.isEmpty ? fallback : nil
     }
 
+    /// Protect a previously complete, independently band-corroborated night
+    /// from a new earlier onset that is contradicted by dense wake telemetry.
+    /// Do not freeze automatic boundaries: a genuinely corroborated earlier
+    /// sleep period, missing/unknown telemetry, and explicit edits retain
+    /// the existing behavior. This is shared by full and morning analysis.
+    static func protectingObservedOnset(_ period: SleepPeriod,
+                                       previous: [SleepSession],
+                                       samples: [V18Sample]) -> SleepPeriod {
+        let candidates = previous.filter { old in
+            !old.isEdited && old.isComplete && old.bandSleepConfirmed == true
+                && old.classification == .overnight
+                && period.startUnix < old.startUnix
+                // Detector periods are inclusive; saved sessions are exclusive.
+                // A slightly earlier observed wake must not remove independent
+                // onset evidence. Require substantial retained sleep overlap
+                // (at least half the old window and the normal minimum night).
+                && period.endUnix >= old.startUnix
+                && period.endUnix - old.startUnix + 1 >= max(SleepDetect.minSleepS,
+                    (old.endUnix - old.startUnix) / 2)
+                && SleepDetect.hasWakeDominatedPrefix(from: period.startUnix,
+                    to: old.startUnix, samples: samples)
+        }
+        guard let old = candidates.max(by: { $0.timeInBedHours < $1.timeInBedHours }) else {
+            return period
+        }
+        // Rebuild from sensor samples over the corrected automatic window.
+        // Do not carry stages or a fabricated manual correction forward.
+        return SleepPeriod(startUnix: old.startUnix, endUnix: period.endUnix,
+                           quietFraction: 0, meanHR: 0, wakeEvents: 0,
+                           resumptionWakeUnix: period.resumptionWakeUnix.flatMap {
+                               $0 >= old.startUnix ? $0 : nil
+                           })
+    }
+
     /// Resolve each edit once, replacing overlapping detector fragments rather
     /// than summing the same corrected night twice.
     static func makeAll(
@@ -240,11 +277,14 @@ struct SleepSession: Codable, Equatable {
         let windows = assigned.values.map(\.times)
         var seen = Set<String>()
         var results: [SleepSession] = []
-        for (index, period) in ordered.enumerated() {
+        for (index, proposedPeriod) in ordered.enumerated() {
             let edit = assigned[index]?.times
             if edit == nil && windows.contains(where: {
-                max(period.startUnix, $0[0]) < min(period.endUnix + 1, $0[1])
+                max(proposedPeriod.startUnix, $0[0]) < min(proposedPeriod.endUnix + 1, $0[1])
             }) { continue }
+            let period = edit == nil
+                ? protectingObservedOnset(proposedPeriod, previous: previous, samples: samples)
+                : proposedPeriod
             let start = edit?.first ?? period.startUnix
             let end = edit?.last ?? (period.endUnix + 1)
             guard seen.insert("\(start):\(end)").inserted else { continue }

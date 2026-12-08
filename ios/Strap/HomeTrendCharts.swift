@@ -2,7 +2,19 @@ import SwiftUI
 
 private final class LoadChartCache {
     static let shared = LoadChartCache()
-    private var lastKey: String = ""
+    private struct ImportedScores: Equatable {
+        let recovery: Double?
+        let strain: Double?
+    }
+    private struct Input: Equatable {
+        let isPreview: Bool
+        let days: [DayMetrics]
+        let sleepNeedHours: Double
+        let imported: [String: ImportedScores]
+        let dayStamp: String
+        let timeZone: String
+    }
+    private var lastInput: Input?
     private var lastPoints: [MetricDay] = []
     private let lock = NSLock()
 
@@ -10,8 +22,12 @@ private final class LoadChartCache {
         lock.lock()
         defer { lock.unlock() }
         let dayStamp = JournalStore.dayKey(for: Date())
-        let key = "\(isPreview)-\(days.count)-\(days.last?.dateKey ?? "")-\(days.last?.strain ?? 0)-\(days.last?.restingHR ?? 0)-\(days.last?.sleepHours ?? 0)-\(sleepNeedHours)-\(imported.count)-\(dayStamp)"
-        if key == lastKey {
+        // Equal counts and last-day HR do not establish equal HRV or prior
+        // baseline rows. Cache the relevant inputs, not a partial string.
+        let input = Input(isPreview: isPreview, days: days, sleepNeedHours: sleepNeedHours,
+                          imported: imported.mapValues { ImportedScores(recovery: $0.recovery, strain: $0.strain) },
+                          dayStamp: dayStamp, timeZone: Calendar.current.timeZone.identifier)
+        if input == lastInput {
             return lastPoints
         }
         let result = isPreview
@@ -26,7 +42,7 @@ private final class LoadChartCache {
                 sleepNeedHours: sleepNeedHours,
                 imported: imported
             )
-        lastKey = key
+        lastInput = input
         lastPoints = result
         return result
     }
@@ -35,12 +51,13 @@ private final class LoadChartCache {
 struct CombinedLoadChart: View {
     @EnvironmentObject private var store: AppStore
     private var points: [MetricDay] {
-        LoadChartCache.shared.points(
+        // Apply the transient morning result outside the archive cache.
+        store.applyingLatestNight(to: LoadChartCache.shared.points(
             isPreview: store.isPreview,
             days: store.band.days,
             sleepNeedHours: store.settings.sleepNeedHours,
             imported: store.whoopImportedDays
-        )
+        ))
     }
     var body: some View {
         let days = points

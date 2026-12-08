@@ -31,6 +31,25 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(HistorySyncPolicy.shouldResumeIncompleteForeground(
             hasIncompleteHistory: false, now: last.addingTimeInterval(90), lastAttempt: last))
     }
+    func testFirstEndSleepRefreshesStaleHistoryButNeverDuplicatesRecentPulls() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        func due(_ tail: Int?, _ attempt: TimeInterval?, acknowledged: Bool = false) -> Bool {
+            HistorySyncPolicy.shouldRefreshForManualSleepEnd(
+                now: now, latestRetainedUnix: tail,
+                lastAttempt: attempt.map { now.addingTimeInterval(-$0) },
+                alreadyAcknowledged: acknowledged
+            )
+        }
+        XCTAssertTrue(due(9_000, 91))
+        XCTAssertTrue(due(9_910, 90))
+        XCTAssertTrue(due(nil, nil))
+        XCTAssertFalse(due(9_911, 91))
+        XCTAssertFalse(due(10_001, 91))
+        XCTAssertFalse(due(9_000, 89))
+        XCTAssertFalse(due(nil, 0))
+        XCTAssertFalse(due(9_000, nil, acknowledged: true))
+    }
+
     func testAutomaticSyncBackoffNeverDelaysManualOrForegroundSync() {
         let last = Date(timeIntervalSince1970: 1000)
         XCTAssertFalse(HistorySyncPolicy.shouldSync(now: last.addingTimeInterval(899), lastAttempt: last))

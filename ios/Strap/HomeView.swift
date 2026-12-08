@@ -1664,7 +1664,7 @@ struct HomeView: View {
 
     private var selectedHistoricalSleepPending: Bool {
         guard !demo else { return false }
-        if store.band.isReconcilingSleepUpgrade { return true }
+        if store.band.isHistoricalUpgradeReconciling { return true }
         return latestSleepBelongsToSelectedDay && store.band.summary?.latestSleepPublicationPending == true
     }
 

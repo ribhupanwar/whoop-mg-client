@@ -396,4 +396,19 @@ final class SensorTruthAndDataIntegrityTests: XCTestCase {
             XCTAssertEqual(period.wakeEvents, 0, "Sparse timestamp gap must break movement bout accumulation")
         }
     }
+
+    // MARK: - Test 17: SensorTruth Audit Handles Firmware Reboot RecordIndex Reset & Wraparound
+    func testSensorTruthAuditHandlesFirmwareRebootRecordIndexResetAndWraparound() {
+        let baseUnix = 1_700_000_000
+        let samples = [
+            makeSample(unix: baseUnix, recordIndex: UInt32.max - 1),
+            makeSample(unix: baseUnix + 1, recordIndex: UInt32.max),
+            makeSample(unix: baseUnix + 2, recordIndex: 0),
+            makeSample(unix: baseUnix + 3, recordIndex: 1)
+        ]
+        let report = SensorTruthDiagnostics.audit(samples: samples, rawPacketsCount: 4)
+        XCTAssertEqual(report.decoding.samplesDecoded, 4)
+        XCTAssertGreaterThan(report.quality.recordContiguityRate, 0)
+        XCTAssertLessThanOrEqual(report.quality.recordContiguityRate, 1.0)
+    }
 }

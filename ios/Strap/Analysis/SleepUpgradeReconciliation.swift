@@ -82,11 +82,49 @@ enum SleepUpgradeReconciliation {
             if !latest.isComplete || savedSummary?.latestSleepPublicationPending == true {
                 return .reconcileNeeded(reason: "incomplete_or_pending_latest_sleep")
             }
+            if hasStaleCanonicalSleepDay(summary: savedSummary, days: savedDays) {
+                return .reconcileNeeded(reason: "mismatched_saved_sleep_day")
+            }
             if savedSleepAnalysis == nil && savedEstimatedPerformance == nil {
                 return .reconcileNeeded(reason: "missing_sleep_performance")
             }
         }
         return .upToDate
+    }
+
+    /// A bounded morning pass can publish a corrected SleepSession before
+    /// the full-history pass writes or updates the saved DayMetrics for each
+    /// wake day. Both missing and stale wake-day rows indicate that canonical
+    /// DayMetrics reconciliation has not completed yet.
+    static func hasStaleCanonicalSleepDay(summary: CaptureSummary?, days: [DayMetrics],
+                                          calendar: Calendar = .current) -> Bool {
+        guard let summary else { return false }
+        if !summary.latestSleepPublicationPending,
+           let latest = summary.latestSleepSession, latest.isComplete,
+           DailyAnalysis.recoveryDay(for: latest, in: days, calendar: calendar) == nil {
+            return true
+        }
+        let excluded = summary.unscoredSleepSessionIDs
+        let pendingLatestID = summary.latestSleepPublicationPending ? summary.latestSleepSession?.lifecycleID : nil
+        let scored = (summary.sleepSessions ?? []).filter { session in
+            session.endUnix > session.startUnix
+                && !excluded.contains(session.lifecycleID)
+                && session.lifecycleID != pendingLatestID
+        }
+        guard !scored.isEmpty else { return false }
+        let byWakeDay = Dictionary(grouping: scored) { session in
+            JournalStore.dayKey(
+                for: Date(timeIntervalSince1970: Double(session.endUnix - 1)),
+                calendar: calendar
+            )
+        }
+        for group in byWakeDay.values {
+            guard let primary = DailyAnalysis.primaryNight(group), primary.isComplete else { continue }
+            if DailyAnalysis.recoveryDay(for: primary, in: days, calendar: calendar) == nil {
+                return true
+            }
+        }
+        return false
     }
 
     /// Only persist the current build stamp once durable SQLite reconciliation
@@ -106,6 +144,16 @@ enum SleepUpgradeReconciliation {
         }
         guard let summary else { return samples.isEmpty && !days.isEmpty }
         if summary.latestSleepPublicationPending { return false }
+        if hasStaleCanonicalSleepDay(summary: summary, days: days) { return false }
+        if let firstUnix = samples.first?.unix, let lastUnix = samples.last?.unix {
+            let hasUnreconciledCoveredSession = (summary.sleepSessions ?? []).contains { session in
+                !session.isEdited
+                    && session.version < SleepSession.algorithmVersion
+                    && firstUnix <= session.startUnix
+                    && lastUnix >= session.endUnix - 1
+            }
+            if hasUnreconciledCoveredSession { return false }
+        }
         if let latest = summary.latestSleepSession {
             return latest.isComplete || latest.isEdited
         }
@@ -197,6 +245,191 @@ enum SleepUpgradeReconciliation {
         return max(1, min(lookbackWindow, sessionAnchored))
     }
 
+    static let steadyHydrationWindowSeconds = 72 * 3600
+    static let maxUpgradeHydrationWindowSeconds = 14 * 24 * 3600
+    private static let preOnsetHydrationPaddingSeconds = 12 * 3600
+
+    /// Expands SQLite hydration beyond the steady-state 72h window while an
+    /// upgrade reconciliation is pending so multi-day historical sessions and
+    /// DayMetrics (such as nights 3-14 days ago) are genuinely re-evaluated
+    /// from durable SQLite rows rather than clipped at the 72h boundary.
+    static func hydrationWindowSeconds(
+        upgradePending: Bool,
+        summary: CaptureSummary?,
+        days: [DayMetrics],
+        referenceUnix: Int = Int(Date().timeIntervalSince1970)
+    ) -> Int {
+        guard upgradePending else { return steadyHydrationWindowSeconds }
+        let anchor = max(referenceUnix, summary?.lastUnix ?? 0)
+        guard anchor > 0 else { return maxUpgradeHydrationWindowSeconds }
+        let horizonFloor = max(1, anchor - maxUpgradeHydrationWindowSeconds)
+        var candidateStarts: [Int] = []
+        for session in summary?.sleepSessions ?? [] {
+            let start = min(session.startUnix, session.sourceStartUnix)
+            if start >= horizonFloor { candidateStarts.append(start) }
+        }
+        for day in days {
+            if let start = day.sleepStartUnix, start >= horizonFloor {
+                candidateStarts.append(start)
+            }
+        }
+        guard let earliest = candidateStarts.min() else {
+            return maxUpgradeHydrationWindowSeconds
+        }
+        let needed = anchor - earliest + preOnsetHydrationPaddingSeconds
+        return min(maxUpgradeHydrationWindowSeconds, max(steadyHydrationWindowSeconds, needed))
+    }
+
+    /// Only genuine upgrade or cross-store mismatch reasons arm score
+    /// withholding on launch before current-night re-validation runs.
+    /// Normal ongoing/provisional sleep (`incomplete_or_pending_latest_sleep`)
+    /// is already governed by `latestSleepPublicationPending`, preserving
+    /// provisional duration display and immediate End Sleep score publication.
+    static func shouldWithholdScoresDuringReconciliation(reason: String) -> Bool {
+        reason != "incomplete_or_pending_latest_sleep"
+    }
+
+    /// True when the in-memory current night's Sleep and Recovery come from a
+    /// complete (or explicitly edited), non-pending, current-algorithm session
+    /// whose Sleep score and exact-bounds DayMetrics (canonical `days` or
+    /// bounded `immediateRecoveryDay`) are both present and finite.
+    static func isCurrentNightPublicationValid(
+        summary: CaptureSummary?,
+        days: [DayMetrics],
+        immediateRecoveryDay: DayMetrics?,
+        sleepAnalysis: SleepAnalysis?,
+        estimatedSleepPerformance: Double?,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard let summary,
+              !summary.latestSleepPublicationPending,
+              let session = summary.latestSleepSession,
+              session.version >= SleepSession.algorithmVersion,
+              session.isComplete || session.isEdited else {
+            return false
+        }
+        let score = sleepAnalysis?.performancePct ?? estimatedSleepPerformance
+        guard let score, score.isFinite, (0...100).contains(score) else {
+            return false
+        }
+        let matchedDay = DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
+            ?? DailyAnalysis.recoveryDay(
+                for: session,
+                in: immediateRecoveryDay.map { [$0] } ?? [],
+                calendar: calendar
+            )
+        guard let matchedDay else { return false }
+        if session.isComplete && matchedDay.sleepDurationReliable != true {
+            return false
+        }
+        return true
+    }
+
+    /// Validates that the current night was computed in the current runtime
+    /// execution at the exact current `sleepPublicationGeneration` (never a
+    /// stale pre-upgrade snapshot loaded from preferences and never a night
+    /// superseded by a subsequent sleep edit, reset or wake mutation).
+    static func hasValidatedCurrentNightPublication(
+        summary: CaptureSummary?,
+        days: [DayMetrics],
+        immediateRecoveryDay: DayMetrics?,
+        sleepAnalysis: SleepAnalysis?,
+        estimatedSleepPerformance: Double?,
+        currentRuntimeValidatedGeneration: Int?,
+        currentSleepGeneration: Int,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard let currentRuntimeValidatedGeneration,
+              currentRuntimeValidatedGeneration == currentSleepGeneration else {
+            return false
+        }
+        return isCurrentNightPublicationValid(
+            summary: summary,
+            days: days,
+            immediateRecoveryDay: immediateRecoveryDay,
+            sleepAnalysis: sleepAnalysis,
+            estimatedSleepPerformance: estimatedSleepPerformance,
+            calendar: calendar
+        )
+    }
+
+    /// Separates current-night Sleep/Recovery presentation from background
+    /// historical reconciliation and durable upgrade settlement. Current-night
+    /// scores are withheld while an upgrade is pending ONLY until a validated,
+    /// current-generation, correctly dated current-night result is published.
+    static func shouldWithholdCurrentNightScores(
+        upgradePending: Bool,
+        withholdArmedAtLaunch: Bool,
+        hasValidatedCurrentNight: Bool
+    ) -> Bool {
+        upgradePending && withholdArmedAtLaunch && !hasValidatedCurrentNight
+    }
+
+    /// Associates a completed canonical full-history reconciliation with the
+    /// exact sleep mutation revisions and retained-history revision/bounds from
+    /// which it was computed. Any subsequent sleep mutation or newly committed
+    /// history invalidates settlement eligibility immediately.
+    struct CanonicalReconciliationStamp: Equatable, Sendable {
+        let sleepPublicationGeneration: Int
+        let sleepCorrectionRevision: Int
+        let manualWakeRevision: Int
+        let retainedHistoryRevision: Int
+        let analyzedFirstUnix: Int?
+        let analyzedLastUnix: Int?
+    }
+
+    static func isCanonicalReconciliationCurrent(
+        stamp: CanonicalReconciliationStamp?,
+        currentSleepGeneration: Int,
+        currentCorrectionRevision: Int,
+        currentWakeRevision: Int,
+        currentHistoryRevision: Int,
+        retainedFirstUnix: Int?,
+        retainedLastUnix: Int?
+    ) -> Bool {
+        guard let stamp else { return false }
+        return stamp.sleepPublicationGeneration == currentSleepGeneration
+            && stamp.sleepCorrectionRevision == currentCorrectionRevision
+            && stamp.manualWakeRevision == currentWakeRevision
+            && stamp.retainedHistoryRevision == currentHistoryRevision
+            && stamp.analyzedFirstUnix == retainedFirstUnix
+            && stamp.analyzedLastUnix == retainedLastUnix
+    }
+
+    /// A bounded morning publication is transient and never rewrites canonical
+    /// DayMetrics. An upgrade may settle only when a canonical full-history
+    /// publication exists and no later sleep publication has superseded it.
+    static func canonicalPublicationIsCurrent(
+        canonicalPublicationGeneration: Int?,
+        currentPublicationGeneration: Int
+    ) -> Bool {
+        guard let canonicalPublicationGeneration else { return false }
+        return canonicalPublicationGeneration == currentPublicationGeneration
+    }
+
+    enum PostMorningUpgradeAction: Equatable {
+        case none
+        case reconcileCanonicalHistory
+        case attemptSettlement
+    }
+
+    /// Decides what follows a completed bounded morning pass while an upgrade
+    /// is pending. A bounded result must hand off to the canonical full-history
+    /// queue rather than settle the upgrade on its own transient publication.
+    static func postMorningUpgradeAction(
+        upgradePending: Bool,
+        morningPassPending: Bool,
+        analyzingHistory: Bool,
+        staleCanonicalSleepDay: Bool,
+        canonicalPublicationCurrent: Bool
+    ) -> PostMorningUpgradeAction {
+        guard upgradePending, !morningPassPending, !analyzingHistory else { return .none }
+        if staleCanonicalSleepDay || !canonicalPublicationCurrent {
+            return .reconcileCanonicalHistory
+        }
+        return .attemptSettlement
+    }
+
     /// Determines whether upgrade reconciliation has genuinely settled and is safe
     /// to acknowledge alongside persisted snapshot durability.
     static func evaluateSettlement(
@@ -205,9 +438,10 @@ enum SleepUpgradeReconciliation {
         samples: [V18Sample],
         hasUnsavedArchiveRecords: Bool,
         hasIncompleteHistory: Bool,
-        hasPendingLocalWork: Bool
+        hasPendingLocalWork: Bool,
+        canonicalPublicationCurrent: Bool = true
     ) -> UpgradeSettlement {
-        let settled = !hasPendingLocalWork && shouldPersistReconciledStamp(
+        let settled = !hasPendingLocalWork && canonicalPublicationCurrent && shouldPersistReconciledStamp(
             summary: summary,
             days: days,
             samples: samples,

@@ -707,4 +707,36 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(request.requiresNetworkConnectivity)
         XCTAssertFalse(request.requiresExternalPower)
     }
+
+    func testBackgroundSyncSchedulerSubmissionErrorObservabilityAndRecovery() {
+        let scheduler = BackgroundSyncScheduler.shared
+        let failedAt = Date(timeIntervalSince1970: 1_765_000_000)
+        let simulatedError = NSError(
+            domain: "BGTaskSchedulerErrorDomain",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Background refresh unavailable"]
+        )
+
+        // Unpaired submission is a no-op and must not invoke submitter.
+        var unpairedCalls = 0
+        scheduler.scheduleIfPermitted(isPaired: false, now: failedAt) { _ in
+            unpairedCalls += 1
+        }
+        XCTAssertEqual(unpairedCalls, 0)
+
+        // Paired submission failure records diagnostic state instead of discarding silently.
+        scheduler.scheduleIfPermitted(isPaired: true, now: failedAt) { _ in
+            throw simulatedError
+        }
+        XCTAssertEqual(scheduler.lastSubmitFailedAt, failedAt)
+        XCTAssertTrue(scheduler.lastSubmitErrorDescription?.contains("BGTaskSchedulerErrorDomain:1") == true)
+
+        // Subsequent successful submission updates lastScheduledAt and clears the recorded error.
+        let scheduledAt = failedAt.addingTimeInterval(60)
+        scheduler.scheduleIfPermitted(isPaired: true, now: scheduledAt) { request in
+            XCTAssertEqual(request.identifier, BackgroundSyncScheduler.taskIdentifier)
+        }
+        XCTAssertEqual(scheduler.lastScheduledAt, scheduledAt)
+        XCTAssertNil(scheduler.lastSubmitErrorDescription)
+    }
 }
