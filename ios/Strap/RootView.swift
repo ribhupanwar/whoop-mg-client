@@ -101,11 +101,20 @@ struct RootView: View {
     @State private var morePath: [Route] = []
 
     private var showsTabCapsule: Bool {
+        let route: Route?
         switch tab {
-        case .home: return homePath.isEmpty
-        case .health: return healthPath.isEmpty
-        case .more: return morePath.isEmpty
+        case .home: route = homePath.last
+        case .health: route = healthPath.last
+        case .more: route = morePath.last
         default: return true
+        }
+
+        switch route {
+        case .health, .healthspan, .stress, .sleepAnalysis,
+             .recovery, .recoveryDay, .strain, .strainDay, .metricHistory, .metricHistoryDay:
+            return false
+        default:
+            return true
         }
     }
 
