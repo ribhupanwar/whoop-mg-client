@@ -434,6 +434,7 @@ enum DailyAnalysis {
             struct DayContext: Codable {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
                 var respirationRecipe: Int = 2
+                var oxygenBurstRecipe: Int = 1
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
@@ -502,6 +503,9 @@ enum DailyAnalysis {
             let sleepHours = daySleep.reduce(0.0) { $0 + ($1.asleepHours ?? 0) }
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
             let temperature = NightTemperature.measure(primaryRows, session: longest)
+            let oxygenBurstSummary = longest.map { _ in
+                OxygenWindowEvidence.calculate(primaryRows).nightlySummary
+            }
             // Training load needs a measured resting reference, not sleep stages
             // or R-R intervals. A verified five-minute daytime rest can supply it.
             let overlappingPeriods = periods.filter { $0.startUnix <= last && $0.endUnix >= first }
@@ -552,6 +556,7 @@ enum DailyAnalysis {
                     skinTemperatureSeconds: temperature.seconds,
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
                     oxygenCandidatePct: Recovery.spo2Summary(primaryRows).pct,
+                    oxygenBurstSummary: oxygenBurstSummary,
                     zoneCoverageStartUnix: zoneSeconds == nil ? nil : zoneSamples.first?.unix,
                     zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 }
                 )
@@ -589,6 +594,7 @@ enum DailyAnalysis {
             && previous.skinTemperatureC == nil && previous.skinTemperatureSeconds == nil
             && previous.skinTemperatureSource == nil)
         let useFreshOxygen = replacesSleep || (legacyFillAllowed && previous.oxygenCandidatePct == nil)
+        let useFreshOxygenBursts = replacesSleep || (legacyFillAllowed && previous.oxygenBurstSummary == nil)
         var merged = DayMetrics(
                 dateKey: fresh.dateKey,
                 state: replacesSleep || fresh.state == "sleep" ? fresh.state : previous.state,
@@ -622,6 +628,7 @@ enum DailyAnalysis {
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
                 oxygenCandidatePct: useFreshOxygen ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
+                oxygenBurstSummary: useFreshOxygenBursts ? fresh.oxygenBurstSummary : previous.oxygenBurstSummary,
                 zoneCoverageStartUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageStartUnix : fresh.zoneCoverageStartUnix,
                 zoneCoverageEndUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageEndUnix : fresh.zoneCoverageEndUnix
             )

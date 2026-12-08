@@ -474,6 +474,24 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(result.acceptedSeconds, 25)
     }
 
+    func testOxygenBurstRejectsConflictingValidSecondsAndKeepsStatusReplay() {
+        func row(_ unix: UInt32, _ raw: Int) -> V18Sample {
+            let decoded = V18Decoder.spo2Candidate(raw: raw)
+            return V18Sample(header: BandRecordHeader(version: 18, flags: 128,
+                recordIndex: unix, unix: unix, subsecQ15: 0), heartRate: 60,
+                spo2CandidateRaw: raw, spo2CandidatePct: decoded.pct, spo2CandidateKind: decoded.kind)
+        }
+        let burst1 = (0..<6).map { row(UInt32(100 + $0), 94) }
+        let burst2 = (0..<5).map { row(UInt32(200 + $0), 98) }
+        let rows = burst1 + burst2 + [row(100, 91), row(200, 128)]
+        let evidence = OxygenWindowEvidence.calculate(rows)
+        XCTAssertEqual(evidence.acceptedSeconds, 10)
+        XCTAssertEqual(evidence.acceptedWindows, 2)
+        XCTAssertEqual(evidence.nightlySummary.displayEstimate, 96)
+        XCTAssertEqual(OxygenWindowEvidence.calculate(Array(rows.reversed())), evidence)
+        XCTAssertNil(OxygenWindowEvidence.calculate(burst1).nightlySummary.displayEstimate)
+    }
+
     func testOxygenWindowNightMedianResistsAnOutlyingBurst() {
         func row(_ unix: UInt32, _ value: Int) -> V18Sample {
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: unix, unix: unix, subsecQ15: 0),

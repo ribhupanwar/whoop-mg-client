@@ -2675,6 +2675,7 @@ final class BandLink: NSObject, ObservableObject {
                     skinTemperatureSeconds: old.skinTemperatureSeconds,
                     skinTemperatureSource: old.skinTemperatureSource,
                     oxygenCandidatePct: old.oxygenCandidatePct,
+                    oxygenBurstSummary: old.oxygenBurstSummary,
                     zoneCoverageStartUnix: old.zoneCoverageStartUnix,
                     zoneCoverageEndUnix: old.zoneCoverageEndUnix
                 )
