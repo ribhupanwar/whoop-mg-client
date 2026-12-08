@@ -1,6 +1,11 @@
 import Foundation
 import SwiftUI
 
+private struct HealthMetricSelection: Identifiable {
+    let vital: HealthVital
+    var id: String { vital.rawValue }
+}
+
 /// Health detail — live HR, the capture series and the recoverable-metric grid.
 /// Respiratory rate is an RSA estimate from R-R timing (v18 carries no
 /// respiration ADC) and SpO₂ is only the band's unvalidated candidate byte,
@@ -10,10 +15,12 @@ struct HealthView: View {
 
     private var demo: Bool { store.isPreview }
     @State private var clock = Date()
+    @State private var selectedMetric: HealthMetricSelection?
 
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
+                connectionStrip
                 hrPanel
                 if !demo && monitor.freshness == .recalculating {
                     Label("Updating health metrics…", systemImage: "arrow.triangle.2.circlepath")
@@ -23,6 +30,14 @@ struct HealthView: View {
                         .accessibilityIdentifier("health.metrics.updating")
                 }
                 fiveMetricGrid
+                shareSummary
+                NavigationLink {
+                    healthInformation
+                } label: {
+                    Label("About health metrics", systemImage: "info.circle")
+                        .font(StrapTypography.body(13))
+                        .frame(minHeight: AppLayout.actionMinHeight)
+                }
                 if !demo {
                     NavigationLink {
                         Screen { rrDiagnosticPanel }
@@ -33,11 +48,20 @@ struct HealthView: View {
                     }
                     .padding(.bottom, 14)
                 }
-                Hint("Personal ranges need seven qualifying prior nights. Green checks indicate a personal in-range reading or a favourable HRV/RHR direction, not clinical normality. Respiratory rate is an RSA estimate; SpO₂ and skin temperature are unverified sensor estimates.")
             }
         }
         .navigationTitle("HEALTH MONITOR")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $selectedMetric) { selection in
+            NavigationStack {
+                metricDetails(for: selection.vital)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { selectedMetric = nil }
+                        }
+                    }
+            }
+        }
         .task {
             // A one-second timer invalidated the entire health screen, including charts and\n            // the diagnostics panel. BLE updates still publish live HR independently;\n            // check staleness at a lower cadence to reduce main-thread rendering.
             while !Task.isCancelled {
@@ -45,6 +69,37 @@ struct HealthView: View {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    private var connectionStrip: some View {
+        let connection = store.band.connectionPresentation
+        return NavigationLink {
+            DeviceSettingsView()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: StrapIcon.Device.bandSensor)
+                    .font(.system(size: 23, weight: .light))
+                    .foregroundStyle(Color.appMuted)
+                    .accessibilityHidden(true)
+                Text(demo ? "DESIGN PREVIEW" : connection.title.uppercased())
+                    .font(StrapTypography.body(12, weight: .bold))
+                    .tracking(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Color.appFG)
+                    .accessibilityIdentifier("health.connection.status")
+                Spacer(minLength: 8)
+                Image(systemName: demo ? "eye" : connection.symbol)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(demo ? Color.appMuted : connection.tint)
+                    .accessibilityHidden(true)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .background(Color.appBG, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Open band connection details")
+        .padding(.bottom, 16)
     }
 
     private var fiveMetricGrid: some View {
@@ -71,31 +126,80 @@ struct HealthView: View {
         let reading = monitor[.temperature]
         let hasDelta = reading.baselineDays >= 7 && reading.value != nil
         let hasNightlyCandidate = !hasDelta && reading.nightlyTemperatureCandidate != nil
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 7) {
-                DashboardMetricIcon(symbol: "thermometer")
-                    .accessibilityHidden(true)
-                Text(hasNightlyCandidate ? "SKIN TEMP\n(NIGHTLY CANDIDATE)" : "SKIN TEMP\n(FROM BASELINE)")
-                    .font(StrapTypography.body(10, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(Color.appMuted)
-                Spacer(minLength: 0)
-            }
-            Spacer(minLength: 0)
-            Text(hasDelta ? String(format: "%+.1f", reading.value ?? 0) + " °C" : (reading.nightlyTemperatureCandidate.map { String(format: "%.1f °C", $0) } ?? "—"))
-                .font(StrapTypography.metric(28, weight: .bold))
-                .foregroundStyle(Color.appFG)
-                .accessibilityIdentifier("health.skinTemperature.delta")
-            Text(hasDelta || hasNightlyCandidate ? "UNVERIFIED ESTIMATE" : reading.monitorStatusText)
-                .font(StrapTypography.body(10, weight: .semibold))
-                .foregroundStyle(Color.appMuted)
-            Text(hasDelta ? reading.referenceText : "Personal baseline: \(reading.baselineDays)/7 prior nights")
-                .font(StrapTypography.body(10))
-                .foregroundStyle(Color.appMuted)
+        return healthMetric(hasNightlyCandidate ? "SKIN TEMP\n(NIGHTLY CANDIDATE)" : "SKIN TEMP\n(FROM BASELINE)",
+                            symbol: "thermometer", value: temperatureValue(reading), unit: "", reading: reading,
+                            status: hasDelta || hasNightlyCandidate ? "Unverified estimate" : nil,
+                            valueIdentifier: "health.skinTemperature.delta")
+    }
+
+    private func temperatureValue(_ reading: HealthReading) -> String {
+        if reading.baselineDays >= 7, let value = reading.value {
+            return String(format: "%+.1f °C", value)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.dashboardCard))
+        return reading.nightlyTemperatureCandidate.map { String(format: "%.1f °C", $0) } ?? "—"
+    }
+
+    private var shareSummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ShareLink(item: healthSummaryText, subject: Text("STRAP health summary")) {
+                Label("SHARE HEALTH SUMMARY", systemImage: "square.and.arrow.up")
+                    .font(StrapTypography.body(13, weight: .bold))
+                    .tracking(0.6)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .foregroundStyle(Color.appFG)
+                    .background(RoundedRectangle(cornerRadius: AppLayout.controlRadius).fill(LinearGradient.dashboardCard))
+            }
+            .buttonStyle(.plain)
+            .disabled(demo)
+            .accessibilityIdentifier("health.shareSummary")
+            Text(demo ? "Sharing is available outside design preview."
+                 : "Share recorded readings, their status and availability.")
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, 16)
+    }
+
+    // Formatting only: sharing consumes the same qualified snapshot as the
+    // cards. It never calculates a vital from raw data or exports a candidate
+    // oxygen byte as a measured percentage. The user chooses the destination.
+    private var healthSummaryText: String {
+        var lines = ["STRAP health summary",
+                     "Generated: \(Date().formatted(date: .abbreviated, time: .shortened))",
+                     "Times shown in \(TimeZone.current.identifier)."]
+        if let session = store.band.latestSleepSession {
+            let start = Date(timeIntervalSince1970: Double(session.startUnix))
+            let end = Date(timeIntervalSince1970: Double(session.endUnix))
+            lines.append("Selected sleep window: \(start.formatted(date: .abbreviated, time: .shortened)) – \(end.formatted(date: .abbreviated, time: .shortened))")
+        } else {
+            lines.append("Selected sleep window: unavailable")
+        }
+        lines.append("Analysis: \(monitor.freshness == .recalculating ? "Updating; some readings may remain unavailable" : "Current selected-night snapshot")")
+        lines.append("Source: STRAP Health Monitor's selected-night analysis.")
+        for vital in HealthVital.allCases {
+            let reading = monitor[vital]
+            let value: String
+            switch vital {
+            case .oxygen: value = "—"
+            case .temperature:
+                let basis = reading.baselineDays >= 7 && reading.value != nil
+                    ? "from personal baseline; unverified estimate" : "nightly candidate; unverified estimate"
+                value = temperatureValue(reading) == "—" ? "—" : temperatureValue(reading) + " (\(basis))"
+            case .respiration, .rhr, .hrv:
+                let unit = vital == .respiration ? "rpm" : (vital == .rhr ? "bpm" : "ms")
+                value = reading.monitorValueText.map { $0 + " " + unit } ?? "—"
+            }
+            lines.append("")
+            lines.append("\(metricName(vital)): \(value)")
+            lines.append("Status: \(reading.monitorStatusText)")
+            lines.append(reading.referenceText)
+        }
+        lines.append("")
+        lines.append("Respiratory rate is an estimate from R–R timing. SpO₂ has no validated percentage here; temperature remains an unverified sensor estimate. Personal ranges describe recorded history, not clinical limits.")
+        lines.append("This text summary is not a clinical report or a PDF.")
+        return lines.joined(separator: "\n")
     }
 
     private func healthIcon(for vital: HealthVital) -> String {
@@ -109,64 +213,148 @@ struct HealthView: View {
     }
 
     private func healthMetric(_ title: String, symbol: String, value: String,
-                              unit: String, reading: HealthReading) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 7) {
-                DashboardMetricIcon(symbol: healthIcon(for: reading.vital))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(StrapTypography.body(10, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(Color.appMuted)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .layoutPriority(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).title")
-            }
-            Spacer(minLength: 0)
-            HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
-                Text(value)
-                    .font(StrapTypography.metric(28, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.75)
-                    .lineLimit(1)
-                    .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).value")
-                if value != "—" {
-                    Text(unit)
-                        .font(unit == "%" ? StrapTypography.metric(25, weight: .bold) : StrapTypography.body(12))
+                              unit: String, reading: HealthReading, status: String? = nil,
+                              valueIdentifier: String? = nil) -> some View {
+        Button {
+            selectedMetric = HealthMetricSelection(vital: reading.vital)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 7) {
+                    DashboardMetricIcon(symbol: healthIcon(for: reading.vital))
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(StrapTypography.body(10, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).title")
+                }
+                .frame(minHeight: 30, alignment: .topLeading)
+                HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
+                    Text(value)
+                        .font(StrapTypography.metric(32, weight: .bold))
                         .foregroundStyle(Color.appFG)
-                        .baselineOffset(unit == "%" ? 0 : 1)
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.75)
+                        .lineLimit(1)
+                        .accessibilityIdentifier(valueIdentifier ?? "health.metric.\(reading.vital.rawValue).value")
+                    if value != "—", !unit.isEmpty {
+                        Text(unit)
+                            .font(unit == "%" ? StrapTypography.metric(25, weight: .bold) : StrapTypography.body(12))
+                            .foregroundStyle(Color.appFG)
+                            .baselineOffset(unit == "%" ? 0 : 1)
+                    }
                 }
+                .frame(minHeight: 38, alignment: .bottomLeading)
+                metricStatus(reading, override: status)
+                    .frame(minHeight: 22, alignment: .leading)
             }
-            let positive = reading.verifiedWithinRange || reading.monitorShowsPositiveDirection
-            let tint = demo ? Color.appMuted : (positive ? Color.healthMonitorGood :
-                (reading.monitorShowsWarning ? Color.appWarn : Color.appMuted))
-            HStack(spacing: 5) {
-                if !demo && positive {
-                    Image(systemName: "checkmark")
-                } else {
-                    Circle().fill(tint).frame(width: 7, height: 7)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: AppLayout.controlRadius).fill(LinearGradient.dashboardCard))
+            .contentShape(RoundedRectangle(cornerRadius: AppLayout.controlRadius))
+        }
+        .buttonStyle(.plain)
+        // Keep the heading/value children available to VoiceOver and layout
+        // inspection, while the containing card remains an actionable button.
+        // `contain` creates a group, so its role/action must be explicit.
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(metricName(reading.vital))
+        .accessibilityAction {
+            selectedMetric = HealthMetricSelection(vital: reading.vital)
+        }
+        .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).open")
+        .accessibilityHint("Show \(metricName(reading.vital)) details")
+    }
+
+    private func metricStatus(_ reading: HealthReading, override: String? = nil) -> some View {
+        let positive = reading.verifiedWithinRange || reading.monitorShowsPositiveDirection
+        let tint = demo ? Color.appMuted : (positive ? Color.healthMonitorGood :
+            (reading.monitorShowsWarning ? Color.appWarn : Color.appMuted))
+        return HStack(spacing: 5) {
+            if !demo && positive {
+                Image(systemName: "checkmark")
+            } else {
+                Circle().fill(tint).frame(width: 7, height: 7)
+            }
+            Text(demo ? "SAMPLE" : override ?? reading.monitorStatusText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).status")
+        }
+        .font(StrapTypography.body(10, weight: .semibold))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func metricName(_ vital: HealthVital) -> String {
+        switch vital {
+        case .respiration: return "Respiratory rate"
+        case .oxygen: return "Blood oxygen"
+        case .rhr: return "Resting heart rate"
+        case .hrv: return "Heart rate variability"
+        case .temperature: return "Skin temperature"
+        }
+    }
+
+    private func metricDetails(for vital: HealthVital) -> some View {
+        let reading = monitor[vital]
+        return Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(metricName(vital))
+                        .font(StrapTypography.body(20, weight: .bold))
+                    metricStatus(reading)
+                    Text(demo ? "Design preview only. Sample cards are not your measurements." : reading.referenceText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("health.metric.\(vital.rawValue).detail")
+                    if !demo, vital == .temperature, reading.value == nil {
+                        Text("Personal baseline: \(reading.baselineDays)/7 prior nights")
+                    }
+                    switch vital {
+                    case .respiration:
+                        Text("Estimated from recorded R–R timing. A value appears only when the overnight signal passes its existing quality checks.")
+                    case .oxygen:
+                        Text("A validated oxygen percentage is unavailable. The band's candidate is retained for research; additional nights do not establish calibration.")
+                    case .temperature:
+                        Text("Unverified sensor estimate. A nightly candidate is an absolute reading; a baseline deviation requires seven qualifying prior nights. Neither is a clinically calibrated temperature.")
+                    case .rhr:
+                        Text("Resting heart rate uses qualifying data from the selected sleep window. A personal range describes recorded history.")
+                    case .hrv:
+                        Text("HRV is reported as RMSSD from qualifying overnight intervals. A personal range describes recorded history.")
+                    }
+                    if !demo, monitor.freshness == .recalculating {
+                        Label("Updating health metrics…", systemImage: "arrow.triangle.2.circlepath")
+                    }
                 }
-                Text(demo ? "SAMPLE" : reading.monitorStatusText)
-            }
-            .font(StrapTypography.body(10, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if demo || reading.reference == nil || reading.status == .candidate || reading.unavailableReason != nil {
-                Text(demo ? "Design preview" : reading.referenceText)
-                    .font(StrapTypography.body(10)).foregroundStyle(Color.appMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                .font(StrapTypography.body(14))
+                .foregroundStyle(Color.appMuted)
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.dashboardCard))
+        .navigationTitle(metricName(vital))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var healthInformation: some View {
+        Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionTitle("Personal ranges")
+                    Text("Personal ranges need seven qualifying prior nights. Green checks indicate a personal in-range reading or a favourable HRV/RHR direction, not clinical normality.")
+                    Text("Respiratory rate is an RSA estimate; SpO₂ and skin temperature are unverified sensor estimates.")
+                    Text("Tap a metric card for its range, availability and signal details.")
+                }
+                .font(StrapTypography.body(14))
+                .foregroundStyle(Color.appMuted)
+            }
+        }
+        .navigationTitle("About health metrics")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     // Full-bleed WHOOP-style monitor. Sensor readings are never synthesized.
@@ -303,13 +491,6 @@ struct HealthView: View {
                 .padding(.trailing, 24)
                 .accessibilityIdentifier("health.live.timeline")
             }
-            if !demo {
-                Text(liveHRDiagnostic)
-                    .font(StrapTypography.body(10))
-                    .foregroundStyle(Color.appMuted)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
-            }
         }
         .padding(.bottom, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -319,6 +500,9 @@ struct HealthView: View {
     private var rrDiagnosticPanel: some View {
         Panel {
             SectionTitle("R–R signal diagnostics")
+            Text(liveHRDiagnostic)
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
             let routes = store.band.remainingNativeRoutes
             Text("Connection-local native routes · 0x2B: \(routes.type43Frames) · 0x33: \(routes.type51Frames) · 0x34: \(routes.type52Frames)")
                 .font(StrapTypography.body(12))

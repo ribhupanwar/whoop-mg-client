@@ -27,6 +27,8 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
     let title: String
     let identifier: String
     let height: CGFloat
+    let showsHeading: Bool
+    let axisWidth: CGFloat
     let reading: (Int) -> String
     let axis: Axis
     let plot: Plot
@@ -34,11 +36,14 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
     @State private var selectedUnix: Int?
 
     init(domain: SleepTimeDomain, title: String, identifier: String, height: CGFloat,
+         showsHeading: Bool = true, axisWidth: CGFloat = AppLayout.sleepChartAxisWidth,
          reading: @escaping (Int) -> String, @ViewBuilder axis: () -> Axis, @ViewBuilder plot: () -> Plot) {
         self.domain = domain
         self.title = title
         self.identifier = identifier
         self.height = height
+        self.showsHeading = showsHeading
+        self.axisWidth = axisWidth
         self.reading = reading
         self.axis = axis()
         self.plot = plot()
@@ -46,17 +51,21 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(StrapTypography.body(14, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Text(selectedUnix.map { "\(domain.clock($0)) · \(reading($0))" } ?? "Touch and drag to explore")
+            if showsHeading {
+                Text(title)
+                    .font(StrapTypography.body(14, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Text(selectedUnix.map { "\(domain.clock($0)) · \(reading($0))" }
+                 ?? (showsHeading ? "Touch and drag to explore" : " "))
                 .font(StrapTypography.body(12, weight: .medium))
+                .frame(minHeight: 16, alignment: .leading)
                 .foregroundStyle(Color.appMuted)
                 .accessibilityIdentifier("\(identifier).reading")
                 .accessibilityHidden(true)
 
             HStack(spacing: AppLayout.sleepChartAxisGap) {
-                axis.frame(width: AppLayout.sleepChartAxisWidth, height: height, alignment: .trailing)
+                axis.frame(width: axisWidth, height: height, alignment: .trailing)
                     .accessibilityHidden(true)
                 GeometryReader { geometry in
                     plot
@@ -64,7 +73,7 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
                             if let selectedUnix {
                                 Rectangle()
                                     .fill(Color.appFG.opacity(0.72))
-                                    .frame(width: 1)
+                                    .frame(width: StrapDesign.Chart.selectedLineWidth)
                                     .offset(x: min(max(0, geometry.size.width - 1),
                                                    geometry.size.width * domain.fraction(at: selectedUnix)))
                                     .allowsHitTesting(false)
@@ -103,7 +112,7 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
             }
             .font(StrapTypography.metric(11))
             .foregroundStyle(Color.appMuted)
-            .padding(.leading, AppLayout.sleepChartAxisWidth + AppLayout.sleepChartAxisGap)
+            .padding(.leading, axisWidth + AppLayout.sleepChartAxisGap)
             .accessibilityHidden(true)
         }
         .foregroundStyle(Color.appFG)
@@ -172,7 +181,7 @@ struct StageHypnogram: View {
                     guides.move(to: CGPoint(x: 0, y: y))
                     guides.addLine(to: CGPoint(x: size.width, y: y))
                 }
-                context.stroke(guides, with: .color(.appLine), lineWidth: 1)
+                context.stroke(guides, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
 
                 for segment in segments {
                     guard let row = Self.rows.firstIndex(of: segment.stage) else { continue }

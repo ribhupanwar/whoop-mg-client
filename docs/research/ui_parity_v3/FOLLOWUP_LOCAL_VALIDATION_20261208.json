@@ -1,0 +1,46 @@
+{
+  "base": "b691b6aae15f76c8529c53ef4fc2ae1ae2729d79",
+  "continuation_from": "161bda82ca8363c5f3e287c30e45ae2c7b9528c3",
+  "scope": "Follow-up source snapshot in the commit containing this file; native checks must match that commit SHA.",
+  "protocol": {
+    "command": "python3 -m unittest discover -s tests -v",
+    "tests": 856,
+    "skipped": 2,
+    "expected_failures": 7,
+    "exit": 0,
+    "seconds": 43.535,
+    "log_sha256": "1f8573f9565e1e52675bd7f3435f07eb269323f6685faf04581541e716603a83"
+  },
+  "comparator": {
+    "command": "PYTHONPATH=<isolated pinned requirements target> python3 -m unittest discover -s tools/visual_regression -p 'test*.py' -v",
+    "tests": 7,
+    "exit": 0,
+    "seconds": 0.073
+  },
+  "new_native_unit_tests": {
+    "HomeDatedScoresTests": 6,
+    "JournalDatePresentationTests": 3,
+    "PresentationGlyphGeometryTests": 6,
+    "execution": "PENDING Apple CI"
+  },
+  "native_visual": {
+    "required_captures_per_device": 43,
+    "test_methods": 15,
+    "devices": [
+      "iPhone 17 Pro",
+      "iPhone Air"
+    ],
+    "execution": "PENDING Apple CI",
+    "approved_baseline": false
+  },
+  "strict_scope_equality": {
+    "checked_files": 178,
+    "unchanged": 176,
+    "changed": 2,
+    "exit": 1,
+    "details": "FOLLOWUP_SCOPE_PRESERVATION_20261208.json"
+  },
+  "apple_sdk_build": "NOT VERIFIED locally: Xcode and Swift compiler unavailable on this execution host.",
+  "production_algorithm_guard": "Unmodified. New commit native CI still required; no previous-head pass is attributed to this follow-up.",
+  "acceptance": "BLOCKED pending exact-head CI, human-reviewed baselines, equivalent WHOOP 5.81.0 references, hardware and Watch UI acceptance."
+}

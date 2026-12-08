@@ -4,7 +4,12 @@ import UIKit
 
 struct GPSRunView: View {
     @ObservedObject private var recorder = WorkoutRecorder.shared
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .caption) private var historyDateSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .subheadline) private var historyDurationSize: CGFloat = 13
     @AppStorage("strap.workout.keepScreenOn") private var keepScreenOn = false
     @State private var previousIdleTimer: Bool?
     @State private var workoutScreenVisible = false
@@ -14,6 +19,7 @@ struct GPSRunView: View {
     @State private var exportURL: URL?
     @State private var exportError: String?
     @State private var exporting = false
+    @State private var showHistory = false
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     @State private var showPicker = false
@@ -89,16 +95,30 @@ struct GPSRunView: View {
         }
     }
 
+    private var showsPrestart: Bool {
+        recorder.phase == .idle || recorder.phase == .saved || recorder.phase == .discarded
+    }
+
     var body: some View {
         Group {
-            if recorder.phase == .idle || recorder.phase == .saved || recorder.phase == .discarded {
+            if showsPrestart {
                 prestartView
             } else {
                 liveWorkoutView
             }
         }
-        .navigationTitle((recorder.phase == .idle || recorder.phase == .saved || recorder.phase == .discarded) ? "Start Activity" : (recorder.currentSession?.activityLabel ?? selectedActivity.label))
+        .navigationTitle(showsPrestart ? "Start Activity" : (recorder.currentSession?.activityLabel ?? selectedActivity.label))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !showsPrestart {
+                ToolbarItem(placement: .primaryAction) {
+                    savedActivitiesButton
+                }
+            }
+        }
+        .sheet(isPresented: $showHistory) {
+            savedActivities
+        }
         .onAppear { workoutScreenVisible = true; updateIdleTimer() }
         .onDisappear { workoutScreenVisible = false; restoreIdleTimer() }
         .onChange(of: scenePhase) { _, _ in updateIdleTimer() }
@@ -109,6 +129,21 @@ struct GPSRunView: View {
             recorder.tick()
             updateHRHistory()
         }
+    }
+
+    private var savedActivitiesButton: some View {
+        Button {
+            showHistory = true
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 21, weight: .medium))
+                .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Saved activities")
+        .accessibilityHint("View recorded activities")
+        .accessibilityIdentifier("running.history")
     }
 
     private func updateIdleTimer() {
@@ -126,11 +161,76 @@ struct GPSRunView: View {
         self.previousIdleTimer = nil
     }
 
+    private var savedActivities: some View {
+        NavigationStack {
+            List {
+                Section("Recorded activities") {
+                    let saved = recorder.savedWorkouts.filter { $0.phase == .saved }
+                    if saved.isEmpty {
+                        Text("Activities you record and save in STRAP appear here.")
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    ForEach(saved) { session in
+                        NavigationLink {
+                            ActivityDetailView(workout: session)
+                        } label: {
+                            savedActivityRow(title: session.activityLabel, startedAt: session.startedAt,
+                                             seconds: session.metrics.elapsedSeconds)
+                        }
+                        .accessibilityIdentifier("running.savedWorkout." + session.id.uuidString)
+                    }
+                }
+                if !store.liveActivities.isEmpty {
+                    Section("Live heart-rate sessions") {
+                        ForEach(store.liveActivities.sorted { $0.startedUnix > $1.startedUnix }) { record in
+                            NavigationLink {
+                                ActivityDetailView(live: record, activeCalories: store.activeKcal(for: record))
+                            } label: {
+                                savedActivityRow(title: "Live heart-rate session",
+                                                 startedAt: Date(timeIntervalSince1970: Double(record.startedUnix)),
+                                                 seconds: record.seconds)
+                            }
+                            .accessibilityIdentifier("running.savedLive." + record.id.uuidString)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.appBG)
+            .navigationTitle("SAVED ACTIVITIES")
+            .navigationBarTitleDisplayMode(.inline)
+            .accessibilityIdentifier("running.savedActivities")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { showHistory = false }
+                }
+            }
+        }
+    }
+
+    private func savedActivityRow(title: String, startedAt: Date, seconds: Int) -> some View {
+        VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
+            Text(title).font(StrapTypography.body(historyTitleSize, weight: .semibold)).foregroundStyle(Color.appFG)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(startedAt.formatted(date: .abbreviated, time: .shortened))
+                .font(StrapTypography.body(historyDateSize)).foregroundStyle(Color.appMuted)
+            if seconds >= 0 {
+                Text(Duration.seconds(seconds).formatted(.time(pattern: .hourMinuteSecond)))
+                    .font(StrapTypography.body(historyDurationSize, weight: .medium))
+                    .foregroundStyle(Color.appStrain)
+            }
+        }
+        .frame(minHeight: StrapDesign.Layout.minimumTarget)
+        .padding(.vertical, StrapDesign.Layout.compactSpacing)
+    }
+
     private var prestartView: some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 650
             let circleSize = min(geometry.size.width * 0.45, compact ? 240.0 : 320.0)
             let accent = Color(red: 0.035, green: 0.60, blue: 0.93)
+            let connection = store.band.connectionPresentation
+            let battery = store.band.batteryPresentation(at: workoutClock)
             ZStack(alignment: .top) {
                 Map(position: $mapPosition) { UserAnnotation() }
                     .mapStyle(.standard(elevation: .flat, emphasis: .automatic))
@@ -139,14 +239,25 @@ struct GPSRunView: View {
 
                 VStack(spacing: 0) {
                     HStack(spacing: 18) {
-                        Button { showPicker = false } label: {
+                        Button {
+                            if showPicker {
+                                withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                                    showPicker = false
+                                }
+                            } else {
+                                dismiss()
+                            }
+                        } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 25, weight: .medium))
                                 .frame(width: 44, height: 44)
                         }
+                        .accessibilityLabel(showPicker ? "Close activity picker" : "Close activity")
                         .accessibilityIdentifier("running.closePicker")
                         Button {
-                            withAnimation(.easeInOut(duration: 0.2)) { showPicker.toggle() }
+                            withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                                showPicker.toggle()
+                            }
                         } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: selectedActivity.icon)
@@ -160,6 +271,9 @@ struct GPSRunView: View {
                             }
                         }
                         .accessibilityIdentifier("running.activityPicker")
+                        // Prestart hides the navigation bar; history must live
+                        // in this visible header rather than its hidden toolbar.
+                        savedActivitiesButton
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 20)
@@ -201,15 +315,27 @@ struct GPSRunView: View {
                                                 .minimumScaleFactor(0.7)
                                                 .lineLimit(1)
                                         } else {
-                                            Text(store.band.isConnected ? "READY" : "HR WAITING")
-                                                .font(.system(size: compact ? 26 : 30, weight: .bold))
-                                            Text("HR WAITING")
-                                                .font(.system(size: 15, weight: .medium))
+                                            Text(connection.title.uppercased())
+                                                .font(StrapTypography.body(compact ? 19 : 22, weight: .bold))
+                                                .multilineTextAlignment(.center)
+                                                .lineLimit(3)
+                                                .minimumScaleFactor(0.8)
+                                                .frame(maxWidth: circleSize * 0.8)
+                                            if connection.isReady {
+                                                Text("Waiting for live HR")
+                                                    .font(StrapTypography.body(13, weight: .medium))
+                                                    .multilineTextAlignment(.center)
+                                            }
                                         }
-                                        if let battery = store.band.batteryPercent {
-                                            Label("\(Int(battery))%", systemImage: "battery.100percent")
-                                                .font(.system(size: 17, weight: .medium))
+                                        if battery.percent != nil {
+                                            HStack(spacing: 4) {
+                                                BandBatteryGlyph(battery: battery)
+                                                Text(battery.compactText)
+                                            }
+                                                .font(StrapTypography.body(15, weight: .medium))
                                                 .foregroundStyle(.black.opacity(0.67))
+                                                .accessibilityElement(children: .ignore)
+                                                .accessibilityLabel(battery.accessibilityText)
                                         }
                                     }
                                     .foregroundStyle(.white)
@@ -286,6 +412,7 @@ struct GPSRunView: View {
                 ZStack {
                     Map(position: $mapPosition) { UserAnnotation() }
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     Color.black.opacity(0.88)
                     VStack(spacing: 0) {
                     HStack(spacing: 10) {
@@ -381,7 +508,9 @@ struct GPSRunView: View {
                 .frame(maxHeight: .infinity)
                 .background(Color.black)
                 .foregroundStyle(.white)
-                .accessibilityIdentifier("running.activityPicker.overlay")
+                // Identify the overlay as a container, preserving the Search,
+                // category and activity controls' own accessibility identities.
+                .accessibilityElement(children: .contain)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -391,7 +520,9 @@ struct GPSRunView: View {
         Button {
             selectedActivity = activity
             if !canRecordGPS { trackRoute = false }
-            withAnimation(.easeInOut(duration: 0.2)) { showPicker = false }
+            withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                showPicker = false
+            }
         } label: {
             HStack(spacing: 18) {
                 Image(systemName: activity.icon)
@@ -487,9 +618,9 @@ struct GPSRunView: View {
                     calories: recorder.liveCalories,
                     activityStrain: recorder.liveActivityStrain,
                     activityKind: selectedActivity,
-                    isConnected: store.band.isConnected,
+                    connection: store.band.connectionPresentation,
                     isPaused: recorder.phase == .paused,
-                    bandBattery: store.band.batteryPercent,
+                    bandBattery: store.band.batteryPresentation(at: workoutClock),
                     bandCadence: bandCadence,
                     profileMaxHR: store.maxHeartRate,
                     profileRestingHR: store.measuredRestingHR
@@ -650,6 +781,8 @@ struct TimerHeader: View {
 
 // PAGE 1: Activity Strain
 struct ActivityStrainPage: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let elapsedSeconds: Int
     let distanceMeters: Double
     let currentHR: Int?
@@ -658,9 +791,9 @@ struct ActivityStrainPage: View {
     let calories: Int?
     let activityStrain: Double?
     let activityKind: ActivityKind
-    let isConnected: Bool
+    let connection: BandConnectionPresentation
     let isPaused: Bool
-    let bandBattery: Int?
+    let bandBattery: BandBatteryPresentation
     var bandCadence: Int? = nil
     var profileMaxHR: Double? = nil
     var profileRestingHR: Double? = nil
@@ -695,7 +828,8 @@ struct ActivityStrainPage: View {
                             )
                             .frame(width: 240, height: 240)
                             .rotationEffect(.degrees(-90))
-                            .animation(.easeOut(duration: 1.0), value: strain)
+                            .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.indicator,
+                                       value: strain)
                     }
                     VStack(spacing: 8) {
                         Image(systemName: activityKind.icon)
@@ -774,32 +908,35 @@ struct ActivityStrainPage: View {
                 .padding(.horizontal, 20)
 
                 // Band status
-                HStack(spacing: 16) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(isConnected ? Color.green : Color.red)
-                            .frame(width: 8, height: 8)
-                        Text(isConnected ? "WHOOP CONNECTED" : "BAND DISCONNECTED")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    if let battery = bandBattery {
-                        HStack(spacing: 4) {
-                            Image(systemName: "battery.100")
-                            Text("\(battery)%")
+                VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
+                    BandConnectionIndicator(connection: connection)
+                        .accessibilityIdentifier("running.connectionStatus")
+                    if bandBattery.percent != nil || isPaused {
+                        HStack(spacing: StrapDesign.Layout.itemSpacing) {
+                            if bandBattery.percent != nil {
+                                HStack(spacing: 4) {
+                                    BandBatteryGlyph(battery: bandBattery)
+                                    Text(bandBattery.compactText)
+                                }
+                                .font(StrapTypography.body(12, weight: .medium))
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(bandBattery.accessibilityText)
+                                .accessibilityIdentifier("running.bandBattery")
+                            }
+                            Spacer(minLength: 0)
+                            if isPaused {
+                                Text("PAUSED")
+                                    .font(StrapTypography.body(11, weight: .bold))
+                                    .foregroundStyle(Color.appWarn)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.appWarn.opacity(0.15), in: Capsule())
+                            }
                         }
-                        .font(.system(size: 11, weight: .medium))
-                    }
-                    Spacer()
-                    if isPaused {
-                        Text("PAUSED")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.orange.opacity(0.15), in: Capsule())
                     }
                 }
-                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(Color.appMuted)
                 .padding(.horizontal, 20)
 
                 Spacer(minLength: 100)

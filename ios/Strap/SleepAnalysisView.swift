@@ -7,6 +7,7 @@ struct SleepAnalysisView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showMetricInfo = false
+    @State private var scoreContentWidth: CGFloat = 388
     @State private var showNeedInfo = false
     @State private var coachExpanded = false
     @State private var historyRange: SleepHistoryRange = .week
@@ -74,9 +75,10 @@ struct SleepAnalysisView: View {
         let debt = SleepCoach.sleepDebt(nights: SleepCoach.recentNights(recorded, ending: Date()))
         Screen {
             performancePanel
-            lastNightPanel
             componentsPanel
+            lastNightPanel
             Panel { needPanel(typical: typicalHoursVsNeededPct(recorded)) }
+            sleepTimelinePanel
             consistencyPanel
             efficiencyPanel
             stressDetailPanel
@@ -174,7 +176,7 @@ struct SleepAnalysisView: View {
         } message: {
             Text("Finish processing the current sleep session. Later band history can refine its automatic wake time.")
         }
-        .navigationTitle("Sleep")
+        .navigationTitle("TODAY")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showMetricInfo = true } label: {
@@ -253,18 +255,13 @@ struct SleepAnalysisView: View {
     }
 
     private var performancePanel: some View {
-        Panel {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: AppLayout.cardInset) {
-                    sleepSummaryText
-                    Spacer(minLength: 0)
-                    sleepSummaryRing
-                }
-                VStack(alignment: .leading, spacing: AppLayout.cardInset) {
-                    sleepSummaryText
-                    sleepSummaryRing
-                }
-            }
+        VStack(spacing: 12) {
+            sleepSummaryRing
+            Text(performanceCaption)
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             if !demo, canEndSleepNow {
                 Button(action: requestEndSleepNow) {
                     Label("End Sleep Now", systemImage: "stop.circle")
@@ -276,37 +273,53 @@ struct SleepAnalysisView: View {
                 .padding(.top, 12)
             }
         }
-    }
-
-    private var sleepSummaryText: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Time asleep").font(StrapTypography.body(14, weight: .semibold))
-            Label(demo ? SampleData.sleepHours : lastNightDurationText, systemImage: "moon.fill")
-                .font(StrapTypography.metric(30, weight: .bold))
-                .labelStyle(.titleAndIcon)
-                .accessibilityIdentifier("sleep.duration")
-            Text(performanceCaption)
-                .font(StrapTypography.body(12))
-                .foregroundStyle(Color.appMuted)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 16)
+        .padding(.bottom, AppLayout.cardSpacing)
         .foregroundStyle(Color.appFG)
     }
 
     private var sleepSummaryRing: some View {
         let estimated = analysis == nil && estimatedPerformancePct != nil
-        return VStack(spacing: 4) {
-            RingView(progress: performancePct.map { $0 / 100 }, color: .appSleep,
-                     lineWidth: AppLayout.sleepSummaryRingStroke, size: AppLayout.sleepSummaryRingDiameter,
-                     centerText: performanceScoreText, centerFont: 29)
-            Text(estimated ? "Estimated score" : "Sleep performance")
-                .font(StrapTypography.body(11, weight: .semibold))
-                .foregroundStyle(Color.appMuted)
+        let factor = StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth)
+        let diameter = StrapDesign.Ring.scoreDetailDiameter(contentWidth: scoreContentWidth)
+        let stroke = StrapDesign.Ring.referenceDetailStroke * factor
+        return ZStack {
+            Circle().strokeBorder(Color.appRingTrack, lineWidth: stroke)
+            if let performancePct, performancePct.isFinite {
+                Circle()
+                    .trim(from: 0, to: CGFloat(min(1, max(0, performancePct / 100))))
+                    .stroke(Color.appSleep, style: StrokeStyle(lineWidth: stroke, lineCap: .round))
+                    .padding(stroke / 2)
+                    .rotationEffect(.degrees(-90))
+            }
+            VStack(spacing: 4) {
+                Text("STRAP")
+                    .font(StrapTypography.body(12, weight: .light))
+                    .tracking(3)
+                    .foregroundStyle(Color.appMuted)
+                ScoreValueText(value: performanceScoreText, size: StrapDesign.Ring.referenceDetailValueSize * factor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text(estimated ? "ESTIMATED\nSLEEP PERFORMANCE" : "SLEEP\nPERFORMANCE")
+                    .font(StrapTypography.body(10, weight: .bold))
+                    .tracking(0.8)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(18)
         }
+        .frame(width: diameter, height: diameter)
+        .foregroundStyle(Color.appFG)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Sleep performance")
         .accessibilityValue(estimated ? "Estimated \(performanceScoreText)" : performanceScoreText)
         .accessibilityIdentifier("sleep.summary")
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 0 { scoreContentWidth = width }
+        }
     }
 
     private var performanceCaption: String {
@@ -458,9 +471,9 @@ struct SleepAnalysisView: View {
     }
 
     private var lastNightPanel: some View {
-        Panel {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Last night")
+                Text("Last Night's Sleep")
                     .font(StrapTypography.body(20, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -475,37 +488,73 @@ struct SleepAnalysisView: View {
                     .accessibilityIdentifier("sleep.edit")
                 }
             }
-            if let domain = nightDomain {
+            Text("Your latest recorded night")
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+                .padding(.top, 4)
+                .padding(.bottom, 16)
+            Panel {
+                HStack {
+                    Text("HOURS OF SLEEP")
+                        .font(StrapTypography.body(11.5, weight: .bold))
+                        .tracking(0.6)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button { showMetricInfo = true } label: {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(Color.appMuted)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("About hours of sleep")
+                }
+                Text(demo ? SampleData.sleepHours : lastNightDurationText)
+                    .font(StrapTypography.metric(34, weight: .bold))
+                    .accessibilityIdentifier("sleep.duration")
+                    .padding(.bottom, 12)
+                if let domain = nightDomain {
+                    SleepHeartRateChart(domain: domain,
+                                        heartRate: demo ? Self.sampleHeartRate : session?.heartRate ?? [],
+                                        compact: true)
+                    Divider().overlay(Color.appLine).padding(.vertical, 20)
+                    stagingPanel
+                } else {
+                    EmptyState(title: "No overnight record", detail: "Bedtime, wake time and recorded sensor data appear after sleep is detected.")
+                }
+                if !demo, sleepPending || session?.isComplete == false {
+                    Button {
+                        if store.band.isConnected { store.band.readHistory() }
+                        else { store.connectBand() }
+                    } label: {
+                        Label(store.band.status == .draining ? "Syncing sleep history…" : "Sync sleep history",
+                              systemImage: "arrow.clockwise")
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(store.band.status == .draining || store.band.status == .authenticating)
+                    .padding(.top, 8)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sleep.hoursOfSleep")
+        }
+        .foregroundStyle(Color.appFG)
+    }
+
+    @ViewBuilder
+    private var sleepTimelinePanel: some View {
+        if let domain = nightDomain {
+            Panel {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) { nightTimes(domain) }
                     VStack(alignment: .leading, spacing: 8) { nightTimes(domain) }
                 }
-                .padding(.vertical, 12)
-                Divider().overlay(Color.appLine).padding(.bottom, 16)
+                .padding(.bottom, 16)
                 if !stageSegments.isEmpty {
                     StageHypnogram(domain: domain, segments: stageSegments)
-                        .padding(.bottom, 20)
+                } else {
+                    EmptyState(title: "Sleep timeline unavailable", detail: "Estimated stages appear when this sleep window has usable sensor coverage.")
                 }
-                stagingPanel
-                Divider().overlay(Color.appLine).padding(.vertical, 16)
-                SleepHeartRateChart(domain: domain, heartRate: demo ? Self.sampleHeartRate : session?.heartRate ?? [])
-            } else {
-                EmptyState(title: "No overnight record", detail: "Bedtime, wake time and recorded sensor data appear after sleep is detected.")
-            }
-            if !demo, sleepPending || session?.isComplete == false {
-                Button {
-                    if store.band.isConnected { store.band.readHistory() }
-                    else { store.connectBand() }
-                } label: {
-                    Label(store.band.status == .draining ? "Syncing sleep history…" : "Sync sleep history",
-                          systemImage: "arrow.clockwise")
-                        .frame(minHeight: 44)
-                }
-                .disabled(store.band.status == .draining || store.band.status == .authenticating)
-                .padding(.top, 8)
             }
         }
-        .foregroundStyle(Color.appFG)
     }
 
     private var nightDomain: SleepTimeDomain? {
@@ -761,16 +810,30 @@ struct SleepAnalysisView: View {
     private func stageValues(_ minutes: [SleepStage: Double]) -> some View {
         let total = max(1.0, session.map { $0.timeInBedHours * 60 } ?? minutes.values.reduce(0, +))
         let displayed = SleepStageDisplay.rounded(stageMinutes: minutes, windowMinutes: total)
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("Stage distribution")
-                .font(StrapTypography.body(14, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Text("Share of time in bed")
-                .font(StrapTypography.body(12))
-                .foregroundStyle(Color.appMuted)
+        return VStack(alignment: .leading, spacing: 22) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("STAGE DISTRIBUTION")
+                    .font(StrapTypography.body(10, weight: .bold))
+                    .tracking(0.7)
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("TIME IN BED")
+                        .font(StrapTypography.body(10, weight: .bold))
+                        .tracking(0.7)
+                        .foregroundStyle(Color.appMuted)
+                    Text(displayed.duration(displayed.window))
+                        .font(StrapTypography.metric(16, weight: .bold))
+                }
+                .accessibilityElement(children: .combine)
+            }
             ForEach([SleepStage.wake, .light, .deep, .rem]) { stage in
-                stageRow(stage == .deep ? "Deep (SWS)" : stage.title, color: stage.color,
-                         minutes: displayed.duration(displayed.stages[stage] ?? 0), fraction: (minutes[stage] ?? 0) / total)
+                stageRow(stage == .deep ? "SWS (DEEP)" : stage.title.uppercased(), color: stage.color,
+                         minutes: displayed.duration(displayed.stages[stage] ?? 0), fraction: (minutes[stage] ?? 0) / total,
+                         icon: stage.icon)
+                    .accessibilityIdentifier("sleep.stage." + stage.rawValue)
             }
             if let session, !session.isComplete, displayed.unclassified > 0 {
                 stageRow("Unclassified", color: .appSleepUnclassified,
@@ -778,33 +841,59 @@ struct SleepAnalysisView: View {
                          unclassified: true)
             }
             Divider().overlay(Color.appLine)
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Restorative sleep").font(StrapTypography.body(14, weight: .semibold))
-                    Text("Classified deep + REM").font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                }
+            HStack(alignment: .center, spacing: 8) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(LinearGradient(colors: [.appSleepDeep, .appSleepREM],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 12, height: 12)
+                    .accessibilityHidden(true)
+                Text("RESTORATIVE SLEEP")
+                    .font(StrapTypography.body(12, weight: .bold))
+                    .tracking(0.5)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Text(displayed.duration(displayed.restorative)).font(StrapTypography.metric(19, weight: .bold))
+                Text(displayed.duration(displayed.restorative))
+                    .font(StrapTypography.metric(19, weight: .bold))
+                    .fixedSize()
             }
             .accessibilityElement(children: .combine)
+            .accessibilityHint("Classified deep and REM sleep combined")
+            .accessibilityIdentifier("sleep.restorative")
         }
     }
 
     private func stageRow(_ title: String, color: Color, minutes: String, fraction: Double,
-                          unclassified: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(title).font(StrapTypography.body(13, weight: .semibold))
+                          icon: String? = nil, unclassified: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .center, spacing: 8) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(color)
+                        .frame(width: AppLayout.sleepStageBadgeDiameter, height: AppLayout.sleepStageBadgeDiameter)
+                        .background(color.opacity(0.10), in: Circle())
+                        .overlay(Circle().strokeBorder(color, lineWidth: 1.5))
+                        .accessibilityHidden(true)
+                }
+                Text(title.uppercased())
+                    .font(StrapTypography.body(12, weight: .bold))
+                    .tracking(0.5)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(fraction.formatted(.percent.precision(.fractionLength(0))))
-                    .font(StrapTypography.metric(12))
-                    .foregroundStyle(Color.appMuted)
+                    .font(StrapTypography.metric(11, weight: .medium))
+                    .foregroundStyle(color)
+                    .fixedSize()
                 Spacer(minLength: 4)
-                Text(minutes).font(StrapTypography.metric(17, weight: .semibold))
+                Text(minutes)
+                    .font(StrapTypography.metric(19, weight: .bold))
+                    .fixedSize()
             }
-            SleepStageDistributionBar(fraction: fraction, color: color, hatched: unclassified)
-                .frame(height: AppLayout.sleepStageTrackHeight)
+            SleepStageDistributionBar(fraction: fraction, color: color, hatched: unclassified,
+                                      stripedTrack: !unclassified)
+                .frame(height: AppLayout.sleepDistributionTrackHeight)
         }
         .accessibilityElement(children: .combine)
+        .accessibilityHint("Percentage of recorded time in bed")
     }
 
     // MARK: Hours vs. needed
@@ -1387,18 +1476,24 @@ private struct SleepStageDistributionBar: View {
     let fraction: Double
     let color: Color
     var hatched = false
+    var stripedTrack = false
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.appRaised)
+                if stripedTrack {
+                    SleepHatchedTrack()
+                } else {
+                    RoundedRectangle(cornerRadius: 4).fill(Color.appRaised)
+                }
                 let width = geometry.size.width * min(1, max(0, fraction))
                 if hatched {
-                    SleepHatchedTrack().frame(width: width).clipShape(Capsule())
+                    SleepHatchedTrack().frame(width: width)
                 } else {
-                    Capsule().fill(color).frame(width: width)
+                    RoundedRectangle(cornerRadius: 4).fill(color).frame(width: width)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 4))
         }
         .accessibilityHidden(true)
     }
