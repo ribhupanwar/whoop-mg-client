@@ -46,7 +46,7 @@ def decode_legacy_frame(frame: bytes) -> LegacyRecord | None:
     The V9 HR offset is corroborated, but its RR/optical layout is disputed.
     V12/V24 share a documented biometric map, with disputed optical meanings.
     V25 is an optical burst, NOT a motion vector or a one-Hz HR record.
-    R10/R11 live containers expose raw axes/channels, not calibrated metrics.
+    Full R10 live/archived and R11 live containers expose raw samples, not calibrated metrics.
     """
     inner = parse_frame(frame, GEN4_PROFILE)
     if inner is None or len(inner) < 13 or len(inner) % 4:
@@ -84,7 +84,9 @@ def decode_legacy_frame(frame: bytes) -> LegacyRecord | None:
             samples.append(None if ambiguous else value)
         return LegacyRecord(**common, optical_window_raw=tuple(samples),
                             optical_deltas_raw=deltas)
-    if pkt == 0x2B and rev == 10 and len(inner) == 1920:
+    # The long historical R10 snapshot shares the live map on Gen4;
+    # never reinterpret a short historical version-10 record as motion.
+    if pkt in (0x2B, 0x2F) and rev == 10 and len(inner) == 1920:
         a = tuple(struct.unpack_from("<100h", inner, o) for o in (85, 285, 485))
         g = tuple(struct.unpack_from("<100h", inner, o) for o in (688, 888, 1088))
         return LegacyRecord(**common, heart_rate_raw=inner[17],
