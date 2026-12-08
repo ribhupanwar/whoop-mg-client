@@ -13,9 +13,12 @@ class HomeRingGeometryGuardTests(unittest.TestCase):
         components = (HOME.parent / "Components.swift").read_text(encoding="utf-8")
         self.assertRegex(
             components,
-            r'Text\("%"\)\s*\.font\(StrapTypography\.metric\(size \* AppLayout\.percentSignScale, weight: weight\)\)',
+            r'Text\("%"\)\s*\.font\(StrapTypography\.metric\(size \* AppLayout\.percentSignScale,\s*weight: weight, compactFallback: true\)\)',
             "Percent sign should share the score’s numeric weight and use the central scale.",
         )
+        self.assertIn("StrapTypography.metric(size, weight: weight, compactFallback: true)", components)
+        self.assertIn(r'Text("\(digits)\(sign)")', components)
+
 
     def test_primary_score_ring_stroke_and_center_font(self):
         source = HOME.read_text(encoding="utf-8")
