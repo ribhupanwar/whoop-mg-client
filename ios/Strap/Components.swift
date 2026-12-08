@@ -987,16 +987,16 @@ struct StressGauge: View {
     /// nil == unavailable (no baseline): arc only, no marker.
     let value: Double?
 
-    private let startAngle: Double = 155
-    private let endAngle: Double = 385
+    private let startAngle: Double = 145
+    private let endAngle: Double = 395
     private let strokeWidth: CGFloat = 5.5
 
     var body: some View {
         GeometryReader { proxy in
-            let side = min(proxy.size.width, proxy.size.height * 1.15)
+            let side = min(proxy.size.width, proxy.size.height * 1.25)
             let radius = side * 0.44
             let cx = proxy.size.width / 2
-            let cy = proxy.size.height * 0.58
+            let cy = proxy.size.height * 0.56
             let arcGradient = AngularGradient(
                 stops: [
                     .init(color: Color.appStressLow, location: 0.0),
@@ -1046,7 +1046,7 @@ struct StressGauge: View {
                 }
             }
         }
-        .frame(width: 248, height: 168)
+        .frame(width: 248, height: 174)
     }
 
     private func arc(cx: CGFloat, cy: CGFloat, radius: CGFloat) -> Path {

@@ -230,10 +230,10 @@ struct StressView: View {
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Stress dial")
                         .accessibilityIdentifier("stress.gauge")
-                    VStack(spacing: 4) {
+                    VStack(spacing: 3) {
                         Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
                              display.index.map { String(format: "%.1f", $0) } ?? "—")
-                            .font(StrapTypography.metric(42, weight: .bold))
+                            .font(StrapTypography.metric(38, weight: .bold))
                             .foregroundStyle(Color.appFG)
                         Text(demo ? "HIGH · SAMPLE" : display.band)
                             .font(StrapTypography.body(11, weight: .bold))
@@ -245,7 +245,7 @@ struct StressView: View {
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("stress.readout")
-                    .padding(.bottom, 22)
+                    .padding(.bottom, 38)
                 }
                 HStack {
                     Text("0.0")
@@ -254,7 +254,7 @@ struct StressView: View {
                 }
                 .font(StrapTypography.metric(11, weight: .medium))
                 .foregroundStyle(Color.appMuted)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 28)
             }
             .frame(width: 248)
             .frame(maxWidth: .infinity)
