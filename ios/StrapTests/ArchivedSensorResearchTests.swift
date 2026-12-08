@@ -244,3 +244,69 @@ extension ArchivedSensorResearchTests {
         XCTAssertNil(partial.opticalAlignment)
     }
 }
+
+extension ArchivedSensorResearchTests {
+    func testMotionAlignmentUsesAccelDuringGyroWarmupAndRequiresExactCanonicalIdentity() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+
+        func block(_ second: UInt8, index: UInt8 = 1, subsec: UInt8 = 0,
+                   gyro: Bool = false, clipped: Bool = false) -> [UInt8] {
+            var b = frame(21, second: second, index: index)
+            b[11] = subsec
+            b[16] = 100
+            b[622] = gyro ? 100 : 0
+            // z-axis, stationary 1 g; adjacent 0.25 g step in the middle.
+            for i in 0..<100 {
+                b[421 + 2*i] = i < 50 ? 16 : 20
+            }
+            if clipped { b[420] = 0; b[421] = 128 }
+            return b
+        }
+
+        func sample(_ second: UInt32, index: UInt32 = 1, subsec: Int = 0,
+                    hr: Int = 65, motion: Double? = 0.25) -> V18Sample {
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: index, unix: second, subsecQ15: subsec),
+                heartRate: hr, dynamicAccelG: motion)
+        }
+        _ = try db.commit([
+            sample(100), sample(101), sample(102, index: 2), sample(103, hr: 0),
+            sample(104), sample(105), sample(129, subsec: 1), sample(130, motion: nil)
+        ])
+        var conflict = block(105)
+        conflict[420] = 1
+        _ = try db.commitRevisionEvidence(source: "capture:a", frames: [
+            block(100), block(100), block(101, gyro: true), block(102),
+            block(103), block(104, clipped: true), block(105), conflict,
+            block(106), block(129, subsec: 1), block(130), block(159, subsec: 1)
+        ])
+        _ = try db.commitRevisionEvidence(source: "capture:b", frames: [block(100)])
+        let result = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100, endUnix: 160)
+        let a = try XCTUnwrap(result.motionAlignment?.first { $0.source == "capture:a" })
+        XCTAssertEqual(a.fullAccelerationSeconds, 7)
+        XCTAssertEqual(a.missingCanonicalSeconds, 1)
+        XCTAssertEqual(a.mismatchedHeaderSeconds, 1)
+        XCTAssertEqual(a.unusableCanonicalSeconds, 1)
+        XCTAssertEqual(a.pairedSeconds, 4)
+        XCTAssertEqual(a.v18AbsoluteDifferenceG.count, 3)
+        XCTAssertEqual(a.v18AbsoluteDifferenceG.mean ?? -1, 0, accuracy: 0.0001)
+        XCTAssertEqual(a.epochs.count, 2)
+        XCTAssertEqual(a.epochs[0].startUnix, 100)
+        XCTAssertEqual(a.epochs[0].pairedSeconds, 2)
+        XCTAssertEqual(a.epochs[0].angularSpeedDPS.count, 1)
+        XCTAssertEqual(a.epochs[0].adjacentMagnitudeDeltaG.mean ?? -1, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(a.epochs[1].startUnix, 130)
+        XCTAssertEqual(a.epochs[1].pairedSeconds, 1)
+        XCTAssertEqual(a.epochs[1].v18AbsoluteDifferenceG.count, 0)
+        XCTAssertEqual(a.epochs[1].angularSpeedDPS.count, 0)
+        XCTAssertEqual(result.motionAlignment?.first { $0.source == "capture:b" }?.pairedSeconds, 1)
+        XCTAssertEqual(result, try JSONDecoder().decode(ArchivedSensorResearch.WindowReport.self,
+            from: JSONEncoder().encode(result)))
+        let partial = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100,
+            endUnix: 160, recordLimit: 2)
+        XCTAssertNil(partial.motionAlignment)
+    }
+}
