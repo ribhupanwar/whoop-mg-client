@@ -100,3 +100,70 @@ final class ArchivedSensorResearchTests: XCTestCase {
         XCTAssertEqual(cancelled.scannedRecords, 0)
     }
 }
+
+extension ArchivedSensorResearchTests {
+    func testSelectedWindowIncludesEveryRetainedRevisionExceptV18() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("test.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let revisions: [UInt8] = [9, 10, 11, 12, 16, 17, 19, 20, 21, 22, 24, 25, 26]
+        let frames = revisions.map { frame($0, second: 100) } + [
+            frame(18, second: 100), frame(20, second: 99), frame(26, second: 102)
+        ]
+        XCTAssertEqual(try db.commitRevisionEvidence(source: "capture:a", frames: frames), frames.count)
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+        let result = try ArchivedSensorResearch.runWindow(database: reader, startUnix: 100, endUnix: 102)
+        XCTAssertTrue(result.archive.complete)
+        XCTAssertEqual(result.startUnix, 100)
+        XCTAssertEqual(result.endUnix, 102)
+        XCTAssertEqual(result.archive.scannedRecords, revisions.count)
+        XCTAssertEqual(Set(result.archive.captures.map(\.revision)), Set(revisions.map(Int.init)))
+        XCTAssertTrue(result.archive.captures.allSatisfy { $0.firstUnix == 100 && $0.lastUnix == 100 })
+        XCTAssertNil(result.motion, "Partial-axis V21 must not claim complete paired motion")
+        XCTAssertNil(try db.metadata("last_history_chunk"))
+        XCTAssertEqual(result, try JSONDecoder().decode(ArchivedSensorResearch.WindowReport.self,
+            from: JSONEncoder().encode(result)))
+    }
+
+    func testSelectedMotionRejectsConflictsAndCrossWindowBlocksWithoutPoolingSources() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+        func full(_ second: UInt8) -> [UInt8] {
+            var bytes = frame(21, second: second)
+            bytes[16] = 100
+            bytes[622] = 100
+            bytes[421] = 16
+            return bytes
+        }
+        let competing = Array(full(101).prefix(13))
+        var straddling = full(102)
+        straddling[11] = 1
+        _ = try db.commitRevisionEvidence(source: "capture:a", frames: [
+            full(100), full(101), competing, straddling
+        ])
+        _ = try db.commitRevisionEvidence(source: "capture:b", frames: [
+            full(100), full(101), full(101)
+        ])
+        let result = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100, endUnix: 103)
+        let motion = try XCTUnwrap(result.motion)
+        XCTAssertEqual(motion.source, "capture:b")
+        XCTAssertEqual(motion.observedSeconds, 2, "No duplicate or cross-capture coverage inflation")
+        XCTAssertEqual(motion.startUnix, 100)
+        XCTAssertEqual(motion.endUnix, 103)
+        let a = try XCTUnwrap(result.archive.captures.first { $0.source == "capture:a" && $0.revision == 21 })
+        XCTAssertEqual(a.conflictingSeconds, 1)
+        let incomplete = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100,
+            endUnix: 103, recordLimit: 1)
+        XCTAssertFalse(incomplete.archive.complete)
+        XCTAssertNil(incomplete.motion)
+        let cancelled = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100,
+            endUnix: 103, shouldContinue: { false })
+        XCTAssertFalse(cancelled.archive.complete)
+        XCTAssertNil(cancelled.motion)
+        XCTAssertThrowsError(try ArchivedSensorResearch.runWindow(database: db, startUnix: 103, endUnix: 100))
+    }
+}
