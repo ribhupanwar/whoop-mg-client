@@ -73,7 +73,7 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
                             if let selectedUnix {
                                 Rectangle()
                                     .fill(Color.appFG.opacity(0.72))
-                                    .frame(width: 1)
+                                    .frame(width: StrapDesign.Chart.selectedLineWidth)
                                     .offset(x: min(max(0, geometry.size.width - 1),
                                                    geometry.size.width * domain.fraction(at: selectedUnix)))
                                     .allowsHitTesting(false)
@@ -181,7 +181,7 @@ struct StageHypnogram: View {
                     guides.move(to: CGPoint(x: 0, y: y))
                     guides.addLine(to: CGPoint(x: size.width, y: y))
                 }
-                context.stroke(guides, with: .color(.appLine), lineWidth: 1)
+                context.stroke(guides, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
 
                 for segment in segments {
                     guard let row = Self.rows.firstIndex(of: segment.stage) else { continue }

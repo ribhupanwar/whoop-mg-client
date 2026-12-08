@@ -4,6 +4,7 @@ import UIKit
 
 struct GPSRunView: View {
     @ObservedObject private var recorder = WorkoutRecorder.shared
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
@@ -94,24 +95,25 @@ struct GPSRunView: View {
         }
     }
 
+    private var showsPrestart: Bool {
+        recorder.phase == .idle || recorder.phase == .saved || recorder.phase == .discarded
+    }
+
     var body: some View {
         Group {
-            if recorder.phase == .idle || recorder.phase == .saved || recorder.phase == .discarded {
+            if showsPrestart {
                 prestartView
             } else {
                 liveWorkoutView
             }
         }
-        .navigationTitle((recorder.phase == .idle || recorder.phase == .saved || recorder.phase == .discarded) ? "Start Activity" : (recorder.currentSession?.activityLabel ?? selectedActivity.label))
+        .navigationTitle(showsPrestart ? "Start Activity" : (recorder.currentSession?.activityLabel ?? selectedActivity.label))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showHistory = true
-                } label: {
-                    Label("Saved activities", systemImage: "clock.arrow.circlepath")
+            if !showsPrestart {
+                ToolbarItem(placement: .primaryAction) {
+                    savedActivitiesButton
                 }
-                .accessibilityIdentifier("running.history")
             }
         }
         .sheet(isPresented: $showHistory) {
@@ -127,6 +129,21 @@ struct GPSRunView: View {
             recorder.tick()
             updateHRHistory()
         }
+    }
+
+    private var savedActivitiesButton: some View {
+        Button {
+            showHistory = true
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 21, weight: .medium))
+                .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Saved activities")
+        .accessibilityHint("View recorded activities")
+        .accessibilityIdentifier("running.history")
     }
 
     private func updateIdleTimer() {
@@ -222,11 +239,20 @@ struct GPSRunView: View {
 
                 VStack(spacing: 0) {
                     HStack(spacing: 18) {
-                        Button { showPicker = false } label: {
+                        Button {
+                            if showPicker {
+                                withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                                    showPicker = false
+                                }
+                            } else {
+                                dismiss()
+                            }
+                        } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 25, weight: .medium))
                                 .frame(width: 44, height: 44)
                         }
+                        .accessibilityLabel(showPicker ? "Close activity picker" : "Close activity")
                         .accessibilityIdentifier("running.closePicker")
                         Button {
                             withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
@@ -245,6 +271,9 @@ struct GPSRunView: View {
                             }
                         }
                         .accessibilityIdentifier("running.activityPicker")
+                        // Prestart hides the navigation bar; history must live
+                        // in this visible header rather than its hidden toolbar.
+                        savedActivitiesButton
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 20)

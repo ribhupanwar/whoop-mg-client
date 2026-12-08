@@ -53,8 +53,13 @@ enum Route: Hashable {
     case healthspan
     case iconGallery
     case metricHistory(DetailMetric)
+    case recoveryDay(Int)
+    case strainDay(Int)
+    case metricHistoryDay(DetailMetric, Int)
     #if DEBUG
     case activityFixture
+    case deviceGlyphFixture
+    case sleepStateFixture
     #endif
 }
 
@@ -102,7 +107,8 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack(path: $homePath) {
-                HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true })
+                HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true },
+                         openMore: { tab = .more })
                     .strapDestinations()
             }
             .font(StrapTypography.body(15))
@@ -203,6 +209,12 @@ struct RootView: View {
             else if args.contains("--preview-activity") { homePath = [.gpsRun] }
             else if args.contains("--preview-activity-detail"), store.isPreview, StrapMotion.capturingFixture {
                 homePath = [.activityFixture]
+            }
+            else if args.contains("--preview-device-glyphs"), store.isPreview, StrapMotion.capturingFixture {
+                homePath = [.deviceGlyphFixture]
+            }
+            else if args.contains("--preview-sleep-states"), store.isPreview, StrapMotion.capturingFixture {
+                homePath = [.sleepStateFixture]
             }
             else if args.contains("--preview-recovery") { homePath = [.recovery] }
             else if args.contains("--preview-strain") { homePath = [.strain] }
@@ -341,9 +353,19 @@ extension View {
             case .iconGallery: IconGalleryView()
             case .metricHistory(let metric):
                 MetricHistoryView(metric: metric)
+            case .recoveryDay(let offset):
+                MetricDetailView(recoveryMode: true, initialDayOffset: offset)
+            case .strainDay(let offset):
+                MetricDetailView(recoveryMode: false, initialDayOffset: offset)
+            case .metricHistoryDay(let metric, let offset):
+                MetricHistoryView(metric: metric, initialDayOffset: offset)
             #if DEBUG
             case .activityFixture:
                 ActivityCaptureDetail()
+            case .deviceGlyphFixture:
+                DeviceGlyphCaptureView()
+            case .sleepStateFixture:
+                SleepStateCaptureView()
             #endif
             }
         }

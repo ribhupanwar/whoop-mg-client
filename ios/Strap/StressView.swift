@@ -475,7 +475,7 @@ struct StressDayChart: View {
                     var line = Path()
                     line.move(to: previousPosition)
                     line.addLine(to: position)
-                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: StrapDesign.Chart.lineWidth, lineCap: .round))
                 }
                 context.fill(Path(ellipseIn: CGRect(x: x - 1.5, y: y - 1.5, width: 3, height: 3)), with: .color(color))
                 previous = reading

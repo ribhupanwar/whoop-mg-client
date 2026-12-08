@@ -62,6 +62,11 @@ struct MetricDetailView: View {
     @State private var showInfo = false
     @State private var expandedInsight = false
 
+    init(recoveryMode: Bool, initialDayOffset: Int = 0) {
+        self.recoveryMode = recoveryMode
+        _dayOffset = State(initialValue: min(0, initialDayOffset))
+    }
+
     private var endDate: Date {
         let now = StrapPreviewClock.now(isPreview: store.isPreview)
         return Calendar.current.date(byAdding: .day, value: dayOffset, to: now) ?? now
@@ -88,7 +93,8 @@ struct MetricDetailView: View {
     }
     private var points: [MetricDay] {
         if store.isPreview {
-            var preview = MetricTimeline.preview(ending: endDate)
+            var preview = MetricPreviewTimeline.make(ending: endDate, count: 37,
+                referenceToday: StrapPreviewClock.now(isPreview: true))
             #if DEBUG
             // Isolated visual states, unavailable to production builds and
             // never written to the store or used for physiological tuning.
@@ -157,7 +163,7 @@ struct MetricDetailView: View {
             Text("Band Recovery and Strain are local estimates. WHOOP imported scores fill missing chart values and are labelled separately. The white strain-ring marker is the previous 30-day recorded average. Recovery requires earlier baseline days. Zone time is recorded HR coverage; calories are active session estimates, not a full-day total. Missing data stays blank. Local estimates are not WHOOP scores; imported WHOOP values are preserved as reported.")
         }
         .navigationDestination(item: $detail) { metric in
-            MetricHistoryView(metric: metric)
+            MetricHistoryView(metric: metric, initialDayOffset: dayOffset)
         }
         .onAppear {
             #if DEBUG

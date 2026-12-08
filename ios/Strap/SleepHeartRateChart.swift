@@ -113,7 +113,7 @@ struct SleepHeartRateChart: View {
                         guides.move(to: CGPoint(x: 0, y: y))
                         guides.addLine(to: CGPoint(x: size.width, y: y))
                     }
-                    context.stroke(guides, with: .color(.appLine), lineWidth: 1)
+                    context.stroke(guides, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
 
                     if compact {
                         var bounds = Path()
@@ -138,7 +138,7 @@ struct SleepHeartRateChart: View {
                             else { path.addLine(to: position) }
                         }
                     }
-                    context.stroke(path, with: .color(.appSleep), lineWidth: 1.5)
+                    context.stroke(path, with: .color(.appSleep), lineWidth: StrapDesign.Chart.lineWidth)
                     context.fill(dots, with: .color(.appSleep))
                 }
             }

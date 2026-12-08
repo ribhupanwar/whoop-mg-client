@@ -400,11 +400,13 @@ struct WatchRunView: View {
     private func pacingAndGhostPage(_ run: WatchRun) -> some View {
         TimelineView(.periodic(from: .now, by: workout.batteryPolicy.uiRefreshSeconds)) { context in
             let elapsed = run.elapsed(at: context.date)
+            let gps = WatchGPSReadiness.evaluate(fix: workout.fix, now: context.date)
+            let livePace = (gps == .locked || gps == .fair) ? (workout.smoothedPace ?? run.currentPace) : nil
             let ghost = WatchRaceGhost.evaluate(distanceMeters: run.distance,
                                                 elapsedSeconds: elapsed,
                                                 targetPaceSecondsPerKm: Double(targetPace))
             let gap = WatchTerrainPacing.gradeAdjustedPace(
-                paceSecondsPerKm: workout.smoothedPace ?? run.currentPace,
+                paceSecondsPerKm: livePace,
                 distanceMeters: workout.recentElevationDistanceMeters,
                 elevationDeltaMeters: workout.recentElevationDeltaMeters
             )

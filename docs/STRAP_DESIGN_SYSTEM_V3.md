@@ -1,6 +1,6 @@
 # STRAP Design System V3
 
-Base: `b691b6aae15f76c8529c53ef4fc2ae1ae2729d79`. Implementation lives in `ios/Shared/StrapDesign.swift`, `ios/Strap/Theme.swift`, `StrapTypography.swift` and shared `Components.swift`. Evidence is separated from implementation; current source is not itself proof of WHOOP pixel parity.
+Original base: `b691b6aae15f76c8529c53ef4fc2ae1ae2729d79`. The 2026-12-08 continuation starts at PR #520 head `161bda82ca8363c5f3e287c30e45ae2c7b9528c3`; its follow-up publication SHA and native CI are **PENDING**. Implementation lives in `ios/Shared/StrapDesign.swift`, `ios/Strap/Theme.swift`, `StrapTypography.swift` and shared `Components.swift`. Evidence is separated from implementation; current source is not itself proof of WHOOP pixel parity.
 
 ## Design decisions and provenance
 
@@ -46,6 +46,14 @@ V3 reuses the existing chart families rather than adding a second competing rend
 
 Canvas samples and fixture traces do not establish clinical or physiological accuracy. The common `LineChart` is used for explicit sample series and for production trends only after the existing continuous-data gate; the existing dashboard guard was checked before considering changes.
 
+The continuation adopts the same grid/line/selection tokens in `SleepReferenceCharts`, `SleepHeartRateChart`, `SleepTimelineChart`, `StressView` and `HomeTrendCharts`. It preserves their date positions, original-data selection, missing intervals, exact stress cadence, stage colors and source values. Healthspan's separate glow and Watch route strokes retain their own roles; neither was flattened into the generic line style.
+
+## Battery and refresh components — continuation
+
+`BandBatteryGlyph` now draws an independent 21 × 10.5 pt nominal battery with a 19 pt body, terminal, continuous fill and optional charging bolt. Missing remains a dash, measured zero remains empty, and stale readings retain muted last-reading semantics. The existing currentness interval and source percentage are unchanged. `BandBatteryReading` updates freshness when the display interval expires without issuing a Bluetooth read; Settings now uses that same presentation. Charging animation is optional and stops for Reduce Motion or capture mode. See the [geometry and provenance record](research/ui_parity_v3/BATTERY_REFRESH_FOLLOWUP.md).
+
+Home refresh now uses a complete independently drawn W with a dark track and bright arc. The whole letter reveals before the circle; progress never trims the letter. Existing 30 pt frame/1.6 pt arc geometry, 0.84 active arc and one-second rotation are retained or explicitly inferred STRAP choices, not measured WHOOP 5.81.0 timing. A schedule requesting up to 60 updates per second is not a measured 60 FPS result. The real refresh/reconnect/history predicates, cancellation and completion handling remain the owners of sync state.
+
 ## Navigation, states and motion
 
 Four tabs remain Home, Health, Humans and More. Coach is a separate STRAP-branded action using a platform symbol and independently drawn ring. All advanced routes stay reachable. Native back navigation and its operating-system appearance are retained; back-swipe behavior is not sacrificed to remove a system control background.
@@ -57,5 +65,9 @@ Native animation durations are engineering choices (0.18 / 0.28 / 0.32 seconds),
 ## Validation and remaining differences
 
 IMPLEMENTED source changes are reviewable in the branch. Native build, screenshots and gate evidence are recorded in [STRAP_VISUAL_REGRESSION_REPORT.md](STRAP_VISUAL_REGRESSION_REPORT.md) and [STRAP_FINAL_UI_PARITY_REPORT.md](STRAP_FINAL_UI_PARITY_REPORT.md). Exact 5.81.0 fonts/assets, animations, same-device reference scale, Watch pixel references and whole-app performance measurements are not inferred from source.
+
+At this continuation checkpoint, the manifest contains **43 capture names / 15 native test methods**, including isolated DEBUG presentation fixtures. Execution and approved visual baselines are **PENDING**; fixture composition is not a physical-device result. The exact 5.81.0 IPA/resource inspection remains unresolved in accessible evidence, and no licensed vendor font or extracted asset was added. The [reference continuation](research/ui_parity_v3/CONTINUATION_REFERENCE_AUDIT_20261208.md) preserves the older-STRAP owner images and distinguishes newer/unversioned sources.
+
+The [follow-up scope record](research/ui_parity_v3/FOLLOWUP_SCOPE_PRESERVATION_20261208.json) must be read literally: 176 of 178 inspected paths are unchanged; `BandDeviceComponents.swift` and production `StrapWatchApp.swift` are deliberate presentation-only exceptions. The broad read-only guard exits 1 and was not weakened. Physiological/core, transport, persistence and recorder behavior remain outside this UI change; Apple CI, algorithm-freeze and production Watch rendering are still pending. There is no Watch UI-test target proving the new stale-GPS GAP display gate.
 
 See [reference audit](research/ui_parity_v3/OFFICIAL_AND_VISUAL_REFERENCE_AUDIT.md), [third-party audit](research/ui_parity_v3/THIRD_PARTY_REFERENCE_AUDIT.md), [owner measurements](research/ui_parity_v3/OWNER_SCREENSHOT_MEASUREMENTS.json) and [master matrix](STRAP_WHOOP_UI_MASTER_PARITY_MATRIX.md).

@@ -108,6 +108,130 @@ final class VisualCaptureTests: XCTestCase {
         }
     }
 
+    func testHomeRefreshPlacementAndCapturesAcrossHeaderStates() throws {
+        let app = launch(arguments: ["--preview-home-refresh"])
+        let today = app.staticTexts["home.today"]
+        let refresh = element("home.history.refresh", in: app)
+        XCTAssertTrue(today.waitForExistence(timeout: 10))
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+        XCTAssertEqual(refresh.label, "Syncing band history")
+        XCTAssertGreaterThan(refresh.frame.minY, today.frame.maxY)
+        XCTAssertGreaterThan(refresh.frame.width, 0)
+        XCTAssertEqual(refresh.frame.width, refresh.frame.height, accuracy: 1)
+        XCTAssertTrue(app.frame.contains(refresh.frame), "The whole refresh control must remain inside the viewport")
+        try capture("home-refresh", in: app, anchors: ["today": today, "refresh": refresh])
+
+        let compact = element("home.compact.sleep", in: app)
+        for _ in 0..<3 where !compact.exists { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(compact.waitForExistence(timeout: 5))
+        XCTAssertTrue(refresh.exists)
+        XCTAssertGreaterThan(refresh.frame.minY, compact.frame.maxY)
+        XCTAssertTrue(app.frame.contains(refresh.frame))
+        XCTAssertEqual(refresh.label, "Syncing band history")
+        try capture("home-refresh-collapsed", in: app, anchors: ["sleep": compact, "refresh": refresh])
+    }
+
+    func testHomeHistoryKeepsSelectedDayAcrossRecoveryAndStrain() throws {
+        let app = launch()
+        let date = app.staticTexts["home.today"]
+        let previous = app.buttons["home.previousDay"]
+        let next = app.buttons["home.nextDay"]
+        XCTAssertTrue(date.waitForExistence(timeout: 8))
+        XCTAssertEqual(date.label, "TODAY")
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertGreaterThanOrEqual(previous.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(previous.frame.height, 44)
+        previous.tap()
+        let yesterday = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "MON 30"), object: date)
+        XCTAssertEqual(XCTWaiter.wait(for: [yesterday], timeout: 5), .completed)
+        XCTAssertTrue(next.isEnabled)
+        let scope = app.staticTexts["home.history.scope"]
+        XCTAssertTrue(scope.exists)
+        XCTAssertTrue(scope.label.contains("Recorded scores and activities"))
+        try capture("home-history", in: app, anchors: ["date": date, "scope": scope,
+                    "recovery": app.buttons["home.score.recovery"], "strain": app.buttons["home.score.strain"]])
+
+        var recoveryDate: String?
+        for metric in ["recovery", "strain"] {
+            app.buttons["home.score." + metric].tap()
+            let detailDate = app.staticTexts["metricDetail.date"]
+            XCTAssertTrue(detailDate.waitForExistence(timeout: 8))
+            // The explicit visual fixture clock is 1 December 2026 UTC.
+            // Check the selected date independently of punctuation/locale ordering.
+            for part in ["MON", "NOV", "30"] { XCTAssertTrue(detailDate.label.contains(part)) }
+            XCTAssertTrue(app.buttons["metricDetail.nextDay"].isEnabled)
+            if let recoveryDate { XCTAssertEqual(detailDate.label, recoveryDate) }
+            else { recoveryDate = detailDate.label }
+            goBack(in: app)
+            XCTAssertTrue(date.waitForExistence(timeout: 5))
+            XCTAssertEqual(date.label, "MON 30", "Returning from a metric must retain Home's selected day")
+        }
+
+        next.tap()
+        let today = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "TODAY"), object: date)
+        XCTAssertEqual(XCTWaiter.wait(for: [today], timeout: 5), .completed)
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertFalse(scope.exists)
+    }
+
+    func testSharedSleepStatusStatesPreserveActionAvailability() throws {
+        let app = launch(arguments: ["--preview-sleep-states"])
+        let title = app.staticTexts["sleepState.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertEqual(title.label, "SAMPLE SLEEP PRESENTATION")
+        let scenario = app.staticTexts["sleepState.scenario"]
+        let next = app.buttons["sleepState.next"]
+        let scenarios = [
+            ("detected", "Ongoing sleep · sample"),
+            ("wake-pending", "Wake confirmation pending · sample"),
+            ("processing", "Processing · sample"),
+            ("unavailable", "Duration unavailable · sample"),
+            ("edited", "Manually edited session · sample")
+        ]
+        for (index, state) in scenarios.enumerated() {
+            let (name, expected) = state
+            let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: scenario)
+            XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+            let pending = name == "wake-pending" || name == "processing"
+            let duration = app.staticTexts[pending ? "home.sleep.pendingDuration" : "home.sleep.detectedDuration"]
+            let start = app.staticTexts[pending ? "home.sleep.pendingStart" : "home.sleep.detectedStart"]
+            XCTAssertTrue(duration.exists)
+            var anchors = ["scenario": scenario, "duration": duration]
+            if name == "unavailable" {
+                XCTAssertEqual(duration.label, "—")
+                XCTAssertFalse(start.exists)
+            } else {
+                XCTAssertEqual(duration.label, "6h 42m")
+                XCTAssertEqual(start.label, "Started 11:18 PM")
+                anchors["start"] = start
+            }
+            let endSleep = app.buttons[pending ? "home.sleep.pendingEndSleep" : "home.sleep.endSleep"]
+            if name == "edited" || name == "unavailable" {
+                XCTAssertFalse(app.buttons["home.sleep.endSleep"].exists)
+                XCTAssertFalse(app.buttons["home.sleep.pendingEndSleep"].exists)
+            } else {
+                XCTAssertTrue(endSleep.exists)
+                XCTAssertGreaterThanOrEqual(endSleep.frame.height, 44)
+                XCTAssertEqual(endSleep.isEnabled, name != "processing")
+                XCTAssertEqual(endSleep.label, name == "processing" ? "Processing sleep" : "End Sleep")
+                anchors["end-sleep"] = endSleep
+            }
+            if name == "processing" {
+                XCTAssertTrue(element("home.sleep.provisionalWake", in: app).label.contains("SLEEP PROCESSING"))
+            }
+            try capture("sleep-state-" + name, in: app, anchors: anchors)
+            if name == "detected" || name == "wake-pending" {
+                XCTAssertTrue(endSleep.isHittable)
+                endSleep.tap()
+                XCTAssertTrue(app.staticTexts["sleepState.actionRequested"].waitForExistence(timeout: 5))
+            } else {
+                XCTAssertFalse(app.staticTexts["sleepState.actionRequested"].exists)
+            }
+            if index < scenarios.count - 1 { next.tap() }
+        }
+        XCTAssertFalse(next.isEnabled)
+    }
+
     func testHealthHubHealthspanAndStress() throws {
         let app = launch()
         selectTab("health", in: app)
@@ -178,6 +302,7 @@ final class VisualCaptureTests: XCTestCase {
                                      "The \(metric) heading must not overlap its value")
         }
         let respiration = app.buttons["health.metric.respiration.open"]
+        XCTAssertTrue(respiration.waitForExistence(timeout: 5), "The metric card must expose a button, while preserving its heading/value children")
         XCTAssertTrue(respiration.isHittable)
         respiration.tap()
         let details = app.staticTexts["health.metric.respiration.detail"]
@@ -193,6 +318,26 @@ final class VisualCaptureTests: XCTestCase {
         let skinValue = app.staticTexts["health.skinTemperature.delta"]
         XCTAssertLessThanOrEqual(skin.frame.maxY, skinValue.frame.minY)
         try capture("health-monitor-lower", in: app, anchors: ["skin-title": skin, "skin-value": skinValue])
+    }
+
+    func testEveryHealthMetricCardOpensAndDismissesDetails() throws {
+        let app = launch(arguments: ["--preview-health-monitor"])
+        for metric in ["respiration", "oxygen", "rhr", "hrv", "temperature"] {
+            let card = app.buttons["health.metric." + metric + ".open"]
+            reveal(card, in: app)
+            XCTAssertEqual(app.buttons.matching(identifier: card.identifier).count, 1,
+                           "A metric must expose one unambiguous button")
+            XCTAssertGreaterThanOrEqual(card.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(card.frame.height, 44)
+            card.tap()
+            let details = app.staticTexts["health.metric." + metric + ".detail"]
+            XCTAssertTrue(details.waitForExistence(timeout: 5), "Tapping \(metric) must open that metric's details")
+            let done = app.buttons["Done"]
+            XCTAssertTrue(done.isHittable)
+            done.tap()
+            XCTAssertTrue(details.waitForNonExistence(timeout: 5))
+            assertHittable(card, "Dismissal must return to the same reachable card")
+        }
     }
 
     func testRecoveryStatesAndDatedTrendControls() throws {
@@ -225,15 +370,41 @@ final class VisualCaptureTests: XCTestCase {
         let app = launch(arguments: ["--preview-activity"])
         let start = app.buttons["running.startActivity"]
         XCTAssertTrue(start.waitForExistence(timeout: 12))
-        try capture("activity-prestart", in: app, anchors: ["start": start,
-                    "picker": app.buttons["running.activityPicker"]])
-        // Do not start a sensor/GPS workout merely to manufacture a live screen.
         let history = app.buttons["running.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 5))
         XCTAssertTrue(history.isHittable)
+        XCTAssertGreaterThanOrEqual(history.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(history.frame.height, 44)
+        XCTAssertEqual(app.buttons.matching(identifier: "running.history").count, 1)
+        try capture("activity-prestart", in: app, anchors: ["start": start,
+                    "picker": app.buttons["running.activityPicker"], "history": history])
+        // Do not start a sensor/GPS workout merely to manufacture a live screen.
         history.tap()
         let saved = element("running.savedActivities", in: app)
         XCTAssertTrue(saved.waitForExistence(timeout: 8))
         try capture("activity-history-empty", in: app, anchors: ["history": saved])
+        app.buttons["Done"].tap()
+        XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
+        assertHittable(start, "History dismissal must return to prestart")
+
+        let picker = app.buttons["running.activityPicker"]
+        picker.tap()
+        let search = app.textFields["running.activityPicker.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(history.isHittable, "Saved activities must remain reachable while choosing an activity")
+        history.tap()
+        XCTAssertTrue(saved.waitForExistence(timeout: 8))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
+        assertHittable(search, "Returning from history must preserve the activity picker")
+        app.buttons["running.closePicker"].tap()
+        assertHittable(start, "Closing the picker must return to prestart")
+        let close = app.buttons["running.closePicker"]
+        XCTAssertEqual(close.label, "Close activity")
+        close.tap()
+        XCTAssertTrue(start.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["home.score.sleep"].waitForExistence(timeout: 5),
+                      "Closing idle prestart must return to Home without starting a workout")
     }
 
     func testSavedActivityDetailsWithIsolatedSyntheticFixture() throws {
@@ -250,6 +421,21 @@ final class VisualCaptureTests: XCTestCase {
         export.tap()
         XCTAssertTrue(app.buttons["activityDetail.shareExport"].waitForExistence(timeout: 12))
         // Prepare verifies the local writer; never invoke an external share destination.
+    }
+
+    func testActivitySheetClosesWithoutStartingWorkout() throws {
+        let app = launch()
+        let open = app.buttons["home.startActivity"]
+        reveal(open, in: app)
+        open.tap()
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 8))
+        let close = app.buttons["running.closePicker"]
+        XCTAssertTrue(close.isHittable)
+        XCTAssertEqual(close.label, "Close activity")
+        close.tap()
+        XCTAssertTrue(start.waitForNonExistence(timeout: 8))
+        assertHittable(open, "Closing prestart must dismiss the sheet and return to its Home action")
     }
 
     func testDeviceStatusPairingAndConnectionSync() throws {
@@ -276,6 +462,51 @@ final class VisualCaptureTests: XCTestCase {
         let syncTitle = app.navigationBars["Connection & Sync"]
         XCTAssertTrue(syncTitle.waitForExistence(timeout: 8))
         try capture("connection-sync", in: app, anchors: ["navigation": syncTitle])
+    }
+
+    func testIsolatedDevicePresentationStates() throws {
+        let app = launch(arguments: ["--preview-device-glyphs"])
+        let title = app.staticTexts["deviceGlyphs.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertEqual(title.label, "SAMPLE DEVICE PRESENTATION")
+
+        let batteries = [("full", "100%"), ("normal", "65%"), ("low", "15%"),
+                         ("critical", "6%"), ("zero", "0%"), ("charging", "37%"),
+                         ("stale", "15% last"), ("missing", "—")]
+        var batteryAnchors: [String: XCUIElement] = [:]
+        for (name, expected) in batteries {
+            let value = app.staticTexts["deviceGlyphs.battery." + name + ".value"]
+            XCTAssertTrue(value.waitForExistence(timeout: 5))
+            XCTAssertEqual(value.label, expected)
+            XCTAssertTrue(app.frame.contains(value.frame), "Every battery state must be visible in its fixture")
+            batteryAnchors[name] = value
+        }
+        try capture("device-battery-states", in: app, anchors: batteryAnchors)
+
+        let connections = [("searching", "Searching nearby"), ("connecting", "Connecting"),
+                           ("authenticating", "Authenticating"), ("ready", "Connected"),
+                           ("syncing", "Synchronizing"), ("reconnecting", "Reconnecting"),
+                           ("disconnected", "Disconnected"), ("permission", "Bluetooth permission denied")]
+        reveal(element("deviceGlyphs.connection.permission", in: app), in: app)
+        var connectionAnchors: [String: XCUIElement] = [:]
+        for (name, expected) in connections {
+            let status = element("deviceGlyphs.connection." + name, in: app)
+            XCTAssertTrue(status.exists)
+            XCTAssertTrue(status.label.contains(expected), "Connection presentation must name its actual state")
+            XCTAssertTrue(app.frame.contains(status.frame))
+            connectionAnchors[name] = status
+        }
+        try capture("device-connection-states", in: app, anchors: connectionAnchors)
+
+        reveal(app.staticTexts["deviceGlyphs.refresh.sync"], in: app)
+        var refreshAnchors: [String: XCUIElement] = [:]
+        for (name, expected) in [("letter", "Letter"), ("pull", "Pull"), ("sync", "Syncing")] {
+            let label = app.staticTexts["deviceGlyphs.refresh." + name]
+            XCTAssertTrue(label.exists)
+            XCTAssertEqual(label.label, expected)
+            refreshAnchors[name] = label
+        }
+        try capture("refresh-sequence", in: app, anchors: refreshAnchors)
     }
 
     func testMoreAndDailyPlanningRoutes() throws {
@@ -375,6 +606,12 @@ final class VisualCaptureTests: XCTestCase {
             if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
         }
         XCTAssertTrue(element.isHittable, "\(element) must be reachable in the scroll view")
+    }
+
+    private func assertHittable(_ element: XCUIElement, _ message: String,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [reachable], timeout: 5), .completed, message, file: file, line: line)
     }
 
     private func goBack(in app: XCUIApplication) {

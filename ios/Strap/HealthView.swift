@@ -257,7 +257,15 @@ struct HealthView: View {
             .contentShape(RoundedRectangle(cornerRadius: AppLayout.controlRadius))
         }
         .buttonStyle(.plain)
+        // Keep the heading/value children available to VoiceOver and layout
+        // inspection, while the containing card remains an actionable button.
+        // `contain` creates a group, so its role/action must be explicit.
         .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(metricName(reading.vital))
+        .accessibilityAction {
+            selectedMetric = HealthMetricSelection(vital: reading.vital)
+        }
         .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).open")
         .accessibilityHint("Show \(metricName(reading.vital)) details")
     }

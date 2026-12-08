@@ -1,5 +1,17 @@
 # STRAP Master Checklist — Reconciled 2026-11-22
 
+## 2026-12-08 — UI V3 continuation checkpoint
+
+This file retains historical engineering milestones below. Those entries do not establish the acceptance status of the current UI branch. Current screen coverage is tracked in [the parity matrix](STRAP_WHOOP_UI_MASTER_PARITY_MATRIX.md), with state behavior in [the state matrix](STRAP_COMPLETE_STATE_MATRIX.md) and validation in [the execution report](STRAP_FINAL_UI_PARITY_REPORT.md).
+
+- [x] **VERIFIED:** Continue existing PR #520 on `feat/ui-pixel-parity-v3-max`, from `161bda82ca8363c5f3e287c30e45ae2c7b9528c3`; no competing UI pull request.
+- [x] **IMPLEMENTED:** Full independently drawn W refresh, continuous battery glyph, Health metric button access, visible activity history/close actions, historical Home score ownership, shared Sleep status controls, Journal/Plan date ownership and consistent chart strokes.
+- [x] **TESTED locally:** 856 protocol tests, with 2 skips and 7 existing expected failures; 7 comparator tests. These are not native render or hardware results.
+- [x] **VERIFIED source comparison:** 176 of 178 audited paths unchanged. Battery component and Watch pace presentation are explicitly reviewed UI exceptions; the literal equality check exits 1. The algorithm policy and guard are unchanged. See [follow-up source evidence](research/ui_parity_v3/FOLLOWUP_SCOPE_PRESERVATION_20261208.json).
+- [ ] **NOT VERIFIED at source checkpoint:** Exact follow-up commit native iPhone/Watch compilation, new native tests and 43 captures on each of two iPhone profiles. Previous-head green builds cannot satisfy this gate.
+- [ ] **BLOCKED:** Approved visual baselines and equivalent versioned WHOOP 5.81.0 reference captures. No whole-app SSIM, geometry, color or 60 FPS acceptance is asserted.
+- [ ] **NOT VERIFIED:** Real band sleep/pairing/charging, GPS and standalone Watch acceptance. Current mission freezes all production physiological algorithms, lifecycle, decoder and synchronization behavior.
+
 ## 2026-11-22 — Verified reconciliation and competitor comparison (supersedes older pending labels where noted)
 
 > Evidence categories: MERGED = commit history confirms integration; CI VERIFIED = exact workflow run checked; CODE DOCUMENTED = existing repository evidence, not a fresh end-to-end test; DEVICE VERIFY = physical-band comparison still required. This snapshot does not assert the latest post-merge main workflow passed.

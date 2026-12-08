@@ -42,31 +42,113 @@ struct BandBatteryGlyph: View {
     var animateCharging = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .body) private var width: CGFloat = 21
 
-    var body: some View {
-        Group {
-            if charging {
-                Image(systemName: "battery.100percent.bolt")
-                    .symbolEffect(.pulse, options: .repeating, isActive: animateCharging && !reduceMotion)
-            } else if let percent = battery.percent {
-                Image(systemName: "battery.\(batterySymbolLevel(for: percent))percent")
-            } else {
-                Image(systemName: "battery.0percent")
-            }
-        }
-        .font(.body.weight(.semibold))
-        .foregroundStyle(charging ? Color.appGood : battery.isLow ? Color.appWarn : Color.appMuted)
-        .accessibilityHidden(true)
+    private var pulses: Bool {
+        charging && animateCharging && !reduceMotion && !StrapMotion.capturingFixture
     }
 
-    private func batterySymbolLevel(for percent: Int) -> Int {
-        switch percent {
-        case 1..<38: return 25
-        case 38..<63: return 50
-        case 63..<88: return 75
-        case 88...100: return 100
-        default: return 0
+    private var fillColor: Color {
+        if charging { return .appGood }
+        guard battery.isCurrent else { return .appMuted }
+        if battery.isLow {
+            return (battery.percent ?? 100) < 10 ? .appHigh : .appWarn
         }
+        return .appFG
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !pulses)) { clock in
+            let phase = clock.date.timeIntervalSinceReferenceDate * .pi
+            let boltOpacity = pulses ? 0.75 + 0.25 * sin(phase) : 1.0
+
+            Canvas { context, size in
+                let geometry = BandBatteryGlyphGeometry(size: size)
+                let border = Color.appFG.opacity(battery.isCurrent || charging ? 0.48 : 0.30)
+                context.stroke(
+                    RoundedRectangle(cornerRadius: geometry.cornerRadius)
+                        .path(in: geometry.body.insetBy(dx: geometry.stroke / 2, dy: geometry.stroke / 2)),
+                    with: .color(border), lineWidth: geometry.stroke
+                )
+                context.fill(
+                    RoundedRectangle(cornerRadius: geometry.stroke)
+                        .path(in: geometry.terminal),
+                    with: .color(border)
+                )
+
+                if let fill = geometry.fill(for: battery.percent) {
+                    if fill.width > 0 {
+                        context.fill(
+                            RoundedRectangle(cornerRadius: min(geometry.fillRadius, fill.width / 2))
+                                .path(in: fill),
+                            with: .color(fillColor.opacity(battery.isCurrent || charging ? 1 : 0.45))
+                        )
+                    }
+                } else {
+                    // Unknown is a dash, while a genuinely reported 0% is empty.
+                    var dash = Path()
+                    dash.move(to: CGPoint(x: geometry.body.midX - 2 * geometry.scale, y: geometry.body.midY))
+                    dash.addLine(to: CGPoint(x: geometry.body.midX + 2 * geometry.scale, y: geometry.body.midY))
+                    context.stroke(dash, with: .color(Color.appMuted),
+                                   style: StrokeStyle(lineWidth: geometry.stroke, lineCap: .round))
+                }
+
+                if charging {
+                    let bolt = geometry.chargingBolt
+                    // The outline keeps the bolt legible over any actual fill level.
+                    context.stroke(bolt, with: .color(Color.appBG),
+                                   style: StrokeStyle(lineWidth: 1.4 * geometry.scale, lineJoin: .round))
+                    context.fill(bolt, with: .color(Color.appFG.opacity(boltOpacity)))
+                }
+            }
+        }
+        .frame(width: width, height: width / 2)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Independently constructed vector geometry. Dimensions are presentation choices,
+/// not recovered vendor assets or a verified WHOOP 5.81.0 measurement.
+struct BandBatteryGlyphGeometry {
+    let scale: CGFloat
+    let body: CGRect
+    let terminal: CGRect
+    let interior: CGRect
+
+    var stroke: CGFloat { scale }
+    var cornerRadius: CGFloat { 2.5 * scale }
+    var fillRadius: CGFloat { 1.5 * scale }
+
+    init(size: CGSize) {
+        scale = max(0, min(size.width / 21, size.height / 10.5))
+        let x = (size.width - 21 * scale) / 2
+        let y = (size.height - 10.5 * scale) / 2
+        body = CGRect(x: x, y: y, width: 19 * scale, height: 10.5 * scale)
+        terminal = CGRect(x: x + 19.5 * scale, y: y + 3.25 * scale,
+                          width: 1.5 * scale, height: 4 * scale)
+        interior = CGRect(x: x + 1.5 * scale, y: y + 1.5 * scale,
+                          width: 16 * scale, height: 7.5 * scale)
+    }
+
+    func fill(for percent: Int?) -> CGRect? {
+        guard let percent else { return nil }
+        return CGRect(x: interior.minX, y: interior.minY,
+                      width: interior.width * CGFloat(min(100, max(0, percent))) / 100,
+                      height: interior.height)
+    }
+
+    var chargingBolt: Path {
+        let center = body.midX
+        let top = body.minY
+        var path = Path()
+        path.move(to: CGPoint(x: center + 1.1 * scale, y: top + 1.4 * scale))
+        path.addLine(to: CGPoint(x: center - 2.4 * scale, y: top + 5.8 * scale))
+        path.addLine(to: CGPoint(x: center - 0.3 * scale, y: top + 5.8 * scale))
+        path.addLine(to: CGPoint(x: center - 1.1 * scale, y: top + 9.1 * scale))
+        path.addLine(to: CGPoint(x: center + 2.4 * scale, y: top + 4.7 * scale))
+        path.addLine(to: CGPoint(x: center + 0.3 * scale, y: top + 4.7 * scale))
+        path.closeSubpath()
+        return path
     }
 }
 

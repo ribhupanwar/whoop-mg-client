@@ -12,10 +12,11 @@ struct MetricHistoryView: View {
     @State private var showLogger = false
     @State private var learnTopic: String?
 
-    init(metric: DetailMetric) {
+    init(metric: DetailMetric, initialDayOffset: Int = 0) {
         self.metric = metric
         _selectedMetric = State(initialValue: metric)
         _window = State(initialValue: metric.isTime ? 28 : 30)
+        _dayOffset = State(initialValue: min(0, initialDayOffset))
     }
 
     private var ending: Date {
@@ -41,7 +42,8 @@ struct MetricHistoryView: View {
 
     private var points: [MetricDay] {
         if store.isPreview {
-            return MetricTimeline.preview(ending: ending, count: window)
+            return MetricPreviewTimeline.make(ending: ending, count: window,
+                referenceToday: StrapPreviewClock.now(isPreview: true))
         }
         return MetricTimeline.make(
             days: store.band.days,
