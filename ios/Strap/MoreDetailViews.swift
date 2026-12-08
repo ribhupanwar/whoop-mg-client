@@ -1101,7 +1101,7 @@ struct DiagnosticsSupportView: View {
                     Divider().background(Color.appLine)
                     let pipeline = store.band.rawPipelineDiagnostics
                     infoRow("Raw IMU Missing Stage", value: pipeline.diagnoseRawIMUPipeline().rawValue)
-                    infoRow("Raw Producer Attempt", store.band.rawPipelineDiagnostics.producerDiagnosis)
+                    infoRow("Raw Producer Attempt", value: store.band.rawPipelineDiagnostics.producerDiagnosis)
                     Divider().background(Color.appLine)
                     infoRow("BLE Chunks / Frames / Drops", value: "\(pipeline.totalDataNotifications) / \(pipeline.reassembledFramesByCharacteristic["fd4b0005_data", default: 0]) / \(pipeline.totalDataReassemblyDrops)")
                     Divider().background(Color.appLine)
