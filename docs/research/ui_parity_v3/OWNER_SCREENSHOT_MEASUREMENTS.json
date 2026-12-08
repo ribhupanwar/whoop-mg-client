@@ -1,0 +1,1879 @@
+{
+  "method": {
+    "color_space": "Decoded RGB; no profile transformation; not a recovered native design token",
+    "coordinate_system": "Original 707 x 1536 decoded image pixels; half-open rectangles",
+    "sampling": "Exact RGB histogram mode; lexicographically smallest RGB resolves a tie",
+    "uncertainty": [
+      "Owner identifies reference images as older STRAP, not official WHOOP.",
+      "Exact app builds, original logical display scale and encoding history are unknown.",
+      "Gradients, WebP compression, resampling and antialiasing may alter sampled RGB.",
+      "Region modes describe these pixels only, not all screen colors or source constants.",
+      "No pixel-parity score, accessibility contrast certification or baseline approval."
+    ]
+  },
+  "runtime": {
+    "pillow_version": "13.0.0",
+    "webp_version": "1.6.0"
+  },
+  "schema_version": 1,
+  "screenshots": {
+    "health_current": {
+      "exact_app_build": null,
+      "exif_present": false,
+      "file_bytes": 37508,
+      "file_name": "IMG_3300.webp",
+      "file_sha256": "88ac7903182506ad8ec41847e60dfe0e3cf68c5635882bf9675eee792b5894b6",
+      "format": "WEBP",
+      "icc_profile_present": false,
+      "image_pixels": [
+        707,
+        1536
+      ],
+      "original_logical_display_scale": null,
+      "original_mode": "RGB",
+      "owner_identification": "Owner-identified current STRAP screenshot supplied for comparison",
+      "regions": {
+        "canvas_header": {
+          "bounds_fraction_of_image": [
+            0.410184,
+            0.052083,
+            0.594059,
+            0.065104
+          ],
+          "bounds_pixels_half_open": [
+            290,
+            80,
+            420,
+            100
+          ],
+          "channel_maxima": [
+            32,
+            51,
+            61
+          ],
+          "channel_medians": [
+            32.0,
+            51.0,
+            61.0
+          ],
+          "channel_minima": [
+            31,
+            50,
+            60
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 2080,
+              "hex": "#20333D",
+              "rgb": [
+                32,
+                51,
+                61
+              ]
+            },
+            {
+              "count": 520,
+              "hex": "#1F323C",
+              "rgb": [
+                31,
+                50,
+                60
+              ]
+            }
+          ],
+          "modal_count": 2080,
+          "modal_fraction": 0.8,
+          "modal_hex": "#20333D",
+          "modal_rgb": [
+            32,
+            51,
+            61
+          ],
+          "pixel_count": 2600,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "oxygen_card_interior": {
+          "bounds_fraction_of_image": [
+            0.806223,
+            0.416667,
+            0.919378,
+            0.455729
+          ],
+          "bounds_pixels_half_open": [
+            570,
+            640,
+            650,
+            700
+          ],
+          "channel_maxima": [
+            29,
+            41,
+            49
+          ],
+          "channel_medians": [
+            28.0,
+            40.0,
+            47.0
+          ],
+          "channel_minima": [
+            28,
+            40,
+            47
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 4704,
+              "hex": "#1C282F",
+              "rgb": [
+                28,
+                40,
+                47
+              ]
+            },
+            {
+              "count": 96,
+              "hex": "#1D2931",
+              "rgb": [
+                29,
+                41,
+                49
+              ]
+            }
+          ],
+          "modal_count": 4704,
+          "modal_fraction": 0.98,
+          "modal_hex": "#1C282F",
+          "modal_rgb": [
+            28,
+            40,
+            47
+          ],
+          "pixel_count": 4800,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "respiratory_card_interior": {
+          "bounds_fraction_of_image": [
+            0.339463,
+            0.410156,
+            0.452617,
+            0.455729
+          ],
+          "bounds_pixels_half_open": [
+            240,
+            630,
+            320,
+            700
+          ],
+          "channel_maxima": [
+            29,
+            41,
+            49
+          ],
+          "channel_medians": [
+            28.0,
+            40.0,
+            47.0
+          ],
+          "channel_minima": [
+            28,
+            40,
+            47
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 5440,
+              "hex": "#1C282F",
+              "rgb": [
+                28,
+                40,
+                47
+              ]
+            },
+            {
+              "count": 160,
+              "hex": "#1D2931",
+              "rgb": [
+                29,
+                41,
+                49
+              ]
+            }
+          ],
+          "modal_count": 5440,
+          "modal_fraction": 0.971429,
+          "modal_hex": "#1C282F",
+          "modal_rgb": [
+            28,
+            40,
+            47
+          ],
+          "pixel_count": 5600,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "rhr_card_interior": {
+          "bounds_fraction_of_image": [
+            0.346535,
+            0.634766,
+            0.452617,
+            0.670573
+          ],
+          "bounds_pixels_half_open": [
+            245,
+            975,
+            320,
+            1030
+          ],
+          "channel_maxima": [
+            28,
+            40,
+            47
+          ],
+          "channel_medians": [
+            28,
+            40,
+            47
+          ],
+          "channel_minima": [
+            28,
+            40,
+            47
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 4125,
+              "hex": "#1C282F",
+              "rgb": [
+                28,
+                40,
+                47
+              ]
+            }
+          ],
+          "modal_count": 4125,
+          "modal_fraction": 1.0,
+          "modal_hex": "#1C282F",
+          "modal_rgb": [
+            28,
+            40,
+            47
+          ],
+          "pixel_count": 4125,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "skin_card_interior": {
+          "bounds_fraction_of_image": [
+            0.367751,
+            0.794271,
+            0.452617,
+            0.833333
+          ],
+          "bounds_pixels_half_open": [
+            260,
+            1220,
+            320,
+            1280
+          ],
+          "channel_maxima": [
+            28,
+            40,
+            47
+          ],
+          "channel_medians": [
+            28.0,
+            40.0,
+            47.0
+          ],
+          "channel_minima": [
+            28,
+            40,
+            47
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 3600,
+              "hex": "#1C282F",
+              "rgb": [
+                28,
+                40,
+                47
+              ]
+            }
+          ],
+          "modal_count": 3600,
+          "modal_fraction": 1.0,
+          "modal_hex": "#1C282F",
+          "modal_rgb": [
+            28,
+            40,
+            47
+          ],
+          "pixel_count": 3600,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        }
+      }
+    },
+    "health_reference": {
+      "exact_app_build": null,
+      "exif_present": false,
+      "file_bytes": 32042,
+      "file_name": "IMG_3301.webp",
+      "file_sha256": "0408d6ef46fd6f32dc18bdbded076ddbf2f55ff0af904b3ffe4bfe63db477d2b",
+      "format": "WEBP",
+      "icc_profile_present": false,
+      "image_pixels": [
+        707,
+        1536
+      ],
+      "original_logical_display_scale": null,
+      "original_mode": "RGB",
+      "owner_identification": "Owner-identified older STRAP build used as visual reference",
+      "regions": {
+        "canvas_header": {
+          "bounds_fraction_of_image": [
+            0.410184,
+            0.052083,
+            0.594059,
+            0.065104
+          ],
+          "bounds_pixels_half_open": [
+            290,
+            80,
+            420,
+            100
+          ],
+          "channel_maxima": [
+            37,
+            48,
+            53
+          ],
+          "channel_medians": [
+            37.0,
+            48.0,
+            53.0
+          ],
+          "channel_minima": [
+            36,
+            47,
+            52
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 2080,
+              "hex": "#253035",
+              "rgb": [
+                37,
+                48,
+                53
+              ]
+            },
+            {
+              "count": 520,
+              "hex": "#242F34",
+              "rgb": [
+                36,
+                47,
+                52
+              ]
+            }
+          ],
+          "modal_count": 2080,
+          "modal_fraction": 0.8,
+          "modal_hex": "#253035",
+          "modal_rgb": [
+            37,
+            48,
+            53
+          ],
+          "pixel_count": 2600,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "connected_strip_interior": {
+          "bounds_fraction_of_image": [
+            0.39604,
+            0.16276,
+            0.792079,
+            0.172526
+          ],
+          "bounds_pixels_half_open": [
+            280,
+            250,
+            560,
+            265
+          ],
+          "channel_maxima": [
+            0,
+            0,
+            0
+          ],
+          "channel_medians": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "channel_minima": [
+            0,
+            0,
+            0
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 4200,
+              "hex": "#000000",
+              "rgb": [
+                0,
+                0,
+                0
+              ]
+            }
+          ],
+          "modal_count": 4200,
+          "modal_fraction": 1.0,
+          "modal_hex": "#000000",
+          "modal_rgb": [
+            0,
+            0,
+            0
+          ],
+          "pixel_count": 4200,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "oxygen_card_interior": {
+          "bounds_fraction_of_image": [
+            0.813296,
+            0.419922,
+            0.92645,
+            0.46224
+          ],
+          "bounds_pixels_half_open": [
+            575,
+            645,
+            655,
+            710
+          ],
+          "channel_maxima": [
+            48,
+            52,
+            56
+          ],
+          "channel_medians": [
+            46.0,
+            50.0,
+            55.0
+          ],
+          "channel_minima": [
+            45,
+            49,
+            51
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 1515,
+              "hex": "#2E3137",
+              "rgb": [
+                46,
+                49,
+                55
+              ]
+            },
+            {
+              "count": 1345,
+              "hex": "#2E3235",
+              "rgb": [
+                46,
+                50,
+                53
+              ]
+            },
+            {
+              "count": 1078,
+              "hex": "#2F3338",
+              "rgb": [
+                47,
+                51,
+                56
+              ]
+            },
+            {
+              "count": 752,
+              "hex": "#2F3336",
+              "rgb": [
+                47,
+                51,
+                54
+              ]
+            },
+            {
+              "count": 216,
+              "hex": "#2D3338",
+              "rgb": [
+                45,
+                51,
+                56
+              ]
+            }
+          ],
+          "modal_count": 1515,
+          "modal_fraction": 0.291346,
+          "modal_hex": "#2E3137",
+          "modal_rgb": [
+            46,
+            49,
+            55
+          ],
+          "pixel_count": 5200,
+          "unique_rgb_count": 8,
+          "within_2_channel_values_of_mode_fraction": 0.948846
+        },
+        "respiratory_card_interior": {
+          "bounds_fraction_of_image": [
+            0.339463,
+            0.423177,
+            0.452617,
+            0.46224
+          ],
+          "bounds_pixels_half_open": [
+            240,
+            650,
+            320,
+            710
+          ],
+          "channel_maxima": [
+            48,
+            51,
+            56
+          ],
+          "channel_medians": [
+            46.0,
+            50.0,
+            54.0
+          ],
+          "channel_minima": [
+            45,
+            49,
+            53
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 1760,
+              "hex": "#2E3235",
+              "rgb": [
+                46,
+                50,
+                53
+              ]
+            },
+            {
+              "count": 1280,
+              "hex": "#2E3137",
+              "rgb": [
+                46,
+                49,
+                55
+              ]
+            },
+            {
+              "count": 952,
+              "hex": "#2F3338",
+              "rgb": [
+                47,
+                51,
+                56
+              ]
+            },
+            {
+              "count": 652,
+              "hex": "#2F3336",
+              "rgb": [
+                47,
+                51,
+                54
+              ]
+            },
+            {
+              "count": 132,
+              "hex": "#2D3338",
+              "rgb": [
+                45,
+                51,
+                56
+              ]
+            }
+          ],
+          "modal_count": 1760,
+          "modal_fraction": 0.366667,
+          "modal_hex": "#2E3235",
+          "modal_rgb": [
+            46,
+            50,
+            53
+          ],
+          "pixel_count": 4800,
+          "unique_rgb_count": 6,
+          "within_2_channel_values_of_mode_fraction": 0.769167
+        },
+        "rhr_card_interior": {
+          "bounds_fraction_of_image": [
+            0.346535,
+            0.559896,
+            0.452617,
+            0.605469
+          ],
+          "bounds_pixels_half_open": [
+            245,
+            860,
+            320,
+            930
+          ],
+          "channel_maxima": [
+            43,
+            47,
+            51
+          ],
+          "channel_medians": [
+            42.0,
+            46.0,
+            49.0
+          ],
+          "channel_minima": [
+            42,
+            46,
+            49
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 3750,
+              "hex": "#2A2E31",
+              "rgb": [
+                42,
+                46,
+                49
+              ]
+            },
+            {
+              "count": 1500,
+              "hex": "#2B2F33",
+              "rgb": [
+                43,
+                47,
+                51
+              ]
+            }
+          ],
+          "modal_count": 3750,
+          "modal_fraction": 0.714286,
+          "modal_hex": "#2A2E31",
+          "modal_rgb": [
+            42,
+            46,
+            49
+          ],
+          "pixel_count": 5250,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "share_card_interior": {
+          "bounds_fraction_of_image": [
+            0.636492,
+            0.891927,
+            0.806223,
+            0.898438
+          ],
+          "bounds_pixels_half_open": [
+            450,
+            1370,
+            570,
+            1380
+          ],
+          "channel_maxima": [
+            39,
+            43,
+            44
+          ],
+          "channel_medians": [
+            39.0,
+            43.0,
+            44.0
+          ],
+          "channel_minima": [
+            39,
+            43,
+            44
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 1200,
+              "hex": "#272B2C",
+              "rgb": [
+                39,
+                43,
+                44
+              ]
+            }
+          ],
+          "modal_count": 1200,
+          "modal_fraction": 1.0,
+          "modal_hex": "#272B2C",
+          "modal_rgb": [
+            39,
+            43,
+            44
+          ],
+          "pixel_count": 1200,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "skin_card_interior": {
+          "bounds_fraction_of_image": [
+            0.353607,
+            0.716146,
+            0.452617,
+            0.768229
+          ],
+          "bounds_pixels_half_open": [
+            250,
+            1100,
+            320,
+            1180
+          ],
+          "channel_maxima": [
+            41,
+            45,
+            48
+          ],
+          "channel_medians": [
+            41.0,
+            45.0,
+            46.0
+          ],
+          "channel_minima": [
+            41,
+            45,
+            46
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 5320,
+              "hex": "#292D2E",
+              "rgb": [
+                41,
+                45,
+                46
+              ]
+            },
+            {
+              "count": 280,
+              "hex": "#292D30",
+              "rgb": [
+                41,
+                45,
+                48
+              ]
+            }
+          ],
+          "modal_count": 5320,
+          "modal_fraction": 0.95,
+          "modal_hex": "#292D2E",
+          "modal_rgb": [
+            41,
+            45,
+            46
+          ],
+          "pixel_count": 5600,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        }
+      }
+    },
+    "sleep_current": {
+      "exact_app_build": null,
+      "exif_present": false,
+      "file_bytes": 40046,
+      "file_name": "IMG_3299.webp",
+      "file_sha256": "83d849a6076158fbbd732283f9c8335d8fcc47b34f772bd1b94627056448263b",
+      "format": "WEBP",
+      "icc_profile_present": false,
+      "image_pixels": [
+        707,
+        1536
+      ],
+      "original_logical_display_scale": null,
+      "original_mode": "RGB",
+      "owner_identification": "Owner-identified current STRAP screenshot supplied for comparison",
+      "regions": {
+        "awake_fill": {
+          "bounds_fraction_of_image": [
+            0.082037,
+            0.613932,
+            0.115983,
+            0.617839
+          ],
+          "bounds_pixels_half_open": [
+            58,
+            943,
+            82,
+            949
+          ],
+          "channel_maxima": [
+            244,
+            180,
+            158
+          ],
+          "channel_medians": [
+            241.0,
+            177.0,
+            155.0
+          ],
+          "channel_minima": [
+            236,
+            174,
+            151
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 19,
+              "hex": "#F0B299",
+              "rgb": [
+                240,
+                178,
+                153
+              ]
+            },
+            {
+              "count": 17,
+              "hex": "#F0B19B",
+              "rgb": [
+                240,
+                177,
+                155
+              ]
+            },
+            {
+              "count": 16,
+              "hex": "#F3AF9D",
+              "rgb": [
+                243,
+                175,
+                157
+              ]
+            },
+            {
+              "count": 13,
+              "hex": "#F1B09D",
+              "rgb": [
+                241,
+                176,
+                157
+              ]
+            },
+            {
+              "count": 11,
+              "hex": "#F3B09B",
+              "rgb": [
+                243,
+                176,
+                155
+              ]
+            }
+          ],
+          "modal_count": 19,
+          "modal_fraction": 0.131944,
+          "modal_hex": "#F0B299",
+          "modal_rgb": [
+            240,
+            178,
+            153
+          ],
+          "pixel_count": 144,
+          "unique_rgb_count": 18,
+          "within_2_channel_values_of_mode_fraction": 0.493056
+        },
+        "canvas_header": {
+          "bounds_fraction_of_image": [
+            0.410184,
+            0.052083,
+            0.594059,
+            0.065104
+          ],
+          "bounds_pixels_half_open": [
+            290,
+            80,
+            420,
+            100
+          ],
+          "channel_maxima": [
+            38,
+            59,
+            70
+          ],
+          "channel_medians": [
+            36.0,
+            57.0,
+            69.0
+          ],
+          "channel_minima": [
+            35,
+            56,
+            67
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 1536,
+              "hex": "#243945",
+              "rgb": [
+                36,
+                57,
+                69
+              ]
+            },
+            {
+              "count": 536,
+              "hex": "#263B46",
+              "rgb": [
+                38,
+                59,
+                70
+              ]
+            },
+            {
+              "count": 528,
+              "hex": "#233843",
+              "rgb": [
+                35,
+                56,
+                67
+              ]
+            }
+          ],
+          "modal_count": 1536,
+          "modal_fraction": 0.590769,
+          "modal_hex": "#243945",
+          "modal_rgb": [
+            36,
+            57,
+            69
+          ],
+          "pixel_count": 2600,
+          "unique_rgb_count": 3,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "deep_fill": {
+          "bounds_fraction_of_image": [
+            0.091938,
+            0.70638,
+            0.240453,
+            0.710286
+          ],
+          "bounds_pixels_half_open": [
+            65,
+            1085,
+            170,
+            1091
+          ],
+          "channel_maxima": [
+            164,
+            156,
+            255
+          ],
+          "channel_medians": [
+            162.0,
+            155.0,
+            255.0
+          ],
+          "channel_minima": [
+            161,
+            154,
+            254
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 315,
+              "hex": "#A29BFF",
+              "rgb": [
+                162,
+                155,
+                255
+              ]
+            },
+            {
+              "count": 133,
+              "hex": "#A19CFF",
+              "rgb": [
+                161,
+                156,
+                255
+              ]
+            },
+            {
+              "count": 87,
+              "hex": "#A29CFE",
+              "rgb": [
+                162,
+                156,
+                254
+              ]
+            },
+            {
+              "count": 72,
+              "hex": "#A49AFF",
+              "rgb": [
+                164,
+                154,
+                255
+              ]
+            },
+            {
+              "count": 23,
+              "hex": "#A19CFE",
+              "rgb": [
+                161,
+                156,
+                254
+              ]
+            }
+          ],
+          "modal_count": 315,
+          "modal_fraction": 0.5,
+          "modal_hex": "#A29BFF",
+          "modal_rgb": [
+            162,
+            155,
+            255
+          ],
+          "pixel_count": 630,
+          "unique_rgb_count": 5,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "light_fill": {
+          "bounds_fraction_of_image": [
+            0.091938,
+            0.660156,
+            0.424328,
+            0.664714
+          ],
+          "bounds_pixels_half_open": [
+            65,
+            1014,
+            300,
+            1021
+          ],
+          "channel_maxima": [
+            181,
+            204,
+            251
+          ],
+          "channel_medians": [
+            173,
+            199,
+            247
+          ],
+          "channel_minima": [
+            170,
+            198,
+            243
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 257,
+              "hex": "#ADC7F9",
+              "rgb": [
+                173,
+                199,
+                249
+              ]
+            },
+            {
+              "count": 234,
+              "hex": "#ADC8F5",
+              "rgb": [
+                173,
+                200,
+                245
+              ]
+            },
+            {
+              "count": 197,
+              "hex": "#ADC6FB",
+              "rgb": [
+                173,
+                198,
+                251
+              ]
+            },
+            {
+              "count": 196,
+              "hex": "#AEC6F9",
+              "rgb": [
+                174,
+                198,
+                249
+              ]
+            },
+            {
+              "count": 146,
+              "hex": "#ADC8F3",
+              "rgb": [
+                173,
+                200,
+                243
+              ]
+            }
+          ],
+          "modal_count": 257,
+          "modal_fraction": 0.156231,
+          "modal_hex": "#ADC7F9",
+          "modal_rgb": [
+            173,
+            199,
+            249
+          ],
+          "pixel_count": 1645,
+          "unique_rgb_count": 24,
+          "within_2_channel_values_of_mode_fraction": 0.427356
+        },
+        "night_card_interior": {
+          "bounds_fraction_of_image": [
+            0.565771,
+            0.253906,
+            0.777935,
+            0.266927
+          ],
+          "bounds_pixels_half_open": [
+            400,
+            390,
+            550,
+            410
+          ],
+          "channel_maxima": [
+            37,
+            51,
+            64
+          ],
+          "channel_medians": [
+            37.0,
+            51.0,
+            60.0
+          ],
+          "channel_minima": [
+            35,
+            50,
+            58
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 1775,
+              "hex": "#25333C",
+              "rgb": [
+                37,
+                51,
+                60
+              ]
+            },
+            {
+              "count": 760,
+              "hex": "#23323B",
+              "rgb": [
+                35,
+                50,
+                59
+              ]
+            },
+            {
+              "count": 413,
+              "hex": "#25333E",
+              "rgb": [
+                37,
+                51,
+                62
+              ]
+            },
+            {
+              "count": 36,
+              "hex": "#25333A",
+              "rgb": [
+                37,
+                51,
+                58
+              ]
+            },
+            {
+              "count": 16,
+              "hex": "#253240",
+              "rgb": [
+                37,
+                50,
+                64
+              ]
+            }
+          ],
+          "modal_count": 1775,
+          "modal_fraction": 0.591667,
+          "modal_hex": "#25333C",
+          "modal_rgb": [
+            37,
+            51,
+            60
+          ],
+          "pixel_count": 3000,
+          "unique_rgb_count": 5,
+          "within_2_channel_values_of_mode_fraction": 0.994667
+        },
+        "rem_fill": {
+          "bounds_fraction_of_image": [
+            0.091938,
+            0.753255,
+            0.268741,
+            0.757161
+          ],
+          "bounds_pixels_half_open": [
+            65,
+            1157,
+            190,
+            1163
+          ],
+          "channel_maxima": [
+            233,
+            174,
+            245
+          ],
+          "channel_medians": [
+            230.0,
+            172.0,
+            239.0
+          ],
+          "channel_minima": [
+            226,
+            170,
+            233
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 94,
+              "hex": "#E8AAF3",
+              "rgb": [
+                232,
+                170,
+                243
+              ]
+            },
+            {
+              "count": 82,
+              "hex": "#E8AAF1",
+              "rgb": [
+                232,
+                170,
+                241
+              ]
+            },
+            {
+              "count": 52,
+              "hex": "#E5ADED",
+              "rgb": [
+                229,
+                173,
+                237
+              ]
+            },
+            {
+              "count": 52,
+              "hex": "#E8ABED",
+              "rgb": [
+                232,
+                171,
+                237
+              ]
+            },
+            {
+              "count": 51,
+              "hex": "#E5ACEF",
+              "rgb": [
+                229,
+                172,
+                239
+              ]
+            }
+          ],
+          "modal_count": 94,
+          "modal_fraction": 0.125333,
+          "modal_hex": "#E8AAF3",
+          "modal_rgb": [
+            232,
+            170,
+            243
+          ],
+          "pixel_count": 750,
+          "unique_rgb_count": 34,
+          "within_2_channel_values_of_mode_fraction": 0.278667
+        },
+        "stage_card_interior": {
+          "bounds_fraction_of_image": [
+            0.594059,
+            0.722656,
+            0.834512,
+            0.729167
+          ],
+          "bounds_pixels_half_open": [
+            420,
+            1110,
+            590,
+            1120
+          ],
+          "channel_maxima": [
+            28,
+            40,
+            47
+          ],
+          "channel_medians": [
+            28.0,
+            40.0,
+            47.0
+          ],
+          "channel_minima": [
+            28,
+            40,
+            47
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 1700,
+              "hex": "#1C282F",
+              "rgb": [
+                28,
+                40,
+                47
+              ]
+            }
+          ],
+          "modal_count": 1700,
+          "modal_fraction": 1.0,
+          "modal_hex": "#1C282F",
+          "modal_rgb": [
+            28,
+            40,
+            47
+          ],
+          "pixel_count": 1700,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        }
+      }
+    },
+    "sleep_reference": {
+      "exact_app_build": null,
+      "exif_present": false,
+      "file_bytes": 36666,
+      "file_name": "IMG_3297.webp",
+      "file_sha256": "0f50a804422428d529d43316feaadc9fde4504c53e29cecdb1428bdfc1c13a64",
+      "format": "WEBP",
+      "icc_profile_present": false,
+      "image_pixels": [
+        707,
+        1536
+      ],
+      "original_logical_display_scale": null,
+      "original_mode": "RGB",
+      "owner_identification": "Owner-identified older STRAP build used as visual reference",
+      "regions": {
+        "awake_fill": {
+          "bounds_fraction_of_image": [
+            0.079208,
+            0.538411,
+            0.101839,
+            0.546224
+          ],
+          "bounds_pixels_half_open": [
+            56,
+            827,
+            72,
+            839
+          ],
+          "channel_maxima": [
+            202,
+            203,
+            201
+          ],
+          "channel_medians": [
+            201.0,
+            201.0,
+            199.0
+          ],
+          "channel_minima": [
+            199,
+            199,
+            195
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 48,
+              "hex": "#C9C9C9",
+              "rgb": [
+                201,
+                201,
+                201
+              ]
+            },
+            {
+              "count": 42,
+              "hex": "#C8CBC7",
+              "rgb": [
+                200,
+                203,
+                199
+              ]
+            },
+            {
+              "count": 25,
+              "hex": "#C9CAC7",
+              "rgb": [
+                201,
+                202,
+                199
+              ]
+            },
+            {
+              "count": 17,
+              "hex": "#CAC8C6",
+              "rgb": [
+                202,
+                200,
+                198
+              ]
+            },
+            {
+              "count": 16,
+              "hex": "#C8C9C6",
+              "rgb": [
+                200,
+                201,
+                198
+              ]
+            }
+          ],
+          "modal_count": 48,
+          "modal_fraction": 0.25,
+          "modal_hex": "#C9C9C9",
+          "modal_rgb": [
+            201,
+            201,
+            201
+          ],
+          "pixel_count": 192,
+          "unique_rgb_count": 13,
+          "within_2_channel_values_of_mode_fraction": 0.645833
+        },
+        "canvas_header": {
+          "bounds_fraction_of_image": [
+            0.410184,
+            0.052083,
+            0.594059,
+            0.065104
+          ],
+          "bounds_pixels_half_open": [
+            290,
+            80,
+            420,
+            100
+          ],
+          "channel_maxima": [
+            37,
+            48,
+            53
+          ],
+          "channel_medians": [
+            37.0,
+            48.0,
+            53.0
+          ],
+          "channel_minima": [
+            36,
+            47,
+            52
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 2080,
+              "hex": "#253035",
+              "rgb": [
+                37,
+                48,
+                53
+              ]
+            },
+            {
+              "count": 520,
+              "hex": "#242F34",
+              "rgb": [
+                36,
+                47,
+                52
+              ]
+            }
+          ],
+          "modal_count": 2080,
+          "modal_fraction": 0.8,
+          "modal_hex": "#253035",
+          "modal_rgb": [
+            37,
+            48,
+            53
+          ],
+          "pixel_count": 2600,
+          "unique_rgb_count": 2,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "deep_fill": {
+          "bounds_fraction_of_image": [
+            0.091938,
+            0.684896,
+            0.261669,
+            0.692708
+          ],
+          "bounds_pixels_half_open": [
+            65,
+            1052,
+            185,
+            1064
+          ],
+          "channel_maxima": [
+            252,
+            151,
+            251
+          ],
+          "channel_medians": [
+            250.0,
+            150.0,
+            249.0
+          ],
+          "channel_minima": [
+            248,
+            148,
+            247
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 816,
+              "hex": "#FA96F9",
+              "rgb": [
+                250,
+                150,
+                249
+              ]
+            },
+            {
+              "count": 120,
+              "hex": "#FB97FB",
+              "rgb": [
+                251,
+                151,
+                251
+              ]
+            },
+            {
+              "count": 112,
+              "hex": "#F897F7",
+              "rgb": [
+                248,
+                151,
+                247
+              ]
+            },
+            {
+              "count": 112,
+              "hex": "#FC94FB",
+              "rgb": [
+                252,
+                148,
+                251
+              ]
+            },
+            {
+              "count": 112,
+              "hex": "#FC95F9",
+              "rgb": [
+                252,
+                149,
+                249
+              ]
+            }
+          ],
+          "modal_count": 816,
+          "modal_fraction": 0.566667,
+          "modal_hex": "#FA96F9",
+          "modal_rgb": [
+            250,
+            150,
+            249
+          ],
+          "pixel_count": 1440,
+          "unique_rgb_count": 9,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "hours_card_interior": {
+          "bounds_fraction_of_image": [
+            0.594059,
+            0.195312,
+            0.848656,
+            0.227865
+          ],
+          "bounds_pixels_half_open": [
+            420,
+            300,
+            600,
+            350
+          ],
+          "channel_maxima": [
+            43,
+            51,
+            57
+          ],
+          "channel_medians": [
+            41.0,
+            50.0,
+            54.0
+          ],
+          "channel_minima": [
+            41,
+            49,
+            54
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 5016,
+              "hex": "#293236",
+              "rgb": [
+                41,
+                50,
+                54
+              ]
+            },
+            {
+              "count": 3600,
+              "hex": "#2B3339",
+              "rgb": [
+                43,
+                51,
+                57
+              ]
+            },
+            {
+              "count": 384,
+              "hex": "#2B3136",
+              "rgb": [
+                43,
+                49,
+                54
+              ]
+            }
+          ],
+          "modal_count": 5016,
+          "modal_fraction": 0.557333,
+          "modal_hex": "#293236",
+          "modal_rgb": [
+            41,
+            50,
+            54
+          ],
+          "pixel_count": 9000,
+          "unique_rgb_count": 3,
+          "within_2_channel_values_of_mode_fraction": 0.6
+        },
+        "light_fill": {
+          "bounds_fraction_of_image": [
+            0.091938,
+            0.611328,
+            0.339463,
+            0.619141
+          ],
+          "bounds_pixels_half_open": [
+            65,
+            939,
+            240,
+            951
+          ],
+          "channel_maxima": [
+            164,
+            163,
+            241
+          ],
+          "channel_medians": [
+            164.0,
+            163.0,
+            241.0
+          ],
+          "channel_minima": [
+            164,
+            163,
+            241
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 2100,
+              "hex": "#A4A3F1",
+              "rgb": [
+                164,
+                163,
+                241
+              ]
+            }
+          ],
+          "modal_count": 2100,
+          "modal_fraction": 1.0,
+          "modal_hex": "#A4A3F1",
+          "modal_rgb": [
+            164,
+            163,
+            241
+          ],
+          "pixel_count": 2100,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "rem_fill": {
+          "bounds_fraction_of_image": [
+            0.091938,
+            0.758464,
+            0.226308,
+            0.766276
+          ],
+          "bounds_pixels_half_open": [
+            65,
+            1165,
+            160,
+            1177
+          ],
+          "channel_maxima": [
+            173,
+            92,
+            238
+          ],
+          "channel_medians": [
+            171.0,
+            91.0,
+            236.0
+          ],
+          "channel_minima": [
+            170,
+            90,
+            234
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 735,
+              "hex": "#AB5BEC",
+              "rgb": [
+                171,
+                91,
+                236
+              ]
+            },
+            {
+              "count": 132,
+              "hex": "#AB5BEA",
+              "rgb": [
+                171,
+                91,
+                234
+              ]
+            },
+            {
+              "count": 66,
+              "hex": "#AA5CEA",
+              "rgb": [
+                170,
+                92,
+                234
+              ]
+            },
+            {
+              "count": 60,
+              "hex": "#AB5AEE",
+              "rgb": [
+                171,
+                90,
+                238
+              ]
+            },
+            {
+              "count": 60,
+              "hex": "#AD5AEA",
+              "rgb": [
+                173,
+                90,
+                234
+              ]
+            }
+          ],
+          "modal_count": 735,
+          "modal_fraction": 0.644737,
+          "modal_hex": "#AB5BEC",
+          "modal_rgb": [
+            171,
+            91,
+            236
+          ],
+          "pixel_count": 1140,
+          "unique_rgb_count": 8,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        },
+        "stage_card_interior": {
+          "bounds_fraction_of_image": [
+            0.594059,
+            0.70638,
+            0.834512,
+            0.716146
+          ],
+          "bounds_pixels_half_open": [
+            420,
+            1085,
+            590,
+            1100
+          ],
+          "channel_maxima": [
+            29,
+            33,
+            37
+          ],
+          "channel_medians": [
+            29.0,
+            33.0,
+            37.0
+          ],
+          "channel_minima": [
+            29,
+            33,
+            37
+          ],
+          "five_most_common_rgb": [
+            {
+              "count": 2550,
+              "hex": "#1D2125",
+              "rgb": [
+                29,
+                33,
+                37
+              ]
+            }
+          ],
+          "modal_count": 2550,
+          "modal_fraction": 1.0,
+          "modal_hex": "#1D2125",
+          "modal_rgb": [
+            29,
+            33,
+            37
+          ],
+          "pixel_count": 2550,
+          "unique_rgb_count": 1,
+          "within_2_channel_values_of_mode_fraction": 1.0
+        }
+      }
+    }
+  },
+  "script_sha256": "752bd19251bf2f13759a9d7590ac3998d21848913441a259395a05c2eded0c73"
+}

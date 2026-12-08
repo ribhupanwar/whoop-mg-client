@@ -31,3 +31,5 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+# Commercial font files prepared locally for the optional private Xcode build.
+/ios/PrivateFontResources/

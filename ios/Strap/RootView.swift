@@ -53,6 +53,14 @@ enum Route: Hashable {
     case healthspan
     case iconGallery
     case metricHistory(DetailMetric)
+    case recoveryDay(Int)
+    case strainDay(Int)
+    case metricHistoryDay(DetailMetric, Int)
+    #if DEBUG
+    case activityFixture
+    case deviceGlyphFixture
+    case sleepStateFixture
+    #endif
 }
 
 private final class AppStoreOwner: ObservableObject {
@@ -62,6 +70,8 @@ private final class AppStoreOwner: ObservableObject {
 struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .caption2) private var navigationLabelSize: CGFloat = 11
     @AppStorage("strap.bandWelcomeComplete") private var bandWelcomeComplete = false
     @AppStorage("strap.appearanceMode") private var appearanceMode = "system"
     @AppStorage("strap.navigationGlass") private var navigationGlass = false
@@ -87,6 +97,26 @@ struct RootView: View {
     @State private var openPairingAfterWelcome = false
     @State private var showPairing = false
     @State private var homePath: [Route] = []
+    @State private var healthPath: [Route] = []
+    @State private var morePath: [Route] = []
+
+    private var showsTabCapsule: Bool {
+        let route: Route?
+        switch tab {
+        case .home: route = homePath.last
+        case .health: route = healthPath.last
+        case .more: route = morePath.last
+        default: return true
+        }
+
+        switch route {
+        case .health, .healthspan, .stress, .sleepAnalysis,
+             .recovery, .recoveryDay, .strain, .strainDay, .metricHistory, .metricHistoryDay:
+            return false
+        default:
+            return true
+        }
+    }
 
     private var fixtureWelcome: Bool {
         #if DEBUG
@@ -99,14 +129,15 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack(path: $homePath) {
-                HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true })
+                HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true },
+                         openMore: { tab = .more })
                     .strapDestinations()
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.home.label, systemImage: AppTab.home.icon) }
             .tag(AppTab.home)
 
-            NavigationStack {
+            NavigationStack(path: $healthPath) {
                 HealthHubView()
                     .strapDestinations()
             }
@@ -122,7 +153,7 @@ struct RootView: View {
             .tabItem { Label(AppTab.humans.label, systemImage: AppTab.humans.icon) }
             .tag(AppTab.humans)
 
-            NavigationStack {
+            NavigationStack(path: $morePath) {
                 MoreView(openCoach: { showCoach = true })
                     .strapDestinations()
             }
@@ -197,6 +228,16 @@ struct RootView: View {
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
             if args.contains("--preview-health-monitor") { homePath = [.health] }
+            else if args.contains("--preview-activity") { homePath = [.gpsRun] }
+            else if args.contains("--preview-activity-detail"), store.isPreview, StrapMotion.capturingFixture {
+                homePath = [.activityFixture]
+            }
+            else if args.contains("--preview-device-glyphs"), store.isPreview, StrapMotion.capturingFixture {
+                homePath = [.deviceGlyphFixture]
+            }
+            else if args.contains("--preview-sleep-states"), store.isPreview, StrapMotion.capturingFixture {
+                homePath = [.sleepStateFixture]
+            }
             else if args.contains("--preview-recovery") { homePath = [.recovery] }
             else if args.contains("--preview-strain") { homePath = [.strain] }
             else if args.contains("--preview-sleep") { homePath = [.sleepAnalysis] }
@@ -222,7 +263,23 @@ struct RootView: View {
     }
 
     private var navigationBar: some View {
-        HStack(spacing: StrapDesign.Layout.compactSpacing) {
+        HStack(alignment: .bottom, spacing: StrapDesign.Navigation.spacing) {
+            if showsTabCapsule {
+                tabCapsule
+            } else {
+                Spacer(minLength: 0)
+            }
+            coachButton
+        }
+        .padding(.horizontal, StrapDesign.Navigation.inset)
+        .padding(.top, 3)
+        .padding(.bottom, 2)
+        .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
+    }
+
+    private var tabCapsule: some View {
+        let shape = RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+        return HStack(spacing: 0) {
             ForEach(AppTab.allCases, id: \.self) { item in
                 let selected = tab == item
                 Button {
@@ -230,54 +287,143 @@ struct RootView: View {
                     StrapFeedback.selection()
                     tab = item
                 } label: {
-                    navigationItem(item.label, icon: selected ? item.selectedIcon : item.icon, selected: selected)
+                    navigationItem(item, selected: selected)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(item.label)
+                .accessibilityHint("Switch to \(item.label) tab")
                 .accessibilityIdentifier("tab.\(item.rawValue)")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
-
-            Button { showCoach = true } label: {
-                navigationItem("Coach", icon: "bubble.left.and.text.bubble.right", selected: false)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("STRAP AI Coach")
-            .accessibilityIdentifier("nav.aiCoach")
         }
-        .padding(.horizontal, AppLayout.navInset)
-        .padding(.vertical, StrapDesign.Layout.compactSpacing)
+        .padding(.horizontal, 3)
         .background {
-            if navigationGlass {
-                Rectangle().fill(.regularMaterial).ignoresSafeArea(edges: .bottom)
+            if reduceTransparency {
+                shape.fill(Color.appNavBarBG)
             } else {
-                Color.appNavBarBG.ignoresSafeArea(edges: .bottom)
+                let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
+                shape.fill(material)
+                    .overlay {
+                        shape.fill(.linearGradient(
+                            colors: [Color.appRaised.opacity(0.82), Color.appBG.opacity(0.86)],
+                            startPoint: .top, endPoint: .bottom
+                        ))
+                    }
             }
         }
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.appLine).frame(height: AppLayout.navBorder)
+        .overlay {
+            shape.strokeBorder(
+                .linearGradient(colors: [Color.appFG.opacity(0.20), Color.appFG.opacity(0.04)],
+                                startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.8
+            )
+            .allowsHitTesting(false)
         }
-        .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
+        .shadow(color: .black.opacity(0.18), radius: 9, y: 4)
     }
 
-    private func navigationItem(_ title: String, icon: String, selected: Bool) -> some View {
-        VStack(spacing: StrapDesign.Layout.compactSpacing) {
-            Image(systemName: icon)
-                .font(.system(size: AppLayout.navIconSize, weight: .medium))
+    private var coachButton: some View {
+        let shape = RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
+        let glow = LinearGradient(colors: [Color(hex: 0x9281FF), Color(hex: 0x7594FF), Color(hex: 0x64D0F7)],
+                                  startPoint: .topLeading, endPoint: .bottomTrailing)
+        return Button {
+            showCoach = true
+        } label: {
+            ZStack {
+                Circle().strokeBorder(glow, lineWidth: 2)
+                    .blur(radius: reduceTransparency ? 0 : 5)
+                    .opacity(reduceTransparency ? 0 : 0.65)
+                    .frame(width: 30, height: 30)
+                Circle().strokeBorder(glow, lineWidth: 1.1)
+                    .frame(width: 30, height: 30)
+                Image(systemName: "waveform")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
+            .background {
+                if reduceTransparency {
+                    shape.fill(Color(hex: 0x29303C))
+                } else {
+                    shape.fill(.linearGradient(
+                        colors: [Color(hex: 0x38354D), Color(hex: 0x282F3B), Color(hex: 0x1C2831)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
+                }
+            }
+            .overlay {
+                shape.strokeBorder(glow.opacity(0.28), lineWidth: 0.8).allowsHitTesting(false)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("STRAP AI Coach")
+        .accessibilityHint("Open coaching chat and model settings")
+        .accessibilityIdentifier("nav.aiCoach")
+    }
+
+    private func navigationItem(_ item: AppTab, selected: Bool) -> some View {
+        VStack(spacing: 3) {
+            FloatingTabGlyph(tab: item)
+                .stroke(style: StrokeStyle(lineWidth: selected ? 1.55 : 1.35, lineCap: .round, lineJoin: .round))
+                .frame(width: AppLayout.navIconSize, height: AppLayout.navIconSize)
                 .accessibilityHidden(true)
-            Text(title)
-                .font(.caption2.weight(selected ? .semibold : .regular))
+            Text(item.label)
+                .font(StrapTypography.body(navigationLabelSize, weight: selected ? .semibold : .regular))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
         }
-        .foregroundStyle(selected ? Color.appAccent : Color.appMuted)
+        .foregroundStyle(selected ? Color.appFG : Color.appMuted.opacity(0.82))
         .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: AppLayout.controlRadius)
-                    .fill(Color.appAccent.opacity(0.13))
-            }
-        }
         .contentShape(Rectangle())
+    }
+}
+
+private struct FloatingTabGlyph: Shape {
+    let tab: AppTab
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width / 24, y: rect.minY + y * rect.height / 24)
+        }
+
+        func line(_ points: [(CGFloat, CGFloat)]) {
+            guard let first = points.first else { return }
+            path.move(to: point(first.0, first.1))
+            for (x, y) in points.dropFirst() { path.addLine(to: point(x, y)) }
+        }
+
+        switch tab {
+        case .home:
+            line([(1.5, 11), (12, 2), (22.5, 11)])
+            line([(5, 10), (5, 21.5), (19, 21.5), (19, 10)])
+            line([(8, 16.5), (10.5, 14), (13, 15.5), (16, 12)])
+        case .health:
+            path.move(to: point(12, 6))
+            path.addCurve(to: point(3, 12), control1: point(5.5, 0), control2: point(0, 6))
+            path.addQuadCurve(to: point(12, 22), control: point(9, 19.5))
+            path.addQuadCurve(to: point(21, 12), control: point(15, 19.5))
+            path.addCurve(to: point(12, 6), control1: point(24, 6), control2: point(18.5, 0))
+            line([(6, 12.5), (9, 12.5), (10.5, 9.5), (12.5, 16), (14, 11.5), (15.5, 12.5), (18, 12.5)])
+        case .humans:
+            let heads: [(CGFloat, CGFloat, CGFloat)] = [(12, 5.5, 2.4), (4.2, 8, 1.85), (19.8, 8, 1.85)]
+            for (x, y, radius) in heads {
+                let origin = point(x - radius, y - radius)
+                path.addEllipse(in: CGRect(origin: origin,
+                                           size: CGSize(width: rect.width * radius / 12,
+                                                        height: rect.height * radius / 12)))
+            }
+            line([(8.5, 21), (8.5, 12), (10, 10.5), (14, 10.5), (15.5, 12), (15.5, 21)])
+            line([(1.5, 19), (1.5, 13), (3, 11.8), (5.5, 11.8)])
+            line([(18.5, 11.8), (21, 11.8), (22.5, 13), (22.5, 19)])
+        default:
+            line([(2, 5), (22, 5)])
+            line([(2, 12), (22, 12)])
+            line([(2, 19), (22, 19)])
+        }
+        return path
     }
 }
 
@@ -305,10 +451,38 @@ extension View {
             case .iconGallery: IconGalleryView()
             case .metricHistory(let metric):
                 MetricHistoryView(metric: metric)
+            case .recoveryDay(let offset):
+                MetricDetailView(recoveryMode: true, initialDayOffset: offset)
+            case .strainDay(let offset):
+                MetricDetailView(recoveryMode: false, initialDayOffset: offset)
+            case .metricHistoryDay(let metric, let offset):
+                MetricHistoryView(metric: metric, initialDayOffset: offset)
+            #if DEBUG
+            case .activityFixture:
+                ActivityCaptureDetail()
+            case .deviceGlyphFixture:
+                DeviceGlyphCaptureView()
+            case .sleepStateFixture:
+                SleepStateCaptureView()
+            #endif
             }
         }
     }
 }
+
+#if DEBUG
+private struct ActivityCaptureDetail: View {
+    @EnvironmentObject private var store: AppStore
+    var body: some View {
+        if store.isPreview,
+           let session = VisualCaptureFixtures.savedActivity(captureMode: StrapMotion.capturingFixture) {
+            ActivityDetailView(workout: session)
+        } else {
+            ContentUnavailableView("Visual fixture unavailable", systemImage: "eye.slash")
+        }
+    }
+}
+#endif
 
 private struct DailyInsightsView: View {
     @EnvironmentObject private var store: AppStore

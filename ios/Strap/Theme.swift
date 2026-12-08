@@ -21,8 +21,8 @@ extension Color {
         })
     }
 
-    static let appCanvasTop = Color.adaptive(dark: 0x243842, light: 0xDCEDEB)
-    static let appCanvasMid = Color.adaptive(dark: 0x18262E, light: 0xEDF4F4)
+    static let appCanvasTop = Color.adaptive(dark: StrapDesign.Palette.canvasTop, light: 0xDCEDEB)
+    static let appCanvasMid = Color.adaptive(dark: StrapDesign.Palette.canvasMid, light: 0xEDF4F4)
     static let appBG = Color.adaptive(dark: StrapDesign.Palette.canvas, light: 0xF3F7F8)
     static let appSurface = Color.adaptive(dark: StrapDesign.Palette.surface, light: 0xFFFFFF)
     static let appRaised = Color.adaptive(dark: StrapDesign.Palette.raised, light: 0xE2ECEE)
@@ -32,20 +32,24 @@ extension Color {
     static let appMuted = Color.adaptive(dark: StrapDesign.Palette.secondary, light: 0x4B626B)
 
     static let appSleep = Color.adaptive(dark: StrapDesign.Palette.sleep, light: 0x415995)
-    static let appSleepAwake = Color.adaptive(dark: 0xF1B09A, light: 0x9E422B)
-    static let appSleepLight = Color.adaptive(dark: 0xACC8F7, light: 0x4D69A4)
-    static let appSleepDeep = Color.adaptive(dark: 0xA39BFF, light: 0x5143B5)
-    static let appSleepREM = Color.adaptive(dark: 0xE5ACED, light: 0x833B8F)
+    static let appSleepAwake = Color.adaptive(dark: StrapDesign.Palette.awake, light: 0x5B6266)
+    static let appSleepLight = Color.adaptive(dark: StrapDesign.Palette.light, light: 0x6253AA)
+    static let appSleepDeep = Color.adaptive(dark: StrapDesign.Palette.deep, light: 0xA139A1)
+    static let appSleepREM = Color.adaptive(dark: StrapDesign.Palette.rem, light: 0x7834A8)
     static let appSleepUnclassified = appMuted
-    static let appRecoveryGreen = Color.adaptive(dark: StrapDesign.Palette.positive, light: 0x13764E)
-    static let appRecoveryYellow = Color.adaptive(dark: StrapDesign.Palette.caution, light: 0x7C5B09)
-    static let appRecoveryRed = Color.adaptive(dark: StrapDesign.Palette.critical, light: 0xAD3546)
-    static let appGood = appRecoveryGreen
+    static let appRecoveryGreen = Color.adaptive(dark: StrapDesign.Palette.recoveryGreen, light: 0x13764E)
+    static let appRecoveryYellow = Color.adaptive(dark: StrapDesign.Palette.recoveryYellow, light: 0x7C5B09)
+    static let appRecoveryRed = Color.adaptive(dark: StrapDesign.Palette.recoveryRed, light: 0xAD3546)
+    static let appGood = Color.adaptive(dark: StrapDesign.Palette.positive, light: 0x13764E)
     static let appWarn = appRecoveryYellow
     static let appHigh = appRecoveryRed
     static let appAccent = Color.adaptive(dark: StrapDesign.Palette.accent, light: 0x006B63)
-    static let appStrain = Color.adaptive(dark: 0x65BFFA, light: 0x0F6099)
-    static let appRingTrack = appRaised
+    static let appStrain = Color.adaptive(dark: StrapDesign.Palette.strain, light: 0x0F6099)
+    static let appRingTrack = Color.adaptive(dark: StrapDesign.Palette.track, light: 0xD6E1E6)
+    static let appChartGrid = Color.adaptive(dark: StrapDesign.Palette.chartGrid, light: 0x90A2AB)
+    static let appHealthspanAccent = Color.adaptive(dark: StrapDesign.Palette.healthspanAccent, light: 0x147B8B)
+    // The orb keeps its dark artwork in both appearances.
+    static let appHealthspanText = Color(hex: StrapDesign.Palette.healthspanText)
 
     static let healthMonitorGood = appGood
     static let appGoodChipBG = Color.adaptive(dark: 0x1F382E, light: 0xDEF1E8)
@@ -72,18 +76,18 @@ enum AppLayout {
     static let dashboardRowSpacing: CGFloat = 10
     static let dashboardRowRadius = controlRadius
 
-    static let navHeight: CGFloat = 52
+    static let navHeight = StrapDesign.Navigation.height
     static let navInset: CGFloat = 10
-    static let navIconSize: CGFloat = 19
+    static let navIconSize = StrapDesign.Navigation.iconSize
     static let navBorder: CGFloat = 1
     static let coachSheetFraction: CGFloat = 0.72
     static let sheetRadius: CGFloat = 24
 
-    static let heroRingDiameter: CGFloat = 84
+    static let heroRingDiameter: CGFloat = StrapDesign.Ring.compactDiameter
     static let detailRingDiameter: CGFloat = 104
-    static let ringStrokeWidth: CGFloat = 6
-    static let ringGap = StrapDesign.Layout.itemSpacing
-    static let heroMetricFontSize: CGFloat = 26
+    static let ringStrokeWidth: CGFloat = StrapDesign.Ring.compactStroke
+    static let ringGap = StrapDesign.Ring.spacing
+    static let heroMetricFontSize: CGFloat = StrapDesign.Ring.valueSize
     static let percentSignScale: CGFloat = 0.70
 
     static let chartPlotHeight: CGFloat = 120
@@ -96,11 +100,15 @@ enum AppLayout {
     static let sleepStageRowHeight: CGFloat = 24
     static let sleepHeartRatePlotHeight: CGFloat = 144
     static let sleepStageTrackHeight: CGFloat = 8
+    static let sleepDistributionTrackHeight: CGFloat = 15
+    static let sleepStageBadgeDiameter: CGFloat = 24
+    static let sleepMainHeartRatePlotHeight: CGFloat = 160
+    static let sleepHeartRateAxisWidth: CGFloat = 26
 }
 
 enum StrapMotion {
-    static let selection = Animation.easeOut(duration: 0.18)
-    static let indicator = Animation.easeInOut(duration: 0.32)
+    static let selection = Animation.easeOut(duration: StrapDesign.Motion.selectionSeconds)
+    static let indicator = Animation.easeInOut(duration: StrapDesign.Motion.valueSeconds)
 
     static let capturingFixture: Bool = {
         #if DEBUG
@@ -114,6 +122,19 @@ enum StrapMotion {
 enum StrapFeedback {
     @MainActor static func selection() {
         UISelectionFeedbackGenerator().selectionChanged()
+    }
+}
+
+enum StrapPreviewClock {
+    /// Stable dates for simulator screenshot fixtures only. Live views always
+    /// use wall-clock time, including when a capture flag is accidentally set.
+    static func now(isPreview: Bool) -> Date {
+        #if DEBUG
+        if isPreview && StrapMotion.capturingFixture {
+            return Date(timeIntervalSince1970: 1_796_083_200) // 2026-12-01 00:00 UTC
+        }
+        #endif
+        return Date()
     }
 }
 

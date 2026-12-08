@@ -298,6 +298,8 @@ struct DeviceSettingsView: View {
                         }
                         .font(StrapTypography.body(11, weight: .bold))
                         .foregroundStyle(Color.appAccent)
+                        .frame(minHeight: StrapDesign.Layout.minimumTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 2)
@@ -571,10 +573,11 @@ private struct ResearchBridgeDiagnosticsView: View {
     private var diagnosticSummary: String {
         [
             "STRAP research snapshot",
-            "Connected: \(band.isConnected)",
-            "Contact: \(band.wristState.rawValue)",
-            "Charging: \(band.isConnected ? String(band.isCharging) : "unknown")",
-            "Battery percent: \(band.batteryPercent.map { String($0) } ?? "unknown")",
+            "Connection: \(band.connectionPresentation.title)",
+            "Bluetooth link: \(band.isConnected)",
+            "Contact: \(band.isConnected ? band.wristState.rawValue : "unknown")",
+            "Charging: \(band.chargingPresentation.map { String($0) } ?? "unknown")",
+            "Battery: \(band.batteryPresentation.accessibilityText)",
             "Live HR notifications: \(band.liveHRNotificationCount)"
         ].joined(separator: "\n")
     }
