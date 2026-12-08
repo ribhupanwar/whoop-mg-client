@@ -7,7 +7,9 @@ import CryptoKit
 /// the biometric pipeline or the history acknowledgement frontier.
 enum RevisionEvidenceReplay {
     static let dataCharacteristic = "fd4b0005-cce1-4033-93ce-002d5875f58a"
-    private static let revisions: Set<UInt8> = [9, 10, 11, 12, 16, 17, 19, 20, 21, 22, 24, 25, 26]
+    // Recognition in the app binary is not a decoded Gen5 payload. Legacy
+    // WHOOP 4 V9/V12/V24/V25 and R10/R11 maps cannot be assumed on this wire.
+    private static let decodedLayoutRevisions: Set<UInt8> = [16, 17, 20, 21, 22, 26]
     private static let maximumLineBytes = 1_048_576
     private static let maximumHexBytes = 131_070
 
@@ -178,10 +180,10 @@ enum RevisionEvidenceReplay {
                     result.invalidEnvelopes += 1
                     continue
                 }
-                // Unknown historical revisions are indexed byte-for-byte,
-                // while the unsupported count remains explicit. No decoder
+                // Historical revisions without a Gen5 layout are indexed byte-for-byte,
+                // including recognized legacy identifiers and R28. No decoder
                 // or physiology is inferred from a shared envelope.
-                if !revisions.contains(inner[1]) {
+                if !decodedLayoutRevisions.contains(inner[1]) {
                     result.unsupportedByRevision[revision, default: 0] += 1
                 }
                 result.observedByRevision[revision, default: 0] += 1
