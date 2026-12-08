@@ -97,6 +97,17 @@ struct RootView: View {
     @State private var openPairingAfterWelcome = false
     @State private var showPairing = false
     @State private var homePath: [Route] = []
+    @State private var healthPath: [Route] = []
+    @State private var morePath: [Route] = []
+
+    private var showsTabCapsule: Bool {
+        switch tab {
+        case .home: return homePath.isEmpty
+        case .health: return healthPath.isEmpty
+        case .more: return morePath.isEmpty
+        default: return true
+        }
+    }
 
     private var fixtureWelcome: Bool {
         #if DEBUG
@@ -117,7 +128,7 @@ struct RootView: View {
             .tabItem { Label(AppTab.home.label, systemImage: AppTab.home.icon) }
             .tag(AppTab.home)
 
-            NavigationStack {
+            NavigationStack(path: $healthPath) {
                 HealthHubView()
                     .strapDestinations()
             }
@@ -133,7 +144,7 @@ struct RootView: View {
             .tabItem { Label(AppTab.humans.label, systemImage: AppTab.humans.icon) }
             .tag(AppTab.humans)
 
-            NavigationStack {
+            NavigationStack(path: $morePath) {
                 MoreView(openCoach: { showCoach = true })
                     .strapDestinations()
             }
@@ -244,73 +255,97 @@ struct RootView: View {
 
     private var navigationBar: some View {
         HStack(alignment: .bottom, spacing: StrapDesign.Navigation.spacing) {
-            HStack(spacing: 0) {
-                ForEach(AppTab.allCases, id: \.self) { item in
-                    let selected = tab == item
-                    Button {
-                        guard !selected else { return }
-                        StrapFeedback.selection()
-                        tab = item
-                    } label: {
-                        navigationItem(item.label, icon: selected ? item.selectedIcon : item.icon, selected: selected)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(item.label)
-                    .accessibilityHint("Switch to \(item.label) tab")
-                    .accessibilityIdentifier("tab.\(item.rawValue)")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
+            if showsTabCapsule {
+                tabCapsule
+            } else {
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background {
-                if reduceTransparency {
-                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                        .fill(Color.appNavBarBG)
-                } else if navigationGlass {
-                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                        .fill(.regularMaterial)
-                } else {
-                    RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                        .fill(Color.appNavBarBG.opacity(0.96))
-                }
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
-                    .strokeBorder(Color.appLine, lineWidth: 0.5)
-            }
-
             coachButton
         }
-        .padding(.horizontal, AppLayout.screenInset)
-        .padding(.top, 4)
-        .padding(.bottom, 5)
+        .padding(.horizontal, StrapDesign.Navigation.inset)
+        .padding(.top, 3)
+        .padding(.bottom, 2)
         .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
     }
 
+    private var tabCapsule: some View {
+        let shape = RoundedRectangle(cornerRadius: StrapDesign.Navigation.pillRadius)
+        return HStack(spacing: 0) {
+            ForEach(AppTab.allCases, id: \.self) { item in
+                let selected = tab == item
+                Button {
+                    guard !selected else { return }
+                    StrapFeedback.selection()
+                    tab = item
+                } label: {
+                    navigationItem(item, selected: selected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.label)
+                .accessibilityHint("Switch to \(item.label) tab")
+                .accessibilityIdentifier("tab.\(item.rawValue)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 3)
+        .background {
+            if reduceTransparency {
+                shape.fill(Color.appNavBarBG)
+            } else {
+                let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
+                shape.fill(material)
+                    .overlay {
+                        shape.fill(.linearGradient(
+                            colors: [Color.appRaised.opacity(0.82), Color.appBG.opacity(0.86)],
+                            startPoint: .top, endPoint: .bottom
+                        ))
+                    }
+            }
+        }
+        .overlay {
+            shape.strokeBorder(
+                .linearGradient(colors: [Color.appFG.opacity(0.20), Color.appFG.opacity(0.04)],
+                                startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.8
+            )
+            .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 9, y: 4)
+    }
+
     private var coachButton: some View {
-        Button { showCoach = true } label: {
+        let shape = RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
+        let glow = LinearGradient(colors: [Color(hex: 0x9281FF), Color(hex: 0x7594FF), Color(hex: 0x64D0F7)],
+                                  startPoint: .topLeading, endPoint: .bottomTrailing)
+        return Button {
+            showCoach = true
+        } label: {
             ZStack {
-                Circle()
-                    .strokeBorder(Color.appAccent.opacity(0.35), lineWidth: 1)
-                    .frame(width: 36, height: 36)
-                Circle()
-                    .trim(from: 0.05, to: 0.79)
-                    .stroke(Color.appAccent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 36, height: 36)
-                // Original STRAP presentation; no vendor glyph or asset.
-                Image(systemName: "sparkles")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(Color.appFG)
+                Circle().strokeBorder(glow, lineWidth: 2)
+                    .blur(radius: reduceTransparency ? 0 : 5)
+                    .opacity(reduceTransparency ? 0 : 0.65)
+                    .frame(width: 30, height: 30)
+                Circle().strokeBorder(glow, lineWidth: 1.1)
+                    .frame(width: 30, height: 30)
+                Image(systemName: "waveform")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white)
             }
             .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
-            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius)
-                    .strokeBorder(Color.appAccent.opacity(0.25), lineWidth: 0.5)
+            .background {
+                if reduceTransparency {
+                    shape.fill(Color(hex: 0x29303C))
+                } else {
+                    shape.fill(.linearGradient(
+                        colors: [Color(hex: 0x38354D), Color(hex: 0x282F3B), Color(hex: 0x1C2831)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
+                }
             }
-            .contentShape(RoundedRectangle(cornerRadius: StrapDesign.Navigation.coachRadius))
+            .overlay {
+                shape.strokeBorder(glow.opacity(0.28), lineWidth: 0.8).allowsHitTesting(false)
+            }
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("STRAP AI Coach")
@@ -318,26 +353,68 @@ struct RootView: View {
         .accessibilityIdentifier("nav.aiCoach")
     }
 
-    private func navigationItem(_ title: String, icon: String, selected: Bool) -> some View {
-        VStack(spacing: StrapDesign.Layout.compactSpacing) {
-            Image(systemName: icon)
-                .font(.system(size: AppLayout.navIconSize, weight: .medium))
+    private func navigationItem(_ item: AppTab, selected: Bool) -> some View {
+        VStack(spacing: 3) {
+            FloatingTabGlyph(tab: item)
+                .stroke(style: StrokeStyle(lineWidth: selected ? 1.55 : 1.35, lineCap: .round, lineJoin: .round))
+                .frame(width: AppLayout.navIconSize, height: AppLayout.navIconSize)
                 .accessibilityHidden(true)
-            Text(title)
+            Text(item.label)
                 .font(StrapTypography.body(navigationLabelSize, weight: selected ? .semibold : .regular))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
         }
-        .foregroundStyle(selected ? Color.appFG : Color.appMuted)
-        .frame(maxWidth: .infinity, minHeight: max(44, AppLayout.navHeight))
-        .background {
-            if selected {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.appAccent.opacity(0.14))
-                    .padding(.horizontal, 2)
-            }
-        }
+        .foregroundStyle(selected ? Color.appFG : Color.appMuted.opacity(0.82))
+        .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
         .contentShape(Rectangle())
+    }
+}
+
+private struct FloatingTabGlyph: Shape {
+    let tab: AppTab
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width / 24, y: rect.minY + y * rect.height / 24)
+        }
+
+        func line(_ points: [(CGFloat, CGFloat)]) {
+            guard let first = points.first else { return }
+            path.move(to: point(first.0, first.1))
+            for (x, y) in points.dropFirst() { path.addLine(to: point(x, y)) }
+        }
+
+        switch tab {
+        case .home:
+            line([(1.5, 11), (12, 2), (22.5, 11)])
+            line([(5, 10), (5, 21.5), (19, 21.5), (19, 10)])
+            line([(8, 16.5), (10.5, 14), (13, 15.5), (16, 12)])
+        case .health:
+            path.move(to: point(12, 6))
+            path.addCurve(to: point(3, 12), control1: point(5.5, 0), control2: point(0, 6))
+            path.addQuadCurve(to: point(12, 22), control: point(9, 19.5))
+            path.addQuadCurve(to: point(21, 12), control: point(15, 19.5))
+            path.addCurve(to: point(12, 6), control1: point(24, 6), control2: point(18.5, 0))
+            line([(6, 12.5), (9, 12.5), (10.5, 9.5), (12.5, 16), (14, 11.5), (15.5, 12.5), (18, 12.5)])
+        case .humans:
+            let heads: [(CGFloat, CGFloat, CGFloat)] = [(12, 5.5, 2.4), (4.2, 8, 1.85), (19.8, 8, 1.85)]
+            for (x, y, radius) in heads {
+                let origin = point(x - radius, y - radius)
+                path.addEllipse(in: CGRect(origin: origin,
+                                           size: CGSize(width: rect.width * radius / 12,
+                                                        height: rect.height * radius / 12)))
+            }
+            line([(8.5, 21), (8.5, 12), (10, 10.5), (14, 10.5), (15.5, 12), (15.5, 21)])
+            line([(1.5, 19), (1.5, 13), (3, 11.8), (5.5, 11.8)])
+            line([(18.5, 11.8), (21, 11.8), (22.5, 13), (22.5, 19)])
+        default:
+            line([(2, 5), (22, 5)])
+            line([(2, 12), (22, 12)])
+            line([(2, 19), (22, 19)])
+        }
+        return path
     }
 }
 

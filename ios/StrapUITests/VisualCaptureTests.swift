@@ -44,7 +44,12 @@ final class VisualCaptureTests: XCTestCase {
     func testHomeScoreRoutesAndSleepTimelineSelection() throws {
         let app = launch()
         let anchors = homeAnchors(in: app)
-        try capture("home-scores", in: app, anchors: anchors)
+        let date = app.staticTexts["home.today"]
+        XCTAssertTrue(date.waitForExistence(timeout: 5))
+        XCTAssertEqual(date.frame.midX, app.frame.midX, accuracy: 2)
+        try capture("home-scores", in: app, anchors: anchors.merging([
+            "date": date, "coach": app.buttons["nav.aiCoach"], "last-tab": app.buttons["tab.more"]
+        ]) { _, new in new })
 
         let coach = app.buttons["nav.aiCoach"]
         XCTAssertGreaterThanOrEqual(coach.frame.width, 44)
@@ -69,7 +74,9 @@ final class VisualCaptureTests: XCTestCase {
         let summary = element("sleep.summary", in: app)
         XCTAssertTrue(summary.waitForExistence(timeout: 10))
         assertReferenceDetailRing(summary, in: app)
-        try capture("sleep-analysis", in: app, anchors: ["score": summary])
+        XCTAssertTrue(app.buttons["tab.home"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nav.aiCoach"].isHittable)
+        try capture("sleep-analysis", in: app, anchors: ["score": summary, "coach": coach])
 
         let heartRate = element("sleep.heartRate", in: app)
         reveal(heartRate, in: app)
@@ -89,6 +96,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
         try capture("sleep-timeline", in: app, anchors: ["hypnogram": timeline])
         goBack(in: app)
+        XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 5))
 
         for name in ["recovery", "strain"] {
             let link = try XCTUnwrap(anchors[name])
@@ -646,7 +654,7 @@ final class VisualCaptureTests: XCTestCase {
         app.launchArguments += arguments
         app.launchEnvironment["TZ"] = "UTC"
         app.launch()
-        if preview { XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 15)) }
+        if preview { XCTAssertTrue(app.buttons["nav.aiCoach"].waitForExistence(timeout: 15)) }
         return app
     }
 

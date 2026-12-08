@@ -406,97 +406,116 @@ struct HomeView: View {
     // MARK: Top bar
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            NavigationLink(value: Route.profile) {
-                ProfileAvatarView(size: 32)
-            }.buttonStyle(.plain).accessibilityLabel("Profile")
-            NavigationLink(value: Route.dayStreak) {
-                HStack(spacing: 4) {
-                    Image("health_strain").resizable().aspectRatio(contentMode: .fit).frame(width: 14, height: 14).foregroundStyle(Color.orange)
-                    Text(appStreak.formatted())
-                        .font(StrapTypography.metric(14, weight: .bold))
-                        .foregroundStyle(Color.appFG)
+        ZStack {
+            HStack {
+                HStack(spacing: 0) {
+                    NavigationLink(value: Route.profile) {
+                        ProfileAvatarView(size: 32)
+                            .frame(minHeight: AppLayout.actionMinHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Profile")
+
+                    NavigationLink(value: Route.dayStreak) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.orange)
+                            Text(appStreak.formatted())
+                                .font(StrapTypography.metric(13, weight: .bold))
+                                .foregroundStyle(Color.appFG)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 30)
+                        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 11))
+                        .frame(minHeight: AppLayout.actionMinHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Day Streak")
+                    .accessibilityValue("\(appStreak) days")
                 }
-                .padding(.horizontal, 8).padding(.vertical, 7)
-                .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: 10))
+
+                Spacer(minLength: 0)
+
+                BandBatteryReading(band: store.band) { reading in
+                    let charging = !demo && store.band.chargingPresentation == true
+                    let connection = store.band.connectionPresentation
+                    Button {
+                        showDeviceSettings = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(reading.compactText)
+                                .font(StrapTypography.metric(12, weight: .bold))
+                                .lineLimit(1)
+                            HomeBandStatusGlyph(battery: reading, connection: connection, charging: charging)
+                        }
+                        .foregroundStyle(Color.appMuted)
+                        .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("home.deviceSettings")
+                    .accessibilityLabel("\(reading.accessibilityText), \(connection.title), device settings")
+                    .accessibilityValue(charging ? "Charging" : "")
+                }
+            }
+
+            homeDateControl
+        }
+    }
+
+    private var homeDateControl: some View {
+        HStack(spacing: 0) {
+            Button {
+                if dayOffset > -6 { dayOffset -= 1 }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .bold))
+                    .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Day Streak")
-            .accessibilityValue("\(appStreak) days")
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .disabled(dayOffset <= -6)
+            .accessibilityLabel("Previous day")
+            .accessibilityIdentifier("home.previousDay")
+            .foregroundStyle(dayOffset <= -6 ? Color.appMuted.opacity(0.45) : Color.appFG)
 
-            Spacer()
+            Text(dayLabel)
+                .font(StrapTypography.body(11, weight: .bold))
+                .tracking(0.8)
+                .foregroundStyle(Color.appFG)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .frame(width: 72, height: 28)
+                .background(Color.appMuted.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityIdentifier("home.today")
 
-            HStack(spacing: 0) {
-                Button {
-                    if dayOffset > -6 { dayOffset -= 1 }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
-                .accessibilityAddTraits(.isButton)
-                .disabled(dayOffset <= -6)
-                .accessibilityLabel("Previous day")
-                .accessibilityIdentifier("home.previousDay")
-                .foregroundStyle(dayOffset <= -6 ? Color.appLine : Color.appFG)
-
-                Text(dayLabel)
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .tracking(0.9)
-                    .foregroundStyle(Color.appFG)
-                    .frame(minWidth: 58)
-                    .accessibilityIdentifier("home.today")
-
-                Button {
-                    if dayOffset < 0 { dayOffset += 1 }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
-                .accessibilityAddTraits(.isButton)
-                .disabled(dayOffset >= 0)
-                .accessibilityLabel("Next day")
-                .accessibilityIdentifier("home.nextDay")
-                .foregroundStyle(dayOffset >= 0 ? Color.appLine : Color.appFG)
-            }
-            .padding(2)
-            .background(Capsule().fill(Color.appRaised))
-
-            Spacer()
-
-            BandBatteryReading(band: store.band) { reading in
-                let charging = !demo && store.band.chargingPresentation == true
-                let connection = store.band.connectionPresentation
-                Button {
-                    showDeviceSettings = true
-                } label: {
-                    HStack(spacing: 6) {
-                        // Device telemetry keeps one source even while metric
-                        // samples are previewed; the glyph and text must agree.
-                        Text(reading.compactText)
-                            .font(StrapTypography.metric(12, weight: .bold))
-                            .lineLimit(1)
-                        HomeBandStatusGlyph(battery: reading, connection: connection,
-                                            charging: charging)
-                    }
-                    .foregroundStyle(Color.appMuted)
-                    .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
+            Button {
+                if dayOffset < 0 { dayOffset += 1 }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .bold))
+                    .frame(width: AppLayout.actionMinHeight, height: AppLayout.actionMinHeight)
                     .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("home.deviceSettings")
-                .accessibilityLabel("\(reading.accessibilityText), \(connection.title), device settings")
-                .accessibilityValue(charging ? "Charging" : "")
             }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .disabled(dayOffset >= 0)
+            .accessibilityLabel("Next day")
+            .accessibilityIdentifier("home.nextDay")
+            .foregroundStyle(dayOffset >= 0 ? Color.appMuted.opacity(0.45) : Color.appFG)
         }
-        .padding(.bottom, 10)
+        .background {
+            RoundedRectangle(cornerRadius: 11)
+                .fill(Color.appRaised)
+                .frame(width: 132, height: 28)
+                .allowsHitTesting(false)
+        }
     }
 
     private var titleBlock: some View {
@@ -805,7 +824,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title.uppercased())
-                    .font(StrapTypography.body(11.5, weight: .bold))
+                    .font(StrapTypography.body(12, weight: .bold))
                     .tracking(0.6)
                     .foregroundStyle(Color.appFG)
                 Spacer()
@@ -842,7 +861,7 @@ struct HomeView: View {
             }
         }
         .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 83, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 85, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
     }
@@ -868,21 +887,21 @@ struct HomeView: View {
             }
             Button(action: openInsights) {
                 HStack(spacing: 10) {
-                    Image(systemName: "moon")
+                    Image(systemName: "sun.max")
                         .font(.system(size: 16))
-                        .foregroundStyle(Color(hex: 0x89B9DD))
+                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
                     Text(dayInReviewTitle)
                         .font(StrapTypography.body(13.5, weight: .medium))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x89B9DD))
+                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .background(
-                    LinearGradient(colors: [Color.adaptive(dark: 0x302751, light: 0xECE8F5), Color.adaptive(dark: 0x234C58, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(colors: [Color.adaptive(dark: 0x807765, light: 0xF2E5D8), Color.adaptive(dark: 0x324855, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 )
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))

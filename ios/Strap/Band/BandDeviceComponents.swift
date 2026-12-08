@@ -116,7 +116,7 @@ struct HomeBandStatusGlyph: View {
     let battery: BandBatteryPresentation
     let connection: BandConnectionPresentation
     let charging: Bool
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 24
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 23
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -160,8 +160,8 @@ struct HomeBandStatusGlyph: View {
             }
             Circle()
                 .fill(connection.tint)
-                .frame(width: size * 0.27, height: size * 0.27)
-                .padding(.top, size * 0.15)
+                .frame(width: size * 0.23, height: size * 0.23)
+                .padding(.top, size * 0.14)
         }
         .frame(width: size, height: size * 26 / 24)
         .accessibilityHidden(true)

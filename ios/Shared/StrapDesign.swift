@@ -83,12 +83,13 @@ enum StrapDesign {
     }
 
     enum Navigation {
-        static let height: CGFloat = 52
-        static let iconSize: CGFloat = 19
-        static let spacing: CGFloat = 10
-        static let pillRadius: CGFloat = 28
-        static let coachSize: CGFloat = 52
-        static let coachRadius: CGFloat = 17
+        static let height: CGFloat = 58
+        static let iconSize: CGFloat = 22
+        static let inset: CGFloat = 11
+        static let spacing: CGFloat = 12
+        static let pillRadius: CGFloat = 24
+        static let coachSize: CGFloat = 58
+        static let coachRadius: CGFloat = 23
     }
 
     enum Chart {
