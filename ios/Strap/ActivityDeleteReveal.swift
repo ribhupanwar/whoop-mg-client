@@ -15,6 +15,7 @@ enum ActivitySwipeIntent: Equatable {
 /// never deletes a record. Vertical scrolling does not reveal deletion.
 struct ActivityDeleteReveal: ViewModifier {
     let delete: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var revealed = false
     func body(content: Content) -> some View {
         HStack(spacing: 8) {
@@ -28,7 +29,9 @@ struct ActivityDeleteReveal: ViewModifier {
         }
         .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
             guard let intent = ActivitySwipeIntent.resolve(value.translation) else { return }
-            withAnimation(.easeInOut(duration: 0.18)) { revealed = intent == .showDelete }
+            withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                revealed = intent == .showDelete
+            }
         })
         .accessibilityAction(named: Text("Show delete activity")) { revealed = true }
     }

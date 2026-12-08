@@ -11,9 +11,9 @@ struct HealthHubView: View {
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
+                healthspanHero
                 healthMonitorCard
                 stressMonitorCard
-                healthspanHero
                 if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel) {
                     passiveECGCard
                 }
@@ -63,39 +63,76 @@ struct HealthHubView: View {
     }
 
     private var healthspanHero: some View {
-        NavigationLink(value: Route.healthspan) {
-            Panel {
-                HStack(spacing: StrapDesign.Layout.itemSpacing) {
-                    Image(systemName: StrapIcon.Metric.healthspan)
-                        .foregroundStyle(Color.appAccent)
-                        .accessibilityHidden(true)
-                    Text("Healthspan").font(.headline)
-                    Spacer()
-                    Image(systemName: StrapIcon.Navigation.chevronRight)
-                        .foregroundStyle(Color.appMuted)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
-                    Text("Fitness age").font(.subheadline)
-                    if let years = demo ? 25 : fitnessSnapshot?.years {
-                        Text(years, format: .number.precision(.fractionLength(1)))
-                            .font(StrapTypography.metric(30))
-                            .accessibilityLabel("Fitness age " + years.formatted(.number.precision(.fractionLength(1))) + " years")
-                    } else {
-                        Text("Building your baseline")
-                            .font(.footnote)
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink(value: Route.healthspan) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("HEALTHSPAN")
+                            .font(StrapTypography.body(15, weight: .bold))
+                            .tracking(StrapTypography.headingTracking)
+                        Spacer()
+                        Image(systemName: StrapIcon.Navigation.chevronRight)
                             .foregroundStyle(Color.appMuted)
+                            .accessibilityHidden(true)
                     }
-                    Text("Pace of aging requires a validated trend.")
-                        .font(.footnote)
-                        .foregroundStyle(Color.appMuted)
+                    HealthspanOrb(years: demo ? 25 : fitnessSnapshot?.years,
+                                  chronologicalYears: demo ? 30 : fitnessSnapshot?.comparisonAge,
+                                  showsComparison: false)
+                        .frame(height: typeSize.isAccessibilitySize ? 280 : 310)
+                    if !demo && fitnessSnapshot == nil {
+                        Text("Building your baseline")
+                            .font(StrapTypography.body(16, weight: .semibold))
+                        Text("Collect qualifying resting heart rate and activity data to reveal your fitness-age estimate.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Your fitness-age estimate")
+                            .font(StrapTypography.body(14, weight: .semibold))
+                        Text("STRAP’s independent estimate · not a clinical biological-age measurement")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .padding(.top, StrapDesign.Layout.itemSpacing)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.appFG)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens Healthspan details")
+            .accessibilityIdentifier("healthspan.open")
+
+            NavigationLink(value: Route.healthspan) {
+                Panel {
+                    HStack {
+                        Text("PACE OF AGING")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .tracking(StrapTypography.headingTracking)
+                        Spacer()
+                        Image(systemName: StrapIcon.Navigation.chevronRight)
+                            .foregroundStyle(Color.appMuted)
+                            .accessibilityHidden(true)
+                    }
+                    Text("—")
+                        .font(StrapTypography.metric(36))
+                    Text("Pending validation")
+                        .font(StrapTypography.body(13, weight: .semibold))
+                        .foregroundStyle(Color.appMuted)
+                    Text("A validated long-term trend is required.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.appFG)
+            .accessibilityIdentifier("healthHub.pace")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.appFG)
-        .accessibilityIdentifier("healthspan.open")
+        .padding(.bottom, AppLayout.cardSpacing)
     }
 
     private var fitnessSnapshot: FitnessAgeSnapshot? { store.fitnessSnapshot }

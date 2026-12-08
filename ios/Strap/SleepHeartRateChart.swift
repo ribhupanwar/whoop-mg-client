@@ -7,9 +7,11 @@ struct SleepHeartRateChart: View {
     private let segments: [[SleepHRPoint]]
     private let low: Double
     private let high: Double
+    private let compact: Bool
 
-    init(domain: SleepTimeDomain, heartRate: [SleepHRPoint]) {
+    init(domain: SleepTimeDomain, heartRate: [SleepHRPoint], compact: Bool = false) {
         self.domain = domain
+        self.compact = compact
         let points = heartRate.map { (unix: $0.unix, bpm: $0.bpm) }
         let indices = Self.sanitizedIndices(points, start: domain.startUnix, end: domain.endUnix - 1)
         readings = indices.map { heartRate[$0] }
@@ -89,11 +91,13 @@ struct SleepHeartRateChart: View {
             EmptyState(title: "Overnight heart rate unavailable", detail: "Heart rate appears when recorded samples cover the sleep window.")
         } else {
             SleepTimePlot(domain: domain, title: "Overnight heart rate", identifier: "sleep.heartRate",
-                          height: AppLayout.sleepHeartRatePlotHeight) { unix in
+                          height: compact ? AppLayout.sleepMainHeartRatePlotHeight : AppLayout.sleepHeartRatePlotHeight,
+                          showsHeading: !compact,
+                          axisWidth: compact ? AppLayout.sleepHeartRateAxisWidth : AppLayout.sleepChartAxisWidth) { unix in
                 Self.bpm(at: unix, readings: readings).map { "\(Int($0.rounded())) bpm" } ?? "No reading"
             } axis: {
                 VStack(alignment: .trailing) {
-                    Text("\(Int(high)) bpm")
+                    Text(compact ? "\(Int(high))" : "\(Int(high)) bpm")
                     Spacer()
                     Text("\(Int((high + low) / 2))")
                     Spacer()
@@ -109,7 +113,17 @@ struct SleepHeartRateChart: View {
                         guides.move(to: CGPoint(x: 0, y: y))
                         guides.addLine(to: CGPoint(x: size.width, y: y))
                     }
-                    context.stroke(guides, with: .color(.appLine), lineWidth: 1)
+                    context.stroke(guides, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
+
+                    if compact {
+                        var bounds = Path()
+                        for x in [0.0, size.width] {
+                            bounds.move(to: CGPoint(x: x, y: 0))
+                            bounds.addLine(to: CGPoint(x: x, y: size.height))
+                        }
+                        context.stroke(bounds, with: .color(Color.appMuted.opacity(0.6)),
+                                       style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                    }
 
                     var path = Path()
                     var dots = Path()
@@ -124,7 +138,7 @@ struct SleepHeartRateChart: View {
                             else { path.addLine(to: position) }
                         }
                     }
-                    context.stroke(path, with: .color(.appSleep), lineWidth: 1.5)
+                    context.stroke(path, with: .color(.appSleep), lineWidth: StrapDesign.Chart.lineWidth)
                     context.fill(dots, with: .color(.appSleep))
                 }
             }

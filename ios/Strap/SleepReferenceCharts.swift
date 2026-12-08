@@ -52,7 +52,7 @@ struct SleepTrendChart: View {
                             grid.move(to: CGPoint(x: 0, y: y))
                             grid.addLine(to: CGPoint(x: size.width, y: y))
                         }
-                        context.stroke(grid, with: .color(.appLine), lineWidth: 1)
+                        context.stroke(grid, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
                         if style == .line {
                             drawLine(values, color: color, slot: slot, height: size.height, context: context)
                             drawLine(secondary, color: secondaryColor, slot: slot, height: size.height, context: context)
@@ -64,7 +64,7 @@ struct SleepTrendChart: View {
                     }
                     .overlay(alignment: .leading) {
                         if let selected {
-                            Rectangle().fill(Color.appFG.opacity(0.72)).frame(width: 1)
+                            Rectangle().fill(Color.appFG.opacity(0.72)).frame(width: StrapDesign.Chart.selectedLineWidth)
                                 .offset(x: slot * (CGFloat(selected) + 0.5))
                                 .allowsHitTesting(false)
                         }
@@ -181,7 +181,7 @@ struct SleepTrendChart: View {
             dots.addEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: 2 * radius, height: 2 * radius))
             previous = point
         }
-        context.stroke(path, with: .color(color), lineWidth: 1.5)
+        context.stroke(path, with: .color(color), lineWidth: StrapDesign.Chart.lineWidth)
         context.fill(dots, with: .color(color))
     }
 

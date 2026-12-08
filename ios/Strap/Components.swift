@@ -189,6 +189,7 @@ struct EmptyState: View {
 
 /// Activity ring. `progress == nil` renders an empty track (live, unmeasured).
 struct RingView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let progress: Double?
     let color: Color
     var lineWidth: CGFloat = AppLayout.ringStrokeWidth
@@ -213,6 +214,7 @@ struct RingView: View {
                 .foregroundStyle(Color.appFG)
         }
         .frame(width: size, height: size)
+        .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.indicator, value: progress)
     }
 }
 
@@ -315,7 +317,7 @@ struct LineChart: View {
                         p.move(to: CGPoint(x: leftPad, y: y))
                         p.addLine(to: CGPoint(x: w, y: y))
                     }
-                    .stroke(Color.appLine, lineWidth: 1)
+                    .stroke(Color.appChartGrid.opacity(StrapDesign.Chart.gridOpacity), lineWidth: StrapDesign.Chart.gridLineWidth)
                 }
                 if values.count > 1 {
                     Path { p in
@@ -330,11 +332,11 @@ struct LineChart: View {
                             }
                         }
                     }
-                    .stroke(color, style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round))
+                    .stroke(color, style: StrokeStyle(lineWidth: StrapDesign.Chart.lineWidth, lineCap: .round, lineJoin: .round))
                 }
                 ForEach(Array(yLabels.enumerated()), id: \.offset) { idx, label in
                     Text(label)
-                        .font(StrapTypography.body(9))
+                        .font(StrapTypography.body(StrapDesign.Chart.axisFontSize))
                         .foregroundStyle(Color.appMuted)
                         .position(
                             x: leftPad / 2,
@@ -343,7 +345,7 @@ struct LineChart: View {
                 }
                 ForEach(Array(xLabels.enumerated()), id: \.offset) { idx, label in
                     Text(label)
-                        .font(StrapTypography.body(9))
+                        .font(StrapTypography.body(StrapDesign.Chart.axisFontSize))
                         .foregroundStyle(Color.appMuted)
                         .position(
                             x: leftPad + plotW * CGFloat(idx) / CGFloat(max(xLabels.count - 1, 1)),
