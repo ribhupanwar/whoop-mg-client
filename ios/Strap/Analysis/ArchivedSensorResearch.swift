@@ -164,6 +164,11 @@ enum ArchivedSensorResearch {
         let startUnix: Int
         let endUnix: Int
 
+        init(startUnix: Int, endUnix: Int) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+        }
+
         mutating func pulse(source: String, header: BandRecordHeader,
                             duration: Int, bpm: Double) {
             guard bpm.isFinite, bpm > 0, (0..<32768).contains(header.subsecQ15),
