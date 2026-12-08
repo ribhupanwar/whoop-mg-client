@@ -167,3 +167,80 @@ extension ArchivedSensorResearchTests {
         XCTAssertThrowsError(try ArchivedSensorResearch.runWindow(database: db, startUnix: 103, endUnix: 100))
     }
 }
+
+extension ArchivedSensorResearchTests {
+    func testOpticalPulseAlignmentRequiresSameSourceExactHeaderAndContainedWindows() throws {
+        var evidence = ArchivedSensorResearch.OpticalAlignmentAccumulator(startUnix: 100, endUnix: 120)
+        func header(_ version: Int, _ second: UInt32, index: UInt32 = 1, subsec: Int = 0) -> BandRecordHeader {
+            BandRecordHeader(version: version, flags: 0x80, recordIndex: index,
+                             unix: second, subsecQ15: subsec)
+        }
+        evidence.pulse(source: "a", header: header(20, 111), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(26, 111), duration: 8, bpm: 72)
+        evidence.pulse(source: "a", header: header(20, 112), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(26, 112), duration: 8, bpm: 80)
+        // Same second but different capture, sequence or phase must not pair.
+        evidence.pulse(source: "b", header: header(26, 113), duration: 8, bpm: 70)
+        evidence.pulse(source: "a", header: header(20, 113), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(20, 114), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(26, 114, index: 2), duration: 8, bpm: 70)
+        evidence.pulse(source: "a", header: header(20, 115), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(26, 115, subsec: 1), duration: 8, bpm: 70)
+        // The 12-second and fractional last-second windows cross a boundary.
+        evidence.pulse(source: "a", header: header(20, 110), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(26, 110), duration: 8, bpm: 70)
+        evidence.pulse(source: "a", header: header(20, 119, subsec: 1), duration: 12, bpm: 70)
+        evidence.pulse(source: "a", header: header(26, 119, subsec: 1), duration: 8, bpm: 70)
+
+        let result = try XCTUnwrap(evidence.finish().first { $0.source == "a" })
+        XCTAssertEqual(result.pairedPulseWindows, 2)
+        XCTAssertEqual(result.withinFiveBPM, 1)
+        XCTAssertEqual(result.absolutePulseDifferenceBPM.count, 2)
+        XCTAssertEqual(result.absolutePulseDifferenceBPM.mean, 6)
+        XCTAssertEqual(evidence.finish().first { $0.source == "b" }?.pairedPulseWindows, 0)
+    }
+
+    func testEmbeddedV22PIPIsComparedAtEmbeddedTimeWithoutCountingExtraPulse() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+        func carrier(_ embedded: UInt8, carrier: UInt8, copy: [UInt8], index: UInt8 = 1) -> [UInt8] {
+            var bytes = frame(22, second: carrier, index: index)
+            bytes[13] = 5
+            bytes[15] = embedded
+            bytes.replaceSubrange(21..<83, with: copy[13..<75])
+            bytes[175] = 0xA5 // stale tail is not part of copied PIP
+            return bytes
+        }
+        let pip100 = frame(26, second: 100)
+        let pip101 = frame(26, second: 101)
+        let pip102 = frame(26, second: 102)
+        var different = pip101
+        different[13] = 4
+        var conflict = pip102
+        conflict[13] = 5
+        let a = [
+            pip100, pip101, pip102, conflict,
+            carrier(100, carrier: 110, copy: pip100),
+            carrier(100, carrier: 111, copy: pip100),
+            carrier(101, carrier: 112, copy: different),
+            carrier(102, carrier: 113, copy: pip102),
+            carrier(103, carrier: 114, copy: pip100)
+        ]
+        _ = try db.commitRevisionEvidence(source: "capture:a", frames: a)
+        _ = try db.commitRevisionEvidence(source: "capture:b", frames: [frame(26, second: 103)])
+        let result = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100, endUnix: 120)
+        let aligned = try XCTUnwrap(result.opticalAlignment?.first { $0.source == "capture:a" })
+        XCTAssertEqual(aligned.embeddedPIPSeconds, 4)
+        XCTAssertEqual(aligned.identicalPIPSeconds, 1)
+        XCTAssertEqual(aligned.differentPIPSeconds, 1)
+        XCTAssertEqual(aligned.ambiguousPIPSeconds, 1)
+        XCTAssertEqual(aligned.missingPIPTwins, 1)
+        XCTAssertEqual(aligned.pairedPulseWindows, 0)
+        XCTAssertEqual(result.archive.pulseCandidates, 0)
+        let partial = try ArchivedSensorResearch.runWindow(database: db, startUnix: 100,
+            endUnix: 120, recordLimit: 2)
+        XCTAssertNil(partial.opticalAlignment)
+    }
+}
