@@ -61,6 +61,11 @@ class DedicatedIMURevisionOne:
     gyro_range_raw: int
     sample_rate_raw: int
 
+    @property
+    def timestamp_seconds(self) -> float:
+        """Binary-confirmed Unix epoch with Q15 fractional seconds."""
+        return self.epoch_seconds_raw + self.epoch_subseconds_raw / 32768.0
+
 
 @dataclass(frozen=True)
 class DedicatedIMURawRecord:
