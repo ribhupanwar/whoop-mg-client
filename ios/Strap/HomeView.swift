@@ -483,11 +483,8 @@ struct HomeView: View {
                         Text(reading.compactText)
                             .font(StrapTypography.metric(12, weight: .bold))
                             .lineLimit(1)
-                        BandBatteryGlyph(battery: reading, charging: charging)
-                        Circle()
-                            .fill(connection.tint)
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
+                        HomeBandStatusGlyph(battery: reading, connection: connection,
+                                            charging: charging)
                     }
                     .foregroundStyle(Color.appMuted)
                     .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)

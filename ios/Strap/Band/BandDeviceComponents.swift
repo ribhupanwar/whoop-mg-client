@@ -109,6 +109,65 @@ struct BandBatteryGlyph: View {
     }
 }
 
+/// Home uses a wearable silhouette rather than the detailed battery gauge.
+/// Independently drawn outline; the percent remains real telemetry in the
+/// adjacent label, with a bolt only when charging is actually observed.
+struct HomeBandStatusGlyph: View {
+    let battery: BandBatteryPresentation
+    let connection: BandConnectionPresentation
+    let charging: Bool
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 24
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Canvas { context, bounds in
+                let sx = bounds.width / 24
+                let sy = bounds.height / 26
+                func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                    CGPoint(x: x * sx, y: y * sy)
+                }
+                let outline = Path { p in
+                    p.move(to: pt(17, 2))
+                    p.addLine(to: pt(8, 2))
+                    p.addQuadCurve(to: pt(3, 10), control: pt(4, 3))
+                    p.addQuadCurve(to: pt(4, 20), control: pt(2, 16))
+                    p.addQuadCurve(to: pt(9, 24), control: pt(6, 24))
+                    p.addLine(to: pt(15, 24))
+                    p.addQuadCurve(to: pt(21, 13), control: pt(21, 24))
+                    p.move(to: pt(17, 2))
+                    p.addQuadCurve(to: pt(13, 19), control: pt(12, 7))
+                    p.addLine(to: pt(14, 21))
+                }
+                let ink: Color = battery.isCurrent || charging ? .appFG : .appMuted
+                context.stroke(outline, with: .color(ink),
+                               style: StrokeStyle(lineWidth: 1.4 * min(sx, sy),
+                                                  lineCap: .round, lineJoin: .round))
+                if !charging {
+                    let seam = Path { p in
+                        p.move(to: pt(6, 18))
+                        p.addLine(to: pt(11, 18))
+                    }
+                    context.stroke(seam, with: .color(ink),
+                                   style: StrokeStyle(lineWidth: 1.4 * min(sx, sy), lineCap: .round))
+                }
+            }
+            if charging {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundStyle(Color.appGood)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.trailing, size * 0.25)
+            }
+            Circle()
+                .fill(connection.tint)
+                .frame(width: size * 0.27, height: size * 0.27)
+                .padding(.top, size * 0.15)
+        }
+        .frame(width: size, height: size * 26 / 24)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Independently constructed vector geometry. Dimensions are presentation choices,
 /// not recovered vendor assets or a verified WHOOP 5.81.0 measurement.
 struct BandBatteryGlyphGeometry {
