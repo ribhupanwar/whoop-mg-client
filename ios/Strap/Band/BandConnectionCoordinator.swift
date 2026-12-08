@@ -138,14 +138,24 @@ enum BandCommandPriority: Int, Comparable {
 
 /// Insertion helper preserving element 0 whenever `inFlight == true` so active
 /// ATT writes (especially committed `0x17` ACKs) are never displaced mid-write.
+/// Also applies bounded starvation protection after `maxConsecutiveHighDispatches`
+/// high-priority commands so low-priority requests are not starved indefinitely.
 enum BandCommandQueueScheduler {
+    static let maxConsecutiveHighDispatches = 8
+
     static func insertionIndex<T>(
         in queue: [T],
         inFlight: Bool,
         priority: BandCommandPriority,
+        consecutiveHighDispatches: Int = 0,
         priorityOf: (T) -> BandCommandPriority
     ) -> Int {
         let start = inFlight && !queue.isEmpty ? 1 : 0
+        // Protect low-priority commands from indefinite starvation unless this
+        // incoming command is a critical durable ACK / abort.
+        if priority < .criticalAck && priority > .low && consecutiveHighDispatches >= maxConsecutiveHighDispatches {
+            return queue.count
+        }
         var index = start
         while index < queue.count {
             if priority > priorityOf(queue[index]) {
@@ -240,7 +250,17 @@ struct BandDiscoverySubscriptionGate: Equatable {
     }
 
     var canBeginHello: Bool {
-        hasCommandWriteCharacteristic && subscribedNotifiable.contains(BandUUID.commandFrom)
+        canBeginHello(bondProbe: false)
+    }
+
+    /// Bond probes trigger the iOS Just-Works pairing prompt when characteristic
+    /// subscription rejects unauthenticated access. Normal authenticated handshakes
+    /// wait until essential service characteristics are discovered and `commandFrom`
+    /// notification subscription is confirmed active (without deadlocking on optional characteristics).
+    func canBeginHello(bondProbe: Bool) -> Bool {
+        guard hasCommandWriteCharacteristic else { return false }
+        if bondProbe { return true }
+        return hasEssentialCharacteristics && subscribedNotifiable.contains(BandUUID.commandFrom)
     }
 
     var isSubscriptionReadyForHelloConfirmation: Bool {

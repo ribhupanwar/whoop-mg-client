@@ -36,7 +36,8 @@ final class BackgroundSyncScheduler {
     private let lock = NSLock()
     private var syncHandler: ((@escaping (Bool) -> Void) -> Void)?
     private var expirationHook: (() -> Void)?
-    private var taskInFlight = false
+    private var eligibleProvider: (() -> Bool)?
+    private var activeSessionID: UUID?
     private var _lastScheduledAt: Date?
     private var _lastExecutedAt: Date?
     private var _lastExpirationAt: Date?
@@ -77,12 +78,14 @@ final class BackgroundSyncScheduler {
     private init() {}
 
     func setSyncHandler(
+        isEligible: (() -> Bool)? = nil,
         onExpiration: (() -> Void)? = nil,
         _ handler: @escaping (@escaping (Bool) -> Void) -> Void
     ) {
         lock.lock()
         syncHandler = handler
         expirationHook = onExpiration
+        eligibleProvider = isEligible
         lock.unlock()
     }
 
@@ -177,45 +180,63 @@ final class BackgroundSyncScheduler {
         )
     }
 
-    /// Testable execution runner driving real `BackgroundSyncCompletionGate` semantics.
+    /// Testable execution runner preserving single-flight ownership via `sessionID`,
+    /// true pairing/disconnect eligibility gating, and single-completion safety.
     func runExecutionSession(
+        isPairedOverride: Bool? = nil,
+        submitter: ((BGTaskRequest) throws -> Void)? = nil,
         setTaskCompleted: @escaping (Bool) -> Void,
         installExpiration: (@escaping () -> Void) -> Void
     ) {
+        let sessionID = UUID()
         lock.lock()
-        if taskInFlight {
+        if activeSessionID != nil {
             lock.unlock()
             setTaskCompleted(false)
             return
         }
-        taskInFlight = true
+        activeSessionID = sessionID
         _lastExecutedAt = Date()
         let handler = syncHandler
         let onExpire = expirationHook
+        let eligible = isPairedOverride ?? eligibleProvider?() ?? false
         lock.unlock()
 
-        scheduleIfPermitted(isPaired: true)
+        if eligible {
+            scheduleIfPermitted(isPaired: true, submitter: submitter)
+        }
 
         let gate = BackgroundSyncCompletionGate { [weak self] success in
             self?.lock.lock()
-            self?.taskInFlight = false
+            if self?.activeSessionID == sessionID {
+                self?.activeSessionID = nil
+            }
             self?.lock.unlock()
             setTaskCompleted(success)
         }
 
         installExpiration { [weak self] in
-            self?.lock.lock()
-            self?._lastExpirationAt = Date()
-            self?.lock.unlock()
+            guard let self else { return }
+            self.lock.lock()
+            let ownsSession = (self.activeSessionID == sessionID)
+            if ownsSession {
+                self._lastExpirationAt = Date()
+            }
+            self.lock.unlock()
+            guard ownsSession else { return }
             onExpire?()
             gate.finish(false)
         }
 
-        guard let handler else {
+        guard eligible, let handler else {
             gate.finish(false)
             return
         }
-        handler { success in
+        handler { [weak self] success in
+            self?.lock.lock()
+            let ownsSession = (self?.activeSessionID == sessionID)
+            self?.lock.unlock()
+            guard ownsSession else { return }
             gate.finish(success)
         }
     }

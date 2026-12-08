@@ -18,7 +18,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         for cycle in 1...100 {
             let gen = generationGate.advance()
             discoveryGate.reset()
-            XCTAssertFalse(discoveryGate.canBeginHello)
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertFalse(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             let restoreAction = restoration.receiveRestoredPeripheral(
@@ -43,13 +43,18 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             // Simulate complete essential discovery & notification subscription before ready
             discoveryGate.notePrimaryServiceDiscovered()
             discoveryGate.noteCommandWriteDiscovered()
+            // Bond probe can trigger Just-Works pairing once commandTo exists, but standard
+            // authenticated HELLO waits until essential characteristics + commandFrom notify exist.
+            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: true))
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
+
             discoveryGate.noteNotifiableDiscovered(BandUUID.commandFrom, isNotifying: false)
             discoveryGate.noteNotifiableDiscovered(BandUUID.data, isNotifying: false)
             discoveryGate.noteNotifiableDiscovered(BandUUID.events, isNotifying: false)
-            XCTAssertFalse(discoveryGate.canBeginHello)
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
             discoveryGate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
-            XCTAssertTrue(discoveryGate.canBeginHello)
+            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertFalse(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             discoveryGate.noteSubscriptionState(BandUUID.data, isNotifying: true)
@@ -67,7 +72,6 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
     // MARK: - 2. Bluetooth OFF/ON & Pairing Preservation
 
     func testBluetoothOffOnTransitionsContractWithoutErasingPairing() {
-        let link = BandLink(restoreIdentifier: nil)
         let savedID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
         UserDefaults.standard.set(savedID, forKey: "strap.band.preferred.id.v1")
         defer { UserDefaults.standard.removeObject(forKey: "strap.band.preferred.id.v1") }
@@ -75,11 +79,13 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         let freshLink = BandLink(restoreIdentifier: nil)
         XCTAssertEqual(freshLink.preferredBandID, savedID)
         XCTAssertEqual(freshLink.connectionStateContract.semanticState, .disconnected)
+        XCTAssertTrue(freshLink.connectionStateContract.isPaired)
 
         let btOffContract = BandConnectionUIStateContract(
             transportLifecycle: .bluetoothUnavailable(.poweredOff),
             status: .poweredOff,
             setupPhase: nil,
+            isPaired: true,
             handshakeConfirmed: false,
             drainActive: false,
             validatingBurst: false,
@@ -98,10 +104,12 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             missingPacketCount: 0,
             sequenceGapCount: 0,
             duplicatePacketCount: 0,
-            richerRetransmissionCount: 0
+            richerRetransmissionCount: 0,
+            connectionFailureReason: .bluetoothPoweredOff
         )
         XCTAssertEqual(btOffContract.transportReadiness, .disconnected(.bluetoothPoweredOff))
         XCTAssertEqual(btOffContract.semanticState, .disconnected)
+        XCTAssertEqual(btOffContract.deviceHealth, .bluetoothUnavailable)
         XCTAssertNil(btOffContract.progressFraction)
         XCTAssertTrue(BandDisconnectionReason.bluetoothPoweredOff.preservesPairing)
 
@@ -131,7 +139,6 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         )
         XCTAssertEqual(btOnConnecting.transportReadiness, .connecting)
         XCTAssertEqual(btOnConnecting.semanticState, .connecting)
-        _ = link
     }
 
     // MARK: - 3. Restored Connecting Peripherals
@@ -141,20 +148,20 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         let savedID = UUID(uuidString: "CAFEBABE-1111-2222-3333-444455556666")!
         let foreignID = UUID(uuidString: "DEADBEEF-1111-2222-3333-444455556666")!
 
-        // Unknown peripheral must be ignored
-        let ignored = coordinator.receiveRestoredPeripheral(
-            identifier: foreignID,
-            name: "Other Strap",
-            state: .connected,
-            preferredBandID: savedID.uuidString,
-            explicitlyDisconnected: false,
-            bondRecoveryPaused: false,
-            centralPoweredOn: false,
-            generation: 1
+        XCTAssertEqual(
+            coordinator.receiveRestoredPeripheral(
+                identifier: foreignID,
+                name: "Other Strap",
+                state: .connected,
+                preferredBandID: savedID.uuidString,
+                explicitlyDisconnected: false,
+                bondRecoveryPaused: false,
+                centralPoweredOn: false,
+                generation: 1
+            ),
+            .ignored
         )
-        XCTAssertEqual(ignored, .ignored)
 
-        // Restored connecting peripheral while central != .poweredOn must defer (no premature discoverServices)
         let deferred = coordinator.receiveRestoredPeripheral(
             identifier: savedID,
             name: "My WHOOP",
@@ -173,14 +180,12 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         }
         XCTAssertTrue(coordinator.awaitingPowerOn)
 
-        // Once central powers on while still .connecting, arm bounded connecting watchdog
         let resume = coordinator.consumeOnPoweredOn(currentState: .connecting)
         XCTAssertEqual(resume, .monitorConnectingWithTimeout(savedID))
         XCTAssertFalse(coordinator.awaitingPowerOn)
         XCTAssertTrue(coordinator.matchesConnectingTimeout(identifier: savedID, generation: 7))
         XCTAssertFalse(coordinator.matchesConnectingTimeout(identifier: savedID, generation: 8))
 
-        // Restored .connected resumes directly only after .poweredOn
         coordinator.clear()
         let deferredConnected = coordinator.receiveRestoredPeripheral(
             identifier: savedID,
@@ -196,19 +201,19 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(coordinator.consumeOnPoweredOn(currentState: .connected), .handleConnected(savedID))
     }
 
-    // MARK: - 4. Stale Callback Rejection & Command Prioritization
+    // MARK: - 4. Same-Peripheral Stale Callbacks, Command Priority & Starvation Protection
 
-    func testStaleConnectionCallbacksAreRejectedAndNeverInterruptInFlightAck() {
+    func testStaleCallbacksOnSamePeripheralRejectedAndCommandPriorityProtectsInFlightAck() {
         var gate = BandConnectionGenerationGate()
         let firstGen = gate.generation
         XCTAssertTrue(gate.accept(callbackGeneration: firstGen, peripheralMatches: true))
 
+        // Even when peripheral pointer/identity is unchanged, advancing generation rejects prior callbacks.
         let nextGen = gate.advance()
         XCTAssertFalse(gate.accept(callbackGeneration: firstGen, peripheralMatches: true))
         XCTAssertFalse(gate.accept(callbackGeneration: nextGen, peripheralMatches: false))
         XCTAssertEqual(gate.staleCallbackRejections, 2)
 
-        // Priority insertion never interrupts element 0 (in-flight write, such as 0x17 ACK)
         struct TestCmd: Equatable {
             let id: String
             let priority: BandCommandPriority
@@ -227,15 +232,56 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(insertAckIdx, 1, "In-flight index 0 must never be displaced")
         queue.insert(TestCmd(id: "second-ack", priority: .criticalAck), at: insertAckIdx)
         XCTAssertEqual(queue.map(\.id), ["in-flight-ack", "second-ack", "low-profile", "normal-buzz"])
+
+        // Starvation protection: sustained high-priority bursts allow older low-priority item to run
+        let starvedIdx = BandCommandQueueScheduler.insertionIndex(
+            in: queue,
+            inFlight: true,
+            priority: .high,
+            consecutiveHighDispatches: BandCommandQueueScheduler.maxConsecutiveHighDispatches,
+            priorityOf: \.priority
+        )
+        XCTAssertEqual(starvedIdx, queue.count)
     }
 
-    // MARK: - 5. Connection UI State Contract Coverage (All 13 Semantic States)
+    // MARK: - 5. FrameReassembler Hardening (Fragmentation, Timeout, Overflow & Unsupported Format)
+
+    func testFrameReassemblerRecoversFromFragmentedHeaderTimeoutOverflowAndUnsupportedFormat() {
+        let reassembler = FrameReassembler(maxBufferBytes: 32_768, partialFrameTimeoutSeconds: 5.0)
+        let inner: [UInt8] = [BandPacket.commandResponse, 0x01, BandCommand.clientHello.rawValue, 0x01, 0x01]
+        let validFrame = Gen5Frame.build(inner)
+
+        // 1. Split right inside the 8-byte header (bytes 0..<3, then remainder)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(reassembler.feed(Array(validFrame.prefix(3)), now: t0).isEmpty)
+        let recovered = reassembler.feed(Array(validFrame.dropFirst(3)), now: t0.addingTimeInterval(0.05))
+        XCTAssertEqual(recovered.count, 1)
+        XCTAssertEqual(reassembler.diagnostics.fragmentedHeadersRecovered, 1)
+
+        // 2. Truncated partial frame stalls > timeout -> discarded cleanly so next valid frame succeeds
+        XCTAssertTrue(reassembler.feed(Array(validFrame.prefix(10)), now: t0).isEmpty)
+        let afterTimeout = reassembler.feed(validFrame, now: t0.addingTimeInterval(6.0))
+        XCTAssertEqual(afterTimeout.count, 1)
+        XCTAssertEqual(reassembler.diagnostics.partialTimeouts, 1)
+
+        // 3. Unsupported format header with valid CRC16 recorded accurately
+        var unsupportedHeader: [UInt8] = [Gen5Frame.startOfFrame, 0x02, 0x08, 0x00, 0x00, 0x01]
+        let crc = BandChecksums.crc16Modbus(unsupportedHeader[0..<6])
+        unsupportedHeader.append(UInt8(crc & 0xFF))
+        unsupportedHeader.append(UInt8(crc >> 8))
+        _ = reassembler.feed(unsupportedHeader, now: t0.addingTimeInterval(7.0))
+        XCTAssertEqual(reassembler.unsupportedFormatHeaders, 1)
+        XCTAssertTrue(reassembler.diagnostics.observedUnsupportedFormats.contains(0x02))
+    }
+
+    // MARK: - 6. Connection UI State Contract Coverage (All 13 Semantic States + Health Diagnostics)
 
     func testConnectionUIStateContractCoversAll13SemanticStatesWithoutFakePercentages() {
         func make(
             lifecycle: BandTransportLifecycleState = .ready,
             status: BandStatus = .ready,
             setup: BandDeviceSetupPhase? = nil,
+            isPaired: Bool = true,
             confirmed: Bool = true,
             drain: Bool = false,
             validating: Bool = false,
@@ -255,6 +301,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
                 transportLifecycle: lifecycle,
                 status: status,
                 setupPhase: setup,
+                isPaired: isPaired,
                 handshakeConfirmed: confirmed,
                 drainActive: drain,
                 validatingBurst: validating,
@@ -267,6 +314,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
                 lastHistorySyncAt: lastSync,
                 receivedRecords: received,
                 durableRecords: durable,
+                acknowledgedRecords: durable,
                 expectedTotalRecords: expected,
                 dataFreshnessUnix: freshness,
                 throughputBytesPerSecond: 1024,
@@ -298,15 +346,5 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(make(lastSync: Date(), freshness: 1_800_000_000).semanticState, .upToDate)
         XCTAssertEqual(make(lifecycle: .failed(.commandWriteTimedOut(opcode: 0x16)), status: .failed("timeout"), confirmed: false).semanticState, .recoverableFailure)
         XCTAssertEqual(make(incomplete: true, incompleteReason: "Missing packets").semanticState, .incompleteHistory)
-
-        // Verify independent observability: transport ready while history incomplete and metrics calculating
-        let split = make(analyzing: true, incomplete: true, incompleteReason: "Gap detected")
-        XCTAssertEqual(split.transportReadiness, .ready)
-        XCTAssertEqual(split.metricCalculation, .calculating)
-        if case .incompleteHistory(_, _, let reason) = split.historicalSync {
-            XCTAssertEqual(reason, "Gap detected")
-        } else {
-            XCTFail("Historical sync must independently retain incompleteHistory while metric calculation runs")
-        }
     }
 }

@@ -47,24 +47,50 @@ enum BandMetricCalculationContract: Equatable {
     case upToDate
 }
 
+/// Actionable diagnostic health state distinguishing link-not-ready, off-wrist,
+/// sensor dropout, stalled history, clock loss, DB stall, auth loss, and rebooting.
+enum BandDeviceHealthDiagnostic: String, Equatable, CaseIterable {
+    case healthy = "Healthy"
+    case unpaired = "Unpaired"
+    case bluetoothUnavailable = "Bluetooth unavailable"
+    case connectedProtocolNotReady = "Connected (protocol not ready)"
+    case readyNoSensorPackets = "Ready (awaiting sensor packets)"
+    case stalledHistoricalTransfer = "Historical transfer stalled"
+    case offWrist = "Off-wrist"
+    case sensorDropoutSuspected = "Sensor dropout suspected"
+    case authenticationFailed = "Authentication failed"
+    case persistenceFailure = "Database persistence failure"
+    case firmwareRebooting = "Firmware rebooting"
+    case invalidDeviceClock = "Invalid device clock"
+}
+
 /// Observable backend state contract for UI integration without redesigning views.
-/// Keeps transport readiness, historical synchronization, and metric calculation
-/// independently observable alongside measured throughput and durable record counts.
+/// Keeps transport readiness, pairing state, historical transfer, durable storage,
+/// missing history, metric calculation, data freshness, throughput, and health independent.
 struct BandConnectionUIStateContract: Equatable {
     let semanticState: BandConnectionSemanticState
     let transportReadiness: BandTransportReadinessContract
     let historicalSync: BandHistorySynchronizationContract
     let metricCalculation: BandMetricCalculationContract
+    let deviceHealth: BandDeviceHealthDiagnostic
+
+    /// Explicit pairing & failure metadata.
+    let isPaired: Bool
+    let connectionFailureReason: BandDisconnectionReason?
 
     /// Actual measured counts and freshness (never fabricated).
     let receivedRecords: Int
     let durableRecords: Int
+    let acknowledgedRecords: Int
     let dataFreshnessUnix: Int?
     let dataFreshnessDate: Date?
     let throughputBytesPerSecond: Double
     let throughputRecordsPerSecond: Double
     let missingPacketCount: Int
+    let recoveredGapCount: Int
     let sequenceGapCount: Int
+    let corruptFrameCount: Int
+    let unknownRecordCount: Int
     let duplicatePacketCount: Int
     let richerRetransmissionCount: Int
     /// Strictly `nil` unless an exact measured numerator and positive denominator exist.
@@ -74,6 +100,7 @@ struct BandConnectionUIStateContract: Equatable {
         transportLifecycle: BandTransportLifecycleState,
         status: BandStatus,
         setupPhase: BandDeviceSetupPhase?,
+        isPaired: Bool = true,
         handshakeConfirmed: Bool,
         drainActive: Bool,
         validatingBurst: Bool,
@@ -86,14 +113,25 @@ struct BandConnectionUIStateContract: Equatable {
         lastHistorySyncAt: Date?,
         receivedRecords: Int,
         durableRecords: Int,
+        acknowledgedRecords: Int = 0,
         expectedTotalRecords: Int? = nil,
         dataFreshnessUnix: Int?,
         throughputBytesPerSecond: Double,
         throughputRecordsPerSecond: Double,
         missingPacketCount: Int,
+        recoveredGapCount: Int = 0,
         sequenceGapCount: Int,
+        corruptFrameCount: Int = 0,
+        unknownRecordCount: Int = 0,
         duplicatePacketCount: Int,
-        richerRetransmissionCount: Int
+        richerRetransmissionCount: Int,
+        connectionFailureReason: BandDisconnectionReason? = nil,
+        isRebooting: Bool = false,
+        isStrapStuck: Bool = false,
+        isClockInvalid: Bool = false,
+        isHistoryPersistenceStalled: Bool = false,
+        wristState: WristContactState = .unknown,
+        livePacketCount: Int = 0
     ) {
         // 1. Transport readiness pillar
         let transport: BandTransportReadinessContract
@@ -141,7 +179,7 @@ struct BandConnectionUIStateContract: Equatable {
             sync = .validating
         } else if drainActive || status == .draining {
             sync = .synchronizing
-        } else if hasIncompleteHistory || missingPacketCount > 0 || sequenceGapCount > 0 {
+        } else if hasIncompleteHistory || missingPacketCount > 0 || sequenceGapCount > 0 || corruptFrameCount > 0 {
             let reason = incompleteReason
                 ?? historySyncError
                 ?? "Partial history transfer; retry sync for remaining records."
@@ -168,7 +206,38 @@ struct BandConnectionUIStateContract: Equatable {
             metric = .idle
         }
 
-        // 4. Deterministic semantic rollup (no invented progress %)
+        // 4. Device health diagnostic pillar
+        let health: BandDeviceHealthDiagnostic
+        if isRebooting {
+            health = .firmwareRebooting
+        } else if !isPaired {
+            health = .unpaired
+        } else if case .bluetoothUnavailable = transportLifecycle {
+            health = .bluetoothUnavailable
+        } else if case .failed(let reason) = transportLifecycle {
+            switch reason {
+            case .authenticationLost, .pairingInformationRemoved, .helloTimedOut:
+                health = .authenticationFailed
+            default:
+                health = .connectedProtocolNotReady
+            }
+        } else if isHistoryPersistenceStalled {
+            health = .persistenceFailure
+        } else if isClockInvalid {
+            health = .invalidDeviceClock
+        } else if isStrapStuck {
+            health = .stalledHistoricalTransfer
+        } else if status.isConnected && !handshakeConfirmed {
+            health = .connectedProtocolNotReady
+        } else if wristState == .offWrist {
+            health = .offWrist
+        } else if handshakeConfirmed && livePacketCount == 0 && !drainActive {
+            health = .readyNoSensorPackets
+        } else {
+            health = .healthy
+        }
+
+        // 5. Deterministic semantic rollup (no invented progress %)
         let resolvedSemantic: BandConnectionSemanticState
         switch transport {
         case .searching:
@@ -218,7 +287,6 @@ struct BandConnectionUIStateContract: Equatable {
             }
         }
 
-        // Exact measured fraction only; never fabricate percentages.
         let fraction: Double?
         if let expectedTotal = expectedTotalRecords, expectedTotal > 0, drainActive || isSavingHistory {
             fraction = min(1.0, max(0.0, Double(durableRecords) / Double(expectedTotal)))
@@ -230,14 +298,21 @@ struct BandConnectionUIStateContract: Equatable {
         self.transportReadiness = transport
         self.historicalSync = sync
         self.metricCalculation = metric
+        self.deviceHealth = health
+        self.isPaired = isPaired
+        self.connectionFailureReason = connectionFailureReason
         self.receivedRecords = receivedRecords
         self.durableRecords = durableRecords
+        self.acknowledgedRecords = acknowledgedRecords
         self.dataFreshnessUnix = dataFreshnessUnix
         self.dataFreshnessDate = dataFreshnessUnix.map { Date(timeIntervalSince1970: TimeInterval($0)) }
         self.throughputBytesPerSecond = throughputBytesPerSecond
         self.throughputRecordsPerSecond = throughputRecordsPerSecond
         self.missingPacketCount = missingPacketCount
+        self.recoveredGapCount = recoveredGapCount
         self.sequenceGapCount = sequenceGapCount
+        self.corruptFrameCount = corruptFrameCount
+        self.unknownRecordCount = unknownRecordCount
         self.duplicatePacketCount = duplicatePacketCount
         self.richerRetransmissionCount = richerRetransmissionCount
         self.progressFraction = fraction
@@ -246,13 +321,15 @@ struct BandConnectionUIStateContract: Equatable {
 
 extension BandLink {
     /// Independent, observable backend connection & sync state contract
-    /// (transport, sync durability, and metric calculation exposed separately).
+    /// (transport, pairing, sync durability, calculation, and health exposed separately).
     var connectionStateContract: BandConnectionUIStateContract {
         let freshnessUnix = newestDurableUnixForContract ?? latestRetainedSampleUnixForContract
+        let clockInvalid = isClockInvalidForContract
         return BandConnectionUIStateContract(
             transportLifecycle: transportLifecycle,
             status: status,
             setupPhase: deviceSetupPhase,
+            isPaired: preferredBandID != nil,
             handshakeConfirmed: hrBondConfirmed,
             drainActive: isDrainActiveForContract,
             validatingBurst: isValidatingHistoryBurstForContract,
@@ -265,14 +342,25 @@ extension BandLink {
             lastHistorySyncAt: lastHistorySyncAt,
             receivedRecords: performanceMetrics.receivedRecords,
             durableRecords: max(historyDurableRecords, performanceMetrics.durableRecords),
+            acknowledgedRecords: performanceMetrics.acknowledgedRecords,
             expectedTotalRecords: nil,
             dataFreshnessUnix: freshnessUnix,
             throughputBytesPerSecond: max(historyTransferBytesPerSecond, performanceMetrics.historyThroughputBytesPerSecond),
             throughputRecordsPerSecond: performanceMetrics.historyThroughputRecordsPerSecond,
             missingPacketCount: missingPacketCount,
+            recoveredGapCount: performanceMetrics.recoveredPacketCount,
             sequenceGapCount: sequenceGapCount,
+            corruptFrameCount: corruptFrameCountForContract,
+            unknownRecordCount: unknownRecordCountForContract,
             duplicatePacketCount: duplicatePacketCount,
-            richerRetransmissionCount: richerRetransmissionCount
+            richerRetransmissionCount: richerRetransmissionCount,
+            connectionFailureReason: lastDisconnectionReason,
+            isRebooting: isRebooting,
+            isStrapStuck: isStrapStuck,
+            isClockInvalid: clockInvalid,
+            isHistoryPersistenceStalled: historyPersistenceStalledForContract,
+            wristState: wristState,
+            livePacketCount: liveHRNotificationCount
         )
     }
 
