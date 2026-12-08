@@ -83,6 +83,29 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertEqual(changed.insertedCount, 0)
     }
 
+    func testLegacyIdentifiersAndSpectrumAreNotGen5DecodedLayouts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
+        let file = dir.appendingPathComponent("capture.jsonl")
+        let unsupported: [UInt8] = [9, 10, 11, 12, 19, 24, 25, 28]
+        var content = Data()
+        for revision in unsupported {
+            try chunks(Gen5Frame.build(record(revision)), into: &content)
+        }
+        try content.write(to: file)
+        let report = try RevisionEvidenceReplay.replay(directory: dir, database: db)
+        for revision in unsupported.map(Int.init) {
+            XCTAssertEqual(report.observedByRevision[revision], 1)
+            XCTAssertEqual(report.unsupportedByRevision[revision], 1)
+            XCTAssertEqual(report.insertedByRevision[revision], 1)
+            XCTAssertNil(report.structurallyDecodedByRevision[revision])
+        }
+        XCTAssertEqual(report.insertedCount, unsupported.count)
+        XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
+    }
+
     func testSupplementalRoutesCRCArchiveAndIdempotentClosedFileIndex() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
