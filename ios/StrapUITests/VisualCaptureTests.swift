@@ -389,7 +389,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(app.frame.contains(skinValue.frame))
         XCTAssertTrue(skin.label.contains("SKIN TEMP"))
         XCTAssertFalse(skin.label.contains("…"))
-        assertHealthHeadingFits(skin, expected: skin.label)
+        assertHealthHeadingFits(skin, expected: skin.label, font: headingFont)
         XCTAssertLessThanOrEqual(skin.frame.maxY, skinValue.frame.minY)
         try capture("health-monitor-lower", in: app, anchors: ["skin-title": skin, "skin-value": skinValue])
     }
