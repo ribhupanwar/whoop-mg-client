@@ -399,6 +399,7 @@ struct HealthspanView: View {
 struct HealthspanOrb: View {
     let years: Double?
     var chronologicalYears: Double? = nil
+    var showsComparison = true
 
     private var ageGapText: String {
         guard let years, let chronologicalYears else { return "Building your baseline" }
@@ -425,11 +426,13 @@ struct HealthspanOrb: View {
                         .font(StrapTypography.body(12, weight: .bold))
                         .tracking(1.3)
                         .foregroundStyle(.white)
-                    Text(ageGapText)
-                        .font(StrapTypography.body(14, weight: .semibold))
-                        .foregroundStyle(Color.appHealthspanText)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 7)
+                    if showsComparison {
+                        Text(ageGapText)
+                            .font(StrapTypography.body(14, weight: .semibold))
+                            .foregroundStyle(Color.appHealthspanText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 7)
+                    }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: diameter * 0.75)

@@ -29,7 +29,9 @@ struct HealthspanOrbParticle: Equatable {
     func position(at elapsed: Double) -> (angle: Double, radius: Double, opacity: Double) {
         let lifetime = phase + elapsed / period
         let progress = lifetime - floor(lifetime)
-        let radius = startRadius + (0.985 - startRadius) * progress
+        // Ease radial travel into a luminous outer shell instead of a hard rim.
+        let eased = 1 - pow(1 - progress, 1.7)
+        let radius = startRadius + (0.985 - startRadius) * eased
         let fade = min(1, min(progress * 6, (1 - progress) * 5))
         return (angle + drift * progress + 0.08 * sin(4 * progress + phase * 6),
                 radius, fade * (0.43 + radius * 0.57))
@@ -45,6 +47,16 @@ struct HealthspanParticleField: View {
 
     static func animates(reduceMotion: Bool, active: Bool, visible: Bool, lowPower: Bool) -> Bool {
         !reduceMotion && active && visible && !lowPower
+    }
+
+    // Independent decorative membrane, not a physiological score.
+    // Bounded radius and continuous time; never invent a pace-of-aging input.
+    static func membrane(_ angle: Double, elapsed: Double) -> Double {
+        let t = elapsed
+        return 1 + 0.065 * sin(3 * angle - t * 0.82)
+            + 0.038 * cos(5 * angle + t * 0.57)
+            + 0.022 * sin(2 * angle + t * 0.31)
+            + 0.012 * sin(8 * angle - t * 0.47)
     }
 
     var body: some View {
@@ -70,11 +82,9 @@ struct HealthspanParticleField: View {
             let diameter = min(size.width, size.height)
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
             let cyan = Color(hex: 0x69DBF0)
-            let base = diameter * 0.425 * (1 + 0.006 * sin(elapsed * 1.2))
+            let base = diameter * 0.438 * (1 + 0.012 * sin(elapsed * 0.72))
             func membrane(_ angle: Double) -> Double {
-                1 + 0.095 * sin(3 * angle - elapsed * 1.15)
-                    + 0.055 * cos(5 * angle + elapsed * 0.83)
-                    + 0.023 * sin(8 * angle - elapsed * 0.61)
+                Self.membrane(angle, elapsed: elapsed)
             }
             func point(angle: Double, radius: Double) -> CGPoint {
                 CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius)
@@ -87,22 +97,29 @@ struct HealthspanParticleField: View {
                 if index == 0 { edge.move(to: position) } else { edge.addLine(to: position) }
             }
             edge.closeSubpath()
+            // Diffuse halo outside the membrane; clip only the inner particles.
+            let scale = diameter / 300
+            context.drawLayer { halo in
+                halo.addFilter(.blur(radius: 8 * scale))
+                halo.stroke(edge, with: .color(cyan.opacity(0.34)), lineWidth: 6 * scale)
+            }
             context.fill(edge, with: .radialGradient(
-                Gradient(stops: [.init(color: .black, location: 0.32),
-                                 .init(color: Color(hex: 0x041923), location: 0.62),
-                                 .init(color: Color(hex: 0x126779), location: 0.9),
-                                 .init(color: Color(hex: 0x0D5366), location: 1)]),
+                Gradient(stops: [.init(color: Color(hex: 0x071014), location: 0.0),
+                                 .init(color: Color(hex: 0x061A21), location: 0.49),
+                                 .init(color: Color(hex: 0x124A5C), location: 0.78),
+                                 .init(color: Color(hex: 0x258CA1), location: 0.94),
+                                 .init(color: Color(hex: 0x135164), location: 1)]),
                 center: center, startRadius: 0, endRadius: base))
             var clipped = context
             clipped.clip(to: edge)
             var dust = Array(repeating: Path(), count: 5)
             var glows = Path()
-            let scale = diameter / 300
             for particle in HealthspanOrbParticle.field {
                 let state = particle.position(at: elapsed)
                 let location = point(angle: state.angle, radius: base * membrane(state.angle) * state.radius)
                 let dot = particle.size * scale
-                let level = min(4, Int(state.opacity * 5))
+                let shell = 0.45 + 0.55 * state.radius * state.radius
+                let level = min(4, Int(state.opacity * shell * 6))
                 guard level > 0 else { continue }
                 dust[level].addEllipse(in: CGRect(x: location.x - dot / 2, y: location.y - dot / 2,
                                                   width: dot, height: dot))
@@ -120,8 +137,8 @@ struct HealthspanParticleField: View {
                 clipped.fill(dust[level], with: .color(cyan.opacity(Double(level) * 0.24)))
             }
             context.stroke(edge, with: .linearGradient(
-                Gradient(colors: [cyan.opacity(0.75), Color(hex: 0x4581BB).opacity(0.35), cyan.opacity(0.7)]),
-                startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height)), lineWidth: 1.2)
+                Gradient(colors: [cyan.opacity(0.65), Color(hex: 0x4581BB).opacity(0.12), cyan.opacity(0.55)]),
+                startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height)), lineWidth: max(0.5, 0.8 * scale))
         }
     }
 }

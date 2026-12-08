@@ -245,7 +245,11 @@ final class VisualCaptureTests: XCTestCase {
         let app = launch()
         selectTab("health", in: app)
         let tab = app.buttons["tab.health"]
-        try capture("health-hub", in: app, anchors: ["tab": tab])
+        let hero = app.buttons["healthspan.open"]
+        XCTAssertTrue(hero.waitForExistence(timeout: 8))
+        XCTAssertTrue(hero.isHittable, "Healthspan must be visible without scrolling")
+        XCTAssertLessThan(hero.frame.minY, app.frame.midY)
+        try capture("health-hub", in: app, anchors: ["tab": tab, "healthspan-hero": hero])
 
         let healthMonitor = app.buttons["healthHub.monitor"]
         reveal(healthMonitor, in: app)

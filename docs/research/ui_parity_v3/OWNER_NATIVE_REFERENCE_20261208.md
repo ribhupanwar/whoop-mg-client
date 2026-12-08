@@ -23,3 +23,5 @@ The uploaded set also covers Health Monitor, stress gauge/timeline/zones, Health
 - Add pure geometry unit checks and native square/bounds assertions on the three detail ring roles. These source additions are not executed Apple tests. Native render, layout at smaller screens, header scroll interactions and prior capture failures require exact-head CI.
 
 No algorithms, BLE commands, record stores, guard manifests or vendor assets changed. The Home-only vertical band silhouette is independently drawn with the real connection tint and a charging bolt only when the existing observed state indicates charging. Adjacent measured/freshness-aware battery text and the full device-settings battery gauge remain unchanged. Native rendering and card/background/typography/chart-level comparisons remain pending. No unreviewed baseline approval or merge. Same-version original scale and matched fixture data remain necessary for SSIM/Delta E acceptance.
+
+See [Health landing and organic orb follow-up](HEALTH_LANDING_ORB_20261208.md) for the next presentation batch and remaining verification limits.
