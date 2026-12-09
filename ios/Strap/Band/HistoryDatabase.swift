@@ -324,7 +324,8 @@ final class HistoryDatabase {
     static func recoverSafelyIfCorrupted(
         databaseURL: URL,
         quarantineDirectory: URL? = nil,
-        replaySamples: () -> [V18Sample] = { [] }
+        replaySamples: () -> [V18Sample] = { [] },
+        additionalRecovery: ((HistoryDatabase) throws -> Void)? = nil
     ) throws -> SafeRecoveryOutcome {
         let fm = FileManager.default
         guard fm.fileExists(atPath: databaseURL.path) else { return .healthy }
@@ -342,11 +343,16 @@ final class HistoryDatabase {
 
         let stagedURL = parent.appendingPathComponent("staged-\(UUID().uuidString)-\(databaseURL.lastPathComponent)")
         let recoveredRows = replaySamples()
+        let restoredRowCount: Int
         do {
             let staged = try HistoryDatabase(url: stagedURL)
             if !recoveredRows.isEmpty {
                 _ = try staged.commit(recoveredRows, token: "recovered_from_raw")
             }
+            if let additionalRecovery {
+                try additionalRecovery(staged)
+            }
+            restoredRowCount = max(recoveredRows.count, (try? staged.samples(from: 0, through: Int.max).count) ?? recoveredRows.count)
             try staged.checkpointTruncateAndClose()
         }
         // Only promote verified replacement once integrity passes cleanly.
@@ -364,7 +370,7 @@ final class HistoryDatabase {
         try fm.moveItem(at: stagedURL, to: databaseURL)
         try? fm.removeItem(at: URL(fileURLWithPath: stagedURL.path + "-wal"))
         try? fm.removeItem(at: URL(fileURLWithPath: stagedURL.path + "-shm"))
-        return .recovered(quarantinedURL: quarantineURL, restoredRows: recoveredRows.count)
+        return .recovered(quarantinedURL: quarantineURL, restoredRows: restoredRowCount)
     }
 
     private func checkpointTruncateAndClose() throws {
@@ -685,7 +691,7 @@ final class HistoryDatabase {
                               revisions: [UInt8],
                               limitPerRevision: Int = 64) throws -> [[UInt8]] {
         guard !source.isEmpty else { return [] }
-        let limit = max(1, min(limitPerRevision, 256))
+        let limit = max(1, min(limitPerRevision, 512))
         var rows: [(epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = []
         let sql = "SELECT epoch, subsec, sequence, payload FROM revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC, subsec DESC, sequence DESC LIMIT ?"
         let st = try prepare(sql)

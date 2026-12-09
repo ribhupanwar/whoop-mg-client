@@ -5,6 +5,7 @@ import Foundation
 final class HistoricalArchiveWriter {
     let databaseURL: URL
     private let legacyURL: URL
+    private let captureDirectory: URL?
     private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated)
     struct RevisionBatch: Equatable {
         let source: String
@@ -19,10 +20,17 @@ final class HistoricalArchiveWriter {
     private var pendingLegacyLiveRR: [LiveSample]?
     private let hydrationLock = NSLock()
     private var hydrations = 0
+    private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
 
-    init(url: URL) {
+    init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
+        self.captureDirectory = captureDirectory
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
+    }
+
+    var lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome? {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return _lastRecoveryOutcome
     }
 
     /// Times the analysis window was decoded from SQLite by this writer.
@@ -173,10 +181,39 @@ final class HistoricalArchiveWriter {
 
     private func open() throws -> HistoryDatabase {
         if let database { return database }
-        let opened = try HistoryDatabase(url: databaseURL)
-        try opened.migrateLegacyJSON(at: legacyURL)
-        database = opened
-        return opened
+        do {
+            let opened = try HistoryDatabase(url: databaseURL)
+            try opened.migrateLegacyJSON(at: legacyURL)
+            database = opened
+            return opened
+        } catch {
+            let captures = captureDirectory
+                ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("captures", isDirectory: true)
+            let legacy = legacyURL
+            let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
+                databaseURL: databaseURL,
+                additionalRecovery: { staged in
+                    if let captures {
+                        _ = try HistoricalCaptureRecovery.replayInto(directory: captures, database: staged)
+                    }
+                    try staged.migrateLegacyJSON(at: legacy)
+                    try staged.clearDerivedAnalysisCachesOnly()
+                }
+            )
+            hydrationLock.lock()
+            _lastRecoveryOutcome = outcome
+            hydrationLock.unlock()
+            switch outcome {
+            case .recovered(let quarantinedURL, let restoredRows):
+                BLEDiagnosticLog.shared.log("history sqlite corrupted; quarantined=\(quarantinedURL.lastPathComponent) restoredRows=\(restoredRows)")
+                let reopened = try HistoryDatabase(url: databaseURL)
+                database = reopened
+                return reopened
+            case .transientLockPreserved, .healthy:
+                throw error
+            }
+        }
     }
 
     private func commit(_ incoming: [V18Sample], token: String?,

@@ -265,6 +265,7 @@ final class BandLink: NSObject, ObservableObject {
     private var backgroundObserver: NSObjectProtocol?
     private var memoryWarningObserver: NSObjectProtocol?
     private var thermalWarningObserver: NSObjectProtocol?
+    private var powerStateObserver: NSObjectProtocol?
     @Published private(set) var liveIMUTelemetry: NativeDeepTelemetry.Motion?
     @Published private(set) var liveIMURhythm = IMURhythmWindow()
     @Published private(set) var dedicatedIMURaw: DedicatedIMURawRecord?
@@ -397,8 +398,10 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var conditionWristStateRaw: UInt8?
     private var lastConditionBacklogSyncAt: Date?
     @Published private(set) var ingestQuarantined: Bool = false
+    @Published private(set) var fallbackDatingActive = false
     private var clockDriftDetector = ClockDriftDetector()
     private var dataRangeCrcGate = DataRangeCrcGate()
+    private var dataRangeFallbackDater = DataRangeFallbackDater()
     private var ingestQuarantineLedger = IngestQuarantineLedger()
     private var backgroundSyncCompletion: ((Bool) -> Void)?
     private var backgroundSyncEnabled = false
@@ -652,7 +655,10 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var historyTransferBytesPerSecond: Double = 0
     @Published private(set) var historyDurableRecords = 0
     private var lastCheckpointAt = Date.distantPast
-    private lazy var archiveWriter = HistoricalArchiveWriter(url: historicalArchiveURL)
+    private lazy var archiveWriter = HistoricalArchiveWriter(
+        url: historicalArchiveURL,
+        captureDirectory: capturesDirectoryURL
+    )
     private var analysisCancellation: HistoryAnalysisCancellation?
     private var recoveryCancellation: HistoryAnalysisCancellation?
     private var historyForegroundActive = false
@@ -1280,6 +1286,13 @@ final class BandLink: NSObject, ObservableObject {
                 } else {
                     self.hydrateRevisionEvidenceIfNeeded()
                 }
+                if let devID = self.activeRevisionDeviceID,
+                   (!self.completedIMUClassifierEvidence.rows.isEmpty || !self.completedOpticalBursts.isEmpty) {
+                    self.refreshRetainedDeepEvidenceReports(
+                        expectedDeviceID: devID,
+                        expectedGeneration: self.revisionHydrationGeneration
+                    )
+                }
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
                 completion()
             case .failure(let error):
@@ -1454,7 +1467,16 @@ final class BandLink: NSObject, ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            BLEDiagnosticLog.shared.log("thermalState=\(ProcessInfo.processInfo.thermalState.rawValue) drainActive=\(self.drainStartedAt != nil) pendingFlushes=\(self.pendingHistoryFlushes)")
+            let policy = self.refreshPowerBudgetPolicy()
+            BLEDiagnosticLog.shared.log("thermalState=\(ProcessInfo.processInfo.thermalState.rawValue) tier=\(policy.tier.rawValue) drainActive=\(self.drainStartedAt != nil) pendingFlushes=\(self.pendingHistoryFlushes)")
+        }
+        powerStateObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let policy = self.refreshPowerBudgetPolicy()
+            BLEDiagnosticLog.shared.log("lowPowerMode=\(ProcessInfo.processInfo.isLowPowerModeEnabled) tier=\(policy.tier.rawValue) drainActive=\(self.drainStartedAt != nil)")
         }
         if restoreIdentifier != nil {
             backgroundSyncEnabled = true
@@ -1525,13 +1547,20 @@ final class BandLink: NSObject, ObservableObject {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: waitWork)
                 }
             }
-            BackgroundSyncScheduler.shared.scheduleIfPermitted(isPaired: preferredBandID != nil && !explicitlyDisconnected)
+            let hasPendingWork = hasIncompleteHistory || hasUnsavedArchiveRecords || !pendingRevisionEntries.isEmpty
+            let allowOpportunistic = hasPendingWork || refreshPowerBudgetPolicy().allowOpportunisticBackgroundMaintenance
+            BackgroundSyncScheduler.shared.scheduleIfPermitted(
+                isPaired: preferredBandID != nil && !explicitlyDisconnected && allowOpportunistic
+            )
         }
     }
 
     deinit {
         if let thermalWarningObserver {
             NotificationCenter.default.removeObserver(thermalWarningObserver)
+        }
+        if let powerStateObserver {
+            NotificationCenter.default.removeObserver(powerStateObserver)
         }
         if let memoryWarningObserver {
             NotificationCenter.default.removeObserver(memoryWarningObserver)
@@ -4088,6 +4117,8 @@ final class BandLink: NSObject, ObservableObject {
         liveHRWatchdog = nil
         liveRRFlushWork?.cancel()
         liveRRFlushWork = nil
+        dataRangeFallbackDater = DataRangeFallbackDater()
+        fallbackDatingActive = false
         pickerTimeout?.cancel()
         pickerTimeout = nil
         lastHRRecoveryAt = nil
@@ -4277,9 +4308,13 @@ final class BandLink: NSObject, ObservableObject {
                     isOffloadActive: false
                 )
                 lastClockDriftObservation = obs
-                if !obs.isCrystalDriftPlausible {
+                if obs.isCrystalDriftPlausible {
+                    dataRangeFallbackDater.noteRtcSynchronized()
+                } else {
+                    _ = dataRangeFallbackDater.noteRtcFailure()
                     BLEDiagnosticLog.shared.log("CLIENT_HELLO anomalous clock drift=\(obs.driftSeconds)s")
                 }
+                fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
             }
             BLEDiagnosticLog.shared.log(
                 "CLIENT_HELLO decoded fw=\(hello.firmwareVersion) disc=\(hello.opticalDiscriminator) mg=\(hello.isMaverick)"
@@ -4399,6 +4434,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func refreshAutomaticHistoryIfDue() {
+        let powerPolicy = refreshPowerBudgetPolicy()
+        guard !powerPolicy.deferNonUrgentHistoryPolling, !ingestQuarantined else { return }
         guard status.isReady, let peripheral, peripheral.state == .connected,
               hrBondConfirmed, commandCharacteristic != nil, drainStartedAt == nil,
               !isSavingHistory, !isAnalyzingHistory,
@@ -4937,7 +4974,11 @@ final class BandLink: NSObject, ObservableObject {
         BLEDiagnosticLog.shared.log("bgSyncFinish success=\(success) \(performanceMetrics.summaryLogLine)")
         completion(success)
         if backgroundSyncEnabled {
-            BackgroundSyncScheduler.shared.scheduleIfPermitted(isPaired: preferredBandID != nil && !explicitlyDisconnected)
+            let hasPendingWork = hasIncompleteHistory || hasUnsavedArchiveRecords || !pendingRevisionEntries.isEmpty
+            let allowOpportunistic = hasPendingWork || refreshPowerBudgetPolicy().allowOpportunisticBackgroundMaintenance
+            BackgroundSyncScheduler.shared.scheduleIfPermitted(
+                isPaired: preferredBandID != nil && !explicitlyDisconnected && allowOpportunistic
+            )
         }
     }
 
@@ -5157,6 +5198,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func handleHistoryClockLoss() {
+        _ = dataRangeFallbackDater.noteRtcFailure()
+        fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
         guard let peer = peripheral?.identifier else { return }
         historyClock.noteLoss(on: peer)
         // Preserve an ATT write already sent. Remove queued, unsent offload writes.
@@ -5566,16 +5609,24 @@ final class BandLink: NSObject, ObservableObject {
 
     // MARK: - Notifications
 
+    private var diagnosticPublishIntervalSeconds: TimeInterval {
+        currentPowerBudget.tier == .nominal
+            ? 5.0
+            : max(5.0, currentPowerBudget.liveHUDPublishIntervalSeconds * 5.0)
+    }
+
     private func publishNativeRoutes(at now: Date = Date(), force: Bool = false) {
+        let minInterval = diagnosticPublishIntervalSeconds
         guard remainingNativeRoutes != pendingNativeRoutes,
-              force || nativeRoutesPublishedAt.map({ now.timeIntervalSince($0) >= 5 }) ?? true else { return }
+              force || nativeRoutesPublishedAt.map({ now.timeIntervalSince($0) >= minInterval }) ?? true else { return }
         remainingNativeRoutes = pendingNativeRoutes
         nativeRoutesPublishedAt = now
     }
 
     private func publishPipelineDiagnostics(at now: Date = Date(), force: Bool = false) {
+        let minInterval = diagnosticPublishIntervalSeconds
         guard rawPipelineDiagnostics != pendingPipelineDiagnostics,
-              force || pipelineDiagnosticsPublishedAt.map({ now.timeIntervalSince($0) >= 5 }) ?? true else { return }
+              force || pipelineDiagnosticsPublishedAt.map({ now.timeIntervalSince($0) >= minInterval }) ?? true else { return }
         rawPipelineDiagnostics = pendingPipelineDiagnostics
         pipelineDiagnosticsPublishedAt = now
     }
@@ -6005,13 +6056,15 @@ final class BandLink: NSObject, ObservableObject {
                 if cmdResult.isSuccess, let response = DataRangeResponse.decode(body) {
                     _ = dataRangeCrcGate.recordSuccess()
                     lastDataRangeResponse = response
+                    dataRangeFallbackDater.setDataRange(response)
                     BLEDiagnosticLog.shared.log("getDataRange decoded: write=\(response.writePage) trim=\(response.trimPage) behind=\(response.pagesBehind) newest=\(response.newestUnix ?? 0)")
                     if let newest = response.newestUnix {
-                        lastClockDriftObservation = clockDriftDetector.observe(
+                        let obs = clockDriftDetector.observe(
                             phoneUnix: Int(Date().timeIntervalSince1970),
                             strapUnix: newest,
                             isOffloadActive: true
                         )
+                        lastClockDriftObservation = obs
                         // Ignore a future-dated / implausible band clock instead of
                         // trusting its range. A future strap newest would otherwise
                         // make StuckStrapDetector report a false "stuck strap" and
@@ -6019,11 +6072,20 @@ final class BandLink: NSObject, ObservableObject {
                         if let accepted = HistoryFrontierClock.acceptedStrapNewest(
                             reported: newest, reference: Date().timeIntervalSince1970) {
                             strapReportedNewestUnix = accepted
+                            if obs.isCrystalDriftPlausible {
+                                dataRangeFallbackDater.noteRtcSynchronized()
+                            } else {
+                                _ = dataRangeFallbackDater.noteRtcFailure()
+                            }
                         } else {
                             strapReportedNewestUnix = nil
+                            _ = dataRangeFallbackDater.noteRtcFailure()
                             BLEDiagnosticLog.shared.log("getDataRange ignored future/implausible strap clock newest=\(newest)")
                         }
+                    } else {
+                        _ = dataRangeFallbackDater.noteRtcFailure()
                     }
+                    fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
                 } else {
                     _ = dataRangeCrcGate.recordFailure()
                 }
@@ -6111,7 +6173,7 @@ final class BandLink: NSObject, ObservableObject {
         let capturedGeneration = revisionHydrationGeneration
         let capturedDeviceID = deviceID
         revisionHydrationInFlight = true
-        archiveWriter.revisionEvidenceSnapshot(source: capturedDeviceID, limitPerRevision: 64) { [weak self] result in
+        archiveWriter.revisionEvidenceSnapshot(source: capturedDeviceID, limitPerRevision: 300) { [weak self] result in
             guard let self else { return }
             guard self.revisionHydrationGeneration == capturedGeneration,
                   self.activeRevisionDeviceID == capturedDeviceID else {
@@ -6148,12 +6210,78 @@ final class BandLink: NSObject, ObservableObject {
                 if let latestEcg, self.passiveECG == nil {
                     self.passiveECG = latestEcg
                 }
+                if !rehydratedIMU.rows.isEmpty || !rehydratedDeep.respiratoryEvidence.acceptedBursts.isEmpty {
+                    self.refreshRetainedDeepEvidenceReports(
+                        expectedDeviceID: capturedDeviceID,
+                        expectedGeneration: capturedGeneration
+                    )
+                }
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts)")
             case .failure(let error):
                 self.revisionHydratedDeviceID = nil
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func refreshRetainedDeepEvidenceReports(expectedDeviceID: String, expectedGeneration: Int) {
+        guard !retainedHistoricalSamples.isEmpty else { return }
+        let samples = retainedHistoricalSamples
+        let imuEvidence = completedIMUClassifierEvidence
+        let opticalBursts = completedOpticalBursts
+        let sessions = summary?.sleepSessions ?? []
+        let sleepPeriods = sessions.map {
+            SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1, quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
+        }
+        let activities = summary?.activities ?? []
+        let needOxygen = (oxygenWindowEvidence == nil)
+        analysisQueue.async(qos: .utility) { [weak self] in
+            let imuReport = imuEvidence.compare(samples: samples, sleep: sleepPeriods, activities: activities)
+            let fusion = sessions.last.flatMap {
+                OpticalRRFusionEvidence.evaluate(opticalBursts, samples: samples,
+                                                  startUnix: $0.startUnix, endUnix: $0.endUnix)
+            }
+            let comparison = opticalBursts.last.map {
+                OpticalRRRespirationComparison.compare($0, samples: samples)
+            }
+            let oxygen = needOxygen ? OxygenWindowEvidence.calculate(samples) : nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.revisionHydrationGeneration == expectedGeneration,
+                      self.activeRevisionDeviceID == expectedDeviceID else {
+                    return
+                }
+                if let imuReport { self.nativeIMUClassifierReport = imuReport }
+                if let fusion { self.opticalRRFusion = fusion }
+                if let comparison { self.opticalRRComparison = comparison }
+                if let oxygen, self.oxygenWindowEvidence == nil {
+                    self.oxygenWindowEvidence = oxygen
+                }
+            }
+        }
+    }
+
+    var archiveRecoveryOutcomeForTesting: HistoryDatabase.SafeRecoveryOutcome? {
+        archiveWriter.lastRecoveryOutcome
+    }
+
+    func setHistorySamplesForTesting(_ samples: [V18Sample], sleepSessions: [SleepSession] = []) {
+        retainedHistoricalSamples = samples
+        if !sleepSessions.isEmpty {
+            var current = summary ?? .empty
+            current.sleepSessions = sleepSessions
+            summary = current
+        }
+    }
+
+    func handleHistoryClockLossForTesting() {
+        _ = dataRangeFallbackDater.noteRtcFailure()
+        fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
+    }
+
+    func simulateDataRangeResponseForTesting(_ response: DataRangeResponse) {
+        dataRangeFallbackDater.setDataRange(response)
+        fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
     }
 
     func setPreferredBandIDForTesting(_ id: String?) {
