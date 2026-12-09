@@ -371,4 +371,298 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         band.handleHistoryClockLossForTesting()
         XCTAssertTrue(band.fallbackDatingActive, "Third RTC failure with valid DataRange span must engage DataRangeFallbackDater")
     }
+
+    // MARK: - 5. Centralized PhysiologicalFeatureProvider, V20 25Hz Optical Respiration & Scoping
+
+    private func makeV20Frame(unix: UInt32, index: UInt32, sampleRateHz: UInt16 = 25, secondOffset: Int = 0, blockConfigs: Int = 2, saturated: Bool = false) -> [UInt8] {
+        var v20 = [UInt8](repeating: 0, count: 2128)
+        v20[0] = 0x2F
+        v20[1] = 20
+        v20[2] = sampleRateHz == 25 ? 0x80 : 0x00
+        writeU32(index, into: &v20, offset: 3)
+        writeU32(unix, into: &v20, offset: 7)
+        writeU16(sampleRateHz, into: &v20, offset: 15)
+
+        let modulation = sin(2.0 * Double.pi * Double(secondOffset) / 4.0) // 15 rpm
+        let dc = 50_000.0 + 3_000.0 * modulation
+        let amp = 8_000.0 + 2_500.0 * modulation
+
+        for block in 0..<min(5, blockConfigs) {
+            let base = 18 + block * 422
+            v20[base] = 25
+            v20[base + 1] = UInt8(block + 1)
+            writeU16(UInt16(200 + block * 50), into: &v20, offset: base + 2)
+            v20[base + 4] = UInt8(block + 10)
+            writeU16(UInt16(150 + block * 25), into: &v20, offset: base + 5)
+            // Detector A metadata + 25 samples
+            for s in 0..<25 {
+                let rawSample: Int32 = (saturated && s == 0)
+                    ? 524_287
+                    : Int32((dc + amp * sin(2.0 * Double.pi * Double(s) / 25.0)).rounded())
+                writeU32(UInt32(bitPattern: rawSample), into: &v20, offset: base + 21 + s * 4)
+            }
+        }
+        return v20
+    }
+
+    func testPhysiologicalFeatureProviderScopingV20RespirationAndMissingness() {
+        let baseUnix = 1_769_300_000
+        var frames: [[UInt8]] = []
+        var samples: [V18Sample] = []
+
+        // Build 40s contiguous 25 Hz V20 frames modulated at 15 rpm, plus one invalid 50 Hz frame after.
+        for s in 0..<40 {
+            frames.append(makeV20Frame(unix: UInt32(baseUnix + s), index: UInt32(10 + s), sampleRateHz: 25, secondOffset: s, blockConfigs: 2))
+            samples.append(makeV18Sample(unix: baseUnix + s, index: UInt32(10 + s), hr: 58))
+        }
+        frames.append(makeV20Frame(unix: UInt32(baseUnix + 40), index: 50, sampleRateHz: 50, secondOffset: 40, blockConfigs: 1))
+
+        let snapshot = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-A",
+            archiveRevision: 7,
+            hydrationGeneration: 3,
+            samples: samples,
+            deepFrames: frames
+        )
+        XCTAssertEqual(snapshot.v20RespiratoryBursts.count, 1)
+        XCTAssertEqual(snapshot.v20RespiratoryBursts.first?.breathsPerMinute ?? 0, 15.0, accuracy: 0.1)
+
+        // Query missing seconds -> value must remain nil, never zero.
+        let emptyEpoch = snapshot.querySleepEpoch(
+            expectedDeviceID: "BAND-A",
+            sleepSessionID: "SLEEP-1",
+            epochStartUnix: baseUnix + 500,
+            epochEndUnixExclusive: baseUnix + 530,
+            minArchiveRevision: 7
+        )
+        XCTAssertFalse(emptyEpoch.staleOrMismatched)
+        XCTAssertNil(emptyEpoch.hrBPM.value)
+        XCTAssertEqual(emptyEpoch.hrBPM.artifactStatus, .missingData)
+        XCTAssertEqual(emptyEpoch.hrBPM.confidence, .unavailable)
+
+        // Cross-device and stale revision queries must be rejected cleanly.
+        let wrongDevice = snapshot.querySleepEpoch(
+            expectedDeviceID: "BAND-B",
+            sleepSessionID: "SLEEP-1",
+            epochStartUnix: baseUnix,
+            epochEndUnixExclusive: baseUnix + 30
+        )
+        XCTAssertTrue(wrongDevice.staleOrMismatched)
+        XCTAssertNil(wrongDevice.hrBPM.value)
+
+        let staleRevision = snapshot.querySleepEpoch(
+            expectedDeviceID: "BAND-A",
+            sleepSessionID: "SLEEP-1",
+            epochStartUnix: baseUnix,
+            epochEndUnixExclusive: baseUnix + 30,
+            minArchiveRevision: 8
+        )
+        XCTAssertTrue(staleRevision.staleOrMismatched)
+    }
+
+    // MARK: - 6. Sleep Shadow Handoff, Respiratory Agreement, SpO2 Assessment & Activity Motion
+
+    func testSleepShadowRespiratoryAgreementSpO2BlockerAndActivityMotionReports() {
+        let baseUnix = 1_769_400_000
+        var samples: [V18Sample] = []
+        var frames: [[UInt8]] = []
+
+        // 120 seconds of quiescent sleep + V20 25Hz optical burst + quiet V21 IMU
+        for s in 0..<120 {
+            let hr = s < 60 ? 54 : 74 // second minute has sustained cardiac elevation while still
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(100 + s), unix: UInt32(baseUnix + s), subsecQ15: 0),
+                heartRate: hr,
+                rrIntervalsMS: [Int(60_000 / hr)],
+                dynamicAccelG: 0.005,
+                spo2CandidateRaw: 98,
+                spo2CandidatePct: 98,
+                spo2CandidateKind: .pct,
+                psnrA: 42
+            ))
+
+            var v21 = [UInt8](repeating: 0, count: 1232)
+            v21[0] = 0x2F; v21[1] = 21; v21[2] = 0x80
+            writeU32(UInt32(100 + s), into: &v21, offset: 3)
+            writeU32(UInt32(baseUnix + s), into: &v21, offset: 7)
+            writeU16(25, into: &v21, offset: 16)
+            writeU16(25, into: &v21, offset: 622)
+            for idx in 0..<25 {
+                writeU16(4096, into: &v21, offset: 420 + idx * 2) // 1g stationary gravity Z
+            }
+            frames.append(v21)
+            frames.append(makeV20Frame(unix: UInt32(baseUnix + s), index: UInt32(100 + s), sampleRateHz: 25, secondOffset: s, blockConfigs: 2))
+        }
+
+        // Also build an active workout segment afterwards with high IMU motion.
+        let workoutStart = baseUnix + 200
+        for s in 0..<60 {
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(300 + s), unix: UInt32(workoutStart + s), subsecQ15: 0),
+                heartRate: 145,
+                rrIntervalsMS: [414],
+                dynamicAccelG: 0.25
+            ))
+            var v21 = [UInt8](repeating: 0, count: 1232)
+            v21[0] = 0x2F; v21[1] = 21; v21[2] = 0x80
+            writeU32(UInt32(300 + s), into: &v21, offset: 3)
+            writeU32(UInt32(workoutStart + s), into: &v21, offset: 7)
+            writeU16(25, into: &v21, offset: 16)
+            writeU16(25, into: &v21, offset: 622)
+            for idx in 0..<25 {
+                let xVal: Int16 = (idx % 2 == 0) ? 1024 : -1024 // +/-0.25g dynamic motion
+                writeU16(UInt16(bitPattern: xVal), into: &v21, offset: 20 + idx * 2)
+                writeU16(4096, into: &v21, offset: 420 + idx * 2)
+            }
+            frames.append(v21)
+        }
+
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-MULTIMODAL",
+            archiveRevision: 12,
+            hydrationGeneration: 1,
+            samples: samples,
+            deepFrames: frames
+        )
+
+        let sleepSession = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix,
+            startUnix: baseUnix,
+            endUnix: baseUnix + 120,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false
+        )
+        let activity = ActivitySession(
+            id: UUID(),
+            kind: "run",
+            startUnix: workoutStart,
+            endUnix: workoutStart + 59,
+            meanHR: 145,
+            maxHR: 150,
+            steps: 100
+        )
+
+        let sleepShadow = SleepStager.evaluateMultimodalShadow(provider: provider, deviceID: "BAND-MULTIMODAL", session: sleepSession)
+        XCTAssertEqual(sleepShadow?.totalEpochs, 4)
+        XCTAssertEqual(sleepShadow?.epochsWithV21IMU, 4)
+        XCTAssertEqual(sleepShadow?.quiescentEpochCount, 4)
+        XCTAssertGreaterThanOrEqual(sleepShadow?.quietWakeCandidateCount ?? 0, 1)
+
+        let oxy = OxygenPipelineAssessment.assess(day: nil, session: sleepSession, samples: samples, provider: provider, deviceID: "BAND-MULTIMODAL")
+        XCTAssertEqual(oxy.v20DistinctEmitterConfigs, 2)
+        XCTAssertEqual(oxy.calibrationProvenance, .multiChannelOpticalPendingCalibration)
+        XCTAssertFalse(oxy.wavelengthMappingVerified)
+
+        let respSummary = RespiratoryEvidenceSummary.evaluate(provider: provider, deviceID: "BAND-MULTIMODAL", samples: samples, session: sleepSession)
+        XCTAssertEqual(respSummary?.sleepSessionID, sleepSession.lifecycleID)
+        XCTAssertEqual(respSummary?.v20ValidBursts, 3)
+        XCTAssertEqual(try XCTUnwrap(respSummary?.v20OpticalRPM), 15.0, accuracy: 0.2)
+
+        let actReport = ActivityMotionIntelligence.evaluate(
+            provider: provider,
+            deviceID: "BAND-MULTIMODAL",
+            activities: [activity],
+            sleepSessions: [sleepSession]
+        )
+        XCTAssertEqual(actReport?.assessedActivities.count, 1)
+        XCTAssertEqual(actReport?.assessedActivities.first?.profile, .highDynamicLocomotion)
+        XCTAssertEqual(actReport?.assessedActivities.first?.confidence, .high)
+    }
+
+    // MARK: - 7. Database Self-Healing Safety Edge Cases: Partial, Untagged, Gaps, LiveRR & Locks
+
+    func testDatabaseRecoveryHandlesPartialUntaggedGapCapturesAndPreservesLiveRR() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ArchiveAuditEdge-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("strap-history-v18.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+
+        let baseUnix = 1_769_500_000
+        func makeV18Bytes(unix: Int, idx: UInt32) -> [UInt8] {
+            var b = [UInt8](repeating: 0, count: 112)
+            b[0] = 0x2F; b[1] = 18; b[2] = 0x80
+            writeU32(idx, into: &b, offset: 3)
+            writeU32(UInt32(unix), into: &b, offset: 7)
+            b[14] = 61
+            return b
+        }
+        // Tagged capture with an internal 5-second gap + truncated trailing partial JSON line
+        let taggedURL = captures.appendingPathComponent("tagged-cap.jsonl")
+        let line1 = "{\"frame\":{\"inner\":\"" + makeV18Bytes(unix: baseUnix, idx: 1).map { String(format: "%02x", $0) }.joined() + "\"}}\n"
+        let line2 = "{\"frame\":{\"inner\":\"" + makeV18Bytes(unix: baseUnix + 6, idx: 7).map { String(format: "%02x", $0) }.joined() + "\"}}\n"
+        let partialTrailing = "{\"frame\":{\"inner\":\"2f1280"
+        try (line1 + line2 + partialTrailing).write(to: taggedURL, atomically: true, encoding: .utf8)
+        CaptureSourceRegistry.register(filename: "tagged-cap.jsonl", source: "BAND-ISOLATED-A")
+
+        // Untagged file containing a valid V20 revision frame -> must NOT be attributed to another device!
+        let untaggedURL = captures.appendingPathComponent("untagged-cap.jsonl")
+        let v20Hex = makeV20Frame(unix: UInt32(baseUnix + 10), index: 11).map { String(format: "%02x", $0) }.joined()
+        try ("{\"frame\":{\"inner\":\"" + v20Hex + "\"}}\n").write(to: untaggedURL, atomically: true, encoding: .utf8)
+
+        // Corrupt SQLite DB directly on disk BEFORE writer opens so open() performs full audit + LiveRR preservation.
+        try Data("BROKEN_SQLITE".utf8).write(to: sqliteURL)
+        let writer = HistoricalArchiveWriter(url: archiveURL, captureDirectory: captures)
+        let liveRR = LiveRRRecord(unix: baseUnix + 3, receivedAt: Date(), intervalsMS: [915])
+        let recoverDone = expectation(description: "recover audit finished")
+        writer.persistLiveRR([liveRR]) { _ in recoverDone.fulfill() }
+        wait(for: [recoverDone], timeout: 10)
+
+        let audit = try XCTUnwrap(writer.lastRecoveryAudit)
+        XCTAssertTrue(audit.incomplete, "Partial + untagged captures must surface incomplete recovery")
+        XCTAssertTrue(audit.partialCaptureFiles.contains("tagged-cap.jsonl"))
+        XCTAssertTrue(audit.skippedUntaggedFiles.contains("untagged-cap.jsonl"))
+        XCTAssertGreaterThanOrEqual(audit.internalGapCount, 1)
+        XCTAssertEqual(audit.recoveredLiveRR, 1, "In-flight pending live RR records must be preserved across recovery")
+
+        let db = try HistoryDatabase(url: sqliteURL)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-ISOLATED-A"), [:], "Untagged V20 must never leak into BAND-ISOLATED-A")
+    }
+
+    // MARK: - 8. Stale Async Protection Across Device Switch & Power/Quarantine Recovery
+
+    func testStaleAsyncDeepReportRejectedOnDeviceSwitchAndQuarantineRecovers() {
+        let baseUnix = 1_769_600_000
+        let sample = makeV18Sample(unix: baseUnix, index: 1, hr: 60)
+        let v20 = makeV20Frame(unix: UInt32(baseUnix), index: 1, blockConfigs: 2)
+
+        let band = BandLink(restoreIdentifier: nil)
+        let sleepSession = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix,
+            startUnix: baseUnix,
+            endUnix: baseUnix + 60,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false
+        )
+        // Enqueue background computation for BAND-OLD, then immediately switch preferredBandID -> BAND-NEW.
+        band.setRetainedDeepFramesForTesting([v20], deviceID: "BAND-OLD", samples: [sample], sleepSessions: [sleepSession])
+        band.setPreferredBandIDForTesting("BAND-NEW")
+
+        // Drain main runloop briefly so async utility block completes and checks generation/device guard.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertNil(band.featureProviderSnapshot, "Stale async report from BAND-OLD must be rejected after device switch")
+        XCTAssertNil(band.oxygenPipelineAssessment)
+
+        // Verify constraint-clearing transition does not crash when disconnected & evaluates clean policy.
+        let deferred = band.simulatePowerBudgetChangeForTesting(isLowPowerModeEnabled: true, thermalState: .critical)
+        XCTAssertTrue(deferred.deferNonUrgentHistoryPolling)
+        let recovered = band.simulatePowerBudgetChangeForTesting(isLowPowerModeEnabled: false, thermalState: .nominal)
+        XCTAssertFalse(recovered.deferNonUrgentHistoryPolling)
+
+        // Verify quarantine engages on cap and clears on clean pass.
+        let quarantine = IngestQuarantineLedger(quarantineFramesPerPassCap: 3)
+        XCTAssertFalse(quarantine.recordUndecodedFrame(reason: .corruptFrames))
+        XCTAssertFalse(quarantine.recordUndecodedFrame(reason: .corruptFrames))
+        XCTAssertTrue(quarantine.recordUndecodedFrame(reason: .corruptFrames))
+        XCTAssertTrue(quarantine.shouldRefuseBackfill)
+        quarantine.notePassCompleted(validRecordCount: 10)
+        XCTAssertFalse(quarantine.shouldRefuseBackfill)
+    }
 }
