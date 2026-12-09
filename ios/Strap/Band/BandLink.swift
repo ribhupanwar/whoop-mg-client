@@ -2037,7 +2037,7 @@ final class BandLink: NSObject, ObservableObject {
                 + Hrv.restingQualityReason(restSamples)
             // Persist the same night-bound report used by Sleep Analysis, so
             // weekly Recovery charts never substitute a different sleep score.
-            let oxygenArchive = try? HistoryDatabase(url: databaseURL)
+            let oxygenArchive = try? HistoryDatabase(url: databaseURL, readOnly: true)
             var daysWithCompleteOxygenCoverage = Set<String>()
             for index in freshDays.indices {
                 guard !cancellation.isCancelled else { return }

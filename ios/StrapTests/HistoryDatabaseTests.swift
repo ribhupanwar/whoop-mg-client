@@ -110,6 +110,22 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertFalse(try reopened.hasCompleteOxygenCoverage(in: shifted, analyzedSeconds: 4))
     }
 
+    func testReadOnlyOxygenCoverageSeesBackfillOnlyAfterCommit() throws {
+        let night = NightSpan(startUnix: 1000, endUnix: 1003)
+        let writer = try HistoryDatabase(url: url)
+        try writer.commit([historySample(1000), historySample(1002)])
+
+        var coverageReader: HistoryDatabase?
+        try writer.restoreMissing([historySample(1001)], token: "oxygen-backfill") {
+            let reader = try HistoryDatabase(url: url, readOnly: true)
+            XCTAssertFalse(try reader.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 3))
+            coverageReader = reader
+        }
+
+        let reader = try XCTUnwrap(coverageReader)
+        XCTAssertTrue(try reader.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 3))
+    }
+
     func testLegacyMigrationIsLosslessAndDoesNotRepeatAfterReopen() throws {
         let legacy = directory.appendingPathComponent("history.json")
         let rows = [historySample(1000, rr: [900, 900]), historySample(999)]
