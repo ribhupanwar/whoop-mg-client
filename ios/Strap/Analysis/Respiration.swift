@@ -240,22 +240,24 @@ enum Respiration {
             let rr = sample.rrIntervalsMS.filter {
                 $0 >= V18Decoder.minRRMS && $0 <= V18Decoder.maxRRMS
             }
-            // A missing RR second must break the train: otherwise a dropout
-            // can be mistaken for an uninterrupted breathing modulation.
-            guard !rr.isEmpty else {
-                if !current.isEmpty { segments.append(current); current = [] }
-                lastUnix = nil
-                lastSpanS = 0
-                continue
+            // Evaluate local gap: wall-clock advance minus last-observed beat duration.
+            // At low resting or sleeping heart rates, seconds without a heartbeat are
+            // physiologically normal: a 1.2s beat arriving 2 seconds later leaves a
+            // 0.8s gap, well within the 3-second tolerance. Only genuine acquisition
+            // dropouts or clock jumps should break the train.
+            if let lastUnix {
+                let wallClockGapS = Double(sample.unix - lastUnix)
+                let localGapS = wallClockGapS - lastSpanS
+                if sample.unix <= lastUnix || localGapS > gapToleranceS {
+                    if !current.isEmpty { segments.append(current) }
+                    current = []
+                }
             }
-            if let lastUnix, (sample.unix <= lastUnix ||
-                Double(sample.unix - lastUnix) - lastSpanS > gapToleranceS) {
-                if !current.isEmpty { segments.append(current) }
-                current = []
-            }
+            // Append this second's RR intervals to the current segment.
+            let spanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
             for value in rr { current.append((unix: sample.unix, rr: value)) }
             lastUnix = sample.unix
-            lastSpanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
+            lastSpanS = spanS
         }
         if !current.isEmpty { segments.append(current) }
         return segments

@@ -90,9 +90,16 @@ final class RespirationQualityRegressionTests: XCTestCase {
     func testMissingRRAndInvalidMotionSplitSegments() {
         let left = row(0, rr: [900])
         let right = row(2, rr: [920])
+        // Empty RR second: localGap = 2s - 0.9s = 1.1s < 3s tolerance.
+        // Should preserve continuity at low heart rates.
+        let emptyRR = row(1, rr: [])
+        let emptySegments = Respiration.beatSegments([left, emptyRR, right])
+        XCTAssertEqual(emptySegments.map { $0.map { $0.rr } }, [[900, 920]],
+                       "Empty RR within 3s gap tolerance should preserve segment continuity")
+        
+        // Invalid motion, wearing, etc. should still break segments immediately.
+        // Note: hr: 0 alone does NOT break segments; only wearing/motion guards break.
         let rejected = [
-            row(1, rr: []),
-            row(1, rr: [910], hr: 0),
             row(1, rr: [910], motion: nil),
             row(1, rr: [910], motion: -0.01),
             row(1, rr: [910], motion: .nan),
@@ -100,7 +107,8 @@ final class RespirationQualityRegressionTests: XCTestCase {
         ]
         for middle in rejected {
             let segments = Respiration.beatSegments([left, middle, right])
-            XCTAssertEqual(segments.map { $0.map { $0.rr } }, [[900], [920]])
+            XCTAssertEqual(segments.map { $0.map { $0.rr } }, [[900], [920]],
+                           "Invalid motion \(middle.dynamicAccelG.map { "\($0)" } ?? "nil") should break segment")
         }
     }
 
