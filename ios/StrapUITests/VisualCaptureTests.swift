@@ -88,7 +88,7 @@ final class VisualCaptureTests: XCTestCase {
         try capture("sleep-distribution", in: app, anchors: ["restorative": restorative])
 
         let timeline = element("sleep.timeline", in: app)
-        reveal(timeline, in: app)
+        reveal(timeline, in: app, fullyVisible: true)
         let previousValue = timeline.value as? String
         timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.50)).tap()
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -750,16 +750,78 @@ final class VisualCaptureTests: XCTestCase {
 
     private func selectTab(_ name: String, in app: XCUIApplication) {
         let tab = app.buttons["tab." + name]
-        XCTAssertTrue(tab.waitForExistence(timeout: 12))
+        // Existence alone can precede safe-area layout or launch transitions.
+        // Use the original readiness budget; do not retry a failed user tap.
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard tab.exists, tab.isHittable else { return false }
+            let frame = tab.frame
+            return !frame.isEmpty && app.frame.contains(frame)
+        }, object: tab)
+        let readiness = XCTWaiter.wait(for: [ready], timeout: 12)
+        guard readiness == .completed else {
+            attachTabFailureEvidence(name, stage: "not hittable", in: app)
+            XCTFail("Tab \(name) must be visible and hittable before navigation: \(readiness)")
+            return
+        }
+
         tab.tap()
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: tab)
-        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 8), .completed)
+        let selection = XCTWaiter.wait(for: [selected], timeout: 8)
+        if selection != .completed {
+            attachTabFailureEvidence(name, stage: "selection did not change after tap", in: app)
+        }
+        XCTAssertEqual(selection, .completed, "Tab \(name) must become selected after a single tap")
+    }
+
+    private func attachTabFailureEvidence(_ name: String, stage: String, in app: XCUIApplication) {
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = "Tab \(name) - \(stage) - accessibility hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Tab \(name) - \(stage) - screenshot"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
-        for _ in 0..<8 where !element.isHittable || (fullyVisible && !app.frame.contains(element.frame)) {
+        let topSafeEdge = app.frame.minY + 110
+        var lastMinY: CGFloat?
+        var stalledCount = 0
+        for _ in 0..<14 {
+            let exists = element.exists
+            let hittable = exists && element.isHittable
+            let frame = exists ? element.frame : .zero
+            let visible = hittable && (!fullyVisible || app.frame.contains(frame))
+            if visible { break }
+
             let scroll = app.scrollViews.firstMatch
-            if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
+            let container = scroll.exists ? scroll : app
+            if exists, !frame.isEmpty, frame.minY < topSafeEdge {
+                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.35))
+                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.73))
+                start.press(forDuration: 0.02, thenDragTo: end)
+                stalledCount = 0
+                lastMinY = frame.minY
+            } else {
+                if let prev = lastMinY, exists, !frame.isEmpty, abs(frame.minY - prev) < 8 {
+                    stalledCount += 1
+                } else {
+                    stalledCount = 0
+                }
+                lastMinY = (exists && !frame.isEmpty) ? frame.minY : nil
+
+                if stalledCount >= 2 {
+                    // Fallback to standard scroll swipe if an interactive subview intercepted gutter drag.
+                    container.swipeUp()
+                } else {
+                    // Drag along the left margin gutter (`dx = 0.08`) so interactive chart plots
+                    // (`SleepTimePlot`) and bottom-right floating controls are never intercepted.
+                    let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.78))
+                    let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.40))
+                    start.press(forDuration: 0.02, thenDragTo: end)
+                }
+            }
         }
         XCTAssertTrue(element.isHittable, "\(element) must be reachable in the scroll view")
         if fullyVisible {
