@@ -735,6 +735,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
 
         var summary = CaptureSummary.empty
         summary.sleepSessions = [session1]
+        summary.confirmedOnsetSessionID = session1.lifecycleID
+        summary.confirmedWakeSessionID = session1.lifecycleID
 
         // Matching identity attaches both assessments.
         let validSnapshot = AppStore.healthMonitorSnapshot(
@@ -769,6 +771,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
 
         var switchedSessionSummary = CaptureSummary.empty
         switchedSessionSummary.sleepSessions = [session2]
+        switchedSessionSummary.confirmedOnsetSessionID = session2.lifecycleID
+        switchedSessionSummary.confirmedWakeSessionID = session2.lifecycleID
         let wrongSession = AppStore.healthMonitorSnapshot(
             days: [], summary: switchedSessionSummary, analyzing: false, immediateRecoveryDay: nil,
             oxygenAssessment: oxy, respiratoryAssessment: resp,
