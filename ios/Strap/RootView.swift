@@ -198,9 +198,8 @@ struct RootView: View {
                 // Count app launches even when returning to Health, Train, Plan or More.
                 AppOpenDayTracker.recordOpen()
                 if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
-                    let preferences = UserDefaults.standard.dictionaryRepresentation()
                     Task.detached(priority: .utility) {
-                        await DailyLocalBackup.shared.runIfDue(preferences: preferences)
+                        await DailyLocalBackup.shared.runIfDueDeferred()
                     }
                 }
                 store.band.historyForegroundDidBecomeActive()
@@ -216,9 +215,8 @@ struct RootView: View {
             store.refreshHealthWidget()
             AppOpenDayTracker.recordOpen()
             if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
-                let preferences = UserDefaults.standard.dictionaryRepresentation()
                 Task.detached(priority: .utility) {
-                    await DailyLocalBackup.shared.runIfDue(preferences: preferences)
+                    await DailyLocalBackup.shared.runIfDueDeferred()
                 }
             }
             store.band.autoConnectIfNeeded()
