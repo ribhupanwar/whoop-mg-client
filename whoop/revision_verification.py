@@ -143,6 +143,7 @@ class RevisionChain:
     consumer_errors: Counter = field(default_factory=Counter)
     consumer_results: dict = field(default_factory=dict)
     consumer_kind: str = "none"
+    native_consumer_executed: bool = False
     archive_checked: bool = False
     ordered_unix: list[int] = field(default_factory=list)
     observed_unix: set[int] = field(default_factory=set)
@@ -260,6 +261,7 @@ class RevisionChain:
         self.observed_unix.update(other.observed_unix)
         self.ordered_unix.extend(other.ordered_unix)
         self.archive_checked = self.archive_checked or other.archive_checked
+        self.native_consumer_executed = self.native_consumer_executed or other.native_consumer_executed
         if self.consumer_kind == "none":
             self.consumer_kind = other.consumer_kind
         for key, value in other.consumer_results.items():
@@ -345,6 +347,7 @@ class RevisionChain:
             "empty_signal_counts": dict(self.empty_signals),
             "observed_sensor_samples": dict(self.sensor_samples),
             "consumer_kind": self.consumer_kind,
+            "native_consumer_executed": self.native_consumer_executed,
             "consumer_errors": dict(self.consumer_errors),
             "consumer_results": self.consumer_results,
             "issues": self.failures(),
@@ -990,7 +993,7 @@ def reconcile_archive(
             chain.consumer_errors["v18_production_consumers"] += 1
         else:
             chain.frames_consumed = len(v18_samples)
-            chain.consumer_kind = "production"
+            chain.consumer_kind = "python"
             chain.consumer_results.update(
                 {
                     "hrv_consumer_frames": len(v18_samples),
@@ -1046,6 +1049,7 @@ def audit_revision_coverage(
                 "discarded_validated_records": chain.discarded_validated_records if chain else 0,
                 "archive_checked": chain.archive_checked if chain else False,
                 "consumer_kind": chain.consumer_kind if chain else "none",
+                "native_consumer_executed": chain.native_consumer_executed if chain else False,
                 "observed_sensor_samples": dict(chain.sensor_samples) if chain else {},
                 "empty_signal_counts": dict(chain.empty_signals) if chain else {},
                 "consumer_results": chain.consumer_results if chain else {},
