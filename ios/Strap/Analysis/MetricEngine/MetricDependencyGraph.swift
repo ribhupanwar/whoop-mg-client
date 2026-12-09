@@ -71,6 +71,12 @@ struct MetricNodeSpec: Hashable, Sendable {
     let components: Set<MetricRevisionComponent>
     let inputRange: MetricTimeRange
     let upstream: [MetricNodeID]
+    /// Explicitly declared optional upstream nodes. A missing optional dependency
+    /// is `notApplicable`. Every other upstream node is REQUIRED: its absence is
+    /// `missing` and blocks settlement.
+    let optionalUpstream: Set<MetricNodeID>
+
+    func isRequired(_ node: MetricNodeID) -> Bool { !optionalUpstream.contains(node) }
 }
 
 /// Explicit, typed dependency graph over a window of consecutive days.
@@ -79,7 +85,8 @@ struct MetricNodeSpec: Hashable, Sendable {
 ///   rolling baselines whose prior-N-day window contains that night, and the
 ///   recoveries that consume them. Strain, steps, calories and stress do not.
 /// - Baselines only see earlier days (`key < dayKey`), as in
-///   `MetricTimeline.comparison`.
+///   `MetricTimeline.comparison`. Those earlier nights are OPTIONAL: a night
+///   with no data is not applicable to the baseline, not a missing requirement.
 /// - A night window runs from 12 h before the wake day to the end of the wake
 ///   day, so late data after midnight is attributed to the right wall-clock
 ///   day. Raw-archive changes there are conservative (evening data touches
@@ -114,6 +121,7 @@ struct MetricDependencyGraph: Sendable {
             for kind in MetricNodeKind.allCases {
                 let upstream: [MetricNodeID]
                 let range: MetricTimeRange
+                var optionalDeps: Set<MetricNodeID> = []
                 switch kind {
                 case .sleepSession:
                     upstream = []
@@ -123,9 +131,11 @@ struct MetricDependencyGraph: Sendable {
                     range = nightRange
                 case .hrvBaseline:
                     upstream = prior.map { MetricNodeID(kind: .overnightHRV, dayKey: $0.key) }
+                    optionalDeps = Set(upstream)
                     range = baselineRange
                 case .rhrBaseline:
                     upstream = prior.map { MetricNodeID(kind: .restingHR, dayKey: $0.key) }
+                    optionalDeps = Set(upstream)
                     range = baselineRange
                 case .recovery:
                     upstream = [
@@ -143,7 +153,8 @@ struct MetricDependencyGraph: Sendable {
                 }
                 let nodeID = MetricNodeID(kind: kind, dayKey: anchor.key)
                 built[nodeID] = MetricNodeSpec(id: nodeID, components: Self.components(for: kind),
-                                               inputRange: range, upstream: upstream)
+                                               inputRange: range, upstream: upstream,
+                                               optionalUpstream: optionalDeps)
             }
         }
         self.specs = built

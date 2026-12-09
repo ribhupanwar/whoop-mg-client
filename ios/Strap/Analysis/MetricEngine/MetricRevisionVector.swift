@@ -131,16 +131,54 @@ struct MetricChange: Codable, Hashable, Sendable {
     let reason: String
 }
 
+/// The payload of one leaf input (for example a sensor-derived value). Its
+/// digest is part of the leaf stamp; the revision is what proves identity.
+struct MetricLeafPayload: Codable, Hashable, Sendable {
+    let outcome: MetricOutcome
+    /// Optional digest of richer payload content (for example a stage series).
+    let contentDigest: String?
+
+    init(outcome: MetricOutcome, contentDigest: String? = nil) {
+        self.outcome = outcome
+        self.contentDigest = contentDigest
+    }
+
+    var digest: String {
+        MetricComputation(outcome: outcome, payloadDigest: contentDigest).outputDigest
+    }
+}
+
+/// The newest committed leaf payload for one node, with the revision it was
+/// committed at. Revisions come from one monotonic sequence per ledger lineage.
+struct MetricLeafRecord: Codable, Hashable, Sendable {
+    let node: MetricNodeID
+    let revision: Int
+    let payload: MetricLeafPayload
+}
+
 /// Monotonic change journal. The revision a calculation actually used is the
 /// newest change that touches its own time range, not a global counter, so
 /// unrelated late data never invalidates it.
+///
+/// Leaf inputs are recorded here too, so a leaf mutation is durable in the same
+/// atomic write as every other input change.
 struct MetricRevisionLedger: Codable, Equatable, Sendable {
     private(set) var vector: MetricRevisionVector
     private(set) var changes: [MetricChange]
+    /// Identity of this ledger lineage. Revisions are only comparable within one
+    /// epoch; a ledger created from scratch always starts a new epoch.
+    private(set) var epoch: String
+    /// Shared monotonic sequence of leaf mutations. Never reused within an epoch.
+    private(set) var leafSequence: Int
+    /// Newest leaf payload per node.
+    private(set) var leafRecords: [MetricLeafRecord]
 
-    init(vector: MetricRevisionVector = MetricRevisionVector()) {
+    init(vector: MetricRevisionVector = MetricRevisionVector(), epoch: String = UUID().uuidString) {
         self.vector = vector
         self.changes = []
+        self.epoch = epoch
+        self.leafSequence = 0
+        self.leafRecords = []
     }
 
     static func change(_ change: MetricChange, touches range: MetricTimeRange?, ownerDayKey: String?) -> Bool {
@@ -205,6 +243,30 @@ struct MetricRevisionLedger: Codable, Equatable, Sendable {
         guard version != vector.algorithmVersion else { return nil }
         vector.algorithmVersion = version
         return record(.algorithm, range: nil, reason: "algorithm_version")
+    }
+
+    /// Commits a new leaf payload for `node`. Every call is a new mutation with a
+    /// new revision, even when the payload content is identical to an earlier one.
+    @discardableResult
+    mutating func recordLeafInput(_ node: MetricNodeID, payload: MetricLeafPayload) -> MetricLeafRecord {
+        leafSequence += 1
+        let record = MetricLeafRecord(node: node, revision: leafSequence, payload: payload)
+        leafRecords.removeAll { $0.node == node }
+        leafRecords.append(record)
+        return record
+    }
+
+    func leafRecord(for node: MetricNodeID) -> MetricLeafRecord? {
+        leafRecords.first { $0.node == node }
+    }
+
+    /// The stamp a calculation for `node` would capture right now. Revision 0 with
+    /// no digest means no leaf input has ever been recorded for that node.
+    func leafStamp(for node: MetricNodeID) -> MetricLeafStamp {
+        guard let record = leafRecord(for: node) else {
+            return MetricLeafStamp(node: node, epoch: epoch, revision: 0, digest: nil)
+        }
+        return MetricLeafStamp(node: node, epoch: epoch, revision: record.revision, digest: record.payload.digest)
     }
 
     /// Newest revision of `component` that touches `range` (0 = never changed).
