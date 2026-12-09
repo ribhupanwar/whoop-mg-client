@@ -902,7 +902,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         cadenceSamples = crashState.cadenceSamples
         
         // Recalculate live metrics
-        if energyTotal.isFinite, abs(energyTotal) < Double(Int32.max) {\n            liveCalories = Int(energyTotal.rounded())\n        }
+        if energyTotal.isFinite, abs(energyTotal) < Double(Int32.max) {
+            liveCalories = Int(energyTotal.rounded())
+        }
         liveActivityStrain = min(21, activityTRIMP / 10)
         
         if let avgHR = averageHeartRate() { /* already calculated */ }
