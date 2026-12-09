@@ -7,11 +7,13 @@ struct MetricEngineFixture {
     let anchors: [MetricDayAnchor]
     let graph: MetricDependencyGraph
 
-    init(days: Int = 12, baselineDays: Int = 5, timeZone: String = "UTC") {
+    /// `endDay` is the December 2026 day of month of the latest anchor, so two
+    /// fixtures with different `endDay` model a midnight rollover.
+    init(days: Int = 12, baselineDays: Int = 5, timeZone: String = "UTC", endDay: Int = 9) {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: timeZone) ?? .current
         calendar = cal
-        let end = cal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 12))
+        let end = cal.date(from: DateComponents(year: 2026, month: 12, day: endDay, hour: 12))
             ?? Date(timeIntervalSince1970: 1_796_817_600)
         anchors = MetricDayAnchor.trailing(endingAt: end, count: days, calendar: cal)
         graph = MetricDependencyGraph(anchors: anchors, calendar: cal, baselineWindowDays: baselineDays)
