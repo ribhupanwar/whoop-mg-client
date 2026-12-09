@@ -21,6 +21,17 @@ final class PresentationGlyphGeometryTests: XCTestCase {
         }
     }
 
+    func testMonogramHasThreeIntentionalSubpathsWithoutProgressClipping() {
+        let rect = CGRect(x: 0, y: 0, width: HomeRefreshConstants.glyphSize,
+                          height: HomeRefreshConstants.glyphHeight)
+        let path = HomeRefreshMonogram().path(in: rect).cgPath
+        var moves = 0
+        path.applyWithBlock { element in
+            if element.pointee.type == .moveToPoint { moves += 1 }
+        }
+        XCTAssertEqual(moves, 3, "The negative-space breaks are deliberate, not clipped strokes")
+    }
+
     func testWholeMonogramPrecedesCircularReveal() {
         let letter = HomeRefreshReveal(active: false, pullProgress: 0.31)
         XCTAssertEqual(letter.glyphOpacity, 1)
