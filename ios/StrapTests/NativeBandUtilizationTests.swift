@@ -833,6 +833,10 @@ final class NativeBandUtilizationTests: XCTestCase {
         return v26
     }
 
+    private func makeHistoryStartInner() -> [UInt8] {
+        [BandPacket.metadata, 0, BandPacket.historyStart, 0]
+    }
+
     private func makeHistoryEndInner(expected: UInt32, tokenByte: UInt8 = 0xB0) -> [UInt8] {
         var end = [UInt8](repeating: 0, count: 21)
         end[0] = BandPacket.metadata
@@ -864,6 +868,47 @@ final class NativeBandUtilizationTests: XCTestCase {
         return condition()
     }
 
+    func testMixed53PacketHistoryBurstPersistsAll45RecordsBeforeAck() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MixedHistory-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        band.setPreferredBandIDForTesting("SYNTHETIC-MIXED-HISTORY")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        let start: UInt32 = 1_768_000_000
+        for i in 0..<45 {
+            var frame = makeHistoricalFrame(version: 18, length: 112,
+                                             unix: start + UInt32(i), index: UInt32(i + 1))
+            frame[14] = 65
+            XCTAssertNotNil(V18Decoder.decode(frame))
+            band.feedHistoricalInnerForTesting(frame)
+        }
+        // Eight opaque log packets are received on the historical data route.
+        // They must be durably archived but must never become fake V18 samples.
+        for i in 0..<8 {
+            var frame = [UInt8](repeating: 0, count: 64)
+            frame[0] = BandPacket.consoleLog
+            frame[1] = UInt8(i)
+            band.feedHistoricalInnerForTesting(frame)
+        }
+        let end = makeHistoryEndInner(expected: 53, tokenByte: 0x61)
+        band.feedHistoricalInnerForTesting(end)
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertTrue(waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        })
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        XCTAssertEqual(try db.samples(from: Int(start), through: Int(start) + 44).count, 45)
+        XCTAssertEqual(try db.latestSyncCheckpoint()?.lastToken, "6162636465666768")
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter { $0.opcode == BandCommand.historicalDataResult.rawValue }.count, 1)
+        XCTAssertEqual(band.missingPacketCount, 0)
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.completeQueuedCommandsForTesting()
+    }
+
     func testBandLinkSub64FrameRevisionBurstCommitsAtomicallyBeforeAckAndHydratesOnRelaunch() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevAtomic-\(UUID().uuidString)")
         let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
@@ -877,6 +922,7 @@ final class NativeBandUtilizationTests: XCTestCase {
         var bgOutcome: Bool?
         band.setBackgroundSyncCompletionForTesting { bgOutcome = $0 }
         band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
 
         // Sub-64-frame non-V18 burst (3 frames only, zero V18 records).
         let r17 = makeR17HistoricalFrame(unix: 1_768_000_001, index: 1)
@@ -936,6 +982,7 @@ final class NativeBandUtilizationTests: XCTestCase {
         var bgOutcome: Bool?
         band.setBackgroundSyncCompletionForTesting { bgOutcome = $0 }
         band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
 
         band.feedHistoricalInnerForTesting(makeR17HistoricalFrame(unix: 1_768_000_010, index: 1))
         band.feedHistoricalInnerForTesting(makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_011, index: 2))
