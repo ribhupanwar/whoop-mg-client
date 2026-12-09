@@ -8,9 +8,9 @@ struct HomeView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @ScaledMetric(relativeTo: .body) private var activityTitleSize = 15.0
-    @ScaledMetric(relativeTo: .caption) private var activityDetailSize = 12.0
-    @ScaledMetric(relativeTo: .body) private var activityValueSize = 17.0
+    @ScaledMetric(relativeTo: .body) private var activityTitleSize = 13.5
+    @ScaledMetric(relativeTo: .caption) private var activityDetailSize = 10.5
+    @ScaledMetric(relativeTo: .body) private var activityValueSize = 16.5
     @ScaledMetric(relativeTo: .body) private var activityTileWidth = 84.0
     @AppStorage(ProfileView.nameKey) private var profileName = ""
     let openPlan: () -> Void
@@ -172,19 +172,19 @@ struct HomeView: View {
                 topBar.frame(height: 44)
                 if compactScores {
                     compactRingRow.frame(height: 44)
+                    // Allocate real layout space instead of drawing outside the
+                    // sticky header's bounds. The refresh arc and every letter
+                    // stroke remain visible during collapsed-header refresh.
+                    if isRefreshingVisible {
+                        refreshIndicator
+                            .padding(.top, 8)
+                            .padding(.bottom, 6)
+                            .allowsHitTesting(false)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
+                    }
                 }
             }
             .padding(.horizontal, AppLayout.screenInset)
-            // Keep the control row inside the safe-area hit region. The
-            // canvas remains continuous; do not paint a separate opaque bar.
-            .overlay(alignment: .bottom) {
-                if isRefreshingVisible && compactScores {
-                    refreshIndicator
-                        .offset(y: 38)
-                        .allowsHitTesting(false)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
-                }
-            }
             .background {
                 // Keep the sticky header opaque and continuous with the app canvas when compact.
                 // When expanded, let the unified screen canvas show through continuously without an abrupt bar.
@@ -1009,8 +1009,19 @@ struct HomeView: View {
 
     private var activitiesCard: some View {
         Panel(fill: .appCanvasCard) {
-            CardHead(title: dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES", trailing: "⤢")
-                .accessibilityIdentifier("home.activitiesHeading")
+            HStack {
+                Text(dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES")
+                    .font(StrapTypography.body(11.5 * homeFontScale, weight: .bold))
+                    .tracking(1.15)
+                    .foregroundStyle(Color.appFG)
+                    .accessibilityIdentifier("home.activitiesHeading")
+                Spacer(minLength: 8)
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.appMuted)
+                    .accessibilityHidden(true)
+            }
+            .padding(.bottom, 11)
 
             if (demo && dayOffset == 0) || (!demo && latestSleepBelongsToSelectedDay) {
             NavigationLink(value: Route.sleepAnalysis) {
@@ -1247,12 +1258,12 @@ struct HomeView: View {
 
     private func activityTile(icon: String, name: String, value: String, detail: String, tint: Color) -> some View {
         let title = Text(cleanActivityName(name))
-            .font(StrapTypography.body(activityTitleSize, weight: .bold))
-            .tracking(0.6)
+            .font(StrapTypography.body(activityTitleSize * homeFontScale, weight: .bold))
+            .tracking(1.05)
             .foregroundStyle(Color.appFG)
         let subtitle = Text(detail)
-            .font(StrapTypography.metric(activityDetailSize, weight: .medium))
-            .foregroundStyle(Color.appMuted)
+            .font(StrapTypography.metric(activityDetailSize * homeFontScale, weight: .bold))
+            .foregroundStyle(Color.appActivityTime)
             .monospacedDigit()
         let isSleep = icon == ActivityIconRegistry.sleep || icon == "health_sleep"
         let tile = HStack(spacing: isSleep ? 10 : 6) {
@@ -1262,7 +1273,7 @@ struct HomeView: View {
                 Image(systemName: icon).font(.system(size: 14, weight: .medium))
             }
             Text(value)
-                .font(StrapTypography.metric(activityValueSize, weight: .bold))
+                .font(StrapTypography.metric(activityValueSize * homeFontScale, weight: .bold))
                 .monospacedDigit()
                 .minimumScaleFactor(0.8)
                 .lineLimit(1)
@@ -1273,10 +1284,7 @@ struct HomeView: View {
                height: isSleep ? 40 : 36)
         .background {
             RoundedRectangle(cornerRadius: 8)
-                .fill(LinearGradient(
-                    colors: [tint, tint.opacity(0.82)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                ))
+                .fill(isSleep ? tint : tint.opacity(0.90))
         }
 
         return HStack(spacing: 10) {
@@ -1318,7 +1326,7 @@ struct HomeView: View {
             Label {
                 Text(title)
                     .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
-                    .tracking(0.8)
+                    .tracking(1.0)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             } icon: {
