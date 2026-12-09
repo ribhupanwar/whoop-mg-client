@@ -89,7 +89,7 @@ enum VisualCaptureFixtures {
 
     static func liveWorkoutRecorder() -> WorkoutRecorder {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        return WorkoutRecorder(history: WorkoutHistory(directory: directory),
+        return WorkoutRecorder(history: WorkoutHistory(defaults: nil, directory: directory),
                                now: { Date(timeIntervalSince1970: Activity.startUnix) },
                                exportRunToHealth: false)
     }

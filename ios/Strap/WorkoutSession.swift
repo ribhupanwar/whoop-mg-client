@@ -76,14 +76,14 @@ struct WorkoutSession: Codable, Identifiable, Equatable {
 
 final class WorkoutHistory {
     private let fileURL: URL
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
     private let key = "strap.workouts.v1"
 
-    init(defaults: UserDefaults = .standard, directory: URL? = nil) {
+    init(defaults: UserDefaults? = .standard, directory: URL? = nil) {
         self.defaults = defaults
         let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let suffix: String
-        if directory == nil && defaults !== UserDefaults.standard {
+        if directory == nil, let defaults, defaults !== UserDefaults.standard {
             let idKey = "strap.workout.test.storageID"
             let id = defaults.string(forKey: idKey) ?? UUID().uuidString
             defaults.set(id, forKey: idKey)
@@ -103,7 +103,7 @@ final class WorkoutHistory {
             }
             return sessions.sorted { $0.startedAt > $1.startedAt }
         }
-        guard let legacy = defaults.data(forKey: key),
+        guard let defaults, let legacy = defaults.data(forKey: key),
               let sessions = try? JSONDecoder().decode([WorkoutSession].self, from: legacy) else { return [] }
         if persist(sessions) { defaults.removeObject(forKey: key) }
         return sessions.sorted { $0.startedAt > $1.startedAt }

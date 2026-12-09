@@ -59,6 +59,7 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private var lastSplitElapsed: Int = 0
     private var trackRoute: Bool = true
     private var gpsEnabled: Bool = false
+    private var locationServicesEnabled = true
 
     // Profile data for accurate calorie/HR/strain calculations
     private var profileWeightKg: Double?
@@ -426,7 +427,7 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     private func reconcileGPS(requestPermission: Bool = false) {
         let access = WorkoutGPSAvailability.resolve(
-            tracking: true, servicesEnabled: CLLocationManager.locationServicesEnabled(),
+            tracking: true, servicesEnabled: locationServicesEnabled,
             authorization: manager.authorizationStatus
         )
         if locationAccess != access { locationAccess = access }
@@ -446,6 +447,19 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         reconcileGPS()
+        refreshLocationServices()
+    }
+
+    func refreshLocationServices() {
+        // This system-wide query may block while Core Location wakes up.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let enabled = CLLocationManager.locationServicesEnabled()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.locationServicesEnabled != enabled else { return }
+                self.locationServicesEnabled = enabled
+                self.reconcileGPS()
+            }
+        }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {

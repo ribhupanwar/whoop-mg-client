@@ -186,6 +186,7 @@ final class WorkoutLiveActivityCoordinator {
             .store(in: &cancellables)
 
         band.$liveHeartRate
+            .removeDuplicates()
             .dropFirst()
             .filter { $0 == nil }
             .receive(on: RunLoop.main)

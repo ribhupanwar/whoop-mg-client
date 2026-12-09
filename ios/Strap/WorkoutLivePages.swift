@@ -330,8 +330,10 @@ private struct HRTrendChart: View {
                     let width = geometry.size.width
                     let height = geometry.size.height - 8
                     let positions = window.map { sample in
-                        CGPoint(x: 4 + (width - 8) * (sample.unix - start) / 120,
-                                y: 4 + height * (1 - Double(sample.bpm - low) / Double(high - low)))
+                        let elapsedFraction = CGFloat((sample.unix - start) / 120)
+                        let bpmFraction = CGFloat(sample.bpm - low) / CGFloat(high - low)
+                        return CGPoint(x: 4 + (width - 8) * elapsedFraction,
+                                       y: 4 + height * (1 - bpmFraction))
                     }
                     ZStack {
                         Path { path in

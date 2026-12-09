@@ -141,7 +141,8 @@ struct GPSRunView: View {
             reconcilePrestartLease()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { countdown.cancel() }
+            if phase == .active { recorder.refreshLocationServices() }
+            else { countdown.cancel() }
             updateIdleTimer()
             reconcilePrestartLease()
         }

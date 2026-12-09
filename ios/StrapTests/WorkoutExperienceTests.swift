@@ -78,15 +78,15 @@ final class WorkoutExperienceTests: XCTestCase {
         recorder.resume()
         sample(168, age: 1) // Buffered across the pause boundary.
         now += 5
-        sample(159)
-        XCTAssertEqual(recorder.recentHeartRate.map(\.bpm), [145, 152, 159])
+        sample(160)
+        XCTAssertEqual(recorder.recentHeartRate.map(\.bpm), [145, 152, 160])
         XCTAssertEqual(recorder.liveHeartRateSummary.average, 152)
-        XCTAssertEqual(recorder.liveHeartRateSummary.maximum, 159)
+        XCTAssertEqual(recorder.liveHeartRateSummary.maximum, 160)
         recorder.stop()
         let metrics = try XCTUnwrap(recorder.currentSession?.metrics)
         XCTAssertEqual(metrics.elapsedSeconds, 18)
         XCTAssertEqual(metrics.averageHeartRate, 152)
-        XCTAssertEqual(metrics.maximumHeartRate, 159)
+        XCTAssertEqual(metrics.maximumHeartRate, 160)
     }
 
     func testGPSPermissionStatesDoNotDependOnFixCount() {
@@ -191,6 +191,6 @@ final class WorkoutExperienceTests: XCTestCase {
     }
 
     private func makeRecorder(_ directory: URL, now: @escaping () -> Date) -> WorkoutRecorder {
-        WorkoutRecorder(history: WorkoutHistory(directory: directory), now: now, exportRunToHealth: false)
+        WorkoutRecorder(history: WorkoutHistory(defaults: nil, directory: directory), now: now, exportRunToHealth: false)
     }
 }
