@@ -2037,6 +2037,8 @@ final class BandLink: NSObject, ObservableObject {
                 + Hrv.restingQualityReason(restSamples)
             // Persist the same night-bound report used by Sleep Analysis, so
             // weekly Recovery charts never substitute a different sleep score.
+            let oxygenArchive = try? HistoryDatabase(url: databaseURL)
+            var daysWithCompleteOxygenCoverage = Set<String>()
             for index in freshDays.indices {
                 guard !cancellation.isCancelled else { return }
                 let day = freshDays[index]
@@ -2044,6 +2046,12 @@ final class BandLink: NSObject, ObservableObject {
                     $0.startUnix == day.sleepStartUnix && $0.endUnix - 1 == day.sleepEndUnix
                 }) else { continue }
                 let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+                if session.isComplete, let night = day.night, let oxygenArchive {
+                    let analyzedSeconds = Set(segment.map(\.unix)).count
+                    if (try? oxygenArchive.hasCompleteOxygenCoverage(in: night, analyzedSeconds: analyzedSeconds)) == true {
+                        daysWithCompleteOxygenCoverage.insert(day.dateKey)
+                    }
+                }
                 let respiration = Respiration.estimate(segment)
                 freshDays[index].respiratoryRate = respiration.breathsPerMinute
                 freshDays[index].respiratoryWindows = respiration.windows
@@ -2059,6 +2067,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             guard !cancellation.isCancelled else { return }
             let scoredDays = freshDays
+            let verifiedOxygenDays = daysWithCompleteOxygenCoverage
             let finalFresh = fresh
             let imuSleep = (finalFresh.sleepSessions ?? []).map {
                 SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
@@ -2134,7 +2143,8 @@ final class BandLink: NSObject, ObservableObject {
                 self.fullRecalcRetryAttempts = 0
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
-                           editedDays: editedDays, upgradeReconcile: upgradeReconcile)
+                           editedDays: editedDays, upgradeReconcile: upgradeReconcile,
+                           daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
                 self.canonicalSleepGeneration += 1
                 self.archiveRevisionCounter += 1
@@ -5652,7 +5662,8 @@ final class BandLink: NSObject, ObservableObject {
     private func merge(
         _ fresh: [DayMetrics], coverageStart: Int? = nil, coverageEnd: Int? = nil,
         editedDays: Set<String> = [],
-        upgradeReconcile: Bool = false
+        upgradeReconcile: Bool = false,
+        daysWithCompleteOxygenCoverage: Set<String>
     ) {
         guard !fresh.isEmpty else { return }
         let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
@@ -5680,12 +5691,9 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            let oxygenCoverageIsComplete = day.night.map { night in
-                guard let coverageStart, let coverageEnd else { return false }
-                return coverageStart <= night.startUnix && coverageEnd >= night.endUnix - 1
-            } ?? false
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
-                replacesSleep: replacesSleep, oxygenCoverageIsComplete: oxygenCoverageIsComplete)
+                replacesSleep: replacesSleep,
+                oxygenCoverageIsComplete: daysWithCompleteOxygenCoverage.contains(day.dateKey))
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor
