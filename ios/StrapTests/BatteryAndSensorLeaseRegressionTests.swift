@@ -111,4 +111,55 @@ final class BatteryAndSensorLeaseRegressionTests: XCTestCase {
 
         _ = registry.releaseLease(workout, now: t0)
     }
+
+    func testBandLinkBackgroundDrainEmitsZeroRealtimeHRCommandsWhileActiveConsumersControl0x03() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.setConnectedReadyForLeaseTesting(true)
+        band.handleApplicationDidEnterBackground()
+        band.clearCommandEmissionLogForTesting()
+
+        // Background historical drain with no live UI/workout/stress consumer must NOT enable 0x03.
+        band.simulateDrainStartForTesting(reason: "bg_idle_drain")
+        let bgCommands = band.commandEmissionLogForTesting.filter { $0.opcode == BandCommand.realtimeHROn.rawValue }
+        XCTAssertTrue(bgCommands.isEmpty, "Background idle historical sync must not emit 0x03 realtime HR")
+        XCTAssertFalse(band.activeSensorStreamPlan.enableRealtimeHRStream)
+
+        // Starting an active workout in background acquires .activeWorkout and emits 0x03 [0x01].
+        let workoutID = UUID()
+        band.setWorkoutLiveSessionActive(true, sessionID: workoutID)
+        let startCommands = band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }
+        XCTAssertEqual(startCommands.count, 1)
+        XCTAssertTrue(band.activeSensorStreamPlan.enableRealtimeHRStream)
+
+        // Entering foreground or acquiring live stress keeps 0x03 armed without redundant spam.
+        band.setLiveStressMonitorActive(true)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }.count, 1)
+
+        // Releasing stress keeps workout active (no spurious 0x03 [0x00]).
+        band.setLiveStressMonitorActive(false)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x00]
+        }.count, 0)
+        XCTAssertTrue(band.activeSensorStreamPlan.enableRealtimeHRStream)
+
+        // Ending workout while backgrounded releases final critical lease and sends 0x03 [0x00].
+        band.setWorkoutLiveSessionActive(false, sessionID: workoutID)
+        let offCommands = band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x00]
+        }
+        XCTAssertEqual(offCommands.count, 1)
+        XCTAssertFalse(band.activeSensorStreamPlan.enableRealtimeHRStream)
+    }
+
+    func testPersistLiveRRArchiveSkipsRedundantWritesWhenClean() {
+        let band = BandLink(restoreIdentifier: nil)
+        XCTAssertEqual(band.liveRRArchiveWriteCountForTesting, 0)
+        band.persistLiveRRArchive(force: true)
+        XCTAssertEqual(band.liveRRArchiveWriteCountForTesting, 0,
+                       "Empty clean live RR archive must not trigger redundant SQLite or UserDefaults writes")
+    }
 }

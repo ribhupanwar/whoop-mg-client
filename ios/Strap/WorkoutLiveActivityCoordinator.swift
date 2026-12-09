@@ -113,6 +113,7 @@ final class WorkoutLiveActivityCoordinator {
     private var cancellables: Set<AnyCancellable> = []
     private var lastRecordedHRAt: Date?
     private var startedSessionID: UUID?
+    private var activeLeaseSessionID: UUID?
 
     init(
         band: BandLink,
@@ -313,9 +314,21 @@ final class WorkoutLiveActivityCoordinator {
     private func reconcileBandSteps() {
         let session = recorder.currentSession
         let kind = session.map { WorkoutActivityAttributes.displayKind($0.activityKind) }
-        let eligible = !isPreviewProvider() && (kind == .walking || kind == .running)
+        let eligibleSteps = !isPreviewProvider() && (kind == .walking || kind == .running)
         let active = recorder.phase == .recording || recorder.phase == .paused
-        band.reconcileWorkoutStepStream(sessionID: eligible && active ? session?.id : nil,
+        if !isPreviewProvider(), active, let id = session?.id {
+            if activeLeaseSessionID != id {
+                if let prev = activeLeaseSessionID {
+                    band.setWorkoutLiveSessionActive(false, sessionID: prev)
+                }
+                activeLeaseSessionID = id
+            }
+            band.setWorkoutLiveSessionActive(true, sessionID: id)
+        } else if let prev = activeLeaseSessionID {
+            activeLeaseSessionID = nil
+            band.setWorkoutLiveSessionActive(false, sessionID: prev)
+        }
+        band.reconcileWorkoutStepStream(sessionID: eligibleSteps && active ? session?.id : nil,
                                         recording: recorder.phase == .recording)
     }
 
