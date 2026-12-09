@@ -273,15 +273,24 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var opticalRRComparison: OpticalRRRespirationComparison?
     @Published private(set) var nativeIMUClassifierReport: NativeIMUClassifierEvidence.Report?
     @Published private(set) var opticalRRFusion: OpticalRRFusionEvidence?
-    private var completedOpticalBursts: [V26RespiratoryEvidence.Candidate] = []
+    @Published private(set) var completedOpticalBursts: [V26RespiratoryEvidence.Candidate] = []
     private var pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private var completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private var pendingNativeDeepTelemetry = NativeDeepTelemetry()
+    private var pendingRevisionEvidenceFrames: [[UInt8]] = []
+    private var revisionEvidenceHydrated = false
+    @Published private(set) var durableRevisionFrameCounts: [Int: Int] = [:]
     private var lastStatusPacket: WhoopStatusPacket?
     private var lastStatusObservedAt: Date?
     @Published private(set) var gen5HelloInfo: Gen5HelloInfo?
     @Published private(set) var lastClockDriftObservation: ClockDriftObservation?
     @Published private(set) var lastPuffinPackEvent: PuffinPackEvent?
+    @Published private(set) var batteryVoltageMV: Int?
+    @Published private(set) var batteryPackPercent: Double?
+    @Published private(set) var batteryPackSerial: String?
+    @Published private(set) var conditionPagesBehind: Int?
+    @Published private(set) var conditionWristStateRaw: UInt8?
+    private var lastConditionBacklogSyncAt: Date?
     @Published private(set) var ingestQuarantined: Bool = false
     private var clockDriftDetector = ClockDriftDetector()
     private var dataRangeCrcGate = DataRangeCrcGate()
@@ -289,6 +298,27 @@ final class BandLink: NSObject, ObservableObject {
     private var backgroundSyncCompletion: ((Bool) -> Void)?
     private var backgroundSyncEnabled = false
     private var wristOffDebounceTask: Task<Void, Never>?
+    private let sensorLeaseRegistry = LiveSensorLeaseRegistry()
+    private var foregroundLeaseToken: SensorConsumerLeaseToken?
+    private var workoutLeaseTokens: [UUID: SensorConsumerLeaseToken] = [:]
+    private var watchRelayLeaseToken: SensorConsumerLeaseToken?
+    private var stressMonitorLeaseToken: SensorConsumerLeaseToken?
+    private var rawIMUCaptureLeaseToken: SensorConsumerLeaseToken?
+    private var postConnectProbeToken: SensorConsumerLeaseToken?
+    private var liveSessionLeaseToken: SensorConsumerLeaseToken?
+    private var lastRealtimeHRCommandedState: Bool?
+    private var simulatedCommandChannelForTesting = false
+    private var hasDirtyLiveRRUserDefaults = false
+    private(set) var liveRRArchiveWriteCountForTesting = 0
+    @Published private(set) var activeSensorStreamPlan: SensorStreamPlan = .idle
+    @Published private(set) var currentPowerBudget: StrapPowerBudgetPolicy = .evaluate(
+        isForeground: true,
+        isLowPowerModeEnabled: false,
+        thermalState: .nominal,
+        batteryLevel: nil,
+        isCharging: false,
+        hasCriticalSensorLease: false
+    )
     // Explicit firmware contact evidence is stronger than an HR-only packet.
     private var explicitOffBody = false
     // Candidate acquisition grace period, not a firmware-derived constant.
@@ -297,6 +327,110 @@ final class BandLink: NSObject, ObservableObject {
 
     func startHRStabilization(now: Date = Date()) {
         hrStabilizationUntil = now.addingTimeInterval(Self.hrStabilizationWindowSeconds)
+    }
+
+    @discardableResult
+    func acquireSensorLease(_ kind: SensorConsumerLeaseKind,
+                            reason: String,
+                            ttlSeconds: TimeInterval? = nil,
+                            now: Date = Date()) -> SensorConsumerLeaseToken {
+        let token = sensorLeaseRegistry.acquireLease(kind, reason: reason, ttlSeconds: ttlSeconds, now: now)
+        syncSensorStreamPlan(now: now, reason: "acquire_\(kind.rawValue)")
+        return token
+    }
+
+    func releaseSensorLease(_ token: SensorConsumerLeaseToken, now: Date = Date()) {
+        _ = sensorLeaseRegistry.releaseLease(token, now: now)
+        syncSensorStreamPlan(now: now, reason: "release_\(token.kind.rawValue)")
+    }
+
+    func currentSensorStreamPlan(now: Date = Date()) -> SensorStreamPlan {
+        let plan = sensorLeaseRegistry.currentPlan(now: now)
+        if activeSensorStreamPlan != plan { activeSensorStreamPlan = plan }
+        return plan
+    }
+
+    @discardableResult
+    func refreshPowerBudgetPolicy(now: Date = Date()) -> StrapPowerBudgetPolicy {
+        let level: Float? = batteryPercent.map { Float($0) / 100.0 }
+        let policy = sensorLeaseRegistry.evaluatePowerBudget(
+            isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermalState: ProcessInfo.processInfo.thermalState,
+            batteryLevel: level,
+            isCharging: isCharging,
+            now: now
+        )
+        if currentPowerBudget != policy { currentPowerBudget = policy }
+        return policy
+    }
+
+    func setWorkoutLiveSessionActive(_ active: Bool, sessionID: UUID, now: Date = Date()) {
+        if active {
+            if workoutLeaseTokens[sessionID] == nil {
+                workoutLeaseTokens[sessionID] = acquireSensorLease(
+                    .activeWorkout,
+                    reason: "workout_\(sessionID.uuidString)",
+                    now: now
+                )
+            }
+        } else if let token = workoutLeaseTokens.removeValue(forKey: sessionID) {
+            releaseSensorLease(token, now: now)
+        }
+    }
+
+    func setWatchWorkoutRelayActive(_ active: Bool, reason: String = "watch_workout", now: Date = Date()) {
+        if active {
+            if watchRelayLeaseToken == nil {
+                watchRelayLeaseToken = acquireSensorLease(.watchRelay, reason: reason, now: now)
+            }
+        } else if let token = watchRelayLeaseToken {
+            watchRelayLeaseToken = nil
+            releaseSensorLease(token, now: now)
+        }
+    }
+
+    func setLiveStressMonitorActive(_ active: Bool, now: Date = Date()) {
+        if active {
+            if stressMonitorLeaseToken == nil {
+                stressMonitorLeaseToken = acquireSensorLease(.liveStressMonitor, reason: "stress_view", now: now)
+            }
+        } else if let token = stressMonitorLeaseToken {
+            stressMonitorLeaseToken = nil
+            releaseSensorLease(token, now: now)
+        }
+    }
+
+    private func syncSensorStreamPlan(now: Date = Date(), reason: String) {
+        let plan = sensorLeaseRegistry.currentPlan(now: now)
+        if activeSensorStreamPlan != plan {
+            activeSensorStreamPlan = plan
+        }
+        _ = refreshPowerBudgetPolicy(now: now)
+        reconcileRealtimeHeartRateStream(reason: reason, plan: plan)
+    }
+
+    /// Reconcile volatile vendor realtime HR streaming (`0x03 [0x01/0x00]`) and standard
+    /// GATT broadcast against active consumer leases rather than background history syncs.
+    private func reconcileRealtimeHeartRateStream(reason: String, plan: SensorStreamPlan? = nil) {
+        let currentPlan = plan ?? currentSensorStreamPlan()
+        let desired = currentPlan.enableRealtimeHRStream || isLiveSession || isBroadcastingHR
+        if desired {
+            ensureHeartRateStream()
+        }
+        let channelReady = simulatedCommandChannelForTesting || (commandCharacteristic != nil && peripheral?.state == .connected)
+        guard hrBondConfirmed, channelReady else {
+            return
+        }
+        if desired {
+            guard lastRealtimeHRCommandedState != true else { return }
+            lastRealtimeHRCommandedState = true
+            BLEDiagnosticLog.shared.log("realtimeHR -> ON (\(reason)) consumers=\(currentPlan.activeConsumerKinds.map(\.rawValue).sorted().joined(separator: ","))")
+            enqueue(BandCommand.realtimeHROn.rawValue, body: [0x01])
+        } else if lastRealtimeHRCommandedState == true {
+            lastRealtimeHRCommandedState = false
+            BLEDiagnosticLog.shared.log("realtimeHR -> OFF (\(reason)) no active consumer lease")
+            enqueue(BandCommand.realtimeHROn.rawValue, body: [0x00])
+        }
     }
     var acceptsUnconfirmedWearHR: Bool { !explicitOffBody }
     static let wristOffDebounceInterval: TimeInterval = 45.0
@@ -1015,6 +1149,7 @@ final class BandLink: NSObject, ObservableObject {
                     self.noteInsertedHistory(merged.progress)
                 }
                 self.refreshNativeSensorSnapshot()
+                self.hydrateRevisionEvidenceIfNeeded()
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
                 completion()
             case .failure(let error):
@@ -1336,6 +1471,12 @@ final class BandLink: NSObject, ObservableObject {
     /// Called only by the active UI lifecycle, not BLE background restoration.
     func historyForegroundDidBecomeActive() {
         historyForegroundActive = true
+        _ = sensorLeaseRegistry.setForeground(true)
+        if (preferredBandID != nil || isConnected), foregroundLeaseToken == nil {
+            foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "foreground_active")
+        } else {
+            syncSensorStreamPlan(reason: "foreground_active")
+        }
         scheduleMorningMetrics(reason: "foreground", force: true)
         if historyPersistenceStalled { historyRecoveryPending = true }
         if drainStartedAt == nil {
@@ -3174,8 +3315,12 @@ final class BandLink: NSObject, ObservableObject {
         if archivedLiveRRSamples.last?.unix == unix {
             if Hrv.preferRetransmittedRR(intervals, over: archivedLiveRRSamples[archivedLiveRRSamples.count - 1].rrIntervalsMS) {
                 archivedLiveRRSamples[archivedLiveRRSamples.count - 1] = entry
+                hasDirtyLiveRRUserDefaults = true
             }
-        } else { archivedLiveRRSamples.append(entry) }
+        } else {
+            archivedLiveRRSamples.append(entry)
+            hasDirtyLiveRRUserDefaults = true
+        }
         archivedLiveRRSamples = Array(archivedLiveRRSamples.suffix(3600))
         persistLiveRRArchive()
     }
@@ -3198,9 +3343,14 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func persistLiveRRArchive(force: Bool = false) {
-        guard !archivedLiveRRSamples.isEmpty,
-              force || Date().timeIntervalSince(lastLiveRRSaveAt) >= 5 else { return }
+        guard !archivedLiveRRSamples.isEmpty else { return }
+        let needsSQLiteWrite = !pendingLiveRRRecords.isEmpty
+        let needsDefaultsWrite = liveRRMigrationComplete && hasDirtyLiveRRUserDefaults
+        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete else { return }
+        let interval = refreshPowerBudgetPolicy().rrArchiveFlushIntervalSeconds
+        guard force || Date().timeIntervalSince(lastLiveRRSaveAt) >= interval else { return }
         lastLiveRRSaveAt = Date()
+        liveRRArchiveWriteCountForTesting += 1
         liveRRFlushWork?.cancel(); liveRRFlushWork = nil
         let records = pendingLiveRRRecords
         pendingLiveRRRecords = []
@@ -3219,7 +3369,10 @@ final class BandLink: NSObject, ObservableObject {
                 }
             }
         }
-        if liveRRMigrationComplete { preferencesWriter.write(archivedLiveRRSamples, forKey: Keys.liveRRArchive) }
+        if liveRRMigrationComplete && hasDirtyLiveRRUserDefaults {
+            hasDirtyLiveRRUserDefaults = false
+            preferencesWriter.write(archivedLiveRRSamples, forKey: Keys.liveRRArchive)
+        }
     }
 
     // Always collect a bounded, timestamped live HR graph, including outside
@@ -3304,15 +3457,24 @@ final class BandLink: NSObject, ObservableObject {
         }
         liveSamples = []
         liveRRIntervalsMS = []
-        ensureHeartRateStream()
-        sessionStartedUnix = Int(Date().timeIntervalSince1970)
+        if liveSessionLeaseToken == nil {
+            liveSessionLeaseToken = acquireSensorLease(.activeWorkout, reason: "manual_live_session")
+        }
         isLiveSession = true
+        syncSensorStreamPlan(reason: "live_session_start")
+        sessionStartedUnix = Int(Date().timeIntervalSince1970)
     }
 
     @discardableResult
     func endLiveSession() -> LiveSessionSummary? {
         guard isLiveSession else { return nil }
         isLiveSession = false
+        if let token = liveSessionLeaseToken {
+            liveSessionLeaseToken = nil
+            releaseSensorLease(token)
+        } else {
+            syncSensorStreamPlan(reason: "live_session_end")
+        }
         let started = sessionStartedUnix ?? Int(Date().timeIntervalSince1970)
         let ended = Int(Date().timeIntervalSince1970)
         let rr = liveSamples.flatMap { sample in sample.rrIntervalsMS.map { Double($0) } }
@@ -3617,6 +3779,9 @@ final class BandLink: NSObject, ObservableObject {
         UserDefaults.standard.set(writer.url.path, forKey: Keys.rawCapturePath)
         rawIMUCaptureLabel = cleanLabel
         rawIMUCaptureActive = true
+        if rawIMUCaptureLeaseToken == nil {
+            rawIMUCaptureLeaseToken = acquireSensorLease(.rawIMUCapture, reason: "raw_imu_\(cleanLabel)", ttlSeconds: clamped)
+        }
         pendingPipelineDiagnostics.recordIMUStartRequested()
         publishPipelineDiagnostics(force: true)
         rawIMUCaptureStatus = "Armed raw IMU (\(cleanLabel), \(Int(clamped))s limit). Waiting for band frames..."
@@ -3659,6 +3824,10 @@ final class BandLink: NSObject, ObservableObject {
             rawCaptureWriter = nil
         }
         rawIMUCaptureActive = false
+        if let token = rawIMUCaptureLeaseToken {
+            rawIMUCaptureLeaseToken = nil
+            releaseSensorLease(token)
+        }
         if wasActive {
             let stage = pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue
             rawIMUCaptureStatus = "Stopped (\(reason)) · stage: \(stage)"
@@ -3669,6 +3838,11 @@ final class BandLink: NSObject, ObservableObject {
 
     func handleApplicationDidEnterBackground() {
         historyForegroundActive = false
+        _ = sensorLeaseRegistry.setForeground(false)
+        if let token = foregroundLeaseToken {
+            foregroundLeaseToken = nil
+            _ = sensorLeaseRegistry.releaseLease(token)
+        }
         if historyRecoveryRunning {
             historyRecoveryPending = true
             recoveryCancellation?.cancel()
@@ -3680,6 +3854,8 @@ final class BandLink: NSObject, ObservableObject {
         if rawIMUCaptureActive {
             stopBoundedRawIMUCapture(reason: "app_backgrounded")
         }
+        syncSensorStreamPlan(reason: "app_backgrounded")
+        persistLiveRRArchive(force: true)
     }
 
     private func reconcileIMUProducer() {
@@ -3709,6 +3885,15 @@ final class BandLink: NSObject, ObservableObject {
         stopBoundedRawIMUCapture(reason: "link_reset")
         imuProducerActive = false
         rawIMUStartLastSentSeq = nil
+        lastRealtimeHRCommandedState = nil
+        if let token = postConnectProbeToken {
+            postConnectProbeToken = nil
+            _ = sensorLeaseRegistry.releaseLease(token)
+        }
+        batteryVoltageMV = nil
+        conditionPagesBehind = nil
+        conditionWristStateRaw = nil
+        lastConditionBacklogSyncAt = nil
         liveRRSourceWindows = LiveRRSourceWindows()
         lastLiveStressAttemptUnix = nil
         liveStressEstimate = nil
@@ -3981,6 +4166,11 @@ final class BandLink: NSObject, ObservableObject {
         lastDisconnectionReason = nil
         isRebooting = false
         rebootMessage = nil
+        postConnectProbeToken = acquireSensorLease(.postConnectHealthProbe, reason: "hello_ready", ttlSeconds: 15)
+        if historyForegroundActive && foregroundLeaseToken == nil {
+            foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "hello_foreground")
+        }
+        syncSensorStreamPlan(reason: "hello_ready")
         BLEDiagnosticLog.shared.log(performanceMetrics.summaryLogLine)
         startDraining()
         syncWakeAlarm(force: true)
@@ -4120,13 +4310,10 @@ final class BandLink: NSObject, ObservableObject {
         startCaptureFile()
         lastSyncAttempt = Date()
         historySyncError = nil
-        // 0x0E enables the standard HR profile so 0x180D broadcasts. It is a
-        // documented band setting, not a destructive command.
-        ensureHeartRateStream()
-        // PulseForge's captured Gen5 protocol uses a separate vendor
-        // REALTIME_HR_ON (0x03, body 0x01). Standard 2A37 alone can be
-        // subscribed yet never deliver a packet on these straps.
-        enqueue(BandCommand.realtimeHROn.rawValue, body: [0x01])
+        // Only enable realtime vendor/GATT HR when an active foreground/workout/stress
+        // consumer holds a lease (WHOOP RealtimeStreamServices separation). Background
+        // historical drains run without turning on continuous live optical streams.
+        syncSensorStreamPlan(reason: "drain_start")
         enqueue(BandCommand.getDataRange.rawValue)
         enqueue(BandCommand.sendHistoricalData.rawValue)
         status = .draining
@@ -4174,9 +4361,13 @@ final class BandLink: NSObject, ObservableObject {
             let now = Date()
             self.publishBattery(at: now)
             self.publishNativeRoutes(at: now, force: true)
+            let streamPlan = self.currentSensorStreamPlan(now: now)
+            _ = self.refreshPowerBudgetPolicy(now: now)
+            let liveConsumerActive = streamPlan.enableRealtimeHRStream || self.isLiveSession || self.isBroadcastingHR
             let linkBusy = self.drainStartedAt != nil || self.isSavingHistory
                 || self.isAnalyzingHistory || self.commandInFlight
             if self.hrBondConfirmed, !linkBusy, !self.pickerMode,
+               self.historyForegroundActive, streamPlan.enableRealtimeHRStream,
                ReconnectBackoffPolicy.permitsSignalRead(now: now, lastRequest: self.lastRSSIRequestAt) {
                 self.lastRSSIRequestAt = now
                 self.peripheral?.readRSSI()
@@ -4184,8 +4375,8 @@ final class BandLink: NSObject, ObservableObject {
             if let last = self.lastLiveHRAt, now.timeIntervalSince(last) < 10 { return }
             // Never present an old sample as today's live pulse.
             self.liveHeartRate = nil
-            // Off-body/charging silence is expected, not a transport failure.
-            guard ReconnectBackoffPolicy.permitsStreamHealing(
+            // Off-body/charging silence or background idle without a consumer lease is expected.
+            guard liveConsumerActive, ReconnectBackoffPolicy.permitsStreamHealing(
                 authenticated: self.hrBondConfirmed, explicitlyOffBody: self.explicitOffBody,
                 charging: self.isCharging, linkBusy: linkBusy || self.pickerMode
                     || self.status == .authenticating) else { return }
@@ -4511,14 +4702,8 @@ final class BandLink: NSObject, ObservableObject {
         pendingHistoryUndecodableFrames = 0
         pendingHistoryVersionCounts = [:]
         pendingNativeDeepTelemetry = NativeDeepTelemetry()
-        nativeDeepTelemetry = pendingNativeDeepTelemetry
-        oxygenWindowEvidence = nil
-        opticalRRComparison = nil
+        pendingRevisionEvidenceFrames = []
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
-        completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
-        nativeIMUClassifierReport = nil
-        completedOpticalBursts = []
-        opticalRRFusion = nil
         captureWriter?.close()
         captureWriter = CaptureWriter()
         lastCapturePath = captureWriter?.url.path
@@ -4656,14 +4841,19 @@ final class BandLink: NSObject, ObservableObject {
         historyRRRejected = pendingHistoryRRRejected
         historyUndecodableFrames = pendingHistoryUndecodableFrames
         historyVersionCounts = pendingHistoryVersionCounts
-        nativeDeepTelemetry = pendingNativeDeepTelemetry
-        completedIMUClassifierEvidence = pendingIMUClassifierEvidence
-        completedOpticalBursts = pendingNativeDeepTelemetry.respiratoryEvidence.acceptedBursts
+        flushPendingRevisionEvidence(source: preferredBandID ?? "whoop")
+        if pendingNativeDeepTelemetry.hasAnyRecords {
+            nativeDeepTelemetry = pendingNativeDeepTelemetry
+        }
+        completedIMUClassifierEvidence.merge(pendingIMUClassifierEvidence)
+        mergeCompletedOpticalBursts(pendingNativeDeepTelemetry.respiratoryEvidence.acceptedBursts)
         // These research diagnostics require the whole pass. Do not pass a
         // truncated subset off as complete evidence; raw capture remains intact.
-        oxygenWindowEvidence = diagnosticsTruncated ? nil : OxygenWindowEvidence.calculate(samples)
-        opticalRRComparison = diagnosticsTruncated ? nil : pendingNativeDeepTelemetry.respiratoryEvidence.lastAccepted.map {
-            OpticalRRRespirationComparison.compare($0, samples: samples)
+        if !samples.isEmpty {
+            oxygenWindowEvidence = diagnosticsTruncated ? nil : OxygenWindowEvidence.calculate(samples)
+            opticalRRComparison = diagnosticsTruncated ? nil : pendingNativeDeepTelemetry.respiratoryEvidence.lastAccepted.map {
+                OpticalRRRespirationComparison.compare($0, samples: samples)
+            }
         }
         if diagnosticsTruncated {
             BLEDiagnosticLog.shared.log("history whole-pass research diagnostics unavailable: bounded sample budget exceeded")
@@ -4714,7 +4904,7 @@ final class BandLink: NSObject, ObservableObject {
             } else {
                 status = .ready
             }
-            ensureHeartRateStream()
+            syncSensorStreamPlan(reason: "drain_finish")
             armAutomaticSync()
         }
 
@@ -5344,6 +5534,15 @@ final class BandLink: NSObject, ObservableObject {
             if let puffin = PuffinPackEvent.decode(inner) {
                 pendingPipelineDiagnostics.recordDecoded("puffin_event")
                 lastPuffinPackEvent = puffin
+                if let pct = puffin.batteryPercent, pct.isFinite, (0...100).contains(pct) {
+                    batteryPackPercent = pct
+                }
+                if let serial = puffin.serial, !serial.isEmpty {
+                    batteryPackSerial = serial
+                }
+                if puffin.subEventID == 0x0002 || puffin.batteryPercent != nil {
+                    applyBatteryPackAttachment(true)
+                }
                 BLEDiagnosticLog.shared.log("puffinEvent sub=0x\(String(format: "%04X", puffin.subEventID)) soc=\(puffin.batteryPercent.map { String(format: "%.1f%%", $0) } ?? "nil") serial=\(puffin.serial ?? "nil")")
             } else if let statusPacket = WhoopStatusPacket.decode(inner) {
                 pendingPipelineDiagnostics.recordDecoded("status_event")
@@ -5410,10 +5609,25 @@ final class BandLink: NSObject, ObservableObject {
                 pendingIMUClassifierEvidence.ingest(imu)
                 pendingPipelineDiagnostics.recordDecoded("v21_hist", rawIMUUnix: Int(imu.unix))
             }
-            if pendingNativeDeepTelemetry.ingest(inner) || MGEcgPacket.decodeVerifiedInner(inner) != nil {
+            let historicalEcg = MGEcgPacket.decodeVerifiedInner(inner)
+            if let ecg = historicalEcg, !ecg.samples.isEmpty {
+                passiveECG = ecg
+                pendingPipelineDiagnostics.recordDecoded("r17_ecg_hist")
+                pendingNativeRoutes.recordECG(ecg, at: Date())
+                publishNativeRoutes(force: true)
+            }
+            if pendingNativeDeepTelemetry.ingest(inner) || historicalEcg != nil {
+                if Self.isPersistableRevisionFrame(inner) {
+                    pendingRevisionEvidenceFrames.append(inner)
+                    if pendingRevisionEvidenceFrames.count >= 64 {
+                        flushPendingRevisionEvidence(source: preferredBandID ?? "whoop")
+                    }
+                }
                 burstUniqueValidatedCount += 1
                 if inner.count > 1 && historicalIMU == nil {
                     switch Int(inner[1]) {
+                    case 16: pendingPipelineDiagnostics.recordDecoded("v16")
+                    case 17: pendingPipelineDiagnostics.recordDecoded("v17")
                     case 20: pendingPipelineDiagnostics.recordDecoded("v20")
                     case 22: pendingPipelineDiagnostics.recordDecoded("v22")
                     case 26: pendingPipelineDiagnostics.recordDecoded("v26")
@@ -5645,9 +5859,15 @@ final class BandLink: NSObject, ObservableObject {
         let now = Date()
         lastStatusPacket = packet
         lastStatusObservedAt = now
+        if let mv = packet.batteryMV, (2500...4500).contains(mv) {
+            batteryVoltageMV = mv
+        }
+        if let condWrist = packet.conditionWristStateRaw {
+            conditionWristStateRaw = condWrist
+        }
         if let pct = packet.batteryPercent, pct.isFinite, (0...100).contains(pct) {
             recordBattery(pct, source: .statusPacket, at: now)
-            BLEDiagnosticLog.shared.log("statusPacket battery=\(pct)% tenths=\(packet.rawBatteryTenths ?? 0)")
+            BLEDiagnosticLog.shared.log("statusPacket battery=\(pct)% tenths=\(packet.rawBatteryTenths ?? 0) mv=\(packet.batteryMV.map(String.init) ?? "nil")")
         }
         if let charging = packet.isCharging {
             applyChargingState(charging, source: "status packet")
@@ -5655,7 +5875,127 @@ final class BandLink: NSObject, ObservableObject {
         if packet.contactState != .unknown {
             applyWearingStateTransition(packet.contactState, source: "statusPacket (raw=0x\(String(format: "%04X", packet.wristStateRaw ?? 0)))")
         }
+        if let pages = packet.conditionPagesBehind {
+            conditionPagesBehind = pages
+            if pages > 0, status.isReady, drainStartedAt == nil, !historyPersistenceStalled, !isSavingHistory {
+                let syncCooldown = lastSyncAttempt.map { now.timeIntervalSince($0) >= HistorySyncPolicy.foregroundSeconds } ?? true
+                let triggerCooldown = lastConditionBacklogSyncAt.map { now.timeIntervalSince($0) >= HistorySyncPolicy.foregroundSeconds } ?? true
+                if syncCooldown && triggerCooldown {
+                    lastConditionBacklogSyncAt = now
+                    BLEDiagnosticLog.shared.log("statusPacket conditionPagesBehind=\(pages); triggering backlog sync")
+                    readHistory()
+                }
+            }
+        }
         refreshNativeSensorSnapshot()
+    }
+
+    static func isPersistableRevisionFrame(_ inner: [UInt8]) -> Bool {
+        guard (13...4096).contains(inner.count), inner[0] == BandPacket.historicalData else { return false }
+        let revisions: Set<UInt8> = [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26]
+        guard revisions.contains(inner[1]) else { return false }
+        let subsec = UInt16(inner[11]) | (UInt16(inner[12]) << 8)
+        return subsec < 32768
+    }
+
+    private func flushPendingRevisionEvidence(source: String) {
+        guard !pendingRevisionEvidenceFrames.isEmpty else { return }
+        let batch = pendingRevisionEvidenceFrames
+        pendingRevisionEvidenceFrames.removeAll(keepingCapacity: true)
+        archiveWriter.persistRevisionEvidence(source: source, frames: batch) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let inserted):
+                if inserted > 0 {
+                    BLEDiagnosticLog.shared.log("revisionEvidence committed inserted=\(inserted) source=\(source)")
+                }
+                self.hydrateRevisionEvidenceSnapshot(force: true)
+            case .failure(let error):
+                BLEDiagnosticLog.shared.log("revisionEvidence persist failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func mergeCompletedOpticalBursts(_ incoming: [V26RespiratoryEvidence.Candidate]) {
+        guard !incoming.isEmpty else { return }
+        var byEnd: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
+        for item in completedOpticalBursts { byEnd[item.endUnix] = item }
+        for item in incoming { byEnd[item.endUnix] = item }
+        completedOpticalBursts = Array(byEnd.values.sorted { $0.endUnix < $1.endUnix }.suffix(128))
+    }
+
+    func hydrateRevisionEvidenceIfNeeded() {
+        guard !revisionEvidenceHydrated else { return }
+        revisionEvidenceHydrated = true
+        hydrateRevisionEvidenceSnapshot(force: false)
+    }
+
+    private func hydrateRevisionEvidenceSnapshot(force: Bool) {
+        let sourceFilter = preferredBandID
+        archiveWriter.revisionEvidenceSnapshot(source: nil, limitPerRevision: 64) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
+                if self.durableRevisionFrameCounts != mappedCounts {
+                    self.durableRevisionFrameCounts = mappedCounts
+                }
+                guard !snapshot.recentFrames.isEmpty else { return }
+                var rehydratedDeep = NativeDeepTelemetry()
+                var rehydratedIMU = NativeIMUClassifierEvidence()
+                var latestEcg: MGEcgPacket?
+                for frame in snapshot.recentFrames {
+                    if let imu = Gen5IMUBuffer.decode(frame) {
+                        rehydratedIMU.ingest(imu)
+                    }
+                    if let ecg = MGEcgPacket.decodeVerifiedInner(frame), !ecg.samples.isEmpty {
+                        latestEcg = ecg
+                    }
+                    _ = rehydratedDeep.ingest(frame)
+                }
+                if force || !self.nativeDeepTelemetry.hasAnyRecords {
+                    if rehydratedDeep.hasAnyRecords {
+                        self.nativeDeepTelemetry = rehydratedDeep
+                    }
+                }
+                self.completedIMUClassifierEvidence.merge(rehydratedIMU)
+                self.mergeCompletedOpticalBursts(rehydratedDeep.respiratoryEvidence.acceptedBursts)
+                if let latestEcg, self.passiveECG == nil {
+                    self.passiveECG = latestEcg
+                }
+                if let sourceFilter {
+                    BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(sourceFilter) counts=\(mappedCounts)")
+                }
+            case .failure(let error):
+                BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Testing helpers for deterministic lease, status, Puffin, and event injection.
+    func setAuthenticatedForTesting(_ authenticated: Bool) {
+        hrBondConfirmed = authenticated
+        status = authenticated ? .ready : .idle
+        transportLifecycle = authenticated ? .ready : .disconnected(nil)
+    }
+
+    func setConnectedReadyForLeaseTesting(_ connected: Bool) {
+        hrBondConfirmed = connected
+        simulatedCommandChannelForTesting = connected
+        status = connected ? .ready : .idle
+        transportLifecycle = connected ? .ready : .disconnected(nil)
+    }
+
+    func simulateDrainStartForTesting(reason: String = "drain_start") {
+        syncSensorStreamPlan(reason: reason)
+    }
+
+    func simulateStatusPacketForTesting(_ packet: WhoopStatusPacket) {
+        handleStatusPacket(packet)
+    }
+
+    func simulatePuffinEventInnerForTesting(_ inner: [UInt8]) {
+        handleFrame(inner, uuid: BandUUID.events, captureNotificationTime: nil, rawNotificationTime: nil)
     }
 
     private func recordBattery(_ percent: Double, source: BandBatteryEvidence.Source, at now: Date = Date()) {

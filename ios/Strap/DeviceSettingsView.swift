@@ -229,6 +229,9 @@ struct DeviceSettingsView: View {
 
     private var packText: String {
         guard band.isConnected, let attached = band.batteryPackAttached else { return "Unavailable" }
+        if attached, let pct = band.batteryPackPercent {
+            return String(format: "Attached (%.0f%%)", pct)
+        }
         return attached ? "Attached" : "Removed"
     }
 
@@ -357,6 +360,22 @@ struct DeviceSettingsView: View {
                 label: "SAVED PERIPHERAL ID",
                 value: store.band.preferredBandID ?? "None"
             )
+
+            if let hello = store.band.gen5HelloInfo {
+                Divider().background(Color.appLine)
+
+                infoRow(
+                    label: "HARDWARE CAPABILITY",
+                    value: "Fam \(hello.hardwareFamily) · PCBA \(hello.pcbaRevision) · Opt \(hello.opticalDiscriminator)"
+                )
+
+                Divider().background(Color.appLine)
+
+                infoRow(
+                    label: "SIGPROC VERSION",
+                    value: hello.sigprocVersion
+                )
+            }
         }
     }
 
@@ -509,6 +528,36 @@ struct DeviceSettingsView: View {
                 .font(StrapTypography.body(10))
                 .foregroundStyle(Color.appMuted)
                 .padding(.top, 4)
+
+                if let mv = store.band.batteryVoltageMV {
+                    Text("Cell voltage: \(mv) mV")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let pages = store.band.conditionPagesBehind {
+                    Text("Condition backlog: \(pages) page(s)")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let confirmedEpoch = WakeAlarm.bandConfirmedEpoch {
+                    let date = Date(timeIntervalSince1970: Double(confirmedEpoch))
+                    Text("Alarm confirmed on band: \(date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
+                let activeLeases = store.band.activeSensorStreamPlan.activeConsumerKinds.map(\.rawValue).sorted()
+                Text("Live stream leases: \(activeLeases.isEmpty ? "idle" : activeLeases.joined(separator: ", ")) (\(store.band.currentPowerBudget.tier.rawValue))")
+                    .font(StrapTypography.body(10))
+                    .foregroundStyle(Color.appMuted)
+                if !store.band.durableRevisionFrameCounts.isEmpty {
+                    let revSummary = store.band.durableRevisionFrameCounts
+                        .sorted { $0.key < $1.key }
+                        .map { "V\($0.key)=\($0.value)" }
+                        .joined(separator: " · ")
+                    Text("Durable revision frames: \(revSummary)")
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                }
             }
         }
     }

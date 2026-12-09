@@ -707,4 +707,100 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(request.requiresNetworkConnectivity)
         XCTAssertFalse(request.requiresExternalPower)
     }
+
+    func testHistoryDatabaseCommitsAndHydratesBatchedRevisionEvidenceAcross256FrameBoundary() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rev-evidence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        func makeV20Frame(seq: UInt32, unix: UInt32) -> [UInt8] {
+            var f = [UInt8](repeating: 0, count: 2128)
+            f[0] = 0x2F
+            f[1] = 20
+            f[3] = UInt8(seq & 0xFF); f[4] = UInt8((seq >> 8) & 0xFF)
+            f[5] = UInt8((seq >> 16) & 0xFF); f[6] = UInt8((seq >> 24) & 0xFF)
+            f[7] = UInt8(unix & 0xFF); f[8] = UInt8((unix >> 8) & 0xFF)
+            f[9] = UInt8((unix >> 16) & 0xFF); f[10] = UInt8((unix >> 24) & 0xFF)
+            return f
+        }
+
+        // 280 frames crosses the 256-frame SQLite single-batch cap cleanly.
+        let frames = (0..<280).map { i in makeV20Frame(seq: UInt32(i + 1), unix: UInt32(1_760_000_000 + i)) }
+        let inserted = try db.commitRevisionEvidenceBatched(source: "WHOOP-5-TEST", frames: frames)
+        XCTAssertEqual(inserted, 280)
+
+        let counts = try db.revisionEvidenceCounts(source: "WHOOP-5-TEST")
+        XCTAssertEqual(counts[20], 280)
+
+        let tail = try db.latestRevisionFrames(source: "WHOOP-5-TEST", revisions: [20], limitPerRevision: 16)
+        XCTAssertEqual(tail.count, 16)
+        // Sorted oldest-to-newest within the bounded latest tail.
+        let firstTailUnix = UInt32(tail.first![7]) | (UInt32(tail.first![8]) << 8)
+            | (UInt32(tail.first![9]) << 16) | (UInt32(tail.first![10]) << 24)
+        let lastTailUnix = UInt32(tail.last![7]) | (UInt32(tail.last![8]) << 8)
+            | (UInt32(tail.last![9]) << 16) | (UInt32(tail.last![10]) << 24)
+        XCTAssertEqual(firstTailUnix, 1_760_000_264)
+        XCTAssertEqual(lastTailUnix, 1_760_000_279)
+    }
+
+    func testBandLinkPreservesHistoricalR17ECGAndHardwareStatusAndPuffinPackState() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.beginAuthenticatedHistoricalDrainForTesting()
+
+        // Historical R17 (0x2F, rev=17) 228-byte verified frame updates passiveECG + remainingNativeRoutes.
+        var r17 = [UInt8](repeating: 0, count: 228)
+        r17[0] = 0x2F
+        r17[1] = 17
+        r17[7] = 0x00; r17[8] = 0x10; r17[9] = 0xEA; r17[10] = 0x68 // unix
+        r17[24] = 8 // 8 ECG samples
+        r17[26] = 0x2A; r17[27] = 0x00
+        band.feedHistoricalInnerForTesting(r17)
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+        XCTAssertEqual(band.remainingNativeRoutes.ecgPackets, 1)
+
+        // Feed a valid V20 optical frame and verify deep telemetry survives an empty second drain.
+        var v20 = [UInt8](repeating: 0, count: 2128)
+        v20[0] = 0x2F; v20[1] = 20
+        v20[7] = 0x01; v20[8] = 0x10; v20[9] = 0xEA; v20[10] = 0x68
+        band.feedHistoricalInnerForTesting(v20)
+        band.simulateDrainStartForTesting(reason: "finish_check")
+        XCTAssertTrue(BandLink.isPersistableRevisionFrame(r17))
+        XCTAssertTrue(BandLink.isPersistableRevisionFrame(v20))
+        // Emptying a subsequent incremental drain start must NOT wipe retained deep/ECG telemetry.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+
+        // Hardware BATTERY_LEVEL (eid=3) publishes millivolt voltage.
+        let hexBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let batteryBytes = stride(from: 0, to: hexBattery.count, by: 2).map {
+            UInt8(hexBattery[hexBattery.index(hexBattery.startIndex, offsetBy: $0)..<hexBattery.index(hexBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        band.simulatePuffinEventInnerForTesting(batteryBytes)
+        XCTAssertEqual(band.batteryVoltageMV, 3776)
+        XCTAssertEqual(band.nativeSensorSnapshot?.batteryVoltageMV, 3776)
+
+        // Hardware STRAP_CONDITION_REPORT (eid=29) publishes backlog page count.
+        let hexCond = "30021d005b39fb6ab85e0c0007000000000054010b000100"
+        let condBytes = stride(from: 0, to: hexCond.count, by: 2).map {
+            UInt8(hexCond[hexCond.index(hexCond.startIndex, offsetBy: $0)..<hexCond.index(hexCond.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        band.simulatePuffinEventInnerForTesting(condBytes)
+        XCTAssertEqual(band.conditionPagesBehind, 7)
+        XCTAssertEqual(band.conditionWristStateRaw, 1)
+
+        // PuffinPackEvent (0x36, sub=0x0014) reactively publishes pack SoC, serial & attachment.
+        var puffin = [UInt8](repeating: 0, count: 44)
+        puffin[0] = 0x36
+        puffin[2] = 0x14; puffin[3] = 0x00 // subEventID = 0x0014
+        puffin[10] = 32; puffin[11] = 0 // bodyLen = 32
+        let serialASCII = Array("PUFFIN123".utf8)
+        for (idx, b) in serialASCII.enumerated() { puffin[14 + idx] = b }
+        // body[30..31] = 850 (85.0%) -> inner[42..43]
+        puffin[42] = 0x52; puffin[43] = 0x03
+        band.simulatePuffinEventInnerForTesting(puffin)
+        XCTAssertEqual(band.batteryPackAttached, true)
+        XCTAssertEqual(band.batteryPackPercent, 85.0)
+        XCTAssertEqual(band.batteryPackSerial, "PUFFIN123")
+    }
 }
