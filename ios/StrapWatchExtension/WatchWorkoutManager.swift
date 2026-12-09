@@ -797,10 +797,11 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         if let avgPace = averagePace, distanceMeters > 0 {
             let remainingDistance = ghost.targetDistanceMeters - distanceMeters
             let projectedRemainingTime = remainingDistance / 1000 * avgPace
-            ghost.projectedFinishTime = Date().addingTimeInterval(projectedRemainingTime)
-            
+            let projectedFinishTime = Date().addingTimeInterval(projectedRemainingTime)
+            ghost.projectedFinishTime = projectedFinishTime
+
             let targetFinishTime = currentSession?.startedAt.addingTimeInterval(TimeInterval(ghost.targetDurationSeconds)) ?? Date()
-            ghost.timeDeltaSeconds = Int(ghost.projectedFinishTime!.timeIntervalSince(targetFinishTime))
+            ghost.timeDeltaSeconds = Int(projectedFinishTime.timeIntervalSince(targetFinishTime))
             ghost.isAhead = ghost.timeDeltaSeconds < 0
         }
         
