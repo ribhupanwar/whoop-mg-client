@@ -3,14 +3,15 @@ import XCTest
 
 /// Deterministic coverage for snapshots, compare-and-publish, atomic groups,
 /// provenance and missing-data handling. Synthetic inputs only.
-/// These tests have NOT been compiled or executed in this offline environment.
+/// These tests run in native CI; they are not executed in offline authoring environments.
 final class MetricPublicationGateTests: XCTestCase {
     private let fx = MetricEngineFixture(days: 12, baselineDays: 5)
 
     private func makeGate(persistence: MetricPublicationPersistence? = nil) -> MetricPublicationGate {
         MetricPublicationGate(graph: fx.graph,
                               ledger: MetricRevisionLedger(vector: MetricRevisionVector(
-                                deviceIdentifier: "band-A", timezoneIdentifier: "UTC", algorithmVersion: 7)),
+                                deviceIdentifier: "band-A", timezoneIdentifier: "UTC", algorithmVersion: 7),
+                                epoch: "epoch-gate"),
                               persistence: persistence, clock: { 1_796_900_000 })
     }
 
@@ -35,6 +36,7 @@ final class MetricPublicationGateTests: XCTestCase {
         XCTAssertEqual(result.provenance.publishedAtUnix, 1_796_900_000)
         XCTAssertEqual(result.provenance.inputRange, fx.graph.spec(for: node)?.inputRange)
         XCTAssertFalse(result.provenance.effectiveRevisions.isEmpty)
+        XCTAssertEqual(result.provenance.leaf.epoch, "epoch-gate")
 
         let decoded = try JSONDecoder().decode(MetricPublishedResult.self,
                                                from: JSONEncoder().encode(result))
@@ -89,6 +91,7 @@ final class MetricPublicationGateTests: XCTestCase {
         let captured = item(gate, score, nil)      // captured while session has no result
         XCTAssertNotNil(captured.snapshot.upstream.first)
         XCTAssertNil(captured.snapshot.upstream[0].digest)
+        XCTAssertEqual(captured.snapshot.upstream[0].state, .missing, "a required upstream with no result is missing")
         _ = gate.publish([item(gate, session, nil)]) // session now published as missing
         guard case .rejectedStale = gate.publish([captured]) else {
             return XCTFail("no result and a published missing result are different inputs")
@@ -101,7 +104,8 @@ final class MetricPublicationGateTests: XCTestCase {
         let score = fx.node(.sleepScore, 0)
         let sessionItem = item(gate, session, 7.5)
         let scoreItem = item(gate, score, 88, provisional: [
-            MetricUpstreamStamp(node: session, digest: sessionItem.computation.outputDigest)])
+            MetricUpstreamStamp(node: session, digest: sessionItem.computation.outputDigest, outcome: nil,
+                                state: .settled, required: true)])
         XCTAssertEqual(gate.publish([sessionItem, scoreItem]),
                        .published(generation: 1, changedNodes: [session, score]))
         let view = gate.consistentView()
@@ -228,7 +232,9 @@ final class MetricPublicationGateTests: XCTestCase {
         let first = try XCTUnwrap(gate.capture(node))
         let second = try XCTUnwrap(gate.capture(node))
         XCTAssertEqual(first.fingerprint, second.fingerprint)
-        XCTAssertNotEqual(first.fingerprint, try XCTUnwrap(gate.capture(node, inputPayloadDigest: "x")).fingerprint)
+        gate.applyLeafInput(node, payload: MetricLeafPayload(outcome: .measured(3)))
+        XCTAssertNotEqual(first.fingerprint, try XCTUnwrap(gate.capture(node)).fingerprint,
+                          "a committed leaf input changes the identity")
         gate.apply { $0.setAlgorithmVersion(8) }
         XCTAssertNotEqual(first.fingerprint, try XCTUnwrap(gate.capture(node)).fingerprint)
     }

@@ -1,10 +1,9 @@
 import XCTest
 @testable import Strap
 
-/// Stand-in for the real, validated metric formulas. Leaf metrics read
-/// `values`; derived metrics read upstream outcomes through the context.
+/// Stand-in for the real, validated metric formulas. Leaf metrics read the frozen
+/// leaf payload from the context; derived metrics read upstream outcomes from it.
 final class MetricTestWorld {
-    var values: [MetricNodeID: Double] = [:]
     private(set) var computeCounts: [MetricNodeID: Int] = [:]
     var onCompute: ((MetricNodeID) -> Void)?
 
@@ -16,7 +15,7 @@ final class MetricTestWorld {
         let upstream = snapshot.upstream.map { $0.node }
         switch node.kind {
         case .sleepSession, .strain, .steps, .calories, .stress:
-            return MetricComputation(outcome: .measured(values[node]))
+            return MetricComputation(outcome: context.leafInput?.outcome ?? .missing(.noInput))
         case .sleepScore, .overnightHRV, .restingHR, .respiratoryRate:
             guard let first = upstream.first, let value = context.upstreamOutcome(first)?.value else {
                 return MetricComputation(outcome: .missing(.upstreamMissing))
@@ -36,15 +35,10 @@ final class MetricTestWorld {
     }
 }
 
-final class MetricPayloadBox {
-    var value = "v1"
-}
-
 /// Deterministic coverage for incremental execution: coalescing, reuse,
 /// stale asynchronous results, concurrent corrections, late history, midnight
 /// rollover, algorithm upgrades, cancellation and atomic group runs.
-/// Synthetic inputs only.
-/// These tests have NOT been compiled or executed in this offline environment.
+/// Synthetic inputs only. Leaf inputs are committed through the revision ledger.
 final class MetricExecutionSchedulerTests: XCTestCase {
     private struct Rig {
         let gate: MetricPublicationGate
@@ -52,25 +46,31 @@ final class MetricExecutionSchedulerTests: XCTestCase {
         let world: MetricTestWorld
     }
 
-    private func makeRig(_ fx: MetricEngineFixture, payload: MetricPayloadBox? = nil) -> Rig {
+    private func makeRig(_ fx: MetricEngineFixture) -> Rig {
         let gate = MetricPublicationGate(
             graph: fx.graph,
             ledger: MetricRevisionLedger(vector: MetricRevisionVector(
-                deviceIdentifier: "band-A", timezoneIdentifier: "UTC", algorithmVersion: 7)),
+                deviceIdentifier: "band-A", timezoneIdentifier: "UTC", algorithmVersion: 7),
+                epoch: "epoch-scheduler"),
             clock: { 1_796_900_000 })
         let world = MetricTestWorld()
-        for (index, anchor) in fx.anchors.enumerated() {
-            world.values[MetricNodeID(kind: .sleepSession, dayKey: anchor.key)] = 7 + Double(index)
-            world.values[MetricNodeID(kind: .strain, dayKey: anchor.key)] = 10 + Double(index)
-            world.values[MetricNodeID(kind: .steps, dayKey: anchor.key)] = 5_000
-            world.values[MetricNodeID(kind: .calories, dayKey: anchor.key)] = 2_000
-            world.values[MetricNodeID(kind: .stress, dayKey: anchor.key)] = 1.5
-        }
         let scheduler = MetricExecutionScheduler(
             gate: gate,
-            payloadDigest: payload.map { box in { (_: MetricNodeID) -> String? in box.value } },
             compute: { snapshot, context in try world.compute(snapshot, context) })
-        return Rig(gate: gate, scheduler: scheduler, world: world)
+        let rig = Rig(gate: gate, scheduler: scheduler, world: world)
+        for anchor in fx.anchors {
+            setLeaf(rig, MetricNodeID(kind: .sleepSession, dayKey: anchor.key), 7 + Double(fx.anchors.firstIndex(of: anchor) ?? 0))
+            setLeaf(rig, MetricNodeID(kind: .strain, dayKey: anchor.key), 10 + Double(fx.anchors.firstIndex(of: anchor) ?? 0))
+            setLeaf(rig, MetricNodeID(kind: .steps, dayKey: anchor.key), 5_000)
+            setLeaf(rig, MetricNodeID(kind: .calories, dayKey: anchor.key), 2_000)
+            setLeaf(rig, MetricNodeID(kind: .stress, dayKey: anchor.key), 1.5)
+        }
+        return rig
+    }
+
+    /// Commits a leaf input through the scheduler (durable first, then enqueues affected work).
+    private func setLeaf(_ rig: Rig, _ node: MetricNodeID, _ value: Double?) {
+        rig.scheduler.applyLeafInput(node, payload: MetricLeafPayload(outcome: .measured(value)))
     }
 
     private func seed(_ rig: Rig, _ fx: MetricEngineFixture) {
@@ -119,16 +119,20 @@ final class MetricExecutionSchedulerTests: XCTestCase {
         XCTAssertEqual(rig.world.computeCounts, counts)
     }
 
-    func testPayloadDigestChangeForcesRecompute() {
+    func testRepeatedLeafInputForcesRecomputeEvenWhenPayloadIsUnchanged() {
         let fx = MetricEngineFixture(days: 10, baselineDays: 3)
-        let payload = MetricPayloadBox()
-        let rig = makeRig(fx, payload: payload)
+        let rig = makeRig(fx)
         let node = fx.node(.steps, -2)
         rig.scheduler.request(node)
         rig.scheduler.drain()
+        let before = rig.world.computeCounts[node] ?? 0
         XCTAssertEqual(rig.scheduler.request(node), .reused)
-        payload.value = "v2"
-        XCTAssertEqual(rig.scheduler.request(node), .queued)
+
+        setLeaf(rig, node, 5_000)            // identical content, but a new committed mutation
+        XCTAssertTrue(rig.scheduler.pendingNodes.contains(node))
+        rig.scheduler.drain()
+        XCTAssertEqual(rig.world.computeCounts[node], before + 1)
+        XCTAssertEqual(rig.gate.freshness(of: node), .current)
     }
 
     // MARK: Causal replacement and early cutoff
@@ -139,7 +143,7 @@ final class MetricExecutionSchedulerTests: XCTestCase {
         seed(rig, fx)
         let before = rig.world.computeCounts
         let session = fx.node(.sleepSession, -5)
-        rig.world.values[session] = 99
+        setLeaf(rig, session, 99)
 
         let affected = rig.scheduler.apply(correction(fx, day: -5))
         XCTAssertEqual(rig.scheduler.pendingNodes, affected)
@@ -198,8 +202,8 @@ final class MetricExecutionSchedulerTests: XCTestCase {
         rig.world.onCompute = { computing in
             guard computing == node, !fired else { return }
             fired = true
-            // A correction lands on another path while the calculation runs.
-            rig.world.values[node] = 42
+            // A leaf change and a correction land on other paths while the calculation runs.
+            rig.gate.applyLeafInput(node, payload: MetricLeafPayload(outcome: .measured(42)))
             rig.gate.apply(self.correction(fx, day: 0))
         }
         rig.scheduler.request(node)
@@ -221,9 +225,9 @@ final class MetricExecutionSchedulerTests: XCTestCase {
         rig.world.onCompute = { computing in
             guard computing == node, !fired else { return }
             fired = true
-            rig.world.values[node] = 50
+            rig.gate.applyLeafInput(node, payload: MetricLeafPayload(outcome: .measured(50)))
             rig.gate.apply(self.correction(fx, day: -1))
-            rig.world.values[node] = 51
+            rig.gate.applyLeafInput(node, payload: MetricLeafPayload(outcome: .measured(51)))
             rig.gate.apply(self.correction(fx, day: -1))
         }
         rig.scheduler.request(node)
@@ -241,7 +245,7 @@ final class MetricExecutionSchedulerTests: XCTestCase {
         rig.world.onCompute = { computing in
             guard computing == node, !fired else { return }
             fired = true
-            rig.world.values[node] = 60
+            rig.gate.applyLeafInput(node, payload: MetricLeafPayload(outcome: .measured(60)))
             rig.scheduler.apply(self.correction(fx, day: 0))   // cancels the running token
         }
         rig.scheduler.request(node)
