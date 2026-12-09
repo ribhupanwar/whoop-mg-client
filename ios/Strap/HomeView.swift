@@ -8,9 +8,9 @@ struct HomeView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @ScaledMetric(relativeTo: .body) private var activityTitleSize = 15.0
-    @ScaledMetric(relativeTo: .caption) private var activityDetailSize = 12.0
-    @ScaledMetric(relativeTo: .body) private var activityValueSize = 17.0
+    @ScaledMetric(relativeTo: .body) private var activityTitleSize = 13.5
+    @ScaledMetric(relativeTo: .caption) private var activityDetailSize = 10.5
+    @ScaledMetric(relativeTo: .body) private var activityValueSize = 16.5
     @ScaledMetric(relativeTo: .body) private var activityTileWidth = 84.0
     @AppStorage(ProfileView.nameKey) private var profileName = ""
     let openPlan: () -> Void
@@ -52,6 +52,10 @@ struct HomeView: View {
 
     private var demo: Bool { store.isPreview }
 
+    private var homeFontScale: CGFloat {
+        max(0.90, StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth))
+    }
+
     private var previewsActiveRefresh: Bool {
         #if DEBUG
         return demo && ProcessInfo.processInfo.arguments.contains("--preview-home-refresh")
@@ -90,7 +94,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        Screen {
+        Screen(canvas: .appDeepCanvas) {
             VStack(alignment: .leading, spacing: 0) {
                 if dayOffset != 0 {
                     Text("Recorded scores and activities · Health, Stress and Day in Review show latest available data")
@@ -168,26 +172,25 @@ struct HomeView: View {
                 topBar.frame(height: 44)
                 if compactScores {
                     compactRingRow.frame(height: 44)
+                    // Allocate real layout space instead of drawing outside the
+                    // sticky header's bounds. The refresh arc and every letter
+                    // stroke remain visible during collapsed-header refresh.
+                    if isRefreshingVisible {
+                        refreshIndicator
+                            .padding(.top, 8)
+                            .padding(.bottom, 6)
+                            .allowsHitTesting(false)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
+                    }
                 }
             }
             .padding(.horizontal, AppLayout.screenInset)
-            // Keep the control row inside the safe-area hit region. The
-            // canvas remains continuous; do not paint a separate opaque bar.
-            .padding(.top, 8)
-            .overlay(alignment: .bottom) {
-                if isRefreshingVisible && compactScores {
-                    refreshIndicator
-                        .offset(y: 38)
-                        .allowsHitTesting(false)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
-                }
-            }
             .background {
                 // Keep the sticky header opaque and continuous with the app canvas when compact.
                 // When expanded, let the unified screen canvas show through continuously without an abrupt bar.
                 if compactScores {
                     LinearGradient(
-                        colors: [Color.appCanvasTop, Color.adaptive(dark: 0x22292E, light: 0xE8EDF0)],
+                        colors: [.appCanvasTop, .appHomeHeaderBottom],
                         startPoint: .top, endPoint: .bottom
                     )
                     .ignoresSafeArea(edges: .top)
@@ -439,19 +442,32 @@ struct HomeView: View {
 
                 Spacer(minLength: 0)
 
-                BandBatteryReading(band: store.band) { reading in
+                BandBatteryReading(band: store.band) { observedReading in
                     let charging = !demo && store.band.chargingPresentation == true
+                    #if DEBUG
+                    let sample = demo && StrapMotion.capturingFixture &&
+                        ProcessInfo.processInfo.arguments.contains("--preview-home-connected-battery")
+                    let fixtureTime = StrapPreviewClock.now(isPreview: demo)
+                    let reading = sample ? BandBatteryPresentation(
+                        percent: 65, currentLinkObservedAt: fixtureTime, cachedObservedAt: nil,
+                        connected: true, now: fixtureTime
+                    ) : observedReading
+                    let connection: BandConnectionPresentation = sample ? .ready : store.band.connectionPresentation
+                    #else
+                    let reading = observedReading
                     let connection = store.band.connectionPresentation
+                    #endif
                     Button {
                         showDeviceSettings = true
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(reading.compactText)
-                                .font(StrapTypography.metric(12, weight: .bold))
+                                .font(StrapTypography.metric(13, weight: .bold))
                                 .lineLimit(1)
                             HomeBandStatusGlyph(battery: reading, connection: connection, charging: charging)
                         }
                         .foregroundStyle(Color.appMuted)
+                        .padding(.trailing, 5)
                         .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
                         .contentShape(Rectangle())
                     }
@@ -544,7 +560,6 @@ struct HomeView: View {
                 .tracking(3.2)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity)
-                .padding(.top, (isRefreshingVisible && !compactScores) ? 0 : 8)
                 .padding(.bottom, HomeRefreshConstants.titleToRingsGap)
                 .accessibilityLabel("STRAP")
             let diameter = StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)
@@ -680,7 +695,7 @@ struct HomeView: View {
     // MARK: Insight
 
     private var insightCard: some View {
-        Panel {
+        Panel(fill: .appCanvasCard) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(demo ? "Elevated HRV" : insightTitle)
@@ -792,6 +807,10 @@ struct HomeView: View {
         default: stressColor = .appMuted
         }
 
+        let stressTime = stress.lastUnix.map {
+            Date(timeIntervalSince1970: Double($0)).formatted(date: .omitted, time: .shortened)
+        }
+
         return HStack(alignment: .top, spacing: 10) {
             NavigationLink(value: Route.health) {
                 tapCard(
@@ -804,6 +823,7 @@ struct HomeView: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("home.monitor.health")
 
             NavigationLink(value: Route.stress) {
                 tapCard(
@@ -812,10 +832,11 @@ struct HomeView: View {
                     pillColor: stressColor,
                     state: demo ? "LOW" : stress.band,
                     stateColor: stressColor,
-                    detail: demo ? "11:49 · sample" : stress.status
+                    detail: demo ? "11:49 · sample" : (stressTime ?? "No reading")
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("home.monitor.stress")
         }
         .padding(.bottom, 14)
     }
@@ -824,8 +845,10 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title.uppercased())
-                    .font(StrapTypography.body(12, weight: .bold))
+                    .font(StrapTypography.body(12 * homeFontScale, weight: .bold))
                     .tracking(0.6)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(Color.appFG)
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -840,11 +863,11 @@ struct HomeView: View {
                             .foregroundStyle(pillColor)
                     } else {
                         Text(pill)
-                            .font(StrapTypography.metric(11.5, weight: .bold))
+                            .font(StrapTypography.metric(14, compactFallback: true))
                             .foregroundStyle(pillColor)
                     }
                 }
-                .frame(minWidth: 22, minHeight: 22)
+                .frame(minWidth: 18, minHeight: 24)
                 .padding(.horizontal, 4)
                 .background(RoundedRectangle(cornerRadius: 5).fill(pillColor.opacity(0.12)))
                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(pillColor.opacity(0.3), lineWidth: 0.5))
@@ -853,16 +876,20 @@ struct HomeView: View {
                     Text(state)
                         .font(StrapTypography.body(12, weight: .bold))
                         .tracking(0.4)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(stateColor)
                     Text(detail)
-                        .font(StrapTypography.body(10.5))
+                        .font(StrapTypography.body(11))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(Color.appMuted)
                 }
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 85, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
+        .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
     }
 
@@ -872,34 +899,38 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(dayOffset == 0 ? "My Day" : "Latest Day in Review")
-                    .font(StrapTypography.body(22, weight: .bold))
+                    .font(StrapTypography.body(21 * homeFontScale, weight: .semibold))
                     .foregroundStyle(Color.appFG)
                 Spacer()
                 Button { showLogger = true } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(Color.appBG)
-                        .frame(width: 32, height: 32)
-                        .background(Color.appFG, in: RoundedRectangle(cornerRadius: 10))
+                        .frame(width: 36 * homeFontScale, height: 36 * homeFontScale)
+                        .background(Color.appFG, in: RoundedRectangle(cornerRadius: 11))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Add activity")
             }
+            .padding(.horizontal, 3)
             Button(action: openInsights) {
                 HStack(spacing: 10) {
                     Image(systemName: "sun.max")
-                        .font(.system(size: 16))
+                        .font(.system(size: 19 * homeFontScale))
                         .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
-                    Text(dayInReviewTitle)
-                        .font(StrapTypography.body(13.5, weight: .medium))
+                    Text(dailyOutlookTitle)
+                        .font(StrapTypography.body(15 * homeFontScale, weight: .medium))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, 18)
+                .frame(minHeight: 48 * homeFontScale)
                 .background(
                     LinearGradient(colors: [Color.adaptive(dark: 0x807765, light: 0xF2E5D8), Color.adaptive(dark: 0x324855, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -907,16 +938,17 @@ struct HomeView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("home.dailyOutlook")
         }
         .padding(.bottom, 14)
     }
 
-    private var dayInReviewTitle: String {
+    private var dailyOutlookTitle: String {
         if dayOffset != 0 { return "View latest day in review" }
         guard let first = profileName.split(whereSeparator: \.isWhitespace).first else {
-            return "Day in Review"
+            return "Daily Outlook"
         }
-        return "\(first)’s Day in Review"
+        return "\(first)'s Daily Outlook"
     }
 
     private var homeSleepPresentation: HomeSleepPresentation {
@@ -976,8 +1008,20 @@ struct HomeView: View {
     }
 
     private var activitiesCard: some View {
-        Panel {
-            CardHead(title: dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES", trailing: "⤢")
+        Panel(fill: .appCanvasCard) {
+            HStack {
+                Text(dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES")
+                    .font(StrapTypography.body(11.5 * homeFontScale, weight: .bold))
+                    .tracking(1.15)
+                    .foregroundStyle(Color.appFG)
+                    .accessibilityIdentifier("home.activitiesHeading")
+                Spacer(minLength: 8)
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.appMuted)
+                    .accessibilityHidden(true)
+            }
+            .padding(.bottom, 11)
 
             if (demo && dayOffset == 0) || (!demo && latestSleepBelongsToSelectedDay) {
             NavigationLink(value: Route.sleepAnalysis) {
@@ -992,6 +1036,7 @@ struct HomeView: View {
                              tint: Color.appSleep)
             }
             .buttonStyle(.plain)
+            .padding(.horizontal, -4)
             .contextMenu {
                 if !demo, latestSleepPeriod != nil {
                     Button("Edit sleep time") { openHomeSleepEditor() }
@@ -1056,25 +1101,15 @@ struct HomeView: View {
                     }
                 }
             }
+            .padding(.horizontal, -4)
             .padding(.bottom, 16)
-            HStack(spacing: 10) {
-                Button { showLogger = true } label: {
-                    Label("ADD ACTIVITY", systemImage: "plus")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                Button { showLiveSession = true } label: {
-                    Label("START ACTIVITY", systemImage: "stopwatch")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .accessibilityIdentifier("home.startActivity")
+            HStack(spacing: 12 * homeFontScale) {
+                activityButton("ADD ACTIVITY", symbol: "plus") { showLogger = true }
+                    .accessibilityIdentifier("home.addActivity")
+                activityButton("START ACTIVITY", symbol: "stopwatch") { showLiveSession = true }
+                    .accessibilityIdentifier("home.startActivity")
             }
-            .font(StrapTypography.body(10, weight: .bold))
-            .tracking(0.7)
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.appFG)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, -4)
         }
     }
 
@@ -1223,12 +1258,12 @@ struct HomeView: View {
 
     private func activityTile(icon: String, name: String, value: String, detail: String, tint: Color) -> some View {
         let title = Text(cleanActivityName(name))
-            .font(StrapTypography.body(activityTitleSize, weight: .bold))
-            .tracking(0.6)
+            .font(StrapTypography.body(activityTitleSize * homeFontScale, weight: .bold))
+            .tracking(1.05)
             .foregroundStyle(Color.appFG)
         let subtitle = Text(detail)
-            .font(StrapTypography.metric(activityDetailSize, weight: .medium))
-            .foregroundStyle(Color.appMuted)
+            .font(StrapTypography.metric(activityDetailSize * homeFontScale, weight: .bold))
+            .foregroundStyle(Color.appActivityTime)
             .monospacedDigit()
         let isSleep = icon == ActivityIconRegistry.sleep || icon == "health_sleep"
         let tile = HStack(spacing: isSleep ? 10 : 6) {
@@ -1238,7 +1273,7 @@ struct HomeView: View {
                 Image(systemName: icon).font(.system(size: 14, weight: .medium))
             }
             Text(value)
-                .font(StrapTypography.metric(activityValueSize, weight: .bold))
+                .font(StrapTypography.metric(activityValueSize * homeFontScale, weight: .bold))
                 .monospacedDigit()
                 .minimumScaleFactor(0.8)
                 .lineLimit(1)
@@ -1249,10 +1284,7 @@ struct HomeView: View {
                height: isSleep ? 40 : 36)
         .background {
             RoundedRectangle(cornerRadius: 8)
-                .fill(LinearGradient(
-                    colors: [tint, tint.opacity(0.82)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                ))
+                .fill(isSleep ? tint : tint.opacity(0.90))
         }
 
         return HStack(spacing: 10) {
@@ -1279,19 +1311,7 @@ struct HomeView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .frame(minHeight: 52)
-        .background {
-            RoundedRectangle(cornerRadius: 11)
-                .fill(
-                    LinearGradient(
-                        colors: [Color.adaptive(dark: 0x383D42, light: 0xFFFFFF), Color.adaptive(dark: 0x303539, light: 0xE8EDF0)],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 11)
-                        .strokeBorder(Color.adaptive(dark: 0x484F54, light: 0xAAB8C2).opacity(0.35), lineWidth: 0.5)
-                }
-        }
+        .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 11))
     }
 
     private func cleanActivityName(_ name: String) -> String {
@@ -1301,15 +1321,23 @@ struct HomeView: View {
             .uppercased()
     }
 
-    private func activityButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func activityButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(StrapTypography.body(11, weight: .medium))
-                .tracking(0.5)
-                .foregroundStyle(Color.appFG)
-                .frame(maxWidth: .infinity, minHeight: 42)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.appRaised))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+            Label {
+                Text(title)
+                    .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
+                    .tracking(1.0)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } icon: {
+                Image(systemName: symbol)
+                    .font(.system(size: 15 * homeFontScale, weight: .medium))
+            }
+            .foregroundStyle(Color.appFG)
+            .frame(maxWidth: .infinity, minHeight: 40 * homeFontScale)
+            .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 9))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -1318,99 +1346,115 @@ struct HomeView: View {
 
     private var tonightCard: some View {
         let plan = store.sleepPlan(nextWake: nextWake)
-        return Panel {
+        let hasAlarm = demo || nextWake != nil
+        let bedtime = CoachFormat.localClock(plan.bedtimeMinutes)
+        let wakeTime = hasAlarm ? CoachFormat.localClock(plan.wakeMinutes) : "—"
+
+        return Panel(fill: .appCanvasCard) {
             HStack {
                 Text("TONIGHT'S SLEEP")
-                    .font(StrapTypography.body(11, weight: .bold))
-                    .tracking(1.0)
+                    .font(StrapTypography.body(12 * homeFontScale, weight: .bold))
+                    .tracking(0.8)
                     .foregroundStyle(Color.appFG)
+                    .accessibilityIdentifier("home.tonightHeading")
                 Spacer()
                 NavigationLink(value: Route.sleepCoach) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.appMuted)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Sleep Planner")
             }
-            .padding(.bottom, 14)
+            .padding(.top, -8)
+            .padding(.bottom, 4)
 
-            HStack(alignment: .top, spacing: 8) {
-                VStack(spacing: 8) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "sunrise")
-                            .font(.system(size: 19))
-                            .foregroundStyle(Color.appMuted)
-                        Text(CoachFormat.localClock(plan.bedtimeMinutes))
-                            .accessibilityIdentifier("home.bedtime")
-                            .font(StrapTypography.metric(24, weight: .bold))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(Color.appFG)
-                    Text("RECOMMENDED\nBEDTIME")
-                        .font(StrapTypography.body(11, weight: .bold))
-                        .tracking(1.0)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(Color.appMuted)
+            HStack(alignment: .top, spacing: 6) {
+                VStack(spacing: 6) {
+                    sleepClockReadout(bedtime, symbol: StrapIcon.Sleep.bedtime, identifier: "home.bedtime")
+                    sleepCardCaption("RECOMMENDED\nBEDTIME")
                 }
                 .frame(maxWidth: .infinity)
 
-                HStack(spacing: 3) {
-                    ForEach(0..<8, id: \.self) { _ in
-                        Capsule().fill(Color.appMuted.opacity(0.40))
-                            .frame(width: 4, height: 1)
-                    }
+                Path { path in
+                    path.move(to: .zero)
+                    path.addLine(to: CGPoint(x: 54, y: 0))
                 }
-                .frame(width: 48)
-                .padding(.top, 16)
+                .stroke(Color.appMuted.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                .frame(width: 54, height: 1)
+                .padding(.top, 13)
+                .accessibilityHidden(true)
 
-                VStack(spacing: 7) {
-                    HStack(spacing: 7) {
-                        Image("device_strap_idle").resizable().aspectRatio(contentMode: .fit).frame(width: 20, height: 20)
-                            .font(.system(size: 19))
-                            .foregroundStyle(Color.appMuted)
-                        Text(demo || nextWake != nil ? CoachFormat.localClock(plan.wakeMinutes) : "—")
-                            .font(StrapTypography.metric(24, weight: .bold))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(Color.appFG)
-                    if demo || nextWake != nil {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.green).frame(width: 6, height: 6)
-                            Text("ALARM ON")
-                                .font(StrapTypography.body(11, weight: .bold))
-                                .tracking(0.9)
-                                .foregroundStyle(Color.green)
+                VStack(spacing: 6) {
+                    sleepClockReadout(wakeTime, symbol: StrapIcon.Sleep.bandAlarm, identifier: "home.wakeTime")
+                    if hasAlarm {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.appGood).frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                            sleepCardCaption("ALARM ON", color: .appGood)
                         }
-                        Text("EXACT TIME")
-                            .font(StrapTypography.body(11, weight: .bold))
-                            .tracking(1.0)
-                            .foregroundStyle(Color.appMuted)
+                        sleepCardCaption("EXACT TIME")
                     } else {
-                        Text("NO ALARM SCHEDULED")
-                            .font(StrapTypography.body(10, weight: .bold))
-                            .foregroundStyle(Color.appMuted)
+                        sleepCardCaption("NO ALARM SCHEDULED")
                     }
                 }
                 .frame(maxWidth: .infinity)
             }
-            .padding(.bottom, 18)
+            .padding(.bottom, 16)
 
             NavigationLink(value: Route.sleepCoach) {
-                Label("EDIT ALARM", systemImage: "pencil")
-                    .font(StrapTypography.body(12, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(Color.appFG)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 9))
+                Label {
+                    Text("EDIT ALARM")
+                        .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
+                        .tracking(0.8)
+                } icon: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 15, weight: .medium))
+                }
+                .foregroundStyle(Color.appFG)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 9))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("home.sleepPlanner")
         }
-        .padding(.bottom, 14)
+        .padding(.bottom, 2)
+    }
+
+    private func sleepCardCaption(_ label: String, color: Color = .appMuted) -> some View {
+        Text(label)
+            .font(StrapTypography.body(11, weight: .bold))
+            .tracking(0.8)
+            .lineSpacing(2)
+            .multilineTextAlignment(.center)
+            .foregroundStyle(color)
+    }
+
+    private func sleepClockReadout(_ clock: String, symbol: String, identifier: String) -> some View {
+        HStack(spacing: 6) {
+            ReferencePictogram(symbol: symbol, size: 24)
+                .foregroundStyle(Color.appMuted)
+            Text(sleepClockDigits(clock))
+                .font(StrapTypography.metric(21.5 * homeFontScale, compactFallback: true))
+                .foregroundStyle(Color.appFG)
+                .fixedSize()
+                .accessibilityLabel(clock)
+                .accessibilityIdentifier(identifier)
+        }
+    }
+
+    private func sleepClockDigits(_ clock: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        let symbols = [formatter.amSymbol, formatter.pmSymbol].compactMap { $0 }.filter { !$0.isEmpty }
+        guard let period = symbols.lazy.compactMap({ clock.range(of: $0, options: .caseInsensitive) }).first else {
+            return clock
+        }
+        return clock.replacingCharacters(in: period, with: "").trimmingCharacters(in: .whitespaces)
     }
 
     private var lastNightText: String {
@@ -1449,7 +1493,7 @@ struct HomeView: View {
     // MARK: Journal
 
     private var journalCard: some View {
-        Panel {
+        Panel(fill: .appCanvasCard) {
             HStack {
                 Text("MY JOURNAL")
                     .font(StrapTypography.body(11, weight: .medium))
@@ -1488,7 +1532,7 @@ struct HomeView: View {
                 Label("BEHAVIOR INSIGHTS", systemImage: "lightbulb")
                     .font(StrapTypography.body(11, weight: .bold)).foregroundStyle(Color.appFG)
                     .frame(maxWidth: .infinity, minHeight: 40)
-                    .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 9))
+                    .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 9))
             }.buttonStyle(.plain)
             Text(journalStateText)
                 .font(StrapTypography.body(11))
@@ -1514,8 +1558,9 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("My Dashboard")
-                    .font(StrapTypography.body(24, weight: .bold))
+                    .font(StrapTypography.body(21 * homeFontScale, weight: .semibold))
                     .foregroundStyle(Color.appFG)
+                    .accessibilityIdentifier("home.dashboard.heading")
                 Spacer()
                 Button {
                     showDashboardCustomize = true
@@ -1542,7 +1587,7 @@ struct HomeView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-            DashboardRows()
+            DashboardRows(layoutScale: homeFontScale)
         }
     }
 
@@ -1570,7 +1615,7 @@ struct HomeView: View {
             HStack(spacing: 6) {
                 RingView(progress: progress, color: color, lineWidth: 2.5, size: 24, centerText: "")
                 Text(title)
-                    .font(StrapTypography.body(11, weight: .bold))
+                    .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
                     .tracking(0.6)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -1588,7 +1633,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("My Plan").font(StrapTypography.body(24, weight: .bold))
             Button(action: openPlan) {
-                Panel {
+                Panel(fill: .appCanvasCard) {
                     HStack(spacing: 18) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Build Your Best Self").font(StrapTypography.body(18, weight: .bold))
@@ -1606,13 +1651,13 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Discover More").font(StrapTypography.body(23, weight: .bold))
             NavigationLink(value: Route.health) {
-                Panel { discoveryRow("Understand your health", detail: "Explore recorded measurements and their quality.", icon: "heart.text.square") }
+                Panel(fill: .appCanvasCard) { discoveryRow("Understand your health", detail: "Explore recorded measurements and their quality.", icon: "heart.text.square") }
             }.buttonStyle(.plain)
             NavigationLink(value: Route.settings) {
-                Panel { discoveryRow("Your band & data", detail: "Manage history sync, your profile and recorded sources.", icon: StrapIcon.Device.bandSensor) }
+                Panel(fill: .appCanvasCard) { discoveryRow("Your band & data", detail: "Manage history sync, your profile and recorded sources.", icon: StrapIcon.Device.bandSensor) }
             }.buttonStyle(.plain)
             NavigationLink(value: Route.sleepAnalysis) {
-                Panel { discoveryRow("Explore your sleep data", detail: "Review a night and export its recorded sensor channels.", icon: "moon.stars") }
+                Panel(fill: .appCanvasCard) { discoveryRow("Explore your sleep data", detail: "Review a night and export its recorded sensor channels.", icon: "moon.stars") }
             }.buttonStyle(.plain)
 
             HStack {
@@ -1764,7 +1809,7 @@ enum HomeRefreshConstants {
     static let glyphHeight: CGFloat = 10.0
     static let glyphStrokeWidth: CGFloat = 1.6
     static let indicatorToTitleGap: CGFloat = 14.0
-    static let titleToRingsGap: CGFloat = 14.0
+    static let titleToRingsGap: CGFloat = 9.0
 }
 
 enum HomeHistoryRefresh {

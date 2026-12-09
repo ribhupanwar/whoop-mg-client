@@ -21,11 +21,13 @@
       ]
     },
     "home-collapsed": {},
+    "home-dashboard": {},
     "home-empty": {},
     "home-history": {},
     "home-refresh": {},
     "home-refresh-collapsed": {},
     "home-scores": {},
+    "home-tonight-sleep": {},
     "humans": {
       "dynamic_anchors": [
         "app-open-streak"

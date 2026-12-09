@@ -9,8 +9,10 @@ import UIKit
 struct Screen<Content: View>: View {
     @EnvironmentObject private var store: AppStore
     private let content: Content
+    private let canvas: LinearGradient
 
-    init(@ViewBuilder content: () -> Content) {
+    init(canvas: LinearGradient = .appCanvas, @ViewBuilder content: () -> Content) {
+        self.canvas = canvas
         self.content = content()
     }
 
@@ -29,8 +31,7 @@ struct Screen<Content: View>: View {
         .scrollIndicators(.hidden)
         .font(StrapTypography.body(15))
         .background(
-            LinearGradient.appCanvas
-                .ignoresSafeArea()
+            canvas.ignoresSafeArea()
         )
     }
 }
@@ -57,10 +58,15 @@ struct DemoBanner: View {
 /// Surface card with hairline border, matching the mockup's rm-card/rm-panel.
 struct Panel<Content: View>: View {
     private let content: Content
-    private let gradient: LinearGradient
+    private let fill: AnyShapeStyle
 
     init(gradient: LinearGradient = .appCard, @ViewBuilder content: () -> Content) {
-        self.gradient = gradient
+        self.fill = AnyShapeStyle(gradient)
+        self.content = content()
+    }
+
+    init(fill: Color, @ViewBuilder content: () -> Content) {
+        self.fill = AnyShapeStyle(fill)
         self.content = content()
     }
 
@@ -70,7 +76,7 @@ struct Panel<Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(AppLayout.cardInset)
-        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(gradient))
+        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(fill))
         .padding(.bottom, AppLayout.cardSpacing)
     }
 }
@@ -226,18 +232,14 @@ struct ScoreValueText: View {
     var weight: Font.Weight = .bold
 
     var body: some View {
+        let main = StrapTypography.metric(size, weight: weight, compactFallback: true)
         if value.hasSuffix("%"), value.count > 1 {
-            HStack(alignment: .firstTextBaseline, spacing: 0.5) {
-                Text(String(value.dropLast()))
-                    .font(StrapTypography.metric(size, weight: weight))
-                Text("%")
-                    .font(StrapTypography.metric(size * AppLayout.percentSignScale, weight: weight))
-            }
-            .monospacedDigit()
+            let digits = Text(String(value.dropLast())).font(main)
+            let sign = Text("%").font(StrapTypography.metric(size * AppLayout.percentSignScale,
+                                                             weight: weight, compactFallback: true))
+            Text("\(digits)\(sign)")
         } else {
-            Text(value)
-                .font(StrapTypography.metric(size, weight: weight))
-                .monospacedDigit()
+            Text(value).font(main)
         }
     }
 }
@@ -303,7 +305,8 @@ struct LineChart: View {
             let hi = maxY ?? (values.max() ?? 1)
             let range = max(hi - lo, 0.0001)
             let leftPad: CGFloat = yLabels.isEmpty ? 0 : AppLayout.chartAxisWidth
-            let bottomPad: CGFloat = xLabels.isEmpty ? 0 : AppLayout.chartAxisHeight
+            let axisSeparation: CGFloat = yLabels.isEmpty ? 0 : 5
+            let bottomPad: CGFloat = xLabels.isEmpty ? 0 : AppLayout.chartAxisHeight + axisSeparation
             let plotW = max(w - leftPad, 1)
             let plotH = max(h - bottomPad, 1)
             let gridFractions: [CGFloat] = yLabels.isEmpty
@@ -709,6 +712,26 @@ struct ReferencePictogram: View {
         case "arrow.triangle.2.circlepath":
             move(3, 10); curve(20, 8, 5, 2, 16, 2); move(16, 8); line(20, 8); line(20, 4)
             move(21, 14); curve(4, 16, 19, 22, 8, 22); move(8, 16); line(4, 16); line(4, 20)
+        case StrapIcon.Sleep.bedtime:
+            move(1, 18); line(23, 18)
+            move(5.1, 17.8); curve(15.6, 17.8, 5.1, 10.9, 15.6, 10.9)
+            move(2.1, 14); line(4, 15)
+            move(4.3, 10.3); line(5.9, 12)
+            move(8, 8.3); line(8.7, 10.6)
+            move(12.1, 8.3); line(11.8, 10.5)
+            move(15.7, 10); line(14.6, 11.8)
+            move(19.7, 8.1); line(19.7, 15.1)
+            move(17.2, 12.8); line(19.7, 15.1); line(22.2, 12.8)
+        case StrapIcon.Sleep.bandAlarm:
+            move(9, 2); line(15, 2)
+            curve(15, 22, 19.4, 2, 19.4, 22)
+            line(9, 22); curve(9, 2, 3.9, 22, 3.9, 2); p.closeSubpath()
+            move(14.5, 2.4); curve(13.9, 21.6, 11.4, 4.2, 10.9, 17.6)
+            move(7.1, 14.9); line(10, 14.9)
+            move(3.7, 4.4); line(2.1, 7.2); line(3, 9.6); line(1.8, 12)
+            line(3, 14.4); line(2.1, 16.8); line(3.7, 19.6)
+            move(20.3, 4.4); line(21.9, 7.2); line(21, 9.6); line(22.2, 12)
+            line(21, 14.4); line(21.9, 16.8); line(20.3, 19.6)
         case "alarm":
             oval(4, 5, 16, 16); move(12, 8); line(12, 13); line(15, 15)
             move(3, 5); line(6, 2); move(18, 2); line(21, 5)
@@ -777,7 +800,7 @@ struct DashboardMetricIcon: View {
 // MARK: - Metric rows and tiles
 
 struct MetricRow: View {
-    private let valueFontSize: CGFloat = 21
+    private let valueFontSize: CGFloat = 20
     let icon: String
     let title: String
     let value: String
@@ -786,12 +809,14 @@ struct MetricRow: View {
     var detailColor: Color = .appMuted
     var trendUp: Bool? = nil
     var trendFavourable: Bool? = nil
+    var showsDisclosure = false
+    var layoutScale: CGFloat = 1
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6 * layoutScale) {
             DashboardMetricIcon(symbol: icon)
             Text(title.uppercased())
-                .font(StrapTypography.body(12.5, weight: .bold))
+                .font(StrapTypography.body(13 * layoutScale, weight: .bold))
                 .tracking(0.6)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -800,8 +825,7 @@ struct MetricRow: View {
             VStack(alignment: .trailing, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(value)
-                        .font(StrapTypography.metric(valueFontSize, weight: .bold))
-                        .monospacedDigit()
+                        .font(StrapTypography.metric(valueFontSize, compactFallback: true))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .foregroundStyle(Color.appFG)
@@ -817,10 +841,16 @@ struct MetricRow: View {
                             .foregroundStyle(trendFavourable ? Color.appGood : Color.appWarn)
                             .accessibilityLabel(trendFavourable ? "Favourable trend" : "Unfavourable trend")
                     }
+                    if showsDisclosure {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(Color.appMuted)
+                            .accessibilityHidden(true)
+                    }
                 }
                 if let detail {
                     Text(detail)
-                        .font(StrapTypography.metric(12, weight: .regular))
+                        .font(StrapTypography.metric(11 * layoutScale, weight: .regular, compactFallback: true))
                         .foregroundStyle(detailColor)
                         .multilineTextAlignment(.trailing)
                         .lineLimit(1)
@@ -830,11 +860,10 @@ struct MetricRow: View {
             }
             .layoutPriority(1)
         }
-        .padding(.horizontal, AppLayout.cardInset)
-        .frame(minHeight: AppLayout.dashboardRowHeight)
-        .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
-        .overlay(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).strokeBorder(Color.appLine.opacity(0.25), lineWidth: 0.5))
-        .padding(.bottom, AppLayout.dashboardRowSpacing)
+        .padding(.horizontal, 14 * layoutScale)
+        .frame(minHeight: AppLayout.dashboardRowHeight * layoutScale)
+        .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius))
+        .padding(.bottom, AppLayout.dashboardRowSpacing * layoutScale)
         .accessibilityElement(children: .combine)
     }
 }
@@ -971,49 +1000,54 @@ struct YesNoRow: View {
     }
 }
 
-// MARK: - Stress gauge (0â€“3 semicircle)
+// MARK: - Stress gauge (0–3)
 
 struct StressGauge: View {
-    /// nil == unavailable (no baseline): arcs only, no needle.
     let value: Double?
 
-    private let cx: CGFloat = 115
-    private let cy: CGFloat = 100
-    private let radius: CGFloat = 80
+    static let width: CGFloat = 230
+    static let height: CGFloat = 168
+    static let lowTint = Color.adaptive(dark: 0x68AFE0, light: 0x276991)
+    static let highTint = Color.adaptive(dark: 0xFFAA28, light: 0xB06012)
+    private let center = CGPoint(x: 115, y: 116)
+    private let radius: CGFloat = 111
+    private let start = 160.0
+    private let sweep = 220.0
+
+    private let spectrum = LinearGradient(
+        stops: [.init(color: StressGauge.lowTint, location: 0.05),
+                .init(color: .appGood, location: 0.39),
+                .init(color: .appGood, location: 0.63),
+                .init(color: StressGauge.highTint, location: 0.93)],
+        startPoint: .leading, endPoint: .trailing
+    )
 
     var body: some View {
         ZStack {
-            arc(180, 240)
-                .stroke(Color(hex: 0x00E676), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            arc(240, 300)
-                .stroke(Color(hex: 0xFFDE00), lineWidth: 11)
-            arc(300, 360)
-                .stroke(Color(hex: 0xFF3B30), style: StrokeStyle(lineWidth: 11, lineCap: .round))
-            if let value {
-                let angle = (180.0 + min(max(value, 0), 3) / 3.0 * 180.0) * .pi / 180.0
-                Path { p in
-                    p.move(to: CGPoint(x: cx, y: cy))
-                    p.addLine(to: CGPoint(x: cx + 68 * cos(angle), y: cy + 68 * sin(angle)))
-                }
-                .stroke(Color.appFG, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
-                Circle()
-                    .fill(Color.appFG)
-                    .frame(width: 10, height: 10)
-                    .position(x: cx, y: cy)
+            arc(radius: radius - 4)
+                .stroke(spectrum, style: StrokeStyle(lineWidth: 10, lineCap: .round))
+                .opacity(0.24)
+            arc(radius: radius)
+                .stroke(spectrum, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            if let value, value.isFinite {
+                let angle = Angle.degrees(start + min(max(value, 0), 3) / 3 * sweep)
+                let markerRadius = radius - 15
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(LinearGradient(colors: [.clear, .appFG],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(width: 36, height: 6)
+                    .rotationEffect(angle)
+                    .position(x: center.x + markerRadius * CGFloat(cos(angle.radians)),
+                              y: center.y + markerRadius * CGFloat(sin(angle.radians)))
             }
         }
-        .frame(width: 230, height: 124)
+        .frame(width: Self.width, height: Self.height)
     }
 
-    private func arc(_ start: Double, _ end: Double) -> Path {
-        Path { p in
-            p.addArc(
-                center: CGPoint(x: cx, y: cy),
-                radius: radius,
-                startAngle: .degrees(start),
-                endAngle: .degrees(end),
-                clockwise: false
-            )
+    private func arc(radius: CGFloat) -> Path {
+        Path { path in
+            path.addArc(center: center, radius: radius, startAngle: .degrees(start),
+                        endAngle: .degrees(start + sweep), clockwise: false)
         }
     }
 }
