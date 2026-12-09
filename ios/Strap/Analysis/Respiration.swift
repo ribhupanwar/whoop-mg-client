@@ -690,3 +690,137 @@ enum RespirationV4Evidence {
         return sqrt(Stats.mean(squared)) * 1000
     }
 }
+
+/// Phase 4 multisource respiratory assessment comparing frozen V18 RR RSA output,
+/// V26 25 Hz PIP optical modulation, and V20 25 Hz multi-block optical modulation
+/// under V21/V22 motion-artifact and wear-state quality gates.
+/// Does NOT replace `Respiration.estimate(...)` or modify protected DayMetrics scores.
+struct RespiratoryEvidenceSummary: Equatable, Codable {
+    enum SourceAgreement: String, Codable, Equatable {
+        case corroborated
+        case singleSourceV18
+        case singleSourceOptical
+        case discordant
+        case unavailable
+    }
+
+    let sleepSessionID: String
+    let v18ProductionRPM: Double?
+    let v18ValidWindows: Int
+    let v26OpticalRPM: Double?
+    let v26ValidBursts: Int
+    let v20OpticalRPM: Double?
+    let v20ValidBursts: Int
+    let rejectedNon25HzFrames: Int
+    let motionArtifactRejectedWindows: Int
+    let coverageFraction: Double
+    let agreement: SourceAgreement
+    let confidence: FeatureConfidence
+    let safeFallbackReason: String?
+
+    static func evaluate(
+        provider: PhysiologicalFeatureProvider.Snapshot,
+        deviceID: String,
+        samples: [V18Sample],
+        session: SleepSession,
+        minArchiveRevision: Int = 0
+    ) -> RespiratoryEvidenceSummary? {
+        let sessionQuery = provider.querySleepSession(
+            expectedDeviceID: deviceID,
+            session: session,
+            minArchiveRevision: minArchiveRevision
+        )
+        guard !sessionQuery.staleOrMismatched else { return nil }
+
+        let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+        let rrResult = Respiration.estimate(segment)
+        let rrRPM = rrResult.breathsPerMinute
+
+        // Motion-gate optical respiratory bursts: reject bursts ending inside seconds with IMU motion > 0.08g or off-wrist.
+        func motionClean(endUnix: UInt32) -> Bool {
+            let end = Int(endUnix)
+            let start = end - 39
+            let window = start...end
+            let imuMotion = window.compactMap { provider.imuByUnix[$0]?.centeredAccelerationRMSG }
+            if imuMotion.contains(where: { $0 > 0.08 }) { return false }
+            let v18Window = window.compactMap { provider.v18ByUnix[$0] }
+            if !v18Window.isEmpty && v18Window.contains(where: { !$0.wearing || ($0.dynamicAccelG ?? 0) > 0.08 }) {
+                return false
+            }
+            return true
+        }
+
+        let cleanV26 = sessionQuery.v26RespiratoryBursts.filter { motionClean(endUnix: $0.endUnix) }
+        let cleanV20 = sessionQuery.v20RespiratoryBursts.filter { motionClean(endUnix: $0.endUnix) }
+        let rejectedMotion = (sessionQuery.v26RespiratoryBursts.count - cleanV26.count)
+            + (sessionQuery.v20RespiratoryBursts.count - cleanV20.count)
+
+        let rejectedNon25Hz = (session.startUnix..<session.endUnix).filter { unix in
+            if let v26 = provider.v26ByUnix[unix], v26.sampleRateHz != 25 { return true }
+            if let v20 = provider.v20ByUnix[unix], v20.sampleRateHz != 25 { return true }
+            return false
+        }.count
+
+        let v26RPM = cleanV26.isEmpty ? nil : Stats.median(cleanV26.map(\.breathsPerMinute))
+        let v20RPM = cleanV20.isEmpty ? nil : Stats.median(cleanV20.map(\.breathsPerMinute))
+        let opticalValues = [v26RPM, v20RPM].compactMap { $0 }
+
+        let agreement: SourceAgreement = {
+            if let rrRPM, !opticalValues.isEmpty {
+                let agrees = opticalValues.allSatisfy { abs($0 - rrRPM) <= 1.5 }
+                return agrees ? .corroborated : .discordant
+            }
+            if rrRPM != nil { return .singleSourceV18 }
+            if !opticalValues.isEmpty { return .singleSourceOptical }
+            return .unavailable
+        }()
+
+        let confidence: FeatureConfidence = {
+            switch agreement {
+            case .corroborated:
+                return rrResult.windows >= 5 ? .high : .moderate
+            case .singleSourceV18:
+                return rrResult.windows >= 5 ? .moderate : .low
+            case .singleSourceOptical:
+                return (cleanV26.count + cleanV20.count) >= 3 ? .moderate : .low
+            case .discordant:
+                return .low
+            case .unavailable:
+                return .unavailable
+            }
+        }()
+
+        let fallbackReason: String? = {
+            switch agreement {
+            case .corroborated:
+                return nil
+            case .singleSourceV18:
+                return rejectedNon25Hz > 0
+                    ? "Optical modulation unavailable (non-25 Hz frames excluded); using V18 RR"
+                    : "Using validated V18 RR RSA windows"
+            case .singleSourceOptical:
+                return rrResult.reason ?? "V18 RR sparse; optical modulation available as candidate only"
+            case .discordant:
+                return "Optical and V18 RR estimates differ >1.5 rpm; retaining V18 RR conservatively"
+            case .unavailable:
+                return rrResult.reason ?? "Insufficient motion-free wearing windows"
+            }
+        }()
+
+        return RespiratoryEvidenceSummary(
+            sleepSessionID: session.lifecycleID,
+            v18ProductionRPM: rrRPM,
+            v18ValidWindows: rrResult.windows,
+            v26OpticalRPM: v26RPM,
+            v26ValidBursts: cleanV26.count,
+            v20OpticalRPM: v20RPM,
+            v20ValidBursts: cleanV20.count,
+            rejectedNon25HzFrames: rejectedNon25Hz,
+            motionArtifactRejectedWindows: rejectedMotion,
+            coverageFraction: max(sessionQuery.v18CoverageFraction, sessionQuery.v20CoverageFraction),
+            agreement: agreement,
+            confidence: confidence,
+            safeFallbackReason: fallbackReason
+        )
+    }
+}

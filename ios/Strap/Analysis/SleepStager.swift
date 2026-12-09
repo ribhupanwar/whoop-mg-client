@@ -926,4 +926,177 @@ enum SleepStager {
 
         return emissions
     }
+
+    // MARK: - Carbon Shadow Multimodal Feature Handoff
+
+    /// Production-ready per-epoch feature bundle aligned to exact 30s boundaries
+    /// for Carbon's sleep-classification work. Shadow-only until native replay
+    /// promotes specific stage weights; existing `SleepStager.stage` stays intact.
+    struct MultimodalEpochInput: Equatable, Codable {
+        let epochIndex: Int
+        let startUnix: Int
+        let endUnixExclusive: Int
+        let meanHRBPM: Double?
+        let rrIntervalCount: Int
+        let wearConfirmedFraction: Double?
+        let v21MovementIntensityG: Double?
+        let v21AngularVelocityDPS: Double?
+        let v22MovementG: Double?
+        let v21PostureTiltDeltaG: Double?
+        let opticalSignalQuality: Double?
+        let opticalRespiratoryRPM: Double?
+        let isMotionQuiescent: Bool
+        let hasMotionArtifact: Bool
+        let quietWakeScore: Double?
+        let remSupportScore: Double?
+        let nremSupportScore: Double?
+    }
+
+    struct MultimodalFeatureReport: Equatable, Codable {
+        let deviceID: String
+        let archiveRevision: Int
+        let sleepSessionID: String
+        let startUnix: Int
+        let endUnixExclusive: Int
+        let totalEpochs: Int
+        let epochsWithV21IMU: Int
+        let epochsWithV22Motion: Int
+        let epochsWithOpticalQuality: Int
+        let epochsWithOpticalRespiration: Int
+        let quiescentEpochCount: Int
+        let quietWakeCandidateCount: Int
+        let epochs: [MultimodalEpochInput]
+    }
+
+    static func evaluateMultimodalShadow(
+        provider: PhysiologicalFeatureProvider.Snapshot,
+        deviceID: String,
+        session: SleepSession,
+        minArchiveRevision: Int = 0
+    ) -> MultimodalFeatureReport? {
+        guard provider.isAuthorized(expectedDeviceID: deviceID, minArchiveRevision: minArchiveRevision),
+              session.endUnix > session.startUnix else {
+            return nil
+        }
+        var queried: [PhysiologicalFeatureProvider.SleepEpochFeatureQuery] = []
+        var cursor = session.startUnix
+        var epochIdx = 0
+        while cursor < session.endUnix {
+            let next = min(session.endUnix, cursor + epochS)
+            let q = provider.querySleepEpoch(
+                expectedDeviceID: deviceID,
+                sleepSessionID: session.lifecycleID,
+                epochStartUnix: cursor,
+                epochEndUnixExclusive: next,
+                minArchiveRevision: minArchiveRevision
+            )
+            if q.staleOrMismatched { return nil }
+            queried.append(q)
+            cursor = next
+            epochIdx += 1
+        }
+        guard !queried.isEmpty else { return nil }
+        let hrPopulation = queried.compactMap { $0.hrBPM.value }
+        let sessionMedianHR = hrPopulation.isEmpty ? nil : Stats.median(hrPopulation)
+
+        var previousGravityZ: Double?
+        var epochs: [MultimodalEpochInput] = []
+        epochs.reserveCapacity(queried.count)
+        var imuCount = 0
+        var v22Count = 0
+        var optQualCount = 0
+        var optRespCount = 0
+        var quiescentCount = 0
+        var quietWakeCount = 0
+
+        for (index, q) in queried.enumerated() {
+            let imuMeanG = q.imuMovementIntensityG.value
+            let imuGyro = q.imuAngularVelocityDPS.value
+            let v22G = q.v22MovementG.value
+            if imuMeanG != nil { imuCount += 1 }
+            if v22G != nil { v22Count += 1 }
+            if q.opticalSignalQuality.value != nil { optQualCount += 1 }
+            if q.opticalRespiratoryRPM.value != nil { optRespCount += 1 }
+
+            // Compute posture/orientation delta from epoch median V21 gravity-Z if present.
+            let midUnix = q.startUnix..<q.endUnixExclusive
+            let zValues = midUnix.compactMap { provider.imuByUnix[$0]?.meanGravityZG }
+            let meanZ = zValues.isEmpty ? nil : Stats.mean(zValues)
+            let tiltDelta: Double? = {
+                guard let meanZ else { return nil }
+                defer { previousGravityZ = meanZ }
+                guard let prev = previousGravityZ else { return nil }
+                return abs(meanZ - prev)
+            }()
+
+            let motionMeasured = (imuMeanG != nil || v22G != nil)
+            let hasArtifact = (imuMeanG ?? 0) > 0.08 || (v22G ?? 0) > 0.08
+            let isQuiescent = motionMeasured
+                && !hasArtifact
+                && (imuMeanG ?? 0) <= 0.025
+                && (v22G ?? 0) <= 0.025
+                && (imuGyro ?? 0) <= 12.0
+            if isQuiescent { quiescentCount += 1 }
+
+            let wearOk = (q.wearConfirmedFraction.value ?? 0) >= 0.8
+            let hrElevation = (q.hrBPM.value != nil && sessionMedianHR != nil)
+                ? (q.hrBPM.value! - sessionMedianHR!) : nil
+
+            // Shadow quiet-awake discrimination: positive only with measured wear + quiescence + sustained cardiac elevation.
+            let quietWakeScore: Double? = {
+                guard wearOk, isQuiescent, let hrElevation else { return nil }
+                let score = max(0, (hrElevation - 6.0) / 10.0)
+                if score >= 0.5 { quietWakeCount += 1 }
+                return score
+            }()
+
+            let remSupport: Double? = {
+                guard wearOk, !hasArtifact, let hrElevation else { return nil }
+                let respBoost = q.opticalRespiratoryRPM.value != nil ? 0.25 : 0.0
+                return isQuiescent ? (0.4 * max(0, hrElevation / 8.0) + respBoost) : nil
+            }()
+
+            let nremSupport: Double? = {
+                guard wearOk, isQuiescent, let hrElevation else { return nil }
+                let optQualityBoost = (q.opticalSignalQuality.value ?? 0) >= 0.8 ? 0.2 : 0.0
+                return (hrElevation <= 1.0 ? 0.6 : 0.1) + optQualityBoost
+            }()
+
+            epochs.append(MultimodalEpochInput(
+                epochIndex: index,
+                startUnix: q.startUnix,
+                endUnixExclusive: q.endUnixExclusive,
+                meanHRBPM: q.hrBPM.value,
+                rrIntervalCount: q.rrMS.value?.count ?? 0,
+                wearConfirmedFraction: q.wearConfirmedFraction.value,
+                v21MovementIntensityG: imuMeanG,
+                v21AngularVelocityDPS: imuGyro,
+                v22MovementG: v22G,
+                v21PostureTiltDeltaG: tiltDelta,
+                opticalSignalQuality: q.opticalSignalQuality.value,
+                opticalRespiratoryRPM: q.opticalRespiratoryRPM.value,
+                isMotionQuiescent: isQuiescent,
+                hasMotionArtifact: hasArtifact,
+                quietWakeScore: quietWakeScore,
+                remSupportScore: remSupport,
+                nremSupportScore: nremSupport
+            ))
+        }
+
+        return MultimodalFeatureReport(
+            deviceID: deviceID,
+            archiveRevision: provider.archiveRevision,
+            sleepSessionID: session.lifecycleID,
+            startUnix: session.startUnix,
+            endUnixExclusive: session.endUnix,
+            totalEpochs: epochs.count,
+            epochsWithV21IMU: imuCount,
+            epochsWithV22Motion: v22Count,
+            epochsWithOpticalQuality: optQualCount,
+            epochsWithOpticalRespiration: optRespCount,
+            quiescentEpochCount: quiescentCount,
+            quietWakeCandidateCount: quietWakeCount,
+            epochs: epochs
+        )
+    }
 }

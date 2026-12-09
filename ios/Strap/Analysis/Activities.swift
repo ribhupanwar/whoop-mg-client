@@ -392,3 +392,120 @@ enum ActivityDetect {
         return hasSteps ? "workout" : "cardio"
     }
 }
+
+/// Phase 6 Activity and Motion Intelligence adapter connecting V21 100 Hz IMU,
+/// V22 tag-6 accel, and live IMU rhythm to detected activities while preserving
+/// the protected historical-step counter and existing ActivityDetect classifier.
+enum ActivityMotionIntelligence {
+    struct SessionMotionAssessment: Equatable, Codable {
+        enum MotionProfile: String, Codable, Equatable {
+            case highDynamicLocomotion
+            case periodicGaitSupported
+            case moderateMixedActivity
+            case sedentaryOrPostural
+            case v18Only
+        }
+
+        let activityID: UUID
+        let kind: String
+        let startUnix: Int
+        let endUnix: Int
+        let meanHRBPM: Double?
+        let v21MovementIntensityG: Double?
+        let v21AngularVelocityDPS: Double?
+        let v22MovementG: Double?
+        let motionArtifactFraction: Double?
+        let imuPairedSeconds: Int
+        let profile: MotionProfile
+        let confidence: FeatureConfidence
+    }
+
+    struct Report: Equatable {
+        let deviceID: String
+        let archiveRevision: Int
+        let assessedActivities: [SessionMotionAssessment]
+        let nonWorkoutIMURhythm: IMURhythmWindow.Candidate?
+        let inactiveSleepWindowFraction: Double?
+    }
+
+    static func evaluate(
+        provider: PhysiologicalFeatureProvider.Snapshot,
+        deviceID: String,
+        activities: [ActivitySession],
+        sleepSessions: [SleepSession],
+        rhythmCandidate: IMURhythmWindow.Candidate? = nil,
+        minArchiveRevision: Int = 0
+    ) -> Report? {
+        guard provider.isAuthorized(expectedDeviceID: deviceID, minArchiveRevision: minArchiveRevision) else {
+            return nil
+        }
+        var assessments: [SessionMotionAssessment] = []
+        assessments.reserveCapacity(activities.count)
+
+        for session in activities {
+            let query = provider.queryActivity(
+                expectedDeviceID: deviceID,
+                session: session,
+                minArchiveRevision: minArchiveRevision
+            )
+            guard !query.staleOrMismatched else { continue }
+            let accel = query.imuMovementIntensityG.value ?? query.v22MovementG.value
+            let gyro = query.imuAngularVelocityDPS.value ?? 0
+            let profile: SessionMotionAssessment.MotionProfile = {
+                guard let accel else { return .v18Only }
+                if accel >= 0.14 || gyro >= 60 {
+                    return .highDynamicLocomotion
+                }
+                if accel >= 0.06 && (session.kind == "walk" || session.kind == "run") {
+                    return .periodicGaitSupported
+                }
+                if accel >= 0.03 {
+                    return .moderateMixedActivity
+                }
+                return .sedentaryOrPostural
+            }()
+            let confidence: FeatureConfidence = {
+                if query.imuSecondCount >= 60 && query.meanHRBPM.value != nil { return .high }
+                if query.imuSecondCount > 0 || query.v22MovementG.value != nil { return .moderate }
+                return query.meanHRBPM.value != nil ? .low : .unavailable
+            }()
+            assessments.append(SessionMotionAssessment(
+                activityID: session.id,
+                kind: session.kind,
+                startUnix: session.startUnix,
+                endUnix: session.endUnix,
+                meanHRBPM: query.meanHRBPM.value,
+                v21MovementIntensityG: query.imuMovementIntensityG.value,
+                v21AngularVelocityDPS: query.imuAngularVelocityDPS.value,
+                v22MovementG: query.v22MovementG.value,
+                motionArtifactFraction: query.motionArtifactFraction,
+                imuPairedSeconds: query.pairedSecondCount,
+                profile: profile,
+                confidence: confidence
+            ))
+        }
+
+        // Summarize sleep inactivity across sleep sessions with V21 IMU coverage.
+        var imuSleepTotal = 0
+        var imuSleepQuiescent = 0
+        for sleep in sleepSessions where sleep.endUnix > sleep.startUnix {
+            for unix in sleep.startUnix..<sleep.endUnix {
+                if let imu = provider.imuByUnix[unix] {
+                    imuSleepTotal += 1
+                    if imu.centeredAccelerationRMSG <= 0.025 {
+                        imuSleepQuiescent += 1
+                    }
+                }
+            }
+        }
+        let inactiveFrac = imuSleepTotal > 0 ? Double(imuSleepQuiescent) / Double(imuSleepTotal) : nil
+
+        return Report(
+            deviceID: deviceID,
+            archiveRevision: provider.archiveRevision,
+            assessedActivities: assessments,
+            nonWorkoutIMURhythm: rhythmCandidate,
+            inactiveSleepWindowFraction: inactiveFrac
+        )
+    }
+}

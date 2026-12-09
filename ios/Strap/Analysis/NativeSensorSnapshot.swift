@@ -298,6 +298,7 @@ struct NativeDeepTelemetry: Equatable {
     }
 
     private(set) var respiratoryEvidence = V26RespiratoryEvidence()
+    private(set) var v20RespiratoryEvidence = V20OpticalRespiratoryEvidence()
     private(set) var pulseEvidence = V26PulseEvidence()
     private(set) var rhythm = IMURhythmWindow()
     private(set) var rawECGFrames = 0
@@ -371,6 +372,7 @@ struct NativeDeepTelemetry: Equatable {
         } else if let record = Gen5V20Record.decode(inner) {
             opticalQuality.record(record)
             opticalPulseEvidence.ingest(record)
+            v20RespiratoryEvidence.ingest(record)
             if optical.map({ record.header.unix >= $0.unix }) ?? true {
                 let nonEmptyBlocks = record.blocks.filter {
                     !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty

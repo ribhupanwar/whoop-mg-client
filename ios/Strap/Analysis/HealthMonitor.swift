@@ -83,6 +83,113 @@ struct HealthReading {
     }
 }
 
+/// Phase 5 upstream SpO2 evidence & calibration blocker assessment. Never assumes
+/// single-channel PPG sufficiency, invents a ratio-of-ratios calibration curve, or
+/// hardcodes normal oxygen values.
+struct OxygenPipelineAssessment: Equatable, Codable {
+    enum CalibrationProvenance: String, Codable, Equatable {
+        case hardwareDerivedCandidate
+        case multiChannelOpticalPendingCalibration
+        case singleChannelInsufficient
+        case blockedNoQualifiedOpticalSignal
+    }
+
+    let sleepSessionID: String?
+    let v18CandidatePct: Double?
+    let v18QualifiedSeconds: Int
+    let v20ActiveSeconds: Int
+    let v20DistinctEmitterConfigs: Int
+    let v20SaturatedOrFlatlineSeconds: Int
+    let quietContactConfirmedSeconds: Int
+    let calibrationProvenance: CalibrationProvenance
+    let confidence: FeatureConfidence
+    let wavelengthMappingVerified: Bool
+    let blocker: String
+
+    static func assess(
+        day: DayMetrics?,
+        session: SleepSession?,
+        samples: [V18Sample],
+        provider: PhysiologicalFeatureProvider.Snapshot? = nil,
+        deviceID: String? = nil
+    ) -> OxygenPipelineAssessment {
+        let sessionSamples: [V18Sample]
+        if let session {
+            sessionSamples = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+        } else {
+            sessionSamples = samples
+        }
+        let highSignal = OxygenHighSignalEvidence.calculate(sessionSamples)
+
+        var v20Active = 0
+        var maxEmitterConfigs = 0
+        var v20ArtifactSeconds = 0
+        var quietConfirmed = 0
+
+        if let provider, let deviceID,
+           provider.isAuthorized(expectedDeviceID: deviceID) {
+            let start = session?.startUnix ?? (provider.v20ByUnix.keys.min() ?? 0)
+            let end = session?.endUnix ?? ((provider.v20ByUnix.keys.max() ?? 0) + 1)
+            if end > start {
+                for unix in start..<end {
+                    if let v20 = provider.v20ByUnix[unix] {
+                        v20Active += 1
+                        maxEmitterConfigs = max(maxEmitterConfigs, v20.distinctEmitterConfigs)
+                        if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 {
+                            v20ArtifactSeconds += 1
+                        }
+                        let v18 = provider.v18ByUnix[unix]
+                        let imu = provider.imuByUnix[unix]
+                        let wearOk = v18?.wearing ?? false
+                        let quietV18 = (v18?.dynamicAccelG ?? 1.0) <= 0.02
+                        let quietIMU = imu.map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
+                        if wearOk && quietV18 && quietIMU && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 {
+                            quietConfirmed += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let candidatePct = day?.oxygenCandidatePct ?? highSignal.candidateMean
+        let provenance: CalibrationProvenance
+        let confidence: FeatureConfidence
+        let blocker: String
+
+        if maxEmitterConfigs >= 2 && quietConfirmed > 0 {
+            provenance = .multiChannelOpticalPendingCalibration
+            confidence = .low
+            blocker = "Blocked by missing red/IR LED wavelength verification and WHOOP Gen5 ratio-of-ratios calibration table"
+        } else if candidatePct != nil && highSignal.acceptedSeconds >= 5 {
+            provenance = .hardwareDerivedCandidate
+            confidence = .low
+            blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
+        } else if v20Active > 0 && maxEmitterConfigs < 2 {
+            provenance = .singleChannelInsufficient
+            confidence = .unavailable
+            blocker = "Single optical emitter config observed; calibrated SpO2 requires verified dual-wavelength red/IR channels"
+        } else {
+            provenance = .blockedNoQualifiedOpticalSignal
+            confidence = .unavailable
+            blocker = "No qualified resting multi-wavelength optical SpO2 window or calibration model available"
+        }
+
+        return OxygenPipelineAssessment(
+            sleepSessionID: session?.lifecycleID,
+            v18CandidatePct: candidatePct,
+            v18QualifiedSeconds: highSignal.acceptedSeconds,
+            v20ActiveSeconds: v20Active,
+            v20DistinctEmitterConfigs: maxEmitterConfigs,
+            v20SaturatedOrFlatlineSeconds: v20ArtifactSeconds,
+            quietContactConfirmedSeconds: quietConfirmed,
+            calibrationProvenance: provenance,
+            confidence: confidence,
+            wavelengthMappingVerified: false,
+            blocker: blocker
+        )
+    }
+}
+
 struct HealthMonitorSnapshot {
     /// `current`: values come from the session's own saved analysis.
     /// `recalculating`: analysis or upgrade reconciliation is active. Any
@@ -91,6 +198,8 @@ struct HealthMonitorSnapshot {
     enum Freshness: Equatable { case current, recalculating }
     let readings: [HealthReading]
     var freshness: Freshness = .current
+    var oxygenAssessment: OxygenPipelineAssessment? = nil
+    var respiratoryAssessment: RespiratoryEvidenceSummary? = nil
     subscript(_ vital: HealthVital) -> HealthReading { readings.first { $0.vital == vital }! }
     var withinCount: Int { readings.filter(\.verifiedWithinRange).count }
     var availableCount: Int { readings.filter { $0.value != nil }.count }
@@ -101,7 +210,9 @@ struct HealthMonitorSnapshot {
 enum HealthMonitor {
     static func make(days: [DayMetrics], session: SleepSession?,
                      analyzing: Bool = false,
-                     calendar: Calendar = .current) -> HealthMonitorSnapshot {
+                     calendar: Calendar = .current,
+                     oxygenAssessment: OxygenPipelineAssessment? = nil,
+                     respiratoryAssessment: RespiratoryEvidenceSummary? = nil) -> HealthMonitorSnapshot {
         let recordedCalendar = session.map {
             SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
         } ?? calendar
@@ -151,8 +262,10 @@ enum HealthMonitor {
             if vital == .oxygen {
                 // Expose only the saved same-night candidate, separately from
                 // the unavailable measured value. Never classify its range.
+                let oxyBlocker = oxygenAssessment?.blocker
                 return HealthReading(vital: vital, value: nil, status: value == nil ? .unavailable : .candidate,
-                                     baselineDays: values.count, reference: nil, nightlyOxygenCandidate: value)
+                                     baselineDays: values.count, reference: nil,
+                                     nightlyOxygenCandidate: value, unavailableReason: oxyBlocker)
             }
             if vital == .temperature {
                 let delta = value.flatMap { reading in center.map { reading - $0 } }
@@ -164,12 +277,16 @@ enum HealthMonitor {
             let status: HealthReading.Status
             if let value { status = range.map { $0.contains(value) ? .withinRange : .outsideRange } ?? .calibrating }
             else { status = .unavailable }
-            let reason = vital == .respiration && value == nil ? current?.respiratoryReason : nil
+            let reason: String? = vital == .respiration && value == nil
+                ? (current?.respiratoryReason ?? respiratoryAssessment?.safeFallbackReason)
+                : nil
             return HealthReading(vital: vital, value: value, status: status,
                                  baselineDays: values.count, reference: range, unavailableReason: reason)
         }
         return HealthMonitorSnapshot(readings: readings,
-                                     freshness: analyzing ? .recalculating : .current)
+                                     freshness: analyzing ? .recalculating : .current,
+                                     oxygenAssessment: oxygenAssessment,
+                                     respiratoryAssessment: respiratoryAssessment)
     }
 
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {
