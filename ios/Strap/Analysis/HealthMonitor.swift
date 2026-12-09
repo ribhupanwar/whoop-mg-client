@@ -336,9 +336,7 @@ enum HealthMonitor {
             guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
             value = day.respiratoryRate
         case .temperature:
-            guard day.sleepDurationReliable == true, (day.skinTemperatureSeconds ?? 0) >= 300,
-                  day.skinTemperatureSource == NightTemperature.source else { return nil }
-            value = day.skinTemperatureC
+            value = day.qualifiedSkinTemperature
         case .oxygen: value = day.qualifiedOxygenCandidate
         }
         guard let value, value.isFinite, value > 0 else { return nil }

@@ -435,6 +435,8 @@ enum DailyAnalysis {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
                 var respirationRecipe: Int = 2
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
+                // Revisit saved daily rows after temperature backfill repair.
+                var temperaturePersistenceRecipe: Int = 1
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
@@ -577,9 +579,11 @@ enum DailyAnalysis {
     /// or from `previous` as a unit, never field by field, so values calculated
     /// from different windows cannot be combined. A legacy gap in `previous`
     /// is filled from `fresh` only when both rows carry the same known sleep
-    /// bounds, and only for a group that is entirely absent in `previous`.
+    /// bounds. Temperature additionally refreshes from stronger same-window
+    /// evidence, or an authoritative complete-night archive recomputation.
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
-                         oxygenCoverageIsComplete: Bool = false) -> DayMetrics {
+                         oxygenCoverageIsComplete: Bool = false,
+                         temperatureCoverageIsComplete: Bool = false) -> DayMetrics {
         let sameSession: Bool = {
             guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
             return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
@@ -590,9 +594,28 @@ enum DailyAnalysis {
             && previous.respiratoryReason == nil)
         let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
             && previous.sleepPerformancePct == nil)
-        let useFreshTemperature = replacesSleep || (legacyFillAllowed
-            && previous.skinTemperatureC == nil && previous.skinTemperatureSeconds == nil
-            && previous.skinTemperatureSource == nil)
+        let useFreshTemperature: Bool
+        if sameSession {
+            if temperatureCoverageIsComplete {
+                // The exact canonical night is present in both the analyzed
+                // samples and committed archive. Its result is authoritative.
+                useFreshTemperature = true
+            } else if fresh.qualifiedSkinTemperature != nil {
+                // A fresh valid result can fill a missing/invalid legacy group,
+                // including a recorded zero or insufficient-seconds count.
+                // With partial coverage, replace a valid result only when
+                // the new estimate has strictly more qualifying observations.
+                useFreshTemperature = previous.qualifiedSkinTemperature == nil
+                    || (fresh.skinTemperatureSeconds ?? 0) > (previous.skinTemperatureSeconds ?? 0)
+            } else {
+                // Do not let an incomplete analysis erase a valid candidate.
+                useFreshTemperature = previous.qualifiedSkinTemperature == nil
+                    && (fresh.skinTemperatureSeconds ?? 0) > (previous.skinTemperatureSeconds ?? 0)
+            }
+        } else {
+            // Corrected sleep bounds own all three temperature fields.
+            useFreshTemperature = replacesSleep
+        }
         let oxygenCandidate: Double?
         if sameSession {
             oxygenCandidate = oxygenCoverageIsComplete ? fresh.qualifiedOxygenCandidate
