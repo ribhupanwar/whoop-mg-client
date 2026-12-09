@@ -19,7 +19,8 @@ final class HealthMonitorTests: XCTestCase {
             sleepHours: 1, sleepStartUnix: wake - 3600, sleepEndUnix: wake - 1, strain: nil, steps: nil,
             sleepDurationReliable: true, respiratoryRate: 16, restingHRWindowSeconds: 300,
             respiratoryWindows: 1, skinTemperatureC: temp, skinTemperatureSeconds: 600,
-            skinTemperatureSource: NightTemperature.source, oxygenCandidatePct: 97)
+            skinTemperatureSource: NightTemperature.source, oxygenCandidatePct: 97,
+            oxygenCandidateRecipe: OxygenHighSignalEvidence.recipe)
     }
     func testNoGreenChecksWithoutPriorBaseline() {
         let report = HealthMonitor.make(days: [day(0)], session: session, calendar: calendar)
@@ -179,6 +180,20 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertFalse(after[.oxygen].verifiedWithinRange)
         XCTAssertEqual(after.availableCount, before.availableCount)
         XCTAssertEqual(after.withinCount, before.withinCount)
+    }
+
+    func testLegacyOxygenIsRemovedOnRestoreAndRepeatedRefresh() throws {
+        var legacy = day(0)
+        legacy.oxygenCandidateRecipe = nil
+        var restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(legacy))
+        XCTAssertNil(restored.oxygenCandidateRecipe)
+        for _ in 0..<2 {
+            restored.removeStaleOxygenCandidate()
+            let oxygen = HealthMonitor.make(days: [restored], session: session, calendar: calendar)[.oxygen]
+            XCTAssertNil(restored.oxygenCandidatePct)
+            XCTAssertNil(oxygen.nightlyOxygenCandidate)
+            XCTAssertNil(oxygen.value)
+        }
     }
 
     func testSavedOxygenCandidateRoundTripsWithoutBecomingMeasuredValue() throws {

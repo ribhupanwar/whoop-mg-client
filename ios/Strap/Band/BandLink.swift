@@ -1366,6 +1366,15 @@ final class BandLink: NSObject, ObservableObject {
                 lastSleepAnalysis = saved
             }
         }
+        let migratedDays = days.map { day in
+            var migrated = day
+            migrated.removeStaleOxygenCandidate()
+            return migrated
+        }
+        if migratedDays != days {
+            days = migratedDays
+            persistMetricsSnapshot()
+        }
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
         let previousStamp: SleepUpgradeReconciliation.BuildStamp? = UserDefaults.standard
             .data(forKey: Keys.reconciledBuildStamp)
@@ -2982,7 +2991,8 @@ final class BandLink: NSObject, ObservableObject {
                     skinTemperatureC: old.skinTemperatureC,
                     skinTemperatureSeconds: old.skinTemperatureSeconds,
                     skinTemperatureSource: old.skinTemperatureSource,
-                    oxygenCandidatePct: old.oxygenCandidatePct,
+                    oxygenCandidatePct: old.qualifiedOxygenCandidate,
+                    oxygenCandidateRecipe: old.qualifiedOxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                     zoneCoverageStartUnix: old.zoneCoverageStartUnix,
                     zoneCoverageEndUnix: old.zoneCoverageEndUnix
                 )
@@ -5545,7 +5555,12 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day, replacesSleep: replacesSleep)
+            let oxygenCoverageIsComplete = day.night.map { night in
+                guard let coverageStart, let coverageEnd else { return false }
+                return coverageStart <= night.startUnix && coverageEnd >= night.endUnix - 1
+            } ?? false
+            map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
+                replacesSleep: replacesSleep, oxygenCoverageIsComplete: oxygenCoverageIsComplete)
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor

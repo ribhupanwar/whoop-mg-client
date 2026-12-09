@@ -292,6 +292,7 @@ struct OxygenWindowEvidence: Equatable {
 /// Missing motion/PSNR and conflicting replays are NOT quality evidence.
 /// No fallback to an unfiltered mean and no clinical SpO2 promotion.
 struct OxygenHighSignalEvidence: Equatable, Encodable {
+    static let recipe = "v18-byte74-low-motion-psnr-a-v1"
     let candidateMean: Double?
     let acceptedSeconds: Int
     let eligibleSeconds: Int

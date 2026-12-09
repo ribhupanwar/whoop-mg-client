@@ -188,7 +188,7 @@ enum HealthMonitor {
             guard day.sleepDurationReliable == true, (day.skinTemperatureSeconds ?? 0) >= 300,
                   day.skinTemperatureSource == NightTemperature.source else { return nil }
             value = day.skinTemperatureC
-        case .oxygen: value = day.oxygenCandidatePct
+        case .oxygen: value = day.qualifiedOxygenCandidate
         }
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {
