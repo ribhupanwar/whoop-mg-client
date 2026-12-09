@@ -146,3 +146,28 @@ final class WorkoutHistory {
         return persist(all().filter { $0.id != id })
     }
 }
+enum WorkoutGPSAvailability: Equatable {
+    case off, servicesDisabled, waitingForPermission, denied, available
+
+    static func resolve(tracking: Bool, servicesEnabled: Bool,
+                        authorization: CLAuthorizationStatus) -> Self {
+        guard tracking else { return .off }
+        guard servicesEnabled else { return .servicesDisabled }
+        switch authorization {
+        case .authorizedWhenInUse, .authorizedAlways: return .available
+        case .notDetermined: return .waitingForPermission
+        case .denied, .restricted: return .denied
+        @unknown default: return .denied
+        }
+    }
+
+    var message: String? {
+        switch self {
+        case .off: return "Route tracking is off"
+        case .servicesDisabled: return "Location Services are off"
+        case .waitingForPermission: return "Allow location access to record your route"
+        case .denied: return "Allow STRAP to use your location in Settings"
+        case .available: return nil
+        }
+    }
+}

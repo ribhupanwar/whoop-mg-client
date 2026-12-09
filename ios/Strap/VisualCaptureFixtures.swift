@@ -1,8 +1,8 @@
 #if DEBUG
 import Foundation
+import MapKit
 
-/// In-memory visual fixtures only. Never pass these sessions to a recorder,
-/// history store, Health export, band connection or physiological calibration.
+/// Synthetic simulator fixtures with isolated storage and no live sensor or Health delivery.
 enum VisualCaptureFixtures {
     enum Activity {
         static let identifier = "00000000-0000-0000-0000-000000000301"
@@ -80,5 +80,38 @@ enum VisualCaptureFixtures {
             )]
         )
     }
+
+    #if targetEnvironment(simulator)
+    static var liveWorkoutRegion: MKCoordinateRegion {
+        MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 37.7696, longitude: -122.4752),
+                           latitudinalMeters: 1550, longitudinalMeters: 1550)
+    }
+
+    static func liveWorkoutRecorder() -> WorkoutRecorder {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        return WorkoutRecorder(history: WorkoutHistory(directory: directory),
+                               now: { Date(timeIntervalSince1970: Activity.startUnix) },
+                               exportRunToHealth: false)
+    }
+
+    static func startLiveWorkout(_ recorder: WorkoutRecorder, activity: ActivityKind) {
+        recorder.updateProfile(weightKg: 70, maxHR: 190, restingHR: 60,
+                               sex: .male, heightCm: 180, age: 32)
+        recorder.start(activity: activity, trackRoute: false)
+        let start = Date(timeIntervalSince1970: Activity.startUnix)
+        for second in 0...452 {
+            let bpm = 150 + Int(12 * sin(Double(second) / 17) + 4 * sin(Double(second) / 5))
+            recorder.addHeartRateSample(bpm, observedAt: start.addingTimeInterval(Double(second)))
+        }
+        recorder.setElapsedForTesting(452)
+        let corners = [
+            CLLocation(latitude: 37.7677, longitude: -122.4718),
+            CLLocation(latitude: 37.7692, longitude: -122.4737),
+            CLLocation(latitude: 37.7695, longitude: -122.4767),
+            CLLocation(latitude: 37.7703, longitude: -122.4791)
+        ]
+        recorder.setVisualCaptureRoute(corners)
+    }
+    #endif
 }
 #endif
