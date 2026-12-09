@@ -91,7 +91,7 @@ struct HealthView: View {
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
                          value: "—",
                          unit: "", reading: oxygen,
-                         status: demo ? nil : oxygen.oxygenCandidateDisplayText.map { "Unverified \($0)" })
+                         status: demo ? nil : oxygen.oxygenCandidateDisplayText.map { "Band estimate \($0)" })
             healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
             healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
@@ -303,7 +303,7 @@ struct HealthView: View {
                         Text("Estimated from recorded R–R timing. A value appears only when the overnight signal passes its existing quality checks.")
                     case .oxygen:
                         if !demo, let candidate = reading.oxygenCandidateDisplayText {
-                            Text("Band oxygen candidate: \(candidate) (unverified)")
+                            Text("Band oxygen estimate: \(candidate)")
                                 .accessibilityIdentifier("health.oxygen.researchCandidate")
                         }
                         Text("A validated oxygen percentage is unavailable. The candidate comes from V18 frame byte 82 after signal-quality checks. Its exact physiological meaning and accuracy are not independently validated; do not use it as a measured oxygen value. Additional nights do not establish calibration.")

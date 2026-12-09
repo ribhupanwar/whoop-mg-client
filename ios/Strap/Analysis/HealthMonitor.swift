@@ -65,7 +65,7 @@ struct HealthReading {
     }
 
     var monitorStatusText: String {
-        if status == .candidate { return "Unverified estimate" }
+        if status == .candidate { return vital == .oxygen ? "Band estimate" : "Unverified estimate" }
         guard let value, let reference else { return statusText }
         let format = monitorNumberFormat
         let low = String(format: format, reference.lowerBound)

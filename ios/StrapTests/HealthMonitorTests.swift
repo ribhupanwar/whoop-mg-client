@@ -104,7 +104,7 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertFalse(report[.rhr].verifiedWithinRange)
         XCTAssertFalse(report[.hrv].verifiedWithinRange)
         XCTAssertEqual(report.withinCount, 1)
-        XCTAssertEqual(report[.oxygen].monitorStatusText, "Unverified estimate")
+        XCTAssertEqual(report[.oxygen].monitorStatusText, "Band estimate")
         XCTAssertFalse(report[.oxygen].verifiedWithinRange)
         XCTAssertNil(report[.oxygen].value)
         XCTAssertEqual(report[.temperature].monitorStatusText, "Unverified estimate")
@@ -188,6 +188,7 @@ final class HealthMonitorTests: XCTestCase {
         let snapshot = HealthMonitor.make(days: [saved], session: session, calendar: calendar)
         let oxygen = snapshot[.oxygen]
         XCTAssertEqual(oxygen.oxygenCandidateDisplayText, "93.3")
+        XCTAssertEqual(oxygen.monitorStatusText, "Band estimate")
         XCTAssertNil(oxygen.monitorValueText)
         XCTAssertNil(oxygen.value)
         XCTAssertNil(oxygen.reference)
