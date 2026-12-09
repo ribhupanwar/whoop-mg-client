@@ -707,24 +707,41 @@ final class VisualCaptureTests: XCTestCase {
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
         let topSafeEdge = app.frame.minY + 110
+        var lastMinY: CGFloat?
+        var stalledCount = 0
         for _ in 0..<14 {
-            let visible = element.exists
-                && element.isHittable
-                && (!fullyVisible || app.frame.contains(element.frame))
+            let exists = element.exists
+            let hittable = exists && element.isHittable
+            let frame = exists ? element.frame : .zero
+            let visible = hittable && (!fullyVisible || app.frame.contains(frame))
             if visible { break }
+
             let scroll = app.scrollViews.firstMatch
             let container = scroll.exists ? scroll : app
-            // Scroll directionally using bounded drags instead of full-screen flicks so
-            // compact rows (e.g. sleep.restorative) cannot be skipped past the top edge
-            // or left partially occluded under top/bottom overlays.
-            if element.exists, !element.frame.isEmpty, element.frame.minY < topSafeEdge {
-                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            if exists, !frame.isEmpty, frame.minY < topSafeEdge {
+                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.35))
+                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.73))
                 start.press(forDuration: 0.02, thenDragTo: end)
+                stalledCount = 0
+                lastMinY = frame.minY
             } else {
-                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
-                start.press(forDuration: 0.02, thenDragTo: end)
+                if let prev = lastMinY, exists, !frame.isEmpty, abs(frame.minY - prev) < 8 {
+                    stalledCount += 1
+                } else {
+                    stalledCount = 0
+                }
+                lastMinY = (exists && !frame.isEmpty) ? frame.minY : nil
+
+                if stalledCount >= 2 {
+                    // Fallback to standard scroll swipe if an interactive subview intercepted gutter drag.
+                    container.swipeUp()
+                } else {
+                    // Drag along the left margin gutter (`dx = 0.08`) so interactive chart plots
+                    // (`SleepTimePlot`) and bottom-right floating controls are never intercepted.
+                    let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.78))
+                    let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.40))
+                    start.press(forDuration: 0.02, thenDragTo: end)
+                }
             }
         }
         XCTAssertTrue(element.isHittable, "\(element) must be reachable in the scroll view")
