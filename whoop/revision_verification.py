@@ -96,9 +96,10 @@ class CapturedFrame:
     """One inner frame and its integrity provenance.
 
     ``source`` describes the capture encoding, not the sensor or device.
-    ``crc_validated`` is true only after reassembly or an explicit capture CRC
-    assertion. Synthetic fixtures can exercise decoders but never become
-    hardware evidence even when wrapped in a valid test frame.
+    ``crc_validated`` is true when a CRC assertion exists (reassembly passed
+    or explicit capture CRC OK). ``crc_verified`` is true only after raw-wire
+    CRC was independently verified via frame reassembly.
+    ``synthetic`` fixtures exercise decoders but never become hardware evidence.
     """
 
     characteristic: str
@@ -106,6 +107,7 @@ class CapturedFrame:
     source: str = "capture"
     synthetic: bool = False
     crc_validated: bool = True
+    crc_verified: bool = True
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,7 @@ class RevisionChain:
     label: str
     frames_received: int = 0
     frames_crc_valid: int = 0
+    frames_crc_verified: int = 0
     frames_identified: int = 0
     frames_decoded: int = 0
     frames_persisted: int = 0
@@ -161,6 +164,9 @@ class RevisionChain:
             STAGE_CONSUMER: "frames_consumed",
         }[stage]
         setattr(self, attribute, getattr(self, attribute) + 1)
+
+    def note_crc_verified(self) -> None:
+        self.frames_crc_verified += 1
 
     def note_validated(self, inner: bytes) -> None:
         digest = _digest(inner)
@@ -228,6 +234,7 @@ class RevisionChain:
         for name in (
             "frames_received",
             "frames_crc_valid",
+            "frames_crc_verified",
             "frames_identified",
             "frames_decoded",
             "frames_persisted",
@@ -316,6 +323,7 @@ class RevisionChain:
             "stage_reached": self.stage_reached(),
             "frames_received": self.frames_received,
             "frames_crc_valid": self.frames_crc_valid,
+            "frames_crc_verified": self.frames_crc_verified,
             "frames_identified": self.frames_identified,
             "frames_decoded": self.frames_decoded,
             "frames_persisted": self.frames_persisted,
@@ -455,7 +463,7 @@ class CaptureReplay:
             return
         reassembler = self._reassemblers.setdefault(characteristic, FrameReassembler(GEN5_PROFILE))
         for inner in reassembler.feed(raw):
-            self._frames.append(CapturedFrame(characteristic, inner, source=source))
+            self._frames.append(CapturedFrame(characteristic, inner, source=source, crc_verified=True))
             self._mirror_pending[characteristic].append(inner)
             self.source_counts[source] += 1
 
@@ -466,11 +474,12 @@ class CaptureReplay:
         *,
         source: str,
         crc_validated: bool,
+        crc_verified: bool = True,
     ) -> None:
         if not crc_validated:
             self.crc_rejected_frames += 1
             self._frames.append(
-                CapturedFrame(characteristic, inner, source=source, crc_validated=False)
+                CapturedFrame(characteristic, inner, source=source, crc_validated=False, crc_verified=False)
             )
             self.source_counts[source] += 1
             return
@@ -482,7 +491,7 @@ class CaptureReplay:
                 if candidate == inner or candidate == padded
             )
         except StopIteration:
-            self._frames.append(CapturedFrame(characteristic, inner, source=source))
+            self._frames.append(CapturedFrame(characteristic, inner, source=source, crc_verified=crc_verified))
             self.source_counts[source] += 1
         else:
             del pending[index]
@@ -535,7 +544,7 @@ class CaptureReplay:
                     self.bad_hex_lines += 1
                     continue
                 characteristic = short_characteristic_name(str(frame.get("uuid", "")))
-                self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True)
+                self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True, crc_verified=False)
                 continue
             if obj.get("event") == "frame" and "inner_hex" in obj:
                 inner = self._hex(obj.get("inner_hex"))
@@ -548,6 +557,7 @@ class CaptureReplay:
                     inner,
                     source="event_frame_crc" if obj.get("crc_ok") is True else "event_frame_crc_failed",
                     crc_validated=obj.get("crc_ok") is True,
+                    crc_verified=False,
                 )
 
     def ingest_file(self, path: str | Path) -> None:
@@ -616,6 +626,8 @@ def decode_frames(
         else:
             chain.mark(STAGE_CRC)
             chain.note_validated(frame.inner)
+            if frame.crc_verified:
+                chain.note_crc_verified()
         if rejection is not None or spec is None:
             chain.unsupported_frames += 1
             continue
@@ -1007,24 +1019,25 @@ def audit_revision_coverage(
     for revision in wanted:
         spec = REGISTRY[revision]
         chain = chains.get(revision)
-        observed = chain is not None and chain.frames_crc_valid > 0
+        verified = chain is not None and chain.frames_crc_verified > 0
         decoded = chain is not None and chain.frames_decoded > 0
         rows.append(
             {
                 "revision": revision,
                 "label": spec.label,
                 "family": spec.family,
-                "evidence": "observed_hardware" if observed else spec.evidence,
+                "evidence": "observed_hardware" if verified else spec.evidence,
                 "declared_evidence": spec.evidence,
                 "support": spec.support,
                 "scored": spec.is_scored,
                 "implemented": spec.is_implemented,
-                "observed_in_capture": observed,
-                "hardware_evidence": observed and decoded,
+                "observed_in_capture": verified,
+                "hardware_evidence": verified and decoded,
                 "synthetic_frames": chain.synthetic_frames if chain else 0,
                 "stage_reached": chain.stage_reached() if chain else "none",
                 "frames_received": chain.frames_received if chain else 0,
                 "frames_crc_valid": chain.frames_crc_valid if chain else 0,
+                "frames_crc_verified": chain.frames_crc_verified if chain else 0,
                 "frames_identified": chain.frames_identified if chain else 0,
                 "frames_decoded": chain.frames_decoded if chain else 0,
                 "frames_persisted": chain.frames_persisted if chain else 0,

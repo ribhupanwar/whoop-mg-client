@@ -282,6 +282,46 @@ class CaptureReplayTests(unittest.TestCase):
         replay.ingest_lines([json.dumps({"frame": {"uuid": DATA_UUID, "inner": "zzzz"}})])
         self.assertEqual(replay.bad_hex_lines, 1)
 
+    def test_jsonl_frame_not_crc_verified(self):
+        """JSONL frames are logged after CRC check, not independently verified.
+        
+        They have crc_validated=True (an assertion exists) but crc_verified=False
+        to distinguish from raw-wire independently verified frames.
+        """
+        inner = _v18()
+        replay = CaptureReplay()
+        replay.ingest_lines([json.dumps({"frame": {"uuid": DATA_UUID, "inner": inner.hex()}})])
+        frame = replay.frames[0]
+        self.assertTrue(frame.crc_validated)
+        self.assertFalse(frame.crc_verified)
+        self.assertEqual(frame.source, "jsonl_frame")
+
+    def test_chunk_frame_is_crc_verified(self):
+        """Frames from chunk reassembly have CRC independently verified.
+        
+        The reassembler validates CRC during feed().
+        """
+        inner = _v18()
+        wire = build_frame(inner, GEN5_PROFILE)
+        lines = [json.dumps({"t": 1.0, "uuid": DATA_UUID, "chunk": wire.hex()})]
+        replay = CaptureReplay()
+        replay.ingest_lines(lines)
+        frame = replay.frames[0]
+        self.assertTrue(frame.crc_validated)
+        self.assertTrue(frame.crc_verified)
+
+    def test_event_frame_crc_asserted_not_verified(self):
+        """Event-frame entries are logged after CRC check by device.
+        
+        Like jsonl_frame, these are assertions not raw-wire verification.
+        """
+        inner = _r17()
+        replay = CaptureReplay()
+        replay.ingest_lines([json.dumps({"event": "frame", "uuid": DATA_UUID, "crc_ok": True, "inner_hex": inner.hex()})])
+        frame = replay.frames[0]
+        self.assertTrue(frame.crc_validated)
+        self.assertFalse(frame.crc_verified)
+
 
 def _make_archive(path: Path, rows, live_rr=()):
     con = sqlite3.connect(path)
