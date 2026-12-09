@@ -116,36 +116,35 @@ struct HomeBandStatusGlyph: View {
     let battery: BandBatteryPresentation
     let connection: BandConnectionPresentation
     let charging: Bool
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 23
+    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 24
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Canvas { context, bounds in
-                let sx = bounds.width / 24
+                let sx = bounds.width / 22
                 let sy = bounds.height / 26
                 func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
                     CGPoint(x: x * sx, y: y * sy)
                 }
                 let outline = Path { p in
-                    p.move(to: pt(17, 2))
+                    p.move(to: pt(18, 2))
                     p.addLine(to: pt(8, 2))
-                    p.addQuadCurve(to: pt(3, 10), control: pt(4, 3))
-                    p.addQuadCurve(to: pt(4, 20), control: pt(2, 16))
-                    p.addQuadCurve(to: pt(9, 24), control: pt(6, 24))
+                    p.addCurve(to: pt(2, 16), control1: pt(4, 3), control2: pt(2, 9))
+                    p.addQuadCurve(to: pt(7, 24), control: pt(2, 24))
                     p.addLine(to: pt(15, 24))
-                    p.addQuadCurve(to: pt(21, 13), control: pt(21, 24))
-                    p.move(to: pt(17, 2))
-                    p.addQuadCurve(to: pt(13, 19), control: pt(12, 7))
-                    p.addLine(to: pt(14, 21))
+                    p.addQuadCurve(to: pt(19.5, 11), control: pt(19.5, 23))
+                    p.move(to: pt(18, 2))
+                    p.addCurve(to: pt(13, 19), control1: pt(14.5, 4), control2: pt(12, 12))
+                    p.addQuadCurve(to: pt(14, 22), control: pt(13, 21))
                 }
                 let ink: Color = battery.isCurrent || charging ? .appFG : .appMuted
                 context.stroke(outline, with: .color(ink),
-                               style: StrokeStyle(lineWidth: 1.4 * min(sx, sy),
+                               style: StrokeStyle(lineWidth: 1.55 * min(sx, sy),
                                                   lineCap: .round, lineJoin: .round))
                 if !charging {
                     let seam = Path { p in
-                        p.move(to: pt(6, 18))
-                        p.addLine(to: pt(11, 18))
+                        p.move(to: pt(3.5, 18))
+                        p.addLine(to: pt(10.5, 18))
                     }
                     context.stroke(seam, with: .color(ink),
                                    style: StrokeStyle(lineWidth: 1.4 * min(sx, sy), lineCap: .round))
@@ -153,17 +152,17 @@ struct HomeBandStatusGlyph: View {
             }
             if charging {
                 Image(systemName: "bolt.fill")
-                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .font(.system(size: height * 0.40, weight: .semibold))
                     .foregroundStyle(Color.appGood)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.trailing, size * 0.25)
+                    .padding(.trailing, height * 0.20)
             }
             Circle()
                 .fill(connection.tint)
-                .frame(width: size * 0.23, height: size * 0.23)
-                .padding(.top, size * 0.14)
+                .frame(width: height * 0.22, height: height * 0.22)
+                .padding(.top, height * 0.14)
         }
-        .frame(width: size, height: size * 26 / 24)
+        .frame(width: height * 22 / 26, height: height)
         .accessibilityHidden(true)
     }
 }

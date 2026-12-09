@@ -12,12 +12,13 @@ extension Color {
         )
     }
 
-    static func adaptive(dark: UInt32, light: UInt32) -> Color {
+    static func adaptive(dark: UInt32, light: UInt32, darkOpacity: CGFloat = 1) -> Color {
         Color(uiColor: UIColor { traits in
-            let rgb = traits.userInterfaceStyle == .light ? light : dark
+            let isLight = traits.userInterfaceStyle == .light
+            let rgb = isLight ? light : dark
             return UIColor(red: CGFloat((rgb >> 16) & 255) / 255,
                            green: CGFloat((rgb >> 8) & 255) / 255,
-                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+                           blue: CGFloat(rgb & 255) / 255, alpha: isLight ? 1 : darkOpacity)
         })
     }
 
@@ -58,6 +59,9 @@ extension Color {
     static let appNavBarBG = appSurface
     static let appCustomizeStart = Color(hex: 0xFF9E80)
     static let appCustomizeEnd = Color(hex: 0x8E24AA)
+    static let appCanvasCard = Color.adaptive(dark: 0xFFFFFF, light: 0xF2F6F7, darkOpacity: 0.10)
+    static let appCanvasControl = Color.adaptive(dark: 0xFFFFFF, light: 0xDDE8EA, darkOpacity: 0.10)
+    static let appHomeHeaderBottom = Color.adaptive(dark: 0x222B31, light: 0xE8EDF0)
 }
 
 enum AppLayout {
@@ -156,6 +160,16 @@ extension LinearGradient {
             .init(color: .appCanvasTop, location: 0),
             .init(color: .appCanvasMid, location: 0.36),
             .init(color: .appBG, location: 0.82)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    static var appDeepCanvas: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: .appCanvasTop, location: 0),
+            .init(color: .appHomeHeaderBottom, location: 0.16),
+            .init(color: Color.adaptive(dark: 0x171C20, light: 0xEDF4F4), location: 0.43),
+            .init(color: Color.adaptive(dark: 0x121619, light: 0xF3F7F8), location: 0.75),
+            .init(color: Color.adaptive(dark: 0x101314, light: 0xF3F7F8), location: 1)
         ], startPoint: .top, endPoint: .bottom)
     }
 }

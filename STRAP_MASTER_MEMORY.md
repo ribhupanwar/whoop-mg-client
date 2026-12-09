@@ -2,6 +2,11 @@
 
 Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a substitute for source code, CI or private replay evidence.
 
+## Home and Health Monitor screenshot follow-up — 2026-12-09 IST
+
+- [PR #527](https://github.com/ribhupanwar/whoop-mg-client/pull/527), parent `665c9f2`. The owner's screenshots identified the band outline, Home card and canvas tones, the connected banner, and exaggerated live HR movements. Home cards now take their tone from the page gradient. Health Monitor draws a compact grid over the canvas and keeps the device settings link as an inline action when disconnected. Live HR uses a fixed visual scale and retains sample timing, gaps and freshness.
+- The parent's [native IPA and tests](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48123087076) and [iPhone 17 Pro capture](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48123087199/job/147678699987) succeeded. The parent's Air capture was cancelled. The follow-up adds regression checks for low-amplitude plotting and a connected battery fixture. Verify the follow-up SHA's Apple jobs separately. Physical-band appearance remains to be verified on device.
+
 ## Health landing follow-up — 2026-12-08 IST
 
 - The owner requested the Healthspan orb immediately on Health, and closer organic animation. See [Health landing notes](docs/research/ui_parity_v3/HEALTH_LANDING_ORB_20261208.md). The two obsolete Home ring source assertions are updated to the measured design, with native verification pending. Licensed font redistribution remains unresolved. No health algorithms changed.

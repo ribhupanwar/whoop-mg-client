@@ -9,8 +9,10 @@ import UIKit
 struct Screen<Content: View>: View {
     @EnvironmentObject private var store: AppStore
     private let content: Content
+    private let canvas: LinearGradient
 
-    init(@ViewBuilder content: () -> Content) {
+    init(canvas: LinearGradient = .appCanvas, @ViewBuilder content: () -> Content) {
+        self.canvas = canvas
         self.content = content()
     }
 
@@ -29,8 +31,7 @@ struct Screen<Content: View>: View {
         .scrollIndicators(.hidden)
         .font(StrapTypography.body(15))
         .background(
-            LinearGradient.appCanvas
-                .ignoresSafeArea()
+            canvas.ignoresSafeArea()
         )
     }
 }
@@ -57,10 +58,15 @@ struct DemoBanner: View {
 /// Surface card with hairline border, matching the mockup's rm-card/rm-panel.
 struct Panel<Content: View>: View {
     private let content: Content
-    private let gradient: LinearGradient
+    private let fill: AnyShapeStyle
 
     init(gradient: LinearGradient = .appCard, @ViewBuilder content: () -> Content) {
-        self.gradient = gradient
+        self.fill = AnyShapeStyle(gradient)
+        self.content = content()
+    }
+
+    init(fill: Color, @ViewBuilder content: () -> Content) {
+        self.fill = AnyShapeStyle(fill)
         self.content = content()
     }
 
@@ -70,7 +76,7 @@ struct Panel<Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(AppLayout.cardInset)
-        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(gradient))
+        .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(fill))
         .padding(.bottom, AppLayout.cardSpacing)
     }
 }
@@ -854,7 +860,7 @@ struct MetricRow: View {
         }
         .padding(.horizontal, 14)
         .frame(minHeight: AppLayout.dashboardRowHeight)
-        .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
+        .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius))
         .padding(.bottom, AppLayout.dashboardRowSpacing)
         .accessibilityElement(children: .combine)
     }

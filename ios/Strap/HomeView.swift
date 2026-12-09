@@ -90,7 +90,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        Screen {
+        Screen(canvas: .appDeepCanvas) {
             VStack(alignment: .leading, spacing: 0) {
                 if dayOffset != 0 {
                     Text("Recorded scores and activities · Health, Stress and Day in Review show latest available data")
@@ -186,7 +186,7 @@ struct HomeView: View {
                 // When expanded, let the unified screen canvas show through continuously without an abrupt bar.
                 if compactScores {
                     LinearGradient(
-                        colors: [Color.appCanvasTop, Color.adaptive(dark: 0x22292E, light: 0xE8EDF0)],
+                        colors: [.appCanvasTop, .appHomeHeaderBottom],
                         startPoint: .top, endPoint: .bottom
                     )
                     .ignoresSafeArea(edges: .top)
@@ -438,19 +438,32 @@ struct HomeView: View {
 
                 Spacer(minLength: 0)
 
-                BandBatteryReading(band: store.band) { reading in
+                BandBatteryReading(band: store.band) { observedReading in
                     let charging = !demo && store.band.chargingPresentation == true
+                    #if DEBUG
+                    let sample = demo && StrapMotion.capturingFixture &&
+                        ProcessInfo.processInfo.arguments.contains("--preview-home-connected-battery")
+                    let fixtureTime = StrapPreviewClock.now(isPreview: demo)
+                    let reading = sample ? BandBatteryPresentation(
+                        percent: 65, currentLinkObservedAt: fixtureTime, cachedObservedAt: nil,
+                        connected: true, now: fixtureTime
+                    ) : observedReading
+                    let connection: BandConnectionPresentation = sample ? .ready : store.band.connectionPresentation
+                    #else
+                    let reading = observedReading
                     let connection = store.band.connectionPresentation
+                    #endif
                     Button {
                         showDeviceSettings = true
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(reading.compactText)
                                 .font(StrapTypography.metric(12, weight: .bold))
                                 .lineLimit(1)
                             HomeBandStatusGlyph(battery: reading, connection: connection, charging: charging)
                         }
                         .foregroundStyle(Color.appMuted)
+                        .padding(.trailing, 5)
                         .frame(minWidth: AppLayout.actionMinHeight, minHeight: AppLayout.actionMinHeight)
                         .contentShape(Rectangle())
                     }
@@ -679,7 +692,7 @@ struct HomeView: View {
     // MARK: Insight
 
     private var insightCard: some View {
-        Panel {
+        Panel(fill: .appCanvasCard) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(demo ? "Elevated HRV" : insightTitle)
@@ -873,7 +886,7 @@ struct HomeView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 85, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.dashboardCard))
+        .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
     }
 
@@ -987,7 +1000,7 @@ struct HomeView: View {
     }
 
     private var activitiesCard: some View {
-        Panel {
+        Panel(fill: .appCanvasCard) {
             CardHead(title: dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES", trailing: "⤢")
 
             if (demo && dayOffset == 0) || (!demo && latestSleepBelongsToSelectedDay) {
@@ -1085,7 +1098,7 @@ struct HomeView: View {
             .foregroundStyle(Color.appFG)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 12))
+            .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
@@ -1290,19 +1303,7 @@ struct HomeView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 7)
         .frame(minHeight: 52)
-        .background {
-            RoundedRectangle(cornerRadius: 11)
-                .fill(
-                    LinearGradient(
-                        colors: [Color.adaptive(dark: 0x383D42, light: 0xFFFFFF), Color.adaptive(dark: 0x303539, light: 0xE8EDF0)],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 11)
-                        .strokeBorder(Color.adaptive(dark: 0x484F54, light: 0xAAB8C2).opacity(0.35), lineWidth: 0.5)
-                }
-        }
+        .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 11))
     }
 
     private func cleanActivityName(_ name: String) -> String {
@@ -1333,7 +1334,7 @@ struct HomeView: View {
         let bedtime = CoachFormat.localClock(plan.bedtimeMinutes)
         let wakeTime = hasAlarm ? CoachFormat.localClock(plan.wakeMinutes) : "—"
 
-        return Panel(gradient: .dashboardCard) {
+        return Panel(fill: .appCanvasCard) {
             HStack {
                 Text("TONIGHT'S SLEEP")
                     .font(StrapTypography.body(12, weight: .bold))
@@ -1397,8 +1398,7 @@ struct HomeView: View {
                 }
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity, minHeight: 36)
-                .background(Color.adaptive(dark: 0x3B4144, light: 0xDDE8EA),
-                            in: RoundedRectangle(cornerRadius: 9))
+                .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 9))
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
@@ -1476,7 +1476,7 @@ struct HomeView: View {
     // MARK: Journal
 
     private var journalCard: some View {
-        Panel {
+        Panel(fill: .appCanvasCard) {
             HStack {
                 Text("MY JOURNAL")
                     .font(StrapTypography.body(11, weight: .medium))
@@ -1515,7 +1515,7 @@ struct HomeView: View {
                 Label("BEHAVIOR INSIGHTS", systemImage: "lightbulb")
                     .font(StrapTypography.body(11, weight: .bold)).foregroundStyle(Color.appFG)
                     .frame(maxWidth: .infinity, minHeight: 40)
-                    .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 9))
+                    .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 9))
             }.buttonStyle(.plain)
             Text(journalStateText)
                 .font(StrapTypography.body(11))
@@ -1616,7 +1616,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("My Plan").font(StrapTypography.body(24, weight: .bold))
             Button(action: openPlan) {
-                Panel {
+                Panel(fill: .appCanvasCard) {
                     HStack(spacing: 18) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Build Your Best Self").font(StrapTypography.body(18, weight: .bold))
@@ -1634,13 +1634,13 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Discover More").font(StrapTypography.body(23, weight: .bold))
             NavigationLink(value: Route.health) {
-                Panel { discoveryRow("Understand your health", detail: "Explore recorded measurements and their quality.", icon: "heart.text.square") }
+                Panel(fill: .appCanvasCard) { discoveryRow("Understand your health", detail: "Explore recorded measurements and their quality.", icon: "heart.text.square") }
             }.buttonStyle(.plain)
             NavigationLink(value: Route.settings) {
-                Panel { discoveryRow("Your band & data", detail: "Manage history sync, your profile and recorded sources.", icon: StrapIcon.Device.bandSensor) }
+                Panel(fill: .appCanvasCard) { discoveryRow("Your band & data", detail: "Manage history sync, your profile and recorded sources.", icon: StrapIcon.Device.bandSensor) }
             }.buttonStyle(.plain)
             NavigationLink(value: Route.sleepAnalysis) {
-                Panel { discoveryRow("Explore your sleep data", detail: "Review a night and export its recorded sensor channels.", icon: "moon.stars") }
+                Panel(fill: .appCanvasCard) { discoveryRow("Explore your sleep data", detail: "Review a night and export its recorded sensor channels.", icon: "moon.stars") }
             }.buttonStyle(.plain)
 
             HStack {

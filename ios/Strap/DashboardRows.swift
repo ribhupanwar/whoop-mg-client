@@ -22,7 +22,7 @@ struct DashboardRows: View {
                 block(for: row)
             }
             if store.visibleDashboardRows.isEmpty {
-                Panel {
+                Panel(fill: .appCanvasCard) {
                     SectionTitle("No rows shown")
                     Hint("Every dashboard row is hidden. Open Customize to bring rows back.")
                 }
@@ -274,7 +274,7 @@ struct DashboardRows: View {
                 }
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 13).fill(LinearGradient.dashboardCard))
+            .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
         }
         .buttonStyle(.plain)

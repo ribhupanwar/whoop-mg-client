@@ -43,11 +43,12 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testHomeScoreRoutesAndSleepTimelineSelection() throws {
-        let app = launch()
+        let app = launch(arguments: ["--preview-home-connected-battery"])
         let anchors = homeAnchors(in: app)
         let date = app.staticTexts["home.today"]
         XCTAssertTrue(date.waitForExistence(timeout: 5))
         XCTAssertEqual(date.frame.midX, app.frame.midX, accuracy: 2)
+        XCTAssertTrue(try XCTUnwrap(anchors["device"]).label.contains("Battery 65 percent"))
         try capture("home-scores", in: app, anchors: anchors.merging([
             "date": date, "coach": app.buttons["nav.aiCoach"], "last-tab": app.buttons["tab.more"]
         ]) { _, new in new })
@@ -347,6 +348,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(bpm.waitForExistence(timeout: 15))
         XCTAssertEqual(bpm.label, "150")
         XCTAssertEqual(indicator.value as? String, "live")
+        XCTAssertFalse(element("health.connection.status", in: app).exists)
         var anchors = ["bpm": bpm, "indicator": indicator]
         let headings = [("respiration", "RESPIRATORY RATE"), ("oxygen", "BLOOD OXYGEN (SpO₂)")]
         for (metric, _) in headings {
