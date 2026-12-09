@@ -5,12 +5,9 @@ import Foundation
 
 extension MetricRevisionLedger {
     /// `nil` when the ledger is internally consistent. A restored ledger must
-    /// pass this before any result restored beside it is trusted:
-    /// counters are non-negative, every journal revision is positive and
-    /// strictly increasing per component, and every component counter equals
-    /// the newest journal revision of that component (compaction preserves
-    /// this by keeping one floor entry per component).
+    /// pass this before any result restored beside it is trusted.
     func integrityProblem() -> String? {
+        if epoch.isEmpty { return "missing ledger epoch" }
         for component in MetricRevisionComponent.allCases where vector[component] < 0 {
             return "negative revision counter for \(component.rawValue)"
         }
@@ -27,15 +24,26 @@ extension MetricRevisionLedger {
         for component in MetricRevisionComponent.allCases where vector[component] != (latest[component] ?? 0) {
             return "revision counter of \(component.rawValue) does not match its journal"
         }
+        if leafSequence < 0 { return "negative leaf sequence" }
+        var seenNodes = Set<MetricNodeID>()
+        var seenRevisions = Set<Int>()
+        for record in leafRecords {
+            if !seenNodes.insert(record.node).inserted {
+                return "duplicate leaf record for \(record.node)"
+            }
+            if record.revision <= 0 || record.revision > leafSequence {
+                return "leaf revision outside the ledger sequence"
+            }
+            if !seenRevisions.insert(record.revision).inserted {
+                return "duplicate leaf revision"
+            }
+        }
         return nil
     }
 }
 
 extension MetricPublishedResult {
-    /// `nil` when the record is structurally valid and self-consistent:
-    /// matching node, finite value, validity that matches the outcome, an
-    /// output digest that reproduces from the stored outcome and payload
-    /// digest, and well-formed revision/upstream entries.
+    /// `nil` when the record is structurally valid and self-consistent.
     func integrityProblem() -> String? {
         let stored = provenance
         if stored.node != node { return "provenance node does not match result node" }
@@ -52,6 +60,12 @@ extension MetricPublishedResult {
             return "duplicate revision entry"
         }
         if stored.effectiveRevisions.contains(where: { $0.revision < 0 }) { return "negative revision entry" }
+        if stored.leaf.node != node { return "leaf stamp node does not match result node" }
+        if stored.leaf.epoch.isEmpty { return "missing leaf epoch" }
+        if stored.leaf.revision < 0 { return "negative leaf revision" }
+        if (stored.leaf.revision == 0) != (stored.leaf.digest == nil) {
+            return "leaf digest does not match leaf revision"
+        }
         return nil
     }
 }
