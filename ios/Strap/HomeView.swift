@@ -129,8 +129,8 @@ struct HomeView: View {
                 }
                 monitorDuo
                 myDayOutlook
-                if dayOffset == 0 { tonightCard }
                 activitiesCard
+                if dayOffset == 0 { tonightCard }
                 journalCard
                 planCard
                 dashboardSection
@@ -560,7 +560,6 @@ struct HomeView: View {
                 .tracking(3.2)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity)
-                .padding(.top, (isRefreshingVisible && !compactScores) ? 0 : 4)
                 .padding(.bottom, HomeRefreshConstants.titleToRingsGap)
                 .accessibilityLabel("STRAP")
             let diameter = StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)
@@ -900,34 +899,38 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(dayOffset == 0 ? "My Day" : "Latest Day in Review")
-                    .font(StrapTypography.body(22, weight: .bold))
+                    .font(StrapTypography.body(21 * homeFontScale, weight: .semibold))
                     .foregroundStyle(Color.appFG)
                 Spacer()
                 Button { showLogger = true } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(Color.appBG)
-                        .frame(width: 32, height: 32)
-                        .background(Color.appFG, in: RoundedRectangle(cornerRadius: 10))
+                        .frame(width: 36 * homeFontScale, height: 36 * homeFontScale)
+                        .background(Color.appFG, in: RoundedRectangle(cornerRadius: 11))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Add activity")
             }
+            .padding(.horizontal, 3)
             Button(action: openInsights) {
                 HStack(spacing: 10) {
                     Image(systemName: "sun.max")
-                        .font(.system(size: 16))
+                        .font(.system(size: 19 * homeFontScale))
                         .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
-                    Text(dayInReviewTitle)
-                        .font(StrapTypography.body(13.5, weight: .medium))
+                    Text(dailyOutlookTitle)
+                        .font(StrapTypography.body(15 * homeFontScale, weight: .medium))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, 18)
+                .frame(minHeight: 48 * homeFontScale)
                 .background(
                     LinearGradient(colors: [Color.adaptive(dark: 0x807765, light: 0xF2E5D8), Color.adaptive(dark: 0x324855, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -935,16 +938,17 @@ struct HomeView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("home.dailyOutlook")
         }
         .padding(.bottom, 14)
     }
 
-    private var dayInReviewTitle: String {
+    private var dailyOutlookTitle: String {
         if dayOffset != 0 { return "View latest day in review" }
         guard let first = profileName.split(whereSeparator: \.isWhitespace).first else {
-            return "Day in Review"
+            return "Daily Outlook"
         }
-        return "\(first)’s Day in Review"
+        return "\(first)'s Daily Outlook"
     }
 
     private var homeSleepPresentation: HomeSleepPresentation {
@@ -1006,6 +1010,7 @@ struct HomeView: View {
     private var activitiesCard: some View {
         Panel(fill: .appCanvasCard) {
             CardHead(title: dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES", trailing: "⤢")
+                .accessibilityIdentifier("home.activitiesHeading")
 
             if (demo && dayOffset == 0) || (!demo && latestSleepBelongsToSelectedDay) {
             NavigationLink(value: Route.sleepAnalysis) {
@@ -1020,6 +1025,7 @@ struct HomeView: View {
                              tint: Color.appSleep)
             }
             .buttonStyle(.plain)
+            .padding(.horizontal, -4)
             .contextMenu {
                 if !demo, latestSleepPeriod != nil {
                     Button("Edit sleep time") { openHomeSleepEditor() }
@@ -1084,25 +1090,15 @@ struct HomeView: View {
                     }
                 }
             }
+            .padding(.horizontal, -4)
             .padding(.bottom, 16)
-            HStack(spacing: 10) {
-                Button { showLogger = true } label: {
-                    Label("ADD ACTIVITY", systemImage: "plus")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                Button { showLiveSession = true } label: {
-                    Label("START ACTIVITY", systemImage: "stopwatch")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .accessibilityIdentifier("home.startActivity")
+            HStack(spacing: 12 * homeFontScale) {
+                activityButton("ADD ACTIVITY", symbol: "plus") { showLogger = true }
+                    .accessibilityIdentifier("home.addActivity")
+                activityButton("START ACTIVITY", symbol: "stopwatch") { showLiveSession = true }
+                    .accessibilityIdentifier("home.startActivity")
             }
-            .font(StrapTypography.body(10, weight: .bold))
-            .tracking(0.7)
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.appFG)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, -4)
         }
     }
 
@@ -1317,15 +1313,23 @@ struct HomeView: View {
             .uppercased()
     }
 
-    private func activityButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func activityButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(StrapTypography.body(11, weight: .medium))
-                .tracking(0.5)
-                .foregroundStyle(Color.appFG)
-                .frame(maxWidth: .infinity, minHeight: 42)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.appRaised))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+            Label {
+                Text(title)
+                    .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
+                    .tracking(0.8)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } icon: {
+                Image(systemName: symbol)
+                    .font(.system(size: 15 * homeFontScale, weight: .medium))
+            }
+            .foregroundStyle(Color.appFG)
+            .frame(maxWidth: .infinity, minHeight: 40 * homeFontScale)
+            .background(Color.appCanvasControl, in: RoundedRectangle(cornerRadius: 9))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -1344,6 +1348,7 @@ struct HomeView: View {
                     .font(StrapTypography.body(12 * homeFontScale, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(Color.appFG)
+                    .accessibilityIdentifier("home.tonightHeading")
                 Spacer()
                 NavigationLink(value: Route.sleepCoach) {
                     Image(systemName: "chevron.right")

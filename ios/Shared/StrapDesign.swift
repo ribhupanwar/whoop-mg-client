@@ -60,10 +60,11 @@ enum StrapDesign {
         // their existing tokens. Scale down to fit smaller screens, not up
         // beyond the measured reference on large screens.
         static let referenceContentWidth: CGFloat = 408
-        static let referenceHomeDiameter: CGFloat = 88
+        // The updated morning Home photo measures about 108px across at 589px wide.
+        static let referenceHomeDiameter: CGFloat = 81
         static let referenceHomeStroke: CGFloat = 6
         static let referenceHomeColumnSpacing: CGFloat = 2
-        static let referenceHomeValueSize: CGFloat = 28
+        static let referenceHomeValueSize: CGFloat = 26
         static let referenceDetailDiameter: CGFloat = 260
         static let referenceDetailStroke: CGFloat = 16
         static let referenceDetailValueSize: CGFloat = 68

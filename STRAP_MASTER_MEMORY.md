@@ -16,6 +16,7 @@ Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a
 - The [17 Pro run](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48207739814/job/147976423648) passed on `7aecff0`, including the Saved Activities route. The Air result is a profile-specific failure observed in that run.
 - The [iPhone and Watch-companion packages](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48207739859) for `7aecff0` were verified against the exact build revision and all 11 licensed font files. They predate the extra presentation fixes in this review.
 - Matched dashboard gray patches in both `7aecff0` captures averaged 0.52 units of 8-bit RGB difference per channel. At 589 px wide, the reference HRV label measured 224 × 11 px against 208 × 10 px on both simulators. Dashboard titles now use a 13 pt Proxima Nova base and row height and gap scale from the reference width. The native Dashboard test checks both dimensions.
+- The updated morning Home photos show Daily Outlook, Today’s Activities, then Tonight’s Sleep. Home now follows that order, uses separate activity action buttons, and scales its ring diameter and center digits to the smaller rings in the updated photo. The existing Home capture test checks the banner wording and section order.
 
 ## Health landing follow-up — 2026-12-08 IST
 

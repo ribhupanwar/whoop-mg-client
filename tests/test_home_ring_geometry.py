@@ -29,7 +29,7 @@ class HomeRingGeometryGuardTests(unittest.TestCase):
         self.assertIn("StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)", source)
         self.assertEqual(source.count("ringSize: diameter"), 3)
         tokens = (HOME.parent.parent / "Shared" / "StrapDesign.swift").read_text(encoding="utf-8")
-        for name, value in [("referenceHomeDiameter", 88), ("referenceHomeStroke", 6), ("referenceHomeValueSize", 28)]:
+        for name, value in [("referenceHomeDiameter", 81), ("referenceHomeStroke", 6), ("referenceHomeValueSize", 26)]:
             self.assertIn(f"static let {name}: CGFloat = {value}", tokens)
 
     def test_ring_row_uses_shared_spacing(self):
