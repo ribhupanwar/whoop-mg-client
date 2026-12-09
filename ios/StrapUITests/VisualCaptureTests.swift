@@ -706,9 +706,26 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
-        for _ in 0..<8 where !element.isHittable || (fullyVisible && !app.frame.contains(element.frame)) {
+        let topSafeEdge = app.frame.minY + 110
+        for _ in 0..<14 {
+            let visible = element.exists
+                && element.isHittable
+                && (!fullyVisible || app.frame.contains(element.frame))
+            if visible { break }
             let scroll = app.scrollViews.firstMatch
-            if scroll.exists { scroll.swipeUp() } else { app.swipeUp() }
+            let container = scroll.exists ? scroll : app
+            // Scroll directionally using bounded drags instead of full-screen flicks so
+            // compact rows (e.g. sleep.restorative) cannot be skipped past the top edge
+            // or left partially occluded under top/bottom overlays.
+            if element.exists, !element.frame.isEmpty, element.frame.minY < topSafeEdge {
+                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                start.press(forDuration: 0.02, thenDragTo: end)
+            } else {
+                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+                start.press(forDuration: 0.02, thenDragTo: end)
+            }
         }
         XCTAssertTrue(element.isHittable, "\(element) must be reachable in the scroll view")
         if fullyVisible {
