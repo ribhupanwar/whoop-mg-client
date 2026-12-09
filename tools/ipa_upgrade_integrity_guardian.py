@@ -31,6 +31,14 @@ SNAPSHOT_PURPOSE = "strap-upgrade-integrity"
 
 # Manifest keys used to establish device identity across snapshots.
 DEVICE_ID_KEYS = ("device_id", "deviceId", "device_id_v1")
+# Optional exports written by the app (ios/Strap/Analysis/DeviceIdentityEvidence.swift).
+# The block carries only a salted SHA-256 of the paired-band identifier.
+EXPORTED_IDENTITY_KEY = "deviceIdentity"
+EXPORTED_IDENTITY_VERSION = 1
+EXPORTED_IDENTITY_ALGORITHM = "sha256"
+# Stable, public domain separator used by the app. Hashes are compared across
+# app versions, so this constant must not change.
+BAND_IDENTITY_HASH_PREFIX = "strap.band.identity.v1:"
 DAYS_KEY = "strap.days.v1"
 SUMMARY_KEY = "strap.capture.summary.v1"
 ANALYSIS_KEY = "strap.sleep.analysis.v1"
@@ -184,6 +192,37 @@ class MetricDiff:
 
 
 @dataclass
+class ExportedDeviceIdentity:
+    """Optional native export block: hashed band identity plus its provenance.
+
+    Never contains the raw paired-band identifier. All fields are optional so
+    archives written before the block existed keep verifying unchanged.
+    """
+
+    band_id_hash: Optional[str] = None
+    hash_prefix: str = BAND_IDENTITY_HASH_PREFIX
+    source: Optional[str] = None
+    app_version: Optional[str] = None
+    app_build: Optional[str] = None
+    checkpoint_device_hash: Optional[str] = None
+    checkpoint_firmware_revision: Optional[str] = None
+    # Internal only: set when an exported hash value is malformed. Never part
+    # of the output schema.
+    identity_error: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "band_id_hash": self.band_id_hash,
+            "hash_prefix": self.hash_prefix,
+            "source": self.source,
+            "app_version": self.app_version,
+            "app_build": self.app_build,
+            "checkpoint_device_identifier_hash": self.checkpoint_device_hash,
+            "checkpoint_firmware_revision": self.checkpoint_firmware_revision,
+        }
+
+
+@dataclass
 class Snapshot:
     path: Path
     manifest: dict[str, Any]
@@ -194,6 +233,7 @@ class Snapshot:
     auxiliary: dict[str, dict[str, str]] = field(default_factory=dict)
     issues: list[str] = field(default_factory=list)
     checkpoint_device_id: Optional[str] = None
+    exported_identity: Optional[ExportedDeviceIdentity] = None
 
     @property
     def device_id(self) -> Optional[str]:
@@ -312,6 +352,107 @@ def _valid_unix(value):
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _band_identity_hash(identifier: str, prefix: str) -> str:
+    """Hash a raw band identifier exactly as the native exporter does.
+
+    The app normalizes the value (trim + lowercase) and prepends a stable,
+    public domain separator before SHA-256. The raw identifier never enters the
+    manifest, so this function is the only way to bridge raw and hashed forms.
+    """
+    return _sha256((prefix + identifier.strip().lower()).encode("utf-8"))
+
+
+def _strict_band_hash(value: Any) -> bool:
+    """True for exactly a lowercase 64-character hex SHA-256 digest.
+
+    No other prefix, case, length, whitespace or trailing character is
+    accepted: the digest must stand alone, with the domain separator carried by
+    `hashPrefix`.
+    """
+    return (isinstance(value, str) and len(value) == 64
+            and value == value.lower()
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def _hex64(value: Any, field_name: str) -> str:
+    if not _strict_band_hash(value):
+        raise InvalidEvidence(f"invalid {field_name} in exported device identity")
+    return value
+
+
+def _optional_str(value: Any, field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidEvidence(f"invalid {field_name} in exported device identity")
+    return value
+
+
+def parse_exported_identity(manifest: dict[str, Any]) -> Optional[ExportedDeviceIdentity]:
+    """Parse the optional native identity block.
+
+    Absent block -> None (legacy archive, unchanged behaviour).
+    Present but structurally malformed -> InvalidEvidence (FAIL); an unreadable
+    identity must never be treated as missing evidence that could drift into
+    PASS. A malformed *hash value* is recorded in `identity_error` instead: it
+    FAILs when a valid checkpoint identity contradicts it and stays
+    INCONCLUSIVE when it is the only identity evidence (see `load_snapshot`).
+    """
+    raw = manifest.get(EXPORTED_IDENTITY_KEY)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise InvalidEvidence("invalid exported device identity")
+    if type(raw.get("version")) is not int or raw["version"] != EXPORTED_IDENTITY_VERSION:
+        raise InvalidEvidence("unsupported exported device identity version")
+    if raw.get("algorithm") != EXPORTED_IDENTITY_ALGORITHM:
+        raise InvalidEvidence("unsupported exported device identity algorithm")
+    prefix = raw.get("hashPrefix")
+    if not isinstance(prefix, str) or not prefix:
+        raise InvalidEvidence("missing exported device identity hash prefix")
+    error: Optional[str] = None
+    if prefix != BAND_IDENTITY_HASH_PREFIX:
+        # Only the app's stable domain separator is supported. Any other prefix
+        # (or a different case of it) makes the exported digests unverifiable.
+        error = "unsupported exported device identity hash prefix"
+    band_hash = raw.get("bandIdHash")
+    if band_hash is not None and not _strict_band_hash(band_hash):
+        error = error or "malformed exported bandIdHash"
+        band_hash = None
+    checkpoint_hash = raw.get("checkpointDeviceIdentifierHash")
+    if checkpoint_hash is not None:
+        checkpoint_hash = (None if error is not None
+                           else _hex64(checkpoint_hash, "checkpointDeviceIdentifierHash"))
+    return ExportedDeviceIdentity(
+        band_id_hash=band_hash,
+        hash_prefix=BAND_IDENTITY_HASH_PREFIX,
+        source=_optional_str(raw.get("bandIdSource"), "bandIdSource"),
+        app_version=_optional_str(raw.get("appVersion"), "appVersion"),
+        app_build=_optional_str(raw.get("appBuild"), "appBuild"),
+        checkpoint_device_hash=checkpoint_hash,
+        checkpoint_firmware_revision=_optional_str(raw.get("checkpointFirmwareRevision"),
+                                                   "checkpointFirmwareRevision"),
+        identity_error=error,
+    )
+
+
+def _identity_token(snapshot: Snapshot) -> tuple[Optional[str], Optional[str]]:
+    """Return (hashed identity token, evidence source) for one snapshot.
+
+    Prefers the exported hashed identity, falls back to the checkpoint
+    `device_identifier` for archives written before the export block existed.
+    """
+    exported = snapshot.exported_identity
+    prefix = exported.hash_prefix if exported is not None else BAND_IDENTITY_HASH_PREFIX
+    if exported is not None and exported.band_id_hash:
+        return exported.band_id_hash, exported.source or "exported"
+    if snapshot.checkpoint_device_id:
+        return (_band_identity_hash(snapshot.checkpoint_device_id, prefix),
+                exported.source if exported is not None and exported.source
+                else "checkpoint device_identifier")
+    return None, None
 
 
 # --------------------------------------------------------------------------- #
@@ -563,6 +704,26 @@ def load_snapshot(snapshot_dir: Path) -> Snapshot:
     for key, times in corrections.items():
         if not isinstance(key, str) or not key.isdecimal() or not _valid_unix(int(key)) or not isinstance(times, list) or len(times) != 2 or not all(_valid_unix(v) for v in times) or not 0 < times[1] - times[0] <= 86400:
             raise InvalidEvidence("malformed manual correction")
+    exported = parse_exported_identity(manifest)
+    if exported is not None:
+        # The checkpoint row is independent evidence: the raw identifier stays
+        # in history.sqlite even when `checkpointDeviceIdentifierHash` is absent.
+        # Always compare it, so an edited exported hash cannot pass unnoticed.
+        expected = _band_identity_hash(device, BAND_IDENTITY_HASH_PREFIX) if device else None
+        if exported.identity_error is not None:
+            # Malformed exported hash: contradictory next to real evidence,
+            # otherwise it stays missing evidence (INCONCLUSIVE).
+            if expected is not None:
+                raise InvalidEvidence(
+                    f"{exported.identity_error} conflicts with checkpoint device identity")
+        else:
+            if exported.band_id_hash and expected and exported.band_id_hash != expected:
+                raise InvalidEvidence("exported/checkpoint device identity conflict")
+            if exported.checkpoint_device_hash and expected and exported.checkpoint_device_hash != expected:
+                raise InvalidEvidence("checkpoint device identity hash conflict")
+            if (exported.checkpoint_device_hash and exported.band_id_hash
+                    and exported.checkpoint_device_hash != exported.band_id_hash):
+                raise InvalidEvidence("exported/checkpoint device identity conflict")
     identities = {manifest[k] for k in DEVICE_ID_KEYS if isinstance(manifest.get(k), str) and manifest[k].strip()}
     if device:
         identities.add(device)
@@ -577,10 +738,10 @@ def load_snapshot(snapshot_dir: Path) -> Snapshot:
         issues.append("no day metrics")
     if any(s.is_edited and [s.start_unix, s.end_unix] not in corrections.values() for s in sessions):
         issues.append("edited sleep without matching correction evidence")
-    if not device:
+    if not device and not (exported is not None and exported.band_id_hash):
         issues.append("database device identity unavailable")
     return Snapshot(snapshot_dir, manifest, records, sessions, metrics,
-                    corrections, auxiliary, issues, device)
+                    corrections, auxiliary, issues, device, exported)
 
 
 # --------------------------------------------------------------------------- #
@@ -686,16 +847,23 @@ def compare_metrics(a: Snapshot, b: Snapshot) -> list[MetricDiff]:
 def _device_identity(a: Snapshot, b: Snapshot) -> Optional[tuple[str, str]]:
     """Return (status, reason) if device identity is missing or mismatched.
 
+    Prefers the exported hashed identity and falls back to the checkpoint
+    `device_identifier` for legacy archives. Raw identifiers are only ever
+    compared through the same salted hash, so a mixed pair (one exported, one
+    legacy) still compares correctly.
+
     Missing identity -> INCONCLUSIVE (cannot confirm same source).
-    Mismatched identity -> FAIL (unrelated snapshots).
+    Mismatched identity -> FAIL (unrelated snapshots or conflicting evidence).
     Returns None when identity is present and consistent.
     """
-    a_dev = a.device_id
-    b_dev = b.device_id
-    if not a_dev or not b_dev:
-        return ("INCONCLUSIVE", f"missing device identity (a={a_dev!r}, b={b_dev!r})")
-    if a_dev != b_dev:
-        return ("FAIL", f"device mismatch: {a_dev} vs {b_dev}")
+    a_token, a_source = _identity_token(a)
+    b_token, b_source = _identity_token(b)
+    if not a_token or not b_token:
+        return ("INCONCLUSIVE",
+                f"missing device identity (a={a_source or 'none'}, b={b_source or 'none'})")
+    if a_token != b_token:
+        return ("FAIL",
+                f"device identity mismatch: {a_source or 'unknown'} vs {b_source or 'unknown'}")
     return None
 
 
@@ -740,8 +908,17 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path, *, authorized
     report.checks.append(CheckResult("snapshot_completeness", "INCONCLUSIVE" if issues else "PASS",
                                     {"missing_evidence": issues}))
 
+    a_token, a_source = _identity_token(a)
+    b_token, b_source = _identity_token(b)
     report.checks.append(
-        CheckResult("snapshot_compatibility", "PASS", {"device_a": a.device_id, "device_b": b.device_id})
+        CheckResult("snapshot_compatibility", "PASS", {
+            "device_identity_a": (a.exported_identity.to_dict() if a.exported_identity else None),
+            "device_identity_b": (b.exported_identity.to_dict() if b.exported_identity else None),
+            "identity_source_a": a_source,
+            "identity_source_b": b_source,
+            "identity_hash_a": a_token,
+            "identity_hash_b": b_token,
+        })
     )
 
     # 2. Historical record comparison (record identity + canonical content hash).

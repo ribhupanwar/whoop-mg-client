@@ -40,6 +40,10 @@ enum PersistenceDiagnostics {
         let persistedRecords: [RecordInventory]
         let missing: [String]
         let note: String
+        /// Optional privacy-preserving paired-band identity evidence. Older
+        /// archives have no such block and still decode (nil), so strict
+        /// restore validation and the Python verifier stay compatible.
+        let deviceIdentity: DeviceIdentityEvidence.Record?
     }
     struct Failure: LocalizedError {
         let message: String
@@ -105,7 +109,8 @@ enum PersistenceDiagnostics {
 
     static func write(support: URL, documents: URL, preferences: [String: Any],
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
-                      fullBackup: Bool = false) throws -> URL {
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard) throws -> URL {
         let fm = FileManager.default
         let folder = destinationDirectory.appendingPathComponent("STRAP-\(fullBackup ? "backup" : "diagnostics")-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -122,8 +127,11 @@ enum PersistenceDiagnostics {
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
+        var checkpoint: DeviceIdentityEvidence.CheckpointIdentity?
         if fm.fileExists(atPath: databaseURL.path) {
             database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"))
+            // Read checkpoint identity from the standalone copy, never the live file.
+            checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
             // Inventory sidecars, but do not copy live WAL/SHM independently: they
             // can change between reads. The online snapshot is the coherent copy.
@@ -183,11 +191,17 @@ enum PersistenceDiagnostics {
                 try record("sleep-recovery/" + url.lastPathComponent)
             }
         }
+        // Optional identity evidence for the upgrade verifier. Contains only a
+        // salted SHA-256 of the paired-band identifier, never the raw value.
+        let deviceIdentity = DeviceIdentityEvidence.make(
+            identifier: DeviceIdentityEvidence.preferredBandID(preferences: preferences, defaults: defaults),
+            checkpoint: checkpoint)
         let manifest = Manifest(formatVersion: 1, purpose: fullBackup ? "strap-backup" : "diagnostics", createdAt: Date(),
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
             files: files.sorted { $0.path < $1.path }, persistedRecords: inventory(safe), missing: missing,
-            note: "Versioned persisted-record snapshot; health data is private. Source sidecar checksums are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.")
+            note: "Versioned persisted-record snapshot; health data is private. Source sidecar checksums are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
+            deviceIdentity: deviceIdentity)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
