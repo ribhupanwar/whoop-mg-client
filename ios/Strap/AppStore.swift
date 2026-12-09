@@ -486,7 +486,9 @@ final class AppStore: ObservableObject {
         let key = day?.dateKey ?? JournalStore.dayKey(for: wake, calendar: calendar)
         return LatestNightDisplay(dateKey: key, pending: pending,
             recoveryScore: pending ? nil : band.recovery.score,
-            sleepPerformance: pending ? nil : band.lastSleepAnalysis?.performancePct,
+            sleepPerformance: SleepUpgradeReconciliation.displaySleepPerformance(
+                report: band.lastSleepAnalysis?.performancePct,
+                estimated: band.estimatedSleepPerformance, pending: pending),
             day: day)
     }
 

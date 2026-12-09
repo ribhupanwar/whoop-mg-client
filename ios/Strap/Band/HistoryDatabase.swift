@@ -415,6 +415,16 @@ final class HistoryDatabase {
         }
     }
 
+    /// Connection-local SQLite change token. It changes after commits from
+    /// other connections (including raw capture replay). Never compare tokens
+    /// across reopened connections or use this as a completeness certificate.
+    func hydrationDataVersion() throws -> Int64 {
+        let s = try prepare("PRAGMA data_version")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        return sqlite3_column_int64(s, 0)
+    }
+
     func recentSamples(windowSeconds: Int = 72 * 3600) throws -> [V18Sample] {
         let s = try prepare("SELECT payload FROM history_sample WHERE unix >= (SELECT MAX(unix) FROM history_sample) - ? ORDER BY unix")
         defer { sqlite3_finalize(s) }
