@@ -116,7 +116,9 @@ struct HomeBandStatusGlyph: View {
     let battery: BandBatteryPresentation
     let connection: BandConnectionPresentation
     let charging: Bool
-    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 23
+    // Ref: IMG_3302, 3x home header. Taller and narrower than the
+    // previous outline; the status remains sourced from the connection state.
+    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 26
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -141,7 +143,7 @@ struct HomeBandStatusGlyph: View {
                 }
                 let ink: Color = battery.isCurrent || charging ? .appFG : .appMuted
                 context.stroke(outline, with: .color(ink),
-                               style: StrokeStyle(lineWidth: 1.55 * min(sx, sy),
+                               style: StrokeStyle(lineWidth: 1.2 * min(sx, sy),
                                                   lineCap: .round, lineJoin: .round))
                 if !charging {
                     let seam = Path { p in
@@ -149,7 +151,7 @@ struct HomeBandStatusGlyph: View {
                         p.addLine(to: pt(10.6, 18.1))
                     }
                     context.stroke(seam, with: .color(ink),
-                                   style: StrokeStyle(lineWidth: 1.4 * min(sx, sy), lineCap: .round))
+                                   style: StrokeStyle(lineWidth: 1.15 * min(sx, sy), lineCap: .round))
                 }
             }
             if charging {
@@ -161,10 +163,10 @@ struct HomeBandStatusGlyph: View {
             }
             Circle()
                 .fill(connection.tint)
-                .frame(width: height * 0.21, height: height * 0.21)
+                .frame(width: height * 0.20, height: height * 0.20)
                 .padding(.top, height * 0.13)
         }
-        .frame(width: height * 21 / 26, height: height)
+        .frame(width: height * 20 / 26, height: height)
         .accessibilityHidden(true)
     }
 }

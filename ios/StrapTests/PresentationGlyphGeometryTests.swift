@@ -3,6 +3,27 @@ import SwiftUI
 @testable import Strap
 
 final class PresentationGlyphGeometryTests: XCTestCase {
+    func testReferenceNavigationHeightScalesAndClamps() {
+        let height = StrapDesign.Navigation.referenceBarHeight
+        XCTAssertEqual(height(440), 64, accuracy: 0.001)
+        XCTAssertEqual(height(420), 64 * 420.0 / 440, accuracy: 0.001)
+        XCTAssertEqual(height(402), 64 * 402.0 / 440, accuracy: 0.001)
+        XCTAssertEqual(height(320), 58)
+        XCTAssertEqual(height(600), 64)
+        XCTAssertEqual(height(.nan), 58)
+        XCTAssertEqual(height(0), 58)
+    }
+
+    func testCoachSignalStrokeFitsItsIndependentArtworkFrame() {
+        let rect = CGRect(x: 0, y: 0, width: 18, height: 15)
+        let path = StrapCoachSignal().path(in: rect).cgPath.copy(
+            strokingWithWidth: 1.35, lineCap: .round, lineJoin: .round, miterLimit: 1
+        ).boundingBoxOfPath
+        XCTAssertTrue(rect.contains(path))
+        XCTAssertGreaterThan(path.width, 12)
+        XCTAssertGreaterThan(path.height, 8)
+    }
+
     func testCompleteMonogramStrokeFitsItsFrameAtEveryDisplayScale() {
         // Includes translated/non-square frames: fixed-coordinate artwork can
         // otherwise look correct in one preview and clip in the live indicator.

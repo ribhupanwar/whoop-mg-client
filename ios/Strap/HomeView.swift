@@ -462,7 +462,7 @@ struct HomeView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Text(reading.compactText)
-                                .font(StrapTypography.metric(12, weight: .bold))
+                                .font(StrapTypography.metric(13, weight: .bold))
                                 .lineLimit(1)
                             HomeBandStatusGlyph(battery: reading, connection: connection, charging: charging)
                         }

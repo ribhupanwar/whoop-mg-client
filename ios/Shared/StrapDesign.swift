@@ -91,6 +91,17 @@ enum StrapDesign {
         static let pillRadius: CGFloat = 24
         static let coachSize: CGFloat = 58
         static let coachRadius: CGFloat = 23
+        // The owner-provided 1320 x 2868 reference is a 440-point viewport
+        // with a roughly 64-point-high floating capsule and Coach control.
+        // Keep compact hit targets and cap growth at the reference size.
+        static let referenceViewportWidth: CGFloat = 440
+        static let referenceHeight: CGFloat = 64
+
+        static func referenceBarHeight(viewportWidth: CGFloat) -> CGFloat {
+            guard viewportWidth.isFinite, viewportWidth > 0 else { return height }
+            return max(height, min(referenceHeight,
+                                   referenceHeight * viewportWidth / referenceViewportWidth))
+        }
     }
 
     enum Chart {

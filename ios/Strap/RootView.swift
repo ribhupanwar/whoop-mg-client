@@ -90,6 +90,11 @@ struct RootView: View {
     @StateObject private var owner = AppStoreOwner()
     private var store: AppStore { owner.store }
     @State private var tab: AppTab = .home
+    @State private var navigationViewportWidth = StrapDesign.Navigation.referenceViewportWidth
+
+    private var navigationHeight: CGFloat {
+        StrapDesign.Navigation.referenceBarHeight(viewportWidth: navigationViewportWidth)
+    }
     @State private var showInsights = false
     @State private var showPlan = false
     @State private var showCoach = false
@@ -164,6 +169,13 @@ struct RootView: View {
         .preferredColorScheme(preferredAppearance)
         .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom, spacing: 0) { navigationBar }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width.isFinite && width > 0 && abs(width - navigationViewportWidth) >= 0.5 {
+                navigationViewportWidth = width
+            }
+        }
         .sheet(isPresented: $showInsights) { DailyInsightsView().environmentObject(store) }
         .sheet(isPresented: $showPlan) { NavigationStack { PlanView().strapDestinations() }.environmentObject(store) }
         .sheet(isPresented: $showCoach) {
@@ -357,11 +369,12 @@ struct RootView: View {
                     .frame(width: 30, height: 30)
                 Circle().strokeBorder(glow, lineWidth: 1.1)
                     .frame(width: 30, height: 30)
-                Image(systemName: "waveform")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.white)
+                StrapCoachSignal()
+                    .stroke(.white, style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                    .frame(width: 18, height: 15)
+                    .accessibilityHidden(true)
             }
-            .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
+            .frame(width: navigationHeight, height: navigationHeight)
             .background {
                 if reduceTransparency {
                     shape.fill(Color(hex: 0x29303C))
@@ -395,8 +408,26 @@ struct RootView: View {
                 .multilineTextAlignment(.center)
         }
         .foregroundStyle(selected ? Color.appFG : Color.appMuted.opacity(0.82))
-        .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
+        .frame(maxWidth: .infinity, minHeight: navigationHeight)
         .contentShape(Rectangle())
+    }
+}
+
+/// STRAP's independent compact signal mark, with an unfilled line so the
+/// Coach button reads as a light signal rather than an equalizer.
+struct StrapCoachSignal: Shape {
+    func path(in rect: CGRect) -> Path {
+        let inset = rect.insetBy(dx: 1.0, dy: 1.0)
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: inset.minX + x * inset.width, y: inset.minY + y * inset.height)
+        }
+        var path = Path()
+        path.move(to: point(0.03, 0.24))
+        path.addLine(to: point(0.25, 0.82))
+        path.addLine(to: point(0.49, 0.32))
+        path.addLine(to: point(0.68, 0.70))
+        path.addLine(to: point(0.97, 0.13))
+        return path
     }
 }
 
