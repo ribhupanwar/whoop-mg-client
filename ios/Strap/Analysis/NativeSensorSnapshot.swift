@@ -161,7 +161,7 @@ struct NativeDeepTelemetry: Equatable {
             angularVelocityRMSDPS = Self.vectorRMS(record.angularVelocityDPS, centered: false)
         }
 
-        fileprivate static func vectorRMS(_ axes: [[Double]], centered: Bool) -> Double {
+        static func vectorRMS(_ axes: [[Double]], centered: Bool) -> Double {
             guard let count = axes.first?.count, count > 0 else { return 0 }
             let sum = axes.reduce(0.0) { total, axis in
                 let mean = centered ? axis.reduce(0, +) / Double(count) : 0
