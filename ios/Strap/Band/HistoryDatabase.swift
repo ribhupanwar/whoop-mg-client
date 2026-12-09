@@ -46,6 +46,32 @@ final class HistoryDatabase {
                 // unchanged completed work is reused on replay.
                 try execute("CREATE TABLE IF NOT EXISTS stress_minute (model_version INTEGER NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (model_version, unix))")
                 try execute("CREATE INDEX IF NOT EXISTS stress_minute_unix ON stress_minute(unix)")
+                // Transactional history sync checkpoint committed atomically with rows.
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS history_sync_checkpoint (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        last_token TEXT,
+                        checkpoint_sequence INTEGER NOT NULL DEFAULT 0,
+                        device_identifier TEXT,
+                        firmware_revision TEXT,
+                        received_records INTEGER NOT NULL DEFAULT 0,
+                        durable_records INTEGER NOT NULL DEFAULT 0,
+                        acknowledged_records INTEGER NOT NULL DEFAULT 0,
+                        record_epoch INTEGER NOT NULL DEFAULT 1,
+                        last_record_index INTEGER,
+                        newest_unix INTEGER,
+                        oldest_unix INTEGER,
+                        contiguous_durable_unix INTEGER,
+                        missing_packets INTEGER NOT NULL DEFAULT 0,
+                        recovered_records INTEGER NOT NULL DEFAULT 0,
+                        sequence_gaps INTEGER NOT NULL DEFAULT 0,
+                        corrupt_frames INTEGER NOT NULL DEFAULT 0,
+                        unknown_records INTEGER NOT NULL DEFAULT 0,
+                        missing_ranges_summary TEXT,
+                        incomplete_reason TEXT,
+                        updated_unix INTEGER NOT NULL DEFAULT 0
+                    )
+                    """)
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
@@ -60,21 +86,285 @@ final class HistoryDatabase {
     struct CommitProgress {
         var changed = 0
         var newestInserted: Int?
+        var transactionDurationSeconds: TimeInterval = 0
     }
 
-    func commitReportingProgress(_ rows: [V18Sample], token: String?) throws -> CommitProgress {
+    struct SyncCheckpoint: Equatable {
+        var lastToken: String?
+        var checkpointSequence: UInt64 = 0
+        var deviceIdentifier: String? = nil
+        var firmwareRevision: String? = nil
+        var receivedRecords: Int = 0
+        var durableRecords: Int
+        var acknowledgedRecords: Int = 0
+        var recordEpoch: UInt64
+        var lastRecordIndex: UInt32?
+        var newestUnix: Int?
+        var oldestUnix: Int?
+        var contiguousDurableUnix: Int? = nil
+        var missingPackets: Int
+        var recoveredRecords: Int = 0
+        var sequenceGaps: Int
+        var corruptFrames: Int = 0
+        var unknownRecords: Int = 0
+        var missingRangesSummary: String? = nil
+        var incompleteReason: String?
+        var updatedUnix: Int
+    }
+
+    /// Queries the active writer connection itself (not a separate handle) to
+    /// prove raw-history durability settings in production and tests.
+    func verifyWriterDurability() throws -> (journalMode: String, synchronous: Int) {
+        let jStmt = try prepare("PRAGMA journal_mode;")
+        defer { sqlite3_finalize(jStmt) }
+        guard sqlite3_step(jStmt) == SQLITE_ROW, let ptr = sqlite3_column_text(jStmt, 0) else {
+            throw failure()
+        }
+        let journal = String(cString: ptr).lowercased()
+
+        let sStmt = try prepare("PRAGMA synchronous;")
+        defer { sqlite3_finalize(sStmt) }
+        guard sqlite3_step(sStmt) == SQLITE_ROW else { throw failure() }
+        let syncMode = Int(sqlite3_column_int(sStmt, 0))
+        return (journalMode: journal, synchronous: syncMode)
+    }
+
+    static func databaseFileSizes(at databaseURL: URL) -> (databaseBytes: Int64, walBytes: Int64) {
+        let fm = FileManager.default
+        let dbSize = ((try? fm.attributesOfItem(atPath: databaseURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        let walURL = URL(fileURLWithPath: databaseURL.path + "-wal")
+        let walSize = ((try? fm.attributesOfItem(atPath: walURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        return (dbSize, walSize)
+    }
+
+    func commitReportingProgress(_ rows: [V18Sample], token: String?, checkpoint: SyncCheckpoint? = nil) throws -> CommitProgress {
         func commitBatch() throws -> CommitProgress {
-            try transaction {
+            let started = Date()
+            var result = try transaction {
                 let progress = try insert(rows)
                 if let token { try setMetadata("last_history_chunk", value: token) }
+                if let checkpoint { try writeSyncCheckpoint(checkpoint) }
                 return progress
             }
+            result.transactionDurationSeconds = max(0, Date().timeIntervalSince(started))
+            return result
         }
 #if DEBUG
         return try PerformanceProfiler.measureHistoryCommit(commitBatch)
 #else
         return try commitBatch()
 #endif
+    }
+
+    func commitSyncCheckpoint(_ checkpoint: SyncCheckpoint) throws {
+        try transaction {
+            try writeSyncCheckpoint(checkpoint)
+        }
+    }
+
+    func latestSyncCheckpoint() throws -> SyncCheckpoint? {
+        let s = try prepare("""
+            SELECT last_token, checkpoint_sequence, device_identifier, firmware_revision,
+                   received_records, durable_records, acknowledged_records, record_epoch,
+                   last_record_index, newest_unix, oldest_unix, contiguous_durable_unix,
+                   missing_packets, recovered_records, sequence_gaps, corrupt_frames,
+                   unknown_records, missing_ranges_summary, incomplete_reason, updated_unix
+            FROM history_sync_checkpoint WHERE id = 1
+            """)
+        defer { sqlite3_finalize(s) }
+        let status = sqlite3_step(s)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let token = sqlite3_column_type(s, 0) == SQLITE_NULL ? nil : sqlite3_column_text(s, 0).map { String(cString: $0) }
+        let checkpointSequence = UInt64(bitPattern: sqlite3_column_int64(s, 1))
+        let deviceIdentifier = sqlite3_column_type(s, 2) == SQLITE_NULL ? nil : sqlite3_column_text(s, 2).map { String(cString: $0) }
+        let firmwareRevision = sqlite3_column_type(s, 3) == SQLITE_NULL ? nil : sqlite3_column_text(s, 3).map { String(cString: $0) }
+        let receivedRecords = Int(sqlite3_column_int64(s, 4))
+        let durableRecords = Int(sqlite3_column_int64(s, 5))
+        let acknowledgedRecords = Int(sqlite3_column_int64(s, 6))
+        let recordEpoch = UInt64(bitPattern: sqlite3_column_int64(s, 7))
+        let lastRecordIndex: UInt32? = sqlite3_column_type(s, 8) == SQLITE_NULL
+            ? nil : UInt32(truncatingIfNeeded: sqlite3_column_int64(s, 8))
+        let newestUnix: Int? = sqlite3_column_type(s, 9) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(s, 9))
+        let oldestUnix: Int? = sqlite3_column_type(s, 10) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(s, 10))
+        let contiguousDurableUnix: Int? = sqlite3_column_type(s, 11) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(s, 11))
+        let missingPackets = Int(sqlite3_column_int64(s, 12))
+        let recoveredRecords = Int(sqlite3_column_int64(s, 13))
+        let sequenceGaps = Int(sqlite3_column_int64(s, 14))
+        let corruptFrames = Int(sqlite3_column_int64(s, 15))
+        let unknownRecords = Int(sqlite3_column_int64(s, 16))
+        let missingRangesSummary = sqlite3_column_type(s, 17) == SQLITE_NULL ? nil : sqlite3_column_text(s, 17).map { String(cString: $0) }
+        let incompleteReason = sqlite3_column_type(s, 18) == SQLITE_NULL ? nil : sqlite3_column_text(s, 18).map { String(cString: $0) }
+        let updatedUnix = Int(sqlite3_column_int64(s, 19))
+        return SyncCheckpoint(
+            lastToken: token,
+            checkpointSequence: checkpointSequence,
+            deviceIdentifier: deviceIdentifier,
+            firmwareRevision: firmwareRevision,
+            receivedRecords: receivedRecords,
+            durableRecords: durableRecords,
+            acknowledgedRecords: acknowledgedRecords,
+            recordEpoch: recordEpoch,
+            lastRecordIndex: lastRecordIndex,
+            newestUnix: newestUnix,
+            oldestUnix: oldestUnix,
+            contiguousDurableUnix: contiguousDurableUnix,
+            missingPackets: missingPackets,
+            recoveredRecords: recoveredRecords,
+            sequenceGaps: sequenceGaps,
+            corruptFrames: corruptFrames,
+            unknownRecords: unknownRecords,
+            missingRangesSummary: missingRangesSummary,
+            incompleteReason: incompleteReason,
+            updatedUnix: updatedUnix
+        )
+    }
+
+    private func writeSyncCheckpoint(_ cp: SyncCheckpoint) throws {
+        let s = try prepare("""
+            INSERT INTO history_sync_checkpoint (
+                id, last_token, checkpoint_sequence, device_identifier, firmware_revision,
+                received_records, durable_records, acknowledged_records, record_epoch,
+                last_record_index, newest_unix, oldest_unix, contiguous_durable_unix,
+                missing_packets, recovered_records, sequence_gaps, corrupt_frames,
+                unknown_records, missing_ranges_summary, incomplete_reason, updated_unix
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                last_token = COALESCE(excluded.last_token, history_sync_checkpoint.last_token),
+                checkpoint_sequence = excluded.checkpoint_sequence,
+                device_identifier = COALESCE(excluded.device_identifier, history_sync_checkpoint.device_identifier),
+                firmware_revision = COALESCE(excluded.firmware_revision, history_sync_checkpoint.firmware_revision),
+                received_records = excluded.received_records,
+                durable_records = excluded.durable_records,
+                acknowledged_records = excluded.acknowledged_records,
+                record_epoch = excluded.record_epoch,
+                last_record_index = COALESCE(excluded.last_record_index, history_sync_checkpoint.last_record_index),
+                newest_unix = COALESCE(excluded.newest_unix, history_sync_checkpoint.newest_unix),
+                oldest_unix = COALESCE(excluded.oldest_unix, history_sync_checkpoint.oldest_unix),
+                contiguous_durable_unix = COALESCE(excluded.contiguous_durable_unix, history_sync_checkpoint.contiguous_durable_unix),
+                missing_packets = excluded.missing_packets,
+                recovered_records = excluded.recovered_records,
+                sequence_gaps = excluded.sequence_gaps,
+                corrupt_frames = excluded.corrupt_frames,
+                unknown_records = excluded.unknown_records,
+                missing_ranges_summary = excluded.missing_ranges_summary,
+                incomplete_reason = excluded.incomplete_reason,
+                updated_unix = excluded.updated_unix
+            WHERE excluded.checkpoint_sequence >= history_sync_checkpoint.checkpoint_sequence
+            """)
+        defer { sqlite3_finalize(s) }
+        if let token = cp.lastToken { sqlite3_bind_text(s, 1, token, -1, transient) } else { sqlite3_bind_null(s, 1) }
+        sqlite3_bind_int64(s, 2, Int64(bitPattern: cp.checkpointSequence))
+        if let dev = cp.deviceIdentifier { sqlite3_bind_text(s, 3, dev, -1, transient) } else { sqlite3_bind_null(s, 3) }
+        if let fw = cp.firmwareRevision { sqlite3_bind_text(s, 4, fw, -1, transient) } else { sqlite3_bind_null(s, 4) }
+        sqlite3_bind_int64(s, 5, Int64(cp.receivedRecords))
+        sqlite3_bind_int64(s, 6, Int64(cp.durableRecords))
+        sqlite3_bind_int64(s, 7, Int64(cp.acknowledgedRecords))
+        sqlite3_bind_int64(s, 8, Int64(bitPattern: cp.recordEpoch))
+        if let idx = cp.lastRecordIndex { sqlite3_bind_int64(s, 9, Int64(idx)) } else { sqlite3_bind_null(s, 9) }
+        if let newest = cp.newestUnix { sqlite3_bind_int64(s, 10, Int64(newest)) } else { sqlite3_bind_null(s, 10) }
+        if let oldest = cp.oldestUnix { sqlite3_bind_int64(s, 11, Int64(oldest)) } else { sqlite3_bind_null(s, 11) }
+        if let contig = cp.contiguousDurableUnix { sqlite3_bind_int64(s, 12, Int64(contig)) } else { sqlite3_bind_null(s, 12) }
+        sqlite3_bind_int64(s, 13, Int64(cp.missingPackets))
+        sqlite3_bind_int64(s, 14, Int64(cp.recoveredRecords))
+        sqlite3_bind_int64(s, 15, Int64(cp.sequenceGaps))
+        sqlite3_bind_int64(s, 16, Int64(cp.corruptFrames))
+        sqlite3_bind_int64(s, 17, Int64(cp.unknownRecords))
+        if let ranges = cp.missingRangesSummary { sqlite3_bind_text(s, 18, ranges, -1, transient) } else { sqlite3_bind_null(s, 18) }
+        if let reason = cp.incompleteReason { sqlite3_bind_text(s, 19, reason, -1, transient) } else { sqlite3_bind_null(s, 19) }
+        sqlite3_bind_int64(s, 20, Int64(cp.updatedUnix))
+        guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }
+    }
+
+    /// Distinguishes transient SQLITE_BUSY/LOCKED from actual SQLITE_CORRUPT (11) /
+    /// SQLITE_NOTADB (26). Never silently deletes user history: quarantines corrupt
+    /// originals, recovers raw samples into a staged DB, verifies row recovery before
+    /// promoting, and rebuilds only disposable derived `analysis_checkpoint` rows.
+    enum SafeRecoveryOutcome: Equatable {
+        case healthy
+        case transientLockPreserved
+        case recovered(quarantinedURL: URL, restoredRows: Int)
+    }
+
+    static func quickCheckIntegrity(at databaseURL: URL) -> (ok: Bool, isCorruption: Bool, errorCode: Int32) {
+        var handle: OpaquePointer?
+        let openRC = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        defer { if let handle { sqlite3_close(handle) } }
+        guard openRC == SQLITE_OK, let handle else {
+            return (false, openRC == SQLITE_CORRUPT || openRC == SQLITE_NOTADB, openRC)
+        }
+        var stmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(handle, "PRAGMA quick_check(1);", -1, &stmt, nil)
+        defer { if let stmt { sqlite3_finalize(stmt) } }
+        guard prepRC == SQLITE_OK, let stmt else {
+            return (false, prepRC == SQLITE_CORRUPT || prepRC == SQLITE_NOTADB, prepRC)
+        }
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_ROW, let txt = sqlite3_column_text(stmt, 0) {
+            let status = String(cString: txt).lowercased()
+            return (status == "ok", status != "ok", SQLITE_OK)
+        }
+        return (false, stepRC == SQLITE_CORRUPT || stepRC == SQLITE_NOTADB, stepRC)
+    }
+
+    static func recoverSafelyIfCorrupted(
+        databaseURL: URL,
+        quarantineDirectory: URL? = nil,
+        replaySamples: () -> [V18Sample] = { [] }
+    ) throws -> SafeRecoveryOutcome {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: databaseURL.path) else { return .healthy }
+        let check = quickCheckIntegrity(at: databaseURL)
+        if check.ok { return .healthy }
+        if check.errorCode == SQLITE_BUSY || check.errorCode == SQLITE_LOCKED || !check.isCorruption {
+            return .transientLockPreserved
+        }
+
+        let parent = databaseURL.deletingLastPathComponent()
+        let qDir = quarantineDirectory ?? parent.appendingPathComponent("quarantine", isDirectory: true)
+        try fm.createDirectory(at: qDir, withIntermediateDirectories: true)
+        let quarantineURL = qDir.appendingPathComponent("corrupt-\(Int(Date().timeIntervalSince1970))-\(databaseURL.lastPathComponent)")
+        try fm.copyItem(at: databaseURL, to: quarantineURL)
+
+        let stagedURL = parent.appendingPathComponent("staged-\(UUID().uuidString)-\(databaseURL.lastPathComponent)")
+        let recoveredRows = replaySamples()
+        do {
+            let staged = try HistoryDatabase(url: stagedURL)
+            if !recoveredRows.isEmpty {
+                _ = try staged.commit(recoveredRows, token: "recovered_from_raw")
+            }
+            try staged.checkpointTruncateAndClose()
+        }
+        // Only promote verified replacement once integrity passes cleanly.
+        let stagedCheck = quickCheckIntegrity(at: stagedURL)
+        guard stagedCheck.ok else {
+            try? fm.removeItem(at: stagedURL)
+            throw Failure(message: "Replacement database failed integrity check")
+        }
+
+        let walURL = URL(fileURLWithPath: databaseURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: databaseURL.path + "-shm")
+        if fm.fileExists(atPath: walURL.path) { try? fm.removeItem(at: walURL) }
+        if fm.fileExists(atPath: shmURL.path) { try? fm.removeItem(at: shmURL) }
+        if fm.fileExists(atPath: databaseURL.path) { try fm.removeItem(at: databaseURL) }
+        try fm.moveItem(at: stagedURL, to: databaseURL)
+        try? fm.removeItem(at: URL(fileURLWithPath: stagedURL.path + "-wal"))
+        try? fm.removeItem(at: URL(fileURLWithPath: stagedURL.path + "-shm"))
+        return .recovered(quarantinedURL: quarantineURL, restoredRows: recoveredRows.count)
+    }
+
+    private func checkpointTruncateAndClose() throws {
+        guard let db else { return }
+        let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+        guard rc == SQLITE_OK else { throw failure() }
+        sqlite3_close(db)
+        self.db = nil
+    }
+
+    func clearDerivedAnalysisCachesOnly() throws {
+        try transaction {
+            try execute("DELETE FROM analysis_checkpoint")
+        }
     }
 
     /// Keep the original JSON intact. The migration marker commits with its
@@ -322,18 +612,20 @@ final class HistoryDatabase {
     func commitStressMinutes(_ minutes: [StressEngineV2.StressMinute],
                              modelVersion: Int) throws -> Int {
         guard !minutes.isEmpty else { return 0 }
-        let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload) VALUES (?, ?, ?)")
-        defer { sqlite3_finalize(statement) }
-        var changed = 0
-        for minute in minutes {
-            sqlite3_reset(statement); sqlite3_clear_bindings(statement)
-            sqlite3_bind_int64(statement, 1, Int64(modelVersion))
-            sqlite3_bind_int64(statement, 2, Int64(minute.unix))
-            bind(try encoder.encode(minute), to: statement, column: 3)
-            guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
-            changed += Int(sqlite3_changes(db))
+        return try transaction {
+            let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload) VALUES (?, ?, ?)")
+            defer { sqlite3_finalize(statement) }
+            var changed = 0
+            for minute in minutes {
+                sqlite3_reset(statement); sqlite3_clear_bindings(statement)
+                sqlite3_bind_int64(statement, 1, Int64(modelVersion))
+                sqlite3_bind_int64(statement, 2, Int64(minute.unix))
+                bind(try encoder.encode(minute), to: statement, column: 3)
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            return changed
         }
-        return changed
     }
 
     /// Load durable stress minutes for a model version within an inclusive

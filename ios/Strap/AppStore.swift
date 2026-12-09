@@ -496,6 +496,11 @@ final class AppStore: ObservableObject {
             measuredEfficiency: SleepCoach.efficiency(nights: nights), scheduledWake: isPreview ? nil : nextWake)
     }
 
+    /// Independent transport readiness, historical synchronization, and metric calculation contract.
+    var connectionStateContract: BandConnectionUIStateContract {
+        band.connectionStateContract
+    }
+
     func connectBand() {
         band.connect(
             sex: settings.sex, maxHR: maxHeartRate, restingHR: measuredRestingHR, needHours: settings.sleepNeedHours
