@@ -492,6 +492,34 @@ final class UIPipelineV3RegressionTests: XCTestCase {
         XCTAssertEqual(log.values.last?.availableCount, 0)
     }
 
+    func testTemperatureBaselineAndCardRefreshAfterHistoricalBackfill() {
+        let night = session(start: nightStart, hours: 8)
+        let prior = (1...7).reversed().map { offset in
+            day(for: session(start: nightStart - offset * 86400, hours: 8))
+        }
+        var pending = prior
+        pending[0].skinTemperatureC = nil
+        pending[0].skinTemperatureSeconds = 0
+        pending[0].skinTemperatureSource = nil
+        var current = day(for: night)
+        current.skinTemperatureC = 33.625
+        let inputs = PipelineInputs(days: .init(pending + [current]),
+                                    summary: .init(summary(with: night)),
+                                    analyzing: .init(false), immediate: .init(nil))
+        let log = startPipeline(inputs)
+        XCTAssertEqual(log.values.last?[.temperature].baselineDays, 6)
+        XCTAssertNil(log.values.last?[.temperature].temperatureDeltaDisplayText)
+        XCTAssertEqual(log.values.last?[.temperature].nightlyTemperatureCandidate, 33.625)
+
+        pending[0] = DailyAnalysis.mergeDay(previous: pending[0],
+            fresh: prior[0], replacesSleep: false)
+        inputs.days.send(pending + [current])
+        XCTAssertEqual(log.values.last?[.temperature].baselineDays, 7)
+        XCTAssertEqual(log.values.last?[.temperature].temperatureDeltaDisplayText, "-0.4")
+        XCTAssertTrue(log.values.last?[.temperature].monitorTemperatureOutsideRange ?? false)
+        XCTAssertFalse(log.values.last?[.temperature].verifiedWithinRange ?? true)
+    }
+
     // MARK: - 11. Automatic UI refresh after upgrade
 
     func testUpgradeFlagMarksMonitorUpdatingBeforeHistoryAnalysisStarts() {
