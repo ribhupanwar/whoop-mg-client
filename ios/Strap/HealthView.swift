@@ -716,6 +716,30 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            if let oxyAssessment = store.band.oxygenPipelineAssessment {
+                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitters \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let respSummary = store.band.respiratoryEvidenceSummary {
+                let rrLabel = respSummary.v18ProductionRPM.map { String(format: "%.1f", $0) } ?? "—"
+                let v26Label = respSummary.v26OpticalRPM.map { String(format: "%.1f", $0) } ?? "—"
+                let v20Label = respSummary.v20OpticalRPM.map { String(format: "%.1f", $0) } ?? "—"
+                Text("Respiration pipeline: \(respSummary.agreement.rawValue) (\(respSummary.confidence.rawValue)) · V18 \(rrLabel) / V26 \(v26Label) / V20 \(v20Label) rpm · non-25Hz rejected: \(respSummary.rejectedNon25HzFrames)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let sleepShadow = store.band.multimodalSleepReport {
+                Text("Sleep shadow features: \(sleepShadow.totalEpochs) epochs · IMU \(sleepShadow.epochsWithV21IMU) · V22 \(sleepShadow.epochsWithV22Motion) · opt \(sleepShadow.epochsWithOpticalQuality) · quietWake \(sleepShadow.quietWakeCandidateCount)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let actMotion = store.band.activityMotionReport, !actMotion.assessedActivities.isEmpty {
+                let summaryText = actMotion.assessedActivities.map { "\($0.kind): \($0.profile.rawValue)" }.joined(separator: ", ")
+                Text("Activity motion intelligence: \(summaryText)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
             if let r10 = store.band.gen5R10Candidate {
                 Text("Gen5 R10 candidate: \(r10.accelerometer.first?.count ?? 0) accel / \(r10.gyroscope.first?.count ?? 0) gyro words per axis · unverified wire layout")
                     .font(StrapTypography.body(12))

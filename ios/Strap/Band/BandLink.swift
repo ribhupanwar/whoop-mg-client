@@ -275,6 +275,16 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var nativeIMUClassifierReport: NativeIMUClassifierEvidence.Report?
     @Published private(set) var opticalRRFusion: OpticalRRFusionEvidence?
     @Published private(set) var completedOpticalBursts: [V26RespiratoryEvidence.Candidate] = []
+    @Published private(set) var featureProviderSnapshot: PhysiologicalFeatureProvider.Snapshot?
+    @Published private(set) var multimodalSleepReport: SleepStager.MultimodalFeatureReport?
+    @Published private(set) var respiratoryEvidenceSummary: RespiratoryEvidenceSummary?
+    @Published private(set) var oxygenPipelineAssessment: OxygenPipelineAssessment?
+    @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
+    @Published private(set) var recoveryIncomplete: Bool = false
+    @Published private(set) var lastRecoveryAudit: HistoricalArchiveWriter.RecoveryAuditReport?
+    private var archiveRevisionCounter = 0
+    private var retainedDeepFrames: [[UInt8]] = []
+    private var retainedDeepFramesDeviceID: String?
     private var pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private var completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private struct PendingRevisionEntry {
@@ -385,6 +395,13 @@ final class BandLink: NSObject, ObservableObject {
         nativeIMUClassifierReport = nil
         opticalRRFusion = nil
         opticalRRComparison = nil
+        featureProviderSnapshot = nil
+        multimodalSleepReport = nil
+        respiratoryEvidenceSummary = nil
+        oxygenPipelineAssessment = nil
+        activityMotionReport = nil
+        retainedDeepFrames = []
+        retainedDeepFramesDeviceID = nil
     }
     private var lastStatusPacket: WhoopStatusPacket?
     private var lastStatusObservedAt: Date?
@@ -459,16 +476,40 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     @discardableResult
-    func refreshPowerBudgetPolicy(now: Date = Date()) -> StrapPowerBudgetPolicy {
+    func refreshPowerBudgetPolicy(
+        isLowPowerModeEnabled: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
+        thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState,
+        now: Date = Date()
+    ) -> StrapPowerBudgetPolicy {
         let level: Float? = batteryPercent.map { Float($0) / 100.0 }
         let policy = sensorLeaseRegistry.evaluatePowerBudget(
-            isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
-            thermalState: ProcessInfo.processInfo.thermalState,
+            isLowPowerModeEnabled: isLowPowerModeEnabled,
+            thermalState: thermalState,
             batteryLevel: level,
             isCharging: isCharging,
             now: now
         )
         if currentPowerBudget != policy { currentPowerBudget = policy }
+        return policy
+    }
+
+    @discardableResult
+    func handlePowerOrThermalConstraintChange(
+        reason: String,
+        isLowPowerModeEnabled: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
+        thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState,
+        now: Date = Date()
+    ) -> StrapPowerBudgetPolicy {
+        let wasDeferred = currentPowerBudget.deferNonUrgentHistoryPolling
+        let policy = refreshPowerBudgetPolicy(
+            isLowPowerModeEnabled: isLowPowerModeEnabled,
+            thermalState: thermalState,
+            now: now
+        )
+        BLEDiagnosticLog.shared.log("\(reason) tier=\(policy.tier.rawValue) wasDeferred=\(wasDeferred) deferring=\(policy.deferNonUrgentHistoryPolling) drainActive=\(drainStartedAt != nil) pendingFlushes=\(pendingHistoryFlushes)")
+        if wasDeferred && !policy.deferNonUrgentHistoryPolling {
+            refreshAutomaticHistoryIfDue()
+        }
         return policy
     }
 
@@ -1467,16 +1508,14 @@ final class BandLink: NSObject, ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let policy = self.refreshPowerBudgetPolicy()
-            BLEDiagnosticLog.shared.log("thermalState=\(ProcessInfo.processInfo.thermalState.rawValue) tier=\(policy.tier.rawValue) drainActive=\(self.drainStartedAt != nil) pendingFlushes=\(self.pendingHistoryFlushes)")
+            self.handlePowerOrThermalConstraintChange(reason: "thermalState=\(ProcessInfo.processInfo.thermalState.rawValue)")
         }
         powerStateObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name.NSProcessInfoPowerStateDidChange,
             object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let policy = self.refreshPowerBudgetPolicy()
-            BLEDiagnosticLog.shared.log("lowPowerMode=\(ProcessInfo.processInfo.isLowPowerModeEnabled) tier=\(policy.tier.rawValue) drainActive=\(self.drainStartedAt != nil)")
+            self.handlePowerOrThermalConstraintChange(reason: "lowPowerMode=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
         }
         if restoreIdentifier != nil {
             backgroundSyncEnabled = true
@@ -2061,6 +2100,7 @@ final class BandLink: NSObject, ObservableObject {
                            editedDays: editedDays, upgradeReconcile: upgradeReconcile)
                 self.summary = finalFresh
                 self.canonicalSleepGeneration += 1
+                self.archiveRevisionCounter += 1
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
                 self.immediateSleepRequest += 1
@@ -2070,6 +2110,11 @@ final class BandLink: NSObject, ObservableObject {
                 self.isAnalyzingHistory = false
                 self.historyProgress = nil
                 self.persistSnapshotAndAttemptUpgradeSettlement(samples: samples)
+                self.syncRecoveryAuditState()
+                if let activeID = self.activeRevisionDeviceID, !self.retainedHistoricalSamples.isEmpty {
+                    let cachedFrames = self.retainedDeepFramesDeviceID == activeID ? self.retainedDeepFrames : []
+                    self.refreshRetainedDeepEvidenceReports(expectedDeviceID: activeID, deepFrames: cachedFrames)
+                }
                 if let checkpointError {
                     self.historySyncError = "Results updated, but analysis checkpoints could not be saved: \(checkpointError)"
                 }
@@ -4440,8 +4485,11 @@ final class BandLink: NSObject, ObservableObject {
               hrBondConfirmed, commandCharacteristic != nil, drainStartedAt == nil,
               !isSavingHistory, !isAnalyzingHistory,
               historyClock.permitsHistory(on: peripheral.identifier),
-              HistorySyncPolicy.shouldSync(now: Date(), lastAttempt: lastSyncAttempt,
-                                           emptyStreak: emptySyncStreak) else { return }
+              hasIncompleteHistory || HistorySyncPolicy.shouldSync(
+                  now: Date(),
+                  lastAttempt: lastSyncAttempt,
+                  emptyStreak: emptySyncStreak
+              ) else { return }
         readHistory()
     }
 
@@ -6188,6 +6236,8 @@ final class BandLink: NSObject, ObservableObject {
                     self.durableRevisionFrameCounts = mappedCounts
                 }
                 guard !snapshot.recentFrames.isEmpty else { return }
+                self.retainedDeepFrames = snapshot.recentFrames
+                self.retainedDeepFramesDeviceID = capturedDeviceID
                 var rehydratedDeep = NativeDeepTelemetry()
                 var rehydratedIMU = NativeIMUClassifierEvidence()
                 var latestEcg: MGEcgPacket?
@@ -6210,32 +6260,68 @@ final class BandLink: NSObject, ObservableObject {
                 if let latestEcg, self.passiveECG == nil {
                     self.passiveECG = latestEcg
                 }
-                if !rehydratedIMU.rows.isEmpty || !rehydratedDeep.respiratoryEvidence.acceptedBursts.isEmpty {
-                    self.refreshRetainedDeepEvidenceReports(
-                        expectedDeviceID: capturedDeviceID,
-                        expectedGeneration: capturedGeneration
-                    )
-                }
+                self.syncRecoveryAuditState()
+                self.refreshRetainedDeepEvidenceReports(
+                    expectedDeviceID: capturedDeviceID,
+                    expectedGeneration: capturedGeneration,
+                    deepFrames: snapshot.recentFrames
+                )
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts)")
             case .failure(let error):
                 self.revisionHydratedDeviceID = nil
+                self.syncRecoveryAuditState()
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
             }
         }
     }
 
-    private func refreshRetainedDeepEvidenceReports(expectedDeviceID: String, expectedGeneration: Int) {
-        guard !retainedHistoricalSamples.isEmpty else { return }
+    func syncRecoveryAuditState() {
+        guard let audit = archiveWriter.lastRecoveryAudit else { return }
+        if lastRecoveryAudit != audit {
+            lastRecoveryAudit = audit
+        }
+        recoveryIncomplete = audit.incomplete
+        if audit.incomplete {
+            hasIncompleteHistory = true
+            UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+            if incompleteHistoryReason == nil {
+                incompleteHistoryReason = audit.reason ?? "Database recovery completed with partial or untagged captures"
+            }
+        }
+    }
+
+    private func refreshRetainedDeepEvidenceReports(
+        expectedDeviceID: String,
+        expectedGeneration: Int? = nil,
+        deepFrames: [[UInt8]] = []
+    ) {
         let samples = retainedHistoricalSamples
-        let imuEvidence = completedIMUClassifierEvidence
-        let opticalBursts = completedOpticalBursts
+        guard !samples.isEmpty || !deepFrames.isEmpty else { return }
+        let generationAtStart = expectedGeneration ?? revisionHydrationGeneration
+        let archiveRevAtStart = archiveRevisionCounter
+        let canonicalSleepGenAtStart = canonicalSleepGeneration
         let sessions = summary?.sleepSessions ?? []
+        let expectedSessionID = summary?.latestSleepSession?.lifecycleID
         let sleepPeriods = sessions.map {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1, quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
         }
         let activities = summary?.activities ?? []
+        let daysSnapshot = days
+        let calendar = Calendar.current
+        let imuEvidence = completedIMUClassifierEvidence
+        let opticalBursts = completedOpticalBursts
         let needOxygen = (oxygenWindowEvidence == nil)
+        let rhythmCandidate = nativeDeepTelemetry.rhythm.candidate ?? liveIMURhythm.candidate
+        let framesCopy = deepFrames
+
         analysisQueue.async(qos: .utility) { [weak self] in
+            let provider = PhysiologicalFeatureProvider.build(
+                deviceID: expectedDeviceID,
+                archiveRevision: archiveRevAtStart,
+                hydrationGeneration: generationAtStart,
+                samples: samples,
+                deepFrames: framesCopy
+            )
             let imuReport = imuEvidence.compare(samples: samples, sleep: sleepPeriods, activities: activities)
             let fusion = sessions.last.flatMap {
                 OpticalRRFusionEvidence.evaluate(opticalBursts, samples: samples,
@@ -6245,24 +6331,102 @@ final class BandLink: NSObject, ObservableObject {
                 OpticalRRRespirationComparison.compare($0, samples: samples)
             }
             let oxygen = needOxygen ? OxygenWindowEvidence.calculate(samples) : nil
+            let latestSleep = sessions.last
+            let sleepShadow = latestSleep.flatMap {
+                SleepStager.evaluateMultimodalShadow(
+                    provider: provider,
+                    deviceID: expectedDeviceID,
+                    session: $0,
+                    minArchiveRevision: archiveRevAtStart
+                )
+            }
+            let respSummary = latestSleep.flatMap {
+                RespiratoryEvidenceSummary.evaluate(
+                    provider: provider,
+                    deviceID: expectedDeviceID,
+                    samples: samples,
+                    session: $0,
+                    minArchiveRevision: archiveRevAtStart
+                )
+            }
+            let matchedDay = latestSleep.flatMap { session in
+                DailyAnalysis.recoveryDay(for: session, in: daysSnapshot)
+            } ?? daysSnapshot.last(where: { $0.state == "sleep" })
+            let oxyAssessment = OxygenPipelineAssessment.assess(
+                day: matchedDay,
+                session: latestSleep,
+                samples: samples,
+                provider: provider,
+                deviceID: expectedDeviceID
+            )
+            let activityReport = ActivityMotionIntelligence.evaluate(
+                provider: provider,
+                deviceID: expectedDeviceID,
+                activities: activities,
+                sleepSessions: sessions,
+                rhythmCandidate: rhythmCandidate,
+                minArchiveRevision: archiveRevAtStart
+            )
+            _ = calendar
+
             DispatchQueue.main.async { [weak self] in
                 guard let self,
-                      self.revisionHydrationGeneration == expectedGeneration,
-                      self.activeRevisionDeviceID == expectedDeviceID else {
+                      self.revisionHydrationGeneration == generationAtStart,
+                      self.activeRevisionDeviceID == expectedDeviceID,
+                      self.archiveRevisionCounter == archiveRevAtStart,
+                      self.canonicalSleepGeneration == canonicalSleepGenAtStart,
+                      self.summary?.latestSleepSession?.lifecycleID == expectedSessionID else {
                     return
                 }
+                self.featureProviderSnapshot = provider
                 if let imuReport { self.nativeIMUClassifierReport = imuReport }
                 if let fusion { self.opticalRRFusion = fusion }
                 if let comparison { self.opticalRRComparison = comparison }
                 if let oxygen, self.oxygenWindowEvidence == nil {
                     self.oxygenWindowEvidence = oxygen
                 }
+                self.multimodalSleepReport = sleepShadow
+                self.respiratoryEvidenceSummary = respSummary
+                self.oxygenPipelineAssessment = oxyAssessment
+                self.activityMotionReport = activityReport
             }
         }
     }
 
     var archiveRecoveryOutcomeForTesting: HistoryDatabase.SafeRecoveryOutcome? {
         archiveWriter.lastRecoveryOutcome
+    }
+
+    @discardableResult
+    func simulatePowerBudgetChangeForTesting(
+        isLowPowerModeEnabled: Bool,
+        thermalState: ProcessInfo.ThermalState
+    ) -> StrapPowerBudgetPolicy {
+        handlePowerOrThermalConstraintChange(
+            reason: "test_power_thermal",
+            isLowPowerModeEnabled: isLowPowerModeEnabled,
+            thermalState: thermalState
+        )
+    }
+
+    func setRetainedDeepFramesForTesting(
+        _ frames: [[UInt8]],
+        deviceID: String,
+        samples: [V18Sample] = [],
+        sleepSessions: [SleepSession] = [],
+        activities: [ActivitySession] = []
+    ) {
+        preferredBandID = deviceID
+        if !samples.isEmpty {
+            retainedHistoricalSamples = samples
+        }
+        var current = summary ?? .empty
+        if !sleepSessions.isEmpty { current.sleepSessions = sleepSessions }
+        if !activities.isEmpty { current.activities = activities }
+        summary = current
+        retainedDeepFrames = frames
+        retainedDeepFramesDeviceID = deviceID
+        refreshRetainedDeepEvidenceReports(expectedDeviceID: deviceID, deepFrames: frames)
     }
 
     func setHistorySamplesForTesting(_ samples: [V18Sample], sleepSessions: [SleepSession] = []) {

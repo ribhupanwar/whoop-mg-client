@@ -12,6 +12,18 @@ final class HistoricalArchiveWriter {
         let frames: [[UInt8]]
     }
 
+    struct RecoveryAuditReport: Equatable {
+        let outcome: HistoryDatabase.SafeRecoveryOutcome
+        let recoveredSamples: Int
+        let recoveredRevisionFrames: Int
+        let recoveredLiveRR: Int
+        let skippedUntaggedFiles: [String]
+        let partialCaptureFiles: [String]
+        let internalGapCount: Int
+        let incomplete: Bool
+        let reason: String?
+    }
+
     private var database: HistoryDatabase?
     private var pending: [Int: V18Sample] = [:]
     private var pendingRevisions: [String: [[UInt8]]] = [:]
@@ -21,6 +33,7 @@ final class HistoricalArchiveWriter {
     private let hydrationLock = NSLock()
     private var hydrations = 0
     private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
+    private var _lastRecoveryAudit: RecoveryAuditReport?
 
     init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
@@ -31,6 +44,11 @@ final class HistoricalArchiveWriter {
     var lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome? {
         hydrationLock.lock(); defer { hydrationLock.unlock() }
         return _lastRecoveryOutcome
+    }
+
+    var lastRecoveryAudit: RecoveryAuditReport? {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return _lastRecoveryAudit
     }
 
     /// Times the analysis window was decoded from SQLite by this writer.
@@ -191,22 +209,66 @@ final class HistoricalArchiveWriter {
                 ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
                     .appendingPathComponent("captures", isDirectory: true)
             let legacy = legacyURL
+            let pendingLiveSnapshot = Array(pendingLiveRR.values)
+            let legacyLiveSnapshot = pendingLegacyLiveRR
+            var captureAudit = HistoricalCaptureRecovery.ReplayAudit(
+                completed: captures == nil,
+                recoveredSamples: 0,
+                recoveredRevisionFrames: 0,
+                skippedUntaggedRevisionFiles: [],
+                partialCaptureFiles: [],
+                internalGapCount: 0,
+                internalGapSeconds: 0
+            )
+            var restoredLiveRR = 0
             let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
                 databaseURL: databaseURL,
                 additionalRecovery: { staged in
                     if let captures {
-                        _ = try HistoricalCaptureRecovery.replayInto(directory: captures, database: staged)
+                        captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: staged)
                     }
                     try staged.migrateLegacyJSON(at: legacy)
+                    if let legacyLiveSnapshot {
+                        restoredLiveRR += try staged.migrateLegacyLiveRR(legacyLiveSnapshot)
+                    }
+                    if !pendingLiveSnapshot.isEmpty {
+                        restoredLiveRR += try staged.commitLiveRR(pendingLiveSnapshot)
+                    }
                     try staged.clearDerivedAnalysisCachesOnly()
                 }
             )
+            let incomplete = !captureAudit.completed
+                || !captureAudit.skippedUntaggedRevisionFiles.isEmpty
+                || !captureAudit.partialCaptureFiles.isEmpty
+            let incompleteReason: String? = {
+                var reasons: [String] = []
+                if !captureAudit.completed { reasons.append("replay interrupted") }
+                if !captureAudit.partialCaptureFiles.isEmpty {
+                    reasons.append("partial captures (\(captureAudit.partialCaptureFiles.count))")
+                }
+                if !captureAudit.skippedUntaggedRevisionFiles.isEmpty {
+                    reasons.append("untagged revision captures (\(captureAudit.skippedUntaggedRevisionFiles.count))")
+                }
+                return reasons.isEmpty ? nil : reasons.joined(separator: "; ")
+            }()
+            let auditReport = RecoveryAuditReport(
+                outcome: outcome,
+                recoveredSamples: captureAudit.recoveredSamples,
+                recoveredRevisionFrames: captureAudit.recoveredRevisionFrames,
+                recoveredLiveRR: restoredLiveRR,
+                skippedUntaggedFiles: captureAudit.skippedUntaggedRevisionFiles,
+                partialCaptureFiles: captureAudit.partialCaptureFiles,
+                internalGapCount: captureAudit.internalGapCount,
+                incomplete: incomplete,
+                reason: incompleteReason
+            )
             hydrationLock.lock()
             _lastRecoveryOutcome = outcome
+            _lastRecoveryAudit = auditReport
             hydrationLock.unlock()
             switch outcome {
             case .recovered(let quarantinedURL, let restoredRows):
-                BLEDiagnosticLog.shared.log("history sqlite corrupted; quarantined=\(quarantinedURL.lastPathComponent) restoredRows=\(restoredRows)")
+                BLEDiagnosticLog.shared.log("history sqlite corrupted; quarantined=\(quarantinedURL.lastPathComponent) restoredRows=\(restoredRows) incomplete=\(incomplete)")
                 let reopened = try HistoryDatabase(url: databaseURL)
                 database = reopened
                 return reopened

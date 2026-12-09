@@ -136,7 +136,9 @@ final class AppStore: ObservableObject {
             summary: band.$summary.eraseToAnyPublisher(),
             analyzing: band.$isAnalyzingHistory.eraseToAnyPublisher(),
             reconciling: band.$isReconcilingSleepUpgrade.eraseToAnyPublisher(),
-            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher())
+            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher(),
+            oxygenAssessment: band.$oxygenPipelineAssessment.eraseToAnyPublisher(),
+            respiratoryAssessment: band.$respiratoryEvidenceSummary.eraseToAnyPublisher())
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
                 DispatchQueue.main.async {
