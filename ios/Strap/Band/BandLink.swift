@@ -295,6 +295,7 @@ final class BandLink: NSObject, ObservableObject {
     private var revisionPersistenceFailed = false
     private var revisionHydrationGeneration = 0
     private var revisionHydrationInFlight = false
+    private var revisionHydrationPending = false
     private var revisionHydratedDeviceID: String?
     private static let maxPendingRevisionEntries = 4096
     private let customCaptureDirectory: URL?
@@ -371,6 +372,7 @@ final class BandLink: NSObject, ObservableObject {
             revisionHydrationGeneration += 1
         }
         revisionHydrationInFlight = false
+        revisionHydrationPending = false
         revisionHydratedDeviceID = nil
         durableRevisionFrameCounts = [:]
         completedOpticalBursts = []
@@ -6099,14 +6101,21 @@ final class BandLink: NSObject, ObservableObject {
 
     func hydrateRevisionEvidenceIfNeeded() {
         guard let deviceID = activeRevisionDeviceID else { return }
-        guard !revisionHydrationInFlight else { return }
+        guard !revisionHydrationInFlight else {
+            revisionHydrationPending = true
+            return
+        }
         guard revisionHydratedDeviceID != deviceID else { return }
         hydrateRevisionEvidenceSnapshot(force: false)
     }
 
     private func hydrateRevisionEvidenceSnapshot(force: Bool) {
         guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
-        if !force, revisionHydrationInFlight { return }
+        if !force, revisionHydrationInFlight {
+            revisionHydrationPending = true
+            return
+        }
+        revisionHydrationPending = false
         revisionHydrationGeneration += 1
         let capturedGeneration = revisionHydrationGeneration
         let capturedDeviceID = deviceID
@@ -6118,6 +6127,15 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             self.revisionHydrationInFlight = false
+            // A retry arriving during the failed read must not be lost. A
+            // successful snapshot already satisfies a coalesced request.
+            // defer also handles successful snapshots with no recent frames.
+            defer {
+                if self.revisionHydrationPending {
+                    self.revisionHydrationPending = false
+                    self.hydrateRevisionEvidenceIfNeeded()
+                }
+            }
             switch result {
             case .success(let snapshot):
                 self.revisionHydratedDeviceID = capturedDeviceID
