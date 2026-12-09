@@ -9,12 +9,15 @@ Covered behaviour:
 
 1. Identical exported identity -> PASS.
 2. Different band identity -> FAIL.
-3. Conflicting exported-vs-checkpoint evidence -> FAIL.
+3. Conflicting exported-vs-checkpoint evidence -> FAIL, whether or not the
+   optional `checkpointDeviceIdentifierHash` field is present.
 4. Missing identity -> INCONCLUSIVE, never PASS.
 5. Legacy archive without the block keeps its original results.
 6. Hashed identity is stable across an app-version bump.
 7. The raw identifier never enters the manifest.
 8. Malformed identity blocks never produce PASS.
+9. Only the exact `strap.band.identity.v1:` prefix and a lowercase
+   64-character hex digest are accepted; other forms are invalid evidence.
 
 Synthetic fixtures only. No private captures or device data.
 """
@@ -66,6 +69,13 @@ def exported_identity(band_id: str, checkpoint_id: str | None = None,
         "checkpointDeviceIdentifierHash": _band_identity_hash(checkpoint, hash_prefix),
         "checkpointFirmwareRevision": firmware,
     }
+
+
+def raw_identity(**overrides) -> dict:
+    """A well-formed block, with individual fields replaced per test case."""
+    block = exported_identity(RAW_BAND_ID)
+    block.update(overrides)
+    return block
 
 
 class TestExportedDeviceIdentity(unittest.TestCase):
@@ -178,6 +188,87 @@ class TestExportedDeviceIdentity(unittest.TestCase):
         identity = json.loads(manifest_text)["deviceIdentity"]
         self.assertEqual(len(identity["bandIdHash"]), 64)
         self.assertNotEqual(identity["bandIdHash"], RAW_BAND_ID.lower())
+
+    # -- Cross-checks that do not depend on the optional checkpoint hash -- #
+    def test_exported_hash_and_checkpoint_identifier_agree_passes(self):
+        # `checkpointDeviceIdentifierHash` is absent; the checkpoint row still
+        # carries the raw identifier and must agree with the exported hash.
+        identity = raw_identity()
+        identity.pop("checkpointDeviceIdentifierHash")
+        a = self._snap("a", exported_identity(RAW_BAND_ID))
+        b = self._snap("b", identity, build="b2")
+        self.assertEqual(self._exit(a, b), EXIT_PASS)
+
+    def test_edited_exported_hash_without_checkpoint_hash_fails(self):
+        # The gap: an edited bandIdHash used to pass because the optional
+        # checkpointDeviceIdentifierHash was missing.
+        identity = raw_identity()
+        identity.pop("checkpointDeviceIdentifierHash")
+        identity["bandIdHash"] = _band_identity_hash(RAW_BAND_ID_B,
+                                                     BAND_IDENTITY_HASH_PREFIX)
+        a = self._snap("a", exported_identity(RAW_BAND_ID_B), device_id=RAW_BAND_ID_B)
+        b = self._snap("b", identity, device_id=RAW_BAND_ID)  # row names band A
+        report = verify(str(a), str(b))
+        self.assertEqual(report.exit_code, EXIT_FAIL)
+        self.assertEqual(report.overall, "FAIL")
+        self.assertTrue(any(c.name == "snapshot_evidence" and c.status == "FAIL"
+                            for c in report.checks))
+
+    def test_exported_hash_disagreeing_with_present_checkpoint_hash_fails(self):
+        identity = raw_identity()
+        identity["checkpointDeviceIdentifierHash"] = _band_identity_hash(
+            RAW_BAND_ID, BAND_IDENTITY_HASH_PREFIX)
+        identity["bandIdHash"] = _band_identity_hash(RAW_BAND_ID_B,
+                                                     BAND_IDENTITY_HASH_PREFIX)
+        a = self._snap("a", exported_identity(RAW_BAND_ID))
+        b = self._snap("b", identity)
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_checkpoint_hash_disagreeing_with_checkpoint_identifier_fails(self):
+        identity = raw_identity(checkpointDeviceIdentifierHash=_band_identity_hash(
+            RAW_BAND_ID_B, BAND_IDENTITY_HASH_PREFIX))
+        a = self._snap("a", exported_identity(RAW_BAND_ID))
+        b = self._snap("b", identity)  # checkpoint row names band A
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    # -- Exact hash form: prefix plus lowercase 64-character hex digest -- #
+    def test_malformed_exported_hash_fails_next_to_checkpoint_evidence(self):
+        valid = _band_identity_hash(RAW_BAND_ID, BAND_IDENTITY_HASH_PREFIX)
+        cases = {
+            "wrong prefix": {"hashPrefix": "strap.band.identity.v2:"},
+            "uppercase prefix": {"hashPrefix": "STRAP.BAND.IDENTITY.V1:"},
+            "uppercase digest": {"bandIdHash": valid.upper()},
+            "wrong length": {"bandIdHash": valid[:-1]},
+            "bare digest without prefix": {"hashPrefix": "", "bandIdHash": valid},
+            "trailing whitespace": {"bandIdHash": valid + " "},
+            "prefixed digest": {"bandIdHash": BAND_IDENTITY_HASH_PREFIX + valid},
+        }
+        a = self._snap("a", exported_identity(RAW_BAND_ID))
+        for index, (label, overrides) in enumerate(cases.items()):
+            bad = raw_identity(**overrides)
+            bad.pop("checkpointDeviceIdentifierHash")
+            b = self._snap("bad-%d" % index, bad)
+            self.assertEqual(self._exit(a, b), EXIT_FAIL, msg=label)
+
+    def test_malformed_exported_hash_alone_is_inconclusive(self):
+        # No checkpoint row: the malformed hash is the only evidence, so it
+        # must stay INCONCLUSIVE (missing evidence), never PASS or FAIL.
+        bad = raw_identity(bandIdHash="not-a-hash")
+        bad.pop("checkpointDeviceIdentifierHash")
+        a = self._snap("a", exported_identity(RAW_BAND_ID))
+        b = self._snap("b", bad, device_id=None)
+        report = verify(str(a), str(b))
+        self.assertEqual(report.exit_code, EXIT_INCONCLUSIVE)
+        self.assertEqual(report.overall, "INCONCLUSIVE")
+
+    def test_exact_prefix_lowercase_hex_is_accepted(self):
+        snap = self._snap("a", exported_identity(RAW_BAND_ID))
+        identity = json.loads((snap / "manifest.json").read_text())["deviceIdentity"]
+        self.assertEqual(identity["hashPrefix"], BAND_IDENTITY_HASH_PREFIX)
+        self.assertEqual(len(identity["bandIdHash"]), 64)
+        self.assertEqual(identity["bandIdHash"], identity["bandIdHash"].lower())
+        b = self._snap("b", exported_identity(RAW_BAND_ID), build="b2")
+        self.assertEqual(self._exit(snap, b), EXIT_PASS)
 
     def test_malformed_exported_identity_never_passes(self):
         a = self._snap("a", exported_identity(RAW_BAND_ID))
