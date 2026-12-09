@@ -305,7 +305,8 @@ struct LineChart: View {
             let hi = maxY ?? (values.max() ?? 1)
             let range = max(hi - lo, 0.0001)
             let leftPad: CGFloat = yLabels.isEmpty ? 0 : AppLayout.chartAxisWidth
-            let bottomPad: CGFloat = xLabels.isEmpty ? 0 : AppLayout.chartAxisHeight
+            let axisSeparation: CGFloat = yLabels.isEmpty ? 0 : 5
+            let bottomPad: CGFloat = xLabels.isEmpty ? 0 : AppLayout.chartAxisHeight + axisSeparation
             let plotW = max(w - leftPad, 1)
             let plotH = max(h - bottomPad, 1)
             let gridFractions: [CGFloat] = yLabels.isEmpty

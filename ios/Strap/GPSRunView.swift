@@ -3,6 +3,11 @@ import MapKit
 import UIKit
 
 struct GPSRunView: View {
+    private enum ActivitySheet: String, Identifiable {
+        case history, strainTarget
+        var id: String { rawValue }
+    }
+
     @ObservedObject private var recorder = WorkoutRecorder.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -19,14 +24,13 @@ struct GPSRunView: View {
     @State private var exportURL: URL?
     @State private var exportError: String?
     @State private var exporting = false
-    @State private var showHistory = false
+    @State private var activitySheet: ActivitySheet?
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     @State private var showPicker = false
     @State private var search = ""
     @State private var activityCategory: ActivityPickerCategory = .all
     @State private var selectedActivity: ActivityKind = .run
-    @State private var showStrain = false
     @AppStorage("strap.activityStrainTargetEnabled") private var strainTargetEnabled = false
     @State private var trackRoute = true
     @State private var mapPosition: MapCameraPosition = .userLocation(fallback: .automatic)
@@ -100,7 +104,7 @@ struct GPSRunView: View {
     }
 
     var body: some View {
-        Group {
+        ZStack {
             if showsPrestart {
                 prestartView
             } else {
@@ -116,8 +120,11 @@ struct GPSRunView: View {
                 }
             }
         }
-        .sheet(isPresented: $showHistory) {
-            savedActivities
+        .sheet(item: $activitySheet) { sheet in
+            switch sheet {
+            case .history: savedActivities
+            case .strainTarget: strainTargetSheet
+            }
         }
         .onAppear { workoutScreenVisible = true; updateIdleTimer() }
         .onDisappear { workoutScreenVisible = false; restoreIdleTimer() }
@@ -133,7 +140,7 @@ struct GPSRunView: View {
 
     private var savedActivitiesButton: some View {
         Button {
-            showHistory = true
+            activitySheet = .history
         } label: {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 21, weight: .medium))
@@ -202,7 +209,7 @@ struct GPSRunView: View {
             .accessibilityIdentifier("running.savedActivities")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { showHistory = false }
+                    Button("Done") { activitySheet = nil }
                 }
             }
         }
@@ -346,7 +353,7 @@ struct GPSRunView: View {
 
                         VStack(spacing: 0) {
                             HStack(spacing: 14) {
-                                Button { showStrain = true } label: {
+                                Button { activitySheet = .strainTarget } label: {
                                     HStack(spacing: 10) {
                                         Image(systemName: "circle.dotted")
                                             .foregroundStyle(Color(red: 0.035, green: 0.60, blue: 0.93))
@@ -356,13 +363,14 @@ struct GPSRunView: View {
                                 }
                                 .buttonStyle(.plain)
                                 Spacer()
-                                Text("STRAIN TARGET")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .tracking(1.3)
-                                Toggle("STRAIN TARGET", isOn: $strainTargetEnabled)
-                                    .labelsHidden()
-                                    .toggleStyle(TransparentPrestartToggleStyle())
-                                    .accessibilityIdentifier("running.strainTargetToggle")
+                                Toggle(isOn: $strainTargetEnabled) {
+                                    Text("STRAIN TARGET")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .tracking(1.3)
+                                        .lineLimit(1)
+                                }
+                                .toggleStyle(TransparentPrestartToggleStyle())
+                                .accessibilityIdentifier("running.strainTargetToggle")
                             }
                             .padding(.horizontal, 22)
                             .frame(height: 66)
@@ -400,7 +408,6 @@ struct GPSRunView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showStrain) { strainTargetSheet }
         }
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -586,7 +593,7 @@ struct GPSRunView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 20)
 
-                Button("Done") { showStrain = false }
+                Button("Done") { activitySheet = nil }
                     .font(.system(size: 17, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)

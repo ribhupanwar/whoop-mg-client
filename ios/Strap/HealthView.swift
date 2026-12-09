@@ -197,8 +197,8 @@ struct HealthView: View {
         Button {
             selectedMetric = HealthMetricSelection(vital: reading.vital)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 7) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .top, spacing: 6) {
                     DashboardMetricIcon(symbol: healthIcon(for: reading.vital))
                         .accessibilityHidden(true)
                     Text(title)
@@ -210,7 +210,7 @@ struct HealthView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).title")
                 }
-                .frame(minHeight: 30, alignment: .topLeading)
+                .frame(minHeight: 24, alignment: .topLeading)
                 HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
                     Text(value)
                         .font(StrapTypography.metric(32, weight: .bold))
@@ -226,12 +226,13 @@ struct HealthView: View {
                             .baselineOffset(unit == "%" ? 0 : 1)
                     }
                 }
-                .frame(minHeight: 38, alignment: .bottomLeading)
+                .frame(minHeight: 36, alignment: .bottomLeading)
                 metricStatus(reading, override: status)
-                    .frame(minHeight: 22, alignment: .leading)
+                    .frame(minHeight: 20, alignment: .leading)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, minHeight: 122, alignment: .topLeading)
             .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
             .contentShape(RoundedRectangle(cornerRadius: AppLayout.controlRadius))
         }
@@ -386,7 +387,7 @@ struct HealthView: View {
             .padding(.leading, 24)
             .padding(.top, 9)
         }
-        .frame(height: 156)
+        .frame(height: 154)
         .overlay(alignment: .bottomTrailing) {
             Color.clear
                 .frame(width: 1, height: 1)
@@ -405,7 +406,7 @@ struct HealthView: View {
                     .accessibilityIdentifier("health.live.timeline")
             }
         }
-        .padding(.bottom, 13)
+        .padding(.bottom, 10)
     }
 
     private func drawHeartRateGrid(in context: GraphicsContext, size: CGSize) {
