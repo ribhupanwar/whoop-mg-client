@@ -169,7 +169,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         // Only expose a candidate percentage backed by qualified session high-signal seconds.
         let consistentCandidatePct: Double? = (highSignal.acceptedSeconds >= 5 && highSignal.candidateMean != nil)
             ? highSignal.candidateMean
-            : ((highSignal.acceptedSeconds >= 5) ? day?.oxygenCandidatePct : nil)
+            : ((highSignal.acceptedSeconds >= 5) ? day?.qualifiedOxygenCandidate : nil)
 
         let provenance: CalibrationProvenance
         let confidence: FeatureConfidence
