@@ -2,7 +2,7 @@ import Foundation
 
 /// Official source values are chart overlays, never replacement band records.
 /// Stage totals stay totals: the CSV does not establish epoch-level staging.
-struct WhoopImportedDay {
+struct WhoopImportedDay: Equatable {
     let dateKey: String
     var recovery: Double?
     var strain: Double?
