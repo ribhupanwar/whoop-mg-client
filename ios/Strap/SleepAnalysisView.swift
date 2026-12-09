@@ -14,6 +14,7 @@ struct SleepAnalysisView: View {
     @State private var historyOffset = 0
     @State private var recoveryExportURL: URL?
     @State private var sleepExportURL: URL?
+    @State private var stagingExportURLs: [URL] = []
     @State private var sleepExportError: String?
     @State private var preparingSleepExport = false
     @State private var showSleepEditor = false
@@ -687,6 +688,7 @@ struct SleepAnalysisView: View {
     private func clearExportLinks() {
         sleepExportURL = nil
         recoveryExportURL = nil
+        stagingExportURLs = []
         sleepExportError = nil
     }
 
@@ -751,6 +753,33 @@ struct SleepAnalysisView: View {
                 if let recoveryExportURL {
                     ShareLink("Share Recovery JSON", item: recoveryExportURL)
                     Hint("Contains personal sleep and Recovery data. It stays on this device until you choose to share it.")
+                }
+                Button {
+                    preparingSleepExport = true
+                    sleepExportError = nil
+                    stagingExportURLs = []
+                    let requestedSession = store.band.latestSleepSession
+                    Task {
+                        defer { preparingSleepExport = false }
+                        do {
+                            let urls = try await store.band.exportSleepStagingDiagnostics()
+                            guard store.band.latestSleepSession == requestedSession else { return }
+                            stagingExportURLs = urls
+                        } catch {
+                            guard store.band.latestSleepSession == requestedSession else { return }
+                            sleepExportError = error.localizedDescription
+                        }
+                    }
+                } label: {
+                    Label("Export Sleep Staging Diagnostics", systemImage: "square.and.arrow.up")
+                }
+                .accessibilityIdentifier("sleep.exportStagingDiagnostics")
+                .disabled(preparingSleepExport || store.band.isAnalyzingHistory || store.band.isReconcilingSleepUpgrade)
+                if !stagingExportURLs.isEmpty {
+                    ShareLink(items: stagingExportURLs) {
+                        Label("Share staging CSV files", systemImage: "square.and.arrow.up")
+                    }
+                    Hint("Contains raw archived sensor data and experimental V1/V2 replay traces. These estimates do not change your saved sleep or Recovery. Share only when you choose.")
                 }
                 if let sleepExportError { Hint(sleepExportError) }
             }
