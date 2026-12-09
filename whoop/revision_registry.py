@@ -39,7 +39,7 @@ Support vocabulary
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 from . import records
@@ -57,11 +57,17 @@ class RevisionSpec:
     support: str
     availability: tuple[str, ...]
     alias_of: int | None = None
+    parent_revision: int | None = None
     notes: str = ""
 
     @property
     def is_implemented(self) -> bool:
-        return self.decode is not None
+        """Whether this exact top-level on-wire revision has a decoder.
+
+        Nested layouts (R22 tag 9) and vendor naming aliases are not top-level
+        decoder support and must never be used to re-tag arbitrary packets.
+        """
+        return self.decode is not None and self.parent_revision is None and self.alias_of is None
 
     @property
     def is_scored(self) -> bool:
@@ -75,12 +81,8 @@ _CONSUMERS: dict[int, tuple[str, ...]] = {
         "whoop.steps.step_total",
         "whoop.health (Recovery/Sleep/RHR/HRV)",
     ),
-    26: ("whoop.research_v26_pulse", "whoop.research_v26_cross_decoder"),
     20: ("whoop.records.V20DrainQuality",),
-    21: ("whoop.raw_pipeline_diagnostics (IMU)",),
-    22: ("whoop.research_v26_cross_decoder",),
-    16: ("whoop.research_r16_replay",),
-    17: ("whoop.research_r17_parity",),
+    21: ("whoop.raw_pipeline_diagnostics.RawPipelineAudit",),
 }
 
 
@@ -102,10 +104,11 @@ REGISTRY: dict[int, RevisionSpec] = {
         decode=_r22_v9,
         evidence="reference_derived",
         support="research_only",
-        availability=("optical", "motion"),
+        availability=("optical",),
+        parent_revision=22,
         notes=(
-            "Sub-layout of revision 22 (tag/subversion selection). Layout from "
-            "OpenStrap/NOOP reference; no revision-9-tagged frame in retained captures."
+            "Nested R22 tag-9/sub0 queued-optical layout from OpenStrap/NOOP. "
+            "It is not evidence for a top-level revision-9 packet."
         ),
     ),
     10: RevisionSpec(
@@ -166,10 +169,13 @@ REGISTRY: dict[int, RevisionSpec] = {
         transport_packet_types=(0x2F, 0x2B),
         expected_inner_length=records.R17_FIXED_LEN,
         decode=records.decode_r17,
-        evidence="reference_derived",
+        evidence="observed_hardware",
         support="diagnostics_only",
         availability=("ecg", "hrv_raw"),
-        notes="HRV-related word kept raw; units unresolved (NOOP PROTOCOL_ECG).",
+        notes=(
+            "CRC-validated live R17 packets exist in retained local captures. "
+            "HRV-related word stays raw; units remain unresolved (NOOP PROTOCOL_ECG)."
+        ),
     ),
     18: RevisionSpec(
         revision=18,
@@ -237,14 +243,14 @@ REGISTRY: dict[int, RevisionSpec] = {
         family="gen5-historical",
         transport_packet_types=(0x2F,),
         expected_inner_length=records.V18_INNER_LEN,
-        decode=records.decode_v18,
+        decode=None,
         evidence="vendor_alias",
         support="alias",
         availability=("heart_rate", "rr"),
         alias_of=18,
         notes=(
-            "Vendor binary calls the 1 Hz summary Rev24; historical frames are "
-            "tagged 18. No revision-24-tagged inner frame observed in retained captures."
+            "Vendor naming alias only; historical Gen5 summaries are tagged 18. "
+            "No alias byte-rewriting is permitted without a genuine R24 packet."
         ),
     ),
     25: RevisionSpec(
@@ -269,7 +275,7 @@ REGISTRY: dict[int, RevisionSpec] = {
         evidence="observed_hardware",
         support="diagnostics_only",
         availability=("optical",),
-        notes="Delta-coded; 20-bit anchor + 24 int16 deltas. Pulse is shadow-only.",
+        notes="Delta-coded optical evidence; pulse/respiration estimators are research-only.",
     ),
 }
 
@@ -322,6 +328,7 @@ def registry_rows() -> list[dict]:
                 "support": spec.support,
                 "scored": spec.is_scored,
                 "alias_of": spec.alias_of,
+                "parent_revision": spec.parent_revision,
                 "availability": list(spec.availability),
                 "consumers": list(consumers_for(revision)),
                 "notes": spec.notes,

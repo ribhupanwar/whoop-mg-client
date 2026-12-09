@@ -21,7 +21,13 @@ import unittest
 from pathlib import Path
 
 from whoop.framing import GEN5_PROFILE, build_frame
-from whoop.records import V18_INNER_LEN, V20_INNER_LEN, V21_INNER_LEN, V26_INNER_LEN
+from whoop.records import (
+    R17_FIXED_LEN,
+    V18_INNER_LEN,
+    V20_INNER_LEN,
+    V21_INNER_LEN,
+    V26_INNER_LEN,
+)
 from whoop.revision_registry import (
     ARCHIVE_REVISIONS,
     IMPLEMENTED_REVISIONS,
@@ -57,9 +63,9 @@ def _header(version: int, unix: int = 1795480000, idx: int = 100) -> bytearray:
     return buf
 
 
-def _v18(unix: int = 1795480000, hr: int = 62, rr: int = 960) -> bytes:
+def _v18(unix: int = 1795480000, hr: int = 62, rr: int = 960, idx: int | None = None) -> bytes:
     buf = bytearray(V18_INNER_LEN)
-    buf[:13] = _header(18, unix=unix)
+    buf[:13] = _header(18, unix=unix, idx=unix if idx is None else idx)
     buf[14] = hr
     buf[15] = 1
     struct.pack_into("<h", buf, 16, rr)
@@ -78,17 +84,29 @@ def _v20(unix: int = 1795480000) -> bytes:
     buf = bytearray(V20_INNER_LEN)
     buf[:13] = _header(20, unix=unix)
     struct.pack_into("<H", buf, 15, 100)
+    buf[18] = 2
+    struct.pack_into("<2i", buf, 39, 100, 200)
     return bytes(buf)
 
 
-def _v21(unix: int = 1795480000, pkt: int = 0x2F) -> bytes:
+def _v21(unix: int = 1795480000, pkt: int = 0x2F, idx: int = 200) -> bytes:
     buf = bytearray(V21_INNER_LEN)
     buf[0] = pkt
     buf[1] = 21
     buf[2] = 0x80
-    struct.pack_into("<IIH", buf, 3, 200, unix, 0)
+    struct.pack_into("<IIH", buf, 3, idx, unix, 0)
     struct.pack_into("<H", buf, 16, 10)
     struct.pack_into("<H", buf, 622, 10)
+    return bytes(buf)
+
+
+def _r17(unix: int = 1795480000, samples=(120, -45), idx: int = 99) -> bytes:
+    buf = bytearray(R17_FIXED_LEN + 2 * len(samples))
+    buf[0], buf[1], buf[2] = 0x2B, 17, 0x80
+    struct.pack_into("<IIH", buf, 3, idx, unix, 0)
+    struct.pack_into("<H", buf, 24, len(samples))
+    for index, sample in enumerate(samples):
+        struct.pack_into("<h", buf, R17_FIXED_LEN + 2 * index, sample)
     return bytes(buf)
 
 
@@ -143,8 +161,9 @@ class RevisionRegistryTests(unittest.TestCase):
         self.assertEqual(spec.evidence, "vendor_alias")
         self.assertEqual(spec.alias_of, 18)
         self.assertEqual(resolve(24).revision, 18)
-        # A 110-byte v18 payload decodes under the Rev24 alias.
-        self.assertIsNotNone(spec.decode(_v18()))
+        # Naming aliases never rewrite an unobserved on-wire revision.
+        self.assertIsNone(spec.decode)
+        self.assertFalse(spec.is_implemented)
 
 
 class FrameClassificationTests(unittest.TestCase):
@@ -208,8 +227,8 @@ class ChainVerificationTests(unittest.TestCase):
 
     def test_high_rate_family_allows_same_second(self):
         frames = [
-            CapturedFrame("fd4b0005_data", _v21(unix=1795480000)),
-            CapturedFrame("fd4b0005_data", _v21(unix=1795480000)),
+            CapturedFrame("fd4b0005_data", _v21(unix=1795480000, idx=200)),
+            CapturedFrame("fd4b0005_data", _v21(unix=1795480000, idx=201)),
         ]
         chains = verify_frames(frames)
         self.assertEqual(chains[21].duplicate_frames, 0)
@@ -280,7 +299,7 @@ def _make_archive(path: Path, rows, live_rr=()):
 
 def _v18_payload(unix):
     return json.dumps({
-        "header": {"version": 18, "recordIndex": unix, "unix": unix, "subsecQ15": 0},
+        "header": {"version": 18, "flags": 128, "recordIndex": unix, "unix": unix, "subsecQ15": 0},
         "heartRate": 62,
         "unix": unix,
     }).encode()
@@ -361,6 +380,148 @@ class ArchiveAuditTests(unittest.TestCase):
             self.assertTrue(v18["observed_in_capture"])
             self.assertEqual(v18["stage_reached"], "consumer")
             self.assertEqual(report["persisted"]["hydrated_v18"], 1)
+
+
+class EventCaptureAndIntegrityTests(unittest.TestCase):
+    def test_event_notify_and_crc_frame_are_one_observation(self):
+        inner = _r17()
+        wire = build_frame(inner, GEN5_PROFILE)
+        lines = [
+            json.dumps({"event": "notify", "uuid": DATA_UUID, "hex": wire.hex()}),
+            json.dumps({"event": "frame", "uuid": DATA_UUID, "crc_ok": True, "inner_hex": inner.hex()}),
+        ]
+        replay = CaptureReplay()
+        replay.ingest_lines(lines)
+        self.assertEqual(len(replay.frames), 1)
+        self.assertEqual(replay.mirrored_frames, 1)
+        chains = verify_frames(replay.frames)
+        self.assertEqual(chains[17].frames_crc_valid, 1)
+        self.assertEqual(chains[17].frames_decoded, 1)
+        self.assertEqual(chains[17].sensor_samples["ecg_filtered_samples"], 2)
+        self.assertEqual(chains[17].sensor_samples["ecg_nonzero_samples"], 2)
+
+    def test_event_only_frame_is_not_lost_when_capture_mixes_formats(self):
+        replay = CaptureReplay()
+        replay.ingest_lines(
+            _frame_jsonl([_v18()])
+            + [json.dumps({"event": "frame", "uuid": DATA_UUID, "crc_ok": True, "inner_hex": _r17().hex()})]
+        )
+        self.assertEqual(len(replay.frames), 2)
+        chains = verify_frames(replay.frames)
+        self.assertEqual(chains[18].frames_decoded, 1)
+        self.assertEqual(chains[17].frames_decoded, 1)
+
+    def test_crc_failed_event_is_received_but_never_validated_or_decoded(self):
+        replay = CaptureReplay()
+        replay.ingest_lines(
+            [json.dumps({"event": "frame", "uuid": DATA_UUID, "crc_ok": False, "inner_hex": _r17().hex()})]
+        )
+        self.assertEqual(replay.crc_rejected_frames, 1)
+        chains = verify_frames(replay.frames)
+        self.assertEqual(chains[17].frames_received, 1)
+        self.assertEqual(chains[17].frames_crc_valid, 0)
+        self.assertEqual(chains[17].frames_decoded, 0)
+        self.assertEqual(chains[17].crc_rejected, 1)
+
+    def test_empty_r17_packet_does_not_claim_ecg_availability(self):
+        chains = verify_frames([CapturedFrame("fd4b0005_data", _r17(samples=()))])
+        self.assertEqual(chains[17].frames_decoded, 1)
+        self.assertNotIn("ecg_filtered_samples", chains[17].sensor_samples)
+        self.assertEqual(chains[17].empty_signals["ecg_samples"], 1)
+
+    def test_type40_revision_two_is_not_misidentified_as_target_v2(self):
+        chains = verify_frames([CapturedFrame("fd4b0005_data", bytes([0x28, 2]) + bytes(18))])
+        self.assertEqual(chains, {})
+
+    def test_exact_duplicate_conflicting_identity_and_gap_are_distinct(self):
+        original = _v18(unix=1795480000)
+        changed = bytearray(original)
+        changed[14] = 63
+        chains = verify_frames(
+            [
+                CapturedFrame("fd4b0005_data", original),
+                CapturedFrame("fd4b0005_data", original),
+                CapturedFrame("fd4b0005_data", bytes(changed)),
+                CapturedFrame("fd4b0005_data", _v18(unix=1795480003)),
+            ]
+        )
+        self.assertEqual(chains[18].duplicate_frames, 1)
+        self.assertEqual(chains[18].conflicting_frames, 1)
+        self.assertEqual(chains[18].duplicate_timestamps, 2)
+        self.assertEqual(chains[18].timestamp_gap_seconds, 2)
+
+    def test_nested_r22_v9_is_not_a_top_level_v9_decoder(self):
+        inner = _header(9) + bytes(176 - 13)
+        revision, spec, rejection = classify_frame(inner)
+        self.assertEqual(revision, 9)
+        self.assertFalse(spec.is_implemented)
+        self.assertIn("nested", rejection)
+
+
+class ExactPersistenceTests(unittest.TestCase):
+    def test_unrelated_archive_row_does_not_complete_capture_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.jsonl"
+            capture.write_text("\n".join(_frame_jsonl([_v18(idx=1)])), encoding="utf-8")
+            db = Path(tmp) / "history.sqlite"
+            _make_archive(db, [(1795480000, _v18_payload(1795480000))])
+            report = verify_capture(capture, archive=db)
+            row = next(row for row in report["revisions"] if row["revision"] == 18)
+            self.assertEqual(row["frames_persisted"], 0)
+            self.assertEqual(row["frames_consumed"], 0)
+            self.assertEqual(row["stage_reached"], "decoded")
+            self.assertEqual(row["discarded_validated_records"], 1)
+
+    def test_no_archive_does_not_fabricate_persistence_or_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.jsonl"
+            capture.write_text("\n".join(_frame_jsonl([_v18()])), encoding="utf-8")
+            report = verify_capture(capture)
+            row = next(row for row in report["revisions"] if row["revision"] == 18)
+            self.assertEqual(row["frames_persisted"], 0)
+            self.assertEqual(row["frames_hydrated"], 0)
+            self.assertEqual(row["frames_consumed"], 0)
+            self.assertFalse(row["archive_checked"])
+
+    def test_exact_raw_revision_row_hydrates_and_reaches_diagnostic_consumer(self):
+        inner = _v20()
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.jsonl"
+            capture.write_text("\n".join(_frame_jsonl([inner])), encoding="utf-8")
+            db = Path(tmp) / "history.sqlite"
+            _make_archive(db, [])
+            con = sqlite3.connect(db)
+            con.execute(
+                "INSERT INTO revision_evidence VALUES (?,?,?,?,?,?)",
+                ("fixture", 20, 1795480000, 0, 100, inner),
+            )
+            con.commit()
+            con.close()
+            report = verify_capture(capture, archive=db)
+            row = next(row for row in report["revisions"] if row["revision"] == 20)
+            self.assertEqual(row["frames_persisted"], 1)
+            self.assertEqual(row["frames_hydrated"], 1)
+            self.assertEqual(row["frames_consumed"], 1)
+            self.assertEqual(row["consumer_kind"], "diagnostic")
+            self.assertGreater(row["observed_sensor_samples"]["optical_adc_samples"], 0)
+
+    def test_conflicting_raw_revision_payloads_are_detected(self):
+        first = _v20()
+        second = bytearray(first)
+        second[18] = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "history.sqlite"
+            _make_archive(db, [])
+            con = sqlite3.connect(db)
+            for source, payload in (("one", first), ("two", bytes(second))):
+                con.execute(
+                    "INSERT INTO revision_evidence VALUES (?,?,?,?,?,?)",
+                    (source, 20, 1795480000, 0, 100, payload),
+                )
+            con.commit()
+            con.close()
+            audit = audit_archive(db)
+            self.assertEqual(audit.cross_source_revision_conflicts, 1)
 
 
 if __name__ == "__main__":

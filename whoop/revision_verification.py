@@ -1,44 +1,36 @@
-"""Independent local verification and replay harness for WHOOP Gen5 revisions.
+"""Independent local verification and replay for WHOOP Gen5 record revisions.
 
-The harness audits a retained capture *end to end* for every known historical
-record revision:
+The harness audits retained captures and SQLite archives through:
 
-    Received -> CRC validated -> correctly identified -> decoded -> persisted
-             -> hydrated -> production consumer
+    received -> CRC validated -> identified -> decoded -> persisted -> hydrated
+             -> production/diagnostic consumer
 
-It reuses the production protocol decoders (``whoop.framing``,
-``whoop.raw_pipeline_diagnostics``, ``whoop.records``) instead of re-deriving
-wire layouts. For each revision it reports whether the whole chain is proven
-on real bytes, and separates that from synthetic fixtures and from assumptions
-that have no retained frame behind them.
-
-Design rules
-------------
-* Never fabricate a record to make a revision look "observed". ``synthetic``
-  fixtures are tagged as such and never count as hardware evidence.
-* Never present a vendor alias (e.g. Rev24) as a distinct on-wire layout.
-* Never claim a scored physiological consumer exists when the revision is
-  diagnostics-only.
-* Duplicate frames, timestamp discontinuities, missing fields, discarded
-  validated records and cross-source contamination are first-class findings.
-
-This module is pure standard-library and imports no Bluetooth dependency, so it
-runs on every CI runner.
+It uses the production framing and record decoders. It does not invent layouts,
+promote synthetic fixtures to hardware evidence, or treat an unrelated archive
+row as proof that a captured record survived. Reports contain counts and
+availability flags, not raw physiological measurements or device identifiers.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import struct
+import math
+import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .framing import GEN5_PROFILE, FrameReassembler, parse_frame
-from .raw_pipeline_diagnostics import decode_dedicated_imu_raw, short_characteristic_name
-from .records import V18Sample
+from .framing import GEN5_PROFILE, FrameReassembler, pad_inner
+from .raw_pipeline_diagnostics import RawPipelineAudit, short_characteristic_name
+from .records import (
+    RecordHeader,
+    V18Sample,
+    V20DrainQuality,
+)
 from .revision_registry import (
+    ARCHIVE_REVISIONS,
     REGISTRY,
     RevisionSpec,
     consumers_for,
@@ -57,7 +49,6 @@ STAGE_DECODED = "decoded"
 STAGE_PERSISTED = "persisted"
 STAGE_HYDRATED = "hydrated"
 STAGE_CONSUMER = "consumer"
-
 STAGES = (
     STAGE_RECEIVED,
     STAGE_CRC,
@@ -68,32 +59,64 @@ STAGES = (
     STAGE_CONSUMER,
 )
 
-# v18 fields that a persisted record must carry to be a complete 1 Hz sample.
-REQUIRED_V18_FIELDS = ("heart_rate", "unix", "record_index")
-OPTIONAL_V18_FIELDS = (
-    "rr_intervals_ms",
-    "dynamic_accel_g",
-    "gravity_g",
-    "skin_temp_c",
-    "step_motion_counter",
-    "sleep_state",
-)
+
+def _digest(payload: bytes) -> bytes:
+    return hashlib.blake2b(payload, digest_size=16).digest()
+
+
+def _u16(payload: bytes, offset: int) -> int:
+    return int.from_bytes(payload[offset : offset + 2], "little")
+
+
+def _u32(payload: bytes, offset: int) -> int:
+    return int.from_bytes(payload[offset : offset + 4], "little")
+
+
+def _raw_identity(inner: bytes) -> tuple[int, int, int, int, bytes] | None:
+    """Return the exact identity used by ``revision_evidence``.
+
+    Tuple order is revision, epoch, subsecond, sequence, payload digest. Live
+    Type-43 packets also have the header fields, but production's bounded raw
+    revision archive accepts only Type-47 records.
+    """
+    if len(inner) < 13 or inner[0] != 0x2F or inner[1] not in ARCHIVE_REVISIONS:
+        return None
+    return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3), _digest(inner))
+
+
+def _header_identity(inner: bytes) -> tuple[int, int, int, int] | None:
+    """Return revision, epoch, subsecond and sequence for duplicate analysis."""
+    if len(inner) < 13 or inner[0] not in (0x2B, 0x2F):
+        return None
+    return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3))
 
 
 @dataclass(frozen=True)
 class CapturedFrame:
-    """One CRC-validated inner frame with the characteristic it arrived on."""
+    """One inner frame and its integrity provenance.
+
+    ``source`` describes the capture encoding, not the sensor or device.
+    ``crc_validated`` is true only after reassembly or an explicit capture CRC
+    assertion. Synthetic fixtures can exercise decoders but never become
+    hardware evidence even when wrapped in a valid test frame.
+    """
 
     characteristic: str
     inner: bytes
     source: str = "capture"
     synthetic: bool = False
+    crc_validated: bool = True
+
+
+@dataclass(frozen=True)
+class DecodedFrame:
+    frame: CapturedFrame
+    revision: int
+    record: object
 
 
 @dataclass
 class RevisionChain:
-    """Observed evidence for one revision's full pipeline chain."""
-
     revision: int
     label: str
     frames_received: int = 0
@@ -103,68 +126,153 @@ class RevisionChain:
     frames_persisted: int = 0
     frames_hydrated: int = 0
     frames_consumed: int = 0
+    synthetic_frames: int = 0
+    crc_rejected: int = 0
+    unsupported_frames: int = 0
     decode_failures: int = 0
     duplicate_frames: int = 0
     timestamp_discontinuities: int = 0
+    timestamp_gap_events: int = 0
+    timestamp_gap_seconds: int = 0
     missing_fields: Counter = field(default_factory=Counter)
+    empty_signals: Counter = field(default_factory=Counter)
+    sensor_samples: Counter = field(default_factory=Counter)
+    consumer_errors: Counter = field(default_factory=Counter)
+    consumer_results: dict = field(default_factory=dict)
+    consumer_kind: str = "none"
+    archive_checked: bool = False
     ordered_unix: list[int] = field(default_factory=list)
-    observed_unix: set = field(default_factory=set)
+    observed_unix: set[int] = field(default_factory=set)
+    _digests: set[bytes] = field(default_factory=set, repr=False)
+    _identities: dict[tuple[int, int, int, int], set[bytes]] = field(
+        default_factory=lambda: defaultdict(set), repr=False
+    )
+    _timestamp_counts: Counter = field(default_factory=Counter, repr=False)
+    _last_time: float | None = field(default=None, repr=False)
 
     def mark(self, stage: str) -> None:
-        if stage == STAGE_RECEIVED:
-            self.frames_received += 1
-        elif stage == STAGE_CRC:
-            self.frames_crc_valid += 1
-        elif stage == STAGE_IDENTIFIED:
-            self.frames_identified += 1
-        elif stage == STAGE_DECODED:
-            self.frames_decoded += 1
-        elif stage == STAGE_PERSISTED:
-            self.frames_persisted += 1
-        elif stage == STAGE_HYDRATED:
-            self.frames_hydrated += 1
-        elif stage == STAGE_CONSUMER:
-            self.frames_consumed += 1
+        attribute = {
+            STAGE_RECEIVED: "frames_received",
+            STAGE_CRC: "frames_crc_valid",
+            STAGE_IDENTIFIED: "frames_identified",
+            STAGE_DECODED: "frames_decoded",
+            STAGE_PERSISTED: "frames_persisted",
+            STAGE_HYDRATED: "frames_hydrated",
+            STAGE_CONSUMER: "frames_consumed",
+        }[stage]
+        setattr(self, attribute, getattr(self, attribute) + 1)
 
-    def note_timestamp(self, unix: int | None, *, one_per_second: bool = True) -> None:
-        """Track cross-record time integrity with the revision's own cadence.
-
-        ``one_per_second`` is true only for 1 Hz summaries (v18/R24), where a
-        repeated unix is a true duplicate. High-rate families (v20 five blocks,
-        v21 six IMU blocks, v26 waveform) legitimately emit many frames per
-        second, so repeats are expected and out-of-order seconds are the only
-        discontinuity signal.
-        """
-        if unix is None or not (MIN_PLAUSIBLE_UNIX <= unix <= MAX_PLAUSIBLE_UNIX):
-            return
-        newest = self.ordered_unix[-1] if self.ordered_unix else None
-        if one_per_second:
-            if unix in self.observed_unix:
-                self.duplicate_frames += 1
-                return
-            self.observed_unix.add(unix)
-            if newest is not None and unix < newest:
-                self.timestamp_discontinuities += 1
-            self.ordered_unix.append(unix)
-            return
-        # High-rate: only a brand-new second updates the frontier; an earlier
-        # second arriving after a later one is an out-of-order discontinuity.
-        if unix in self.observed_unix:
-            return
-        self.observed_unix.add(unix)
-        if newest is not None and unix < newest:
-            self.timestamp_discontinuities += 1
-        else:
-            self.ordered_unix.append(unix)
-
-    def note_duplicate_timestamp(self, unix: int | None) -> None:
-        """Count a repeated timestamp seen by a *different* importer."""
-        if unix is not None and unix in self.observed_unix:
+    def note_validated(self, inner: bytes) -> None:
+        digest = _digest(inner)
+        if digest in self._digests:
             self.duplicate_frames += 1
+        else:
+            self._digests.add(digest)
+        identity = _header_identity(inner)
+        if identity is not None:
+            self._identities[identity].add(digest)
+
+    @property
+    def conflicting_frames(self) -> int:
+        """Same revision/time/sequence identity carrying different bytes."""
+        return sum(len(digests) - 1 for digests in self._identities.values() if len(digests) > 1)
+
+    @property
+    def duplicate_timestamps(self) -> int:
+        """Repeated seconds in the 1 Hz V18/V26 streams.
+
+        V20/V21 legitimately carry several buffers per second and therefore do
+        not contribute to this counter.
+        """
+        return sum(count - 1 for count in self._timestamp_counts.values() if count > 1)
+
+    @property
+    def discarded_validated_records(self) -> int:
+        if not self.archive_checked:
+            return 0
+        return max(0, self.frames_decoded - self.frames_persisted)
+
+    def note_decoded(self, decoded: object, inner: bytes) -> None:
+        unix = _decoded_unix(decoded)
+        if unix is not None:
+            self.observed_unix.add(unix)
+            if self.revision in (18, 26):
+                self._timestamp_counts[unix] += 1
+            subsec = _u16(inner, 11) if len(inner) >= 13 else 0
+            current = unix + subsec / 32768.0
+            if self._last_time is not None:
+                if current < self._last_time:
+                    self.timestamp_discontinuities += 1
+                elif self.revision in (18, 26):
+                    gap = int(current - self._last_time)
+                    if gap > 1:
+                        self.timestamp_gap_events += 1
+                        self.timestamp_gap_seconds += gap - 1
+            self._last_time = current
+            self.ordered_unix.append(unix)
+            if not MIN_PLAUSIBLE_UNIX <= unix <= MAX_PLAUSIBLE_UNIX:
+                self.missing_fields["plausible_unix"] += 1
+        if len(inner) >= 13 and _u16(inner, 11) >= 32768:
+            self.missing_fields["valid_subsec_q15"] += 1
+        _audit_sensor_availability(self, decoded)
+
+    def merge(self, other: "RevisionChain") -> None:
+        """Merge independent capture chains without inventing inter-file gaps."""
+        for digest in other._digests:
+            if digest in self._digests:
+                self.duplicate_frames += 1
+            else:
+                self._digests.add(digest)
+        for identity, digests in other._identities.items():
+            self._identities[identity].update(digests)
+        for name in (
+            "frames_received",
+            "frames_crc_valid",
+            "frames_identified",
+            "frames_decoded",
+            "frames_persisted",
+            "frames_hydrated",
+            "frames_consumed",
+            "synthetic_frames",
+            "crc_rejected",
+            "unsupported_frames",
+            "decode_failures",
+            "timestamp_discontinuities",
+            "timestamp_gap_events",
+            "timestamp_gap_seconds",
+        ):
+            setattr(self, name, getattr(self, name) + getattr(other, name))
+        for counter_name in (
+            "missing_fields",
+            "empty_signals",
+            "sensor_samples",
+            "consumer_errors",
+        ):
+            getattr(self, counter_name).update(getattr(other, counter_name))
+        self._timestamp_counts.update(other._timestamp_counts)
+        self.observed_unix.update(other.observed_unix)
+        self.ordered_unix.extend(other.ordered_unix)
+        self.archive_checked = self.archive_checked or other.archive_checked
+        if self.consumer_kind == "none":
+            self.consumer_kind = other.consumer_kind
+        for key, value in other.consumer_results.items():
+            if key.endswith("_frames") or key.endswith("_beats") or key.endswith("_calls"):
+                self.consumer_results[key] = self.consumer_results.get(key, 0) + value
+            else:
+                self.consumer_results[key] = self.consumer_results.get(key, False) or value
 
     def stage_reached(self) -> str:
         for stage in reversed(STAGES):
-            if getattr(self, f"frames_{_stage_attr(stage)}") > 0:
+            attribute = {
+                STAGE_RECEIVED: "frames_received",
+                STAGE_CRC: "frames_crc_valid",
+                STAGE_IDENTIFIED: "frames_identified",
+                STAGE_DECODED: "frames_decoded",
+                STAGE_PERSISTED: "frames_persisted",
+                STAGE_HYDRATED: "frames_hydrated",
+                STAGE_CONSUMER: "frames_consumed",
+            }[stage]
+            if getattr(self, attribute) > 0:
                 return stage
         return "none"
 
@@ -175,16 +283,30 @@ class RevisionChain:
             issues.append("crc_valid_frames_not_identified")
         if self.frames_identified and not self.frames_decoded and spec and spec.is_implemented:
             issues.append("identified_frames_failed_decode")
-        if self.frames_decoded and not self.frames_persisted and spec and spec.is_scored:
-            issues.append("decoded_scored_frames_not_persisted")
-        if self.frames_persisted and not self.frames_hydrated:
-            issues.append("persisted_frames_not_hydrated")
+        if self.decode_failures:
+            issues.append(f"decode_failures={self.decode_failures}")
+        if self.discarded_validated_records:
+            issues.append(f"decoded_records_not_in_archive={self.discarded_validated_records}")
+        if self.frames_persisted > self.frames_hydrated:
+            issues.append(f"persisted_not_hydrated={self.frames_persisted - self.frames_hydrated}")
         if self.duplicate_frames:
             issues.append(f"duplicate_frames={self.duplicate_frames}")
+        if self.duplicate_timestamps:
+            issues.append(f"duplicate_timestamps={self.duplicate_timestamps}")
+        if self.conflicting_frames:
+            issues.append(f"conflicting_frame_identities={self.conflicting_frames}")
         if self.timestamp_discontinuities:
             issues.append(f"timestamp_discontinuities={self.timestamp_discontinuities}")
+        if self.timestamp_gap_events:
+            issues.append(
+                f"timestamp_gaps={self.timestamp_gap_events},seconds={self.timestamp_gap_seconds}"
+            )
         if sum(self.missing_fields.values()):
             issues.append("missing_fields=" + ",".join(sorted(self.missing_fields)))
+        if self.unsupported_frames:
+            issues.append(f"unsupported_or_unexpected_frames={self.unsupported_frames}")
+        if self.consumer_errors:
+            issues.append("consumer_errors=" + ",".join(sorted(self.consumer_errors)))
         return issues
 
     def to_dict(self) -> dict:
@@ -199,84 +321,179 @@ class RevisionChain:
             "frames_persisted": self.frames_persisted,
             "frames_hydrated": self.frames_hydrated,
             "frames_consumed": self.frames_consumed,
+            "synthetic_frames": self.synthetic_frames,
+            "crc_rejected": self.crc_rejected,
+            "unsupported_frames": self.unsupported_frames,
             "decode_failures": self.decode_failures,
             "duplicate_frames": self.duplicate_frames,
+            "duplicate_timestamps": self.duplicate_timestamps,
+            "conflicting_frames": self.conflicting_frames,
             "timestamp_discontinuities": self.timestamp_discontinuities,
+            "timestamp_gap_events": self.timestamp_gap_events,
+            "timestamp_gap_seconds": self.timestamp_gap_seconds,
+            "discarded_validated_records": self.discarded_validated_records,
+            "archive_checked": self.archive_checked,
             "missing_field_counts": dict(self.missing_fields),
+            "empty_signal_counts": dict(self.empty_signals),
+            "observed_sensor_samples": dict(self.sensor_samples),
+            "consumer_kind": self.consumer_kind,
+            "consumer_errors": dict(self.consumer_errors),
+            "consumer_results": self.consumer_results,
             "issues": self.failures(),
         }
 
 
-def _stage_attr(stage: str) -> str:
-    return {
-        STAGE_RECEIVED: "received",
-        STAGE_CRC: "crc_valid",
-        STAGE_IDENTIFIED: "identified",
-        STAGE_DECODED: "decoded",
-        STAGE_PERSISTED: "persisted",
-        STAGE_HYDRATED: "hydrated",
-        STAGE_CONSUMER: "consumed",
-    }[stage]
-
-
-def _audit_v18_fields(sample: V18Sample, chain: RevisionChain) -> None:
-    """Flag structurally missing fields, not physiologically absent ones.
-
-    ``heart_rate == 0`` is the documented "absent / off-skin" value, and a
-    ``record_index`` of 0 can occur at the start of a band epoch. Only flag a
-    field that a well-formed v18 record must always carry: an out-of-window
-    unix or a score-relevant field that is ``None`` when HR is present.
-    """
-    if not (MIN_PLAUSIBLE_UNIX <= sample.unix <= MAX_PLAUSIBLE_UNIX):
-        chain.missing_fields["unix"] += 1
-    if sample.heart_rate and sample.dynamic_accel_g is None:
-        chain.missing_fields["dynamic_accel_g"] += 1
-    if sample.heart_rate and sample.rr_intervals_ms is None:
-        chain.missing_fields["rr_intervals_ms"] += 1
-
-
 def _decoded_unix(decoded: object) -> int | None:
-    if isinstance(decoded, V18Sample):
-        return decoded.unix
     header = getattr(decoded, "header", None)
-    if header is not None and getattr(header, "unix", None):
+    if header is not None and getattr(header, "unix", None) is not None:
         return int(header.unix)
     unix = getattr(decoded, "unix", None)
-    return int(unix) if unix else None
+    return int(unix) if unix is not None else None
+
+
+def _audit_sensor_availability(chain: RevisionChain, decoded: object) -> None:
+    """Count real decoded samples; never equate a layout label with a signal."""
+    revision = chain.revision
+    if isinstance(decoded, V18Sample):
+        if decoded.heart_rate > 0:
+            chain.sensor_samples["optical_summary_records"] += 1
+        if decoded.rr_intervals_ms:
+            chain.sensor_samples["rr_intervals"] += len(decoded.rr_intervals_ms)
+        else:
+            chain.empty_signals["rr_intervals"] += 1
+        if decoded.dynamic_accel_g is not None or decoded.gravity_g is not None:
+            chain.sensor_samples["motion_summary_records"] += 1
+        if decoded.native_resp_rate_rpm is not None:
+            chain.sensor_samples["native_respiratory_rate_values"] += 1
+        if decoded.spo2_candidate_pct is not None:
+            chain.sensor_samples["spo2_candidates_unvalidated"] += 1
+        return
+    if revision == 16:
+        samples = getattr(decoded, "samples", ())
+        chain.sensor_samples["ecg_raw_codes"] += len(samples)
+        chain.sensor_samples["ecg_nonzero_codes"] += sum(
+            getattr(sample, "code", 0) != 0 for sample in samples
+        )
+        chain.sensor_samples["ecg_lead_i_samples"] += len(getattr(decoded, "lead_i", ()))
+        chain.sensor_samples["ecg_lead_q_samples"] += len(getattr(decoded, "lead_q", ()))
+        if not samples:
+            chain.empty_signals["ecg_samples"] += 1
+        return
+    if revision == 17:
+        samples = getattr(decoded, "samples", ())
+        if samples:
+            chain.sensor_samples["ecg_filtered_samples"] += len(samples)
+            chain.sensor_samples["ecg_nonzero_samples"] += sum(sample != 0 for sample in samples)
+        if not samples:
+            chain.empty_signals["ecg_samples"] += 1
+        elif not any(samples):
+            chain.empty_signals["flatline_ecg_frames"] += 1
+        return
+    if revision == 20:
+        for block in getattr(decoded, "blocks", ()):
+            for detector in (block.detector_a, block.detector_b):
+                chain.sensor_samples["optical_adc_samples"] += sum(
+                    sample is not None for sample in detector.samples
+                )
+        return
+    if revision == 21:
+        chain.sensor_samples["accelerometer_samples"] += len(getattr(decoded, "accel_g", ()))
+        chain.sensor_samples["gyroscope_samples"] += len(getattr(decoded, "gyro_dps", ()))
+        return
+    if revision == 22:
+        queued = getattr(decoded, "queued_optical", None)
+        if queued is not None:
+            chain.sensor_samples["optical_delta_samples"] += len(queued.sample_bits)
+        tagged = getattr(decoded, "tagged_fields", None)
+        if tagged is not None:
+            for window in getattr(tagged, "windows", ()):
+                chain.sensor_samples["optical_delta_samples"] += len(window.approximate_codes)
+            axes = getattr(tagged, "acceleration_axes_g", None)
+            if axes is not None:
+                chain.sensor_samples["accelerometer_samples"] += len(axes[0]) if axes else 0
+        return
+    if revision == 26:
+        chain.sensor_samples["optical_adc_samples"] += len(getattr(decoded, "samples", ()))
+        if getattr(decoded, "dynamic_accel_g", None) is not None:
+            chain.sensor_samples["motion_summary_records"] += 1
 
 
 class CaptureReplay:
-    """Reassemble one capture file and attribute frames to revisions."""
+    """Read both retained JSONL formats without counting mirror records twice.
+
+    Supported inputs:
+    * ``{"uuid": ..., "chunk": <hex>}`` plus optional ``{"frame": {...}}``
+    * ``{"event": "notify", "hex": <hex>}`` plus optional
+      ``{"event": "frame", "crc_ok": true, "inner_hex": <hex>}``
+
+    The ECG probes use the second format. A frame logged after a notification is
+    a persistence mirror of that notification, not another sensor observation.
+    Explicit frames without a matching notification are retained, which avoids
+    dropping event-only records when a capture mixes formats.
+    """
 
     def __init__(self) -> None:
         self._reassemblers: dict[str, FrameReassembler] = {}
+        self._frames: list[CapturedFrame] = []
+        self._mirror_pending: dict[str, list[bytes]] = defaultdict(list)
         self.chunk_counts: Counter = Counter()
+        self.source_counts: Counter = Counter()
         self.bad_hex_lines = 0
         self.corrupt_lines = 0
-        self.chunk_frames: list[CapturedFrame] = []
-        self.explicit_frames: list[CapturedFrame] = []
+        self.crc_rejected_frames = 0
+        self.mirrored_frames = 0
         self.markers: list[dict] = []
         self.firmware: str | None = None
-        self._jsonl_frame_paths: set[str] = set()
 
     @property
     def frames(self) -> list[CapturedFrame]:
-        """Canonical frame stream: reassembled chunks, else explicit frames.
+        return self._frames
 
-        Production capture writers emit both a ``chunk`` and a ``frame`` line
-        per notification. Counting both would double every record and create
-        phantom duplicates, so the reassembled chunk stream is authoritative
-        when it exists (it also exercises CRC); explicit frames are the fallback
-        for captures that logged only the post-CRC frame.
-        """
-        return self.chunk_frames if self.chunk_frames else self.explicit_frames
-
-    def feed_chunk(self, characteristic: str, raw: bytes) -> list[bytes]:
+    def _feed_transport(self, characteristic: str, raw: bytes, source: str) -> None:
         self.chunk_counts[characteristic] += 1
         if characteristic == "fd4b0007_memfault":
-            return []
+            return
         reassembler = self._reassemblers.setdefault(characteristic, FrameReassembler(GEN5_PROFILE))
-        return reassembler.feed(raw)
+        for inner in reassembler.feed(raw):
+            self._frames.append(CapturedFrame(characteristic, inner, source=source))
+            self._mirror_pending[characteristic].append(inner)
+            self.source_counts[source] += 1
+
+    def _feed_explicit(
+        self,
+        characteristic: str,
+        inner: bytes,
+        *,
+        source: str,
+        crc_validated: bool,
+    ) -> None:
+        if not crc_validated:
+            self.crc_rejected_frames += 1
+            self._frames.append(
+                CapturedFrame(characteristic, inner, source=source, crc_validated=False)
+            )
+            self.source_counts[source] += 1
+            return
+        pending = self._mirror_pending[characteristic]
+        padded = pad_inner(inner)
+        try:
+            index = next(
+                index for index, candidate in enumerate(pending)
+                if candidate == inner or candidate == padded
+            )
+        except StopIteration:
+            self._frames.append(CapturedFrame(characteristic, inner, source=source))
+            self.source_counts[source] += 1
+        else:
+            del pending[index]
+            self.mirrored_frames += 1
+
+    @staticmethod
+    def _hex(value: object) -> bytes | None:
+        try:
+            return bytes.fromhex(str(value))
+        except (ValueError, TypeError):
+            return None
 
     def ingest_lines(self, lines: Iterable[str]) -> None:
         for raw_line in lines:
@@ -296,35 +513,52 @@ class CaptureReplay:
                     self.firmware = str(obj["firmware"])
                 continue
             if "chunk" in obj:
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                try:
-                    raw = bytes.fromhex(str(obj["chunk"]))
-                except ValueError:
+                raw = self._hex(obj.get("chunk"))
+                if raw is None:
                     self.bad_hex_lines += 1
                     continue
-                for inner in self.feed_chunk(characteristic, raw):
-                    self.chunk_frames.append(CapturedFrame(characteristic, inner, source="chunk"))
+                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+                self._feed_transport(characteristic, raw, "chunk")
+                continue
+            if obj.get("event") == "notify" and "hex" in obj:
+                raw = self._hex(obj.get("hex"))
+                if raw is None:
+                    self.bad_hex_lines += 1
+                    continue
+                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+                self._feed_transport(characteristic, raw, "event_notify")
                 continue
             if isinstance(obj.get("frame"), dict):
                 frame = obj["frame"]
-                characteristic = short_characteristic_name(str(frame.get("uuid", "")))
-                try:
-                    inner = bytes.fromhex(str(frame.get("inner", "")))
-                except ValueError:
+                inner = self._hex(frame.get("inner"))
+                if inner is None:
                     self.bad_hex_lines += 1
                     continue
-                self._jsonl_frame_paths.add(characteristic)
-                self.explicit_frames.append(CapturedFrame(characteristic, inner, source="jsonl_frame"))
+                characteristic = short_characteristic_name(str(frame.get("uuid", "")))
+                self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True)
+                continue
+            if obj.get("event") == "frame" and "inner_hex" in obj:
+                inner = self._hex(obj.get("inner_hex"))
+                if inner is None:
+                    self.bad_hex_lines += 1
+                    continue
+                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+                self._feed_explicit(
+                    characteristic,
+                    inner,
+                    source="event_frame_crc" if obj.get("crc_ok") is True else "event_frame_crc_failed",
+                    crc_validated=obj.get("crc_ok") is True,
+                )
 
     def ingest_file(self, path: str | Path) -> None:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             self.ingest_lines(handle)
 
     def dropped_bytes(self) -> int:
-        return sum(r.dropped_bytes for r in self._reassemblers.values())
+        return sum(reassembler.dropped_bytes for reassembler in self._reassemblers.values())
 
     def bad_frames(self) -> int:
-        return sum(r.bad_frames for r in self._reassemblers.values())
+        return sum(reassembler.bad_frames for reassembler in self._reassemblers.values())
 
 
 def iter_frames(frames: Iterable[CapturedFrame]) -> Iterator[CapturedFrame]:
@@ -332,45 +566,39 @@ def iter_frames(frames: Iterable[CapturedFrame]) -> Iterator[CapturedFrame]:
 
 
 def classify_frame(inner: bytes) -> tuple[int | None, RevisionSpec | None, str | None]:
-    """Return ``(revision, spec, rejection)`` for one CRC-validated inner frame."""
+    """Return revision, registry spec and structural rejection for one inner.
+
+    Type-40 live HR is not a historical revision stream. Its revision byte is
+    considered only for the narrowly documented 1932-byte R10 candidate.
+    """
     if not inner:
         return None, None, "empty_inner"
     packet_type = inner[0]
-    if packet_type not in (0x2F, 0x28, 0x2B):
-        return None, None, f"packet_type_0x{packet_type:02X}_not_revision_bearing"
     if len(inner) < 2:
         return None, None, "truncated_revision_byte"
     revision = inner[1]
+    if packet_type == 0x28 and not (revision == 10 and len(inner) == 1932):
+        return None, None, "type40_not_revision_bearing"
+    if packet_type not in (0x28, 0x2B, 0x2F):
+        return None, None, f"packet_type_0x{packet_type:02X}_not_revision_bearing"
     spec = spec_for(revision)
     if spec is None:
         return revision, None, f"revision_{revision}_unregistered"
-    if packet_type not in spec.transport_packet_types and spec.transport_packet_types:
-        if not (packet_type == 0x2B and spec.revision in (10, 16, 17, 21)):
-            return revision, spec, f"packet_type_0x{packet_type:02X}_unexpected_for_revision_{revision}"
+    if spec.parent_revision is not None:
+        return revision, spec, f"revision_{revision}_is_nested_not_top_level"
+    if packet_type not in spec.transport_packet_types:
+        return revision, spec, f"packet_type_0x{packet_type:02X}_unexpected_for_revision_{revision}"
     return revision, spec, None
 
 
-def _decode_imu_or_v21(inner: bytes, spec: RevisionSpec) -> object:
-    """v21 arrives on both 0x2F and 0x2B; the dedicated 51/52 raw is separate."""
-    if inner[0] in (0x33, 0x34):
-        return decode_dedicated_imu_raw(inner)
-    return spec.decode(inner)
-
-
-def verify_frames(
+def decode_frames(
     frames: Iterable[CapturedFrame],
     *,
     registry: dict[int, RevisionSpec] | None = None,
-) -> dict[int, RevisionChain]:
-    """Run the identify -> decode stages for every frame and tally per revision.
-
-    ``Received`` is counted before CRC validation; the harness is fed only
-    frames that already passed CRC when reading a retained capture, so
-    ``frames_received == frames_crc_valid`` for capture-sourced frames and
-    ``frames_crc_valid == 0`` for synthetic frames that were not framed.
-    """
+) -> tuple[dict[int, RevisionChain], list[DecodedFrame]]:
     registry = registry or REGISTRY
     chains: dict[int, RevisionChain] = {}
+    decoded_frames: list[DecodedFrame] = []
     for frame in frames:
         revision, spec, rejection = classify_frame(frame.inner)
         if revision is None:
@@ -380,38 +608,124 @@ def verify_frames(
             chain = RevisionChain(revision, spec.label if spec else f"revision {revision}")
             chains[revision] = chain
         chain.mark(STAGE_RECEIVED)
-        if not frame.synthetic:
+        if frame.synthetic:
+            chain.synthetic_frames += 1
+        elif not frame.crc_validated:
+            chain.crc_rejected += 1
+            continue
+        else:
             chain.mark(STAGE_CRC)
+            chain.note_validated(frame.inner)
         if rejection is not None or spec is None:
+            chain.unsupported_frames += 1
             continue
         chain.mark(STAGE_IDENTIFIED)
         if spec.decode is None:
+            chain.unsupported_frames += 1
             continue
         try:
-            decoded = _decode_imu_or_v21(frame.inner, spec)
-        except Exception:  # noqa: BLE001 - a decoder crash is a finding, not a stop
+            decoded = spec.decode(frame.inner)
+        except Exception:  # a decoder crash is evidence, not a replay stop
             chain.decode_failures += 1
             continue
         if decoded is None:
             chain.decode_failures += 1
             continue
         chain.mark(STAGE_DECODED)
-        # v18/R24 are the 1 Hz summaries; v26 is exactly one optical waveform
-        # per second. v20 (five optical blocks) and v21 (six IMU blocks) emit
-        # several records per second, so repeats are expected for them only.
-        chain.note_timestamp(
-            _decoded_unix(decoded),
-            one_per_second=revision in (18, 24, 26),
-        )
-        if isinstance(decoded, V18Sample):
-            _audit_v18_fields(decoded, chain)
-    return chains
+        chain.note_decoded(decoded, frame.inner)
+        decoded_frames.append(DecodedFrame(frame, revision, decoded))
+    return chains, decoded_frames
+
+
+def verify_frames(
+    frames: Iterable[CapturedFrame],
+    *,
+    registry: dict[int, RevisionSpec] | None = None,
+) -> dict[int, RevisionChain]:
+    """Compatibility wrapper returning only the per-revision stage chains."""
+    return decode_frames(frames, registry=registry)[0]
+
+
+def _required_int(obj: dict, key: str) -> int | None:
+    value = obj.get(key)
+    return value if type(value) is int else None
+
+
+def _optional_number(obj: dict, key: str) -> float | int | None:
+    value = obj.get(key)
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return None
+    return value
+
+
+def _v18_identity(obj: object, row_unix: int) -> tuple[int, int] | None:
+    if not isinstance(obj, dict) or not isinstance(obj.get("header"), dict):
+        return None
+    header = obj["header"]
+    if header.get("version") != 18:
+        return None
+    record_index = _required_int(header, "recordIndex")
+    unix = _required_int(header, "unix")
+    if record_index is None or unix is None or unix != row_unix:
+        return None
+    return record_index, unix
+
+
+def hydrate_v18_payload(obj: object, row_unix: int) -> V18Sample | None:
+    """Hydrate the Swift ``V18Sample`` JSON shape into the Python production type."""
+    identity = _v18_identity(obj, row_unix)
+    if identity is None or not isinstance(obj, dict):
+        return None
+    header_obj = obj["header"]
+    required = [_required_int(header_obj, key) for key in ("flags", "recordIndex", "unix", "subsecQ15")]
+    heart_rate = _required_int(obj, "heartRate")
+    if any(value is None for value in required) or heart_rate is None:
+        return None
+    rr = obj.get("rrIntervalsMS", [])
+    if not isinstance(rr, list) or any(type(value) is not int for value in rr):
+        return None
+    header = RecordHeader(
+        version=18,
+        flags=required[0],
+        record_index=required[1],
+        unix=required[2],
+        subsec_q15=required[3],
+    )
+    gravity_values = [_optional_number(obj, key) for key in ("gravityXG", "gravityYG", "gravityZG")]
+    gravity = tuple(gravity_values) if all(value is not None for value in gravity_values) else None
+    return V18Sample(
+        header=header,
+        heart_rate=heart_rate,
+        rr_intervals_ms=list(rr),
+        rr_padding_valid=obj.get("rrPaddingValid", True) is True,
+        dynamic_accel_g=_optional_number(obj, "dynamicAccelG"),
+        gravity_g=gravity,
+        step_motion_counter=_required_int(obj, "stepCounter"),
+        step_cadence=_required_int(obj, "stepCadence"),
+        activity_class=_required_int(obj, "activityClass"),
+        skin_temp_c=_optional_number(obj, "skinTempC"),
+        temp_aux1_c=_optional_number(obj, "tempAux1C"),
+        temp_aux2_c=_optional_number(obj, "tempAux2C"),
+        sleep_state_byte=_required_int(obj, "sleepStateByte"),
+        sleep_state=_required_int(obj, "sleepState"),
+        cardiac_flags=_required_int(obj, "cardiacFlags"),
+        hr_quality_flags=_required_int(obj, "hrQualityFlags"),
+        spo2_candidate_raw=_required_int(obj, "spo2CandidateRaw"),
+        spo2_candidate_pct=_required_int(obj, "spo2CandidatePct"),
+        spo2_candidate_status=obj.get("spo2CandidateKind"),
+        signal_quality_log_variance=_optional_number(obj, "signalQualityLogVariance"),
+        psnr_b=_required_int(obj, "psnrB"),
+        psnr_a=_required_int(obj, "psnrA"),
+        native_resp_rate_rpm=_required_int(obj, "nativeRespRateRPM"),
+        heart_rate_alt=_required_int(obj, "heartRateAlt"),
+        status_word=_required_int(obj, "statusWord"),
+        status_word_1=_required_int(obj, "statusWord1"),
+        status_word_2=_required_int(obj, "statusWord2"),
+    )
 
 
 @dataclass
 class PersistedAudit:
-    """Reconcile decoded revisions against what an on-disk archive holds."""
-
     archive_path: str
     sample_rows: int = 0
     live_rr_rows: int = 0
@@ -421,6 +735,7 @@ class PersistedAudit:
     duplicate_unix: int = 0
     timestamp_discontinuities: int = 0
     noncontiguous_gaps: int = 0
+    payload_unix_mismatches: int = 0
     invalid_payload_rows: int = 0
     hydrated_v18: int = 0
     sources: Counter = field(default_factory=Counter)
@@ -428,6 +743,13 @@ class PersistedAudit:
     live_rr_sources: Counter = field(default_factory=Counter)
     revision_tagged_rows: Counter = field(default_factory=Counter)
     revision_evidence_by_revision: Counter = field(default_factory=Counter)
+    invalid_revision_rows: int = 0
+    revision_identity_conflicts: int = 0
+    cross_source_revision_conflicts: int = 0
+    matched_v18_keys: set[tuple[int, int]] = field(default_factory=set)
+    matched_revision_keys: set[tuple[int, int, int, int, bytes]] = field(default_factory=set)
+    matched_revisions: Counter = field(default_factory=Counter)
+    v18_samples: dict[tuple[int, int], V18Sample] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -439,18 +761,22 @@ class PersistedAudit:
             "duplicate_unix": self.duplicate_unix,
             "timestamp_discontinuities": self.timestamp_discontinuities,
             "noncontiguous_gaps": self.noncontiguous_gaps,
+            "payload_unix_mismatches": self.payload_unix_mismatches,
             "invalid_payload_rows": self.invalid_payload_rows,
             "hydrated_v18": self.hydrated_v18,
             "sources": dict(self.sources),
             "source_contamination": self.source_contamination,
             "live_rr_sources": dict(self.live_rr_sources),
-            "revision_tagged_rows": {
-                str(k): v for k, v in sorted(self.revision_tagged_rows.items())
-            },
+            "revision_tagged_rows": {str(key): value for key, value in sorted(self.revision_tagged_rows.items())},
             "revision_evidence_by_revision": {
-                str(k): v for k, v in sorted(self.revision_evidence_by_revision.items())
+                str(key): value for key, value in sorted(self.revision_evidence_by_revision.items())
             },
-            "history_meta": self.history_meta,
+            "invalid_revision_rows": self.invalid_revision_rows,
+            "revision_identity_conflicts": self.revision_identity_conflicts,
+            "cross_source_revision_conflicts": self.cross_source_revision_conflicts,
+            "matched_v18_rows": len(self.matched_v18_keys),
+            "matched_revision_rows": dict(self.matched_revisions),
+            "history_meta_keys": sorted(self.history_meta),
         }
 
 
@@ -461,67 +787,81 @@ def _sample_layout(payload: bytes) -> tuple[str, dict | None]:
         return "unparseable", None
     if not isinstance(obj, dict):
         return "non_object", None
-    header = obj.get("header")
-    if isinstance(header, dict) and "recordIndex" in header:
+    if isinstance(obj.get("header"), dict) and "recordIndex" in obj["header"]:
         return "json-header-revision-tagged", obj
     if "heartRate" in obj and "unix" in obj:
         return "json-flat", obj
     return "json-unknown", obj
 
 
-def audit_archive(path: str | Path) -> PersistedAudit:
-    """Read a retained SQLite history archive read-only and audit persistence."""
-    import sqlite3
+def wanted_archive_identities(
+    decoded_frames: Iterable[DecodedFrame],
+) -> tuple[set[tuple[int, int]], set[tuple[int, int, int, int, bytes]]]:
+    v18_keys: set[tuple[int, int]] = set()
+    raw_keys: set[tuple[int, int, int, int, bytes]] = set()
+    for item in decoded_frames:
+        if item.revision == 18 and isinstance(item.record, V18Sample):
+            v18_keys.add((item.record.header.record_index, item.record.unix))
+        identity = _raw_identity(item.frame.inner)
+        if identity is not None:
+            raw_keys.add(identity)
+    return v18_keys, raw_keys
 
+
+def audit_archive(
+    path: str | Path,
+    *,
+    wanted_v18: set[tuple[int, int]] | None = None,
+    wanted_raw: set[tuple[int, int, int, int, bytes]] | None = None,
+) -> PersistedAudit:
+    """Audit a SQLite archive read-only and match exact requested identities."""
     path = Path(path)
+    wanted_v18 = wanted_v18 or set()
+    wanted_raw = wanted_raw or set()
     audit = PersistedAudit(archive_path=str(path))
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        tables = {
-            row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "history_meta" in tables:
             for key, value in connection.execute("SELECT key, value FROM history_meta"):
                 audit.history_meta[str(key)] = str(value)
-
         if "history_sample" in tables:
             previous_unix: int | None = None
             layouts: Counter = Counter()
-            for unix, payload in connection.execute(
-                "SELECT unix, payload FROM history_sample ORDER BY unix"
-            ):
+            for row_unix, payload in connection.execute("SELECT unix, payload FROM history_sample ORDER BY unix"):
                 audit.sample_rows += 1
                 layout, obj = _sample_layout(payload)
                 layouts[layout] += 1
                 if obj is not None:
                     for key in obj:
                         audit.sample_payload_keys[key] += 1
-                    header = obj.get("header")
-                    if isinstance(header, dict):
-                        version = header.get("version")
-                        if version is not None:
-                            audit.revision_tagged_rows[version] += 1
-                if layout in ("json-header-revision-tagged", "json-flat"):
-                    audit.hydrated_v18 += 1
-                else:
+                sample = hydrate_v18_payload(obj, int(row_unix))
+                if sample is None:
                     audit.invalid_payload_rows += 1
+                    if obj is not None and isinstance(obj.get("header"), dict):
+                        header_unix = obj["header"].get("unix")
+                        if type(header_unix) is int and header_unix != int(row_unix):
+                            audit.payload_unix_mismatches += 1
+                else:
+                    audit.hydrated_v18 += 1
+                    audit.revision_tagged_rows[18] += 1
+                    key = (sample.header.record_index, sample.unix)
+                    if key in wanted_v18:
+                        audit.matched_v18_keys.add(key)
+                        audit.v18_samples[key] = sample
                 if previous_unix is not None:
-                    if unix == previous_unix:
+                    if row_unix == previous_unix:
                         audit.duplicate_unix += 1
-                    elif unix < previous_unix:
+                    elif row_unix < previous_unix:
                         audit.timestamp_discontinuities += 1
-                    elif unix - previous_unix > 1:
-                        audit.noncontiguous_gaps += unix - previous_unix - 1
-                previous_unix = unix
+                    elif row_unix - previous_unix > 1:
+                        audit.noncontiguous_gaps += row_unix - previous_unix - 1
+                previous_unix = int(row_unix)
             audit.sample_layout = layouts.most_common(1)[0][0] if layouts else "empty"
-
         if "live_rr_record" in tables:
             live_seconds: dict[int, set[str]] = {}
             live_transports = {"WHOOP Type-40", "Bluetooth 2A37"}
-            for source_id, unix, payload in connection.execute(
-                "SELECT source_id, unix, payload FROM live_rr_record"
-            ):
+            for source_id, unix, payload in connection.execute("SELECT source_id, unix, payload FROM live_rr_record"):
                 audit.live_rr_rows += 1
                 try:
                     obj = json.loads(payload)
@@ -532,24 +872,129 @@ def audit_archive(path: str | Path) -> PersistedAudit:
                 if not source:
                     source = "legacy" if str(source_id).startswith("legacy:") else "unknown"
                 audit.live_rr_sources[str(source)] += 1
-                live_seconds.setdefault(int(unix), set()).add(source)
+                live_seconds.setdefault(int(unix), set()).add(str(source))
             audit.sources = Counter(audit.live_rr_sources)
-            # True contamination: one beat second claimed by both a live
-            # transport and a non-live/legacy source. Coexistence of the two
-            # source families across *different* seconds is expected archive
-            # composition and is not contamination.
             for sources in live_seconds.values():
                 if sources & live_transports and sources - live_transports:
                     audit.source_contamination += 1
-
         if "revision_evidence" in tables:
-            for revision, count in connection.execute(
-                "SELECT revision, COUNT(*) FROM revision_evidence GROUP BY revision"
+            local_identities: dict[tuple, bytes] = {}
+            cross_source_identities: dict[tuple, bytes] = {}
+            for source, revision, epoch, subsec, sequence, payload in connection.execute(
+                "SELECT source, revision, epoch, subsec, sequence, payload FROM revision_evidence"
             ):
-                audit.revision_evidence_by_revision[int(revision)] += count
+                revision = int(revision)
+                audit.revision_evidence_by_revision[revision] += 1
+                payload = bytes(payload)
+                identity = _raw_identity(payload)
+                if (
+                    identity is None
+                    or identity[:4] != (revision, int(epoch), int(subsec), int(sequence))
+                ):
+                    audit.invalid_revision_rows += 1
+                    continue
+                digest = identity[4]
+                local_key = (str(source),) + identity[:4]
+                if local_key in local_identities and local_identities[local_key] != digest:
+                    audit.revision_identity_conflicts += 1
+                local_identities[local_key] = digest
+                cross_key = identity[:4]
+                if cross_key in cross_source_identities and cross_source_identities[cross_key] != digest:
+                    audit.cross_source_revision_conflicts += 1
+                cross_source_identities[cross_key] = digest
+                if identity in wanted_raw:
+                    audit.matched_revision_keys.add(identity)
+                    audit.matched_revisions[revision] += 1
     finally:
         connection.close()
     return audit
+
+
+def reconcile_archive(
+    chains: dict[int, RevisionChain],
+    decoded_frames: list[DecodedFrame],
+    persisted: PersistedAudit,
+) -> None:
+    """Advance stages only for exact archive matches, then invoke real consumers."""
+    for chain in chains.values():
+        chain.archive_checked = True
+    v18_samples: list[V18Sample] = []
+    for item in decoded_frames:
+        chain = chains[item.revision]
+        history_matched = False
+        if item.revision == 18 and isinstance(item.record, V18Sample):
+            key = (item.record.header.record_index, item.record.unix)
+            if key in persisted.matched_v18_keys:
+                chain.mark(STAGE_PERSISTED)
+                chain.mark(STAGE_HYDRATED)
+                v18_samples.append(persisted.v18_samples[key])
+                history_matched = True
+        identity = _raw_identity(item.frame.inner)
+        raw_matched = identity is not None and identity in persisted.matched_revision_keys
+        if raw_matched and not history_matched:
+            # Exact raw bytes are hydrated by decoding the stored payload again.
+            spec = spec_for(item.revision)
+            if spec and spec.decode and spec.decode(item.frame.inner) is not None:
+                chain.mark(STAGE_PERSISTED)
+                chain.mark(STAGE_HYDRATED)
+        if raw_matched and item.revision == 20:
+            try:
+                quality = V20DrainQuality()
+                quality.record(item.record)
+            except Exception:
+                chain.consumer_errors["V20DrainQuality"] += 1
+            else:
+                chain.mark(STAGE_CONSUMER)
+                chain.consumer_kind = "diagnostic"
+                chain.consumer_results["V20DrainQuality_calls"] = (
+                    chain.consumer_results.get("V20DrainQuality_calls", 0) + 1
+                )
+        if raw_matched and item.revision == 21:
+            try:
+                consumer = RawPipelineAudit()
+                consumer.ingest_inner("archive", item.frame.inner, from_jsonl_frame=True)
+                if not consumer.decoded_by_route:
+                    raise ValueError("diagnostic route did not hydrate V21")
+            except Exception:
+                chain.consumer_errors["RawPipelineAudit"] += 1
+            else:
+                chain.mark(STAGE_CONSUMER)
+                chain.consumer_kind = "diagnostic"
+                chain.consumer_results["RawPipelineAudit_calls"] = (
+                    chain.consumer_results.get("RawPipelineAudit_calls", 0) + 1
+                )
+    if v18_samples:
+        chain = chains[18]
+        from .health import resp_rate_from_rr
+        from .metrics import hrv, resting_heart_rate
+        from .steps import step_total
+
+        try:
+            hrv_result = hrv(v18_samples)
+            resting_heart_rate(v18_samples)
+            steps_result = step_total(v18_samples)
+            respiration = resp_rate_from_rr(v18_samples)
+        except Exception:
+            chain.consumer_errors["v18_production_consumers"] += 1
+        else:
+            chain.frames_consumed = len(v18_samples)
+            chain.consumer_kind = "production"
+            chain.consumer_results.update(
+                {
+                    "hrv_consumer_frames": len(v18_samples),
+                    "hrv_input_beats": hrv_result.beats,
+                    "hrv_value_available": hrv_result.rmssd_ms is not None,
+                    "step_counter_available": steps_result is not None,
+                    "respiratory_input_beats": respiration.beats,
+                    "respiratory_rate_available": respiration.available,
+                    "consumers": [
+                        "whoop.metrics.hrv",
+                        "whoop.metrics.resting_heart_rate",
+                        "whoop.steps.step_total",
+                        "whoop.health.resp_rate_from_rr",
+                    ],
+                }
+            )
 
 
 def audit_revision_coverage(
@@ -557,69 +1002,82 @@ def audit_revision_coverage(
     *,
     revisions: Iterable[int] | None = None,
 ) -> list[dict]:
-    """One coverage row per registry revision, joined with observed chains."""
     wanted = sorted(revisions if revisions is not None else REGISTRY.keys())
     rows: list[dict] = []
     for revision in wanted:
         spec = REGISTRY[revision]
         chain = chains.get(revision)
         observed = chain is not None and chain.frames_crc_valid > 0
+        decoded = chain is not None and chain.frames_decoded > 0
         rows.append(
             {
                 "revision": revision,
                 "label": spec.label,
                 "family": spec.family,
-                "evidence": spec.evidence,
+                "evidence": "observed_hardware" if observed else spec.evidence,
+                "declared_evidence": spec.evidence,
                 "support": spec.support,
                 "scored": spec.is_scored,
                 "implemented": spec.is_implemented,
                 "observed_in_capture": observed,
-                "hardware_evidence": spec.evidence == "observed_hardware" and observed,
+                "hardware_evidence": observed and decoded,
+                "synthetic_frames": chain.synthetic_frames if chain else 0,
                 "stage_reached": chain.stage_reached() if chain else "none",
+                "frames_received": chain.frames_received if chain else 0,
+                "frames_crc_valid": chain.frames_crc_valid if chain else 0,
+                "frames_identified": chain.frames_identified if chain else 0,
                 "frames_decoded": chain.frames_decoded if chain else 0,
+                "frames_persisted": chain.frames_persisted if chain else 0,
+                "frames_hydrated": chain.frames_hydrated if chain else 0,
+                "frames_consumed": chain.frames_consumed if chain else 0,
+                "discarded_validated_records": chain.discarded_validated_records if chain else 0,
+                "archive_checked": chain.archive_checked if chain else False,
+                "consumer_kind": chain.consumer_kind if chain else "none",
+                "observed_sensor_samples": dict(chain.sensor_samples) if chain else {},
+                "empty_signal_counts": dict(chain.empty_signals) if chain else {},
+                "consumer_results": chain.consumer_results if chain else {},
                 "issues": chain.failures() if chain else [],
-                "availability": list(spec.availability),
+                "declared_availability": list(spec.availability),
                 "consumers": list(consumers_for(revision)),
+                "alias_of": spec.alias_of,
+                "parent_revision": spec.parent_revision,
                 "notes": spec.notes,
             }
         )
     return rows
 
 
-def verify_capture(
-    path: str | Path,
-    *,
-    archive: str | Path | None = None,
-) -> dict:
-    """Full end-to-end audit of one capture (+ optional archive) file."""
+def verify_capture(path: str | Path, *, archive: str | Path | None = None) -> dict:
     replay = CaptureReplay()
     replay.ingest_file(path)
-    chains = verify_frames(replay.frames)
-    persisted = audit_archive(archive) if archive is not None else None
-
-    # Promote the v18 chain to persistence/hydration/consumer only when the
-    # archive actually carries hydrated v18 rows for an observed v18 stream.
-    if persisted is not None and 18 in chains and persisted.hydrated_v18 > 0:
-        chains[18].mark(STAGE_PERSISTED)
-        chains[18].mark(STAGE_HYDRATED)
-        chains[18].mark(STAGE_CONSUMER)
-
+    chains, decoded_frames = decode_frames(replay.frames)
+    persisted = None
+    if archive is not None:
+        wanted_v18, wanted_raw = wanted_archive_identities(decoded_frames)
+        persisted = audit_archive(archive, wanted_v18=wanted_v18, wanted_raw=wanted_raw)
+        reconcile_archive(chains, decoded_frames, persisted)
     contamination: list[str] = []
-    if persisted is not None and persisted.source_contamination:
-        contamination.append(f"live_rr_non_live_sources={persisted.source_contamination}")
-
+    if persisted is not None:
+        if persisted.source_contamination:
+            contamination.append(f"live_rr_non_live_sources={persisted.source_contamination}")
+        if persisted.revision_identity_conflicts:
+            contamination.append(f"revision_identity_conflicts={persisted.revision_identity_conflicts}")
+        if persisted.cross_source_revision_conflicts:
+            contamination.append(f"cross_source_revision_conflicts={persisted.cross_source_revision_conflicts}")
     return {
         "capture_path": str(path),
         "firmware": replay.firmware,
-        "markers": [m.get("marker") for m in replay.markers],
+        "markers": [marker.get("marker") for marker in replay.markers],
         "chunks_by_characteristic": dict(replay.chunk_counts),
-        "jsonl_explicit_frames": sorted(replay._jsonl_frame_paths),
+        "capture_sources": dict(replay.source_counts),
+        "mirrored_frames": replay.mirrored_frames,
+        "crc_rejected_frames": replay.crc_rejected_frames,
         "reassembler_dropped_bytes": replay.dropped_bytes(),
         "reassembler_bad_frames": replay.bad_frames(),
         "corrupt_lines": replay.corrupt_lines,
         "bad_hex_lines": replay.bad_hex_lines,
         "revisions": audit_revision_coverage(chains),
-        "chains": {str(k): v.to_dict() for k, v in sorted(chains.items())},
+        "chains": {str(key): value.to_dict() for key, value in sorted(chains.items())},
         "persisted": persisted.to_dict() if persisted else None,
         "source_contamination": contamination,
         "registry": registry_rows(),
@@ -627,64 +1085,81 @@ def verify_capture(
 
 
 def render_markdown(report: dict) -> str:
-    """Render a verification report without printing any raw biometric value."""
-    lines: list[str] = []
-    lines.append("# Sensor revision verification report")
-    lines.append("")
+    """Render counts and availability without raw biometric measurements."""
+    lines = ["# Sensor revision verification report", ""]
     if report.get("firmware"):
         lines.append(f"- Firmware: `{report['firmware']}`")
-    lines.append(f"- Capture: `{Path(report['capture_path']).name}`")
-    lines.append(f"- Reassembly bad frames: `{report['reassembler_bad_frames']}`")
-    lines.append(f"- Reassembler dropped bytes: `{report['reassembler_dropped_bytes']}`")
+    if report.get("capture_path"):
+        lines.append(f"- Capture: `{Path(report['capture_path']).name}`")
+    lines.append(f"- Reassembly bad frames: `{report.get('reassembler_bad_frames', 0)}`")
+    lines.append(f"- Reassembler dropped bytes: `{report.get('reassembler_dropped_bytes', 0)}`")
     lines.append("")
-    lines.append("| Rev | Evidence | Support | Observed | Stage | Decoded | Issues |")
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.append("| Rev | Evidence | Support | Received / CRC | Decoded | Persisted | Hydrated | Consumer | Findings |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     for row in report["revisions"]:
-        observed = "yes" if row["observed_in_capture"] else "no"
-        issues = ", ".join(row["issues"]) if row["issues"] else "clean"
-        lines.append(
-            f"| {row['revision']} | {row['evidence']} | {row['support']} | {observed} "
-            f"| {row['stage_reached']} | {row['frames_decoded']} | {issues} |"
+        stage = row["consumer_kind"] if row["frames_consumed"] else "-"
+        findings = ", ".join(row["issues"]) if row["issues"] else (
+            "clean" if row["observed_in_capture"] else "no retained packet"
         )
+        lines.append(
+            f"| {row['revision']} | {row['evidence']} | {row['support']} "
+            f"| {row['frames_received']} / {row['frames_crc_valid']} | {row['frames_decoded']} "
+            f"| {row['frames_persisted']} | {row['frames_hydrated']} | {stage} | {findings} |"
+        )
+    availability = [
+        (row["revision"], row["observed_sensor_samples"], row["empty_signal_counts"])
+        for row in report["revisions"]
+        if row["observed_sensor_samples"] or row["empty_signal_counts"]
+    ]
+    if availability:
+        lines.extend(["", "## Observed sensor availability", ""])
+        for revision, samples, empty in availability:
+            lines.append(f"- V{revision}: `{json.dumps(samples, sort_keys=True)}`; empty: `{json.dumps(empty, sort_keys=True)}`")
     persisted = report.get("persisted")
     if persisted:
-        lines.append("")
-        lines.append("## Persistence / hydration")
-        lines.append(f"- Rows: `{persisted['sample_rows']}`")
-        lines.append(f"- Layout: `{persisted['sample_layout']}`")
-        lines.append(f"- Hydrated v18 rows: `{persisted['hydrated_v18']}`")
-        lines.append(f"- Duplicate unix: `{persisted['duplicate_unix']}`")
-        lines.append(f"- Timestamp discontinuities: `{persisted['timestamp_discontinuities']}`")
-        lines.append(f"- Non-contiguous gap seconds: `{persisted['noncontiguous_gaps']}`")
-        lines.append(f"- Invalid payload rows: `{persisted['invalid_payload_rows']}`")
-        lines.append(f"- Live-RR sources: `{json.dumps(persisted['live_rr_sources'])}`")
-        lines.append(
-            f"- Source contamination: `{persisted['source_contamination']}`"
+        lines.extend(
+            [
+                "",
+                "## Production archive audit",
+                f"- V18 rows / valid hydrated rows: `{persisted['sample_rows']} / {persisted['hydrated_v18']}`",
+                f"- Invalid payloads / row-time mismatches: `{persisted['invalid_payload_rows']} / {persisted['payload_unix_mismatches']}`",
+                f"- Gap seconds (not packet-loss proof): `{persisted['noncontiguous_gaps']}`",
+                f"- Raw revision evidence: `{json.dumps(persisted['revision_evidence_by_revision'], sort_keys=True)}`",
+                f"- Exact V18 matches: `{persisted['matched_v18_rows']}`",
+                f"- Exact raw matches: `{json.dumps(persisted['matched_revision_rows'], sort_keys=True)}`",
+                f"- Source contamination: `{persisted['source_contamination']}`",
+                f"- Revision identity conflicts: `{persisted['revision_identity_conflicts']} local, {persisted['cross_source_revision_conflicts']} cross-source`",
+            ]
         )
-        if persisted["revision_evidence_by_revision"]:
-            lines.append(
-                f"- Raw revision evidence: `{json.dumps(persisted['revision_evidence_by_revision'])}`"
-            )
     if report.get("source_contamination"):
-        lines.append("")
-        lines.append("## Cross-source contamination")
-        for item in report["source_contamination"]:
-            lines.append(f"- `{item}`")
+        lines.extend(["", "## Cross-source contamination"])
+        lines.extend(f"- `{item}`" for item in report["source_contamination"])
+    if report.get("findings"):
+        lines.extend(["", "## Actionable findings"])
+        lines.extend(f"- `{item}`" for item in report["findings"])
+    if report.get("blockers"):
+        lines.extend(["", "## Integrity blockers"])
+        lines.extend(f"- `{item}`" for item in report["blockers"])
     return "\n".join(lines) + "\n"
 
 
 __all__ = [
     "CaptureReplay",
     "CapturedFrame",
+    "DecodedFrame",
     "PersistedAudit",
     "RevisionChain",
     "STAGES",
     "audit_archive",
     "audit_revision_coverage",
     "classify_frame",
+    "decode_frames",
+    "hydrate_v18_payload",
+    "reconcile_archive",
     "registry_rows",
     "render_markdown",
     "resolve",
     "verify_capture",
     "verify_frames",
+    "wanted_archive_identities",
 ]
