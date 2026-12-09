@@ -102,13 +102,15 @@ final class DailyCrossScreenMetricConsistencyTests: XCTestCase {
         XCTAssertEqual(monitor.availableCount, 3)
     }
 
-    func testStaleSupersededNightIsNotShownAnywhere() throws {
+    func testPreviousDateIsNotSubstitutedForMissingCurrentNight() throws {
         let canonicalNight = session(start: nightStart, hours: 8)
-        let supersededNight = session(start: nightStart - 1800, hours: 7)
+        // Timeline and dated Home accept a date, not a SleepSession. Use an
+        // actual previous date for their missing-date contract.
+        let supersededNight = session(start: nightStart - 86_400, hours: 8)
         let current = day(for: canonicalNight, performance: 90)
         let stale = day(for: supersededNight, performance: 40, rhr: 70, hrvMS: 30)
 
-        // Only the stale row is saved; the published session is the canonical night.
+        // Only yesterday's row is saved; the selected date has no record.
         let days = [stale]
         let ending = Date(timeIntervalSince1970: Double(canonicalNight.endUnix - 1))
         let points = MetricTimeline.make(
@@ -133,6 +135,69 @@ final class DailyCrossScreenMetricConsistencyTests: XCTestCase {
         // The current row must not be confused with the stale day's key.
         XCTAssertNotEqual(current.dateKey, stale.dateKey)
         XCTAssertEqual(current.sleepStartUnix, canonicalNight.startUnix)
+    }
+
+    func testSameDateSupersededNightRequiresExactBindingAndAuthoritativeReplacement() throws {
+        let canonicalNight = session(start: nightStart, hours: 8)
+        let supersededNight = session(start: nightStart - 1800, hours: 7)
+        let stale = day(for: supersededNight, performance: 40, rhr: 70, hrvMS: 30)
+        let current = day(for: canonicalNight, performance: 90)
+        XCTAssertEqual(stale.dateKey, current.dateKey)
+        XCTAssertNotEqual(stale.sleepStartUnix, current.sleepStartUnix)
+        XCTAssertNotEqual(stale.sleepEndUnix, current.sleepEndUnix)
+
+        // Before reconciliation, consumers that know the exact session
+        // must reject a stale row even when its date is identical.
+        let monitor = HealthMonitor.make(days: [stale], session: canonicalNight)
+        XCTAssertNil(monitor[.rhr].value)
+        XCTAssertNil(monitor[.hrv].value)
+        XCTAssertNil(monitor[.respiration].value)
+        XCTAssertNil(monitor[.oxygen].nightlyOxygenCandidate)
+        XCTAssertNil(monitor[.temperature].nightlyTemperatureCandidate)
+        XCTAssertEqual(monitor.availableCount, 0)
+        XCTAssertNil(DailyAnalysis.recoveryDay(for: canonicalNight, in: [stale]))
+
+        // An authoritative recalculation without qualifying evidence must
+        // replace, not inherit, the old night's measurements. Date-only
+        // consumers depend on this committed canonical row.
+        let fresh = DayMetrics(dateKey: current.dateKey, state: "sleep",
+            restingHR: nil, lnRMSSD: nil, hrvWindowSeconds: 0,
+            sleepHours: 0, sleepStartUnix: canonicalNight.startUnix,
+            sleepEndUnix: canonicalNight.endUnix - 1, strain: nil, steps: nil,
+            sleepDurationReliable: false)
+        let replace = DailyAnalysis.replacesSleep(previous: stale, fresh: fresh,
+            coverageStart: min(stale.sleepStartUnix!, canonicalNight.startUnix),
+            coverageEnd: canonicalNight.endUnix - 1, isEdited: true)
+        XCTAssertTrue(replace)
+        let committed = DailyAnalysis.mergeDay(previous: stale, fresh: fresh, replacesSleep: replace)
+        XCTAssertEqual(committed.sleepStartUnix, canonicalNight.startUnix)
+        XCTAssertEqual(committed.sleepEndUnix, canonicalNight.endUnix - 1)
+        XCTAssertNil(committed.sleepPerformancePct)
+        XCTAssertNil(committed.restingHR)
+        XCTAssertNil(committed.lnRMSSD)
+        XCTAssertNil(committed.respiratoryRate)
+        XCTAssertNil(committed.oxygenCandidatePct)
+        XCTAssertNil(committed.skinTemperatureC)
+        XCTAssertEqual(committed.strain, stale.strain)
+        XCTAssertEqual(committed.steps, stale.steps)
+
+        let ending = Date(timeIntervalSince1970: Double(canonicalNight.endUnix - 1))
+        let days = priorDays(before: canonicalNight) + [committed]
+        let points = MetricTimeline.make(days: days, live: [], manual: [], caloriesByDay: [:],
+            ending: ending, count: 1, sleepNeedHours: sleepNeedHours)
+        let point = try XCTUnwrap(points.last)
+        XCTAssertEqual(point.recorded, committed)
+        XCTAssertNil(point.value(.sleepPerformance))
+        XCTAssertNil(point.value(.recovery))
+        XCTAssertNil(point.value(.rhr))
+        XCTAssertNil(point.value(.hrv))
+        XCTAssertNil(point.value(.respiration))
+        XCTAssertEqual(point.value(.strain), stale.strain)
+        let home = HomeDatedScores.make(HomeDatedScoreInput(date: ending, days: days,
+            sleepNeedHours: sleepNeedHours, calendar: .current, previewToday: nil))
+        XCTAssertNil(home.sleepPercent)
+        XCTAssertNil(home.recovery)
+        XCTAssertEqual(home.strain, stale.strain)
     }
 
     func testMissingDataStaysMissingOnEveryScreen() throws {
