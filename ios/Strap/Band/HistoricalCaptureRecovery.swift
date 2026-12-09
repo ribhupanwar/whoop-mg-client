@@ -1,5 +1,38 @@
 import Foundation
 
+/// Maps local capture filenames to their originating strap identifier without writing
+/// identifying metadata into anonymized capture exports.
+enum CaptureSourceRegistry {
+    private static let defaultsKey = "strap.capture.sourceMap.v1"
+    private static let orderKey = "strap.capture.sourceOrder.v1"
+    private static let lock = NSLock()
+    private static let maxEntries = 128
+
+    static func register(filename: String, source: String, defaults: UserDefaults = .standard) {
+        guard !filename.isEmpty, !source.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var map = (defaults.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+        var order = (defaults.stringArray(forKey: orderKey)) ?? []
+        map[filename] = source
+        order.removeAll { $0 == filename }
+        order.append(filename)
+        while order.count > maxEntries {
+            let evicted = order.removeFirst()
+            map.removeValue(forKey: evicted)
+        }
+        defaults.set(map, forKey: defaultsKey)
+        defaults.set(order, forKey: orderKey)
+    }
+
+    static func source(for filename: String, defaults: UserDefaults = .standard) -> String? {
+        guard !filename.isEmpty else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        let map = defaults.dictionary(forKey: defaultsKey) as? [String: String]
+        guard let value = map?[filename], !value.isEmpty else { return nil }
+        return value
+    }
+}
+
 /// Rebuild the usable archive from raw JSONL already saved before trim ACKs.
 /// No missing samples or beats are synthesized. Replays choose one whole record.
 enum HistoricalCaptureRecovery {
@@ -43,15 +76,19 @@ enum HistoricalCaptureRecovery {
         return bytes
     }
 
-    private static func samples(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [V18Sample] {
+    private static func decodedFrames(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [[UInt8]] {
         guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
         if let frame = row["frame"] as? [String: Any], let hex = frame["inner"] as? String,
-           let bytes = decodeHex(hex), let decoded = V18Decoder.decode(bytes) { return [decoded] }
+           let bytes = decodeHex(hex) { return [bytes] }
         guard let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
               let uuid = row["uuid"] as? String else { return [] }
         let reassembler = reassemblers[uuid] ?? FrameReassembler()
         reassemblers[uuid] = reassembler
-        return reassembler.feed(bytes).compactMap { V18Decoder.decode($0) }
+        return reassembler.feed(bytes)
+    }
+
+    private static func samples(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [V18Sample] {
+        decodedFrames(in: line, reassemblers: &reassemblers).compactMap { V18Decoder.decode($0) }
     }
 
     /// The old replay returned only the latest 72 hours; enforce that same
@@ -90,6 +127,7 @@ enum HistoricalCaptureRecovery {
     @discardableResult
     static func replayInto(directory: URL, database: HistoryDatabase,
                            now: Date = Date(), batchSize: Int = 1024,
+                           sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) },
                            shouldContinue: () -> Bool = { true }) throws -> Bool {
         let manager = FileManager.default
         guard manager.fileExists(atPath: directory.path) else { return true }
@@ -107,19 +145,35 @@ enum HistoricalCaptureRecovery {
             guard values.isRegularFile == true, let modified = values.contentModificationDate,
                   modified >= now.addingTimeInterval(-7 * 86400), let fingerprint = signature(values) else { continue }
             let key = "raw-replay-v1:" + file.lastPathComponent
-            if try database.metadata(key) == fingerprint { continue }
+            let revKey = "raw-rev-replay-v1:" + file.lastPathComponent
+            let resolvedSource = sourceResolver(file.lastPathComponent)
+            let needV18 = try database.metadata(key) != fingerprint
+            let needRevisions = resolvedSource != nil && (try database.metadata(revKey) != fingerprint)
+            guard needV18 || needRevisions else { continue }
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
             var pending = Data()
             var reassemblers: [String: FrameReassembler] = [:]
             var batch: [V18Sample] = []
+            var revisionBatch: [[UInt8]] = []
             batch.reserveCapacity(limit)
-            func accept(_ rows: [V18Sample]) throws {
-                for sample in rows {
-                    batch.append(sample)
-                    if batch.count >= limit {
-                        _ = try database.commit(batch)
-                        batch.removeAll(keepingCapacity: true)
+            revisionBatch.reserveCapacity(256)
+            func accept(_ frames: [[UInt8]]) throws {
+                for bytes in frames {
+                    if needV18, let sample = V18Decoder.decode(bytes) {
+                        batch.append(sample)
+                        if batch.count >= limit {
+                            _ = try database.commit(batch)
+                            batch.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    if needRevisions, let src = resolvedSource, HistoryDatabase.isPersistableRevisionFrame(bytes),
+                       bytes.count > 1, bytes[1] != 18 {
+                        revisionBatch.append(bytes)
+                        if revisionBatch.count >= 256 {
+                            _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
+                            revisionBatch.removeAll(keepingCapacity: true)
+                        }
                     }
                 }
             }
@@ -134,7 +188,7 @@ enum HistoricalCaptureRecovery {
                     for index in pending.indices where pending[index] == 0x0A {
                         let line = Data(pending[start..<index])
                         start = pending.index(after: index)
-                        try accept(samples(in: line, reassemblers: &reassemblers))
+                        try accept(decodedFrames(in: line, reassemblers: &reassemblers))
                     }
                     if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
                     if pending.count > 1024 * 1024 { pending.removeAll(keepingCapacity: false) }
@@ -144,15 +198,19 @@ enum HistoricalCaptureRecovery {
             // remain idempotent and raw data is never removed.
             guard shouldContinue() else { return false }
             try autoreleasepool {
-                try accept(samples(in: pending, reassemblers: &reassemblers))
-                if !batch.isEmpty { _ = try database.commit(batch) }
+                try accept(decodedFrames(in: pending, reassemblers: &reassemblers))
+                if needV18, !batch.isEmpty { _ = try database.commit(batch) }
+                if needRevisions, let src = resolvedSource, !revisionBatch.isEmpty {
+                    _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
+                }
             }
             // Re-read attributes without the directory enumeration's cached values.
             var fresh = file
             fresh.removeAllCachedResourceValues()
             let after = try fresh.resourceValues(forKeys: keys)
             if signature(after) == fingerprint {
-                try database.markRawReplayComplete(key: key, fingerprint: fingerprint)
+                if needV18 { try database.markRawReplayComplete(key: key, fingerprint: fingerprint) }
+                if needRevisions { try database.markRawReplayComplete(key: revKey, fingerprint: fingerprint) }
             }
         }
         return true

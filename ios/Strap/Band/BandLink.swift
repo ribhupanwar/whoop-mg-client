@@ -276,10 +276,115 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var completedOpticalBursts: [V26RespiratoryEvidence.Candidate] = []
     private var pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private var completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
+    private struct PendingRevisionEntry {
+        let id: UUID
+        let source: String
+        let frame: [UInt8]
+        var handoffSequence: UInt64?
+    }
+
+    private struct RevisionHandoff {
+        let upToSequence: UInt64
+        let batches: [HistoricalArchiveWriter.RevisionBatch]
+        var hasBatches: Bool { !batches.isEmpty }
+    }
+
     private var pendingNativeDeepTelemetry = NativeDeepTelemetry()
-    private var pendingRevisionEvidenceFrames: [[UInt8]] = []
-    private var revisionEvidenceHydrated = false
+    private var pendingRevisionEntries: [PendingRevisionEntry] = []
+    private var revisionHandoffSequence: UInt64 = 0
+    private var revisionPersistenceFailed = false
+    private var revisionHydrationGeneration = 0
+    private var revisionHydrationInFlight = false
+    private var revisionHydratedDeviceID: String?
+    private static let maxPendingRevisionEntries = 4096
+    private let customCaptureDirectory: URL?
+    private let customArchiveURL: URL?
     @Published private(set) var durableRevisionFrameCounts: [Int: Int] = [:]
+
+    private var activeRevisionDeviceID: String? {
+        let candidate = preferredBandID ?? peripheral?.identifier.uuidString
+        guard let candidate, !candidate.isEmpty else { return nil }
+        return candidate
+    }
+
+    private func queuePendingRevisionFrame(_ frame: [UInt8], source: String) {
+        guard !source.isEmpty else { return }
+        if pendingRevisionEntries.count >= Self.maxPendingRevisionEntries {
+            if drainStartedAt != nil {
+                stopHistoryAtCapacity("pending revision buffer budget")
+            }
+            return
+        }
+        pendingRevisionEntries.append(PendingRevisionEntry(
+            id: UUID(),
+            source: source,
+            frame: frame,
+            handoffSequence: nil
+        ))
+    }
+
+    private func snapshotPendingRevisionBatchesForArchiveEnqueue() -> RevisionHandoff {
+        var nextSeq = revisionHandoffSequence
+        var grouped: [String: [[UInt8]]] = [:]
+        var order: [String] = []
+        var stampedAny = false
+        for idx in pendingRevisionEntries.indices where pendingRevisionEntries[idx].handoffSequence == nil {
+            if !stampedAny {
+                nextSeq &+= 1
+                revisionHandoffSequence = nextSeq
+                stampedAny = true
+            }
+            pendingRevisionEntries[idx].handoffSequence = nextSeq
+            let source = pendingRevisionEntries[idx].source
+            if grouped[source] == nil {
+                order.append(source)
+            }
+            grouped[source, default: []].append(pendingRevisionEntries[idx].frame)
+        }
+        let batches = order.compactMap { source in
+            grouped[source].map { HistoricalArchiveWriter.RevisionBatch(source: source, frames: $0) }
+        }
+        return RevisionHandoff(upToSequence: nextSeq, batches: batches)
+    }
+
+    private func completeRevisionHandoff(_ handoff: RevisionHandoff, succeeded: Bool) {
+        if succeeded {
+            if handoff.upToSequence > 0 {
+                pendingRevisionEntries.removeAll { entry in
+                    guard let seq = entry.handoffSequence else { return false }
+                    return seq <= handoff.upToSequence
+                }
+            }
+            let hasOlderFailed = pendingRevisionEntries.contains {
+                ($0.handoffSequence ?? UInt64.max) <= handoff.upToSequence
+            }
+            if !hasOlderFailed {
+                revisionPersistenceFailed = false
+            }
+        } else if handoff.upToSequence > 0 {
+            revisionPersistenceFailed = true
+        }
+    }
+
+    private func resetPublishedRevisionTelemetry(incrementGeneration: Bool = true) {
+        if incrementGeneration {
+            revisionHydrationGeneration += 1
+        }
+        revisionHydrationInFlight = false
+        revisionHydratedDeviceID = nil
+        durableRevisionFrameCounts = [:]
+        completedOpticalBursts = []
+        completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
+        pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
+        nativeDeepTelemetry = NativeDeepTelemetry()
+        pendingNativeDeepTelemetry = NativeDeepTelemetry()
+        passiveECG = nil
+        pendingNativeRoutes = RemainingNativeRoutes()
+        remainingNativeRoutes = pendingNativeRoutes
+        nativeIMUClassifierReport = nil
+        opticalRRFusion = nil
+        opticalRRComparison = nil
+    }
     private var lastStatusPacket: WhoopStatusPacket?
     private var lastStatusObservedAt: Date?
     @Published private(set) var gen5HelloInfo: Gen5HelloInfo?
@@ -996,8 +1101,13 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private var historicalArchiveURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        customArchiveURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("strap-history-v18.json")
+    }
+
+    private var capturesDirectoryURL: URL {
+        customCaptureDirectory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("captures", isDirectory: true)
     }
 
     /// Called only after the ledger actor has completed its read/write. Keep
@@ -1093,15 +1203,25 @@ final class BandLink: NSObject, ObservableObject {
             // Commit decoded records without hydrating the 72-hour analysis
             // window while backgrounded or while a drain is running.
             historyNeedsHydration = true
-            archiveWriter.persistRecordsReportingProgress(incoming) { [weak self] result in
+            let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
+            archiveWriter.persistRecordsReportingProgress(
+                incoming,
+                revisionBatches: revisionHandoff.batches
+            ) { [weak self] result in
                 guard let self else { return }
                 self.pendingArchiveWrites -= 1
                 self.isSavingHistory = self.pendingArchiveWrites > 0
                 switch result {
                 case .success(let progress):
-                    self.hasUnsavedArchiveRecords = false
+                    self.completeRevisionHandoff(revisionHandoff, succeeded: true)
+                    self.hasUnsavedArchiveRecords = self.revisionPersistenceFailed
                     self.ingestDurableStepSamples(incoming)
                     if historyGeneration == self.historySyncGeneration { self.noteInsertedHistory(progress) }
+                    if revisionHandoff.hasBatches {
+                        self.hydrateRevisionEvidenceSnapshot(force: true)
+                    } else {
+                        self.hydrateRevisionEvidenceIfNeeded()
+                    }
                     completion()
                     if self.historyForegroundActive {
                         if progress.newestInserted != nil || progress.changed > 0 {
@@ -1110,6 +1230,7 @@ final class BandLink: NSObject, ObservableObject {
                         self.recalculateRetainedMetrics()
                     }
                 case .failure(let error):
+                    self.completeRevisionHandoff(revisionHandoff, succeeded: false)
                     self.hasUnsavedArchiveRecords = true
                     self.historySyncError = "History save failed; raw records retained: " + error.localizedDescription
                     if retriesRemaining > 0 {
@@ -1127,13 +1248,18 @@ final class BandLink: NSObject, ObservableObject {
         // The serial archive queue reads all previously committed rows.
         // A later persist-only merge will mark hydration pending again.
         historyNeedsHydration = false
-        archiveWriter.mergeReportingProgress(incoming) { [weak self] result in
+        let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
+        archiveWriter.mergeReportingProgress(
+            incoming,
+            revisionBatches: revisionHandoff.batches
+        ) { [weak self] result in
             guard let self else { return }
             self.pendingArchiveWrites -= 1
             self.isSavingHistory = self.pendingArchiveWrites > 0
             switch result {
             case .success(let merged):
-                self.hasUnsavedArchiveRecords = false
+                self.completeRevisionHandoff(revisionHandoff, succeeded: true)
+                self.hasUnsavedArchiveRecords = self.revisionPersistenceFailed
                 self.retainedHistoricalSamples = merged.samples
                 self.lastHistoryRecordCount = merged.samples.count
                 // On startup, hydrate from durable history even if no new
@@ -1149,10 +1275,15 @@ final class BandLink: NSObject, ObservableObject {
                     self.noteInsertedHistory(merged.progress)
                 }
                 self.refreshNativeSensorSnapshot()
-                self.hydrateRevisionEvidenceIfNeeded()
+                if revisionHandoff.hasBatches {
+                    self.hydrateRevisionEvidenceSnapshot(force: true)
+                } else {
+                    self.hydrateRevisionEvidenceIfNeeded()
+                }
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
                 completion()
             case .failure(let error):
+                self.completeRevisionHandoff(revisionHandoff, succeeded: false)
                 self.historyNeedsHydration = true
                 self.hasUnsavedArchiveRecords = true
                 self.lastMessage = "History archive save failed: \(error.localizedDescription)"
@@ -1208,7 +1339,9 @@ final class BandLink: NSObject, ObservableObject {
         self.init(restoreIdentifier: Self.restoreIdentifier)
     }
 
-    init(restoreIdentifier: String?) {
+    init(restoreIdentifier: String?, captureDirectory: URL? = nil, archiveURL: URL? = nil) {
+        self.customCaptureDirectory = captureDirectory
+        self.customArchiveURL = archiveURL
         super.init()
         let savedSnapshot: SavedBandMetrics?
         if let data = UserDefaults.standard.data(forKey: Keys.metricsSnapshot),
@@ -1432,8 +1565,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRecoveryRunning = true
         let cancellation = HistoryAnalysisCancellation()
         recoveryCancellation = cancellation
-        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("captures", isDirectory: true)
+        let directory = capturesDirectoryURL
         let databaseURL = archiveWriter.databaseURL
         analysisQueue.async(qos: .utility) { [weak self] in
             let result = Result {
@@ -1450,6 +1582,7 @@ final class BandLink: NSObject, ObservableObject {
                 switch result {
                 case .success(let complete):
                     self.historyRecoveryPending = self.historyRecoveryPending || !complete
+                    self.revisionHydratedDeviceID = nil
                 case .failure(let error):
                     self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
                     // Retry at the next foreground entry, not in a tight loop.
@@ -1471,6 +1604,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Called only by the active UI lifecycle, not BLE background restoration.
     func historyForegroundDidBecomeActive() {
         historyForegroundActive = true
+        hydrateRevisionEvidenceIfNeeded()
         _ = sensorLeaseRegistry.setForeground(true)
         if (preferredBandID != nil || isConnected), foregroundLeaseToken == nil {
             foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "foreground_active")
@@ -3075,6 +3209,7 @@ final class BandLink: NSObject, ObservableObject {
         hardwareRevision = nil
         serialNumber = nil
         modelNumber = nil
+        resetPublishedRevisionTelemetry(incrementGeneration: true)
         UserDefaults.standard.removeObject(forKey: Keys.preferredBandID)
         UserDefaults.standard.removeObject(forKey: Keys.preferredBandName)
         UserDefaults.standard.removeObject(forKey: Keys.cachedFirmware)
@@ -4104,6 +4239,7 @@ final class BandLink: NSObject, ObservableObject {
         reconnectNotBefore = nil
         pendingPairDeadline?.cancel()
         pendingPairDeadline = nil
+        let previousPreferred = preferredBandID
         if pendingPairID == peripheral.identifier.uuidString || preferredBandID == nil {
             preferredBandID = peripheral.identifier.uuidString
             preferredBandName = bandName ?? peripheral.name ?? "WHOOP"
@@ -4115,6 +4251,10 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(hardwareRevision, forKey: Keys.cachedHardware)
             UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
             UserDefaults.standard.set(modelNumber, forKey: Keys.cachedModel)
+            if previousPreferred != preferredBandID {
+                resetPublishedRevisionTelemetry(incrementGeneration: true)
+                hydrateRevisionEvidenceIfNeeded()
+            }
         }
         if let hello = decodedHello {
             gen5HelloInfo = hello
@@ -4702,13 +4842,18 @@ final class BandLink: NSObject, ObservableObject {
         pendingHistoryUndecodableFrames = 0
         pendingHistoryVersionCounts = [:]
         pendingNativeDeepTelemetry = NativeDeepTelemetry()
-        pendingRevisionEvidenceFrames = []
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
         captureWriter?.close()
-        captureWriter = CaptureWriter()
+        captureWriter = CaptureWriter(directory: customCaptureDirectory)
         lastCapturePath = captureWriter?.url.path
         if let path = lastCapturePath {
             UserDefaults.standard.set(path, forKey: Keys.capturePath)
+            if let source = activeRevisionDeviceID {
+                CaptureSourceRegistry.register(
+                    filename: URL(fileURLWithPath: path).lastPathComponent,
+                    source: source
+                )
+            }
         }
     }
 
@@ -4841,7 +4986,6 @@ final class BandLink: NSObject, ObservableObject {
         historyRRRejected = pendingHistoryRRRejected
         historyUndecodableFrames = pendingHistoryUndecodableFrames
         historyVersionCounts = pendingHistoryVersionCounts
-        flushPendingRevisionEvidence(source: preferredBandID ?? "whoop")
         if pendingNativeDeepTelemetry.hasAnyRecords {
             nativeDeepTelemetry = pendingNativeDeepTelemetry
         }
@@ -4911,14 +5055,19 @@ final class BandLink: NSObject, ObservableObject {
         guard totalSamples > 0 else {
             // The strap may already have trimmed ACKed raw records. An empty
             // retry still needs to persist pending records from that earlier drain.
-            if hasUnsavedArchiveRecords || (completed && historicalRecordFrames == 0) {
+            let hasPendingRevisionWork = !pendingRevisionEntries.isEmpty || revisionPersistenceFailed
+            if hasUnsavedArchiveRecords || hasPendingRevisionWork || (completed && historicalRecordFrames == 0) {
                 mergeHistoricalArchive([]) { [weak self] in
                     guard let self else {
                         pendingBgCompletion?(false)
                         return
                     }
                     UserDefaults.standard.set(self.lastHistoryRecordCount, forKey: Keys.retainedHistoryCount)
-                    let persistClean = !self.hasUnsavedArchiveRecords && !self.historyPersistenceStalled && integrityClean
+                    let persistClean = !self.hasUnsavedArchiveRecords
+                        && !self.historyPersistenceStalled
+                        && !self.revisionPersistenceFailed
+                        && self.pendingRevisionEntries.isEmpty
+                        && integrityClean
                     if completed, persistClean, self.historySyncGeneration == generation {
                         self.recordCompletedHistorySync()
                     }
@@ -4933,7 +5082,12 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 completeBackgroundSyncIfNeeded(
                     pendingBgCompletion,
-                    success: completed && !hasUnsavedArchiveRecords && !historyPersistenceStalled && integrityClean
+                    success: completed
+                        && !hasUnsavedArchiveRecords
+                        && !historyPersistenceStalled
+                        && !revisionPersistenceFailed
+                        && pendingRevisionEntries.isEmpty
+                        && integrityClean
                 )
             }
             if isStrapStuck {
@@ -4961,7 +5115,10 @@ final class BandLink: NSObject, ObservableObject {
                 pendingBgCompletion?(false)
                 return
             }
-            let tailDurable = !self.hasUnsavedArchiveRecords && !self.historyPersistenceStalled
+            let tailDurable = !self.hasUnsavedArchiveRecords
+                && !self.historyPersistenceStalled
+                && !self.revisionPersistenceFailed
+                && self.pendingRevisionEntries.isEmpty
             if tailDurable && !remaining.isEmpty {
                 self.historyDurableRecords = max(self.historyDurableRecords, totalSamples)
                 self.performanceMetrics.durableRecords = self.historyDurableRecords
@@ -5080,8 +5237,14 @@ final class BandLink: NSObject, ObservableObject {
                 self.finishCompletedDrainIfReady()
                 return
             }
+            let revisionHandoff = self.snapshotPendingRevisionBatchesForArchiveEnqueue()
             if let tokenStr = checkpointToken {
-                self.archiveWriter.persistChunkReportingProgress(incoming, token: tokenStr, checkpoint: syncCheckpoint) { [weak self] result in
+                self.archiveWriter.persistChunkReportingProgress(
+                    incoming,
+                    token: tokenStr,
+                    checkpoint: syncCheckpoint,
+                    revisionBatches: revisionHandoff.batches
+                ) { [weak self] result in
                     self?.handlePersistChunkResult(
                         result,
                         incoming: incoming,
@@ -5090,13 +5253,18 @@ final class BandLink: NSObject, ObservableObject {
                         chunkEnd: chunkEnd,
                         generation: generation,
                         writer: writer,
-                        allowHardwareAck: allowHardwareAck
+                        allowHardwareAck: allowHardwareAck,
+                        revisionHandoff: revisionHandoff
                     )
                 }
             } else {
                 // Persist received valid rows from incomplete/unvalidated bursts WITHOUT
                 // advancing `last_history_chunk` or sending a destructive hardware ACK.
-                self.archiveWriter.persistRecordsReportingProgress(incoming, checkpoint: syncCheckpoint) { [weak self] result in
+                self.archiveWriter.persistRecordsReportingProgress(
+                    incoming,
+                    checkpoint: syncCheckpoint,
+                    revisionBatches: revisionHandoff.batches
+                ) { [weak self] result in
                     self?.handlePersistChunkResult(
                         result,
                         incoming: incoming,
@@ -5105,7 +5273,8 @@ final class BandLink: NSObject, ObservableObject {
                         chunkEnd: chunkEnd,
                         generation: generation,
                         writer: writer,
-                        allowHardwareAck: false
+                        allowHardwareAck: false,
+                        revisionHandoff: revisionHandoff
                     )
                 }
             }
@@ -5120,11 +5289,19 @@ final class BandLink: NSObject, ObservableObject {
         chunkEnd: Int,
         generation: Int,
         writer: CaptureWriter,
-        allowHardwareAck: Bool
+        allowHardwareAck: Bool,
+        revisionHandoff: RevisionHandoff
     ) {
+        switch result {
+        case .success:
+            self.completeRevisionHandoff(revisionHandoff, succeeded: true)
+        case .failure:
+            self.completeRevisionHandoff(revisionHandoff, succeeded: false)
+        }
         guard self.historySyncGeneration == generation, self.captureWriter === writer else { return }
         switch result {
         case .success(let progress):
+            self.hasUnsavedArchiveRecords = self.revisionPersistenceFailed
             self.performanceMetrics.sqliteTransactionDurationSeconds = progress.transactionDurationSeconds
             self.noteInsertedHistory(progress)
             let advancedPrefix = self.durablePrefixTracker.markCommitted(start: chunkStart, end: chunkEnd)
@@ -5137,8 +5314,11 @@ final class BandLink: NSObject, ObservableObject {
             // Saved and committed to SQLite; now safe for Home steps.
             self.ingestDurableStepSamples(incoming)
             if progress.newestInserted != nil { self.scheduleMorningMetrics(reason: "durable_chunk") }
+            if revisionHandoff.hasBatches {
+                self.hydrateRevisionEvidenceSnapshot(force: true)
+            }
 
-            guard allowHardwareAck else {
+            guard allowHardwareAck, !self.revisionPersistenceFailed else {
                 // Critical invariant: incomplete or unvalidated bursts persist locally
                 // WITHOUT issuing destructive hardware trim ACK (0x17).
                 self.pendingHistoryFlushes -= 1
@@ -5179,6 +5359,24 @@ final class BandLink: NSObject, ObservableObject {
         persistLiveRRArchive(force: true)
         await withCheckedContinuation { continuation in
             preferencesWriter.flush { continuation.resume() }
+        }
+        let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
+        if revisionHandoff.hasBatches {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                archiveWriter.persistRecordsReportingProgress(
+                    [],
+                    revisionBatches: revisionHandoff.batches
+                ) { [weak self] result in
+                    switch result {
+                    case .success:
+                        self?.completeRevisionHandoff(revisionHandoff, succeeded: true)
+                        continuation.resume(returning: ())
+                    case .failure(let error):
+                        self?.completeRevisionHandoff(revisionHandoff, succeeded: false)
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
         }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             archiveWriter.flush { result in
@@ -5617,11 +5815,8 @@ final class BandLink: NSObject, ObservableObject {
                 publishNativeRoutes(force: true)
             }
             if pendingNativeDeepTelemetry.ingest(inner) || historicalEcg != nil {
-                if Self.isPersistableRevisionFrame(inner) {
-                    pendingRevisionEvidenceFrames.append(inner)
-                    if pendingRevisionEvidenceFrames.count >= 64 {
-                        flushPendingRevisionEvidence(source: preferredBandID ?? "whoop")
-                    }
+                if Self.isPersistableRevisionFrame(inner), let revisionSource = activeRevisionDeviceID {
+                    queuePendingRevisionFrame(inner, source: revisionSource)
                 }
                 burstUniqueValidatedCount += 1
                 if inner.count > 1 && historicalIMU == nil {
@@ -5891,29 +6086,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     static func isPersistableRevisionFrame(_ inner: [UInt8]) -> Bool {
-        guard (13...4096).contains(inner.count), inner[0] == BandPacket.historicalData else { return false }
-        let revisions: Set<UInt8> = [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26]
-        guard revisions.contains(inner[1]) else { return false }
-        let subsec = UInt16(inner[11]) | (UInt16(inner[12]) << 8)
-        return subsec < 32768
-    }
-
-    private func flushPendingRevisionEvidence(source: String) {
-        guard !pendingRevisionEvidenceFrames.isEmpty else { return }
-        let batch = pendingRevisionEvidenceFrames
-        pendingRevisionEvidenceFrames.removeAll(keepingCapacity: true)
-        archiveWriter.persistRevisionEvidence(source: source, frames: batch) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success(let inserted):
-                if inserted > 0 {
-                    BLEDiagnosticLog.shared.log("revisionEvidence committed inserted=\(inserted) source=\(source)")
-                }
-                self.hydrateRevisionEvidenceSnapshot(force: true)
-            case .failure(let error):
-                BLEDiagnosticLog.shared.log("revisionEvidence persist failed: \(error.localizedDescription)")
-            }
-        }
+        HistoryDatabase.isPersistableRevisionFrame(inner)
     }
 
     private func mergeCompletedOpticalBursts(_ incoming: [V26RespiratoryEvidence.Candidate]) {
@@ -5925,17 +6098,29 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func hydrateRevisionEvidenceIfNeeded() {
-        guard !revisionEvidenceHydrated else { return }
-        revisionEvidenceHydrated = true
+        guard let deviceID = activeRevisionDeviceID else { return }
+        guard !revisionHydrationInFlight else { return }
+        guard revisionHydratedDeviceID != deviceID else { return }
         hydrateRevisionEvidenceSnapshot(force: false)
     }
 
     private func hydrateRevisionEvidenceSnapshot(force: Bool) {
-        let sourceFilter = preferredBandID
-        archiveWriter.revisionEvidenceSnapshot(source: nil, limitPerRevision: 64) { [weak self] result in
+        guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
+        if !force, revisionHydrationInFlight { return }
+        revisionHydrationGeneration += 1
+        let capturedGeneration = revisionHydrationGeneration
+        let capturedDeviceID = deviceID
+        revisionHydrationInFlight = true
+        archiveWriter.revisionEvidenceSnapshot(source: capturedDeviceID, limitPerRevision: 64) { [weak self] result in
             guard let self else { return }
+            guard self.revisionHydrationGeneration == capturedGeneration,
+                  self.activeRevisionDeviceID == capturedDeviceID else {
+                return
+            }
+            self.revisionHydrationInFlight = false
             switch result {
             case .success(let snapshot):
+                self.revisionHydratedDeviceID = capturedDeviceID
                 let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
                 if self.durableRevisionFrameCounts != mappedCounts {
                     self.durableRevisionFrameCounts = mappedCounts
@@ -5963,12 +6148,35 @@ final class BandLink: NSObject, ObservableObject {
                 if let latestEcg, self.passiveECG == nil {
                     self.passiveECG = latestEcg
                 }
-                if let sourceFilter {
-                    BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(sourceFilter) counts=\(mappedCounts)")
-                }
+                BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts)")
             case .failure(let error):
+                self.revisionHydratedDeviceID = nil
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    func setPreferredBandIDForTesting(_ id: String?) {
+        preferredBandID = id
+        resetPublishedRevisionTelemetry(incrementGeneration: true)
+    }
+
+    func setBackgroundSyncCompletionForTesting(_ completion: @escaping (Bool) -> Void) {
+        backgroundSyncCompletion = completion
+    }
+
+    func retryArchivePersistenceForTesting(completion: @escaping () -> Void) {
+        mergeHistoricalArchive([], completion: completion)
+    }
+
+    var hasPendingRevisionEntriesForTesting: Bool {
+        !pendingRevisionEntries.isEmpty
+    }
+
+    func completeQueuedCommandsForTesting() {
+        while !commandQueue.isEmpty {
+            let cmd = commandQueue.removeFirst()
+            cmd.onWrite?()
         }
     }
 

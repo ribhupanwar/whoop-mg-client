@@ -6,8 +6,14 @@ final class HistoricalArchiveWriter {
     let databaseURL: URL
     private let legacyURL: URL
     private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated)
+    struct RevisionBatch: Equatable {
+        let source: String
+        let frames: [[UInt8]]
+    }
+
     private var database: HistoryDatabase?
     private var pending: [Int: V18Sample] = [:]
+    private var pendingRevisions: [String: [[UInt8]]] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
@@ -38,10 +44,11 @@ final class HistoricalArchiveWriter {
 
     func mergeReportingProgress(_ incoming: [V18Sample],
                                 checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                revisionBatches: [RevisionBatch] = [],
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
         queue.async {
             let result = Result {
-                let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint)
+                let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
                 let samples = try self.open().recentSamples()
                 self.noteHydration()
                 return (samples: samples, progress: progress)
@@ -53,9 +60,10 @@ final class HistoricalArchiveWriter {
     /// Persist without loading the analysis window, especially in background.
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
                                          checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                         revisionBatches: [RevisionBatch] = [],
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: nil, checkpoint: checkpoint) }
+            let result = Result { try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -68,9 +76,10 @@ final class HistoricalArchiveWriter {
 
     func persistChunkReportingProgress(_ incoming: [V18Sample], token: String,
                                        checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                       revisionBatches: [RevisionBatch] = [],
                                        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: token, checkpoint: checkpoint) }
+            let result = Result { try self.commit(incoming, token: token, checkpoint: checkpoint, revisionBatches: revisionBatches) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -108,11 +117,15 @@ final class HistoricalArchiveWriter {
     }
 
     /// Load durable counts and a bounded chronological tail of historical revision frames
-    /// so UI telemetry survives relaunch and empty incremental sync passes.
-    func revisionEvidenceSnapshot(source: String? = nil,
+    /// strictly scoped to one concrete device identity.
+    func revisionEvidenceSnapshot(source: String,
                                   revisions: [UInt8] = [16, 17, 20, 21, 22, 26],
                                   limitPerRevision: Int = 64,
                                   completion: @escaping (Result<(counts: [UInt8: Int], recentFrames: [[UInt8]]), Error>) -> Void) {
+        guard !source.isEmpty else {
+            DispatchQueue.main.async { completion(.success((counts: [:], recentFrames: []))) }
+            return
+        }
         queue.async {
             let result = Result {
                 let db = try self.open()
@@ -167,19 +180,35 @@ final class HistoricalArchiveWriter {
     }
 
     private func commit(_ incoming: [V18Sample], token: String?,
-                        checkpoint: HistoryDatabase.SyncCheckpoint? = nil) throws -> HistoryDatabase.CommitProgress {
+                        checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                        revisionBatches: [RevisionBatch] = []) throws -> HistoryDatabase.CommitProgress {
         for sample in incoming {
             if let old = pending[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
             pending[sample.unix] = sample
         }
+        for batch in revisionBatches where !batch.source.isEmpty && !batch.frames.isEmpty {
+            pendingRevisions[batch.source, default: []].append(contentsOf: batch.frames)
+        }
+        let orderedRevisionBatches = pendingRevisions
+            .keys.sorted()
+            .compactMap { source -> (source: String, frames: [[UInt8]])? in
+                guard let frames = pendingRevisions[source], !frames.isEmpty else { return nil }
+                return (source: source, frames: frames)
+            }
         do {
-            let progress = try open().commitReportingProgress(Array(pending.values), token: token, checkpoint: checkpoint)
+            let progress = try open().commitReportingProgress(
+                Array(pending.values),
+                token: token,
+                checkpoint: checkpoint,
+                revisionBatches: orderedRevisionBatches
+            )
             pending.removeAll(keepingCapacity: true)
+            pendingRevisions.removeAll(keepingCapacity: true)
             return progress
         } catch {
             // Reopen after a storage failure: don't reuse a connection whose
-            // rollback may itself have failed. Pending rows survive the retry;
-            // the existing database, WAL and legacy archive stay intact.
+            // rollback may itself have failed. Pending rows and source-tagged revision
+            // frames survive the retry; the existing database, WAL and legacy archive stay intact.
             database = nil
             throw error
         }
