@@ -6293,7 +6293,8 @@ final class BandLink: NSObject, ObservableObject {
     private func refreshRetainedDeepEvidenceReports(
         expectedDeviceID: String,
         expectedGeneration: Int? = nil,
-        deepFrames: [[UInt8]] = []
+        deepFrames: [[UInt8]] = [],
+        activitiesOverride: [ActivitySession]? = nil
     ) {
         let samples = retainedHistoricalSamples
         guard !samples.isEmpty || !deepFrames.isEmpty else { return }
@@ -6305,7 +6306,7 @@ final class BandLink: NSObject, ObservableObject {
         let sleepPeriods = sessions.map {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1, quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
         }
-        let activities = summary?.activities ?? []
+        let activities = activitiesOverride ?? summary?.activities ?? []
         let daysSnapshot = days
         let calendar = Calendar.current
         let imuEvidence = completedIMUClassifierEvidence
@@ -6420,13 +6421,18 @@ final class BandLink: NSObject, ObservableObject {
         if !samples.isEmpty {
             retainedHistoricalSamples = samples
         }
-        var current = summary ?? .empty
-        if !sleepSessions.isEmpty { current.sleepSessions = sleepSessions }
-        if !activities.isEmpty { current.activities = activities }
-        summary = current
+        if !sleepSessions.isEmpty {
+            var current = summary ?? .empty
+            current.sleepSessions = sleepSessions
+            summary = current
+        }
         retainedDeepFrames = frames
         retainedDeepFramesDeviceID = deviceID
-        refreshRetainedDeepEvidenceReports(expectedDeviceID: deviceID, deepFrames: frames)
+        refreshRetainedDeepEvidenceReports(
+            expectedDeviceID: deviceID,
+            deepFrames: frames,
+            activitiesOverride: activities.isEmpty ? nil : activities
+        )
     }
 
     func setHistorySamplesForTesting(_ samples: [V18Sample], sleepSessions: [SleepSession] = []) {

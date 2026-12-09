@@ -206,7 +206,7 @@ enum PhysiologicalFeatureProvider {
 
     struct ActivityFeatureQuery: Equatable {
         let staleOrMismatched: Bool
-        let activityID: UUID
+        let activityID: Int
         let kind: String
         let startUnix: Int
         let endUnix: Int

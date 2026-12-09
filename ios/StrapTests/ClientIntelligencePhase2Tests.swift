@@ -536,13 +536,15 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             isEdited: false
         )
         let activity = ActivitySession(
-            id: UUID(),
-            kind: "run",
             startUnix: workoutStart,
             endUnix: workoutStart + 59,
+            kind: "run",
+            steps: 100,
             meanHR: 145,
+            walkTicks: 0,
+            runTicks: 60,
             maxHR: 150,
-            steps: 100
+            strain: nil
         )
 
         let sleepShadow = SleepStager.evaluateMultimodalShadow(provider: provider, deviceID: "BAND-MULTIMODAL", session: sleepSession)

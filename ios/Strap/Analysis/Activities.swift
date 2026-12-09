@@ -406,7 +406,7 @@ enum ActivityMotionIntelligence {
             case v18Only
         }
 
-        let activityID: UUID
+        let activityID: Int
         let kind: String
         let startUnix: Int
         let endUnix: Int
