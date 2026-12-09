@@ -116,7 +116,7 @@ struct HomeBandStatusGlyph: View {
     let battery: BandBatteryPresentation
     let connection: BandConnectionPresentation
     let charging: Bool
-    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 24
+    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 23
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -127,15 +127,17 @@ struct HomeBandStatusGlyph: View {
                     CGPoint(x: x * sx, y: y * sy)
                 }
                 let outline = Path { p in
-                    p.move(to: pt(18, 2))
-                    p.addLine(to: pt(8, 2))
-                    p.addCurve(to: pt(2, 16), control1: pt(4, 3), control2: pt(2, 9))
-                    p.addQuadCurve(to: pt(7, 24), control: pt(2, 24))
-                    p.addLine(to: pt(15, 24))
-                    p.addQuadCurve(to: pt(19.5, 11), control: pt(19.5, 23))
-                    p.move(to: pt(18, 2))
-                    p.addCurve(to: pt(13, 19), control1: pt(14.5, 4), control2: pt(12, 12))
-                    p.addQuadCurve(to: pt(14, 22), control: pt(13, 21))
+                    // Slim, angled wearable silhouette. Separate the sensor
+                    // face from the strap and leave room for the status dot.
+                    p.move(to: pt(17.2, 2))
+                    p.addLine(to: pt(8.2, 2))
+                    p.addCurve(to: pt(2.5, 15.5), control1: pt(4.7, 3), control2: pt(2.8, 9))
+                    p.addCurve(to: pt(7.0, 23.5), control1: pt(2.2, 21), control2: pt(4.1, 23.5))
+                    p.addLine(to: pt(14.2, 23.5))
+                    p.addCurve(to: pt(19.2, 10.8), control1: pt(17.8, 23.3), control2: pt(19.0, 15.2))
+                    p.move(to: pt(16.9, 2.3))
+                    p.addCurve(to: pt(12.7, 18.3), control1: pt(13.7, 5.3), control2: pt(12.2, 12.5))
+                    p.addQuadCurve(to: pt(14.2, 23.1), control: pt(12.9, 21.7))
                 }
                 let ink: Color = battery.isCurrent || charging ? .appFG : .appMuted
                 context.stroke(outline, with: .color(ink),
@@ -143,8 +145,8 @@ struct HomeBandStatusGlyph: View {
                                                   lineCap: .round, lineJoin: .round))
                 if !charging {
                     let seam = Path { p in
-                        p.move(to: pt(3.5, 18))
-                        p.addLine(to: pt(10.5, 18))
+                        p.move(to: pt(3.2, 18.1))
+                        p.addLine(to: pt(10.6, 18.1))
                     }
                     context.stroke(seam, with: .color(ink),
                                    style: StrokeStyle(lineWidth: 1.4 * min(sx, sy), lineCap: .round))
@@ -159,10 +161,10 @@ struct HomeBandStatusGlyph: View {
             }
             Circle()
                 .fill(connection.tint)
-                .frame(width: height * 0.22, height: height * 0.22)
-                .padding(.top, height * 0.14)
+                .frame(width: height * 0.21, height: height * 0.21)
+                .padding(.top, height * 0.13)
         }
-        .frame(width: height * 22 / 26, height: height)
+        .frame(width: height * 21 / 26, height: height)
         .accessibilityHidden(true)
     }
 }
