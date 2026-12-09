@@ -51,6 +51,14 @@ struct MetricComputation: Hashable, Sendable {
         self.payloadDigest = payloadDigest
     }
 
+    /// `.value(.nan)` / `.value(.infinity)` can be built directly (bypassing
+    /// `MetricOutcome.measured`). Such a computation is never published,
+    /// persisted or memoised.
+    var hasNonFiniteValue: Bool {
+        if case .value(let number) = outcome { return !number.isFinite }
+        return false
+    }
+
     var outputDigest: String {
         var digest = MetricDigest(tag: 0xA2)
         switch outcome {
@@ -71,11 +79,38 @@ struct MetricRevisionEntry: Codable, Hashable, Sendable {
     let revision: Int
 }
 
-/// Output digest of an upstream node as seen by a calculation. `nil` means the
-/// upstream node had no published result.
+/// One upstream input exactly as a calculation saw it.
+///
+/// - `digest` is the output digest of the upstream result (`nil`: no published result).
+/// - `outcome` is the frozen upstream value. Calculations read upstream data
+///   only from here (through `MetricComputeContext`), never from the live
+///   store, so the values consumed always match the fingerprint captured.
+///   It is stripped (`durable`) before provenance is persisted.
+/// - `settled` records whether that upstream result was canonical (published,
+///   not provisional, fresh, with canonical ancestors) when captured. It is
+///   tracked separately from `digest`, so an upstream that is re-published
+///   with identical numbers can still settle its dependents.
 struct MetricUpstreamStamp: Codable, Hashable, Sendable {
     let node: MetricNodeID
     let digest: String?
+    let outcome: MetricOutcome?
+    let settled: Bool
+
+    init(node: MetricNodeID, digest: String?, outcome: MetricOutcome? = nil, settled: Bool = true) {
+        self.node = node
+        self.digest = digest
+        self.outcome = outcome
+        self.settled = settled
+    }
+
+    /// Provenance form: no frozen value.
+    var durable: MetricUpstreamStamp {
+        MetricUpstreamStamp(node: node, digest: digest, outcome: nil, settled: settled)
+    }
+
+    func markedSettled() -> MetricUpstreamStamp {
+        MetricUpstreamStamp(node: node, digest: digest, outcome: outcome, settled: true)
+    }
 }
 
 /// Immutable calculation inputs with their exact revisions. A calculation
@@ -90,6 +125,15 @@ struct MetricSnapshot: Hashable, Sendable {
     let isProvisional: Bool
     let fingerprint: String
 
+    /// Frozen upstream values, keyed by node. Absent: the upstream had no result.
+    var frozenUpstreamOutcomes: [MetricNodeID: MetricOutcome] {
+        var map: [MetricNodeID: MetricOutcome] = [:]
+        for stamp in upstream {
+            if let outcome = stamp.outcome { map[stamp.node] = outcome }
+        }
+        return map
+    }
+
     static func make(spec: MetricNodeSpec,
                      ledger: MetricRevisionLedger,
                      upstream: [MetricUpstreamStamp],
@@ -103,6 +147,9 @@ struct MetricSnapshot: Hashable, Sendable {
         }
         let sortedUpstream = upstream.sorted { $0.node.description < $1.node.description }
 
+        // The fingerprint covers node, range, revisions and upstream digests.
+        // It deliberately excludes `settled` and the frozen values, so settling
+        // a provisional result never changes its identity.
         var digest = MetricDigest(tag: 0xB1)
         digest.add(spec.id.kind.rawValue)
         digest.add(spec.id.dayKey)
@@ -128,6 +175,10 @@ struct MetricSnapshot: Hashable, Sendable {
 
 /// Durable record of how a published value was produced. Codable so a
 /// persistence layer (SQLite / `HistoryAnalysisCache`) can store it unchanged.
+///
+/// `publicationGeneration`, `isProvisional` and `upstream` are mutable only so
+/// the publication gate can settle a provisional result in place (clearing the
+/// flag when its dependencies settle) without recomputing it.
 struct MetricProvenance: Codable, Hashable, Sendable {
     let node: MetricNodeID
     let deviceIdentifier: String?
@@ -135,14 +186,14 @@ struct MetricProvenance: Codable, Hashable, Sendable {
     let capturedVector: MetricRevisionVector
     let effectiveRevisions: [MetricRevisionEntry]
     let inputRange: MetricTimeRange
-    let upstream: [MetricUpstreamStamp]
+    var upstream: [MetricUpstreamStamp]
     let snapshotFingerprint: String
     let payloadDigest: String?
     let outputDigest: String
-    let publicationGeneration: Int
+    var publicationGeneration: Int
     let publishedAtUnix: Int
     let validity: MetricValidity
-    let isProvisional: Bool
+    var isProvisional: Bool
 
     init(snapshot: MetricSnapshot, computation: MetricComputation,
          publicationGeneration: Int, publishedAtUnix: Int) {
@@ -152,7 +203,7 @@ struct MetricProvenance: Codable, Hashable, Sendable {
         capturedVector = snapshot.capturedVector
         effectiveRevisions = snapshot.effectiveEntries
         inputRange = snapshot.inputRange
-        upstream = snapshot.upstream
+        upstream = snapshot.upstream.map { $0.durable }
         snapshotFingerprint = snapshot.fingerprint
         payloadDigest = computation.payloadDigest
         outputDigest = computation.outputDigest
