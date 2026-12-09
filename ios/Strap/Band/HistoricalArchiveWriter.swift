@@ -237,9 +237,17 @@ final class HistoricalArchiveWriter {
                     try staged.clearDerivedAnalysisCachesOnly()
                 }
             )
+            var quarantinedWasPopulatedEmptyRecovery = false
+            if case .recovered(let quarantinedURL, let restoredRows) = outcome {
+                let qSize = (try? FileManager.default.attributesOfItem(atPath: quarantinedURL.path)[.size] as? NSNumber)?.intValue ?? 0
+                if qSize > 16_384 && restoredRows == 0 && restoredLiveRR == 0 && captureAudit.recoveredRevisionFrames == 0 {
+                    quarantinedWasPopulatedEmptyRecovery = true
+                }
+            }
             let incomplete = !captureAudit.completed
                 || !captureAudit.skippedUntaggedRevisionFiles.isEmpty
                 || !captureAudit.partialCaptureFiles.isEmpty
+                || quarantinedWasPopulatedEmptyRecovery
             let incompleteReason: String? = {
                 var reasons: [String] = []
                 if !captureAudit.completed { reasons.append("replay interrupted") }
@@ -248,6 +256,9 @@ final class HistoricalArchiveWriter {
                 }
                 if !captureAudit.skippedUntaggedRevisionFiles.isEmpty {
                     reasons.append("untagged revision captures (\(captureAudit.skippedUntaggedRevisionFiles.count))")
+                }
+                if quarantinedWasPopulatedEmptyRecovery {
+                    reasons.append("corrupt populated database quarantined with zero local capture rows restored")
                 }
                 return reasons.isEmpty ? nil : reasons.joined(separator: "; ")
             }()

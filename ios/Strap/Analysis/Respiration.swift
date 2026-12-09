@@ -704,6 +704,8 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
         case unavailable
     }
 
+    let deviceID: String
+    let archiveRevision: Int
     let sleepSessionID: String
     let v18ProductionRPM: Double?
     let v18ValidWindows: Int
@@ -717,6 +719,13 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
     let agreement: SourceAgreement
     let confidence: FeatureConfidence
     let safeFallbackReason: String?
+
+    func belongsTo(deviceID: String?, archiveRevision: Int?, sleepSessionID: String?) -> Bool {
+        guard let sleepSessionID, self.sleepSessionID == sleepSessionID else { return false }
+        if let deviceID, !deviceID.isEmpty, self.deviceID != deviceID { return false }
+        if let archiveRevision, self.archiveRevision != archiveRevision { return false }
+        return true
+    }
 
     static func evaluate(
         provider: PhysiologicalFeatureProvider.Snapshot,
@@ -736,22 +745,47 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
         let rrResult = Respiration.estimate(segment)
         let rrRPM = rrResult.breathsPerMinute
 
-        // Motion-gate optical respiratory bursts: reject bursts ending inside seconds with IMU motion > 0.08g or off-wrist.
-        func motionClean(endUnix: UInt32) -> Bool {
+        // Require complete 40s burst boundaries inside the sleep session, >=80% clean
+        // 25 Hz optical coverage, and >=80% positive wear + measured stillness (never
+        // treating missing motion or missing wear as motion-free).
+        func validBurst(_ endUnix: UInt32, isV26: Bool) -> Bool {
             let end = Int(endUnix)
             let start = end - 39
+            guard start >= session.startUnix, end < session.endUnix else { return false }
             let window = start...end
-            let imuMotion = window.compactMap { provider.imuByUnix[$0]?.centeredAccelerationRMSG }
-            if imuMotion.contains(where: { $0 > 0.08 }) { return false }
-            let v18Window = window.compactMap { provider.v18ByUnix[$0] }
-            if !v18Window.isEmpty && v18Window.contains(where: { !$0.wearing || ($0.dynamicAccelG ?? 0) > 0.08 }) {
-                return false
+
+            var opticalClean = 0
+            var wearConfirmed = 0
+            var measuredStill = 0
+
+            for unix in window {
+                if isV26 {
+                    guard let v26 = provider.v26ByUnix[unix], v26.isClean25Hz else { return false }
+                    opticalClean += 1
+                } else {
+                    guard let v20 = provider.v20ByUnix[unix], v20.sampleRateHz == 25,
+                          v20.saturatedSamples == 0, v20.flatlineSlots == 0 else { return false }
+                    if v20.hasClean25HzChannel { opticalClean += 1 }
+                }
+
+                guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
+                wearConfirmed += 1
+
+                let imuG = provider.imuByUnix[unix]?.centeredAccelerationRMSG
+                let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
+                let v18G = v18.dynamicAccelG
+                if let g = imuG, g > 0.08 { return false }
+                if let g = v22G, g > 0.08 { return false }
+                if let g = v18G, g > 0.08 { return false }
+                if imuG != nil || v22G != nil || v18G != nil {
+                    measuredStill += 1
+                }
             }
-            return true
+            return opticalClean >= 32 && wearConfirmed >= 32 && measuredStill >= 32
         }
 
-        let cleanV26 = sessionQuery.v26RespiratoryBursts.filter { motionClean(endUnix: $0.endUnix) }
-        let cleanV20 = sessionQuery.v20RespiratoryBursts.filter { motionClean(endUnix: $0.endUnix) }
+        let cleanV26 = sessionQuery.v26RespiratoryBursts.filter { validBurst($0.endUnix, isV26: true) }
+        let cleanV20 = sessionQuery.v20RespiratoryBursts.filter { validBurst($0.endUnix, isV26: false) }
         let rejectedMotion = (sessionQuery.v26RespiratoryBursts.count - cleanV26.count)
             + (sessionQuery.v20RespiratoryBursts.count - cleanV20.count)
 
@@ -808,6 +842,8 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
         }()
 
         return RespiratoryEvidenceSummary(
+            deviceID: deviceID,
+            archiveRevision: provider.archiveRevision,
             sleepSessionID: session.lifecycleID,
             v18ProductionRPM: rrRPM,
             v18ValidWindows: rrResult.windows,

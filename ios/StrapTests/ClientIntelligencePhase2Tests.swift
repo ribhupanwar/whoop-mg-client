@@ -667,4 +667,239 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         quarantine.notePassCompleted(validRecordCount: 10)
         XCTAssertFalse(quarantine.shouldRefuseBackfill)
     }
+
+    // MARK: - 9. Health Monitor Stale Assessment Rejection Across Device, Archive Revision & Session
+
+    func testStaleHealthMonitorAssessmentsRejectedUnlessDeviceRevisionAndSessionMatch() throws {
+        let baseUnix = 1_769_700_000
+        let session1 = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix,
+            startUnix: baseUnix,
+            endUnix: baseUnix + 120,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false
+        )
+        let session2 = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix + 500,
+            startUnix: baseUnix + 500,
+            endUnix: baseUnix + 620,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false
+        )
+
+        var samples: [V18Sample] = []
+        var frames: [[UInt8]] = []
+        for s in 0..<120 {
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(s + 1), unix: UInt32(baseUnix + s), subsecQ15: 0),
+                heartRate: 56,
+                dynamicAccelG: 0.005,
+                spo2CandidateRaw: 98,
+                spo2CandidatePct: 98,
+                spo2CandidateKind: .pct,
+                psnrA: 42
+            ))
+            frames.append(makeV20Frame(unix: UInt32(baseUnix + s), index: UInt32(s + 1), sampleRateHz: 25, secondOffset: s, blockConfigs: 2))
+        }
+
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-HM-1",
+            archiveRevision: 4,
+            hydrationGeneration: 1,
+            samples: samples,
+            deepFrames: frames
+        )
+        let oxy = OxygenPipelineAssessment.assess(day: nil, session: session1, samples: samples, provider: provider, deviceID: "BAND-HM-1")
+        let resp = try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(provider: provider, deviceID: "BAND-HM-1", samples: samples, session: session1))
+
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [session1]
+
+        // Matching identity attaches both assessments.
+        let validSnapshot = AppStore.healthMonitorSnapshot(
+            days: [],
+            summary: summary,
+            analyzing: false,
+            immediateRecoveryDay: nil,
+            oxygenAssessment: oxy,
+            respiratoryAssessment: resp,
+            expectedDeviceID: "BAND-HM-1",
+            expectedArchiveRevision: 4
+        )
+        XCTAssertNotNil(validSnapshot.oxygenAssessment)
+        XCTAssertNotNil(validSnapshot.respiratoryAssessment)
+
+        // Wrong device, wrong archive revision, wrong sleep session, or analyzing=true MUST reject both.
+        let wrongDevice = AppStore.healthMonitorSnapshot(
+            days: [], summary: summary, analyzing: false, immediateRecoveryDay: nil,
+            oxygenAssessment: oxy, respiratoryAssessment: resp,
+            expectedDeviceID: "BAND-HM-OTHER", expectedArchiveRevision: 4
+        )
+        XCTAssertNil(wrongDevice.oxygenAssessment)
+        XCTAssertNil(wrongDevice.respiratoryAssessment)
+
+        let wrongRevision = AppStore.healthMonitorSnapshot(
+            days: [], summary: summary, analyzing: false, immediateRecoveryDay: nil,
+            oxygenAssessment: oxy, respiratoryAssessment: resp,
+            expectedDeviceID: "BAND-HM-1", expectedArchiveRevision: 5
+        )
+        XCTAssertNil(wrongRevision.oxygenAssessment)
+        XCTAssertNil(wrongRevision.respiratoryAssessment)
+
+        var switchedSessionSummary = CaptureSummary.empty
+        switchedSessionSummary.sleepSessions = [session2]
+        let wrongSession = AppStore.healthMonitorSnapshot(
+            days: [], summary: switchedSessionSummary, analyzing: false, immediateRecoveryDay: nil,
+            oxygenAssessment: oxy, respiratoryAssessment: resp,
+            expectedDeviceID: "BAND-HM-1", expectedArchiveRevision: 4
+        )
+        XCTAssertNil(wrongSession.oxygenAssessment)
+        XCTAssertNil(wrongSession.respiratoryAssessment)
+
+        let whileAnalyzing = AppStore.healthMonitorSnapshot(
+            days: [], summary: summary, analyzing: true, immediateRecoveryDay: nil,
+            oxygenAssessment: oxy, respiratoryAssessment: resp,
+            expectedDeviceID: "BAND-HM-1", expectedArchiveRevision: 4
+        )
+        XCTAssertNil(whileAnalyzing.oxygenAssessment)
+        XCTAssertNil(whileAnalyzing.respiratoryAssessment)
+    }
+
+    // MARK: - 10. Positive Wear & Motion Gates + Burst Boundaries for Respiration and SpO2
+
+    func testMissingMotionOrWearNeverQualifiesOpticalRespirationOrSpO2AndBurstBoundsEnforced() throws {
+        let baseUnix = 1_769_800_000
+        let session = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix,
+            startUnix: baseUnix,
+            endUnix: baseUnix + 80,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false
+        )
+
+        // Scenario A: V20 optical 15rpm burst present across 40s, V18 HR present, BUT dynamicAccelG == nil & no V21/V22!
+        var noMotionSamples: [V18Sample] = []
+        var noMotionFrames: [[UInt8]] = []
+        for s in 0..<40 {
+            noMotionSamples.append(makeV18Sample(unix: baseUnix + s, index: UInt32(s + 1), hr: 58))
+            noMotionFrames.append(makeV20Frame(unix: UInt32(baseUnix + s), index: UInt32(s + 1), sampleRateHz: 25, secondOffset: s, blockConfigs: 2))
+        }
+        let noMotionProvider = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-NOMOTION",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            samples: noMotionSamples,
+            deepFrames: noMotionFrames
+        )
+        let respNoMotion = try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(
+            provider: noMotionProvider, deviceID: "BAND-NOMOTION", samples: noMotionSamples, session: session
+        ))
+        XCTAssertEqual(respNoMotion.v20ValidBursts, 0, "Missing motion must never qualify a 40s optical respiration burst")
+
+        let oxyNoMotion = OxygenPipelineAssessment.assess(
+            day: nil, session: session, samples: noMotionSamples, provider: noMotionProvider, deviceID: "BAND-NOMOTION"
+        )
+        XCTAssertEqual(oxyNoMotion.quietContactConfirmedSeconds, 0, "Missing motion must never count as quiet contact seconds")
+        XCTAssertNotEqual(oxyNoMotion.calibrationProvenance, .multiChannelOpticalPendingCalibration)
+
+        // Scenario B: 40s burst whose start lies BEFORE session.startUnix must be rejected on boundary check.
+        let shiftedSession = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix + 10,
+            startUnix: baseUnix + 10,
+            endUnix: baseUnix + 80,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false
+        )
+        let withMotionSamples = (0..<40).map { s in
+            V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(s + 1), unix: UInt32(baseUnix + s), subsecQ15: 0),
+                heartRate: 58,
+                rrIntervalsMS: [1034],
+                dynamicAccelG: 0.005
+            )
+        }
+        let clippedProvider = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-BOUND",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            samples: withMotionSamples,
+            deepFrames: noMotionFrames
+        )
+        let clippedQuery = clippedProvider.querySleepSession(expectedDeviceID: "BAND-BOUND", session: shiftedSession)
+        XCTAssertTrue(clippedQuery.v20RespiratoryBursts.isEmpty, "Burst starting before session.startUnix must be excluded")
+    }
+
+    // MARK: - 11. Large Multi-Day Archive Bounded Memory & 72h Retention Overhead
+
+    func testLargeMultiDayArchiveBoundedOverheadAnd72HourRetention() {
+        let totalSeconds = 80 * 3600 // 288,000 samples (> 72h retention limit of 259,200)
+        let startUnix = 1_769_000_000
+        var samples: [V18Sample] = []
+        samples.reserveCapacity(totalSeconds)
+        let baseHeaderTime = UInt32(startUnix)
+        for offset in 0..<totalSeconds {
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(offset), unix: baseHeaderTime &+ UInt32(offset), subsecQ15: 0),
+                heartRate: 60,
+                dynamicAccelG: 0.01
+            ))
+        }
+        // Include one very old V20 frame (>72h behind horizon) that must be pruned without decoding/retaining.
+        let staleOldV20 = makeV20Frame(unix: UInt32(startUnix), index: 0, blockConfigs: 2)
+        let recentV20 = makeV20Frame(unix: UInt32(startUnix + totalSeconds - 10), index: 99, blockConfigs: 2)
+
+        let started = Date()
+        let snapshot = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-LARGE",
+            archiveRevision: 9,
+            hydrationGeneration: 1,
+            samples: samples,
+            deepFrames: [staleOldV20, recentV20]
+        )
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertLessThanOrEqual(snapshot.v18ByUnix.count, PhysiologicalFeatureProvider.maxRetainedSeconds + 1)
+        XCTAssertNil(snapshot.v18ByUnix[startUnix], "Samples older than 72h horizon must be evicted upfront")
+        XCTAssertNil(snapshot.v20ByUnix[startUnix], "Deep frames older than 72h horizon must be skipped upfront")
+        XCTAssertNotNil(snapshot.v20ByUnix[startUnix + totalSeconds - 10])
+        XCTAssertLessThan(elapsed, 10.0, "Single-pass 80-hour feature index must remain bounded and responsive")
+    }
+
+    // MARK: - 12. Corrupt Populated Database With Zero Captures Surfaces Incomplete Recovery
+
+    func testCorruptPopulatedDatabaseWithZeroLocalCapturesFlagsRecoveryIncomplete() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ArchiveEmptyRecover-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("strap-history-v18.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+
+        // Write a >16 KB corrupt SQLite file with no capture backups on disk.
+        try Data(repeating: 0xAA, count: 24_576).write(to: sqliteURL)
+        let writer = HistoricalArchiveWriter(url: archiveURL, captureDirectory: captures)
+        let done = expectation(description: "merge on corrupt populated DB without captures")
+        writer.merge([]) { _ in done.fulfill() }
+        wait(for: [done], timeout: 10)
+
+        let audit = try XCTUnwrap(writer.lastRecoveryAudit)
+        if case .recovered(_, let restoredRows) = audit.outcome {
+            XCTAssertEqual(restoredRows, 0)
+        } else {
+            XCTFail("Expected safe quarantine recovery outcome")
+        }
+        XCTAssertTrue(audit.incomplete, "Quarantining a populated >16KB corrupt DB with 0 restored rows must flag incomplete recovery")
+    }
 }

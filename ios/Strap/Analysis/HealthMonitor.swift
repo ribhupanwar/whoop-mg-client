@@ -94,6 +94,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         case blockedNoQualifiedOpticalSignal
     }
 
+    let deviceID: String
+    let archiveRevision: Int
     let sleepSessionID: String?
     let v18CandidatePct: Double?
     let v18QualifiedSeconds: Int
@@ -105,6 +107,13 @@ struct OxygenPipelineAssessment: Equatable, Codable {
     let confidence: FeatureConfidence
     let wavelengthMappingVerified: Bool
     let blocker: String
+
+    func belongsTo(deviceID: String?, archiveRevision: Int?, sleepSessionID: String?) -> Bool {
+        guard let sleepSessionID, self.sleepSessionID == sleepSessionID else { return false }
+        if let deviceID, !deviceID.isEmpty, self.deviceID != deviceID { return false }
+        if let archiveRevision, self.archiveRevision != archiveRevision { return false }
+        return true
+    }
 
     static func assess(
         day: DayMetrics?,
@@ -138,12 +147,16 @@ struct OxygenPipelineAssessment: Equatable, Codable {
                         if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 {
                             v20ArtifactSeconds += 1
                         }
-                        let v18 = provider.v18ByUnix[unix]
-                        let imu = provider.imuByUnix[unix]
-                        let wearOk = v18?.wearing ?? false
-                        let quietV18 = (v18?.dynamicAccelG ?? 1.0) <= 0.02
-                        let quietIMU = imu.map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
-                        if wearOk && quietV18 && quietIMU && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 {
+                        // Never treat missing wear or missing motion as proof of a motion-free optical window.
+                        guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
+                        let hasMeasuredMotion = v18.dynamicAccelG != nil
+                            || provider.imuByUnix[unix] != nil
+                            || provider.v22ByUnix[unix]?.accelCenteredRMSG != nil
+                        guard hasMeasuredMotion else { continue }
+                        let quietV18 = v18.dynamicAccelG.map { $0 <= 0.02 } ?? true
+                        let quietIMU = provider.imuByUnix[unix].map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
+                        let quietV22 = provider.v22ByUnix[unix]?.accelCenteredRMSG.map { $0 <= 0.025 } ?? true
+                        if quietV18 && quietIMU && quietV22 && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 {
                             quietConfirmed += 1
                         }
                     }
@@ -175,6 +188,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         }
 
         return OxygenPipelineAssessment(
+            deviceID: deviceID ?? provider?.deviceID ?? "",
+            archiveRevision: provider?.archiveRevision ?? 0,
             sleepSessionID: session?.lifecycleID,
             v18CandidatePct: candidatePct,
             v18QualifiedSeconds: highSignal.acceptedSeconds,

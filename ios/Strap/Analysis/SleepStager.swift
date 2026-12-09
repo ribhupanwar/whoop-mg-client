@@ -953,6 +953,7 @@ enum SleepStager {
     }
 
     struct MultimodalFeatureReport: Equatable, Codable {
+        let isShadowOnly: Bool
         let deviceID: String
         let archiveRevision: Int
         let sleepSessionID: String
@@ -1084,6 +1085,7 @@ enum SleepStager {
         }
 
         return MultimodalFeatureReport(
+            isShadowOnly: true,
             deviceID: deviceID,
             archiveRevision: provider.archiveRevision,
             sleepSessionID: session.lifecycleID,

@@ -9,7 +9,9 @@ extension AppStore {
         days: [DayMetrics], summary: CaptureSummary?, analyzing: Bool,
         immediateRecoveryDay: DayMetrics?,
         oxygenAssessment: OxygenPipelineAssessment? = nil,
-        respiratoryAssessment: RespiratoryEvidenceSummary? = nil
+        respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
+        expectedDeviceID: String? = nil,
+        expectedArchiveRevision: Int? = nil
     ) -> HealthMonitorSnapshot {
         guard let summary, !summary.latestSleepPublicationPending,
               let session = summary.latestSleepSession else {
@@ -17,10 +19,23 @@ extension AppStore {
                 days: days,
                 session: nil,
                 analyzing: analyzing,
-                oxygenAssessment: oxygenAssessment,
-                respiratoryAssessment: respiratoryAssessment
+                oxygenAssessment: nil,
+                respiratoryAssessment: nil
             )
         }
+        // Reject stale assessments whose device, archive revision, or canonical
+        // sleep-session identity no longer matches this snapshot.
+        let scopedOxygen: OxygenPipelineAssessment? = (!analyzing && oxygenAssessment?.belongsTo(
+            deviceID: expectedDeviceID,
+            archiveRevision: expectedArchiveRevision,
+            sleepSessionID: session.lifecycleID
+        ) == true) ? oxygenAssessment : nil
+        let scopedRespiratory: RespiratoryEvidenceSummary? = (!analyzing && respiratoryAssessment?.belongsTo(
+            deviceID: expectedDeviceID,
+            archiveRevision: expectedArchiveRevision,
+            sleepSessionID: session.lifecycleID
+        ) == true) ? respiratoryAssessment : nil
+
         // Never attribute a transient biometric result to a different
         // sleep window, even during interleaved @Published updates.
         if let immediateRecoveryDay,
@@ -33,16 +48,16 @@ extension AppStore {
                 days: effectiveDays,
                 session: session,
                 analyzing: analyzing,
-                oxygenAssessment: oxygenAssessment,
-                respiratoryAssessment: respiratoryAssessment
+                oxygenAssessment: scopedOxygen,
+                respiratoryAssessment: scopedRespiratory
             )
         }
         return HealthMonitor.make(
             days: days,
             session: session,
             analyzing: analyzing,
-            oxygenAssessment: oxygenAssessment,
-            respiratoryAssessment: respiratoryAssessment
+            oxygenAssessment: scopedOxygen,
+            respiratoryAssessment: scopedRespiratory
         )
     }
 
@@ -69,21 +84,24 @@ extension AppStore {
         reconciling: AnyPublisher<Bool, Never>,
         immediateRecoveryDay: AnyPublisher<DayMetrics?, Never>,
         oxygenAssessment: AnyPublisher<OxygenPipelineAssessment?, Never>,
-        respiratoryAssessment: AnyPublisher<RespiratoryEvidenceSummary?, Never>
+        respiratoryAssessment: AnyPublisher<RespiratoryEvidenceSummary?, Never>,
+        assessmentIdentity: AnyPublisher<BandLink.AssessmentIdentity, Never>
     ) -> AnyPublisher<HealthMonitorSnapshot, Never> {
-        let base = healthMonitorPublisher(
-            days: days,
-            summary: summary,
-            analyzing: analyzing,
-            reconciling: reconciling,
-            immediateRecoveryDay: immediateRecoveryDay
-        )
-        return Publishers.CombineLatest3(base, oxygenAssessment, respiratoryAssessment)
-            .map { snapshot, oxygen, respiratory in
-                var enriched = snapshot
-                enriched.oxygenAssessment = oxygen
-                enriched.respiratoryAssessment = respiratory
-                return enriched
+        let updating = analyzing.combineLatest(reconciling) { $0 || $1 }.removeDuplicates()
+        let baseInputs = Publishers.CombineLatest4(days, summary, updating, immediateRecoveryDay)
+        let assessmentInputs = Publishers.CombineLatest3(oxygenAssessment, respiratoryAssessment, assessmentIdentity)
+        return Publishers.CombineLatest(baseInputs, assessmentInputs)
+            .map { base, extra in
+                AppStore.healthMonitorSnapshot(
+                    days: base.0,
+                    summary: base.1,
+                    analyzing: base.2,
+                    immediateRecoveryDay: base.3,
+                    oxygenAssessment: extra.0,
+                    respiratoryAssessment: extra.1,
+                    expectedDeviceID: extra.2.deviceID,
+                    expectedArchiveRevision: extra.2.archiveRevision
+                )
             }
             .eraseToAnyPublisher()
     }

@@ -517,8 +517,14 @@ enum PhysiologicalFeatureProvider {
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v22Count = range.filter { v22ByUnix[$0] != nil }.count
             let v26ValidCount = range.filter { v26ByUnix[$0]?.isClean25Hz == true }.count
-            let v20Bursts = v20RespiratoryBursts.filter { Int($0.endUnix) >= start && Int($0.endUnix) < end }
-            let v26Bursts = v26RespiratoryBursts.filter { Int($0.endUnix) >= start && Int($0.endUnix) < end }
+            let v20Bursts = v20RespiratoryBursts.filter {
+                let burstStart = Int($0.endUnix) - (V20OpticalRespiratoryEvidence.seconds - 1)
+                return burstStart >= start && Int($0.endUnix) < end
+            }
+            let v26Bursts = v26RespiratoryBursts.filter {
+                let burstStart = Int($0.endUnix) - (V26RespiratoryEvidence.seconds - 1)
+                return burstStart >= start && Int($0.endUnix) < end
+            }
             let ecgCount = range.filter { ecgByUnix[$0] != nil }.count
 
             let meanIMU = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.centeredAccelerationRMSG))
@@ -849,8 +855,36 @@ enum PhysiologicalFeatureProvider {
         deepFrames: [[UInt8]],
         now: Date = Date()
     ) -> Snapshot {
-        let canonicalV18 = HistoricalCaptureRecovery.merged(samples)
-        let newestV18Unix = canonicalV18.keys.max()
+        // Compute retention cutoff BEFORE full decode/dictionary growth so
+        // multi-day archives never allocate beyond the 72-hour window.
+        func headerUnix(_ frame: [UInt8]) -> Int? {
+            guard frame.count >= 11 else { return nil }
+            let u = UInt32(frame[7])
+                | (UInt32(frame[8]) << 8)
+                | (UInt32(frame[9]) << 16)
+                | (UInt32(frame[10]) << 24)
+            let val = Int(u)
+            return val >= DataRangeResponse.minPlausibleUnix ? val : nil
+        }
+
+        var maxUnix: Int?
+        for sample in samples {
+            if maxUnix.map({ sample.unix > $0 }) ?? true { maxUnix = sample.unix }
+        }
+        for frame in deepFrames {
+            if let u = headerUnix(frame), maxUnix.map({ u > $0 }) ?? true { maxUnix = u }
+        }
+        let cutoff = maxUnix.map { $0 - maxRetainedSeconds }
+
+        var canonicalV18: [Int: V18Sample] = [:]
+        canonicalV18.reserveCapacity(min(samples.count, maxRetainedSeconds))
+        for sample in samples {
+            if let cutoff, sample.unix < cutoff { continue }
+            if let existing = canonicalV18[sample.unix],
+               !HistoricalRecordSelection.prefers(sample, over: existing) { continue }
+            canonicalV18[sample.unix] = sample
+        }
+
         var imuByUnix: [Int: V21SecondSummary] = [:]
         var v20ByUnix: [Int: V20SecondSummary] = [:]
         var v22ByUnix: [Int: V22SecondSummary] = [:]
@@ -861,6 +895,7 @@ enum PhysiologicalFeatureProvider {
         var v26Resp = V26RespiratoryEvidence()
 
         for frame in deepFrames {
+            if let cutoff, let rawU = headerUnix(frame), rawU < cutoff { continue }
             if let imu = Gen5IMUBuffer.decode(frame) {
                 let unix = Int(imu.unix)
                 let accelRMS = NativeDeepTelemetry.Motion.vectorRMS(imu.accelerationG, centered: true)
@@ -964,27 +999,18 @@ enum PhysiologicalFeatureProvider {
             }
         }
 
-        // Enforce 72h bounded retention relative to the latest observed second.
-        let latestDeepUnix = [imuByUnix.keys.max(), v20ByUnix.keys.max(), v22ByUnix.keys.max(), v26ByUnix.keys.max(), ecgByUnix.keys.max()]
-            .compactMap { $0 }.max()
-        let horizonUnix = [newestV18Unix, latestDeepUnix].compactMap { $0 }.max()
-        let cutoff = horizonUnix.map { $0 - maxRetainedSeconds }
-        func bounded<T>(_ dict: [Int: T]) -> [Int: T] {
-            guard let cutoff else { return dict }
-            return dict.filter { $0.key >= cutoff }
-        }
-
+        // All maps already honor `cutoff` computed up front.
         return Snapshot(
             deviceID: deviceID,
             archiveRevision: archiveRevision,
             hydrationGeneration: hydrationGeneration,
             builtAtUnix: Int(now.timeIntervalSince1970),
-            v18ByUnix: bounded(canonicalV18),
-            imuByUnix: bounded(imuByUnix),
-            v20ByUnix: bounded(v20ByUnix),
-            v22ByUnix: bounded(v22ByUnix),
-            v26ByUnix: bounded(v26ByUnix),
-            ecgByUnix: bounded(ecgByUnix),
+            v18ByUnix: canonicalV18,
+            imuByUnix: imuByUnix,
+            v20ByUnix: v20ByUnix,
+            v22ByUnix: v22ByUnix,
+            v26ByUnix: v26ByUnix,
+            ecgByUnix: ecgByUnix,
             v20RespiratoryBursts: v20Resp.acceptedBursts,
             v26RespiratoryBursts: v26Resp.acceptedBursts
         )

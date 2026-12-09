@@ -280,9 +280,22 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var respiratoryEvidenceSummary: RespiratoryEvidenceSummary?
     @Published private(set) var oxygenPipelineAssessment: OxygenPipelineAssessment?
     @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
+    struct AssessmentIdentity: Equatable {
+        let deviceID: String?
+        let archiveRevision: Int
+    }
+
     @Published private(set) var recoveryIncomplete: Bool = false
     @Published private(set) var lastRecoveryAudit: HistoricalArchiveWriter.RecoveryAuditReport?
+    @Published private(set) var assessmentIdentity = AssessmentIdentity(deviceID: nil, archiveRevision: 0)
     private var archiveRevisionCounter = 0
+
+    private func syncAssessmentIdentity() {
+        let next = AssessmentIdentity(deviceID: activeRevisionDeviceID, archiveRevision: archiveRevisionCounter)
+        if assessmentIdentity != next {
+            assessmentIdentity = next
+        }
+    }
     private var retainedDeepFrames: [[UInt8]] = []
     private var retainedDeepFramesDeviceID: String?
     private var pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
@@ -402,6 +415,7 @@ final class BandLink: NSObject, ObservableObject {
         activityMotionReport = nil
         retainedDeepFrames = []
         retainedDeepFramesDeviceID = nil
+        syncAssessmentIdentity()
     }
     private var lastStatusPacket: WhoopStatusPacket?
     private var lastStatusObservedAt: Date?
@@ -1321,6 +1335,9 @@ final class BandLink: NSObject, ObservableObject {
                 if historyGeneration == self.historySyncGeneration {
                     self.noteInsertedHistory(merged.progress)
                 }
+                self.syncRecoveryAuditState()
+                self.archiveRevisionCounter += 1
+                self.syncAssessmentIdentity()
                 self.refreshNativeSensorSnapshot()
                 if revisionHandoff.hasBatches {
                     self.hydrateRevisionEvidenceSnapshot(force: true)
@@ -1329,9 +1346,11 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 if let devID = self.activeRevisionDeviceID,
                    (!self.completedIMUClassifierEvidence.rows.isEmpty || !self.completedOpticalBursts.isEmpty) {
+                    let cachedFrames = self.retainedDeepFramesDeviceID == devID ? self.retainedDeepFrames : []
                     self.refreshRetainedDeepEvidenceReports(
                         expectedDeviceID: devID,
-                        expectedGeneration: self.revisionHydrationGeneration
+                        expectedGeneration: self.revisionHydrationGeneration,
+                        deepFrames: cachedFrames
                     )
                 }
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
@@ -2101,6 +2120,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.summary = finalFresh
                 self.canonicalSleepGeneration += 1
                 self.archiveRevisionCounter += 1
+                self.syncAssessmentIdentity()
                 self.nativeIMUClassifierReport = imuReport
                 self.opticalRRFusion = fusion
                 self.immediateSleepRequest += 1
@@ -5392,6 +5412,11 @@ final class BandLink: NSObject, ObservableObject {
         guard self.historySyncGeneration == generation, self.captureWriter === writer else { return }
         switch result {
         case .success(let progress):
+            self.syncRecoveryAuditState()
+            if progress.inserted > 0 || revisionHandoff.hasBatches {
+                self.archiveRevisionCounter += 1
+                self.syncAssessmentIdentity()
+            }
             self.hasUnsavedArchiveRecords = self.revisionPersistenceFailed
             self.performanceMetrics.sqliteTransactionDurationSeconds = progress.transactionDurationSeconds
             self.noteInsertedHistory(progress)
@@ -6418,6 +6443,7 @@ final class BandLink: NSObject, ObservableObject {
         activities: [ActivitySession] = []
     ) {
         preferredBandID = deviceID
+        syncAssessmentIdentity()
         if !samples.isEmpty {
             retainedHistoricalSamples = samples
         }
