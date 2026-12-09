@@ -167,7 +167,7 @@ final class WorkoutExperienceTests: XCTestCase {
         let now = Date()
         func vendor(_ bpm: Int, wearing: Bool?, delay: TimeInterval) {
             band.handleType40Envelope(.init(revision: 2, strapUnix: nil, subsecQ15: nil,
-                                           bpm: bpm, rrMS: [], wearing: wearing), now: now + delay)
+                                           bpm: bpm, rrMS: [], wearing: wearing, locationRaw: nil), now: now + delay)
         }
 
         vendor(0, wearing: nil, delay: 0)

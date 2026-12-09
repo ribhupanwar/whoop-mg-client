@@ -72,7 +72,7 @@ struct GPSRunView: View {
         if visualFixture { return recorder.recentHeartRate.last?.bpm }
         #endif
         return LiveHeartRateState.fresh(store.band.liveHeartRate, receivedAt: store.band.lastLiveHRAt,
-                                        connected: store.band.isConnected, now: Date())
+                                        connected: store.band.isConnected, now: max(workoutClock, Date()))
     }
 
     private func export(_ workout: WorkoutSession, format: GPSRunExport.Format) {
@@ -697,13 +697,16 @@ struct GPSRunView: View {
 
     private var liveWorkoutView: some View {
         let heartRate = liveBPM
+        let restingHR = visualFixture ? 60 : store.measuredRestingHR
+        let maxHR = visualFixture ? 190 : store.maxHeartRate
+        let zones = restingHR.flatMap { Karvonen.zones(restingHR: $0, maxHR: maxHR) }
         let zone = heartRate.flatMap { bpm in
-            store.liveZones.flatMap { Karvonen.zoneIndex(heartRate: Double(bpm), zones: $0) }
+            zones.flatMap { Karvonen.zoneIndex(heartRate: Double(bpm), zones: $0) }
         }
         let intensity = heartRate.flatMap { bpm in
-            store.measuredRestingHR.flatMap {
+            restingHR.flatMap {
                 Karvonen.getReserveWithHeartRate(heartRate: Double(bpm), restingHeartRate: $0,
-                                                maximumHeartRate: store.maxHeartRate)
+                                                maximumHeartRate: maxHR)
             }
         }
         let activity = recorder.currentSession.flatMap { ActivityKind(rawValue: $0.activityKind) } ?? selectedActivity
