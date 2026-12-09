@@ -93,7 +93,10 @@ final class DailyMissingSensorEvidenceRegressionTests: XCTestCase {
         XCTAssertNil(monitor[.rhr].value)
         XCTAssertEqual(monitor[.hrv].status, .unavailable)
         XCTAssertEqual(monitor[.rhr].status, .unavailable)
-        XCTAssertEqual(monitor.availableCount, 0)
+        // The fixture still contains valid respiratory evidence; absence
+        // of cardiac windows must not hide an independently measured vital.
+        XCTAssertEqual(monitor[.respiration].value, 15)
+        XCTAssertEqual(monitor.availableCount, 1)
     }
 
     func testEmptyBeatTrainProducesNoHRVValue() {
