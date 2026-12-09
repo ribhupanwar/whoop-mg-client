@@ -25,19 +25,13 @@ final class TypographyTests: XCTestCase {
         XCTAssertFalse(PrivateTypography.resolvesInCoreTextAndUIKit("STRAP-UnavailableTestFace"))
     }
 
-    func testPrivateBundleResolvesLicensedFacesOrDistributableBundleOmitsThem() {
-        if Bundle.main.object(forInfoDictionaryKey: "StrapPrivateTypographyEnabled") as? Bool == true {
-            XCTAssertNotNil(PrivateTypography.bundledDirectory)
-            XCTAssertEqual(PrivateTypography.activeNames, PrivateTypography.supportedNames)
-            for name in PrivateTypography.supportedNames {
-                XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
-            }
-            return
+    func testAppBundleRegistersEveryLicensedFaceInCoreTextAndUIKit() {
+        XCTAssertNotNil(PrivateTypography.bundledDirectory)
+        XCTAssertEqual(PrivateTypography.activeNames, PrivateTypography.supportedNames)
+        for name in PrivateTypography.supportedNames {
+            XCTAssertEqual(PrivateTypography.activeSources[name], .bundled, name)
+            XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
         }
-        XCTAssertNil(PrivateTypography.bundledDirectory)
-        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "UIAppFonts"))
-        XCTAssertNil(Bundle.main.url(forResource: "ProximaNova-Regular", withExtension: "ttf"))
-        XCTAssertNil(Bundle.main.url(forResource: "DINPro-Bold", withExtension: "ttf"))
     }
 }
 

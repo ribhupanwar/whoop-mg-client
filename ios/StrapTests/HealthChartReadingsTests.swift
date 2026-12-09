@@ -13,6 +13,18 @@ final class HealthChartReadingsTests: XCTestCase {
         XCTAssertEqual(HealthChartReadings.valid([77, 81, 79]), [77, 81, 79])
     }
 
+    func testPlotScaleKeepsSmallChangesSubtleAndPreservesLargerChanges() {
+        let baseline = HealthChartReadings.normalizedY(for: 80, relativeTo: 80)
+        let smallChange = HealthChartReadings.normalizedY(for: 77, relativeTo: 80)
+        let largerChange = HealthChartReadings.normalizedY(for: 120, relativeTo: 80)
+        XCTAssertEqual(baseline, 0.60, accuracy: 0.001)
+        XCTAssertGreaterThan(smallChange, baseline)
+        XCTAssertLessThan(smallChange - baseline, 0.01)
+        XCTAssertGreaterThan(baseline - largerChange, 0.06)
+        XCTAssertEqual(HealthChartReadings.normalizedY(for: 147, relativeTo: 150),
+                       smallChange, accuracy: 0.001)
+    }
+
     func testTimedSegmentsRetainDropoutsAndDiscardOldSamples() {
         let samples = [(1, 78), (100, 79), (101, 80), (102, 0), (103, 82), (110, 86), (111, 85)]
             .map { LiveSample(unix: $0.0, heartRate: $0.1, rrIntervalsMS: []) }

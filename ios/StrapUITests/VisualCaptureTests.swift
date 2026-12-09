@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import UIKit
 import XCTest
 
@@ -42,11 +43,12 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testHomeScoreRoutesAndSleepTimelineSelection() throws {
-        let app = launch()
+        let app = launch(arguments: ["--preview-home-connected-battery"])
         let anchors = homeAnchors(in: app)
         let date = app.staticTexts["home.today"]
         XCTAssertTrue(date.waitForExistence(timeout: 5))
         XCTAssertEqual(date.frame.midX, app.frame.midX, accuracy: 2)
+        XCTAssertTrue(try XCTUnwrap(anchors["device"]).label.contains("Battery 65 percent"))
         try capture("home-scores", in: app, anchors: anchors.merging([
             "date": date, "coach": app.buttons["nav.aiCoach"], "last-tab": app.buttons["tab.more"]
         ]) { _, new in new })
@@ -86,7 +88,7 @@ final class VisualCaptureTests: XCTestCase {
         try capture("sleep-distribution", in: app, anchors: ["restorative": restorative])
 
         let timeline = element("sleep.timeline", in: app)
-        reveal(timeline, in: app)
+        reveal(timeline, in: app, fullyVisible: true)
         let previousValue = timeline.value as? String
         timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.50)).tap()
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -123,6 +125,56 @@ final class VisualCaptureTests: XCTestCase {
             XCTAssertFalse(next.isEnabled)
             goBack(in: app)
         }
+    }
+
+    func testHomeMonitorCardsAndDashboardPresentation() throws {
+        let app = launch()
+        let health = app.buttons["home.monitor.health"]
+        let stress = app.buttons["home.monitor.stress"]
+        XCTAssertTrue(health.waitForExistence(timeout: 8))
+        XCTAssertTrue(stress.exists)
+        XCTAssertEqual(health.frame.height, stress.frame.height, accuracy: 1)
+        XCTAssertEqual(health.frame.minY, stress.frame.minY, accuracy: 1)
+
+        let outlook = app.buttons["home.dailyOutlook"]
+        reveal(outlook, in: app)
+        XCTAssertTrue(outlook.label.contains("Daily Outlook"))
+        let activities = element("home.activitiesHeading", in: app)
+        let tonight = app.staticTexts["home.tonightHeading"]
+        XCTAssertTrue(activities.exists)
+        XCTAssertTrue(tonight.exists)
+        XCTAssertLessThan(outlook.frame.maxY, activities.frame.minY)
+        XCTAssertLessThan(activities.frame.maxY, tonight.frame.minY)
+
+        let alarm = app.buttons["home.sleepPlanner"]
+        reveal(alarm, in: app)
+        let bedtime = app.staticTexts["home.bedtime"]
+        let wakeTime = app.staticTexts["home.wakeTime"]
+        XCTAssertTrue(bedtime.isHittable)
+        XCTAssertTrue(wakeTime.isHittable)
+        XCTAssertEqual(bedtime.frame.midY, wakeTime.frame.midY, accuracy: 1)
+        XCTAssertEqual(bedtime.frame.height, wakeTime.frame.height, accuracy: 1)
+        try capture("home-tonight-sleep", in: app, anchors: [
+            "bedtime": bedtime, "wake-time": wakeTime, "edit-alarm": alarm
+        ])
+
+        let hrv = app.buttons["dashboard.metric.hrv"]
+        let heading = app.staticTexts["home.dashboard.heading"]
+        let rhr = app.buttons["dashboard.metric.rhr"]
+        reveal(hrv, in: app)
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        XCTAssertTrue(rhr.waitForExistence(timeout: 5))
+        // HRV alone can be hittable at the bottom of the narrower viewport
+        // while RHR is still below it. Capture the complete group, not just
+        // the first visible row, without changing the production dimensions.
+        revealDashboardGroup(heading: heading, hrv: hrv, rhr: rhr, in: app)
+        XCTAssertEqual(hrv.frame.height, rhr.frame.height, accuracy: 1)
+        XCTAssertEqual(hrv.frame.width, rhr.frame.width, accuracy: 1)
+        // The reference has 60pt rows and 12pt gaps across 408pt of content.
+        let dashboardScale = min(1, max(0.9, hrv.frame.width / 408))
+        XCTAssertEqual(hrv.frame.height, 60 * dashboardScale, accuracy: 1)
+        XCTAssertEqual(rhr.frame.minY - hrv.frame.maxY, 12 * dashboardScale, accuracy: 1)
+        try capture("home-dashboard", in: app, anchors: ["heading": heading, "hrv": hrv, "rhr": rhr])
     }
 
     func testHomeRefreshPlacementAndCapturesAcrossHeaderStates() throws {
@@ -274,8 +326,8 @@ final class VisualCaptureTests: XCTestCase {
         let readout = element("stress.readout", in: app)
         XCTAssertTrue(gauge.waitForExistence(timeout: 5))
         XCTAssertTrue(readout.exists)
-        XCTAssertGreaterThanOrEqual(readout.frame.minY, gauge.frame.maxY,
-                                    "The stress needle must not cross the numeric readout")
+        XCTAssertTrue(gauge.frame.contains(readout.frame), "The readout must fit inside the dial")
+        XCTAssertEqual(readout.frame.midX, gauge.frame.midX, accuracy: 1)
         try capture("stress-monitor", in: app, anchors: ["navigation": stressTitle,
                                                        "gauge": gauge, "readout": readout])
         goBack(in: app)
@@ -314,6 +366,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(bpm.waitForExistence(timeout: 15))
         XCTAssertEqual(bpm.label, "150")
         XCTAssertEqual(indicator.value as? String, "live")
+        XCTAssertFalse(element("health.connection.status", in: app).exists)
         var anchors = ["bpm": bpm, "indicator": indicator]
         let headings = [("respiration", "RESPIRATORY RATE"), ("oxygen", "BLOOD OXYGEN (SpO₂)")]
         for (metric, _) in headings {
@@ -326,10 +379,14 @@ final class VisualCaptureTests: XCTestCase {
         }
         // Preserve the rendered fixture even when a subsequent layout assertion fails.
         try capture("health-monitor", in: app, anchors: anchors)
+        let fontURL = try XCTUnwrap(Bundle(for: VisualCaptureTests.self)
+            .url(forResource: "ProximaNova-Bold", withExtension: "ttf"))
+        CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+        let headingFont = try XCTUnwrap(UIFont(name: "ProximaNova-Bold", size: 10))
         for (metric, expected) in headings {
             let title = try XCTUnwrap(anchors[metric + "-title"])
             let value = try XCTUnwrap(anchors[metric + "-value"])
-            assertHealthHeadingFits(title, expected: expected)
+            assertHealthHeadingFits(title, expected: expected, font: headingFont)
             XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
                                      "The \(metric) heading must not overlap its value")
         }
@@ -352,7 +409,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(app.frame.contains(skinValue.frame))
         XCTAssertTrue(skin.label.contains("SKIN TEMP"))
         XCTAssertFalse(skin.label.contains("…"))
-        assertHealthHeadingFits(skin, expected: skin.label)
+        assertHealthHeadingFits(skin, expected: skin.label, font: headingFont)
         XCTAssertLessThanOrEqual(skin.frame.maxY, skinValue.frame.minY)
         try capture("health-monitor-lower", in: app, anchors: ["skin-title": skin, "skin-value": skinValue])
     }
@@ -526,13 +583,13 @@ final class VisualCaptureTests: XCTestCase {
                            ("authenticating", "Authenticating"), ("ready", "Connected"),
                            ("syncing", "Synchronizing"), ("reconnecting", "Reconnecting"),
                            ("disconnected", "Disconnected"), ("permission", "Bluetooth permission denied")]
-        reveal(element("deviceGlyphs.connection.permission", in: app), in: app)
+        reveal(element("deviceGlyphs.connection.permission", in: app), in: app, fullyVisible: true)
         var connectionAnchors: [String: XCUIElement] = [:]
         for (name, expected) in connections {
             let status = element("deviceGlyphs.connection." + name, in: app)
             XCTAssertTrue(status.exists)
             XCTAssertTrue(status.label.contains(expected), "Connection presentation must name its actual state")
-            XCTAssertTrue(app.frame.contains(status.frame))
+            XCTAssertTrue(app.frame.contains(status.frame), "\(expected) must fit fully in the viewport")
             connectionAnchors[name] = status
         }
         try capture("device-connection-states", in: app, anchors: connectionAnchors)
@@ -674,17 +731,15 @@ final class VisualCaptureTests: XCTestCase {
          "strain": app.buttons["home.score.strain"]]
     }
 
-    private func assertHealthHeadingFits(_ title: XCUIElement, expected: String,
+    private func assertHealthHeadingFits(_ title: XCUIElement, expected: String, font: UIFont,
                                         file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(title.label, expected, file: file, line: line)
-        // HealthView uses a 10-point bold system font with 0.6-point tracking.
-        // A full respiration heading fits one line on the actual 402-point profile;
-        // oxygen needs two. Validate text fit instead of imposing a line count.
+        // Measure with the app's 10-point Proxima Nova Bold and 0.6-point tracking.
         // One point covers fractional glyph bounds and trailing-kern differences
         // between UIKit measurement and SwiftUI accessibility frames.
         let tolerance: CGFloat = 1
         let text = NSAttributedString(string: expected, attributes: [
-            .font: UIFont.systemFont(ofSize: 10, weight: .bold), .kern: 0.6
+            .font: font, .kern: 0.6
         ])
         let required = text.boundingRect(
             with: CGSize(width: title.frame.width + tolerance, height: .greatestFiniteMagnitude),
@@ -733,6 +788,77 @@ final class VisualCaptureTests: XCTestCase {
         screenshot.name = "Tab \(name) - \(stage) - screenshot"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    /// Position the heading and both measured rows together inside the actual
+    /// scrollable viewport, excluding the sticky Home header and floating tabs.
+    /// All geometry assertions and the capture's required anchors remain intact.
+    private func revealDashboardGroup(heading: XCUIElement, hrv: XCUIElement,
+                                      rhr: XCUIElement, in app: XCUIApplication) {
+        let scroll = app.scrollViews.firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+        let anchors = [heading, hrv, rhr]
+        let header = [app.staticTexts["home.today"], app.buttons["home.deviceSettings"],
+                      element("home.compact.sleep", in: app)]
+        let navigation = [app.buttons["tab.more"], app.buttons["nav.aiCoach"]]
+
+        for _ in 0..<10 {
+            let scrollFrame = scroll.frame
+            let viewport = app.frame.intersection(scrollFrame)
+            guard !viewport.isNull, !viewport.isEmpty else {
+                XCTFail("Dashboard scroll viewport is unavailable")
+                return
+            }
+
+            let headerBottom = header.filter { $0.exists && !$0.frame.isEmpty }
+                .map { $0.frame.maxY }.max() ?? viewport.minY
+            let navigationTop = navigation.filter { $0.exists && !$0.frame.isEmpty }
+                .map { $0.frame.minY }.min() ?? viewport.maxY
+            let top = max(viewport.minY, headerBottom) + 8
+            let bottom = min(viewport.maxY, navigationTop) - 8
+            guard bottom > top else {
+                XCTFail("Dashboard has no unobstructed viewport")
+                return
+            }
+            let visible = CGRect(x: viewport.minX, y: top, width: viewport.width, height: bottom - top)
+            let frames = anchors.map { $0.frame }
+            guard anchors.allSatisfy({ $0.exists }),
+                  frames.allSatisfy({ !$0.isEmpty && !$0.isNull }) else {
+                XCTFail("Dashboard heading and both metric rows must exist")
+                return
+            }
+            let group = frames.reduce(CGRect.null) { $0.union($1) }
+            guard group.height <= visible.height, group.width <= visible.width else {
+                XCTFail("Dashboard heading, HRV and RHR must fit together above the floating navigation")
+                return
+            }
+            if visible.contains(group), hrv.isHittable, rhr.isHittable { return }
+
+            // Drag toward the center of the available area, using the same
+            // noninteractive left gutter as the ordinary reveal helper.
+            let limit = visible.height * 0.42
+            let desired = visible.midY - group.midY
+            let shift = max(-limit, min(limit, desired))
+            guard abs(shift) >= 1 else { break }
+            let delta = abs(shift) < 20 ? (shift < 0 ? CGFloat(-20) : CGFloat(20)) : shift
+            let startY = visible.midY - delta / 2
+            let endY = visible.midY + delta / 2
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(
+                dx: 0.08, dy: (startY - scrollFrame.minY) / scrollFrame.height))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(
+                dx: 0.08, dy: (endY - scrollFrame.minY) / scrollFrame.height))
+            start.press(forDuration: 0.02, thenDragTo: end)
+        }
+
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = "Dashboard group visibility failure - accessibility hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Dashboard group visibility failure - screenshot"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        XCTFail("Dashboard heading, HRV and RHR must be fully visible together before capture")
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
