@@ -1092,6 +1092,73 @@ final class BandLink: NSObject, ObservableObject {
         }.value
     }
 
+    @MainActor private var stagingExportInFlight = false
+
+    /// Opt-in replay of the saved sleep window from the durable V18 archive.
+    /// Never publishes candidate stages or changes recovery. Return individual
+    /// CSV URLs so the owner can share them together without a ZIP dependency.
+    @MainActor
+    func exportSleepStagingDiagnostics() async throws -> [URL] {
+        guard !stagingExportInFlight else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "A staging export is already running."])
+        }
+        stagingExportInFlight = true
+        defer { stagingExportInFlight = false }
+        guard !isAnalyzingHistory, !isReconcilingSleepUpgrade,
+              let session = latestSleepSession,
+              session.endUnix > session.startUnix,
+              session.endUnix - session.startUnix <= 24 * 3600 else {
+            throw CocoaError(.fileReadUnknown, userInfo: [
+                NSLocalizedDescriptionKey: "A saved sleep window of up to 24 hours is required."
+            ])
+        }
+        let period = SleepPeriod(startUnix: session.startUnix, endUnix: session.endUnix - 1,
+                                 quietFraction: 0, meanHR: 0, wakeEvents: session.movementBouts)
+        let timezone = Calendar.current.timeZone.identifier
+        let revision = Bundle.main.object(forInfoDictionaryKey: "StrapBuildRevision") as? String
+        let rows = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[V18Sample], Error>) in
+            archiveWriter.samples(from: period.startUnix, through: period.endUnix) {
+                continuation.resume(with: $0)
+            }
+        }
+        guard latestSleepSession == session, !isAnalyzingHistory, !isReconcilingSleepUpgrade else {
+            throw CancellationError()
+        }
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("sleep-staging-exports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let urls = try await Task.detached(priority: .utility) {
+            let provenance = [
+                "Source: durable V18 archive; not a snapshot of the original in-memory analysis",
+                "Session: \(session.lifecycleID)",
+                "Timezone: \(timezone)",
+                "Build: \(revision ?? "unknown")",
+                "Window: \(period.startUnix)..<\(period.endUnix + 1)",
+                "Rows: \(rows.count)",
+                "Shadow diagnostics only; not PSG labels or production results"
+            ].joined(separator: "\n") + "\n"
+            do {
+                let names = try SleepStagingDiagnosticsExport.writeDiagnostics(
+                    samples: rows, period: period, timezoneIdentifier: timezone,
+                    sessionID: session.lifecycleID, to: directory)
+                try SleepStagingDiagnosticsExport.write(["provenance.txt": provenance], to: directory)
+                // Keep the new export plus two recent older exports. Cleanup is
+                // best effort and cannot turn a successful export into a failure.
+                try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
+                    keepCount: max(0, SleepStagingExportCleanup.defaultKeepCount - 1), keep: [directory])
+                return (names + ["provenance.txt"]).sorted().map { directory.appendingPathComponent($0) }
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
+        }.value
+        guard latestSleepSession == session, !isAnalyzingHistory, !isReconcilingSleepUpgrade else {
+            try? FileManager.default.removeItem(at: directory)
+            throw CancellationError()
+        }
+        return urls
+    }
+
     func exportActivityDecisions() async throws -> URL {
         guard let end = retainedHistoricalSamples.last?.unix else {
             throw CocoaError(.fileReadNoSuchFile, userInfo: [

@@ -231,13 +231,17 @@ struct SleepSession: Codable, Equatable {
                                                   to: old.startUnix, samples: samples) {
                 return true
             }
-            // Preserve exact confirmed onset across <= 180s settling-stride jitter
-            // when no state=2 sleep or state=3 upright activity separates the two starts.
+            // Preserve exact confirmed onset across <= 180s settling-stride jitter.
+            // An earlier proposal is rejected by independent firmware sleep (2) or
+            // upright activity (3) before the saved onset; a later proposal only by
+            // upright activity (3), since sleep after the saved onset confirms it.
             if abs(period.startUnix - old.startUnix) <= 180 {
                 let lo = min(period.startUnix, old.startUnix)
                 let hi = max(period.startUnix, old.startUnix)
+                let earlier = period.startUnix < old.startUnix
                 let hasConflictingState = samples.contains { row in
-                    lo <= row.unix && row.unix < hi && (row.sleepState == 2 || row.sleepState == 3)
+                    lo <= row.unix && row.unix < hi
+                        && (row.sleepState == 3 || (earlier && row.sleepState == 2))
                 }
                 let hasQuietSettledAnchor = samples.contains { row in
                     row.unix == old.startUnix
