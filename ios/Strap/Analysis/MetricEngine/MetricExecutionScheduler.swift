@@ -3,7 +3,7 @@ import Foundation
 /// Lower raw value runs first. Current-night Sleep/Recovery never waits for
 /// historical reconciliation: priority is not blocked by dependencies, a
 /// current result built on still-pending history is flagged provisional and is
-/// replaced as soon as that history publishes a different value.
+/// settled (or replaced) as soon as that history publishes.
 enum MetricPriority: Int, Comparable, Sendable {
     case currentNight = 0
     case foreground = 1
@@ -22,23 +22,22 @@ enum MetricPriority: Int, Comparable, Sendable {
     }
 }
 
-/// What a calculation may read. Upstream values come from same-group results
-/// not yet published first, then from the published store.
+/// What a calculation may read: the cancellation token and the *frozen*
+/// upstream values captured in its snapshot. There is no live lookup, so the
+/// values a calculation consumes are exactly the ones its fingerprint covers,
+/// whatever is published while it runs.
 struct MetricComputeContext {
     let token: MetricCancellationToken
-    private let provisional: [MetricNodeID: MetricOutcome]
-    private let lookup: (MetricNodeID) -> MetricOutcome?
+    private let frozen: [MetricNodeID: MetricOutcome]
 
-    init(token: MetricCancellationToken,
-         provisional: [MetricNodeID: MetricOutcome],
-         lookup: @escaping (MetricNodeID) -> MetricOutcome?) {
+    init(token: MetricCancellationToken, frozen: [MetricNodeID: MetricOutcome]) {
         self.token = token
-        self.provisional = provisional
-        self.lookup = lookup
+        self.frozen = frozen
     }
 
+    /// `nil`: the upstream node had no published result when the snapshot was captured.
     func upstreamOutcome(_ node: MetricNodeID) -> MetricOutcome? {
-        provisional[node] ?? lookup(node)
+        frozen[node]
     }
 }
 
@@ -58,11 +57,13 @@ enum MetricRunOutcome: Equatable, Sendable {
     case cancelled(MetricNodeID)
     case failed(MetricNodeID, String)
     case persistenceFailed(MetricNodeID, String)
+    /// Another live execution owns the node. The work stays queued.
+    case deferred(MetricNodeID)
 
     var node: MetricNodeID {
         switch self {
         case .published(let node, _): return node
-        case .reused(let node), .rejectedStale(let node), .cancelled(let node): return node
+        case .reused(let node), .rejectedStale(let node), .cancelled(let node), .deferred(let node): return node
         case .failed(let node, _), .persistenceFailed(let node, _): return node
         }
     }
@@ -73,7 +74,16 @@ enum MetricGroupRunOutcome: Equatable, Sendable {
     case rejectedStale(stale: Set<MetricNodeID>, requeued: Set<MetricNodeID>)
     case cancelled
     case failed(MetricNodeID, String)
+    /// Durable persistence failed; nothing was committed and every member is requeued.
     case persistenceFailed(String)
+    /// A member is owned by another live execution; nothing ran and the members are requeued.
+    case deferred(Set<MetricNodeID>)
+}
+
+struct MetricApplyOutcome: Equatable, Sendable {
+    let affected: Set<MetricNodeID>
+    /// Non-nil when the change could not be made durable and was NOT recorded.
+    let persistenceError: String?
 }
 
 struct MetricSchedulerStats: Equatable, Sendable {
@@ -84,6 +94,8 @@ struct MetricSchedulerStats: Equatable, Sendable {
     var staleRejections = 0
     var cancellations = 0
     var publishedCount = 0
+    var persistenceFailures = 0
+    var deferrals = 0
 }
 
 /// Dependency-aware incremental executor over `MetricPublicationGate`.
@@ -92,6 +104,10 @@ struct MetricSchedulerStats: Equatable, Sendable {
 /// - An input change enqueues only affected nodes that already have results;
 ///   early cutoff then reuses downstream nodes whose inputs did not really change.
 /// - Stale or cancelled work is rejected by the gate and only that node is requeued.
+/// - Every running execution owns its nodes through a unique owner id. A live
+///   owner is never overwritten; a cancelled owner may be superseded; cleanup
+///   removes only the state its own execution created.
+/// - Failed persistence requeues the work instead of dropping it.
 ///
 /// Work is driven by `runNext` / `drain` so it is deterministic. Compute runs
 /// without any lock held, so a correction may arrive mid-calculation.
@@ -105,6 +121,7 @@ final class MetricExecutionScheduler: @unchecked Sendable {
     }
 
     private struct InFlight {
+        let owner: UInt64
         var snapshot: MetricSnapshot?
         let token: MetricCancellationToken
     }
@@ -116,6 +133,7 @@ final class MetricExecutionScheduler: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [MetricNodeID: Pending] = [:]
     private var inFlight: [MetricNodeID: InFlight] = [:]
+    private var nextOwner: UInt64 = 0
     private var sequence = 0
     private var epoch = 0
     private var memo: [String: MetricComputation] = [:]
@@ -161,14 +179,13 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         }
         lock.lock()
         defer { lock.unlock() }
-        if let flight = inFlight[node] {
+        if let flight = inFlight[node], !flight.token.isCancelled {
             let stale = flight.snapshot.map { !gate.staleness(of: $0).isEmpty } ?? false
             if !stale && !force {
                 counters.coalescedCount += 1
                 return .coalesced
             }
-            flight.token.cancel()
-            counters.cancellations += 1
+            cancelLocked(flight.token)
             enqueueLocked(node, priority: resolved, force: force)
             return .rerunAfterInFlight
         }
@@ -177,25 +194,35 @@ final class MetricExecutionScheduler: @unchecked Sendable {
 
     /// Records an input change, cancels affected in-flight work and enqueues
     /// replacement computation only for affected nodes that already have
-    /// results (or are queued / running). Returns every affected node.
+    /// results (or are queued / running). If the change cannot be made durable
+    /// it is not recorded and `persistenceError` is set; the caller must retry.
     @discardableResult
-    func apply(_ mutation: (inout MetricRevisionLedger) -> MetricChange?) -> Set<MetricNodeID> {
+    func applyChecked(_ mutation: (inout MetricRevisionLedger) -> MetricChange?) -> MetricApplyOutcome {
         let effect = gate.apply(mutation)
-        guard effect.change != nil else { return [] }
+        if let error = effect.persistenceError {
+            lock.lock()
+            counters.persistenceFailures += 1
+            lock.unlock()
+            return MetricApplyOutcome(affected: [], persistenceError: error)
+        }
+        guard effect.change != nil else { return MetricApplyOutcome(affected: [], persistenceError: nil) }
         let graph = gate.currentGraph()
         lock.lock()
         defer { lock.unlock() }
         for node in effect.affected {
             let running = inFlight[node]
-            if let running {
-                running.token.cancel()
-                counters.cancellations += 1
-            }
+            if let running { cancelLocked(running.token) }
             if pending[node] != nil || running != nil || gate.published(node) != nil {
                 enqueueLocked(node, priority: MetricPriority.classify(node, graph: graph), force: false)
             }
         }
-        return effect.affected
+        return MetricApplyOutcome(affected: effect.affected, persistenceError: nil)
+    }
+
+    /// Convenience over `applyChecked` that returns the affected nodes.
+    @discardableResult
+    func apply(_ mutation: (inout MetricRevisionLedger) -> MetricChange?) -> Set<MetricNodeID> {
+        applyChecked(mutation).affected
     }
 
     /// Day rollover or timezone change. Published results are kept.
@@ -208,8 +235,7 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         lock.lock()
         epoch += 1
         pending.removeAll()
-        for flight in inFlight.values { flight.token.cancel() }
-        counters.cancellations += inFlight.count
+        for flight in inFlight.values { cancelLocked(flight.token) }
         lock.unlock()
     }
 
@@ -222,6 +248,9 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         return execute(job.node, priority: job.priority, force: job.force)
     }
 
+    /// Runs queued work until none is runnable. Stops early (work stays queued)
+    /// on a persistence failure or a deferral, so a failing store or a busy node
+    /// cannot spin the loop.
     @discardableResult
     func drain(maxJobs: Int = 10_000, upTo limit: MetricPriority = .historical) -> [MetricRunOutcome] {
         var outcomes: [MetricRunOutcome] = []
@@ -229,14 +258,19 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         while remaining > 0, let outcome = runNext(upTo: limit) {
             outcomes.append(outcome)
             remaining -= 1
+            switch outcome {
+            case .persistenceFailed, .deferred: return outcomes
+            default: break
+            }
         }
         return outcomes
     }
 
     /// Computes related nodes in dependency order and publishes them in one
     /// atomic commit (for example the current night's Sleep and Recovery).
-    /// If any member is stale, nothing is committed; only the stale members and
-    /// their in-group dependents are requeued, valid computations are memoised.
+    /// Reused members are validated with the rest. If any member is stale,
+    /// nothing is committed; only the stale members and their in-group
+    /// dependents are requeued. `force` bypasses reuse and the memo.
     @discardableResult
     func runGroup(_ requested: Set<MetricNodeID>, force: Bool = false) -> MetricGroupRunOutcome {
         let graph = gate.currentGraph()
@@ -248,21 +282,28 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         let token = MetricCancellationToken()
         lock.lock()
         let epochAtStart = epoch
-        let pendingOutside = Set(pending.keys).subtracting(group)
-        for node in ordered {
-            inFlight[node] = InFlight(snapshot: nil, token: token)
-            pending.removeValue(forKey: node)
+        let pendingOutside = Set(pending.keys).union(inFlight.keys).subtracting(group)
+        guard let owner = claimLocked(ordered, snapshot: nil, token: token) else {
+            counters.deferrals += 1
+            if epoch == epochAtStart {
+                for node in ordered {
+                    enqueueLocked(node, priority: MetricPriority.classify(node, graph: graph), force: force)
+                }
+            }
+            lock.unlock()
+            return .deferred(group)
         }
+        for node in ordered { pending.removeValue(forKey: node) }
         lock.unlock()
         defer {
             lock.lock()
-            for node in ordered { inFlight.removeValue(forKey: node) }
+            releaseLocked(owner, ordered)
             lock.unlock()
         }
 
         var items: [MetricGroupItem] = []
         var stamps: [MetricUpstreamStamp] = []
-        var outcomes: [MetricNodeID: MetricOutcome] = [:]
+        var groupDigests: [MetricNodeID: String] = [:]
         for node in ordered {
             guard let snapshot = gate.capture(node, inputPayloadDigest: payloadDigest?(node),
                                               provisionalUpstream: stamps,
@@ -271,44 +312,60 @@ final class MetricExecutionScheduler: @unchecked Sendable {
             }
             let computation: MetricComputation
             var reused = false
-            if !force, let existing = gate.published(node), !existing.provenance.isProvisional,
-               existing.provenance.snapshotFingerprint == snapshot.fingerprint {
-                computation = MetricComputation(outcome: existing.outcome,
-                                                payloadDigest: existing.provenance.payloadDigest)
+            if !force, canReuse(snapshot) {
+                let existing = gate.published(node)
+                computation = MetricComputation(outcome: existing?.outcome ?? .missing(.noInput),
+                                                payloadDigest: existing?.provenance.payloadDigest)
                 reused = true
                 lock.lock()
                 counters.reuseCount += 1
                 lock.unlock()
-            } else if let memoized = memoLookup(snapshot.fingerprint) {
+            } else if !force, let memoized = memoLookup(snapshot.fingerprint) {
                 computation = memoized
             } else {
                 lock.lock()
                 counters.computeCount += 1
                 lock.unlock()
-                let context = makeContext(token: token, provisional: outcomes)
+                let context = makeContext(token: token, snapshot: snapshot)
                 do {
                     computation = try compute(snapshot, context)
                 } catch is MetricCancelled {
-                    requeue(group, graph: graph, epochAtStart: epochAtStart)
+                    requeue(group, graph: graph, epochAtStart: epochAtStart, force: force)
                     return .cancelled
                 } catch {
                     return .failed(node, String(describing: error))
                 }
-                memoStore(snapshot.fingerprint, computation)
+                if computation.hasNonFiniteValue { return .failed(node, "non-finite metric value") }
+                if payloadDigest?(node) != snapshot.inputPayloadDigest {
+                    // The live leaf input moved while computing: the result may mix
+                    // two inputs. Neither publish nor cache it.
+                    let stale: Set<MetricNodeID> = [node]
+                    let replacements = graph.downstreamClosure(of: stale).intersection(group)
+                    lock.lock()
+                    counters.staleRejections += 1
+                    lock.unlock()
+                    requeue(replacements, graph: graph, epochAtStart: epochAtStart, force: force)
+                    return .rejectedStale(stale: stale, requeued: replacements)
+                }
+                if inputsConsistent(snapshot, token: token, groupDigests: groupDigests) {
+                    memoStore(snapshot.fingerprint, computation)
+                }
             }
-            outcomes[node] = computation.outcome
-            stamps.append(MetricUpstreamStamp(node: node, digest: computation.outputDigest))
-            if !reused { items.append(MetricGroupItem(snapshot: snapshot, computation: computation)) }
+            stamps.append(MetricUpstreamStamp(node: node, digest: computation.outputDigest,
+                                              outcome: computation.outcome,
+                                              settled: !snapshot.isProvisional))
+            groupDigests[node] = computation.outputDigest
+            items.append(MetricGroupItem(snapshot: snapshot, computation: computation, isReused: reused))
         }
 
         if token.isCancelled {
-            requeue(group, graph: graph, epochAtStart: epochAtStart)
+            requeue(group, graph: graph, epochAtStart: epochAtStart, force: force)
             return .cancelled
         }
         switch gate.publish(items, token: token) {
         case .published(let generation, let changed):
             lock.lock()
-            counters.publishedCount += items.count
+            counters.publishedCount += items.filter { !$0.isReused }.count
             lock.unlock()
             for node in changed { scheduleDigestDependents(of: node) }
             return .published(generation: generation, changedNodes: changed)
@@ -318,14 +375,52 @@ final class MetricExecutionScheduler: @unchecked Sendable {
             lock.lock()
             counters.staleRejections += stale.count
             lock.unlock()
-            requeue(replacements, graph: graph, epochAtStart: epochAtStart)
+            requeue(replacements, graph: graph, epochAtStart: epochAtStart, force: force)
             return .rejectedStale(stale: stale, requeued: replacements)
         case .rejectedCancelled:
-            requeue(group, graph: graph, epochAtStart: epochAtStart)
+            requeue(group, graph: graph, epochAtStart: epochAtStart, force: force)
             return .cancelled
         case .rejectedPersistence(let message):
+            lock.lock()
+            counters.persistenceFailures += 1
+            lock.unlock()
+            requeue(group, graph: graph, epochAtStart: epochAtStart, force: force)
             return .persistenceFailed(message)
+        case .rejectedInvalid(let reasons):
+            let node = reasons.keys.sorted { $0.description < $1.description }.first ?? ordered[0]
+            return .failed(node, "invalid publication: \(reasons)")
         }
+    }
+
+    // MARK: Ownership
+
+    /// All-or-nothing claim. A node owned by a live (not cancelled) execution
+    /// cannot be claimed; a node owned by a cancelled execution is superseded.
+    private func claimLocked(_ nodes: [MetricNodeID],
+                             snapshot: MetricSnapshot?,
+                             token: MetricCancellationToken) -> UInt64? {
+        for node in nodes {
+            if let existing = inFlight[node], !existing.token.isCancelled { return nil }
+        }
+        nextOwner += 1
+        let owner = nextOwner
+        for node in nodes {
+            inFlight[node] = InFlight(owner: owner, snapshot: snapshot, token: token)
+        }
+        return owner
+    }
+
+    /// Removes only entries still owned by `owner`, so an older execution can
+    /// never remove a newer execution's state.
+    private func releaseLocked(_ owner: UInt64, _ nodes: [MetricNodeID]) {
+        for node in nodes where inFlight[node]?.owner == owner {
+            inFlight.removeValue(forKey: node)
+        }
+    }
+
+    private func cancelLocked(_ token: MetricCancellationToken) {
+        let already = token.isCancelled
+        if token.cancel(), !already { counters.cancellations += 1 }
     }
 
     // MARK: Internals
@@ -345,21 +440,34 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         return .queued
     }
 
-    private func requeue(_ nodes: Set<MetricNodeID>, graph: MetricDependencyGraph, epochAtStart: Int) {
+    private func requeue(_ nodes: Set<MetricNodeID>, graph: MetricDependencyGraph,
+                         epochAtStart: Int, force: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
         guard epoch == epochAtStart else { return }
         for node in nodes {
-            enqueueLocked(node, priority: MetricPriority.classify(node, graph: graph), force: false)
+            enqueueLocked(node, priority: MetricPriority.classify(node, graph: graph), force: force)
         }
     }
 
+    /// Reuse needs a canonical-eligible snapshot (not provisional) and an
+    /// existing canonical-status result built from identical inputs.
+    private func canReuse(_ snapshot: MetricSnapshot) -> Bool {
+        guard !snapshot.isProvisional,
+              let existing = gate.published(snapshot.node),
+              !existing.provenance.isProvisional else { return false }
+        return existing.provenance.snapshotFingerprint == snapshot.fingerprint
+    }
+
     private func isReusable(_ node: MetricNodeID) -> Bool {
-        guard let result = gate.published(node), !result.provenance.isProvisional,
-              let snapshot = gate.capture(node, inputPayloadDigest: payloadDigest?(node)) else {
+        lock.lock()
+        let pendingNow = Set(pending.keys).union(inFlight.keys)
+        lock.unlock()
+        guard let snapshot = gate.capture(node, inputPayloadDigest: payloadDigest?(node),
+                                          pendingUpstream: pendingNow) else {
             return false
         }
-        return result.provenance.snapshotFingerprint == snapshot.fingerprint
+        return canReuse(snapshot)
     }
 
     private func popNext(limit: MetricPriority,
@@ -368,6 +476,7 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         defer { lock.unlock() }
         var best: (node: MetricNodeID, entry: Pending)?
         for (node, entry) in pending where entry.priority <= limit {
+            if let flight = inFlight[node], !flight.token.isCancelled { continue }
             guard let current = best else {
                 best = (node, entry)
                 continue
@@ -389,11 +498,8 @@ final class MetricExecutionScheduler: @unchecked Sendable {
         return left < right
     }
 
-    private func makeContext(token: MetricCancellationToken,
-                             provisional: [MetricNodeID: MetricOutcome]) -> MetricComputeContext {
-        let gate = self.gate
-        return MetricComputeContext(token: token, provisional: provisional,
-                                    lookup: { gate.published($0)?.outcome })
+    private func makeContext(token: MetricCancellationToken, snapshot: MetricSnapshot) -> MetricComputeContext {
+        MetricComputeContext(token: token, frozen: snapshot.frozenUpstreamOutcomes)
     }
 
     private func execute(_ node: MetricNodeID, priority: MetricPriority, force: Bool) -> MetricRunOutcome {
@@ -406,43 +512,60 @@ final class MetricExecutionScheduler: @unchecked Sendable {
                                           pendingUpstream: pendingNow) else {
             return .failed(node, "unknown node")
         }
-        if !force, let existing = gate.published(node), !existing.provenance.isProvisional,
-           existing.provenance.snapshotFingerprint == snapshot.fingerprint {
+        if !force, canReuse(snapshot) {
             lock.lock()
             counters.reuseCount += 1
             lock.unlock()
+            // Reuse publishes nothing, so settle dependents that were waiting on
+            // this node explicitly.
+            gate.settle()
             return .reused(node)
         }
 
         let token = MetricCancellationToken()
         lock.lock()
-        inFlight[node] = InFlight(snapshot: snapshot, token: token)
+        guard let owner = claimLocked([node], snapshot: snapshot, token: token) else {
+            counters.deferrals += 1
+            if epoch == epochAtStart { enqueueLocked(node, priority: priority, force: force) }
+            lock.unlock()
+            return .deferred(node)
+        }
         lock.unlock()
         defer {
             lock.lock()
-            inFlight.removeValue(forKey: node)
+            releaseLocked(owner, [node])
             lock.unlock()
         }
 
         let computation: MetricComputation
-        if let memoized = memoLookup(snapshot.fingerprint) {
+        if !force, let memoized = memoLookup(snapshot.fingerprint) {
             computation = memoized
         } else {
             lock.lock()
             counters.computeCount += 1
             lock.unlock()
-            let context = makeContext(token: token, provisional: [:])
+            let context = makeContext(token: token, snapshot: snapshot)
             do {
                 computation = try compute(snapshot, context)
             } catch is MetricCancelled {
-                return cancelled(node, priority: priority, epochAtStart: epochAtStart)
+                return cancelled(node, priority: priority, force: force, epochAtStart: epochAtStart)
             } catch {
                 return .failed(node, String(describing: error))
             }
-            memoStore(snapshot.fingerprint, computation)
+            if computation.hasNonFiniteValue { return .failed(node, "non-finite metric value") }
+            if payloadDigest?(node) != snapshot.inputPayloadDigest {
+                // The live leaf input moved while computing: the result may mix
+                // two inputs. Neither publish nor cache it.
+                return staleRejection(node, priority: priority, force: force, epochAtStart: epochAtStart)
+            }
+            if inputsConsistent(snapshot, token: token, groupDigests: [:]) {
+                memoStore(snapshot.fingerprint, computation)
+            }
         }
 
-        if token.isCancelled { return cancelled(node, priority: priority, epochAtStart: epochAtStart) }
+        if token.isCancelled {
+            return cancelled(node, priority: priority, force: force, epochAtStart: epochAtStart)
+        }
         switch gate.publish([MetricGroupItem(snapshot: snapshot, computation: computation)], token: token) {
         case .published(_, let changed):
             lock.lock()
@@ -451,23 +574,45 @@ final class MetricExecutionScheduler: @unchecked Sendable {
             scheduleDigestDependents(of: node)
             return .published(node: node, changedOutput: !changed.isEmpty)
         case .rejectedStale:
-            lock.lock()
-            counters.staleRejections += 1
-            if epoch == epochAtStart { enqueueLocked(node, priority: priority, force: false) }
-            lock.unlock()
-            return .rejectedStale(node)
+            return staleRejection(node, priority: priority, force: force, epochAtStart: epochAtStart)
         case .rejectedCancelled:
-            return cancelled(node, priority: priority, epochAtStart: epochAtStart)
+            return cancelled(node, priority: priority, force: force, epochAtStart: epochAtStart)
         case .rejectedPersistence(let message):
+            lock.lock()
+            counters.persistenceFailures += 1
+            if epoch == epochAtStart { enqueueLocked(node, priority: priority, force: force) }
+            lock.unlock()
             return .persistenceFailed(node, message)
+        case .rejectedInvalid(let reasons):
+            return .failed(node, "invalid publication: \(reasons)")
         }
     }
 
-    private func cancelled(_ node: MetricNodeID, priority: MetricPriority, epochAtStart: Int) -> MetricRunOutcome {
+    private func staleRejection(_ node: MetricNodeID, priority: MetricPriority,
+                                force: Bool, epochAtStart: Int) -> MetricRunOutcome {
         lock.lock()
-        if epoch == epochAtStart { enqueueLocked(node, priority: priority, force: false) }
+        counters.staleRejections += 1
+        if epoch == epochAtStart { enqueueLocked(node, priority: priority, force: force) }
+        lock.unlock()
+        return .rejectedStale(node)
+    }
+
+    private func cancelled(_ node: MetricNodeID, priority: MetricPriority,
+                           force: Bool, epochAtStart: Int) -> MetricRunOutcome {
+        lock.lock()
+        if epoch == epochAtStart { enqueueLocked(node, priority: priority, force: force) }
         lock.unlock()
         return .cancelled(node)
+    }
+
+    /// A computation may be cached only if nothing it depends on moved while it
+    /// ran: not cancelled, live leaf payload unchanged, snapshot still current.
+    private func inputsConsistent(_ snapshot: MetricSnapshot,
+                                  token: MetricCancellationToken,
+                                  groupDigests: [MetricNodeID: String]) -> Bool {
+        if token.isCancelled { return false }
+        if payloadDigest?(snapshot.node) != snapshot.inputPayloadDigest { return false }
+        return gate.staleness(of: snapshot, assumingGroup: groupDigests).isEmpty
     }
 
     /// After a node's output changed, direct dependents that were computed
