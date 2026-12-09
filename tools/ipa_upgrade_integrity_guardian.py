@@ -206,6 +206,9 @@ class ExportedDeviceIdentity:
     app_build: Optional[str] = None
     checkpoint_device_hash: Optional[str] = None
     checkpoint_firmware_revision: Optional[str] = None
+    # Internal only: set when an exported hash value is malformed. Never part
+    # of the output schema.
+    identity_error: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -361,10 +364,20 @@ def _band_identity_hash(identifier: str, prefix: str) -> str:
     return _sha256((prefix + identifier.strip().lower()).encode("utf-8"))
 
 
+def _strict_band_hash(value: Any) -> bool:
+    """True for exactly a lowercase 64-character hex SHA-256 digest.
+
+    No other prefix, case, length, whitespace or trailing character is
+    accepted: the digest must stand alone, with the domain separator carried by
+    `hashPrefix`.
+    """
+    return (isinstance(value, str) and len(value) == 64
+            and value == value.lower()
+            and all(c in "0123456789abcdef" for c in value))
+
+
 def _hex64(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or len(value) != 64:
-        raise InvalidEvidence(f"invalid {field_name} in exported device identity")
-    if value != value.lower() or any(c not in "0123456789abcdef" for c in value):
+    if not _strict_band_hash(value):
         raise InvalidEvidence(f"invalid {field_name} in exported device identity")
     return value
 
@@ -381,8 +394,11 @@ def parse_exported_identity(manifest: dict[str, Any]) -> Optional[ExportedDevice
     """Parse the optional native identity block.
 
     Absent block -> None (legacy archive, unchanged behaviour).
-    Present but malformed -> InvalidEvidence (FAIL); an unreadable identity must
-    never be treated as missing evidence that could drift into PASS.
+    Present but structurally malformed -> InvalidEvidence (FAIL); an unreadable
+    identity must never be treated as missing evidence that could drift into
+    PASS. A malformed *hash value* is recorded in `identity_error` instead: it
+    FAILs when a valid checkpoint identity contradicts it and stays
+    INCONCLUSIVE when it is the only identity evidence (see `load_snapshot`).
     """
     raw = manifest.get(EXPORTED_IDENTITY_KEY)
     if raw is None:
@@ -396,16 +412,29 @@ def parse_exported_identity(manifest: dict[str, Any]) -> Optional[ExportedDevice
     prefix = raw.get("hashPrefix")
     if not isinstance(prefix, str) or not prefix:
         raise InvalidEvidence("missing exported device identity hash prefix")
+    error: Optional[str] = None
+    if prefix != BAND_IDENTITY_HASH_PREFIX:
+        # Only the app's stable domain separator is supported. Any other prefix
+        # (or a different case of it) makes the exported digests unverifiable.
+        error = "unsupported exported device identity hash prefix"
+    band_hash = raw.get("bandIdHash")
+    if band_hash is not None and not _strict_band_hash(band_hash):
+        error = error or "malformed exported bandIdHash"
+        band_hash = None
+    checkpoint_hash = raw.get("checkpointDeviceIdentifierHash")
+    if checkpoint_hash is not None:
+        checkpoint_hash = (None if error is not None
+                           else _hex64(checkpoint_hash, "checkpointDeviceIdentifierHash"))
     return ExportedDeviceIdentity(
-        band_id_hash=None if raw.get("bandIdHash") is None else _hex64(raw["bandIdHash"], "bandIdHash"),
-        hash_prefix=prefix,
+        band_id_hash=band_hash,
+        hash_prefix=BAND_IDENTITY_HASH_PREFIX,
         source=_optional_str(raw.get("bandIdSource"), "bandIdSource"),
         app_version=_optional_str(raw.get("appVersion"), "appVersion"),
         app_build=_optional_str(raw.get("appBuild"), "appBuild"),
-        checkpoint_device_hash=None if raw.get("checkpointDeviceIdentifierHash") is None
-        else _hex64(raw["checkpointDeviceIdentifierHash"], "checkpointDeviceIdentifierHash"),
+        checkpoint_device_hash=checkpoint_hash,
         checkpoint_firmware_revision=_optional_str(raw.get("checkpointFirmwareRevision"),
                                                    "checkpointFirmwareRevision"),
+        identity_error=error,
     )
 
 
@@ -676,12 +705,25 @@ def load_snapshot(snapshot_dir: Path) -> Snapshot:
         if not isinstance(key, str) or not key.isdecimal() or not _valid_unix(int(key)) or not isinstance(times, list) or len(times) != 2 or not all(_valid_unix(v) for v in times) or not 0 < times[1] - times[0] <= 86400:
             raise InvalidEvidence("malformed manual correction")
     exported = parse_exported_identity(manifest)
-    if exported is not None and exported.band_id_hash and device and exported.checkpoint_device_hash:
-        # Both forms describe the same persisted row; disagreement means the
-        # archive mixes evidence from different bands.
-        expected = _band_identity_hash(device, exported.hash_prefix)
-        if expected != exported.checkpoint_device_hash or exported.band_id_hash != expected:
-            raise InvalidEvidence("exported/checkpoint device identity conflict")
+    if exported is not None:
+        # The checkpoint row is independent evidence: the raw identifier stays
+        # in history.sqlite even when `checkpointDeviceIdentifierHash` is absent.
+        # Always compare it, so an edited exported hash cannot pass unnoticed.
+        expected = _band_identity_hash(device, BAND_IDENTITY_HASH_PREFIX) if device else None
+        if exported.identity_error is not None:
+            # Malformed exported hash: contradictory next to real evidence,
+            # otherwise it stays missing evidence (INCONCLUSIVE).
+            if expected is not None:
+                raise InvalidEvidence(
+                    f"{exported.identity_error} conflicts with checkpoint device identity")
+        else:
+            if exported.band_id_hash and expected and exported.band_id_hash != expected:
+                raise InvalidEvidence("exported/checkpoint device identity conflict")
+            if exported.checkpoint_device_hash and expected and exported.checkpoint_device_hash != expected:
+                raise InvalidEvidence("checkpoint device identity hash conflict")
+            if (exported.checkpoint_device_hash and exported.band_id_hash
+                    and exported.checkpoint_device_hash != exported.band_id_hash):
+                raise InvalidEvidence("exported/checkpoint device identity conflict")
     identities = {manifest[k] for k in DEVICE_ID_KEYS if isinstance(manifest.get(k), str) and manifest[k].strip()}
     if device:
         identities.add(device)
