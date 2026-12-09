@@ -1301,7 +1301,7 @@ final class BandLink: NSObject, ObservableObject {
     }
     private var drainFrames = 0
     private var historicalRecordFrames = 0
-    private var lastBurstFrameCount = 0
+    private var historyBurstAccounting = HistoryBurstFrameAccounting()
     private var drainAcks = 0
     private var drainStartedAt: Date?
     private var historyCompletionReceived = false
@@ -4458,8 +4458,6 @@ final class BandLink: NSObject, ObservableObject {
         enqueue(BandCommand.sendHistoricalData.rawValue)
         status = .draining
         drainStartedAt = Date()
-        historicalRecordFrames = 0
-        lastBurstFrameCount = 0
         lastFrameAt = Date()
         drainTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -4794,6 +4792,8 @@ final class BandLink: NSObject, ObservableObject {
         recordDedupTracker.beginNewPass(deviceIdentifier: preferredBandID, preserveEpoch: true)
         durablePrefixTracker.reset()
         transferIntegrityTracker.reset()
+        historyBurstAccounting = HistoryBurstFrameAccounting()
+        historicalRecordFrames = 0
         burstUniqueValidatedCount = 0
         burstCorruptBytes = false
         lastBurstUndecodableCount = 0
@@ -5020,10 +5020,12 @@ final class BandLink: NSObject, ObservableObject {
             && missingPacketCount == 0
             && sequenceGapCount == 0
         let completed = reason == "explicit completion" && !historyPersistenceStalled
+            && !historyBurstAccounting.hasOpenBurst
             && historyUndecodableFrames == 0 && lastChunkCount == totalSamples
             && integrityClean
         let timedOut = reason.hasPrefix("idle timeout")
         let sealedAndAcknowledged = !historyPersistenceStalled && pendingHistoryFlushes == 0
+            && !historyBurstAccounting.hasOpenBurst
             && historyUndecodableFrames == 0 && lastChunkCount == totalSamples
             && integrityClean && drainAcks > 0
         if !integrityClean {
@@ -5722,11 +5724,16 @@ final class BandLink: NSObject, ObservableObject {
             confirmHelloIfReady()
         }
         if type == BandPacket.historicalData || type == BandPacket.metadata {
-            guard drainStartedAt != nil else {
-                pendingPipelineDiagnostics.recordRejected("historical_outside_drain")
+            guard drainStartedAt != nil, uuid == BandUUID.data else {
+                pendingPipelineDiagnostics.recordRejected("historical_outside_drain_or_data_route")
                 return
             }
         }
+        // The raw writer above receives the same frame before any accounting.
+        // Do not count live HR, command responses or asynchronous events on
+        // other characteristics toward the HISTORY_END transport total.
+        let countedHistoryFrame = drainStartedAt != nil &&
+            historyBurstAccounting.observe(inner, onDataCharacteristic: uuid == BandUUID.data)
 
         if uuid == BandUUID.events {
             if let puffin = PuffinPackEvent.decode(inner) {
@@ -5768,7 +5775,7 @@ final class BandLink: NSObject, ObservableObject {
         if type == BandPacket.historicalData {
             historicalRecordFrames += 1
         }
-        if type == BandPacket.historicalData || type == BandPacket.metadata {
+        if countedHistoryFrame || type == BandPacket.historicalData || type == BandPacket.metadata {
             drainFrames += 1
             lastFrameAt = Date()
         }
@@ -5901,7 +5908,9 @@ final class BandLink: NSObject, ObservableObject {
             }
         } else if type == BandPacket.metadata, inner.count >= 3 {
             pendingPipelineDiagnostics.recordDecoded("history_meta")
-            if inner[2] == BandPacket.historyEnd, inner.count >= 21 {
+            if inner[2] == BandPacket.historyStart {
+                historyBurstAccounting.begin()
+            } else if inner[2] == BandPacket.historyEnd, inner.count >= 21 {
                 let strapClockUnix = Int(
                     UInt32(inner[3])
                         | (UInt32(inner[4]) << 8)
@@ -5919,11 +5928,11 @@ final class BandLink: NSObject, ObservableObject {
                 // Keep the complete token: a truncated ACK can stall backfill.
                 let token = Array(inner[13..<21])
                 let expected = UInt32(inner[9]) | (UInt32(inner[10]) << 8) | (UInt32(inner[11]) << 16) | (UInt32(inner[12]) << 24)
-                let observed = historicalRecordFrames - lastBurstFrameCount
+                let transport = historyBurstAccounting.seal()
+                let observed = transport.total
                 let burstUndecodable = pendingHistoryUndecodableFrames - lastBurstUndecodableCount
                 let burstUnique = burstUniqueValidatedCount
                 let hadCorrupt = burstCorruptBytes
-                lastBurstFrameCount = historicalRecordFrames
                 lastBurstUndecodableCount = pendingHistoryUndecodableFrames
                 burstUniqueValidatedCount = 0
                 burstCorruptBytes = false
@@ -5932,7 +5941,9 @@ final class BandLink: NSObject, ObservableObject {
                     token: token,
                     declaredExpectedFrames: expected,
                     observedRawFrames: observed,
+                    distinctTransportFrames: transport.distinctFrames,
                     uniqueValidatedRecords: burstUnique,
+                    hasScopedBurst: transport.hasScopedBurst,
                     burstHadUndecodableV18: burstUndecodable > 0,
                     burstHadCorruptBytes: hadCorrupt
                 )
@@ -5947,7 +5958,7 @@ final class BandLink: NSObject, ObservableObject {
                     incompleteHistoryReason = transferIntegrityTracker.incompleteReason
                     hasIncompleteHistory = true
                     UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
-                    BLEDiagnosticLog.shared.log("historyBurst INCOMPLETE declared=\(expected) observed=\(observed) unique=\(burstUnique) deficit=\(deficit) retry=\(allowRetryRecovery) — withholding ACK")
+                    BLEDiagnosticLog.shared.log("historyBurst INCOMPLETE declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) scoped=\(transport.hasScopedBurst) decoded=\(burstUnique) deficit=\(deficit) retry=\(allowRetryRecovery) — withholding ACK")
                     if let writer = captureWriter {
                         persistHistoryChunk(token: token, writer: writer, allowHardwareAck: false)
                     }
@@ -5959,7 +5970,7 @@ final class BandLink: NSObject, ObservableObject {
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
-                    BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) unique=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
+                    BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
                     persistHistoryChunk(token: token, writer: writer, allowHardwareAck: allowHardwareAck)
                 }

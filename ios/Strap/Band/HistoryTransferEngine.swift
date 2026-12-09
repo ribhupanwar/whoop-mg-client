@@ -350,6 +350,76 @@ struct HistoryRecordDedupTracker: Equatable {
     }
 }
 
+/// HISTORY_END declares all archived packets on the history data route, not
+/// just 0x2F biometric records. Physical Gen5 captures show archived hardware
+/// events (0x30) and console logs (0x32) inside HISTORY_START / HISTORY_END.
+/// These opaque frames are retained by the raw capture writer, never converted
+/// into biometrics. Count only CRC-validated frames passed by the reassembler.
+struct HistoryBurstFrameAccounting {
+    struct Evidence {
+        let hasScopedBurst: Bool
+        let historicalRecords: Int
+        let hardwareEvents: Int
+        let consoleLogs: Int
+        let distinctFrames: Int
+        var total: Int { historicalRecords + hardwareEvents + consoleLogs }
+    }
+
+    private static let maximumFrames = 8192
+    private(set) var hasOpenBurst = false
+    private var boundaryInvalid = false
+    private var historicalRecords = 0
+    private var hardwareEvents = 0
+    private var consoleLogs = 0
+    private var identities: Set<Data> = []
+
+    mutating func begin() {
+        // An unexpected nested START must not erase an unsealed prefix and
+        // make the replacement suffix look complete.
+        let interrupted = boundaryInvalid || (hasOpenBurst &&
+            historicalRecords + hardwareEvents + consoleLogs > 0)
+        self = Self()
+        hasOpenBurst = true
+        boundaryInvalid = interrupted
+    }
+
+    @discardableResult
+    mutating func observe(_ inner: [UInt8], onDataCharacteristic: Bool) -> Bool {
+        guard onDataCharacteristic, let type = inner.first,
+              type == BandPacket.historicalData || type == BandPacket.hardwareEvent ||
+              type == BandPacket.consoleLog else { return false }
+        guard hasOpenBurst else {
+            // Historical biometric records without a START are not evidence
+            // for a later trim token. Live events/logs outside a burst are
+            // excluded rather than treated as historical data.
+            if type == BandPacket.historicalData { boundaryInvalid = true }
+            return false
+        }
+        guard historicalRecords + hardwareEvents + consoleLogs < Self.maximumFrames else {
+            boundaryInvalid = true
+            return true
+        }
+        switch type {
+        case BandPacket.historicalData: historicalRecords += 1
+        case BandPacket.hardwareEvent: hardwareEvents += 1
+        case BandPacket.consoleLog: consoleLogs += 1
+        default: break
+        }
+        // An exact duplicate cannot stand in for a missing distinct packet.
+        identities.insert(Data(SHA256.hash(data: Data(inner))))
+        return true
+    }
+
+    mutating func seal() -> Evidence {
+        let result = Evidence(hasScopedBurst: hasOpenBurst && !boundaryInvalid,
+                              historicalRecords: historicalRecords,
+                              hardwareEvents: hardwareEvents, consoleLogs: consoleLogs,
+                              distinctFrames: identities.count)
+        self = Self()
+        return result
+    }
+}
+
 /// Validates burst metadata (`HISTORY_END`), tracks token lifecycles (so duplicates
 /// are rejected while failed ACKs remain retryable), and enforces NO trim ACK (`0x17`)
 /// on unvalidated or incomplete bursts.
@@ -408,7 +478,9 @@ struct HistoryTransferIntegrityTracker: Equatable {
         token: [UInt8],
         declaredExpectedFrames: UInt32,
         observedRawFrames: Int,
+        distinctTransportFrames: Int,
         uniqueValidatedRecords: Int,
+        hasScopedBurst: Bool = true,
         burstHadUndecodableV18: Bool = false,
         burstHadCorruptBytes: Bool = false
     ) -> HistoryEndDecision {
@@ -431,8 +503,16 @@ struct HistoryTransferIntegrityTracker: Equatable {
         }
 
         let expected = Int(clamping: declaredExpectedFrames)
-        let deficit = max(0, expected - max(0, observedRawFrames))
-        let burstInvalid = deficit > 0 || burstHadUndecodableV18 || burstHadCorruptBytes
+        let previous = incompleteBursts[token]
+        // A repeated END without a new START/payload is not a new 0-record
+        // transfer. Preserve the earlier deficit and its evidence while
+        // keeping the bounded retry policy. Never authorize an ACK from it.
+        let markerOnlyRetry = !hasScopedBurst && observedRawFrames == 0 &&
+            previous?.expected == declaredExpectedFrames
+        let actualDeficit = max(0, expected - max(0, min(observedRawFrames, distinctTransportFrames)))
+        let deficit = markerOnlyRetry ? (previous?.missingDeficit ?? actualDeficit) : actualDeficit
+        let burstInvalid = !hasScopedBurst || observedRawFrames != expected ||
+            distinctTransportFrames != expected || burstHadUndecodableV18 || burstHadCorruptBytes
 
         if burstInvalid {
             if burstHadCorruptBytes || burstHadUndecodableV18 {
@@ -452,21 +532,21 @@ struct HistoryTransferIntegrityTracker: Equatable {
                 tokenStates[token] = .exhaustedUnrecoverable(deficit: deficit)
                 retryExhaustedBursts += 1
             }
-            if incompleteBursts[token] == nil {
-                missingPacketCount += deficit
-            }
+            // Replace the token's prior deficit rather than accumulating
+            // multiple reports of the same incomplete transfer.
+            missingPacketCount = max(0, missingPacketCount - (previous?.missingDeficit ?? 0)) + deficit
             let hex = token.map { String(format: "%02x", $0) }.joined()
             incompleteBursts[token] = IncompleteBurstRecord(
                 tokenHex: hex,
                 expected: declaredExpectedFrames,
-                observedRaw: observedRawFrames,
-                uniqueValidated: uniqueValidatedRecords,
+                observedRaw: markerOnlyRetry ? (previous?.observedRaw ?? observedRawFrames) : observedRawFrames,
+                uniqueValidated: markerOnlyRetry ? (previous?.uniqueValidated ?? uniqueValidatedRecords) : uniqueValidatedRecords,
                 missingDeficit: deficit,
                 attempts: nextAttempts
             )
             incompleteReason = deficit > 0
-                ? "Unvalidated burst (missing \(deficit) packet(s), unique=\(uniqueValidatedRecords)); trim ACK withheld"
-                : "Corrupted or undecodable burst frames; trim ACK withheld"
+                ? "Unvalidated burst (missing \(deficit) packet(s)); trim ACK withheld"
+                : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
             return .persistOnlyIncomplete(deficit: deficit, allowRetryRecovery: canRetry)
         }
 
