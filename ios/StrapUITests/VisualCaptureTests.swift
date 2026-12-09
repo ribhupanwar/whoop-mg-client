@@ -551,6 +551,8 @@ final class VisualCaptureTests: XCTestCase {
     func testSettingsAndAppPreferencesShareAppearanceWithoutChangingPreferences() throws {
         let app = launch()
         selectTab("more", in: app)
+        XCTAssertTrue(app.buttons["more.profile"].waitForExistence(timeout: 8),
+                      "The More screen must actually open, not only report a selected tab")
 
         let settingsLink = app.buttons["more.healthActivitySettings"]
         reveal(settingsLink, in: app)
@@ -699,10 +701,38 @@ final class VisualCaptureTests: XCTestCase {
 
     private func selectTab(_ name: String, in app: XCUIApplication) {
         let tab = app.buttons["tab." + name]
-        XCTAssertTrue(tab.waitForExistence(timeout: 12))
+        // Existence alone can precede safe-area layout or launch transitions.
+        // Use the original readiness budget; do not retry a failed user tap.
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard tab.exists, tab.isHittable else { return false }
+            let frame = tab.frame
+            return !frame.isEmpty && app.frame.contains(frame)
+        }, object: tab)
+        let readiness = XCTWaiter.wait(for: [ready], timeout: 12)
+        guard readiness == .completed else {
+            attachTabFailureEvidence(name, stage: "not hittable", in: app)
+            XCTFail("Tab \(name) must be visible and hittable before navigation: \(readiness)")
+            return
+        }
+
         tab.tap()
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: tab)
-        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 8), .completed)
+        let selection = XCTWaiter.wait(for: [selected], timeout: 8)
+        if selection != .completed {
+            attachTabFailureEvidence(name, stage: "selection did not change after tap", in: app)
+        }
+        XCTAssertEqual(selection, .completed, "Tab \(name) must become selected after a single tap")
+    }
+
+    private func attachTabFailureEvidence(_ name: String, stage: String, in app: XCUIApplication) {
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = "Tab \(name) - \(stage) - accessibility hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Tab \(name) - \(stage) - screenshot"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
