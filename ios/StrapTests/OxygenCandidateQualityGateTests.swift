@@ -31,8 +31,11 @@ final class OxygenCandidateQualityGateTests: XCTestCase {
         rows += (10..<20).map { record($0, pct: 80, psnrA: 20, motion: 0.01) }    // PSNR 20 dB: rejected
         rows += (20..<30).map { record($0, pct: 95, psnrA: 40, motion: 0.05) }    // motion 0.05 g: rejected
         rows += (30..<40).map { record($0, pct: 99, psnrA: -128, motion: 0.01) }  // unavailable sentinel
-        let candidate = try XCTUnwrap(OxygenHighSignalEvidence.calculate(rows).candidateMean)
+        let evidence = OxygenHighSignalEvidence.calculate(rows)
+        let candidate = try XCTUnwrap(evidence.candidateMean)
         XCTAssertEqual(candidate, 90.0, accuracy: 1e-9)
+        XCTAssertEqual(evidence.candidateMedian, 90.0)
+        XCTAssertEqual(evidence.acceptedWindowSeconds, 10)
     }
 
     func testNegativeSignedPSNRIsRejectedNotReinterpretedAsHighQuality() {
@@ -60,6 +63,48 @@ final class OxygenCandidateQualityGateTests: XCTestCase {
         rows += (10..<20).map { record($0, kind: .saturated, raw: 200, psnrA: 40, motion: 0.01) }
         rows += (20..<30).map { record($0, kind: .diagnostic, raw: 32, psnrA: 40, motion: 0.01) }
         XCTAssertEqual(try XCTUnwrap(OxygenHighSignalEvidence.calculate(rows).candidateMean), 90.0, accuracy: 1e-9)
+    }
+
+    func testNightlyBurstMedianWeightsQualifyingWindowsEqually() throws {
+        // One short and one long burst must each contribute one median.
+        let rows = (0..<5).map { record($0, pct: 90) }
+            + (1200..<1225).map { record($0, pct: 98) }
+        let evidence = OxygenHighSignalEvidence.calculate(rows)
+        XCTAssertEqual(evidence.candidateMedian, 94)
+        XCTAssertEqual(evidence.candidateMean, 96.7)
+        XCTAssertEqual(evidence.observedWindows, 2)
+        XCTAssertEqual(evidence.acceptedWindows, 2)
+        XCTAssertEqual(evidence.acceptedWindowSeconds, 30)
+        XCTAssertEqual(OxygenHighSignalEvidence.calculate(Array(rows.reversed())), evidence)
+    }
+
+    func testSeparateSparseBurstsCannotPoolSecondsToQualify() {
+        let rows = (0..<3).map { record($0, pct: 90) }
+            + (1200..<1202).map { record($0, pct: 98) }
+        let evidence = OxygenHighSignalEvidence.calculate(rows)
+        XCTAssertNotNil(evidence.candidateMean) // diagnostic mean only
+        XCTAssertNil(evidence.candidateMedian)
+        XCTAssertEqual(evidence.acceptedWindows, 0)
+        XCTAssertEqual(evidence.acceptedWindowSeconds, 0)
+    }
+
+    func testRejectedBytesPreserveBoundariesButCannotContributeToMedian() {
+        let rows = (0..<5).map { record($0, pct: 90) }
+            + (5..<25).map { record($0, kind: .saturated, raw: 200) }
+            + (25..<30).map { record($0, pct: 98) }
+        let evidence = OxygenHighSignalEvidence.calculate(rows)
+        XCTAssertEqual(evidence.observedWindows, 1)
+        XCTAssertEqual(evidence.acceptedWindows, 1)
+        XCTAssertEqual(evidence.acceptedWindowSeconds, 10)
+        XCTAssertEqual(evidence.candidateMedian, 94)
+    }
+
+    func testConflictingSecondCannotQualifyAnOtherwiseShortBurst() {
+        let rows = (0..<5).map { record($0, pct: 94) } + [record(2, pct: 95)]
+        let evidence = OxygenHighSignalEvidence.calculate(rows)
+        XCTAssertNil(evidence.candidateMedian)
+        XCTAssertEqual(evidence.acceptedSeconds, 4)
+        XCTAssertEqual(evidence, OxygenHighSignalEvidence.calculate(Array(rows.reversed())))
     }
 
     func testConflictingDuplicateSecondIsExcludedFromTheCandidate() throws {

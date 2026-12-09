@@ -285,8 +285,13 @@ final class UIPipelineV3RegressionTests: XCTestCase {
                 heartRate: 60, dynamicAccelG: 0.01, spo2CandidateRaw: candidate,
                 spo2CandidatePct: candidate, spo2CandidateKind: .pct, psnrA: 35)
         }
-        let inNight = [night.startUnix, night.startUnix + 1, night.startUnix + 2,
-                       night.endUnix - 2, night.endUnix - 1].map { sample($0, 94) }
+        // Two qualifying bursts with unequal lengths, including the exact
+        // inclusive endpoints. Median of 92 and 96 is 94, not the sample mean.
+        let first = [90, 90, 92, 94, 94].enumerated().map {
+            sample(night.startUnix + $0.offset, $0.element)
+        }
+        let last = (night.endUnix - 9..<night.endUnix).map { sample($0, 96) }
+        let inNight = first + last
         let outside = [sample(night.startUnix - 1, 100), sample(night.endUnix, 100)]
         let metrics = DailyAnalysis.metrics(from: outside + inNight, sex: .male,
             maxHR: nil, calendar: .current, analyzedSleepSessions: [night])
@@ -294,6 +299,7 @@ final class UIPipelineV3RegressionTests: XCTestCase {
         XCTAssertEqual(recorded?.sleepStartUnix, night.startUnix)
         XCTAssertEqual(recorded?.sleepEndUnix, night.endUnix - 1)
         XCTAssertEqual(recorded?.qualifiedOxygenCandidate, 94)
+        XCTAssertEqual(recorded?.oxygenCandidateRecipe, OxygenHighSignalEvidence.recipe)
     }
 
     func testOxygenPreservesOnlyQualifiedSameNightEvidenceAcrossPartialSync() {
@@ -315,6 +321,14 @@ final class UIPipelineV3RegressionTests: XCTestCase {
         legacy.oxygenCandidateRecipe = nil
         XCTAssertNil(DailyAnalysis.mergeDay(previous: legacy, fresh: partial,
                                             replacesSleep: false).oxygenCandidatePct)
+        legacy.oxygenCandidateRecipe = "v18-byte74-low-motion-psnr-a-v1"
+        XCTAssertNil(legacy.qualifiedOxygenCandidate)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: legacy, fresh: partial,
+                                            replacesSleep: false).oxygenCandidatePct)
+        var recomputed = previous
+        recomputed.oxygenCandidatePct = 94
+        XCTAssertEqual(DailyAnalysis.mergeDay(previous: legacy, fresh: recomputed,
+                                              replacesSleep: false).qualifiedOxygenCandidate, 94)
         let correction = day(for: session(start: nightStart + 1, hours: 8))
         var unavailableCorrection = correction
         unavailableCorrection.oxygenCandidatePct = nil

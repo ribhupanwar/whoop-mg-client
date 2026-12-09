@@ -306,7 +306,7 @@ struct HealthView: View {
                             Text("Band oxygen estimate: \(candidate)")
                                 .accessibilityIdentifier("health.oxygen.researchCandidate")
                         }
-                        Text("A validated oxygen percentage is unavailable. The candidate comes from V18 frame byte 82 after signal-quality checks. Its exact physiological meaning and accuracy are not independently validated; do not use it as a measured oxygen value. Additional nights do not establish calibration.")
+                        Text("A validated oxygen percentage is unavailable. The band estimate is the median of qualifying V18 frame byte 82 burst medians after signal-quality checks. Its exact physiological meaning and accuracy are not independently validated; do not use it as a measured oxygen value. Additional nights do not establish calibration.")
                     case .temperature:
                         Text("Unverified sensor estimate. A nightly candidate is an absolute reading; a baseline deviation requires seven qualifying prior nights. Neither is a clinically calibrated temperature.")
                     case .rhr:
@@ -718,7 +718,7 @@ struct HealthView: View {
             }
             if let oxygen = store.band.oxygenWindowEvidence {
                 let value = oxygen.candidateMean.map { String(format: "%.1f", $0) } ?? "—"
-                Text("Oxygen burst median: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) qualifying/observed bursts · \(oxygen.acceptedSeconds) accepted seconds · latest sync, uncalibrated; separate from nightly mean above")
+                Text("Oxygen burst median: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) qualifying/observed bursts · \(oxygen.acceptedSeconds) accepted seconds · latest sync, uncalibrated; separate from the quality-gated nightly estimate above")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }

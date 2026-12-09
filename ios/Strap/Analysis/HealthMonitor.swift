@@ -175,11 +175,10 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             }
         }
 
-        // SPO-3: Value and confidence MUST originate from consistent evidence.
-        // Only expose a candidate percentage backed by qualified session high-signal seconds.
-        let consistentCandidatePct: Double? = (highSignal.acceptedSeconds >= 5 && highSignal.candidateMean != nil)
-            ? highSignal.candidateMean
-            : ((highSignal.acceptedSeconds >= 5) ? day?.qualifiedOxygenCandidate : nil)
+        // Use the same V2 recipe as daily persistence. A partial set of
+        // seconds from separate, unqualified bursts cannot authorize a value
+        // or borrow a candidate from a previous analysis snapshot.
+        let consistentCandidatePct = highSignal.candidateMedian
 
         let provenance: CalibrationProvenance
         let confidence: FeatureConfidence
@@ -193,7 +192,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             provenance = .multipleEmitterConfigsUnverifiedWavelengths
             confidence = .low
             blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
-        } else if consistentCandidatePct != nil && highSignal.acceptedSeconds >= 5 {
+        } else if consistentCandidatePct != nil && highSignal.acceptedWindows > 0 {
             provenance = .hardwareDerivedCandidate
             confidence = .low
             blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
@@ -212,7 +211,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             archiveRevision: provider?.archiveRevision ?? 0,
             sleepSessionID: session?.lifecycleID,
             v18CandidatePct: consistentCandidatePct,
-            v18QualifiedSeconds: highSignal.acceptedSeconds,
+            v18QualifiedSeconds: highSignal.acceptedWindowSeconds,
             v20ActiveSeconds: v20Active,
             v20DistinctEmitterConfigs: maxEmitterConfigs,
             v20SaturatedOrFlatlineSeconds: v20ArtifactSeconds,

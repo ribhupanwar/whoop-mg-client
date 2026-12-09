@@ -504,7 +504,7 @@ enum DailyAnalysis {
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
             let temperature = NightTemperature.measure(primaryRows, session: longest)
             let oxygenCandidate = longest?.isComplete == true
-                ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMean : nil
+                ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
             // Training load needs a measured resting reference, not sleep stages
             // or R-R intervals. A verified five-minute daytime rest can supply it.
             let overlappingPeriods = periods.filter { $0.startUnix <= last && $0.endUnix >= first }
