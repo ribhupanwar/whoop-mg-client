@@ -581,11 +581,19 @@ struct HealthView: View {
             let deep = store.band.nativeDeepTelemetry
             Divider().overlay(Color.appLine).padding(.vertical, 6)
             SectionTitle("Native deep records · last history sync")
-            Text("Received frames (may include replay) · V20: \(deep.v20Frames) · IMU: \(deep.imuFrames) · V22: \(deep.v22Frames) · V26: \(deep.v26Frames)")
+            Text("Received frames (may include replay) · V20: \(deep.v20Frames) · IMU: \(deep.imuFrames) · V22: \(deep.v22Frames) · V26: \(deep.v26Frames) · R16/R17 ECG: \(deep.rawECGFrames)/\(deep.filteredECGFrames)")
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             if deep.rawECGFrames > 0 {
                 Text("R16 raw ECG observations: \(deep.rawECGFrames) · last received \(deep.rawECGSampleCount ?? 0) waveform / \(deep.rawECGLeadCount ?? 0) lead slots (uncalibrated)")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let ecg = deep.ecgSummary {
+                let contact = ecg.electrodePresent ? "contact" : "no contact"
+                let verdict = ecg.hasCandidateRhythmVerdict ? "candidate code \(ecg.classifierCode)" : "no candidate verdict"
+                let reasons = ecg.unreadableReasons.isEmpty ? "" : " · flags: \(ecg.unreadableReasons.joined(separator: ", "))"
+                Text("R\(ecg.revision) ECG status: quality \(ecg.qualityCode) · \(contact) · progress \(ecg.progressRaw)% · avg/live \(ecg.averageHR)/\(ecg.liveHR) bpm · \(verdict)\(reasons) (uncalibrated)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
@@ -614,11 +622,13 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let optical = deep.optical {
-                Text("V20 raw optical payload: \(optical.bytes) bytes · \(Date(timeIntervalSince1970: Double(optical.unix)).formatted())")
+                let rateLabel = optical.sampleRateHz.map { " · \($0) Hz" } ?? ""
+                Text("V20 raw optical payload: \(optical.bytes) bytes\(rateLabel) · \(optical.activeBlockCount) active blocks · \(optical.distinctEmitterConfigs) emitter configs · \(Date(timeIntervalSince1970: Double(optical.unix)).formatted())")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 let quality = deep.opticalQuality
-                Text("V20 sample quality · invalid: \(quality.invalidSamples) · at ADC rails: \(quality.saturatedSamples) · flatline slots: \(quality.flatlineSlots)")
+                let validFraction = quality.validSampleFraction.map { String(format: "%.1f%% valid", $0 * 100) } ?? "—"
+                Text("V20 sample quality (\(validFraction)) · invalid: \(quality.invalidSamples) · at ADC rails: \(quality.saturatedSamples) · flatline slots: \(quality.flatlineSlots)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
@@ -655,13 +665,22 @@ struct HealthView: View {
                         .foregroundStyle(Color.appMuted)
                 }
                 if let count = tagged.accelSamplesPerAxis {
-                    Text("R22 acceleration: \(count) samples per axis")
+                    let rmsLabel = tagged.accelCenteredRMSG.map { String(format: " · centered RMS %.3f g", $0) } ?? ""
+                    Text("R22 acceleration: \(count) samples per axis\(rmsLabel)")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let delta = tagged.motionDeltaRaw {
+                    let chHex = tagged.channelStateRaw.map { String(format: "0x%04X", $0) } ?? "—"
+                    let flagsHex = tagged.primaryFlagsRaw.map { String(format: "0x%02X", $0) } ?? "—"
+                    Text("R22 metadata: motion Δ \(String(format: "%.4f", delta)) · channel state \(chHex) · flags \(flagsHex)")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
                 if let channel = tagged.queuedChannel, let count = tagged.queuedSampleCount {
                     let suffix = tagged.firstAmbiguousIndex.map { " · ambiguous from sample \($0)" } ?? ""
-                    Text("V22 v9: channel \(channel) · \(count) reconstructed bit patterns" + (channel == 0 ? "" : " · retained channel") + suffix)
+                    let metaLabel = tagged.queuedPackedMetadata.map { String(format: " · meta 0x%04X", $0) } ?? ""
+                    Text("V22 v9: channel \(channel) · \(count) reconstructed bit patterns" + (channel == 0 ? "" : " · retained channel") + metaLabel + suffix)
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -695,6 +714,30 @@ struct HealthView: View {
                 let value = oxygen.candidateMean.map { String(format: "%.1f", $0) } ?? "—"
                 Text("Oxygen burst median: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) qualifying/observed bursts · \(oxygen.acceptedSeconds) accepted seconds · latest sync, uncalibrated; separate from nightly mean above")
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let oxyAssessment = store.band.oxygenPipelineAssessment {
+                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitters \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let respSummary = store.band.respiratoryEvidenceSummary {
+                let rrLabel = respSummary.v18ProductionRPM.map { String(format: "%.1f", $0) } ?? "—"
+                let v26Label = respSummary.v26OpticalRPM.map { String(format: "%.1f", $0) } ?? "—"
+                let v20Label = respSummary.v20OpticalRPM.map { String(format: "%.1f", $0) } ?? "—"
+                Text("Respiration pipeline: \(respSummary.agreement.rawValue) (\(respSummary.confidence.rawValue)) · V18 \(rrLabel) / V26 \(v26Label) / V20 \(v20Label) rpm · non-25Hz rejected: \(respSummary.rejectedNon25HzFrames)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let sleepShadow = store.band.multimodalSleepReport {
+                Text("Sleep shadow features: \(sleepShadow.totalEpochs) epochs · IMU \(sleepShadow.epochsWithV21IMU) · V22 \(sleepShadow.epochsWithV22Motion) · opt \(sleepShadow.epochsWithOpticalQuality) · quietWake \(sleepShadow.quietWakeCandidateCount)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let actMotion = store.band.activityMotionReport, !actMotion.assessedActivities.isEmpty {
+                let summaryText = actMotion.assessedActivities.map { "\($0.kind): \($0.profile.rawValue)" }.joined(separator: ", ")
+                Text("Activity motion intelligence: \(summaryText)")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             if let r10 = store.band.gen5R10Candidate {
@@ -735,7 +778,8 @@ struct HealthView: View {
             }
             if let pip = deep.pip {
                 let rms = pip.deltaRMSADC.map { String(format: "%.1f", $0) } ?? "—"
-                Text("V26 PIP: \(pip.deltaCount) optical deltas · delta RMS \(rms) ADC units · \(Date(timeIntervalSince1970: Double(pip.unix)).formatted())")
+                let non25 = deep.v26Non25HzFrames > 0 ? " · \(deep.v26Non25HzFrames) non-25Hz frames" : ""
+                Text("V26 PIP (\(pip.sampleRateHz) Hz · seq \(pip.pipStateCounter)): \(pip.deltaCount) optical deltas · delta RMS \(rms) ADC units · \(Date(timeIntervalSince1970: Double(pip.unix)).formatted())\(non25)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 let suffix = pip.firstAmbiguousIndex.map { " · ambiguous from sample \($0)" } ?? ""

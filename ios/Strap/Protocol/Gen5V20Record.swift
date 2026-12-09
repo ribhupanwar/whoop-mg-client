@@ -247,3 +247,244 @@ struct V20MultiChannelPulseEvidence: Equatable {
         return nil
     }
 }
+
+/// Explicit reset-reason diagnostics for optical respiratory modulation burst formation.
+struct OpticalBurstResetCounters: Codable, Equatable {
+    var nonMonotonicTimestampDrops = 0
+    var timestampGapResets = 0
+    var recordIndexDiscontinuityResets = 0
+    var subsecondMismatchResets = 0
+    var sampleRateResets = 0
+    var channelOrConfigChangeResets = 0
+    var qualityGateResets = 0
+
+    var totalResets: Int {
+        timestampGapResets
+            + recordIndexDiscontinuityResets
+            + subsecondMismatchResets
+            + sampleRateResets
+            + channelOrConfigChangeResets
+            + qualityGateResets
+    }
+}
+
+/// Bounded multi-block 25 Hz optical respiratory modulation (RIIV baseline & RIAV amplitude)
+/// across clean consecutive V20 frames. Uses strictly validated `sampleRateHz == 25` slots with
+/// zero ADC-rail saturation, zero flatlines, and stable emitter configuration over 40s bursts.
+/// Remains an evidence candidate; never replaces protected `Respiration.estimate` formulas.
+struct V20OpticalRespiratoryEvidence: Equatable {
+    static let seconds = 40
+    static let rate = 25
+
+    struct Candidate: Codable, Equatable {
+        let endUnix: UInt32
+        let breathsPerMinute: Double
+        let agreeingSlots: Int
+        let agreeingBlocks: Int
+        let intensityConcentration: Double
+        let amplitudeConcentration: Double
+    }
+
+    private struct Configuration: Equatable {
+        let sourceA: UInt8
+        let driveA: UInt16
+        let sourceB: UInt8
+        let driveB: UInt16
+        let selector: UInt8
+        let range: UInt32
+        let offset: Int16
+    }
+
+    private struct SlotSeries: Equatable {
+        let configuration: Configuration
+        var intensityPerSecond: [Double] = []
+        var amplitudePerSecond: [Double] = []
+    }
+
+    private var slots: [SlotSeries?] = Array(repeating: nil, count: 10)
+    private var lastHeader: BandRecordHeader?
+    private var secondsInWindow = 0
+    private(set) var attemptedWindows = 0
+    private(set) var acceptedWindows = 0
+    private(set) var rejectedNon25HzFrames = 0
+    private(set) var resetCounters = OpticalBurstResetCounters()
+    private(set) var lastAccepted: Candidate?
+    private(set) var acceptedBursts: [Candidate] = []
+
+    private mutating func resetWindow() {
+        slots = Array(repeating: nil, count: 10)
+        secondsInWindow = 0
+    }
+
+    mutating func ingest(_ record: Gen5V20Record) {
+        let header = record.header
+        if let previous = lastHeader {
+            guard header.unix > previous.unix else {
+                resetCounters.nonMonotonicTimestampDrops += 1
+                return
+            }
+            var hadDiscontinuity = false
+            if UInt64(header.unix) != UInt64(previous.unix) + 1 {
+                if secondsInWindow > 0 { resetCounters.timestampGapResets += 1 }
+                hadDiscontinuity = true
+            }
+            if header.recordIndex != (previous.recordIndex &+ 1) {
+                if secondsInWindow > 0 { resetCounters.recordIndexDiscontinuityResets += 1 }
+                hadDiscontinuity = true
+            }
+            if header.subsecQ15 != previous.subsecQ15 {
+                if secondsInWindow > 0 { resetCounters.subsecondMismatchResets += 1 }
+                hadDiscontinuity = true
+            }
+            if hadDiscontinuity {
+                resetWindow()
+            }
+        }
+        lastHeader = header
+        guard record.sampleRateHz == 25 else {
+            rejectedNon25HzFrames += 1
+            if secondsInWindow > 0 { resetCounters.sampleRateResets += 1 }
+            resetWindow()
+            return
+        }
+        guard record.blocks.count == 5 else {
+            if secondsInWindow > 0 { resetCounters.qualityGateResets += 1 }
+            resetWindow()
+            return
+        }
+
+        var hadConfigChange = false
+        var hadSlotQualityFailure = false
+        secondsInWindow += 1
+        for (blockIdx, block) in record.blocks.enumerated() {
+            for (detIdx, detector) in [block.detectorA, block.detectorB].enumerated() {
+                let slotIndex = blockIdx * 2 + detIdx
+                let configuration = Configuration(
+                    sourceA: block.sourceA,
+                    driveA: block.driveA,
+                    sourceB: block.sourceB,
+                    driveB: block.driveB,
+                    selector: detector.selector,
+                    range: detector.range,
+                    offset: detector.offset
+                )
+                let clean = detector.samples.compactMap { $0 }.map(Double.init)
+                guard clean.count == Self.rate,
+                      detector.samples.count == Self.rate,
+                      detector.saturatedSampleCount == 0,
+                      !detector.isFlatline else {
+                    if slots[slotIndex] != nil { hadSlotQualityFailure = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
+                let dcMean = clean.reduce(0, +) / Double(clean.count)
+                let minVal = clean.min() ?? dcMean
+                let maxVal = clean.max() ?? dcMean
+                let acRange = maxVal - minVal
+                guard acRange.isFinite, acRange > 0 else {
+                    if slots[slotIndex] != nil { hadSlotQualityFailure = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
+                if secondsInWindow == 1 {
+                    slots[slotIndex] = SlotSeries(
+                        configuration: configuration,
+                        intensityPerSecond: [dcMean],
+                        amplitudePerSecond: [acRange]
+                    )
+                } else if var existing = slots[slotIndex] {
+                    if existing.configuration == configuration {
+                        existing.intensityPerSecond.append(dcMean)
+                        existing.amplitudePerSecond.append(acRange)
+                        slots[slotIndex] = existing
+                    } else {
+                        hadConfigChange = true
+                        slots[slotIndex] = nil
+                    }
+                } else {
+                    slots[slotIndex] = nil
+                }
+            }
+        }
+        if hadConfigChange { resetCounters.channelOrConfigChangeResets += 1 }
+        if hadSlotQualityFailure { resetCounters.qualityGateResets += 1 }
+
+        guard secondsInWindow == Self.seconds else { return }
+        defer { resetWindow() }
+        attemptedWindows += 1
+
+        var slotCandidates: [(block: Int, bpm: Double, ic: Double, ac: Double)] = []
+        for (slotIndex, slot) in slots.enumerated() {
+            guard let slot,
+                  slot.intensityPerSecond.count == Self.seconds,
+                  slot.amplitudePerSecond.count == Self.seconds,
+                  let a = Self.spectralPeak(slot.intensityPerSecond),
+                  let b = Self.spectralPeak(slot.amplitudePerSecond),
+                  a.bin == b.bin else { continue }
+            let bpm = Double(a.bin) * 60.0 / Double(Self.seconds)
+            slotCandidates.append((slotIndex / 2, bpm, a.concentration, b.concentration))
+        }
+
+        guard !slotCandidates.isEmpty else { return }
+        let distinctBlocks = Set(slotCandidates.map(\.block))
+        let rates = slotCandidates.map(\.bpm)
+        guard let low = rates.min(), let high = rates.max(), high - low <= 1.5 else { return }
+
+        let medianRPM = Stats.median(rates)
+        let icMedian = Stats.median(slotCandidates.map(\.ic))
+        let acMedian = Stats.median(slotCandidates.map(\.ac))
+        let candidate = Candidate(
+            endUnix: header.unix,
+            breathsPerMinute: medianRPM,
+            agreeingSlots: slotCandidates.count,
+            agreeingBlocks: distinctBlocks.count,
+            intensityConcentration: icMedian,
+            amplitudeConcentration: acMedian
+        )
+        acceptedWindows += 1
+        lastAccepted = candidate
+        if acceptedBursts.last.map({ candidate.endUnix > $0.endUnix }) ?? true {
+            acceptedBursts.append(candidate)
+            if acceptedBursts.count > 128 { acceptedBursts.removeFirst() }
+        }
+    }
+
+    private static func spectralPeak(_ values: [Double]) -> (bin: Int, concentration: Double)? {
+        guard values.count == seconds else { return nil }
+        let mean = values.reduce(0, +) / Double(seconds)
+        let midpoint = Double(seconds - 1) / 2.0
+        var cov = 0.0
+        var energy = 0.0
+        for j in values.indices {
+            let t = Double(j) - midpoint
+            cov += t * (values[j] - mean)
+            energy += t * t
+        }
+        guard energy > 0 else { return nil }
+        let slope = cov / energy
+        var signal: [Double] = []
+        signal.reserveCapacity(seconds)
+        for j in values.indices {
+            let detrended = values[j] - mean - slope * (Double(j) - midpoint)
+            let taper = 0.5 - 0.5 * cos(2 * Double.pi * Double(j) / Double(seconds - 1))
+            signal.append(detrended * taper)
+        }
+        var power = [Double](repeating: 0, count: 21)
+        for k in 1...20 {
+            var re = 0.0, im = 0.0
+            for j in signal.indices {
+                let phase = 2 * Double.pi * Double(k * j) / Double(seconds)
+                re += signal[j] * cos(phase)
+                im += signal[j] * sin(phase)
+            }
+            power[k] = re * re + im * im
+        }
+        let total = power.dropFirst().reduce(0, +)
+        guard total.isFinite, total > 1e-9,
+              let bin = (6...16).max(by: { power[$0] < power[$1] }),
+              power[bin] > power[bin - 1], power[bin] >= power[bin + 1] else { return nil }
+        let concentration = (power[bin - 1] + power[bin] + power[bin + 1]) / total
+        guard concentration >= 0.65 else { return nil }
+        return (bin, concentration)
+    }
+}
