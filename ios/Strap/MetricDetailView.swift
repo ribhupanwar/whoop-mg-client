@@ -447,7 +447,7 @@ struct WeeklyMetricChart: View {
                                 if let zones = day.zones, zones.count >= zonePalette.count,
                                    metric == .zonesLow || metric == .zonesHigh {
                                     ForEach(zoneIndices, id: \.self) { zone in
-                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { $0 + max(0, zones[$1]) / 60 }
+                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { acc, idx in let v = zones[idx]; return acc + (v.isFinite ? max(0, v) : 0) / 60 }
                                         let partRatio = max(0, zones[zone] / 60 / range)
                                         let part = height * CGFloat(partRatio.isFinite ? partRatio : 0)
                                         Rectangle().fill(zonePalette[zone]).frame(width: min(15, slot * 0.38), height: part)

@@ -801,7 +801,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
             ghost.projectedFinishTime = projectedFinishTime
 
             let targetFinishTime = currentSession?.startedAt.addingTimeInterval(TimeInterval(ghost.targetDurationSeconds)) ?? Date()
-            ghost.timeDeltaSeconds = Int(projectedFinishTime.timeIntervalSince(targetFinishTime))
+            let delta = projectedFinishTime.timeIntervalSince(targetFinishTime); ghost.timeDeltaSeconds = delta.isFinite ? Int(min(Double(Int.max), max(Double(Int.min), delta))) : 0
             ghost.isAhead = ghost.timeDeltaSeconds < 0
         }
         
