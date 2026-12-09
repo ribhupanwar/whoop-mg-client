@@ -1316,8 +1316,20 @@ extension SleepUpgradeReconciliationTests {
         XCTAssertFalse(stillUnsettled.clearUpgradePending)
 
         // 5. Stale mismatched or pre-upgrade current-night session must NEVER pass validation.
-        var mismatchedImmediate = immediateDay
-        mismatchedImmediate.sleepStartUnix = todayStart - 1800
+        let mismatchedImmediate = DayMetrics(
+            dateKey: immediateDay.dateKey,
+            state: immediateDay.state,
+            restingHR: immediateDay.restingHR,
+            lnRMSSD: immediateDay.lnRMSSD,
+            hrvWindowSeconds: immediateDay.hrvWindowSeconds,
+            sleepHours: immediateDay.sleepHours,
+            sleepStartUnix: todayStart - 1800,
+            sleepEndUnix: immediateDay.sleepEndUnix,
+            strain: immediateDay.strain,
+            steps: immediateDay.steps,
+            sleepDurationReliable: immediateDay.sleepDurationReliable,
+            sleepPerformancePct: immediateDay.sleepPerformancePct
+        )
         XCTAssertFalse(
             SleepUpgradeReconciliation.hasValidatedCurrentNightPublication(
                 summary: summary,

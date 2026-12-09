@@ -170,7 +170,8 @@ private final class HistoryAnalysisCancellation {
     }
 }
 
-private struct SavedBandMetrics: Codable {
+// Internal visibility allows @testable regression coverage of the real snapshot schema.
+struct SavedBandMetrics: Codable {
     let days: [DayMetrics]
     let summary: CaptureSummary?
     let sleepAnalysis: SleepAnalysis?
