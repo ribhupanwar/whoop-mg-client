@@ -275,6 +275,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var nativeIMUClassifierReport: NativeIMUClassifierEvidence.Report?
     @Published private(set) var opticalRRFusion: OpticalRRFusionEvidence?
     @Published private(set) var completedOpticalBursts: [V26RespiratoryEvidence.Candidate] = []
+    @Published private(set) var completedV20OpticalBursts: [V20OpticalRespiratoryEvidence.Candidate] = []
     @Published private(set) var featureProviderSnapshot: PhysiologicalFeatureProvider.Snapshot?
     @Published private(set) var multimodalSleepReport: SleepStager.MultimodalFeatureReport?
     @Published private(set) var respiratoryEvidenceSummary: RespiratoryEvidenceSummary?
@@ -289,6 +290,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastRecoveryAudit: HistoricalArchiveWriter.RecoveryAuditReport?
     @Published private(set) var assessmentIdentity = AssessmentIdentity(deviceID: nil, archiveRevision: 0)
     private var archiveRevisionCounter = 0
+    private var oxygenWindowEvidenceSessionID: String?
+    private var oxygenWindowEvidenceArchiveRevision: Int?
 
     private func syncAssessmentIdentity() {
         let next = AssessmentIdentity(deviceID: activeRevisionDeviceID, archiveRevision: archiveRevisionCounter)
@@ -319,6 +322,7 @@ final class BandLink: NSObject, ObservableObject {
     private var revisionPersistenceFailed = false
     private var revisionHydrationGeneration = 0
     private var revisionHydrationInFlight = false
+    private var revisionHydrationPending = false
     private var revisionHydratedDeviceID: String?
     private static let maxPendingRevisionEntries = 4096
     private let customCaptureDirectory: URL?
@@ -395,9 +399,14 @@ final class BandLink: NSObject, ObservableObject {
             revisionHydrationGeneration += 1
         }
         revisionHydrationInFlight = false
+        revisionHydrationPending = false
         revisionHydratedDeviceID = nil
         durableRevisionFrameCounts = [:]
         completedOpticalBursts = []
+        completedV20OpticalBursts = []
+        oxygenWindowEvidence = nil
+        oxygenWindowEvidenceSessionID = nil
+        oxygenWindowEvidenceArchiveRevision = nil
         completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
         nativeDeepTelemetry = NativeDeepTelemetry()
@@ -6229,24 +6238,43 @@ final class BandLink: NSObject, ObservableObject {
         var byEnd: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
         for item in completedOpticalBursts { byEnd[item.endUnix] = item }
         for item in incoming { byEnd[item.endUnix] = item }
-        completedOpticalBursts = Array(byEnd.values.sorted { $0.endUnix < $1.endUnix }.suffix(128))
+        completedOpticalBursts = Array(byEnd.values.sorted { $0.endUnix < $1.endUnix }.suffix(2048))
+    }
+
+    private func mergeCompletedV20OpticalBursts(_ incoming: [V20OpticalRespiratoryEvidence.Candidate]) {
+        guard !incoming.isEmpty else { return }
+        var byEnd: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
+        for item in completedV20OpticalBursts { byEnd[item.endUnix] = item }
+        for item in incoming { byEnd[item.endUnix] = item }
+        completedV20OpticalBursts = Array(byEnd.values.sorted { $0.endUnix < $1.endUnix }.suffix(2048))
     }
 
     func hydrateRevisionEvidenceIfNeeded() {
         guard let deviceID = activeRevisionDeviceID else { return }
-        guard !revisionHydrationInFlight else { return }
+        guard !revisionHydrationInFlight else {
+            revisionHydrationPending = true
+            return
+        }
         guard revisionHydratedDeviceID != deviceID else { return }
         hydrateRevisionEvidenceSnapshot(force: false)
     }
 
     private func hydrateRevisionEvidenceSnapshot(force: Bool) {
         guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
-        if !force, revisionHydrationInFlight { return }
+        if !force, revisionHydrationInFlight {
+            revisionHydrationPending = true
+            return
+        }
+        revisionHydrationPending = false
         revisionHydrationGeneration += 1
         let capturedGeneration = revisionHydrationGeneration
         let capturedDeviceID = deviceID
         revisionHydrationInFlight = true
-        archiveWriter.revisionEvidenceSnapshot(source: capturedDeviceID, limitPerRevision: 300) { [weak self] result in
+        archiveWriter.revisionEvidenceWithOpticalBursts(
+            source: capturedDeviceID,
+            limitPerRevision: 300,
+            burstLimit: 2048
+        ) { [weak self] result in
             guard let self else { return }
             guard self.revisionHydrationGeneration == capturedGeneration,
                   self.activeRevisionDeviceID == capturedDeviceID else {
@@ -6260,42 +6288,56 @@ final class BandLink: NSObject, ObservableObject {
                 if self.durableRevisionFrameCounts != mappedCounts {
                     self.durableRevisionFrameCounts = mappedCounts
                 }
-                guard !snapshot.recentFrames.isEmpty else { return }
-                self.retainedDeepFrames = snapshot.recentFrames
-                self.retainedDeepFramesDeviceID = capturedDeviceID
-                var rehydratedDeep = NativeDeepTelemetry()
-                var rehydratedIMU = NativeIMUClassifierEvidence()
-                var latestEcg: MGEcgPacket?
-                for frame in snapshot.recentFrames {
-                    if let imu = Gen5IMUBuffer.decode(frame) {
-                        rehydratedIMU.ingest(imu)
+                self.mergeCompletedOpticalBursts(snapshot.opticalV26Bursts)
+                self.mergeCompletedV20OpticalBursts(snapshot.opticalV20Bursts)
+                if !snapshot.recentFrames.isEmpty {
+                    self.retainedDeepFrames = snapshot.recentFrames
+                    self.retainedDeepFramesDeviceID = capturedDeviceID
+                    var rehydratedDeep = NativeDeepTelemetry()
+                    var rehydratedIMU = NativeIMUClassifierEvidence()
+                    var latestEcg: MGEcgPacket?
+                    for frame in snapshot.recentFrames {
+                        if let imu = Gen5IMUBuffer.decode(frame) {
+                            rehydratedIMU.ingest(imu)
+                        }
+                        if let ecg = MGEcgPacket.decodeVerifiedInner(frame), !ecg.samples.isEmpty {
+                            latestEcg = ecg
+                        }
+                        _ = rehydratedDeep.ingest(frame)
                     }
-                    if let ecg = MGEcgPacket.decodeVerifiedInner(frame), !ecg.samples.isEmpty {
-                        latestEcg = ecg
+                    if force || !self.nativeDeepTelemetry.hasAnyRecords {
+                        if rehydratedDeep.hasAnyRecords {
+                            self.nativeDeepTelemetry = rehydratedDeep
+                        }
                     }
-                    _ = rehydratedDeep.ingest(frame)
-                }
-                if force || !self.nativeDeepTelemetry.hasAnyRecords {
-                    if rehydratedDeep.hasAnyRecords {
-                        self.nativeDeepTelemetry = rehydratedDeep
+                    self.completedIMUClassifierEvidence.merge(rehydratedIMU)
+                    self.mergeCompletedOpticalBursts(rehydratedDeep.respiratoryEvidence.acceptedBursts)
+                    self.mergeCompletedV20OpticalBursts(rehydratedDeep.v20RespiratoryEvidence.acceptedBursts)
+                    if let latestEcg, self.passiveECG == nil {
+                        self.passiveECG = latestEcg
                     }
-                }
-                self.completedIMUClassifierEvidence.merge(rehydratedIMU)
-                self.mergeCompletedOpticalBursts(rehydratedDeep.respiratoryEvidence.acceptedBursts)
-                if let latestEcg, self.passiveECG == nil {
-                    self.passiveECG = latestEcg
                 }
                 self.syncRecoveryAuditState()
-                self.refreshRetainedDeepEvidenceReports(
-                    expectedDeviceID: capturedDeviceID,
-                    expectedGeneration: capturedGeneration,
-                    deepFrames: snapshot.recentFrames
-                )
-                BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts)")
+                if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty {
+                    self.refreshRetainedDeepEvidenceReports(
+                        expectedDeviceID: capturedDeviceID,
+                        expectedGeneration: capturedGeneration,
+                        deepFrames: snapshot.recentFrames
+                    )
+                }
+                BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts) bursts=\(snapshot.opticalV26Bursts.count)/\(snapshot.opticalV20Bursts.count)")
+                if self.revisionHydrationPending {
+                    self.revisionHydrationPending = false
+                    self.hydrateRevisionEvidenceIfNeeded()
+                }
             case .failure(let error):
                 self.revisionHydratedDeviceID = nil
                 self.syncRecoveryAuditState()
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
+                if self.revisionHydrationPending {
+                    self.revisionHydrationPending = false
+                    self.hydrateRevisionEvidenceIfNeeded()
+                }
             }
         }
     }
@@ -6326,8 +6368,13 @@ final class BandLink: NSObject, ObservableObject {
         let generationAtStart = expectedGeneration ?? revisionHydrationGeneration
         let archiveRevAtStart = archiveRevisionCounter
         let canonicalSleepGenAtStart = canonicalSleepGeneration
+        let opticalBursts = completedOpticalBursts
+        let v20OpticalBursts = completedV20OpticalBursts
         let sessions = summary?.sleepSessions ?? []
         let expectedSessionID = summary?.latestSleepSession?.lifecycleID
+        let needOxygen = (oxygenWindowEvidence == nil
+            || oxygenWindowEvidenceSessionID != expectedSessionID
+            || oxygenWindowEvidenceArchiveRevision != archiveRevAtStart)
         let sleepPeriods = sessions.map {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1, quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
         }
@@ -6335,8 +6382,7 @@ final class BandLink: NSObject, ObservableObject {
         let daysSnapshot = days
         let calendar = Calendar.current
         let imuEvidence = completedIMUClassifierEvidence
-        let opticalBursts = completedOpticalBursts
-        let needOxygen = (oxygenWindowEvidence == nil)
+        let clockIsReliable = !isClockInvalidForContract && !fallbackDatingActive && !ingestQuarantined
         let rhythmCandidate = nativeDeepTelemetry.rhythm.candidate ?? liveIMURhythm.candidate
         let framesCopy = deepFrames
 
@@ -6346,7 +6392,10 @@ final class BandLink: NSObject, ObservableObject {
                 archiveRevision: archiveRevAtStart,
                 hydrationGeneration: generationAtStart,
                 samples: samples,
-                deepFrames: framesCopy
+                deepFrames: framesCopy,
+                clockReliable: clockIsReliable,
+                persistedV20Bursts: v20OpticalBursts,
+                persistedV26Bursts: opticalBursts
             )
             let imuReport = imuEvidence.compare(samples: samples, sleep: sleepPeriods, activities: activities)
             let fusion = sessions.last.flatMap {
@@ -6408,8 +6457,10 @@ final class BandLink: NSObject, ObservableObject {
                 if let imuReport { self.nativeIMUClassifierReport = imuReport }
                 if let fusion { self.opticalRRFusion = fusion }
                 if let comparison { self.opticalRRComparison = comparison }
-                if let oxygen, self.oxygenWindowEvidence == nil {
+                if let oxygen {
                     self.oxygenWindowEvidence = oxygen
+                    self.oxygenWindowEvidenceSessionID = expectedSessionID
+                    self.oxygenWindowEvidenceArchiveRevision = archiveRevAtStart
                 }
                 self.multimodalSleepReport = sleepShadow
                 self.respiratoryEvidenceSummary = respSummary

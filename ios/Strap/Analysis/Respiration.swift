@@ -740,6 +740,25 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
             minArchiveRevision: minArchiveRevision
         )
         guard !sessionQuery.staleOrMismatched else { return nil }
+        guard provider.clockReliable else {
+            return RespiratoryEvidenceSummary(
+                deviceID: deviceID,
+                archiveRevision: provider.archiveRevision,
+                sleepSessionID: session.lifecycleID,
+                v18ProductionRPM: nil,
+                v18ValidWindows: 0,
+                v26OpticalRPM: nil,
+                v26ValidBursts: 0,
+                v20OpticalRPM: nil,
+                v20ValidBursts: 0,
+                rejectedNon25HzFrames: 0,
+                motionArtifactRejectedWindows: 0,
+                coverageFraction: 0,
+                agreement: .unavailable,
+                confidence: .unavailable,
+                safeFallbackReason: "Band clock unreliable during capture; respiratory evidence excluded"
+            )
+        }
 
         let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
         let rrResult = Respiration.estimate(segment)
@@ -764,8 +783,8 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
                     opticalClean += 1
                 } else {
                     guard let v20 = provider.v20ByUnix[unix], v20.sampleRateHz == 25,
-                          v20.saturatedSamples == 0, v20.flatlineSlots == 0 else { return false }
-                    if v20.hasClean25HzChannel { opticalClean += 1 }
+                          !v20.hasConflictingFrames, v20.saturatedSamples == 0, v20.flatlineSlots == 0 else { return false }
+                    if v20.isConflictFreeClean25Hz { opticalClean += 1 }
                 }
 
                 guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }

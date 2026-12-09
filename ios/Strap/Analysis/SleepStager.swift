@@ -964,6 +964,7 @@ enum SleepStager {
         let epochsWithV22Motion: Int
         let epochsWithOpticalQuality: Int
         let epochsWithOpticalRespiration: Int
+        let distinctOpticalRespiratoryBursts: Int
         let quiescentEpochCount: Int
         let quietWakeCandidateCount: Int
         let epochs: [MultimodalEpochInput]
@@ -976,6 +977,7 @@ enum SleepStager {
         minArchiveRevision: Int = 0
     ) -> MultimodalFeatureReport? {
         guard provider.isAuthorized(expectedDeviceID: deviceID, minArchiveRevision: minArchiveRevision),
+              provider.clockReliable,
               session.endUnix > session.startUnix else {
             return nil
         }
@@ -1007,6 +1009,7 @@ enum SleepStager {
         var v22Count = 0
         var optQualCount = 0
         var optRespCount = 0
+        var seenBurstIDs = Set<String>()
         var quiescentCount = 0
         var quietWakeCount = 0
 
@@ -1018,6 +1021,8 @@ enum SleepStager {
             if v22G != nil { v22Count += 1 }
             if q.opticalSignalQuality.value != nil { optQualCount += 1 }
             if q.opticalRespiratoryRPM.value != nil { optRespCount += 1 }
+            for u in q.overlappingV20BurstEndUnix { seenBurstIDs.insert("v20:\(u)") }
+            for u in q.overlappingV26BurstEndUnix { seenBurstIDs.insert("v26:\(u)") }
 
             // Compute posture/orientation delta from epoch median V21 gravity-Z if present.
             let midUnix = q.startUnix..<q.endUnixExclusive
@@ -1096,6 +1101,7 @@ enum SleepStager {
             epochsWithV22Motion: v22Count,
             epochsWithOpticalQuality: optQualCount,
             epochsWithOpticalRespiration: optRespCount,
+            distinctOpticalRespiratoryBursts: seenBurstIDs.count,
             quiescentEpochCount: quiescentCount,
             quietWakeCandidateCount: quietWakeCount,
             epochs: epochs

@@ -89,8 +89,8 @@ struct HealthReading {
 struct OxygenPipelineAssessment: Equatable, Codable {
     enum CalibrationProvenance: String, Codable, Equatable {
         case hardwareDerivedCandidate
-        case multiChannelOpticalPendingCalibration
-        case singleChannelInsufficient
+        case multipleEmitterConfigsUnverifiedWavelengths
+        case singleEmitterConfigInsufficient
         case blockedNoQualifiedOpticalSignal
     }
 
@@ -136,7 +136,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         var quietConfirmed = 0
 
         if let provider, let deviceID,
-           provider.isAuthorized(expectedDeviceID: deviceID) {
+           provider.isAuthorized(expectedDeviceID: deviceID),
+           provider.clockReliable {
             let start = session?.startUnix ?? (provider.v20ByUnix.keys.min() ?? 0)
             let end = session?.endUnix ?? ((provider.v20ByUnix.keys.max() ?? 0) + 1)
             if end > start {
@@ -144,7 +145,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
                     if let v20 = provider.v20ByUnix[unix] {
                         v20Active += 1
                         maxEmitterConfigs = max(maxEmitterConfigs, v20.distinctEmitterConfigs)
-                        if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 {
+                        if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 || v20.hasConflictingFrames {
                             v20ArtifactSeconds += 1
                         }
                         // Never treat missing wear or missing motion as proof of a motion-free optical window.
@@ -156,7 +157,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
                         let quietV18 = v18.dynamicAccelG.map { $0 <= 0.02 } ?? true
                         let quietIMU = provider.imuByUnix[unix].map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
                         let quietV22 = provider.v22ByUnix[unix]?.accelCenteredRMSG.map { $0 <= 0.025 } ?? true
-                        if quietV18 && quietIMU && quietV22 && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 {
+                        if quietV18 && quietIMU && quietV22 && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 && !v20.hasConflictingFrames {
                             quietConfirmed += 1
                         }
                     }
@@ -164,34 +165,43 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             }
         }
 
-        let candidatePct = day?.oxygenCandidatePct ?? highSignal.candidateMean
+        // SPO-3: Value and confidence MUST originate from consistent evidence.
+        // Only expose a candidate percentage backed by qualified session high-signal seconds.
+        let consistentCandidatePct: Double? = (highSignal.acceptedSeconds >= 5 && highSignal.candidateMean != nil)
+            ? highSignal.candidateMean
+            : ((highSignal.acceptedSeconds >= 5) ? day?.oxygenCandidatePct : nil)
+
         let provenance: CalibrationProvenance
         let confidence: FeatureConfidence
         let blocker: String
 
-        if maxEmitterConfigs >= 2 && quietConfirmed > 0 {
-            provenance = .multiChannelOpticalPendingCalibration
+        if let provider, !provider.clockReliable {
+            provenance = .blockedNoQualifiedOpticalSignal
+            confidence = .unavailable
+            blocker = "Band clock unreliable during capture; oxygen candidate assessment blocked"
+        } else if maxEmitterConfigs >= 2 && quietConfirmed > 0 {
+            provenance = .multipleEmitterConfigsUnverifiedWavelengths
             confidence = .low
-            blocker = "Blocked by missing red/IR LED wavelength verification and WHOOP Gen5 ratio-of-ratios calibration table"
-        } else if candidatePct != nil && highSignal.acceptedSeconds >= 5 {
+            blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
+        } else if consistentCandidatePct != nil && highSignal.acceptedSeconds >= 5 {
             provenance = .hardwareDerivedCandidate
             confidence = .low
             blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
         } else if v20Active > 0 && maxEmitterConfigs < 2 {
-            provenance = .singleChannelInsufficient
+            provenance = .singleEmitterConfigInsufficient
             confidence = .unavailable
-            blocker = "Single optical emitter config observed; calibrated SpO2 requires verified dual-wavelength red/IR channels"
+            blocker = "Single V20 emitter config observed; calibrated SpO2 requires verified dual-wavelength red/IR channels"
         } else {
             provenance = .blockedNoQualifiedOpticalSignal
             confidence = .unavailable
-            blocker = "No qualified resting multi-wavelength optical SpO2 window or calibration model available"
+            blocker = "No qualified resting multi-emitter optical window or calibration model available"
         }
 
         return OxygenPipelineAssessment(
             deviceID: deviceID ?? provider?.deviceID ?? "",
             archiveRevision: provider?.archiveRevision ?? 0,
             sleepSessionID: session?.lifecycleID,
-            v18CandidatePct: candidatePct,
+            v18CandidatePct: consistentCandidatePct,
             v18QualifiedSeconds: highSignal.acceptedSeconds,
             v20ActiveSeconds: v20Active,
             v20DistinctEmitterConfigs: maxEmitterConfigs,

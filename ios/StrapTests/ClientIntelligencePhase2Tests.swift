@@ -394,12 +394,16 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             writeU16(UInt16(200 + block * 50), into: &v20, offset: base + 2)
             v20[base + 4] = UInt8(block + 10)
             writeU16(UInt16(150 + block * 25), into: &v20, offset: base + 5)
-            // Detector A metadata + 25 samples
+            // Detector A and Detector B metadata + 25 non-flatline samples each
             for s in 0..<25 {
-                let rawSample: Int32 = (saturated && s == 0)
+                let rawA: Int32 = (saturated && s == 0)
                     ? 524_287
                     : Int32((dc + amp * sin(2.0 * Double.pi * Double(s) / 25.0)).rounded())
-                writeU32(UInt32(bitPattern: rawSample), into: &v20, offset: base + 21 + s * 4)
+                let rawB: Int32 = (saturated && s == 0)
+                    ? 524_287
+                    : Int32((dc + (amp * 0.85) * sin(2.0 * Double.pi * Double(s) / 25.0 + 0.3)).rounded())
+                writeU32(UInt32(bitPattern: rawA), into: &v20, offset: base + 21 + s * 4)
+                writeU32(UInt32(bitPattern: rawB), into: &v20, offset: base + 221 + s * 4)
             }
         }
         return v20
@@ -469,7 +473,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
 
         // 120 seconds of quiescent sleep + V20 25Hz optical burst + quiet V21 IMU
         for s in 0..<120 {
-            let hr = s < 60 ? 54 : 74 // second minute has sustained cardiac elevation while still
+            let hr = s < 60 ? 54 : 78 // second minute elevates +12 bpm over session median (66) while still
             samples.append(V18Sample(
                 header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(100 + s), unix: UInt32(baseUnix + s), subsecQ15: 0),
                 heartRate: hr,
@@ -555,7 +559,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
 
         let oxy = OxygenPipelineAssessment.assess(day: nil, session: sleepSession, samples: samples, provider: provider, deviceID: "BAND-MULTIMODAL")
         XCTAssertEqual(oxy.v20DistinctEmitterConfigs, 2)
-        XCTAssertEqual(oxy.calibrationProvenance, .multiChannelOpticalPendingCalibration)
+        XCTAssertEqual(oxy.calibrationProvenance, .multipleEmitterConfigsUnverifiedWavelengths)
         XCTAssertFalse(oxy.wavelengthMappingVerified)
 
         let respSummary = RespiratoryEvidenceSummary.evaluate(provider: provider, deviceID: "BAND-MULTIMODAL", samples: samples, session: sleepSession)
@@ -668,6 +672,10 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertFalse(quarantine.recordUndecodedFrame(reason: .corruptFrames))
         XCTAssertTrue(quarantine.recordUndecodedFrame(reason: .corruptFrames))
         XCTAssertTrue(quarantine.shouldRefuseBackfill)
+        // First notePassCompleted sees quarantinedFramesInPass == 3 (keeps quarantine active for dirty pass);
+        // the subsequent clean pass clears the quarantine stamp cleanly.
+        quarantine.notePassCompleted(validRecordCount: 10)
+        XCTAssertTrue(quarantine.shouldRefuseBackfill)
         quarantine.notePassCompleted(validRecordCount: 10)
         XCTAssertFalse(quarantine.shouldRefuseBackfill)
     }
@@ -675,7 +683,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
     // MARK: - 9. Health Monitor Stale Assessment Rejection Across Device, Archive Revision & Session
 
     func testStaleHealthMonitorAssessmentsRejectedUnlessDeviceRevisionAndSessionMatch() throws {
-        let baseUnix = 1_769_700_000
+        // 01:00 UTC on 2026-01-29 so SleepSession.classification is deterministically .overnight on all runners.
+        let baseUnix = 1_769_648_400
         let session1 = SleepSession(
             version: SleepSession.algorithmVersion,
             sourceStartUnix: baseUnix,
@@ -684,7 +693,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             staging: .unavailable,
             heartRate: [],
             movementBouts: 0,
-            isEdited: false
+            isEdited: false,
+            timezoneIdentifier: "UTC"
         )
         let session2 = SleepSession(
             version: SleepSession.algorithmVersion,
@@ -694,7 +704,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             staging: .unavailable,
             heartRate: [],
             movementBouts: 0,
-            isEdited: false
+            isEdited: false,
+            timezoneIdentifier: "UTC"
         )
 
         var samples: [V18Sample] = []
@@ -813,7 +824,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             day: nil, session: session, samples: noMotionSamples, provider: noMotionProvider, deviceID: "BAND-NOMOTION"
         )
         XCTAssertEqual(oxyNoMotion.quietContactConfirmedSeconds, 0, "Missing motion must never count as quiet contact seconds")
-        XCTAssertNotEqual(oxyNoMotion.calibrationProvenance, .multiChannelOpticalPendingCalibration)
+        XCTAssertNotEqual(oxyNoMotion.calibrationProvenance, .multipleEmitterConfigsUnverifiedWavelengths)
 
         // Scenario B: 40s burst whose start lies BEFORE session.startUnix must be rejected on boundary check.
         let shiftedSession = SleepSession(
@@ -905,5 +916,134 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             XCTFail("Expected safe quarantine recovery outcome")
         }
         XCTAssertTrue(audit.incomplete, "Quarantining a populated >16KB corrupt DB with 0 restored rows must flag incomplete recovery")
+    }
+
+    // MARK: - 13. Claude Audit Fixes: PFP-1..3, Temporal Overlap, RR-4 Full-Night Burst Persistence & Reset Counters
+
+    func testAuditFixesMeasuredOpticalQualityDistinctBurstsFullNightPersistenceConflictsClockAndResetCounters() throws {
+        // A. PFP-1 + Temporal overlap: one 40s burst spanning [base+10...base+49] overlaps two 30s epochs,
+        //    must yield distinctOpticalRespiratoryBursts == 1 and never use hardcoded 0.75/0.85 quality.
+        let baseUnix = 1_769_648_400 // 01:00 UTC overnight
+        var v26Frames: [[UInt8]] = []
+        var samples: [V18Sample] = []
+        for s in 0..<60 {
+            let hr = 56
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(s + 1), unix: UInt32(baseUnix + s), subsecQ15: 0),
+                heartRate: hr,
+                rrIntervalsMS: [1071],
+                dynamicAccelG: s >= 30 ? 0.005 : nil // entire epoch 0 [0..<30) lacks motion evidence
+            ))
+            if (10..<50).contains(s) {
+                var v26 = [UInt8](repeating: 0, count: 76)
+                v26[0] = 0x2F; v26[1] = 26; v26[2] = 0x80
+                writeU32(UInt32(200 + s), into: &v26, offset: 3)
+                writeU32(UInt32(baseUnix + s), into: &v26, offset: 7)
+                let mod = sin(2.0 * Double.pi * Double(s - 10) / 4.0)
+                let baseline = 5000.0 + 200.0 * mod
+                let amplitude = 1000.0 + 300.0 * mod
+                let codes = (0..<25).map { i -> Int32 in
+                    Int32((baseline + amplitude * sin(2.0 * Double.pi * Double(i) / 25.0)).rounded())
+                }
+                writeU32(UInt32(bitPattern: codes[0]), into: &v26, offset: 15)
+                for j in 1..<25 {
+                    writeU16(UInt16(bitPattern: Int16(codes[j] - codes[j - 1])), into: &v26, offset: 19 + 2 * (j - 1))
+                }
+                writeU32(Float(0.01).bitPattern, into: &v26, offset: 67)
+                v26[74] = 1
+                v26Frames.append(v26)
+            }
+        }
+        let sleepSession = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: baseUnix,
+            startUnix: baseUnix,
+            endUnix: baseUnix + 60,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            timezoneIdentifier: "UTC"
+        )
+        let snap = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-AUD",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            samples: samples,
+            deepFrames: v26Frames
+        )
+        let ep0 = snap.querySleepEpoch(expectedDeviceID: "BAND-AUD", sleepSessionID: sleepSession.lifecycleID, epochStartUnix: baseUnix, epochEndUnixExclusive: baseUnix + 30)
+        // Epoch 0 lacks motion evidence across 0..<30 -> must NOT report .clean unconditionally, nor hardcoded 0.75/0.85!
+        XCTAssertEqual(ep0.opticalRespiratoryRPM.artifactStatus, .missingData)
+        if let q0 = ep0.opticalRespiratoryRPM.signalQuality {
+            XCTAssertNotEqual(q0, 0.75, accuracy: 0.0001)
+            XCTAssertNotEqual(q0, 0.85, accuracy: 0.0001)
+        }
+        let shadow = try XCTUnwrap(SleepStager.evaluateMultimodalShadow(provider: snap, deviceID: "BAND-AUD", session: sleepSession))
+        XCTAssertEqual(shadow.epochsWithOpticalRespiration, 2, "Burst overlaps both 30s epochs")
+        XCTAssertEqual(shadow.distinctOpticalRespiratoryBursts, 1, "Same 40s burst must never count as 2 independent bursts")
+
+        // B. PFP-2: Conflicting V20 frames at identical unix must resolve deterministically regardless of input order.
+        let cleanV20 = makeV20Frame(unix: UInt32(baseUnix), index: 1, sampleRateHz: 25, secondOffset: 0, blockConfigs: 2, saturated: false)
+        let satV20 = makeV20Frame(unix: UInt32(baseUnix), index: 1, sampleRateHz: 25, secondOffset: 0, blockConfigs: 1, saturated: true)
+        let snapOrderA = PhysiologicalFeatureProvider.build(deviceID: "BAND-CONF", archiveRevision: 1, hydrationGeneration: 1, samples: [], deepFrames: [cleanV20, satV20])
+        let snapOrderB = PhysiologicalFeatureProvider.build(deviceID: "BAND-CONF", archiveRevision: 1, hydrationGeneration: 1, samples: [], deepFrames: [satV20, cleanV20])
+        XCTAssertEqual(snapOrderA.v20ByUnix[baseUnix], snapOrderB.v20ByUnix[baseUnix])
+        XCTAssertEqual(snapOrderA.v20ByUnix[baseUnix]?.hasConflictingFrames, true)
+        XCTAssertEqual(snapOrderA.v20ByUnix[baseUnix]?.isConflictFreeClean25Hz, false)
+
+        // C. PFP-3: Clock reliability & future-dated record dropping
+        let futureSample = makeV18Sample(unix: Int(Date().timeIntervalSince1970) + 10_000, index: 999, hr: 72)
+        let unreliableSnap = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-CLK",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            samples: samples + [futureSample],
+            deepFrames: v26Frames,
+            clockReliable: false
+        )
+        XCTAssertGreaterThanOrEqual(unreliableSnap.droppedImplausibleClockRecords, 1)
+        let epClk = unreliableSnap.querySleepEpoch(expectedDeviceID: "BAND-CLK", sleepSessionID: sleepSession.lifecycleID, epochStartUnix: baseUnix, epochEndUnixExclusive: baseUnix + 30)
+        XCTAssertNil(epClk.hrBPM.value)
+        XCTAssertEqual(epClk.hrBPM.artifactStatus, .clockUnreliable)
+
+        // D. Reset counters on V26 & V20 (timestamp gap, recordIndex discontinuity, subsecond, sample-rate, channel change)
+        var v26Reset = V26RespiratoryEvidence()
+        v26Reset.ingest(Gen5V26Record.decode(v26Frames[0])!) // baseUnix+10, idx=210
+        var gapFrame = v26Frames[1]; writeU32(UInt32(baseUnix + 25), into: &gapFrame, offset: 7) // +15s jump
+        v26Reset.ingest(Gen5V26Record.decode(gapFrame)!)
+        XCTAssertEqual(v26Reset.resetCounters.timestampGapResets, 1)
+        v26Reset.ingest(Gen5V26Record.decode(v26Frames[2])!) // non-monotonic drop
+        XCTAssertEqual(v26Reset.resetCounters.nonMonotonicTimestampDrops, 1)
+        var rate50Frame = v26Frames[3]; writeU32(UInt32(baseUnix + 26), into: &rate50Frame, offset: 7); writeU32(212, into: &rate50Frame, offset: 3); rate50Frame[2] = 0x00 // 50 Hz
+        v26Reset.ingest(Gen5V26Record.decode(rate50Frame)!)
+        XCTAssertEqual(v26Reset.resetCounters.sampleRateResets, 1)
+        // Re-arm active buffer, then trigger recordIndex + subsecond + channel change together
+        var seedFrame = v26Frames[4]; writeU32(UInt32(baseUnix + 30), into: &seedFrame, offset: 7); writeU32(500, into: &seedFrame, offset: 3)
+        v26Reset.ingest(Gen5V26Record.decode(seedFrame)!)
+        var stepFrame = v26Frames[5]; writeU32(UInt32(baseUnix + 31), into: &stepFrame, offset: 7); writeU32(999, into: &stepFrame, offset: 3); writeU16(123, into: &stepFrame, offset: 11); stepFrame[71] = 0x55
+        v26Reset.ingest(Gen5V26Record.decode(stepFrame)!)
+        XCTAssertEqual(v26Reset.resetCounters.recordIndexDiscontinuityResets, 1)
+        XCTAssertEqual(v26Reset.resetCounters.subsecondMismatchResets, 1)
+        XCTAssertEqual(v26Reset.resetCounters.channelOrConfigChangeResets, 1)
+
+        // E. RR-4: Full-night burst persistence across relaunch (>300 frames must NOT truncate earlier bursts!)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RR4FullNight-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+        let db = try HistoryDatabase(url: sqliteURL)
+        let earlyBurst = V26RespiratoryEvidence.Candidate(endUnix: UInt32(baseUnix + 39), breathsPerMinute: 14.5, intensityConcentration: 0.81, amplitudeConcentration: 0.79, morphology: nil)
+        let lateBurst = V26RespiratoryEvidence.Candidate(endUnix: UInt32(baseUnix + 10_039), breathsPerMinute: 15.0, intensityConcentration: 0.84, amplitudeConcentration: 0.80, morphology: nil)
+        try db.commitOpticalRespiratoryBursts(source: "BAND-RR4", v26: [earlyBurst, lateBurst], v20: [])
+
+        let bandRR4 = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        bandRR4.setPreferredBandIDForTesting("BAND-RR4")
+        bandRR4.hydrateRevisionEvidenceIfNeeded()
+        XCTAssertTrue(waitUntil(timeout: 5.0) { bandRR4.completedOpticalBursts.count == 2 })
+        XCTAssertEqual(bandRR4.completedOpticalBursts.first?.endUnix, earlyBurst.endUnix)
+        XCTAssertEqual(bandRR4.completedOpticalBursts.last?.endUnix, lateBurst.endUnix)
     }
 }

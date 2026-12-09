@@ -39,6 +39,9 @@ final class HistoryDatabase {
                 try execute("CREATE INDEX IF NOT EXISTS live_rr_unix ON live_rr_record(unix)")
                 // Separate raw evidence archive, not a BLE acknowledgement frontier.
                 try execute("CREATE TABLE IF NOT EXISTS revision_evidence (source TEXT NOT NULL, revision INTEGER NOT NULL, epoch INTEGER NOT NULL, subsec INTEGER NOT NULL, sequence INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, epoch, subsec, sequence, payload)) WITHOUT ROWID")
+                // Source-scoped full-night optical respiratory bursts (bounded per source/revision,
+                // preventing 300-frame hydration tail truncation across app relaunches).
+                try execute("CREATE TABLE IF NOT EXISTS optical_respiratory_burst (source TEXT NOT NULL, revision INTEGER NOT NULL, end_unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, end_unix)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -719,6 +722,105 @@ final class HistoryDatabase {
             return $0.seq < $1.seq
         }
         return rows.map(\.bytes)
+    }
+
+    // MARK: - Full-night optical respiratory burst persistence (RR-4)
+
+    @discardableResult
+    func commitOpticalRespiratoryBursts(
+        source: String,
+        v26: [V26RespiratoryEvidence.Candidate],
+        v20: [V20OpticalRespiratoryEvidence.Candidate],
+        maxPerRevision: Int = 2048
+    ) throws -> Int {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              (!v26.isEmpty || !v20.isEmpty) else { return 0 }
+        let cap = max(64, min(maxPerRevision, 4096))
+        return try transaction {
+            let st = try prepare(
+                "INSERT OR IGNORE INTO optical_respiratory_burst (source, revision, end_unix, payload) VALUES (?, ?, ?, ?)"
+            )
+            defer { sqlite3_finalize(st) }
+            var changed = 0
+            for item in v26 {
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                sqlite3_bind_text(st, 1, source, -1, transient)
+                sqlite3_bind_int(st, 2, 26)
+                sqlite3_bind_int64(st, 3, Int64(item.endUnix))
+                bind(try encoder.encode(item), to: st, column: 4)
+                guard sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            for item in v20 {
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                sqlite3_bind_text(st, 1, source, -1, transient)
+                sqlite3_bind_int(st, 2, 20)
+                sqlite3_bind_int64(st, 3, Int64(item.endUnix))
+                bind(try encoder.encode(item), to: st, column: 4)
+                guard sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            for rev in [26, 20] {
+                let prune = try prepare("""
+                    DELETE FROM optical_respiratory_burst
+                    WHERE source = ? AND revision = ? AND end_unix NOT IN (
+                        SELECT end_unix FROM optical_respiratory_burst
+                        WHERE source = ? AND revision = ?
+                        ORDER BY end_unix DESC LIMIT ?
+                    )
+                    """)
+                defer { sqlite3_finalize(prune) }
+                sqlite3_bind_text(prune, 1, source, -1, transient)
+                sqlite3_bind_int(prune, 2, Int32(rev))
+                sqlite3_bind_text(prune, 3, source, -1, transient)
+                sqlite3_bind_int(prune, 4, Int32(rev))
+                sqlite3_bind_int(prune, 5, Int32(cap))
+                guard sqlite3_step(prune) == SQLITE_DONE else { throw failure() }
+            }
+            return changed
+        }
+    }
+
+    func opticalRespiratoryBursts(
+        source: String,
+        limitPerRevision: Int = 2048
+    ) throws -> (v26: [V26RespiratoryEvidence.Candidate], v20: [V20OpticalRespiratoryEvidence.Candidate]) {
+        guard !source.isEmpty else { return ([], []) }
+        let limit = max(1, min(limitPerRevision, 4096))
+        let st = try prepare(
+            "SELECT revision, payload FROM optical_respiratory_burst WHERE source = ? AND revision = ? ORDER BY end_unix DESC LIMIT ?"
+        )
+        defer { sqlite3_finalize(st) }
+
+        var v26: [V26RespiratoryEvidence.Candidate] = []
+        sqlite3_bind_text(st, 1, source, -1, transient)
+        sqlite3_bind_int(st, 2, 26)
+        sqlite3_bind_int(st, 3, Int32(limit))
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            if let decoded = try? decoder.decode(V26RespiratoryEvidence.Candidate.self, from: blob(st, column: 1)) {
+                v26.append(decoded)
+            }
+        }
+        v26.reverse()
+
+        sqlite3_reset(st); sqlite3_clear_bindings(st)
+        var v20: [V20OpticalRespiratoryEvidence.Candidate] = []
+        sqlite3_bind_text(st, 1, source, -1, transient)
+        sqlite3_bind_int(st, 2, 20)
+        sqlite3_bind_int(st, 3, Int32(limit))
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            if let decoded = try? decoder.decode(V20OpticalRespiratoryEvidence.Candidate.self, from: blob(st, column: 1)) {
+                v20.append(decoded)
+            }
+        }
+        v20.reverse()
+        return (v26, v20)
     }
 
     // MARK: - Stress minute persistence

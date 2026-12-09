@@ -248,6 +248,26 @@ struct V20MultiChannelPulseEvidence: Equatable {
     }
 }
 
+/// Explicit reset-reason diagnostics for optical respiratory modulation burst formation.
+struct OpticalBurstResetCounters: Codable, Equatable {
+    var nonMonotonicTimestampDrops = 0
+    var timestampGapResets = 0
+    var recordIndexDiscontinuityResets = 0
+    var subsecondMismatchResets = 0
+    var sampleRateResets = 0
+    var channelOrConfigChangeResets = 0
+    var qualityGateResets = 0
+
+    var totalResets: Int {
+        timestampGapResets
+            + recordIndexDiscontinuityResets
+            + subsecondMismatchResets
+            + sampleRateResets
+            + channelOrConfigChangeResets
+            + qualityGateResets
+    }
+}
+
 /// Bounded multi-block 25 Hz optical respiratory modulation (RIIV baseline & RIAV amplitude)
 /// across clean consecutive V20 frames. Uses strictly validated `sampleRateHz == 25` slots with
 /// zero ADC-rail saturation, zero flatlines, and stable emitter configuration over 40s bursts.
@@ -287,6 +307,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
     private(set) var attemptedWindows = 0
     private(set) var acceptedWindows = 0
     private(set) var rejectedNon25HzFrames = 0
+    private(set) var resetCounters = OpticalBurstResetCounters()
     private(set) var lastAccepted: Candidate?
     private(set) var acceptedBursts: [Candidate] = []
 
@@ -298,24 +319,42 @@ struct V20OpticalRespiratoryEvidence: Equatable {
     mutating func ingest(_ record: Gen5V20Record) {
         let header = record.header
         if let previous = lastHeader {
-            guard header.unix > previous.unix else { return }
-            if UInt64(header.unix) != UInt64(previous.unix) + 1 ||
-                header.recordIndex != (previous.recordIndex &+ 1) ||
-                header.subsecQ15 != previous.subsecQ15 {
+            guard header.unix > previous.unix else {
+                resetCounters.nonMonotonicTimestampDrops += 1
+                return
+            }
+            var hadDiscontinuity = false
+            if UInt64(header.unix) != UInt64(previous.unix) + 1 {
+                if secondsInWindow > 0 { resetCounters.timestampGapResets += 1 }
+                hadDiscontinuity = true
+            }
+            if header.recordIndex != (previous.recordIndex &+ 1) {
+                if secondsInWindow > 0 { resetCounters.recordIndexDiscontinuityResets += 1 }
+                hadDiscontinuity = true
+            }
+            if header.subsecQ15 != previous.subsecQ15 {
+                if secondsInWindow > 0 { resetCounters.subsecondMismatchResets += 1 }
+                hadDiscontinuity = true
+            }
+            if hadDiscontinuity {
                 resetWindow()
             }
         }
         lastHeader = header
         guard record.sampleRateHz == 25 else {
             rejectedNon25HzFrames += 1
+            if secondsInWindow > 0 { resetCounters.sampleRateResets += 1 }
             resetWindow()
             return
         }
         guard record.blocks.count == 5 else {
+            if secondsInWindow > 0 { resetCounters.qualityGateResets += 1 }
             resetWindow()
             return
         }
 
+        var hadConfigChange = false
+        var hadSlotQualityFailure = false
         secondsInWindow += 1
         for (blockIdx, block) in record.blocks.enumerated() {
             for (detIdx, detector) in [block.detectorA, block.detectorB].enumerated() {
@@ -334,6 +373,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                       detector.samples.count == Self.rate,
                       detector.saturatedSampleCount == 0,
                       !detector.isFlatline else {
+                    if slots[slotIndex] != nil { hadSlotQualityFailure = true }
                     slots[slotIndex] = nil
                     continue
                 }
@@ -342,6 +382,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                 let maxVal = clean.max() ?? dcMean
                 let acRange = maxVal - minVal
                 guard acRange.isFinite, acRange > 0 else {
+                    if slots[slotIndex] != nil { hadSlotQualityFailure = true }
                     slots[slotIndex] = nil
                     continue
                 }
@@ -351,15 +392,22 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                         intensityPerSecond: [dcMean],
                         amplitudePerSecond: [acRange]
                     )
-                } else if var existing = slots[slotIndex], existing.configuration == configuration {
-                    existing.intensityPerSecond.append(dcMean)
-                    existing.amplitudePerSecond.append(acRange)
-                    slots[slotIndex] = existing
+                } else if var existing = slots[slotIndex] {
+                    if existing.configuration == configuration {
+                        existing.intensityPerSecond.append(dcMean)
+                        existing.amplitudePerSecond.append(acRange)
+                        slots[slotIndex] = existing
+                    } else {
+                        hadConfigChange = true
+                        slots[slotIndex] = nil
+                    }
                 } else {
                     slots[slotIndex] = nil
                 }
             }
         }
+        if hadConfigChange { resetCounters.channelOrConfigChangeResets += 1 }
+        if hadSlotQualityFailure { resetCounters.qualityGateResets += 1 }
 
         guard secondsInWindow == Self.seconds else { return }
         defer { resetWindow() }

@@ -94,6 +94,11 @@ enum PhysiologicalFeatureProvider {
         let saturatedSamples: Int
         let flatlineSlots: Int
         let hasClean25HzChannel: Bool
+        var hasConflictingFrames: Bool = false
+
+        var isConflictFreeClean25Hz: Bool {
+            hasClean25HzChannel && !hasConflictingFrames
+        }
     }
 
     struct V21SecondSummary: Equatable {
@@ -129,8 +134,9 @@ enum PhysiologicalFeatureProvider {
         let outOfRangeCount: Int
         let hasAmbiguousDeltas: Bool
         let accelDeltaG: Double?
+        var hasConflictingFrames: Bool = false
         var isClean25Hz: Bool {
-            sampleRateHz == 25 && outOfRangeCount == 0 && !hasAmbiguousDeltas
+            sampleRateHz == 25 && outOfRangeCount == 0 && !hasAmbiguousDeltas && !hasConflictingFrames
         }
     }
 
@@ -161,6 +167,8 @@ enum PhysiologicalFeatureProvider {
         let opticalRespiratoryRPM: PhysiologicalFeature<Double>
         let wearConfirmedFraction: PhysiologicalFeature<Double>
         let ecgQualityCode: PhysiologicalFeature<UInt8>
+        var overlappingV20BurstEndUnix: [UInt32] = []
+        var overlappingV26BurstEndUnix: [UInt32] = []
 
         static func mismatched(
             deviceID: String,
@@ -246,6 +254,8 @@ enum PhysiologicalFeatureProvider {
         let archiveRevision: Int
         let hydrationGeneration: Int
         let builtAtUnix: Int
+        let clockReliable: Bool
+        let droppedImplausibleClockRecords: Int
         let v18ByUnix: [Int: V18Sample]
         let imuByUnix: [Int: V21SecondSummary]
         let v20ByUnix: [Int: V20SecondSummary]
@@ -281,6 +291,23 @@ enum PhysiologicalFeatureProvider {
                     sleepSessionID: sleepSessionID,
                     startUnix: epochStartUnix,
                     endUnixExclusive: epochEndUnixExclusive
+                )
+            }
+            guard clockReliable else {
+                return SleepEpochFeatureQuery(
+                    staleOrMismatched: false,
+                    sleepSessionID: sleepSessionID,
+                    startUnix: epochStartUnix,
+                    endUnixExclusive: epochEndUnixExclusive,
+                    hrBPM: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "bpm", artifactStatus: .clockUnreliable),
+                    rrMS: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "ms", artifactStatus: .clockUnreliable),
+                    imuMovementIntensityG: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "g", artifactStatus: .clockUnreliable),
+                    imuAngularVelocityDPS: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "deg/s", artifactStatus: .clockUnreliable),
+                    v22MovementG: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v22TaggedTelemetry, physicalUnit: "g", artifactStatus: .clockUnreliable),
+                    opticalSignalQuality: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .mixed, physicalUnit: "ratio", artifactStatus: .clockUnreliable),
+                    opticalRespiratoryRPM: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .mixed, physicalUnit: "rpm", artifactStatus: .clockUnreliable),
+                    wearConfirmedFraction: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "ratio", artifactStatus: .clockUnreliable),
+                    ecgQualityCode: .unavailable(deviceID: deviceID, archiveRevision: archiveRevision, revision: .v17FilteredECG, physicalUnit: "code", artifactStatus: .clockUnreliable)
                 )
             }
             let width = epochEndUnixExclusive - epochStartUnix
@@ -395,7 +422,7 @@ enum PhysiologicalFeatureProvider {
                 var scores: [Double] = []
                 for row in v20Rows {
                     if let frac = row.validFraction {
-                        let satPenalty = row.saturatedSamples > 0 || row.flatlineSlots > 0 ? 0.4 : 1.0
+                        let satPenalty = row.saturatedSamples > 0 || row.flatlineSlots > 0 || row.hasConflictingFrames ? 0.4 : 1.0
                         scores.append(frac * satPenalty)
                     }
                 }
@@ -404,7 +431,8 @@ enum PhysiologicalFeatureProvider {
                 }
                 return scores.isEmpty ? nil : Stats.mean(scores)
             }()
-            let opticalHasSaturation = v20Rows.contains { $0.saturatedSamples > 0 } || v26Rows.contains { $0.outOfRangeCount > 0 }
+            let opticalHasSaturation = v20Rows.contains { $0.saturatedSamples > 0 || $0.hasConflictingFrames }
+                || v26Rows.contains { $0.outOfRangeCount > 0 || $0.hasConflictingFrames }
             let opticalHasNon25 = v20Rows.contains { $0.sampleRateHz != 25 } || v26Rows.contains { $0.sampleRateHz != 25 }
             let optCov = Double(Set(v20Rows.map(\.unix)).union(v26Rows.map(\.unix)).count) / Double(width)
             let optArtifact: FeatureArtifactStatus = opticalQualityScore == nil
@@ -425,29 +453,81 @@ enum PhysiologicalFeatureProvider {
                 confidence: opticalQualityScore.map { $0 >= 0.8 && optCov >= 0.5 ? .high : .moderate } ?? .unavailable
             )
 
-            // Match nearby V26 / V20 40s respiratory bursts whose endUnix sits inside [epochStartUnix, epochEndUnixExclusive + 39].
-            let matchingV26Resp = v26RespiratoryBursts.filter {
-                Int($0.endUnix) >= epochStartUnix && Int($0.endUnix) < epochEndUnixExclusive + 40
-            }.map(\.breathsPerMinute)
-            let matchingV20Resp = v20RespiratoryBursts.filter {
-                Int($0.endUnix) >= epochStartUnix && Int($0.endUnix) < epochEndUnixExclusive + 40
-            }.map(\.breathsPerMinute)
-            let combinedResp = matchingV26Resp + matchingV20Resp
+            // Attribute 40s respiratory bursts strictly by true temporal overlap with
+            // [epochStartUnix, epochEndUnixExclusive), using measured spectral concentration
+            // and actual motion/wear coverage (zero hardcoded quality/clean assumptions).
+            var overlapSeconds = Set<Int>()
+            var matchingV26: [V26RespiratoryEvidence.Candidate] = []
+            for burst in v26RespiratoryBursts {
+                let bEnd = Int(burst.endUnix)
+                let bStart = bEnd - 39
+                let ovStart = max(bStart, epochStartUnix)
+                let ovEnd = min(bEnd, epochEndUnixExclusive - 1)
+                if ovEnd >= ovStart {
+                    matchingV26.append(burst)
+                    for u in ovStart...ovEnd { overlapSeconds.insert(u) }
+                }
+            }
+            var matchingV20: [V20OpticalRespiratoryEvidence.Candidate] = []
+            for burst in v20RespiratoryBursts {
+                let bEnd = Int(burst.endUnix)
+                let bStart = bEnd - (V20OpticalRespiratoryEvidence.seconds - 1)
+                let ovStart = max(bStart, epochStartUnix)
+                let ovEnd = min(bEnd, epochEndUnixExclusive - 1)
+                if ovEnd >= ovStart {
+                    matchingV20.append(burst)
+                    for u in ovStart...ovEnd { overlapSeconds.insert(u) }
+                }
+            }
+
+            let combinedResp = matchingV26.map(\.breathsPerMinute) + matchingV20.map(\.breathsPerMinute)
+            let concentrations = matchingV26.map { min($0.intensityConcentration, $0.amplitudeConcentration) }
+                + matchingV20.map { min($0.intensityConcentration, $0.amplitudeConcentration) }
+            let measuredConc = concentrations.isEmpty ? nil : Stats.median(concentrations)
+            let respQuality: Double? = {
+                guard let measuredConc else { return nil }
+                if let optQ = opticalQualityScore {
+                    return min(measuredConc, optQ)
+                }
+                return measuredConc
+            }()
+            let respCoverage = Double(overlapSeconds.count) / Double(width)
+            let motionMeasuredInEpoch = range.contains { unix in
+                imuByUnix[unix] != nil || v22ByUnix[unix]?.accelCenteredRMSG != nil || v18ByUnix[unix]?.dynamicAccelG != nil
+            }
+            let highMotionInEpoch = (imuIntensity ?? 0) > 0.08
+                || (v22AccelValues.isEmpty ? false : Stats.mean(v22AccelValues) > 0.08)
+                || v18Rows.contains { ($0.dynamicAccelG ?? 0) > 0.08 }
+
+            let respArtifact: FeatureArtifactStatus = {
+                guard !combinedResp.isEmpty else { return .missingData }
+                if wearFraction == 0 { return .electrodeOffBody }
+                if opticalHasNon25 { return .unsupportedSampleRate }
+                if opticalHasSaturation { return .opticalSaturation }
+                if highMotionInEpoch { return .motionArtifact }
+                guard let wearFraction, wearFraction >= 0.8, motionMeasuredInEpoch else { return .missingData }
+                return .clean
+            }()
             let respValue = combinedResp.isEmpty ? nil : Stats.median(combinedResp)
+            let respConfidence: FeatureConfidence = {
+                guard respValue != nil else { return .unavailable }
+                guard respArtifact == .clean else { return .low }
+                return respCoverage >= 0.8 && (respQuality ?? 0) >= 0.65 ? .high : .moderate
+            }()
             let respFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: respValue == nil ? nil : epochEndUnixExclusive - 1,
-                revision: !matchingV26Resp.isEmpty && matchingV20Resp.isEmpty ? .v26PIPWaveform
-                    : (matchingV26Resp.isEmpty && !matchingV20Resp.isEmpty ? .v20OpticalPPG : .mixed),
+                observedAtUnix: respValue == nil ? nil : (overlapSeconds.max() ?? (epochEndUnixExclusive - 1)),
+                revision: !matchingV26.isEmpty && matchingV20.isEmpty ? .v26PIPWaveform
+                    : (matchingV26.isEmpty && !matchingV20.isEmpty ? .v20OpticalPPG : .mixed),
                 physicalUnit: "rpm",
                 value: respValue,
-                signalQuality: respValue == nil ? nil : (matchingV26Resp.isEmpty ? 0.75 : 0.85),
-                coverageFraction: respValue == nil ? 0 : 1,
+                signalQuality: respQuality,
+                coverageFraction: respCoverage,
                 freshnessSeconds: 0,
-                artifactStatus: respValue == nil ? .missingData : .clean,
+                artifactStatus: respArtifact,
                 calibrationStatus: .validatedCandidate,
-                confidence: respValue == nil ? .unavailable : (combinedResp.count >= 2 ? .high : .moderate)
+                confidence: respConfidence
             )
 
             let ecgRows = range.compactMap { ecgByUnix[$0] }
@@ -480,7 +560,9 @@ enum PhysiologicalFeatureProvider {
                 opticalSignalQuality: opticalFeature,
                 opticalRespiratoryRPM: respFeature,
                 wearConfirmedFraction: wearFeature,
-                ecgQualityCode: ecgFeature
+                ecgQualityCode: ecgFeature,
+                overlappingV20BurstEndUnix: matchingV20.map(\.endUnix),
+                overlappingV26BurstEndUnix: matchingV26.map(\.endUnix)
             )
         }
 
@@ -492,9 +574,10 @@ enum PhysiologicalFeatureProvider {
             let start = session.startUnix
             let end = session.endUnix
             guard isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
+                  clockReliable,
                   end > start else {
                 return SleepSessionFeatureQuery(
-                    staleOrMismatched: true,
+                    staleOrMismatched: !isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
                     sleepSessionID: session.lifecycleID,
                     startUnix: start,
                     endUnixExclusive: end,
@@ -505,8 +588,8 @@ enum PhysiologicalFeatureProvider {
                     v26Valid25HzCoverageFraction: 0,
                     v20RespiratoryBursts: [],
                     v26RespiratoryBursts: [],
-                    meanIMUCenteredAccelG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "g"),
-                    opticalSignalQuality: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .mixed, physicalUnit: "ratio"),
+                    meanIMUCenteredAccelG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "g", artifactStatus: clockReliable ? .missingData : .clockUnreliable),
+                    opticalSignalQuality: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .mixed, physicalUnit: "ratio", artifactStatus: clockReliable ? .missingData : .clockUnreliable),
                     ecgRecordCount: 0
                 )
             }
@@ -586,17 +669,19 @@ enum PhysiologicalFeatureProvider {
             minArchiveRevision: Int = 0
         ) -> ActivityFeatureQuery {
             guard isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
+                  clockReliable,
                   session.endUnix >= session.startUnix else {
+                let reasonArtifact: FeatureArtifactStatus = clockReliable ? .missingData : .clockUnreliable
                 return ActivityFeatureQuery(
-                    staleOrMismatched: true,
+                    staleOrMismatched: !isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
                     activityID: session.id,
                     kind: session.kind,
                     startUnix: session.startUnix,
                     endUnix: session.endUnix,
-                    meanHRBPM: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "bpm"),
-                    imuMovementIntensityG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "g"),
-                    imuAngularVelocityDPS: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "deg/s"),
-                    v22MovementG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v22TaggedTelemetry, physicalUnit: "g"),
+                    meanHRBPM: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "bpm", artifactStatus: reasonArtifact),
+                    imuMovementIntensityG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "g", artifactStatus: reasonArtifact),
+                    imuAngularVelocityDPS: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "deg/s", artifactStatus: reasonArtifact),
+                    v22MovementG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v22TaggedTelemetry, physicalUnit: "g", artifactStatus: reasonArtifact),
                     motionArtifactFraction: nil,
                     pairedSecondCount: 0,
                     imuSecondCount: 0
@@ -777,15 +862,17 @@ enum PhysiologicalFeatureProvider {
             minArchiveRevision: Int = 0
         ) -> DailyWindowFeatureQuery {
             guard isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
+                  clockReliable,
                   endUnixExclusive > startUnix else {
+                let reasonArtifact: FeatureArtifactStatus = clockReliable ? .missingData : .clockUnreliable
                 return DailyWindowFeatureQuery(
-                    staleOrMismatched: true,
+                    staleOrMismatched: !isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
                     startUnix: startUnix,
                     endUnixExclusive: endUnixExclusive,
                     sampleCount: 0,
-                    skinTempC: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "degC"),
-                    opticalQuality: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v20OpticalPPG, physicalUnit: "ratio"),
-                    spo2CandidatePct: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "pct"),
+                    skinTempC: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "degC", artifactStatus: reasonArtifact),
+                    opticalQuality: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v20OpticalPPG, physicalUnit: "ratio", artifactStatus: reasonArtifact),
+                    spo2CandidatePct: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v18Biometric, physicalUnit: "pct", artifactStatus: reasonArtifact),
                     imuActiveSeconds: 0,
                     ecgObservationSeconds: 0
                 )
@@ -847,172 +934,293 @@ enum PhysiologicalFeatureProvider {
 
     // MARK: - Snapshot Builder
 
-    static func build(
-        deviceID: String,
-        archiveRevision: Int,
-        hydrationGeneration: Int,
-        samples: [V18Sample],
-        deepFrames: [[UInt8]],
-        now: Date = Date()
-    ) -> Snapshot {
-        // Compute retention cutoff BEFORE full decode/dictionary growth so
-        // multi-day archives never allocate beyond the 72-hour window.
-        func headerUnix(_ frame: [UInt8]) -> Int? {
-            guard frame.count >= 11 else { return nil }
-            let u = UInt32(frame[7])
-                | (UInt32(frame[8]) << 8)
-                | (UInt32(frame[9]) << 16)
-                | (UInt32(frame[10]) << 24)
-            let val = Int(u)
-            return val >= DataRangeResponse.minPlausibleUnix ? val : nil
-        }
-
-        var maxUnix: Int?
-        for sample in samples {
-            if maxUnix.map({ sample.unix > $0 }) ?? true { maxUnix = sample.unix }
-        }
-        for frame in deepFrames {
-            if let u = headerUnix(frame), maxUnix.map({ u > $0 }) ?? true { maxUnix = u }
-        }
-        let cutoff = maxUnix.map { $0 - maxRetainedSeconds }
-
-        var canonicalV18: [Int: V18Sample] = [:]
-        canonicalV18.reserveCapacity(min(samples.count, maxRetainedSeconds))
-        for sample in samples {
-            if let cutoff, sample.unix < cutoff { continue }
-            if let existing = canonicalV18[sample.unix],
-               !HistoricalRecordSelection.prefers(sample, over: existing) { continue }
-            canonicalV18[sample.unix] = sample
-        }
-
-        var imuByUnix: [Int: V21SecondSummary] = [:]
-        var v20ByUnix: [Int: V20SecondSummary] = [:]
-        var v22ByUnix: [Int: V22SecondSummary] = [:]
-        var v26ByUnix: [Int: V26SecondSummary] = [:]
-        var ecgByUnix: [Int: ECGSecondSummary] = [:]
-
-        var v20Resp = V20OpticalRespiratoryEvidence()
-        var v26Resp = V26RespiratoryEvidence()
-
-        for frame in deepFrames {
-            if let cutoff, let rawU = headerUnix(frame), rawU < cutoff { continue }
-            if let imu = Gen5IMUBuffer.decode(frame) {
-                let unix = Int(imu.unix)
-                let accelRMS = NativeDeepTelemetry.Motion.vectorRMS(imu.accelerationG, centered: true)
-                let gyroRMS = NativeDeepTelemetry.Motion.vectorRMS(imu.angularVelocityDPS, centered: false)
-                let feat = imu.blockFeatures
-                func axisMean(_ axisIndex: Int) -> Double? {
-                    guard imu.accelerationG.indices.contains(axisIndex), !imu.accelerationG[axisIndex].isEmpty else { return nil }
-                    let axis = imu.accelerationG[axisIndex]
-                    return axis.reduce(0, +) / Double(axis.count)
-                }
-                imuByUnix[unix] = V21SecondSummary(
-                    unix: unix,
-                    centeredAccelerationRMSG: accelRMS,
-                    angularVelocityRMSDPS: gyroRMS,
-                    magnitudeVariationG: feat?.magnitudeVariationG,
-                    adjacentChangeRMSG: feat?.adjacentMagnitudeChangeRMSG,
-                    meanGravityXG: axisMean(0),
-                    meanGravityYG: axisMean(1),
-                    meanGravityZG: axisMean(2),
-                    accelSampleCount: imu.accelerationG.first?.count ?? 0,
-                    gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0
-                )
-            } else if let v20 = Gen5V20Record.decode(frame) {
-                v20Resp.ingest(v20)
-                let unix = Int(v20.header.unix)
-                var q = Gen5V20DrainQuality()
-                q.record(v20)
-                let activeBlocks = v20.blocks.filter { !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty }
-                let configs = Set(activeBlocks.map { "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)" }).count
-                let clean25 = v20.sampleRateHz == 25 && (q.validSampleFraction ?? 0) >= 0.9 && q.saturatedSamples == 0 && q.flatlineSlots == 0
-                v20ByUnix[unix] = V20SecondSummary(
-                    unix: unix,
-                    sampleRateHz: v20.sampleRateHz,
-                    activeBlockCount: activeBlocks.count,
-                    distinctEmitterConfigs: configs,
-                    validFraction: q.validSampleFraction,
-                    saturatedSamples: q.saturatedSamples,
-                    flatlineSlots: q.flatlineSlots,
-                    hasClean25HzChannel: clean25
-                )
-            } else if let v22 = Gen5V22Record.decode(frame) {
-                let unix = Int(v22.header.unix)
-                let fields = v22.taggedFields
-                let accelRMS = fields.flatMap { f -> Double? in
-                    guard f.accelerationAxesG.count == 3, let n = f.accelerationAxesG.first?.count, n > 0 else { return nil }
-                    return NativeDeepTelemetry.Motion.vectorRMS(f.accelerationAxesG, centered: true)
-                }
-                let ambigCount = fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0
-                v22ByUnix[unix] = V22SecondSummary(
-                    unix: unix,
-                    tag: v22.tag,
-                    hasKnownLayout: v22.hasKnownLayout,
-                    hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || v22.queuedOptical != nil,
-                    ambiguousOpticalWindows: ambigCount,
-                    accelCenteredRMSG: accelRMS,
-                    motionDeltaRaw: fields?.motionDeltaRaw,
-                    channelStateRaw: fields?.channelStateRaw,
-                    primaryFlagsRaw: fields?.primaryFlagsRaw
-                )
-            } else if let v26 = Gen5V26Record.decode(frame) {
-                v26Resp.ingest(v26)
-                let unix = Int(v26.header.unix)
-                let squares = v26.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
-                let rms = v26.opticalDeltas.isEmpty ? nil : sqrt(squares / Double(v26.opticalDeltas.count))
-                let dec = v26.reconstruction
-                v26ByUnix[unix] = V26SecondSummary(
-                    unix: unix,
-                    sampleRateHz: v26.header.ppgSampleRateHz,
-                    pipStateCounter: v26.pipStateCounter,
-                    deltaRMSADC: rms,
-                    outOfRangeCount: dec.outOfRangeCount,
-                    hasAmbiguousDeltas: dec.firstAmbiguousIndex != nil,
-                    accelDeltaG: v26.accelDeltaG
-                )
-            } else if let rawECG = MGRawECGPacket.decodeVerifiedInner(frame) {
-                let unix = Int(rawECG.strapSeconds)
-                ecgByUnix[unix] = ECGSecondSummary(
-                    unix: unix,
-                    revision: 16,
-                    qualityCode: rawECG.status.qualityCode,
-                    electrodePresent: rawECG.status.presence,
-                    progressRaw: rawECG.status.progressRaw,
-                    classifierCode: rawECG.status.classifierCode,
-                    sampleCount: rawECG.samples.count,
-                    variabilityRaw: rawECG.status.variabilityRaw,
-                    heartKeyStressRaw: rawECG.status.heartKeyStressRaw
-                )
-            } else if let filteredECG = MGEcgPacket.decodeVerifiedInner(frame), let status = filteredECG.status {
-                let unix = Int(filteredECG.strapSeconds)
-                ecgByUnix[unix] = ECGSecondSummary(
-                    unix: unix,
-                    revision: 17,
-                    qualityCode: status.qualityCode,
-                    electrodePresent: status.presence,
-                    progressRaw: status.progressRaw,
-                    classifierCode: status.classifierCode,
-                    sampleCount: filteredECG.samples.count,
-                    variabilityRaw: status.variabilityRaw,
-                    heartKeyStressRaw: status.heartKeyStressRaw
-                )
+        static func prefersV20(_ candidate: V20SecondSummary, over existing: V20SecondSummary) -> Bool {
+            if candidate.isConflictFreeClean25Hz != existing.isConflictFreeClean25Hz {
+                return candidate.isConflictFreeClean25Hz
             }
+            let cand25 = candidate.sampleRateHz == 25
+            let exist25 = existing.sampleRateHz == 25
+            if cand25 != exist25 { return cand25 }
+            let candClean = candidate.saturatedSamples == 0 && candidate.flatlineSlots == 0
+            let existClean = existing.saturatedSamples == 0 && existing.flatlineSlots == 0
+            if candClean != existClean { return candClean }
+            let candFrac = candidate.validFraction ?? -1
+            let existFrac = existing.validFraction ?? -1
+            if candFrac != existFrac { return candFrac > existFrac }
+            if candidate.activeBlockCount != existing.activeBlockCount {
+                return candidate.activeBlockCount > existing.activeBlockCount
+            }
+            return candidate.distinctEmitterConfigs > existing.distinctEmitterConfigs
         }
 
-        // All maps already honor `cutoff` computed up front.
-        return Snapshot(
-            deviceID: deviceID,
-            archiveRevision: archiveRevision,
-            hydrationGeneration: hydrationGeneration,
-            builtAtUnix: Int(now.timeIntervalSince1970),
-            v18ByUnix: canonicalV18,
-            imuByUnix: imuByUnix,
-            v20ByUnix: v20ByUnix,
-            v22ByUnix: v22ByUnix,
-            v26ByUnix: v26ByUnix,
-            ecgByUnix: ecgByUnix,
-            v20RespiratoryBursts: v20Resp.acceptedBursts,
-            v26RespiratoryBursts: v26Resp.acceptedBursts
-        )
+        static func prefersV26(_ candidate: V26SecondSummary, over existing: V26SecondSummary) -> Bool {
+            if candidate.isClean25Hz != existing.isClean25Hz { return candidate.isClean25Hz }
+            let cand25 = candidate.sampleRateHz == 25
+            let exist25 = existing.sampleRateHz == 25
+            if cand25 != exist25 { return cand25 }
+            if candidate.outOfRangeCount != existing.outOfRangeCount {
+                return candidate.outOfRangeCount < existing.outOfRangeCount
+            }
+            return candidate.pipStateCounter > existing.pipStateCounter
+        }
+
+        static func build(
+            deviceID: String,
+            archiveRevision: Int,
+            hydrationGeneration: Int,
+            samples: [V18Sample],
+            deepFrames: [[UInt8]],
+            clockReliable: Bool = true,
+            persistedV20Bursts: [V20OpticalRespiratoryEvidence.Candidate] = [],
+            persistedV26Bursts: [V26RespiratoryEvidence.Candidate] = [],
+            now: Date = Date()
+        ) -> Snapshot {
+            let maxPlausibleUnix = Int(now.timeIntervalSince1970) + 300
+            func isPlausibleUnix(_ u: Int) -> Bool {
+                u >= DataRangeResponse.minPlausibleUnix && u <= maxPlausibleUnix
+            }
+
+            // Compute retention cutoff BEFORE full decode/dictionary growth so
+            // multi-day archives never allocate beyond the 72-hour window.
+            func headerUnix(_ frame: [UInt8]) -> Int? {
+                guard frame.count >= 11 else { return nil }
+                let u = UInt32(frame[7])
+                    | (UInt32(frame[8]) << 8)
+                    | (UInt32(frame[9]) << 16)
+                    | (UInt32(frame[10]) << 24)
+                return Int(u)
+            }
+
+            var maxUnix: Int?
+            for sample in samples where isPlausibleUnix(sample.unix) {
+                if maxUnix.map({ sample.unix > $0 }) ?? true { maxUnix = sample.unix }
+            }
+            for frame in deepFrames {
+                if let u = headerUnix(frame), isPlausibleUnix(u), maxUnix.map({ u > $0 }) ?? true {
+                    maxUnix = u
+                }
+            }
+            let cutoff = maxUnix.map { $0 - maxRetainedSeconds }
+
+            var droppedClockRecords = 0
+            var canonicalV18: [Int: V18Sample] = [:]
+            canonicalV18.reserveCapacity(min(samples.count, maxRetainedSeconds))
+            for sample in samples {
+                guard isPlausibleUnix(sample.unix) else {
+                    droppedClockRecords += 1
+                    continue
+                }
+                if let cutoff, sample.unix < cutoff { continue }
+                if let existing = canonicalV18[sample.unix],
+                   !HistoricalRecordSelection.prefers(sample, over: existing) { continue }
+                canonicalV18[sample.unix] = sample
+            }
+
+            var imuByUnix: [Int: V21SecondSummary] = [:]
+            var v20ByUnix: [Int: V20SecondSummary] = [:]
+            var v20RecordsByUnix: [Int: Gen5V20Record] = [:]
+            var v22ByUnix: [Int: V22SecondSummary] = [:]
+            var v26ByUnix: [Int: V26SecondSummary] = [:]
+            var v26RecordsByUnix: [Int: Gen5V26Record] = [:]
+            var ecgByUnix: [Int: ECGSecondSummary] = [:]
+
+            for frame in deepFrames {
+                if let rawU = headerUnix(frame) {
+                    guard isPlausibleUnix(rawU) else {
+                        droppedClockRecords += 1
+                        continue
+                    }
+                    if let cutoff, rawU < cutoff { continue }
+                }
+                if let imu = Gen5IMUBuffer.decode(frame) {
+                    let unix = Int(imu.unix)
+                    guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
+                    let accelRMS = NativeDeepTelemetry.Motion.vectorRMS(imu.accelerationG, centered: true)
+                    let gyroRMS = NativeDeepTelemetry.Motion.vectorRMS(imu.angularVelocityDPS, centered: false)
+                    let feat = imu.blockFeatures
+                    func axisMean(_ axisIndex: Int) -> Double? {
+                        guard imu.accelerationG.indices.contains(axisIndex), !imu.accelerationG[axisIndex].isEmpty else { return nil }
+                        let axis = imu.accelerationG[axisIndex]
+                        return axis.reduce(0, +) / Double(axis.count)
+                    }
+                    imuByUnix[unix] = V21SecondSummary(
+                        unix: unix,
+                        centeredAccelerationRMSG: accelRMS,
+                        angularVelocityRMSDPS: gyroRMS,
+                        magnitudeVariationG: feat?.magnitudeVariationG,
+                        adjacentChangeRMSG: feat?.adjacentMagnitudeChangeRMSG,
+                        meanGravityXG: axisMean(0),
+                        meanGravityYG: axisMean(1),
+                        meanGravityZG: axisMean(2),
+                        accelSampleCount: imu.accelerationG.first?.count ?? 0,
+                        gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0
+                    )
+                } else if let v20 = Gen5V20Record.decode(frame) {
+                    let unix = Int(v20.header.unix)
+                    guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
+                    var q = Gen5V20DrainQuality()
+                    q.record(v20)
+                    let activeBlocks = v20.blocks.filter { !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty }
+                    let configs = Set(activeBlocks.map { "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)" }).count
+                    let clean25 = v20.sampleRateHz == 25 && (q.validSampleFraction ?? 0) >= 0.9 && q.saturatedSamples == 0 && q.flatlineSlots == 0
+                    var candidate = V20SecondSummary(
+                        unix: unix,
+                        sampleRateHz: v20.sampleRateHz,
+                        activeBlockCount: activeBlocks.count,
+                        distinctEmitterConfigs: configs,
+                        validFraction: q.validSampleFraction,
+                        saturatedSamples: q.saturatedSamples,
+                        flatlineSlots: q.flatlineSlots,
+                        hasClean25HzChannel: clean25,
+                        hasConflictingFrames: false
+                    )
+                    if let existing = v20ByUnix[unix] {
+                        let same = (existing.sampleRateHz == candidate.sampleRateHz
+                            && existing.activeBlockCount == candidate.activeBlockCount
+                            && existing.distinctEmitterConfigs == candidate.distinctEmitterConfigs
+                            && existing.validFraction == candidate.validFraction
+                            && existing.saturatedSamples == candidate.saturatedSamples
+                            && existing.flatlineSlots == candidate.flatlineSlots)
+                        let conflicted = existing.hasConflictingFrames || !same
+                        var winner = prefersV20(candidate, over: existing) ? candidate : existing
+                        winner.hasConflictingFrames = conflicted
+                        v20ByUnix[unix] = winner
+                        if prefersV20(candidate, over: existing) {
+                            v20RecordsByUnix[unix] = v20
+                        }
+                    } else {
+                        v20ByUnix[unix] = candidate
+                        v20RecordsByUnix[unix] = v20
+                    }
+                } else if let v22 = Gen5V22Record.decode(frame) {
+                    let unix = Int(v22.header.unix)
+                    guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
+                    let fields = v22.taggedFields
+                    let accelRMS = fields.flatMap { f -> Double? in
+                        guard f.accelerationAxesG.count == 3, let n = f.accelerationAxesG.first?.count, n > 0 else { return nil }
+                        return NativeDeepTelemetry.Motion.vectorRMS(f.accelerationAxesG, centered: true)
+                    }
+                    let ambigCount = fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0
+                    v22ByUnix[unix] = V22SecondSummary(
+                        unix: unix,
+                        tag: v22.tag,
+                        hasKnownLayout: v22.hasKnownLayout,
+                        hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || v22.queuedOptical != nil,
+                        ambiguousOpticalWindows: ambigCount,
+                        accelCenteredRMSG: accelRMS,
+                        motionDeltaRaw: fields?.motionDeltaRaw,
+                        channelStateRaw: fields?.channelStateRaw,
+                        primaryFlagsRaw: fields?.primaryFlagsRaw
+                    )
+                } else if let v26 = Gen5V26Record.decode(frame) {
+                    let unix = Int(v26.header.unix)
+                    guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
+                    let squares = v26.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
+                    let rms = v26.opticalDeltas.isEmpty ? nil : sqrt(squares / Double(v26.opticalDeltas.count))
+                    let dec = v26.reconstruction
+                    var candidate = V26SecondSummary(
+                        unix: unix,
+                        sampleRateHz: v26.header.ppgSampleRateHz,
+                        pipStateCounter: v26.pipStateCounter,
+                        deltaRMSADC: rms,
+                        outOfRangeCount: dec.outOfRangeCount,
+                        hasAmbiguousDeltas: dec.firstAmbiguousIndex != nil,
+                        accelDeltaG: v26.accelDeltaG,
+                        hasConflictingFrames: false
+                    )
+                    if let existing = v26ByUnix[unix] {
+                        let same = (existing.sampleRateHz == candidate.sampleRateHz
+                            && existing.pipStateCounter == candidate.pipStateCounter
+                            && existing.deltaRMSADC == candidate.deltaRMSADC
+                            && existing.outOfRangeCount == candidate.outOfRangeCount)
+                        let conflicted = existing.hasConflictingFrames || !same
+                        var winner = prefersV26(candidate, over: existing) ? candidate : existing
+                        winner.hasConflictingFrames = conflicted
+                        v26ByUnix[unix] = winner
+                        if prefersV26(candidate, over: existing) {
+                            v26RecordsByUnix[unix] = v26
+                        }
+                    } else {
+                        v26ByUnix[unix] = candidate
+                        v26RecordsByUnix[unix] = v26
+                    }
+                } else if let rawECG = MGRawECGPacket.decodeVerifiedInner(frame) {
+                    let unix = Int(rawECG.strapSeconds)
+                    guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
+                    ecgByUnix[unix] = ECGSecondSummary(
+                        unix: unix,
+                        revision: 16,
+                        qualityCode: rawECG.status.qualityCode,
+                        electrodePresent: rawECG.status.presence,
+                        progressRaw: rawECG.status.progressRaw,
+                        classifierCode: rawECG.status.classifierCode,
+                        sampleCount: rawECG.samples.count,
+                        variabilityRaw: rawECG.status.variabilityRaw,
+                        heartKeyStressRaw: rawECG.status.heartKeyStressRaw
+                    )
+                } else if let filteredECG = MGEcgPacket.decodeVerifiedInner(frame), let status = filteredECG.status {
+                    let unix = Int(filteredECG.strapSeconds)
+                    guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
+                    ecgByUnix[unix] = ECGSecondSummary(
+                        unix: unix,
+                        revision: 17,
+                        qualityCode: status.qualityCode,
+                        electrodePresent: status.presence,
+                        progressRaw: status.progressRaw,
+                        classifierCode: status.classifierCode,
+                        sampleCount: filteredECG.samples.count,
+                        variabilityRaw: status.variabilityRaw,
+                        heartKeyStressRaw: status.heartKeyStressRaw
+                    )
+                }
+            }
+
+            // Replay canonical winning optical records in strict chronological order so
+            // duplicate/out-of-order frames produce deterministic burst candidates.
+            var v20Resp = V20OpticalRespiratoryEvidence()
+            for unix in v20RecordsByUnix.keys.sorted() {
+                if v20ByUnix[unix]?.hasConflictingFrames == true { continue }
+                if let rec = v20RecordsByUnix[unix] { v20Resp.ingest(rec) }
+            }
+            var v26Resp = V26RespiratoryEvidence()
+            for unix in v26RecordsByUnix.keys.sorted() {
+                if v26ByUnix[unix]?.hasConflictingFrames == true { continue }
+                if let rec = v26RecordsByUnix[unix] { v26Resp.ingest(rec) }
+            }
+
+            var v20BurstMap: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
+            for item in persistedV20Bursts {
+                if let cutoff, Int(item.endUnix) < cutoff { continue }
+                v20BurstMap[item.endUnix] = item
+            }
+            for item in v20Resp.acceptedBursts {
+                v20BurstMap[item.endUnix] = item
+            }
+
+            var v26BurstMap: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
+            for item in persistedV26Bursts {
+                if let cutoff, Int(item.endUnix) < cutoff { continue }
+                v26BurstMap[item.endUnix] = item
+            }
+            for item in v26Resp.acceptedBursts {
+                v26BurstMap[item.endUnix] = item
+            }
+
+            return Snapshot(
+                deviceID: deviceID,
+                archiveRevision: archiveRevision,
+                hydrationGeneration: hydrationGeneration,
+                builtAtUnix: Int(now.timeIntervalSince1970),
+                clockReliable: clockReliable,
+                droppedImplausibleClockRecords: droppedClockRecords,
+                v18ByUnix: canonicalV18,
+                imuByUnix: imuByUnix,
+                v20ByUnix: v20ByUnix,
+                v22ByUnix: v22ByUnix,
+                v26ByUnix: v26ByUnix,
+                ecgByUnix: ecgByUnix,
+                v20RespiratoryBursts: v20BurstMap.values.sorted { $0.endUnix < $1.endUnix },
+                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix }
+            )
+        }
     }
-}

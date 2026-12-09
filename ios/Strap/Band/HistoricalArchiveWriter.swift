@@ -34,6 +34,8 @@ final class HistoricalArchiveWriter {
     private var hydrations = 0
     private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
     private var _lastRecoveryAudit: RecoveryAuditReport?
+    private var streamingV26RespBySource: [String: V26RespiratoryEvidence] = [:]
+    private var streamingV20RespBySource: [String: V20OpticalRespiratoryEvidence] = [:]
 
     init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
@@ -137,6 +139,45 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 try self.open().commitRevisionEvidenceBatched(source: source, frames: frames)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    struct RevisionEvidenceSnapshotResult {
+        let counts: [UInt8: Int]
+        let recentFrames: [[UInt8]]
+        let opticalV26Bursts: [V26RespiratoryEvidence.Candidate]
+        let opticalV20Bursts: [V20OpticalRespiratoryEvidence.Candidate]
+    }
+
+    /// Load durable counts, bounded chronological frame tail, AND full-night bounded
+    /// optical respiratory bursts strictly scoped to one concrete device identity.
+    func revisionEvidenceWithOpticalBursts(
+        source: String,
+        revisions: [UInt8] = [16, 17, 20, 21, 22, 26],
+        limitPerRevision: Int = 64,
+        burstLimit: Int = 2048,
+        completion: @escaping (Result<RevisionEvidenceSnapshotResult, Error>) -> Void
+    ) {
+        guard !source.isEmpty else {
+            DispatchQueue.main.async {
+                completion(.success(RevisionEvidenceSnapshotResult(counts: [:], recentFrames: [], opticalV26Bursts: [], opticalV20Bursts: [])))
+            }
+            return
+        }
+        queue.async {
+            let result = Result {
+                let db = try self.open()
+                let counts = try db.revisionEvidenceCounts(source: source)
+                let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
+                return RevisionEvidenceSnapshotResult(
+                    counts: counts,
+                    recentFrames: frames,
+                    opticalV26Bursts: bursts.v26,
+                    opticalV20Bursts: bursts.v20
+                )
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -306,12 +347,32 @@ final class HistoricalArchiveWriter {
                 return (source: source, frames: frames)
             }
         do {
-            let progress = try open().commitReportingProgress(
+            let opened = try open()
+            let progress = try opened.commitReportingProgress(
                 Array(pending.values),
                 token: token,
                 checkpoint: checkpoint,
                 revisionBatches: orderedRevisionBatches
             )
+            // Extract and durably store full-night optical respiratory bursts per source
+            // across incremental chunks so relaunches never truncate to the last 300 frames.
+            for batch in orderedRevisionBatches {
+                var v26State = streamingV26RespBySource[batch.source] ?? V26RespiratoryEvidence()
+                var v20State = streamingV20RespBySource[batch.source] ?? V20OpticalRespiratoryEvidence()
+                let prevV26End = v26State.acceptedBursts.last?.endUnix
+                let prevV20End = v20State.acceptedBursts.last?.endUnix
+                for frame in batch.frames {
+                    if let v26 = Gen5V26Record.decode(frame) { v26State.ingest(v26) }
+                    else if let v20 = Gen5V20Record.decode(frame) { v20State.ingest(v20) }
+                }
+                streamingV26RespBySource[batch.source] = v26State
+                streamingV20RespBySource[batch.source] = v20State
+                let newV26 = prevV26End.map { cut in v26State.acceptedBursts.filter { $0.endUnix > cut } } ?? v26State.acceptedBursts
+                let newV20 = prevV20End.map { cut in v20State.acceptedBursts.filter { $0.endUnix > cut } } ?? v20State.acceptedBursts
+                if !newV26.isEmpty || !newV20.isEmpty {
+                    _ = try? opened.commitOpticalRespiratoryBursts(source: batch.source, v26: newV26, v20: newV20)
+                }
+            }
             pending.removeAll(keepingCapacity: true)
             pendingRevisions.removeAll(keepingCapacity: true)
             return progress
