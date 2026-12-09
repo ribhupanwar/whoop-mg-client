@@ -89,6 +89,40 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+
+    /// Persist CRC-validated Gen5 historical revision frames (`V16/V17/V20/V21/V22/V26`, etc.)
+    /// into SQLite `revision_evidence` without dropping records across incremental drains.
+    func persistRevisionEvidence(source: String,
+                                 frames: [[UInt8]],
+                                 completion: @escaping (Result<Int, Error>) -> Void) {
+        guard !frames.isEmpty else {
+            DispatchQueue.main.async { completion(.success(0)) }
+            return
+        }
+        queue.async {
+            let result = Result {
+                try self.open().commitRevisionEvidenceBatched(source: source, frames: frames)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Load durable counts and a bounded chronological tail of historical revision frames
+    /// so UI telemetry survives relaunch and empty incremental sync passes.
+    func revisionEvidenceSnapshot(source: String? = nil,
+                                  revisions: [UInt8] = [16, 17, 20, 21, 22, 26],
+                                  limitPerRevision: Int = 64,
+                                  completion: @escaping (Result<(counts: [UInt8: Int], recentFrames: [[UInt8]]), Error>) -> Void) {
+        queue.async {
+            let result = Result {
+                let db = try self.open()
+                let counts = try db.revisionEvidenceCounts(source: source)
+                let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                return (counts: counts, recentFrames: frames)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
     func importLegacyLiveRR(_ samples: [LiveSample], completion: @escaping (Result<Int, Error>) -> Void) {
         queue.async {
             self.pendingLegacyLiveRR = samples

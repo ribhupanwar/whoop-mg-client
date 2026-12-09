@@ -602,6 +602,97 @@ final class HistoryDatabase {
         return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
     }
 
+    /// Commits validated Gen5 historical frames in bounded batches (`<= 256` frames,
+    /// `<= 1 MiB` per SQLite transaction) without dropping valid multi-revision packets.
+    @discardableResult
+    func commitRevisionEvidenceBatched(source: String, frames: [[UInt8]]) throws -> Int {
+        guard !frames.isEmpty else { return 0 }
+        var totalInserted = 0
+        var chunk: [[UInt8]] = []
+        var chunkBytes = 0
+        chunk.reserveCapacity(min(256, frames.count))
+        for frame in frames {
+            if frame.count > 4096 || frame.count < 13 {
+                throw Failure(message: "Invalid revision evidence batch")
+            }
+            if !chunk.isEmpty && (chunk.count >= 256 || chunkBytes + frame.count > 1_048_576) {
+                totalInserted += try commitRevisionEvidence(source: source, frames: chunk)
+                chunk.removeAll(keepingCapacity: true)
+                chunkBytes = 0
+            }
+            chunk.append(frame)
+            chunkBytes += frame.count
+        }
+        if !chunk.isEmpty {
+            totalInserted += try commitRevisionEvidence(source: source, frames: chunk)
+        }
+        return totalInserted
+    }
+
+    /// Total durable revision-evidence frame counts grouped by record revision.
+    func revisionEvidenceCounts(source: String? = nil) throws -> [UInt8: Int] {
+        let sql = source == nil
+            ? "SELECT revision, COUNT(*) FROM revision_evidence GROUP BY revision"
+            : "SELECT revision, COUNT(*) FROM revision_evidence WHERE source = ? GROUP BY revision"
+        let st = try prepare(sql)
+        defer { sqlite3_finalize(st) }
+        if let source {
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK else { throw failure() }
+        }
+        var counts: [UInt8: Int] = [:]
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return counts }
+            guard status == SQLITE_ROW else { throw failure() }
+            let rev = sqlite3_column_int(st, 0)
+            let count = Int(sqlite3_column_int64(st, 1))
+            if (0...255).contains(rev), count > 0 {
+                counts[UInt8(rev)] = count
+            }
+        }
+    }
+
+    /// Bounded chronological tail of persisted revision-evidence frames for relaunch hydration.
+    func latestRevisionFrames(source: String? = nil,
+                              revisions: [UInt8],
+                              limitPerRevision: Int = 64) throws -> [[UInt8]] {
+        let limit = max(1, min(limitPerRevision, 256))
+        var rows: [(epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = []
+        let sql = source == nil
+            ? "SELECT epoch, subsec, sequence, payload FROM revision_evidence WHERE revision = ? ORDER BY epoch DESC, subsec DESC, sequence DESC LIMIT ?"
+            : "SELECT epoch, subsec, sequence, payload FROM revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC, subsec DESC, sequence DESC LIMIT ?"
+        let st = try prepare(sql)
+        defer { sqlite3_finalize(st) }
+        for rev in revisions {
+            sqlite3_reset(st)
+            sqlite3_clear_bindings(st)
+            if let source {
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int(st, 2, Int32(rev)) == SQLITE_OK,
+                      sqlite3_bind_int(st, 3, Int32(limit)) == SQLITE_OK else { throw failure() }
+            } else {
+                guard sqlite3_bind_int(st, 1, Int32(rev)) == SQLITE_OK,
+                      sqlite3_bind_int(st, 2, Int32(limit)) == SQLITE_OK else { throw failure() }
+            }
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                let subsec = Int(sqlite3_column_int(st, 1))
+                let seq = sqlite3_column_int64(st, 2)
+                let data = try blob(st, column: 3)
+                rows.append((epoch, subsec, seq, [UInt8](data)))
+            }
+        }
+        rows.sort {
+            if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
+            if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
+            return $0.seq < $1.seq
+        }
+        return rows.map(\.bytes)
+    }
+
     // MARK: - Stress minute persistence
 
     /// Persist scored stress minutes for a model version. Idempotent: a minute

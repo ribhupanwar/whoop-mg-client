@@ -24,6 +24,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let skinTempC: Double?
     let spo2CandidateRaw: Int?
     let spo2CandidateKind: Spo2CandidateKind
+    var batteryVoltageMV: Int? = nil
 
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
@@ -126,7 +127,8 @@ struct NativeSensorSnapshot: Equatable, Codable {
             activityClass: latestSample?.activityClass,
             skinTempC: latestSample?.skinTempC,
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
-            spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent
+            spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
+            batteryVoltageMV: statusPacket?.batteryMV
         )
     }
 }
@@ -226,6 +228,9 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var v22Frames = 0
     private(set) var unknownV22Frames = 0
     private(set) var v26Frames = 0
+    var hasAnyRecords: Bool {
+        rawECGFrames > 0 || v20Frames > 0 || imuFrames > 0 || v22Frames > 0 || v26Frames > 0
+    }
     private(set) var optical: Optical?
     private(set) var motion: Motion?
     private(set) var tagged: Tagged?
