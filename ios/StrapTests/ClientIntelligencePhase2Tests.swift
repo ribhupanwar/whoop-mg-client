@@ -609,7 +609,11 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         // Corrupt SQLite DB directly on disk BEFORE writer opens so open() performs full audit + LiveRR preservation.
         try Data("BROKEN_SQLITE".utf8).write(to: sqliteURL)
         let writer = HistoricalArchiveWriter(url: archiveURL, captureDirectory: captures)
-        let liveRR = LiveRRRecord(unix: baseUnix + 3, receivedAt: Date(), intervalsMS: [915])
+        let liveRR = LiveRRRecord.received(
+            LiveSample(unix: baseUnix + 3, heartRate: 65, rrIntervalsMS: [915]),
+            source: "BAND-ISOLATED-A",
+            at: Date()
+        )
         let recoverDone = expectation(description: "recover audit finished")
         writer.persistLiveRR([liveRR]) { _ in recoverDone.fulfill() }
         wait(for: [recoverDone], timeout: 10)
