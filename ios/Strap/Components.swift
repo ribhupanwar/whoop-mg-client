@@ -809,12 +809,13 @@ struct MetricRow: View {
     var trendUp: Bool? = nil
     var trendFavourable: Bool? = nil
     var showsDisclosure = false
+    var labelScale: CGFloat = 1
 
     var body: some View {
         HStack(spacing: 6) {
             DashboardMetricIcon(symbol: icon)
             Text(title.uppercased())
-                .font(StrapTypography.body(12, weight: .bold))
+                .font(StrapTypography.body(12 * labelScale, weight: .bold))
                 .tracking(0.6)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -848,7 +849,7 @@ struct MetricRow: View {
                 }
                 if let detail {
                     Text(detail)
-                        .font(StrapTypography.metric(11, weight: .regular, compactFallback: true))
+                        .font(StrapTypography.metric(11 * labelScale, weight: .regular, compactFallback: true))
                         .foregroundStyle(detailColor)
                         .multilineTextAlignment(.trailing)
                         .lineLimit(1)

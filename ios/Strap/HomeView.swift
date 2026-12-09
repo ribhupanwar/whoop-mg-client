@@ -52,6 +52,10 @@ struct HomeView: View {
 
     private var demo: Bool { store.isPreview }
 
+    private var homeFontScale: CGFloat {
+        max(0.90, StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth))
+    }
+
     private var previewsActiveRefresh: Bool {
         #if DEBUG
         return demo && ProcessInfo.processInfo.arguments.contains("--preview-home-refresh")
@@ -842,7 +846,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title.uppercased())
-                    .font(StrapTypography.body(12, weight: .bold))
+                    .font(StrapTypography.body(12 * homeFontScale, weight: .bold))
                     .tracking(0.6)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -1337,7 +1341,7 @@ struct HomeView: View {
         return Panel(fill: .appCanvasCard) {
             HStack {
                 Text("TONIGHT'S SLEEP")
-                    .font(StrapTypography.body(12, weight: .bold))
+                    .font(StrapTypography.body(12 * homeFontScale, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(Color.appFG)
                 Spacer()
@@ -1390,7 +1394,7 @@ struct HomeView: View {
             NavigationLink(value: Route.sleepCoach) {
                 Label {
                     Text("EDIT ALARM")
-                        .font(StrapTypography.body(11, weight: .bold))
+                        .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
                         .tracking(0.8)
                 } icon: {
                     Image(systemName: "pencil")
@@ -1422,7 +1426,7 @@ struct HomeView: View {
             ReferencePictogram(symbol: symbol, size: 24)
                 .foregroundStyle(Color.appMuted)
             Text(sleepClockDigits(clock))
-                .font(StrapTypography.metric(22, compactFallback: true))
+                .font(StrapTypography.metric(21.5 * homeFontScale, compactFallback: true))
                 .foregroundStyle(Color.appFG)
                 .fixedSize()
                 .accessibilityLabel(clock)
@@ -1541,7 +1545,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("My Dashboard")
-                    .font(StrapTypography.body(21, weight: .semibold))
+                    .font(StrapTypography.body(21 * homeFontScale, weight: .semibold))
                     .foregroundStyle(Color.appFG)
                     .accessibilityIdentifier("home.dashboard.heading")
                 Spacer()
@@ -1570,7 +1574,7 @@ struct HomeView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-            DashboardRows()
+            DashboardRows(labelScale: homeFontScale)
         }
     }
 
@@ -1598,7 +1602,7 @@ struct HomeView: View {
             HStack(spacing: 6) {
                 RingView(progress: progress, color: color, lineWidth: 2.5, size: 24, centerText: "")
                 Text(title)
-                    .font(StrapTypography.body(11, weight: .bold))
+                    .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
                     .tracking(0.6)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)

@@ -59,9 +59,11 @@ extension Color {
     static let appNavBarBG = appSurface
     static let appCustomizeStart = Color(hex: 0xFF9E80)
     static let appCustomizeEnd = Color(hex: 0x8E24AA)
-    static let appCanvasCard = Color.adaptive(dark: 0xFFFFFF, light: 0xF2F6F7, darkOpacity: 0.10)
+    // Blends to the measured card grays, from #353D40 near the top
+    // through #303539 and down to #282C2F.
+    static let appCanvasCard = Color.adaptive(dark: 0xF8F8F8, light: 0xF2F6F7, darkOpacity: 0.103)
     static let appCanvasControl = Color.adaptive(dark: 0xFFFFFF, light: 0xDDE8EA, darkOpacity: 0.10)
-    static let appHomeHeaderBottom = Color.adaptive(dark: 0x222B31, light: 0xE8EDF0)
+    static let appHomeHeaderBottom = Color.adaptive(dark: 0x222B30, light: 0xE8EDF0)
 }
 
 enum AppLayout {
@@ -166,9 +168,15 @@ extension LinearGradient {
     static var appDeepCanvas: LinearGradient {
         LinearGradient(stops: [
             .init(color: .appCanvasTop, location: 0),
-            .init(color: .appHomeHeaderBottom, location: 0.16),
+            .init(color: Color.adaptive(dark: 0x242D34, light: 0xE4EBEE), location: 0.105),
+            .init(color: .appHomeHeaderBottom, location: 0.156),
+            .init(color: Color.adaptive(dark: 0x20272D, light: 0xE9EEF1), location: 0.195),
+            .init(color: Color.adaptive(dark: 0x1B2228, light: 0xEBF1F2), location: 0.3125),
             .init(color: Color.adaptive(dark: 0x171C20, light: 0xEDF4F4), location: 0.43),
-            .init(color: Color.adaptive(dark: 0x121619, light: 0xF3F7F8), location: 0.75),
+            .init(color: Color.adaptive(dark: 0x13181C, light: 0xEFF5F5), location: 0.547),
+            .init(color: Color.adaptive(dark: 0x12171A, light: 0xF1F6F6), location: 0.625),
+            .init(color: Color.adaptive(dark: 0x121619, light: 0xF3F7F8), location: 0.742),
+            .init(color: Color.adaptive(dark: 0x101417, light: 0xF3F7F8), location: 0.844),
             .init(color: Color.adaptive(dark: 0x101314, light: 0xF3F7F8), location: 1)
         ], startPoint: .top, endPoint: .bottom)
     }
