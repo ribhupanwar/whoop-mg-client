@@ -137,13 +137,27 @@ final class HistoryDatabase {
         return (dbSize, walSize)
     }
 
-    func commitReportingProgress(_ rows: [V18Sample], token: String?, checkpoint: SyncCheckpoint? = nil) throws -> CommitProgress {
+    static func isPersistableRevisionFrame(_ frame: [UInt8]) -> Bool {
+        guard (13...4096).contains(frame.count), frame[0] == 0x2F else { return false }
+        let revisions: Set<UInt8> = [9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26]
+        guard revisions.contains(frame[1]) else { return false }
+        let subsec = UInt16(frame[11]) | (UInt16(frame[12]) << 8)
+        return subsec < 32768
+    }
+
+    func commitReportingProgress(_ rows: [V18Sample],
+                                 token: String?,
+                                 checkpoint: SyncCheckpoint? = nil,
+                                 revisionBatches: [(source: String, frames: [[UInt8]])] = []) throws -> CommitProgress {
         func commitBatch() throws -> CommitProgress {
             let started = Date()
             var result = try transaction {
                 let progress = try insert(rows)
                 if let token { try setMetadata("last_history_chunk", value: token) }
                 if let checkpoint { try writeSyncCheckpoint(checkpoint) }
+                for batch in revisionBatches where !batch.frames.isEmpty {
+                    _ = try insertRevisionEvidenceChunked(source: batch.source, frames: batch.frames)
+                }
                 return progress
             }
             result.transactionDurationSeconds = max(0, Date().timeIntervalSince(started))
@@ -552,6 +566,59 @@ final class HistoryDatabase {
         return changed
     }
 
+    private func insertRevisionEvidenceValidated(source: String, frames: [[UInt8]]) throws -> Int {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              frames.count <= 256, frames.allSatisfy({ (13...4096).contains($0.count) }),
+              frames.reduce(0, { $0 + $1.count }) <= 1_048_576 else {
+            throw Failure(message: "Invalid revision evidence batch")
+        }
+        guard frames.allSatisfy(Self.isPersistableRevisionFrame) else {
+            throw Failure(message: "Unrecognized revision evidence envelope")
+        }
+        func u16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
+        func u32(_ b: [UInt8], _ i: Int) -> UInt32 { UInt32(u16(b, i)) | UInt32(u16(b, i + 2)) << 16 }
+        let st = try prepare("INSERT OR IGNORE INTO revision_evidence(source, revision, epoch, subsec, sequence, payload) VALUES (?, ?, ?, ?, ?, ?)")
+        defer { sqlite3_finalize(st) }
+        var changed = 0
+        for b in frames {
+            sqlite3_reset(st); sqlite3_clear_bindings(st)
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int(st, 2, Int32(b[1])) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, Int64(u32(b, 7))) == SQLITE_OK,
+                  sqlite3_bind_int(st, 4, Int32(u16(b, 11))) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 5, Int64(u32(b, 3))) == SQLITE_OK else { throw failure() }
+            let data = Data(b)
+            let status = data.withUnsafeBytes { sqlite3_bind_blob(st, 6, $0.baseAddress, Int32(data.count), transient) }
+            guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+            changed += Int(sqlite3_changes(db))
+        }
+        return changed
+    }
+
+    private func insertRevisionEvidenceChunked(source: String, frames: [[UInt8]]) throws -> Int {
+        guard !frames.isEmpty else { return 0 }
+        var totalInserted = 0
+        var chunk: [[UInt8]] = []
+        var chunkBytes = 0
+        chunk.reserveCapacity(min(256, frames.count))
+        for frame in frames {
+            if frame.count > 4096 || frame.count < 13 {
+                throw Failure(message: "Invalid revision evidence batch")
+            }
+            if !chunk.isEmpty && (chunk.count >= 256 || chunkBytes + frame.count > 1_048_576) {
+                totalInserted += try insertRevisionEvidenceValidated(source: source, frames: chunk)
+                chunk.removeAll(keepingCapacity: true)
+                chunkBytes = 0
+            }
+            chunk.append(frame)
+            chunkBytes += frame.count
+        }
+        if !chunk.isEmpty {
+            totalInserted += try insertRevisionEvidenceValidated(source: source, frames: chunk)
+        }
+        return totalInserted
+    }
+
     // MARK: - Bounded revision evidence (offline/replay API)
     /// Input must be CRC-validated Gen5 historical inner records. Keep exact
     /// bytes, not invented physiological values. The highest observed time
@@ -563,29 +630,11 @@ final class HistoryDatabase {
               frames.reduce(0, { $0 + $1.count }) <= 1_048_576 else {
             throw Failure(message: "Invalid revision evidence batch")
         }
-        let revisions: Set<UInt8> = [9,10,11,12,16,17,18,19,20,21,22,24,25,26]
-        func u16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
-        func u32(_ b: [UInt8], _ i: Int) -> UInt32 { UInt32(u16(b, i)) | UInt32(u16(b, i + 2)) << 16 }
-        guard frames.allSatisfy({ $0[0] == 0x2f && revisions.contains($0[1]) && u16($0, 11) < 32768 }) else {
+        guard frames.allSatisfy(Self.isPersistableRevisionFrame) else {
             throw Failure(message: "Unrecognized revision evidence envelope")
         }
         return try transaction {
-            let st = try prepare("INSERT OR IGNORE INTO revision_evidence(source, revision, epoch, subsec, sequence, payload) VALUES (?, ?, ?, ?, ?, ?)")
-            defer { sqlite3_finalize(st) }
-            var changed = 0
-            for b in frames {
-                sqlite3_reset(st); sqlite3_clear_bindings(st)
-                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_int(st, 2, Int32(b[1])) == SQLITE_OK,
-                      sqlite3_bind_int64(st, 3, Int64(u32(b, 7))) == SQLITE_OK,
-                      sqlite3_bind_int(st, 4, Int32(u16(b, 11))) == SQLITE_OK,
-                      sqlite3_bind_int64(st, 5, Int64(u32(b, 3))) == SQLITE_OK else { throw failure() }
-                let data = Data(b)
-                let status = data.withUnsafeBytes { sqlite3_bind_blob(st, 6, $0.baseAddress, Int32(data.count), transient) }
-                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
-                changed += Int(sqlite3_changes(db))
-            }
-            return changed
+            try insertRevisionEvidenceValidated(source: source, frames: frames)
         }
     }
 
@@ -600,6 +649,70 @@ final class HistoryDatabase {
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW else { throw failure() }
         return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
+    }
+
+    /// Commits validated Gen5 historical frames in bounded batches (`<= 256` frames,
+    /// `<= 1 MiB` per SQLite transaction) without dropping valid multi-revision packets.
+    @discardableResult
+    func commitRevisionEvidenceBatched(source: String, frames: [[UInt8]]) throws -> Int {
+        guard !frames.isEmpty else { return 0 }
+        return try transaction {
+            try insertRevisionEvidenceChunked(source: source, frames: frames)
+        }
+    }
+
+    /// Total durable revision-evidence frame counts scoped to one concrete device identity.
+    func revisionEvidenceCounts(source: String) throws -> [UInt8: Int] {
+        guard !source.isEmpty else { return [:] }
+        let st = try prepare("SELECT revision, COUNT(*) FROM revision_evidence WHERE source = ? GROUP BY revision")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK else { throw failure() }
+        var counts: [UInt8: Int] = [:]
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return counts }
+            guard status == SQLITE_ROW else { throw failure() }
+            let rev = sqlite3_column_int(st, 0)
+            let count = Int(sqlite3_column_int64(st, 1))
+            if (0...255).contains(rev), count > 0 {
+                counts[UInt8(rev)] = count
+            }
+        }
+    }
+
+    /// Bounded chronological tail of persisted revision-evidence frames for one concrete device identity.
+    func latestRevisionFrames(source: String,
+                              revisions: [UInt8],
+                              limitPerRevision: Int = 64) throws -> [[UInt8]] {
+        guard !source.isEmpty else { return [] }
+        let limit = max(1, min(limitPerRevision, 256))
+        var rows: [(epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = []
+        let sql = "SELECT epoch, subsec, sequence, payload FROM revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC, subsec DESC, sequence DESC LIMIT ?"
+        let st = try prepare(sql)
+        defer { sqlite3_finalize(st) }
+        for rev in revisions {
+            sqlite3_reset(st)
+            sqlite3_clear_bindings(st)
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int(st, 2, Int32(rev)) == SQLITE_OK,
+                  sqlite3_bind_int(st, 3, Int32(limit)) == SQLITE_OK else { throw failure() }
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                let subsec = Int(sqlite3_column_int(st, 1))
+                let seq = sqlite3_column_int64(st, 2)
+                let data = try blob(st, column: 3)
+                rows.append((epoch, subsec, seq, [UInt8](data)))
+            }
+        }
+        rows.sort {
+            if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
+            if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
+            return $0.seq < $1.seq
+        }
+        return rows.map(\.bytes)
     }
 
     // MARK: - Stress minute persistence

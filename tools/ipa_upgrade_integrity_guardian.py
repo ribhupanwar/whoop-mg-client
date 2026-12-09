@@ -1,4 +1,4 @@
-"""IPA Upgrade Integrity Guardian V1.
+"""IPA Upgrade Integrity Guardian V1.1.
 
 Standalone, read-only Python verification tool that compares pre-upgrade and
 post-upgrade STRAP data snapshots to detect unintended changes introduced by
@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
+from decimal import Decimal
 import json
 import plistlib
 import sqlite3
@@ -24,11 +26,24 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_INCONCLUSIVE = 2
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SNAPSHOT_PURPOSE = "strap-upgrade-integrity"
 
 # Manifest keys used to establish device identity across snapshots.
-DEVICE_ID_KEYS = ("device_id", "deviceId", "bundleIdentifier", "device_id_v1")
+DEVICE_ID_KEYS = ("device_id", "deviceId", "device_id_v1")
+DAYS_KEY = "strap.days.v1"
+SUMMARY_KEY = "strap.capture.summary.v1"
+ANALYSIS_KEY = "strap.sleep.analysis.v1"
+CORRECTIONS_KEY = "strap.sleep.time.corrections.v1"
+
+
+class InvalidEvidence(ValueError):
+    """Detected contradictory or invalid persisted evidence."""
+
+
+class MissingEvidence(ValueError):
+    """Required evidence unavailable; cannot certify the upgrade."""
+
 
 
 # --------------------------------------------------------------------------- #
@@ -86,6 +101,7 @@ class SleepSessionRecord:
     is_edited: bool
     timezone_identifier: Optional[str]
     lifecycle_id: str
+    content_hash: Optional[str] = None
 
     @property
     def duration_s(self) -> int:
@@ -152,6 +168,7 @@ class MetricSample:
     value: Optional[float]
     source: Optional[str]
     algorithm_version: Optional[int] = None
+    content_hash: Optional[str] = None
 
 
 @dataclass
@@ -173,14 +190,17 @@ class Snapshot:
     records: dict[int, RecordFingerprint]  # unix -> fingerprint
     sleep_sessions: list[SleepSessionRecord]
     metrics: list[MetricSample]
+    corrections: dict[str, Any] = field(default_factory=dict)
+    auxiliary: dict[str, dict[str, str]] = field(default_factory=dict)
+    issues: list[str] = field(default_factory=list)
+    checkpoint_device_id: Optional[str] = None
 
     @property
     def device_id(self) -> Optional[str]:
-        for key in DEVICE_ID_KEYS:
-            value = self.manifest.get(key)
-            if value:
-                return str(value)
-        return None
+        return self.checkpoint_device_id or next(
+            (self.manifest[k] for k in DEVICE_ID_KEYS
+             if isinstance(self.manifest.get(k), str) and self.manifest[k].strip()), None
+        )
 
     @property
     def algorithm_version(self) -> Optional[int]:
@@ -212,6 +232,7 @@ class VerificationReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
+            "scope": "Persisted evidence only; runtime Recovery, UI scores and physical BLE completeness are not verified.",
             "snapshot_a": self.snapshot_a,
             "snapshot_b": self.snapshot_b,
             "overall": self.overall,
@@ -242,28 +263,51 @@ class VerificationReport:
 # --------------------------------------------------------------------------- #
 # Canonicalization
 # --------------------------------------------------------------------------- #
-def _canonical_bytes(payload: bytes) -> bytes:
-    """Canonicalize a payload for semantic hashing.
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise InvalidEvidence("duplicate JSON key")
+        result[key] = value
+    return result
 
-    JSON payloads are re-serialized with sorted keys and normalized floats so
-    that identical physiological content yields an identical hash regardless of
-    key ordering or float formatting. Non-JSON payloads are hashed as-is.
-    """
-    try:
-        obj = json.loads(payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return payload
 
-    def normalize(node: Any) -> Any:
-        if isinstance(node, float):
-            return round(node, 6)
+def _reject_constant(_):
+    raise InvalidEvidence("non-finite JSON number")
+
+
+def _decode_json(payload):
+    return json.loads(payload, object_pairs_hook=_unique_object,
+                      parse_float=Decimal, parse_constant=_reject_constant)
+
+
+def _fingerprint(value):
+    def normalize(node):
+        if node is None or isinstance(node, (str, bool)):
+            return [type(node).__name__, node]
+        if isinstance(node, (int, Decimal, float)):
+            n = Decimal(str(node)) if isinstance(node, float) else Decimal(node)
+            if not n.is_finite():
+                raise InvalidEvidence("non-finite number")
+            sign, digits, exponent = n.as_tuple()
+            digits = "".join(map(str, digits))
+            if not any(c != "0" for c in digits):
+                return ["number", 0, "0", 0]
+            while digits.endswith("0"):
+                digits = digits[:-1]
+                exponent += 1
+            return ["number", sign, digits, exponent]
         if isinstance(node, dict):
-            return {str(k): normalize(v) for k, v in sorted(node.items(), key=lambda kv: str(kv[0]))}
+            return ["object", [[k, normalize(v)] for k, v in sorted(node.items())]]
         if isinstance(node, list):
-            return [normalize(v) for v in node]
-        return node
+            return ["array", [normalize(v) for v in node]]
+        raise InvalidEvidence("unsupported value type")
+    return _sha256(json.dumps(normalize(value), ensure_ascii=True,
+                              separators=(",", ":")).encode("ascii"))
 
-    return json.dumps(normalize(obj), sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+def _valid_unix(value):
+    return type(value) is int and 0 < value <= 0xffffffff
 
 
 def _sha256(data: bytes) -> str:
@@ -274,13 +318,44 @@ def _sha256(data: bytes) -> str:
 # Snapshot loading (read-only)
 # --------------------------------------------------------------------------- #
 def _load_manifest(snapshot_dir: Path) -> dict[str, Any]:
-    manifest_path = snapshot_dir / "manifest.json"
-    if manifest_path.exists():
-        try:
-            return json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-    return {}
+    manifest = _decode_json((snapshot_dir / "manifest.json").read_bytes())
+    if not isinstance(manifest, dict):
+        raise InvalidEvidence("invalid manifest")
+    if manifest.get("formatVersion") != 1 or manifest.get("purpose") not in ("diagnostics", "strap-backup"):
+        raise MissingEvidence("native STRAP export manifest required")
+    if type(manifest.get("algorithmVersion")) is not int or manifest["algorithmVersion"] <= 0:
+        raise MissingEvidence("algorithm version unavailable")
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        raise MissingEvidence("manifest file inventory missing")
+    seen = set()
+    for item in files:
+        if not isinstance(item, dict):
+            raise InvalidEvidence("invalid manifest entry")
+        name = item.get("path")
+        if not isinstance(name, str) or not name or any(p in ("", ".", "..") for p in name.split("/")) or "\\" in name or ":" in name:
+            raise InvalidEvidence("unsafe manifest path")
+        if name in seen:
+            raise InvalidEvidence("duplicate manifest entry")
+        seen.add(name)
+        if name.startswith("source-inventory/"):
+            continue  # Original live sidecar observations, not snapshot files.
+        target = snapshot_dir.joinpath(*name.split("/"))
+        if any(p.is_symlink() for p in (target, *target.parents)):
+            raise InvalidEvidence("symbolic link in snapshot evidence")
+        if not target.is_file():
+            raise MissingEvidence("manifest-listed file missing")
+        digest = hashlib.sha256()
+        with target.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if type(item.get("bytes")) is not int or item["bytes"] != target.stat().st_size or item.get("sha256") != digest.hexdigest():
+            raise InvalidEvidence("manifest checksum or size mismatch")
+    if not {"history.sqlite", "persisted-records.plist"} <= seen:
+        raise MissingEvidence("history and persisted-record checksums required")
+    if any((snapshot_dir / ("history.sqlite" + suffix)).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise MissingEvidence("use exported standalone SQLite, not live database sidecars")
+    return manifest
 
 
 def load_history_records(snapshot_dir: Path) -> tuple[dict[int, RecordFingerprint], Optional[str]]:
@@ -293,7 +368,10 @@ def load_history_records(snapshot_dir: Path) -> tuple[dict[int, RecordFingerprin
 
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+        conn.execute("PRAGMA query_only=ON")
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise InvalidEvidence("SQLite integrity check failed")
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute(
@@ -303,15 +381,21 @@ def load_history_records(snapshot_dir: Path) -> tuple[dict[int, RecordFingerprin
             return records, "history_sample table missing"
         cur.execute("SELECT unix, payload FROM history_sample ORDER BY unix")
         for row in cur.fetchall():
-            unix = int(row["unix"])
-            payload = row["payload"]
-            if isinstance(payload, str):
-                payload = payload.encode("utf-8")
-            elif payload is None:
-                continue
-            raw_bytes = bytes(payload)
+            unix, payload = row["unix"], row["payload"]
+            if not _valid_unix(unix) or unix in records:
+                raise InvalidEvidence("invalid or duplicate historical timestamp")
+            if not isinstance(payload, (bytes, str)) or not payload:
+                raise InvalidEvidence("missing historical payload")
+            raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
+            obj = _decode_json(raw_bytes)
+            if not isinstance(obj, dict) or not isinstance(obj.get("header"), dict):
+                raise InvalidEvidence("malformed historical payload")
+            if type(obj["header"].get("unix")) is not int or obj["header"]["unix"] != unix:
+                raise InvalidEvidence("timestamp differs from payload header")
+            if type(obj.get("heartRate")) is not int or not isinstance(obj.get("rrIntervalsMS"), list):
+                raise InvalidEvidence("required sample fields missing")
             raw_hash = _sha256(raw_bytes)
-            semantic_hash = _sha256(_canonical_bytes(raw_bytes))
+            semantic_hash = _fingerprint(obj)
             records[unix] = RecordFingerprint(
                 unix=unix,
                 semantic_hash=semantic_hash,
@@ -327,122 +411,176 @@ def load_history_records(snapshot_dir: Path) -> tuple[dict[int, RecordFingerprin
     return records, None
 
 
-def _decode_sleep_session(obj: dict[str, Any]) -> Optional[SleepSessionRecord]:
-    try:
-        source_start = int(obj["sourceStartUnix"])
-        start = int(obj["startUnix"])
-        end = int(obj["endUnix"])
-        version = int(obj.get("version", 0))
-        is_edited = bool(obj.get("isEdited", False))
-        tz = obj.get("timezoneIdentifier")
-        lifecycle = obj.get("lifecycleID") or f"{source_start}-{end}"
-        return SleepSessionRecord(
-            source_start_unix=source_start,
-            start_unix=start,
-            end_unix=end,
-            version=version,
-            is_edited=is_edited,
-            timezone_identifier=tz,
-            lifecycle_id=str(lifecycle),
-        )
-    except (KeyError, TypeError, ValueError):
-        return None
+def _decode_sleep_session(obj: dict[str, Any]) -> SleepSessionRecord:
+    if not isinstance(obj, dict):
+        raise InvalidEvidence("invalid sleep session")
+    source, start, end = (obj.get(k) for k in ("sourceStartUnix", "startUnix", "endUnix"))
+    version, edited = obj.get("version"), obj.get("isEdited")
+    if not all(_valid_unix(v) for v in (source, start, end)) or end <= start:
+        raise InvalidEvidence("invalid sleep boundaries")
+    if type(version) is not int or version <= 0 or type(edited) is not bool:
+        raise InvalidEvidence("invalid sleep version or edit flag")
+    tz = obj.get("timezoneIdentifier")
+    if tz is not None and not isinstance(tz, str):
+        raise InvalidEvidence("invalid sleep timezone")
+    lifecycle = f"{source}-{end}"
+    if obj.get("lifecycleID", lifecycle) != lifecycle:
+        raise InvalidEvidence("invalid sleep lifecycle identity")
+    # Only version is excluded: authorization cannot waive changed stages,
+    # source bounds, corrections, heart-rate samples or other content.
+    content_hash = _fingerprint({k: v for k, v in obj.items() if k != "version"})
+    return SleepSessionRecord(source, start, end, version, edited, tz, lifecycle, content_hash)
+
+
+def _load_preferences(snapshot_dir: Path):
+    prefs = plistlib.loads((snapshot_dir / "persisted-records.plist").read_bytes())
+    if not isinstance(prefs, dict):
+        raise InvalidEvidence("invalid persisted preferences")
+    return {k: _decode_json(v) if isinstance(v, bytes) else v
+            for k, v in prefs.items()
+            if k in (DAYS_KEY, SUMMARY_KEY, ANALYSIS_KEY, CORRECTIONS_KEY)}
 
 
 def load_sleep_sessions(snapshot_dir: Path) -> list[SleepSessionRecord]:
-    vault = snapshot_dir / "sleep-recovery"
-    sessions: list[SleepSessionRecord] = []
-    if not vault.exists():
-        return sessions
-    for entry in sorted(vault.iterdir()):
-        if entry.is_file() and entry.suffix.lower() == ".json":
-            try:
-                obj = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            session = _decode_sleep_session(obj)
-            if session is not None:
-                sessions.append(session)
-    sessions.sort(key=lambda s: (s.source_start_unix, s.start_unix))
-    return sessions
+    # Actual canonical sessions live in the saved capture summary.
+    # The sleep-recovery vault contains replaced caches, not independent nights.
+    summary = _load_preferences(snapshot_dir).get(SUMMARY_KEY)
+    if summary is None:
+        return []
+    if not isinstance(summary, dict) or not isinstance(summary.get("sleepSessions"), list):
+        raise MissingEvidence("canonical sleep session collection unavailable")
+    sessions = [_decode_sleep_session(row) for row in summary["sleepSessions"]]
+    if len({s.lifecycle_id for s in sessions}) != len(sessions):
+        raise InvalidEvidence("duplicate canonical sleep identity")
+    return sorted(sessions, key=lambda s: (s.source_start_unix, s.start_unix))
 
 
 def load_persisted_metrics(snapshot_dir: Path) -> list[MetricSample]:
-    """Read persisted HRV/RHR/Recovery/Strain from persisted-records.plist if present."""
-    plist_path = snapshot_dir / "persisted-records.plist"
-    metrics: list[MetricSample] = []
-    if not plist_path.exists():
-        return metrics
-    try:
-        data = plistlib.loads(plist_path.read_bytes())
-    except (OSError, ValueError) as exc:
-        # Unreadable persisted-record evidence is an incomplete input.
-        metrics.append(
-            MetricSample(name="_persisted_records", date="", value=None, source="persisted-records.plist")
-        )
-        return metrics
-    if not isinstance(data, dict):
-        return metrics
-
-    metric_keys = {
-        "strap.days.v1": "days",
-        "strap.sleep.analysis.v1": "sleep_analysis",
-        "strap.capture.summary.v1": "capture_summary",
-        "strap.hrv.v1": "hrv",
-        "strap.rhr.v1": "rhr",
-        "strap.recovery.v1": "recovery",
-        "strap.strain.v1": "strain",
-    }
-    for key, label in metric_keys.items():
-        if key not in data:
-            continue
-        value = data[key]
-        samples = _extract_metric_samples(value, label)
-        metrics.extend(samples)
+    prefs = _load_preferences(snapshot_dir)
+    days = prefs.get(DAYS_KEY, [])
+    if not isinstance(days, list):
+        raise InvalidEvidence("invalid day metrics collection")
+    metrics = []
+    seen = set()
+    for row in days:
+        if not isinstance(row, dict) or not isinstance(row.get("dateKey"), str) or not row["dateKey"]:
+            raise InvalidEvidence("day metric identity missing")
+        day = row["dateKey"]
+        if day in seen:
+            raise InvalidEvidence("duplicate day metric identity")
+        seen.add(day)
+        source = row.get("source", row.get("state"))
+        if source is not None and not isinstance(source, str):
+            raise InvalidEvidence("invalid metric source")
+        for key in ("lnRMSSD", "restingHR", "strain", "sleepHours", "sleepPerformancePct"):
+            if key in row:
+                value = row[key]
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float, Decimal)) or not math.isfinite(float(value))):
+                    raise InvalidEvidence("invalid persisted metric value")
+                metrics.append(MetricSample(key, day, None if value is None else float(value), source,
+                                            content_hash=_fingerprint(value)))
+        metrics.append(MetricSample("day_record", day, None, source,
+                                    content_hash=_fingerprint(row)))
+    analysis = prefs.get(ANALYSIS_KEY)
+    if analysis is not None:
+        if not isinstance(analysis, dict):
+            raise InvalidEvidence("invalid saved sleep analysis")
+        metrics.append(MetricSample("saved_sleep_analysis", "latest", None, ANALYSIS_KEY,
+                                    content_hash=_fingerprint(analysis)))
     return metrics
 
 
-def _extract_metric_samples(value: Any, label: str) -> list[MetricSample]:
-    samples: list[MetricSample] = []
-    if isinstance(value, list):
-        for item in value:
-            if isinstance(item, dict):
-                samples.append(_metric_from_dict(item, label))
-    elif isinstance(value, dict):
-        samples.append(_metric_from_dict(value, label))
-    return samples
-
-
-def _metric_from_dict(obj: dict[str, Any], label: str) -> MetricSample:
-    name = obj.get("name") or obj.get("metric") or label
-    date = obj.get("date") or obj.get("day") or obj.get("unix")
-    value = obj.get("value") or obj.get("score") or obj.get("hrv") or obj.get("rhr") or obj.get("strain")
-    source = obj.get("source") or obj.get("device")
+def _load_auxiliary(snapshot_dir: Path):
+    """Preserve additional retained records according to their actual keys."""
+    db_path = snapshot_dir / "history.sqlite"
+    auxiliary = {}
+    device = None
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        value_f = float(value) if value is not None else None
-    except (TypeError, ValueError):
-        value_f = None
-    return MetricSample(
-        name=str(name),
-        date=str(date) if date is not None else "",
-        value=value_f,
-        source=str(source) if source is not None else None,
-        algorithm_version=None,
-    )
+        conn.execute("PRAGMA query_only=ON")
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "history_sync_checkpoint" in names:
+            ids = conn.execute("SELECT device_identifier FROM history_sync_checkpoint").fetchall()
+            if len(ids) > 1:
+                raise InvalidEvidence("duplicate sync checkpoint")
+            if ids:
+                device = ids[0][0]
+                if device is not None and (not isinstance(device, str) or not device.strip()):
+                    raise InvalidEvidence("invalid checkpoint device identity")
+        for name, query in (
+            ("live_rr_record", "SELECT source_id, unix, payload FROM live_rr_record"),
+            ("revision_evidence", "SELECT source, revision, epoch, subsec, sequence, payload FROM revision_evidence"),
+        ):
+            if name not in names:
+                continue
+            rows = {}
+            for row in conn.execute(query):
+                payload = row[-1]
+                if not isinstance(payload, bytes) or not payload or not isinstance(row[0], str) or not row[0]:
+                    raise InvalidEvidence("malformed auxiliary record")
+                if name == "live_rr_record":
+                    obj = _decode_json(payload)
+                    if not _valid_unix(row[1]) or not isinstance(obj, dict) or obj.get("id") != row[0] or not isinstance(obj.get("source"), str) or not isinstance(obj.get("sample"), dict) or obj["sample"].get("unix") != row[1]:
+                        raise InvalidEvidence("live RR identity or timestamp mismatch")
+                    key, digest = row[0], _fingerprint([row[1], obj])
+                else:
+                    if not _valid_unix(row[2]) or len(payload) < 13 or (
+                        payload[1], int.from_bytes(payload[7:11], "little"),
+                        int.from_bytes(payload[11:13], "little"), int.from_bytes(payload[3:7], "little")
+                    ) != row[1:5]:
+                        raise InvalidEvidence("native revision header mismatch")
+                    digest = _sha256(payload)
+                    # Payload is part of the actual revision_evidence primary key.
+                    key = _fingerprint([*row[:-1], digest])
+                if key in rows:
+                    raise InvalidEvidence("duplicate auxiliary archive identity")
+                rows[key] = digest
+            auxiliary[name] = rows
+    finally:
+        conn.close()
+    return auxiliary, device
 
 
 def load_snapshot(snapshot_dir: Path) -> Snapshot:
     manifest = _load_manifest(snapshot_dir)
-    records, _err = load_history_records(snapshot_dir)
-    sleep_sessions = load_sleep_sessions(snapshot_dir)
+    records, err = load_history_records(snapshot_dir)
+    if err:
+        raise MissingEvidence(err)
+    inventory = manifest.get("database")
+    if not isinstance(inventory, dict) or type(inventory.get("rows")) is not int:
+        raise MissingEvidence("database inventory unavailable")
+    if inventory["rows"] != len(records):
+        raise InvalidEvidence("database inventory count mismatch")
+    prefs = _load_preferences(snapshot_dir)
+    sessions = load_sleep_sessions(snapshot_dir)
     metrics = load_persisted_metrics(snapshot_dir)
-    return Snapshot(
-        path=snapshot_dir,
-        manifest=manifest,
-        records=records,
-        sleep_sessions=sleep_sessions,
-        metrics=metrics,
-    )
+    auxiliary, device = _load_auxiliary(snapshot_dir)
+    auxiliary["sleep-recovery"] = {f["path"]: f["sha256"] for f in manifest["files"]
+                                  if f["path"].startswith("sleep-recovery/")}
+    corrections = prefs.get(CORRECTIONS_KEY, {})
+    if not isinstance(corrections, dict):
+        raise InvalidEvidence("invalid manual correction store")
+    for key, times in corrections.items():
+        if not isinstance(key, str) or not key.isdecimal() or not _valid_unix(int(key)) or not isinstance(times, list) or len(times) != 2 or not all(_valid_unix(v) for v in times) or not 0 < times[1] - times[0] <= 86400:
+            raise InvalidEvidence("malformed manual correction")
+    identities = {manifest[k] for k in DEVICE_ID_KEYS if isinstance(manifest.get(k), str) and manifest[k].strip()}
+    if device:
+        identities.add(device)
+    if len(identities) > 1:
+        raise InvalidEvidence("manifest/checkpoint identity conflict")
+    issues = []
+    if not records:
+        issues.append("no historical seconds")
+    if not sessions:
+        issues.append("no canonical sleep sessions")
+    if not any(m.name == "day_record" for m in metrics):
+        issues.append("no day metrics")
+    if any(s.is_edited and [s.start_unix, s.end_unix] not in corrections.values() for s in sessions):
+        issues.append("edited sleep without matching correction evidence")
+    if not device:
+        issues.append("database device identity unavailable")
+    return Snapshot(snapshot_dir, manifest, records, sessions, metrics,
+                    corrections, auxiliary, issues, device)
 
 
 # --------------------------------------------------------------------------- #
@@ -487,6 +625,8 @@ def _sleep_diff_reasons(x: SleepSessionRecord, y: SleepSessionRecord) -> list[tu
         reasons.append((f"manual correction flag {x.is_edited} -> {y.is_edited}", False))
     if x.timezone_identifier != y.timezone_identifier:
         reasons.append((f"timezone {x.timezone_identifier} -> {y.timezone_identifier}", False))
+    if x.content_hash != y.content_hash:
+        reasons.append(("persisted sleep content changed", False))
     return reasons
 
 
@@ -534,7 +674,7 @@ def compare_metrics(a: Snapshot, b: Snapshot) -> list[MetricDiff]:
             md.missing_in_a.append(b_named[k])
         for k in sorted(set(a_named) & set(b_named)):
             x, y = a_named[k], b_named[k]
-            if x.value != y.value:
+            if (x.value, x.source, x.algorithm_version, x.content_hash) != (y.value, y.source, y.algorithm_version, y.content_hash):
                 md.modified.append((x, y))
         diffs.append(md)
     return diffs
@@ -559,7 +699,7 @@ def _device_identity(a: Snapshot, b: Snapshot) -> Optional[tuple[str, str]]:
     return None
 
 
-def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> VerificationReport:
+def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path, *, authorized_migration: Optional[tuple[int, int]] = None) -> VerificationReport:
     a_path = Path(snapshot_a_dir).resolve()
     b_path = Path(snapshot_b_dir).resolve()
 
@@ -567,16 +707,16 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> Verificati
         snapshot_a=str(a_path), snapshot_b=str(b_path), overall="INCONCLUSIVE", exit_code=EXIT_INCONCLUSIVE
     )
 
-    # Load snapshots (read-only).
     try:
         a = load_snapshot(a_path)
-    except OSError as exc:
-        report.checks.append(CheckResult("load_snapshot_a", "INCONCLUSIVE", {"error": str(exc)}))
-        return report
-    try:
         b = load_snapshot(b_path)
-    except OSError as exc:
-        report.checks.append(CheckResult("load_snapshot_b", "INCONCLUSIVE", {"error": str(exc)}))
+    except InvalidEvidence as exc:
+        report.checks.append(CheckResult("snapshot_evidence", "FAIL", {"error": str(exc)}))
+        report.overall, report.exit_code = "FAIL", EXIT_FAIL
+        return report
+    except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error, plistlib.InvalidFileException) as exc:
+        report.checks.append(CheckResult("snapshot_evidence", "INCONCLUSIVE",
+            {"reason": str(exc) if isinstance(exc, MissingEvidence) else "unreadable or unsupported snapshot"}))
         return report
 
     # 1. Reject unrelated / incomplete inputs.
@@ -596,23 +736,9 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> Verificati
         # Different builds are expected across an upgrade; allowed.
         pass
 
-    a_empty = not a.records and not a.sleep_sessions
-    b_empty = not b.records and not b.sleep_sessions
-    if a_empty or b_empty:
-        report.checks.append(
-            CheckResult(
-                "snapshot_completeness",
-                "INCONCLUSIVE",
-                {
-                    "empty_a": a_empty,
-                    "empty_b": b_empty,
-                    "reason": "one snapshot has no verifiable records",
-                },
-            )
-        )
-        report.overall = "INCONCLUSIVE"
-        report.exit_code = EXIT_INCONCLUSIVE
-        return report
+    issues = [*("pre: " + i for i in a.issues), *("post: " + i for i in b.issues)]
+    report.checks.append(CheckResult("snapshot_completeness", "INCONCLUSIVE" if issues else "PASS",
+                                    {"missing_evidence": issues}))
 
     report.checks.append(
         CheckResult("snapshot_compatibility", "PASS", {"device_a": a.device_id, "device_b": b.device_id})
@@ -640,10 +766,13 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> Verificati
     # 4. Migration context.
     a_ver = a.algorithm_version
     b_ver = b.algorithm_version
-    migration_authorized = bool(a.manifest.get("authorizedMigration")) or bool(
-        b.manifest.get("authorizedMigration")
-    )
     version_bump = a_ver is not None and b_ver is not None and b_ver > a_ver
+    migration_authorized = version_bump and authorized_migration == (a_ver, b_ver)
+    version_transitions_allowed = migration_authorized and all(
+        x.version == y.version or (x.version, y.version) == authorized_migration
+        for x, y, _ in sleep.matched
+    )
+    migration_fail = a_ver != b_ver and not migration_authorized
     report.migration = {
         "algorithm_version_a": a_ver,
         "algorithm_version_b": b_ver,
@@ -653,7 +782,7 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> Verificati
 
     # Sleep unintended change: boundary/correction changes always fail.
     # Version changes count as unintended only when migration is NOT authorized.
-    sleep_version_unauthorized = sleep.version_changes > 0 and not migration_authorized
+    sleep_version_unauthorized = sleep.version_changes > 0 and not version_transitions_allowed
     sleep_fail = sleep.boundary_or_correction_change or sleep_version_unauthorized
 
     report.checks.append(
@@ -667,7 +796,7 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> Verificati
             "version_changes": sleep.version_changes,
         })
     )
-    report.checks.append(CheckResult("algorithm_migration", "PASS", report.migration))
+    report.checks.append(CheckResult("algorithm_migration", "FAIL" if migration_fail else "PASS", report.migration))
 
     # 5. Metrics comparison.
     metrics = compare_metrics(a, b)
@@ -680,24 +809,28 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path) -> Verificati
         })
     )
 
-    # 6. Overall.
-    any_fail = hist_fail or sleep_fail or metrics_fail
-    if any_fail:
-        if version_bump and not migration_authorized:
-            report.checks.append(
-                CheckResult(
-                    "migration_authorization",
-                    "FAIL",
-                    {
-                        "reason": "algorithm version bump without explicit authorizedMigration marker"
-                    },
-                )
-            )
-        report.overall = "FAIL"
-        report.exit_code = EXIT_FAIL
+    # 6. Retain correction authority and archived auxiliary evidence.
+    correction_fail = a.corrections != b.corrections
+    report.checks.append(CheckResult("manual_corrections", "FAIL" if correction_fail else "PASS",
+                                     {"pre_count": len(a.corrections), "post_count": len(b.corrections)}))
+    auxiliary_fail = False
+    for name in sorted(set(a.auxiliary) | set(b.auxiliary) | {"live_rr_record", "revision_evidence"}):
+        before, after = a.auxiliary.get(name), b.auxiliary.get(name)
+        if before is None:
+            issues.append("pre: auxiliary evidence unavailable: " + name)
+            status, lost, changed = "INCONCLUSIVE", 0, 0
+        else:
+            lost = len(set(before) - set(after or {}))
+            changed = sum(before[k] != after[k] for k in before.keys() & after.keys()) if after is not None else 0
+            status = "FAIL" if after is None or lost or changed else "PASS"
+            auxiliary_fail |= status == "FAIL"
+        report.checks.append(CheckResult(name, status, {"missing": lost, "changed": changed}))
+    if hist_fail or sleep_fail or metrics_fail or migration_fail or correction_fail or auxiliary_fail:
+        report.overall, report.exit_code = "FAIL", EXIT_FAIL
+    elif issues:
+        report.overall, report.exit_code = "INCONCLUSIVE", EXIT_INCONCLUSIVE
     else:
-        report.overall = "PASS"
-        report.exit_code = EXIT_PASS
+        report.overall, report.exit_code = "PASS", EXIT_PASS
 
     return report
 
@@ -711,7 +844,7 @@ def render_json(report: VerificationReport) -> str:
 
 def render_human(report: VerificationReport) -> str:
     lines: list[str] = []
-    lines.append("IPA Upgrade Integrity Guardian V1")
+    lines.append("IPA Upgrade Integrity Guardian V1.1 — persisted evidence only")
     lines.append("=" * 40)
     lines.append(f"Snapshot A: {report.snapshot_a}")
     lines.append(f"Snapshot B: {report.snapshot_b}")
@@ -745,7 +878,7 @@ def render_human(report: VerificationReport) -> str:
         lines.append(
             f"  sessions A: {len(s.sessions_a)}  B: {len(s.sessions_b)}  matched: {len(s.matched)}"
         )
-        lines.append(f"  missing in B: {len(s.missing_in_a)}  missing in A: {len(s.missing_in_b)}")
+        lines.append(f"  missing in B: {len(s.missing_in_b)}  missing in A: {len(s.missing_in_a)}")
         for x, y, reasons in s.matched:
             if reasons:
                 lines.append(f"  {x.lifecycle_id}:")
@@ -773,14 +906,17 @@ def render_human(report: VerificationReport) -> str:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="IPA Upgrade Integrity Guardian V1")
+    parser = argparse.ArgumentParser(description="IPA Upgrade Integrity Guardian V1.1")
     parser.add_argument("snapshot_a", help="Path to pre-upgrade STRAP snapshot directory")
     parser.add_argument("snapshot_b", help="Path to post-upgrade STRAP snapshot directory")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON report")
     parser.add_argument("--output", help="Write report to file instead of stdout")
+    parser.add_argument("--authorize-migration", type=int, nargs=2, metavar=("FROM", "TO"),
+                        help="Authorize only this increasing version transition")
     args = parser.parse_args(argv)
 
-    report = verify(args.snapshot_a, args.snapshot_b)
+    report = verify(args.snapshot_a, args.snapshot_b,
+                    authorized_migration=tuple(args.authorize_migration) if args.authorize_migration else None)
 
     text = render_json(report) if args.json else render_human(report)
     if args.output:

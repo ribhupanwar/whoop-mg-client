@@ -15,6 +15,8 @@ behaviour across the seven acceptance scenarios:
 from __future__ import annotations
 
 import json
+import hashlib
+import plistlib
 import sqlite3
 import sys
 import tempfile
@@ -60,22 +62,49 @@ def make_snapshot(
     conn = sqlite3.connect(str(db))
     try:
         conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+        conn.execute("CREATE TABLE live_rr_record (source_id TEXT PRIMARY KEY, unix INTEGER NOT NULL, payload BLOB NOT NULL)")
+        conn.execute("CREATE TABLE revision_evidence (source TEXT, revision INTEGER, epoch INTEGER, subsec INTEGER, sequence INTEGER, payload BLOB, PRIMARY KEY(source, revision, epoch, subsec, sequence, payload))")
+        conn.execute("CREATE TABLE history_sync_checkpoint (id INTEGER PRIMARY KEY, device_identifier TEXT)")
+        if manifest and manifest.get("deviceId"):
+            conn.execute("INSERT INTO history_sync_checkpoint VALUES (1, ?)", (manifest["deviceId"],))
         for unix, payload in records:
-            conn.execute("INSERT INTO history_sample (unix, payload) VALUES (?, ?)", (unix, json.dumps(payload, sort_keys=True).encode("utf-8")))
+            native = json.loads(_payload(payload.get("heartRate", 60), unix))
+            native.update(payload)
+            conn.execute("INSERT INTO history_sample VALUES (?, ?)", (unix, json.dumps(native, sort_keys=True).encode()))
         conn.commit()
     finally:
         conn.close()
 
-    if sleep_sessions:
-        vault = snap / "sleep-recovery"
-        vault.mkdir(parents=True, exist_ok=True)
-        for idx, session in enumerate(sleep_sessions):
-            (vault / f"session-{idx}.json").write_text(json.dumps(session, sort_keys=True), encoding="utf-8")
-
-    if manifest is not None:
-        (snap / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-
+    sessions = sleep_sessions or []
+    days = [{"dateKey": "2023-11-15", "state": "sleep", "lnRMSSD": 3.2,
+             "restingHR": 50, "strain": 0, "sleepHours": 8, "sleepPerformancePct": 90}]
+    prefs = {
+        "strap.capture.summary.v1": json.dumps({"sleepSessions": sessions}).encode(),
+        "strap.days.v1": json.dumps(days).encode(),
+        "strap.sleep.analysis.v1": json.dumps({"performancePct": 90}).encode(),
+        "strap.sleep.time.corrections.v1": {
+            str(s["sourceStartUnix"]): [s["startUnix"], s["endUnix"]]
+            for s in sessions if s["isEdited"]
+        },
+    }
+    (snap / "persisted-records.plist").write_bytes(plistlib.dumps(prefs))
+    native_manifest = dict(manifest or {})
+    native_manifest.update(formatVersion=1, purpose="diagnostics",
+                           database={"rows": len(records)})
+    _refresh_manifest(snap, native_manifest)
     return snap
+
+
+def _refresh_manifest(snap, manifest=None):
+    if manifest is None:
+        manifest = json.loads((snap / "manifest.json").read_text())
+    manifest["files"] = []
+    for path in sorted(snap.rglob("*")):
+        if path.is_file() and path.name != "manifest.json":
+            data = path.read_bytes()
+            manifest["files"].append({"path": path.relative_to(snap).as_posix(),
+                                      "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    (snap / "manifest.json").write_text(json.dumps(manifest))
 
 
 def sleep_session(source_start: int, start: int, end: int, version: int = 14, edited: bool = False,
@@ -166,9 +195,9 @@ class TestIPAUpgradeIntegrityGuardian(unittest.TestCase):
         post_manifest = {"algorithmVersion": 15, "deviceId": "dev-1", "build": "b2", "authorizedMigration": True}
         a = make_snapshot(self.tmp, "pre", records, pre_sessions, pre_manifest)
         b = make_snapshot(self.tmp, "post", records, post_sessions, post_manifest)
-        code = self._exit(a, b)
-        self.assertEqual(code, EXIT_PASS)
-        report = verify(str(a), str(b))
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+        report = verify(str(a), str(b), authorized_migration=(14, 15))
+        self.assertEqual(report.exit_code, EXIT_PASS)
         self.assertTrue(report.migration["authorized_migration"])
         self.assertTrue(report.migration["version_bump"])
 
@@ -191,6 +220,131 @@ class TestIPAUpgradeIntegrityGuardian(unittest.TestCase):
         (b / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         code = self._exit(a, b)
         self.assertEqual(code, EXIT_INCONCLUSIVE)
+
+    def _pair(self, edited=False):
+        rows = [(BASE_UNIX + i, {"heartRate": 60, "dynamicAccelG": 0.0000001}) for i in range(3)]
+        sessions = [sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800, edited=edited)]
+        manifest = {"algorithmVersion": 14, "deviceId": "band-a", "build": "b1"}
+        return (make_snapshot(self.tmp, "a", rows, sessions, manifest),
+                make_snapshot(self.tmp, "b", rows, sessions, manifest))
+
+    def _prefs(self, snap, mutate):
+        path = snap / "persisted-records.plist"
+        data = plistlib.loads(path.read_bytes())
+        mutate(data)
+        path.write_bytes(plistlib.dumps(data))
+        _refresh_manifest(snap)
+
+    def _db(self, snap, sql, args=()):
+        conn = sqlite3.connect(snap / "history.sqlite")
+        try:
+            conn.execute(sql, args)
+            conn.commit()
+        finally:
+            conn.close()
+        _refresh_manifest(snap)
+
+    def test_missing_preferences_inconclusive(self):
+        a, b = self._pair()
+        (b / "persisted-records.plist").unlink()
+        _refresh_manifest(b)
+        self.assertEqual(self._exit(a, b), EXIT_INCONCLUSIVE)
+
+    def test_bundle_identifier_is_not_band_identity(self):
+        a, b = self._pair()
+        for snap in (a, b):
+            self._db(snap, "DELETE FROM history_sync_checkpoint")
+            m = json.loads((snap / "manifest.json").read_text())
+            m.pop("deviceId")
+            m["bundleIdentifier"] = "com.strap"
+            _refresh_manifest(snap, m)
+        self.assertEqual(self._exit(a, b), EXIT_INCONCLUSIVE)
+
+    def test_device_checkpoint_mismatch(self):
+        a, b = self._pair()
+        self._db(b, "UPDATE history_sync_checkpoint SET device_identifier='band-b'")
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_duplicate_days(self):
+        a, b = self._pair()
+        def duplicate(p):
+            days = json.loads(p["strap.days.v1"])
+            p["strap.days.v1"] = json.dumps(days + days).encode()
+        self._prefs(b, duplicate)
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_zero_and_null_are_distinct(self):
+        a, b = self._pair()
+        def change(p):
+            days = json.loads(p["strap.days.v1"])
+            days[0]["strain"] = None
+            p["strap.days.v1"] = json.dumps(days).encode()
+        self._prefs(b, change)
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_metric_source_change(self):
+        a, b = self._pair()
+        def change(p):
+            days = json.loads(p["strap.days.v1"])
+            days[0]["source"] = "other-device"
+            p["strap.days.v1"] = json.dumps(days).encode()
+        self._prefs(b, change)
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_lost_correction(self):
+        a, b = self._pair(edited=True)
+        self._prefs(b, lambda p: p["strap.sleep.time.corrections.v1"].clear())
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_duplicate_sleep(self):
+        a, b = self._pair()
+        def duplicate(p):
+            summary = json.loads(p["strap.capture.summary.v1"])
+            summary["sleepSessions"] *= 2
+            p["strap.capture.summary.v1"] = json.dumps(summary).encode()
+        self._prefs(b, duplicate)
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_missing_sleep_evidence(self):
+        a, b = self._pair()
+        self._prefs(b, lambda p: p.pop("strap.capture.summary.v1"))
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_submicrosecond_change(self):
+        a, b = self._pair()
+        payload = json.loads(_payload(60, BASE_UNIX))
+        payload["dynamicAccelG"] = 0.0000002
+        self._db(b, "UPDATE history_sample SET payload=? WHERE unix=?", (json.dumps(payload).encode(), BASE_UNIX))
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_timestamp_mismatch(self):
+        a, b = self._pair()
+        self._db(b, "UPDATE history_sample SET unix=? WHERE unix=?", (BASE_UNIX + 10, BASE_UNIX))
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_corrupt_sample_never_passes(self):
+        a, b = self._pair()
+        self._db(b, "UPDATE history_sample SET payload=? WHERE unix=?", (b"not-json", BASE_UNIX))
+        self.assertNotEqual(self._exit(a, b), EXIT_PASS)
+
+    def test_checksum_tampering(self):
+        a, b = self._pair()
+        (b / "persisted-records.plist").write_bytes(b"tampered")
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_unapproved_version_bump(self):
+        a, b = self._pair()
+        m = json.loads((b / "manifest.json").read_text())
+        m["algorithmVersion"] = 15
+        m["authorizedMigration"] = True
+        _refresh_manifest(b, m)
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
+
+    def test_live_rr_loss(self):
+        a, b = self._pair()
+        rr = {"id": "rr1", "source": "WHOOP Type-40", "sample": {"unix": BASE_UNIX}}
+        self._db(a, "INSERT INTO live_rr_record VALUES (?, ?, ?)", ("rr1", BASE_UNIX, json.dumps(rr).encode()))
+        self.assertEqual(self._exit(a, b), EXIT_FAIL)
 
 
 if __name__ == "__main__":
