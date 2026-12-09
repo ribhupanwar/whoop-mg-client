@@ -63,7 +63,12 @@ extension Color {
     // through #303539 and down to #282C2F.
     static let appCanvasCard = Color.adaptive(dark: 0xF8F8F8, light: 0xF2F6F7, darkOpacity: 0.103)
     static let appCanvasControl = Color.adaptive(dark: 0xFFFFFF, light: 0xDDE8EA, darkOpacity: 0.10)
-    static let appHomeHeaderBottom = Color.adaptive(dark: 0x222B30, light: 0xE8EDF0)
+    static let appHomeHeaderBottom = Color.adaptive(dark: 0x232A30, light: 0xE8EDF0)
+    // Home-specific presentation colors. Keep the shared metric palette intact.
+    static let appActivityTime = Color.adaptive(dark: 0xA2A7AA, light: 0x4B626B)
+    static let appNavGlassTop = Color.adaptive(dark: 0x293741, light: 0xE2ECEE)
+    static let appNavGlassBottom = Color.adaptive(dark: 0x1B252C, light: 0xF3F7F8)
+    static let appHomeBottomFade = Color.adaptive(dark: 0x020303, light: 0xF3F7F8)
 }
 
 enum AppLayout {
@@ -167,15 +172,15 @@ extension LinearGradient {
 
     static var appDeepCanvas: LinearGradient {
         LinearGradient(stops: [
-            .init(color: .appCanvasTop, location: 0),
-            .init(color: Color.adaptive(dark: 0x242D34, light: 0xE4EBEE), location: 0.105),
+            .init(color: Color.adaptive(dark: 0x293137, light: 0xDCEDEB), location: 0),
+            .init(color: Color.adaptive(dark: 0x252D33, light: 0xE4EBEE), location: 0.105),
             .init(color: .appHomeHeaderBottom, location: 0.156),
-            .init(color: Color.adaptive(dark: 0x20272D, light: 0xE9EEF1), location: 0.195),
-            .init(color: Color.adaptive(dark: 0x1B2228, light: 0xEBF1F2), location: 0.3125),
+            .init(color: Color.adaptive(dark: 0x21282D, light: 0xE9EEF1), location: 0.195),
+            .init(color: Color.adaptive(dark: 0x1C2227, light: 0xEBF1F2), location: 0.3125),
             .init(color: Color.adaptive(dark: 0x171C20, light: 0xEDF4F4), location: 0.43),
-            .init(color: Color.adaptive(dark: 0x13181C, light: 0xEFF5F5), location: 0.547),
-            .init(color: Color.adaptive(dark: 0x12171A, light: 0xF1F6F6), location: 0.625),
-            .init(color: Color.adaptive(dark: 0x121619, light: 0xF3F7F8), location: 0.742),
+            .init(color: Color.adaptive(dark: 0x14181B, light: 0xEFF5F5), location: 0.547),
+            .init(color: Color.adaptive(dark: 0x13171A, light: 0xF1F6F6), location: 0.625),
+            .init(color: Color.adaptive(dark: 0x121518, light: 0xF3F7F8), location: 0.742),
             .init(color: Color.adaptive(dark: 0x101417, light: 0xF3F7F8), location: 0.844),
             .init(color: Color.adaptive(dark: 0x101314, light: 0xF3F7F8), location: 1)
         ], startPoint: .top, endPoint: .bottom)
