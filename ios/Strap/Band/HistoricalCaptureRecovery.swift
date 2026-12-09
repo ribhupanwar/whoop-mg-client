@@ -148,7 +148,8 @@ enum HistoricalCaptureRecovery {
             let revKey = "raw-rev-replay-v1:" + file.lastPathComponent
             let resolvedSource = sourceResolver(file.lastPathComponent)
             let needV18 = try database.metadata(key) != fingerprint
-            let needRevisions = resolvedSource != nil && (try database.metadata(revKey) != fingerprint)
+            let revMetadata = resolvedSource != nil ? try database.metadata(revKey) : nil
+            let needRevisions = resolvedSource != nil && revMetadata != fingerprint
             guard needV18 || needRevisions else { continue }
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
