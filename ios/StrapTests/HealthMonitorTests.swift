@@ -182,6 +182,39 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertEqual(after.withinCount, before.withinCount)
     }
 
+    func testQualifiedOxygenCandidatePresentationRemainsSeparateFromMeasurement() {
+        var saved = day(0)
+        saved.oxygenCandidatePct = 93.3
+        let snapshot = HealthMonitor.make(days: [saved], session: session, calendar: calendar)
+        let oxygen = snapshot[.oxygen]
+        XCTAssertEqual(oxygen.oxygenCandidateDisplayText, "93.3")
+        XCTAssertNil(oxygen.monitorValueText)
+        XCTAssertNil(oxygen.value)
+        XCTAssertNil(oxygen.reference)
+        XCTAssertFalse(oxygen.verifiedWithinRange)
+        XCTAssertFalse(oxygen.monitorShowsPositiveDirection)
+        XCTAssertFalse(oxygen.monitorShowsWarning)
+
+        // A missing candidate, legacy provenance, invalid value or different
+        // sleep bounds must never acquire a visible candidate number.
+        var missing = saved
+        missing.oxygenCandidatePct = nil
+        var legacy = saved
+        legacy.oxygenCandidateRecipe = nil
+        var invalid = saved
+        invalid.oxygenCandidatePct = .nan
+        for day in [missing, legacy, invalid] {
+            XCTAssertNil(HealthMonitor.make(days: [day], session: session,
+                calendar: calendar)[.oxygen].oxygenCandidateDisplayText)
+        }
+        let corrected = session.applyingSavedBounds([
+            String(session.sourceStartUnix): [session.startUnix + 30, session.endUnix]
+        ])
+        XCTAssertNil(HealthMonitor.make(days: [saved], session: corrected,
+            calendar: calendar)[.oxygen].oxygenCandidateDisplayText)
+        XCTAssertNil(snapshot[.rhr].oxygenCandidateDisplayText)
+    }
+
     func testLegacyOxygenIsRemovedOnRestoreAndRepeatedRefresh() throws {
         var legacy = day(0)
         legacy.oxygenCandidateRecipe = nil

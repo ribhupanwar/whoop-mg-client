@@ -85,11 +85,13 @@ struct HealthView: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
             healthMetric("RESPIRATORY RATE", symbol: StrapIcon.Metric.respiration, value: demo ? "18.4" : monitor[.respiration].monitorValueText ?? "—",
                          unit: "rpm", reading: monitor[.respiration])
-            // Explicitly named research estimate, never a measured oxygen value.
+            // Keep measured SpO2 unavailable. Show only the qualified candidate
+            // in the existing status area, without a percentage unit or range color.
             let oxygen = monitor[.oxygen]
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
                          value: "—",
-                         unit: "", reading: oxygen)
+                         unit: "", reading: oxygen,
+                         status: demo ? nil : oxygen.oxygenCandidateDisplayText.map { "Unverified \($0)" })
             healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
             healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
@@ -300,7 +302,11 @@ struct HealthView: View {
                     case .respiration:
                         Text("Estimated from recorded R–R timing. A value appears only when the overnight signal passes its existing quality checks.")
                     case .oxygen:
-                        Text("A validated oxygen percentage is unavailable. The band's candidate is retained for research; additional nights do not establish calibration.")
+                        if !demo, let candidate = reading.oxygenCandidateDisplayText {
+                            Text("Band oxygen candidate: \(candidate) (unverified)")
+                                .accessibilityIdentifier("health.oxygen.researchCandidate")
+                        }
+                        Text("A validated oxygen percentage is unavailable. The candidate comes from V18 frame byte 82 after signal-quality checks. Its exact physiological meaning and accuracy are not independently validated; do not use it as a measured oxygen value. Additional nights do not establish calibration.")
                     case .temperature:
                         Text("Unverified sensor estimate. A nightly candidate is an absolute reading; a baseline deviation requires seven qualifying prior nights. Neither is a clinically calibrated temperature.")
                     case .rhr:

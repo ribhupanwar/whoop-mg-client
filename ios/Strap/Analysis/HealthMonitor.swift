@@ -54,6 +54,16 @@ struct HealthReading {
     var monitorValueText: String? {
         value.map { String(format: monitorNumberFormat, $0) }
     }
+    /// Presentation of the qualified V18 research candidate only. This is
+    /// deliberately separate from monitorValueText and the measured value.
+    /// A percentage-like wire byte is not a calibrated saturation reading.
+    var oxygenCandidateDisplayText: String? {
+        guard vital == .oxygen, status == .candidate, value == nil, reference == nil,
+              let candidate = nightlyOxygenCandidate, candidate.isFinite,
+              (70...100).contains(candidate) else { return nil }
+        return String(format: "%.1f", candidate)
+    }
+
     var monitorStatusText: String {
         if status == .candidate { return "Unverified estimate" }
         guard let value, let reference else { return statusText }

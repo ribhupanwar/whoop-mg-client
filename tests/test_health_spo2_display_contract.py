@@ -16,3 +16,23 @@ class TestHealthSpo2DisplayContract(unittest.TestCase):
         self.assertIn('unit: ""', oxygen_tile)
         self.assertNotIn('nightlyOxygenCandidate.map', oxygen_tile)
         self.assertNotIn('unit: "%"', oxygen_tile)
+
+    def test_qualified_candidate_has_separate_unverified_presentation(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "ios/Strap/HealthView.swift").read_text(encoding="utf-8")
+        model = (root / "ios/Strap/Analysis/HealthMonitor.swift").read_text(encoding="utf-8")
+        start = source.index('healthMetric("BLOOD OXYGEN (SpO₂)"')
+        end = source.index('healthMetric("RHR"', start)
+        tile = source[start:end]
+        self.assertIn('value: "—"', tile)
+        self.assertIn('unit: ""', tile)
+        self.assertIn('status: demo ? nil : oxygen.oxygenCandidateDisplayText.map', tile)
+        self.assertIn('Unverified ', tile)
+        self.assertNotIn('unit: "%"', tile)
+        self.assertIn('Band oxygen candidate:', source)
+        self.assertIn('(unverified)', source)
+        self.assertIn('case .oxygen: value = "—"', source)
+        self.assertIn('guard vital == .oxygen, status == .candidate, value == nil, reference == nil', model)
+        self.assertIn('candidate.isFinite', model)
+        self.assertIn('(70...100).contains(candidate)', model)
+        self.assertIn('return HealthReading(vital: vital, value: nil, status:', model)
