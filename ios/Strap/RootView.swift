@@ -281,7 +281,8 @@ struct RootView: View {
             ForEach(AppTab.allCases, id: \.self) { item in
                 let selected = tab == item
                 Button {
-                    guard !selected else { return }
+                    // Read the current binding, not the selection captured by an earlier render.
+                    guard tab != item else { return }
                     StrapFeedback.selection()
                     tab = item
                 } label: {
@@ -292,22 +293,28 @@ struct RootView: View {
                 .accessibilityHint("Switch to \(item.label) tab")
                 .accessibilityIdentifier("tab.\(item.rawValue)")
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityRemoveTraits(selected ? [] : .isSelected)
             }
         }
         .padding(.horizontal, 3)
         .background {
-            if reduceTransparency {
-                shape.fill(Color.appNavBarBG)
-            } else {
-                let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
-                shape.fill(material)
-                    .overlay {
-                        shape.fill(.linearGradient(
-                            colors: [Color.appRaised.opacity(0.82), Color.appBG.opacity(0.86)],
-                            startPoint: .top, endPoint: .bottom
-                        ))
-                    }
+            Group {
+                if reduceTransparency {
+                    shape.fill(Color.appNavBarBG)
+                } else {
+                    let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
+                    shape.fill(material)
+                        .overlay {
+                            shape.fill(.linearGradient(
+                                colors: [Color.appRaised.opacity(0.82), Color.appBG.opacity(0.86)],
+                                startPoint: .top, endPoint: .bottom
+                            ))
+                        }
+                }
             }
+            // The material and gradient are decoration, never a tap target.
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .overlay {
             shape.strokeBorder(
