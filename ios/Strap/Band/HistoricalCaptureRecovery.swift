@@ -121,6 +121,16 @@ enum HistoricalCaptureRecovery {
         }
     }
 
+    struct ReplayAudit: Equatable {
+        let completed: Bool
+        let recoveredSamples: Int
+        let recoveredRevisionFrames: Int
+        let skippedUntaggedRevisionFiles: [String]
+        let partialCaptureFiles: [String]
+        let internalGapCount: Int
+        let internalGapSeconds: Int
+    }
+
     /// Production recovery streams bounded batches into SQLite. A stable
     /// file fingerprint is checkpointed only after all rows have committed.
     /// Cancellation leaves prior commits intact and the file eligible for retry.
@@ -129,8 +139,28 @@ enum HistoricalCaptureRecovery {
                            now: Date = Date(), batchSize: Int = 1024,
                            sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) },
                            shouldContinue: () -> Bool = { true }) throws -> Bool {
+        try replayIntoAudited(
+            directory: directory,
+            database: database,
+            now: now,
+            batchSize: batchSize,
+            sourceResolver: sourceResolver,
+            shouldContinue: shouldContinue
+        ).completed
+    }
+
+    static func replayIntoAudited(directory: URL, database: HistoryDatabase,
+                                  now: Date = Date(), batchSize: Int = 1024,
+                                  sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) },
+                                  shouldContinue: () -> Bool = { true }) throws -> ReplayAudit {
         let manager = FileManager.default
-        guard manager.fileExists(atPath: directory.path) else { return true }
+        guard manager.fileExists(atPath: directory.path) else {
+            return ReplayAudit(
+                completed: true, recoveredSamples: 0, recoveredRevisionFrames: 0,
+                skippedUntaggedRevisionFiles: [], partialCaptureFiles: [],
+                internalGapCount: 0, internalGapSeconds: 0
+            )
+        }
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         let files = try manager.contentsOfDirectory(at: directory,
             includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
@@ -139,8 +169,26 @@ enum HistoricalCaptureRecovery {
             guard let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
             return "\(size):\(modified.timeIntervalSince1970)"
         }
+        var totalSamplesRecovered = 0
+        var totalRevisionsRecovered = 0
+        var skippedUntaggedFiles: [String] = []
+        var partialFiles: [String] = []
+        var lastCommittedUnix: Int?
+        var internalGapCount = 0
+        var internalGapSeconds = 0
+
         for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
-            guard shouldContinue() else { return false }
+            guard shouldContinue() else {
+                return ReplayAudit(
+                    completed: false,
+                    recoveredSamples: totalSamplesRecovered,
+                    recoveredRevisionFrames: totalRevisionsRecovered,
+                    skippedUntaggedRevisionFiles: skippedUntaggedFiles,
+                    partialCaptureFiles: partialFiles,
+                    internalGapCount: internalGapCount,
+                    internalGapSeconds: internalGapSeconds
+                )
+            }
             let values = try file.resourceValues(forKeys: keys)
             guard values.isRegularFile == true, let modified = values.contentModificationDate,
                   modified >= now.addingTimeInterval(-7 * 86400), let fingerprint = signature(values) else { continue }
@@ -150,30 +198,51 @@ enum HistoricalCaptureRecovery {
             let needV18 = try database.metadata(key) != fingerprint
             let revMetadata = resolvedSource != nil ? try database.metadata(revKey) : nil
             let needRevisions = resolvedSource != nil && revMetadata != fingerprint
-            guard needV18 || needRevisions else { continue }
+            var sawUntaggedNonV18Revision = false
+            guard needV18 || needRevisions || resolvedSource == nil else { continue }
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
             var pending = Data()
             var reassemblers: [String: FrameReassembler] = [:]
             var batch: [V18Sample] = []
             var revisionBatch: [[UInt8]] = []
+            var v26Resp = V26RespiratoryEvidence()
+            var v20Resp = V20OpticalRespiratoryEvidence()
             batch.reserveCapacity(limit)
             revisionBatch.reserveCapacity(256)
             func accept(_ frames: [[UInt8]]) throws {
                 for bytes in frames {
                     if needV18, let sample = V18Decoder.decode(bytes) {
+                        if let prevUnix = lastCommittedUnix, sample.unix > prevUnix + 1 {
+                            internalGapCount += 1
+                            internalGapSeconds += sample.unix - prevUnix - 1
+                        }
+                        if lastCommittedUnix.map({ sample.unix > $0 }) ?? true {
+                            lastCommittedUnix = sample.unix
+                        }
                         batch.append(sample)
                         if batch.count >= limit {
                             _ = try database.commit(batch)
+                            totalSamplesRecovered += batch.count
                             batch.removeAll(keepingCapacity: true)
                         }
                     }
-                    if needRevisions, let src = resolvedSource, HistoryDatabase.isPersistableRevisionFrame(bytes),
+                    if HistoryDatabase.isPersistableRevisionFrame(bytes),
                        bytes.count > 1, bytes[1] != 18 {
-                        revisionBatch.append(bytes)
-                        if revisionBatch.count >= 256 {
-                            _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
-                            revisionBatch.removeAll(keepingCapacity: true)
+                        if needRevisions, let src = resolvedSource {
+                            if let v26 = Gen5V26Record.decode(bytes) {
+                                v26Resp.ingest(v26)
+                            } else if let v20 = Gen5V20Record.decode(bytes) {
+                                v20Resp.ingest(v20)
+                            }
+                            revisionBatch.append(bytes)
+                            if revisionBatch.count >= 256 {
+                                _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
+                                totalRevisionsRecovered += revisionBatch.count
+                                revisionBatch.removeAll(keepingCapacity: true)
+                            }
+                        } else if resolvedSource == nil {
+                            sawUntaggedNonV18Revision = true
                         }
                     }
                 }
@@ -197,13 +266,47 @@ enum HistoricalCaptureRecovery {
             }
             // Never mark a cancelled or changing file complete. Committed rows
             // remain idempotent and raw data is never removed.
-            guard shouldContinue() else { return false }
+            guard shouldContinue() else {
+                return ReplayAudit(
+                    completed: false,
+                    recoveredSamples: totalSamplesRecovered,
+                    recoveredRevisionFrames: totalRevisionsRecovered,
+                    skippedUntaggedRevisionFiles: skippedUntaggedFiles,
+                    partialCaptureFiles: partialFiles,
+                    internalGapCount: internalGapCount,
+                    internalGapSeconds: internalGapSeconds
+                )
+            }
+            var hadTruncatedTrailingLine = false
             try autoreleasepool {
-                try accept(decodedFrames(in: pending, reassemblers: &reassemblers))
-                if needV18, !batch.isEmpty { _ = try database.commit(batch) }
+                let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers)
+                let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
+                if !trimmedPending.isEmpty && trailingFrames.isEmpty {
+                    hadTruncatedTrailingLine = true
+                }
+                try accept(trailingFrames)
+                if needV18, !batch.isEmpty {
+                    _ = try database.commit(batch)
+                    totalSamplesRecovered += batch.count
+                }
                 if needRevisions, let src = resolvedSource, !revisionBatch.isEmpty {
                     _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
+                    totalRevisionsRecovered += revisionBatch.count
                 }
+                if needRevisions, let src = resolvedSource,
+                   (!v26Resp.acceptedBursts.isEmpty || !v20Resp.acceptedBursts.isEmpty) {
+                    _ = try database.commitOpticalRespiratoryBursts(
+                        source: src,
+                        v26: v26Resp.acceptedBursts,
+                        v20: v20Resp.acceptedBursts
+                    )
+                }
+            }
+            if hadTruncatedTrailingLine {
+                partialFiles.append(file.lastPathComponent)
+            }
+            if sawUntaggedNonV18Revision {
+                skippedUntaggedFiles.append(file.lastPathComponent)
             }
             // Re-read attributes without the directory enumeration's cached values.
             var fresh = file
@@ -212,9 +315,19 @@ enum HistoricalCaptureRecovery {
             if signature(after) == fingerprint {
                 if needV18 { try database.markRawReplayComplete(key: key, fingerprint: fingerprint) }
                 if needRevisions { try database.markRawReplayComplete(key: revKey, fingerprint: fingerprint) }
+            } else {
+                partialFiles.append(file.lastPathComponent)
             }
         }
-        return true
+        return ReplayAudit(
+            completed: true,
+            recoveredSamples: totalSamplesRecovered,
+            recoveredRevisionFrames: totalRevisionsRecovered,
+            skippedUntaggedRevisionFiles: skippedUntaggedFiles,
+            partialCaptureFiles: partialFiles,
+            internalGapCount: internalGapCount,
+            internalGapSeconds: internalGapSeconds
+        )
     }
 
     static func read(directory: URL, now: Date = Date()) -> [V18Sample] {
