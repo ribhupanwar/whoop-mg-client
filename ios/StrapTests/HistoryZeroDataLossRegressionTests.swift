@@ -339,4 +339,57 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         let hrv = Hrv.fromLiveSamples(liveSamples)
         XCTAssertGreaterThan(hrv.rmssdMS ?? 0, 0)
     }
+
+    func testHistoricalCaptureRecoveryReplaysSourceTaggedRevisionsAndSkipsUntaggedLegacy() throws {
+        let capturesDir = directory.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+
+        var v20Tagged = [UInt8](repeating: 0, count: 2128)
+        v20Tagged[0] = 0x2F
+        v20Tagged[1] = 20
+        let tsA = UInt32(base + 123)
+        v20Tagged[7] = UInt8(tsA & 0xFF)
+        v20Tagged[8] = UInt8((tsA >> 8) & 0xFF)
+        v20Tagged[9] = UInt8((tsA >> 16) & 0xFF)
+        v20Tagged[10] = UInt8((tsA >> 24) & 0xFF)
+
+        var v26Untagged = [UInt8](repeating: 0, count: 76)
+        v26Untagged[0] = 0x2F
+        v26Untagged[1] = 26
+        let tsLegacy = UInt32(base + 456)
+        v26Untagged[7] = UInt8(tsLegacy & 0xFF)
+        v26Untagged[8] = UInt8((tsLegacy >> 8) & 0xFF)
+        v26Untagged[9] = UInt8((tsLegacy >> 16) & 0xFF)
+        v26Untagged[10] = UInt8((tsLegacy >> 24) & 0xFF)
+        v26Untagged[15] = 100
+
+        let taggedWriter = try XCTUnwrap(CaptureWriter(directory: capturesDir, prefix: "capture-tagged"))
+        CaptureSourceRegistry.register(filename: taggedWriter.url.lastPathComponent, source: "BAND-REPLAY-A")
+        taggedWriter.frame(v20Tagged, uuid: BandUUID.data.uuidString)
+        let taggedFlush = expectation(description: "flush tagged capture")
+        taggedWriter.flushToDisk { ok in
+            XCTAssertTrue(ok)
+            taggedFlush.fulfill()
+        }
+        wait(for: [taggedFlush], timeout: 5)
+        taggedWriter.close()
+
+        let untaggedWriter = try XCTUnwrap(CaptureWriter(directory: capturesDir, prefix: "capture-untagged"))
+        untaggedWriter.frame(v26Untagged, uuid: BandUUID.data.uuidString)
+        let untaggedFlush = expectation(description: "flush untagged capture")
+        untaggedWriter.flushToDisk { ok in
+            XCTAssertTrue(ok)
+            untaggedFlush.fulfill()
+        }
+        wait(for: [untaggedFlush], timeout: 5)
+        untaggedWriter.close()
+
+        let db = try HistoryDatabase(url: archiveURL.deletingPathExtension().appendingPathExtension("sqlite"))
+        let completed = try HistoricalCaptureRecovery.replayInto(directory: capturesDir, database: db)
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-REPLAY-A"), [20: 1])
+
+        // Untracked legacy captures must remain unattributed (never guessed into an active device).
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "whoop"), [:])
+    }
 }

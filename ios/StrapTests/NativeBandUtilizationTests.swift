@@ -707,4 +707,321 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(request.requiresNetworkConnectivity)
         XCTAssertFalse(request.requiresExternalPower)
     }
+
+    func testHistoryDatabaseCommitsAndHydratesBatchedRevisionEvidenceAcross256FrameBoundary() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rev-evidence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        func makeV20Frame(seq: UInt32, unix: UInt32) -> [UInt8] {
+            var f = [UInt8](repeating: 0, count: 2128)
+            f[0] = 0x2F
+            f[1] = 20
+            f[3] = UInt8(seq & 0xFF); f[4] = UInt8((seq >> 8) & 0xFF)
+            f[5] = UInt8((seq >> 16) & 0xFF); f[6] = UInt8((seq >> 24) & 0xFF)
+            f[7] = UInt8(unix & 0xFF); f[8] = UInt8((unix >> 8) & 0xFF)
+            f[9] = UInt8((unix >> 16) & 0xFF); f[10] = UInt8((unix >> 24) & 0xFF)
+            return f
+        }
+
+        // 280 frames crosses the 256-frame SQLite single-batch cap cleanly.
+        let frames = (0..<280).map { i in makeV20Frame(seq: UInt32(i + 1), unix: UInt32(1_760_000_000 + i)) }
+        let inserted = try db.commitRevisionEvidenceBatched(source: "WHOOP-5-TEST", frames: frames)
+        XCTAssertEqual(inserted, 280)
+
+        let counts = try db.revisionEvidenceCounts(source: "WHOOP-5-TEST")
+        XCTAssertEqual(counts[20], 280)
+
+        let tail = try db.latestRevisionFrames(source: "WHOOP-5-TEST", revisions: [20], limitPerRevision: 16)
+        XCTAssertEqual(tail.count, 16)
+        // Sorted oldest-to-newest within the bounded latest tail.
+        let firstTailUnix = UInt32(tail.first![7]) | (UInt32(tail.first![8]) << 8)
+            | (UInt32(tail.first![9]) << 16) | (UInt32(tail.first![10]) << 24)
+        let lastTailUnix = UInt32(tail.last![7]) | (UInt32(tail.last![8]) << 8)
+            | (UInt32(tail.last![9]) << 16) | (UInt32(tail.last![10]) << 24)
+        XCTAssertEqual(firstTailUnix, 1_760_000_264)
+        XCTAssertEqual(lastTailUnix, 1_760_000_279)
+    }
+
+    func testBandLinkPreservesHistoricalR17ECGAndHardwareStatusAndPuffinPackState() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.beginAuthenticatedHistoricalDrainForTesting()
+
+        // Historical R17 (0x2F, rev=17) 228-byte verified frame updates passiveECG + remainingNativeRoutes.
+        var r17 = [UInt8](repeating: 0, count: 228)
+        r17[0] = 0x2F
+        r17[1] = 17
+        r17[7] = 0x00; r17[8] = 0x10; r17[9] = 0xEA; r17[10] = 0x68 // unix
+        r17[24] = 8 // 8 ECG samples
+        r17[26] = 0x2A; r17[27] = 0x00
+        band.feedHistoricalInnerForTesting(r17)
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+        XCTAssertEqual(band.remainingNativeRoutes.ecgPackets, 1)
+
+        // Feed a valid V20 optical frame and verify deep telemetry survives an empty second drain.
+        var v20 = [UInt8](repeating: 0, count: 2128)
+        v20[0] = 0x2F; v20[1] = 20
+        v20[7] = 0x01; v20[8] = 0x10; v20[9] = 0xEA; v20[10] = 0x68
+        band.feedHistoricalInnerForTesting(v20)
+        band.simulateDrainStartForTesting(reason: "finish_check")
+        XCTAssertTrue(BandLink.isPersistableRevisionFrame(r17))
+        XCTAssertTrue(BandLink.isPersistableRevisionFrame(v20))
+        // Emptying a subsequent incremental drain start must NOT wipe retained deep/ECG telemetry.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+
+        // Hardware BATTERY_LEVEL (eid=3) publishes millivolt voltage.
+        let hexBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let batteryBytes = stride(from: 0, to: hexBattery.count, by: 2).map {
+            UInt8(hexBattery[hexBattery.index(hexBattery.startIndex, offsetBy: $0)..<hexBattery.index(hexBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        band.simulatePuffinEventInnerForTesting(batteryBytes)
+        XCTAssertEqual(band.batteryVoltageMV, 3776)
+        XCTAssertEqual(band.nativeSensorSnapshot?.batteryVoltageMV, 3776)
+
+        // Hardware STRAP_CONDITION_REPORT (eid=29) publishes backlog page count.
+        let hexCond = "30021d005b39fb6ab85e0c0007000000000054010b000100"
+        let condBytes = stride(from: 0, to: hexCond.count, by: 2).map {
+            UInt8(hexCond[hexCond.index(hexCond.startIndex, offsetBy: $0)..<hexCond.index(hexCond.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        band.simulatePuffinEventInnerForTesting(condBytes)
+        XCTAssertEqual(band.conditionPagesBehind, 7)
+        XCTAssertEqual(band.conditionWristStateRaw, 1)
+
+        // PuffinPackEvent (0x36, sub=0x0014) reactively publishes pack SoC, serial & attachment.
+        var puffin = [UInt8](repeating: 0, count: 44)
+        puffin[0] = 0x36
+        puffin[2] = 0x14; puffin[3] = 0x00 // subEventID = 0x0014
+        puffin[10] = 32; puffin[11] = 0 // bodyLen = 32
+        let serialASCII = Array("PUFFIN123".utf8)
+        for (idx, b) in serialASCII.enumerated() { puffin[14 + idx] = b }
+        // body[30..31] = 850 (85.0%) -> inner[42..43]
+        puffin[42] = 0x52; puffin[43] = 0x03
+        band.simulatePuffinEventInnerForTesting(puffin)
+        XCTAssertEqual(band.batteryPackAttached, true)
+        XCTAssertEqual(band.batteryPackPercent, 85.0)
+        XCTAssertEqual(band.batteryPackSerial, "PUFFIN123")
+    }
+
+    private func makeHistoricalFrame(version: UInt8, length: Int, unix: UInt32, index: UInt32 = 1) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: length)
+        bytes[0] = 0x2F
+        bytes[1] = version
+        bytes[3] = UInt8(index & 0xFF)
+        bytes[4] = UInt8((index >> 8) & 0xFF)
+        bytes[5] = UInt8((index >> 16) & 0xFF)
+        bytes[6] = UInt8((index >> 24) & 0xFF)
+        bytes[7] = UInt8(unix & 0xFF)
+        bytes[8] = UInt8((unix >> 8) & 0xFF)
+        bytes[9] = UInt8((unix >> 16) & 0xFF)
+        bytes[10] = UInt8((unix >> 24) & 0xFF)
+        return bytes
+    }
+
+    private func makeR17HistoricalFrame(unix: UInt32, index: UInt32 = 1) -> [UInt8] {
+        var r17 = makeHistoricalFrame(version: 17, length: 228, unix: unix, index: index)
+        r17[24] = 8
+        r17[26] = 0x2A
+        r17[27] = 0x00
+        return r17
+    }
+
+    private func makeV26HistoricalFrame(unix: UInt32, index: UInt32 = 2) -> [UInt8] {
+        var v26 = makeHistoricalFrame(version: 26, length: 76, unix: unix, index: index)
+        v26[15] = 100
+        return v26
+    }
+
+    private func makeHistoryEndInner(expected: UInt32, tokenByte: UInt8 = 0xB0) -> [UInt8] {
+        var end = [UInt8](repeating: 0, count: 21)
+        end[0] = BandPacket.metadata
+        end[1] = 0x01
+        end[2] = BandPacket.historyEnd
+        let ts: UInt32 = 1_768_000_050
+        end[3] = UInt8(ts & 0xFF)
+        end[4] = UInt8((ts >> 8) & 0xFF)
+        end[5] = UInt8((ts >> 16) & 0xFF)
+        end[6] = UInt8((ts >> 24) & 0xFF)
+        end[9] = UInt8(expected & 0xFF)
+        end[10] = UInt8((expected >> 8) & 0xFF)
+        end[11] = UInt8((expected >> 16) & 0xFF)
+        end[12] = UInt8((expected >> 24) & 0xFF)
+        for i in 0..<8 { end[13 + i] = tokenByte &+ UInt8(i) }
+        return end
+    }
+
+    private func makeHistoryCompletionInner() -> [UInt8] {
+        [BandPacket.metadata, 0x02, 0x03]
+    }
+
+    private func waitUntil(timeout: TimeInterval = 5.0, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+
+    func testBandLinkSub64FrameRevisionBurstCommitsAtomicallyBeforeAckAndHydratesOnRelaunch() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevAtomic-\(UUID().uuidString)")
+        let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let archiveURL = tempDir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-SUB64-A")
+        var bgOutcome: Bool?
+        band.setBackgroundSyncCompletionForTesting { bgOutcome = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+
+        // Sub-64-frame non-V18 burst (3 frames only, zero V18 records).
+        let r17 = makeR17HistoricalFrame(unix: 1_768_000_001, index: 1)
+        let v20 = makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_002, index: 2)
+        let v26 = makeV26HistoricalFrame(unix: 1_768_000_003, index: 3)
+        band.feedHistoricalInnerForTesting(r17)
+        band.feedHistoricalInnerForTesting(v20)
+        band.feedHistoricalInnerForTesting(v26)
+
+        XCTAssertTrue(band.hasPendingRevisionEntriesForTesting, "Sub-64-frame burst should wait for atomic chunk commit instead of eager 64-frame flushing")
+        XCTAssertNil(bgOutcome)
+
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 3, tokenByte: 0x31))
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        let ackEnqueued = waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        }
+        XCTAssertTrue(ackEnqueued, "Validated 3-frame revision burst should emit 0x17 ACK after durable SQLite commit")
+
+        // The 0x17 ACK must only have been emitted AFTER revision_evidence hit SQLite.
+        let dbAtAck = try HistoryDatabase(url: sqliteURL)
+        let countsAtAck = try dbAtAck.revisionEvidenceCounts(source: "BAND-SUB64-A")
+        XCTAssertEqual(countsAtAck[17], 1)
+        XCTAssertEqual(countsAtAck[20], 1)
+        XCTAssertEqual(countsAtAck[26], 1)
+        XCTAssertEqual(try dbAtAck.latestSyncCheckpoint()?.lastToken, "3132333435363738")
+
+        // Simulate ATT write completion for 0x17 ACK so finishDrain & bgSuccess settle cleanly.
+        band.completeQueuedCommandsForTesting()
+        let bgSettled = waitUntil { bgOutcome != nil && !band.hasPendingRevisionEntriesForTesting }
+        XCTAssertTrue(bgSettled)
+        XCTAssertEqual(bgOutcome, true)
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts == [17: 1, 20: 1, 26: 1] })
+
+        // Verify relaunch hydration against the same SQLite store and device ID.
+        let relaunched = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        relaunched.setPreferredBandIDForTesting("BAND-SUB64-A")
+        relaunched.historyForegroundDidBecomeActive()
+        XCTAssertTrue(waitUntil { relaunched.durableRevisionFrameCounts == [17: 1, 20: 1, 26: 1] })
+        XCTAssertEqual(relaunched.passiveECG?.samples.count, 8)
+        XCTAssertTrue(relaunched.nativeDeepTelemetry.hasAnyRecords)
+    }
+
+    func testBandLinkRevisionPersistenceFailureWithholdsAckRetainsFramesAcrossNewDrainAndCommitsOnRetry() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevFail-\(UUID().uuidString)")
+        let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let archiveURL = tempDir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+        // Block SQLite opening by placing a directory at the SQLite file path.
+        try FileManager.default.createDirectory(at: sqliteURL, withIntermediateDirectories: true)
+
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-FAIL-A")
+        var bgOutcome: Bool?
+        band.setBackgroundSyncCompletionForTesting { bgOutcome = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+
+        band.feedHistoricalInnerForTesting(makeR17HistoricalFrame(unix: 1_768_000_010, index: 1))
+        band.feedHistoricalInnerForTesting(makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_011, index: 2))
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 2, tokenByte: 0x41))
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        let failedSettled = waitUntil { bgOutcome != nil || !band.historySyncError.isNilOrEmpty }
+        XCTAssertTrue(failedSettled)
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Failed SQLite revision commit must NEVER emit destructive 0x17 hardware ACK"
+        )
+        XCTAssertNotEqual(bgOutcome, true)
+        XCTAssertTrue(band.hasPendingRevisionEntriesForTesting, "Uncommitted revision frames must remain retained after SQLite failure")
+
+        // Starting a fresh drain / capture file must NOT wipe retained uncommitted revision entries.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        XCTAssertTrue(band.hasPendingRevisionEntriesForTesting, "startCaptureFile must preserve uncommitted source-tagged revision entries")
+
+        // Unblock SQLite and retry archive persistence.
+        try FileManager.default.removeItem(at: sqliteURL)
+        var retryDone = false
+        band.retryArchivePersistenceForTesting { retryDone = true }
+        XCTAssertTrue(waitUntil { retryDone && !band.hasPendingRevisionEntriesForTesting })
+
+        let db = try HistoryDatabase(url: sqliteURL)
+        let counts = try db.revisionEvidenceCounts(source: "BAND-FAIL-A")
+        XCTAssertEqual(counts[17], 1)
+        XCTAssertEqual(counts[20], 1)
+    }
+
+    func testBandLinkDeviceIsolationResetsTelemetryRejectsStaleHydrationAndRetriesAfterFailure() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkDeviceIso-\(UUID().uuidString)")
+        let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let archiveURL = tempDir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+
+        // Part 1: Failure during initial hydration must NOT permanently suppress subsequent retries.
+        try FileManager.default.createDirectory(at: sqliteURL, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-ISO-A")
+        band.hydrateRevisionEvidenceIfNeeded()
+        // Wait briefly for the async failed snapshot to return on main.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        try FileManager.default.removeItem(at: sqliteURL)
+        let db = try HistoryDatabase(url: sqliteURL)
+        let legacyV20 = makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_100, index: 1)
+        let deviceAR17 = makeR17HistoricalFrame(unix: 1_768_000_200, index: 2)
+        let deviceBV22 = makeHistoricalFrame(version: 22, length: 176, unix: 1_768_000_300, index: 3)
+        try db.commitRevisionEvidence(source: "legacy-unattributed", frames: [legacyV20])
+        try db.commitRevisionEvidence(source: "BAND-ISO-A", frames: [deviceAR17])
+        try db.commitRevisionEvidence(source: "BAND-ISO-B", frames: [deviceBV22])
+
+        // Calling hydrateRevisionEvidenceIfNeeded() again must retry and isolate strictly to BAND-ISO-A.
+        band.hydrateRevisionEvidenceIfNeeded()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts == [17: 1] })
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+        XCTAssertNil(band.durableRevisionFrameCounts[20], "Unattributed legacy V20 must never leak into BAND-ISO-A")
+        XCTAssertNil(band.durableRevisionFrameCounts[22], "BAND-ISO-B V22 must never leak into BAND-ISO-A")
+
+        // Part 2: Start async hydration for BAND-ISO-A and switch device to BAND-ISO-B before A returns.
+        band.setPreferredBandIDForTesting("BAND-ISO-A")
+        band.hydrateRevisionEvidenceIfNeeded()
+        band.setPreferredBandIDForTesting("BAND-ISO-B")
+        XCTAssertTrue(band.durableRevisionFrameCounts.isEmpty, "Switching preferred band must reset previous device counts")
+        XCTAssertNil(band.passiveECG, "Switching preferred band must clear previous device passive ECG")
+        XCTAssertTrue(band.completedOpticalBursts.isEmpty)
+        XCTAssertFalse(band.nativeDeepTelemetry.hasAnyRecords)
+
+        band.hydrateRevisionEvidenceIfNeeded()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts == [22: 1] })
+        // Pump runloop once more to confirm any late BAND-ISO-A callback was rejected cleanly.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(band.durableRevisionFrameCounts, [22: 1])
+        XCTAssertNil(band.passiveECG)
+    }
+}
+
+private extension Optional where Wrapped == String {
+    var isNilOrEmpty: Bool {
+        switch self {
+        case .some(let value): return value.isEmpty
+        case .none: return true
+        }
+    }
 }

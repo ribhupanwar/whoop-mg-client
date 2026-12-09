@@ -143,6 +143,8 @@ struct StressView: View {
         }
         .task {
             guard !demo else { return }
+            store.band.setLiveStressMonitorActive(true)
+            defer { store.band.setLiveStressMonitorActive(false) }
             while !Task.isCancelled {
                 store.band.refreshStressHistoryIfNeeded()
                 try? await Task.sleep(nanoseconds: 30_000_000_000)

@@ -159,11 +159,15 @@ final class VisualCaptureTests: XCTestCase {
         ])
 
         let hrv = app.buttons["dashboard.metric.hrv"]
-        reveal(hrv, in: app)
         let heading = app.staticTexts["home.dashboard.heading"]
         let rhr = app.buttons["dashboard.metric.rhr"]
-        XCTAssertTrue(heading.exists)
-        XCTAssertTrue(rhr.exists)
+        reveal(hrv, in: app)
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        XCTAssertTrue(rhr.waitForExistence(timeout: 5))
+        // HRV alone can be hittable at the bottom of the narrower viewport
+        // while RHR is still below it. Capture the complete group, not just
+        // the first visible row, without changing the production dimensions.
+        revealDashboardGroup(heading: heading, hrv: hrv, rhr: rhr, in: app)
         XCTAssertEqual(hrv.frame.height, rhr.frame.height, accuracy: 1)
         XCTAssertEqual(hrv.frame.width, rhr.frame.width, accuracy: 1)
         // The reference has 60pt rows and 12pt gaps across 408pt of content.
@@ -784,6 +788,77 @@ final class VisualCaptureTests: XCTestCase {
         screenshot.name = "Tab \(name) - \(stage) - screenshot"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    /// Position the heading and both measured rows together inside the actual
+    /// scrollable viewport, excluding the sticky Home header and floating tabs.
+    /// All geometry assertions and the capture's required anchors remain intact.
+    private func revealDashboardGroup(heading: XCUIElement, hrv: XCUIElement,
+                                      rhr: XCUIElement, in app: XCUIApplication) {
+        let scroll = app.scrollViews.firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+        let anchors = [heading, hrv, rhr]
+        let header = [app.staticTexts["home.today"], app.buttons["home.deviceSettings"],
+                      element("home.compact.sleep", in: app)]
+        let navigation = [app.buttons["tab.more"], app.buttons["nav.aiCoach"]]
+
+        for _ in 0..<10 {
+            let scrollFrame = scroll.frame
+            let viewport = app.frame.intersection(scrollFrame)
+            guard !viewport.isNull, !viewport.isEmpty else {
+                XCTFail("Dashboard scroll viewport is unavailable")
+                return
+            }
+
+            let headerBottom = header.filter { $0.exists && !$0.frame.isEmpty }
+                .map { $0.frame.maxY }.max() ?? viewport.minY
+            let navigationTop = navigation.filter { $0.exists && !$0.frame.isEmpty }
+                .map { $0.frame.minY }.min() ?? viewport.maxY
+            let top = max(viewport.minY, headerBottom) + 8
+            let bottom = min(viewport.maxY, navigationTop) - 8
+            guard bottom > top else {
+                XCTFail("Dashboard has no unobstructed viewport")
+                return
+            }
+            let visible = CGRect(x: viewport.minX, y: top, width: viewport.width, height: bottom - top)
+            let frames = anchors.map { $0.frame }
+            guard anchors.allSatisfy({ $0.exists }),
+                  frames.allSatisfy({ !$0.isEmpty && !$0.isNull }) else {
+                XCTFail("Dashboard heading and both metric rows must exist")
+                return
+            }
+            let group = frames.reduce(CGRect.null) { $0.union($1) }
+            guard group.height <= visible.height, group.width <= visible.width else {
+                XCTFail("Dashboard heading, HRV and RHR must fit together above the floating navigation")
+                return
+            }
+            if visible.contains(group), hrv.isHittable, rhr.isHittable { return }
+
+            // Drag toward the center of the available area, using the same
+            // noninteractive left gutter as the ordinary reveal helper.
+            let limit = visible.height * 0.42
+            let desired = visible.midY - group.midY
+            let shift = max(-limit, min(limit, desired))
+            guard abs(shift) >= 1 else { break }
+            let delta = abs(shift) < 20 ? (shift < 0 ? CGFloat(-20) : CGFloat(20)) : shift
+            let startY = visible.midY - delta / 2
+            let endY = visible.midY + delta / 2
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(
+                dx: 0.08, dy: (startY - scrollFrame.minY) / scrollFrame.height))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(
+                dx: 0.08, dy: (endY - scrollFrame.minY) / scrollFrame.height))
+            start.press(forDuration: 0.02, thenDragTo: end)
+        }
+
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = "Dashboard group visibility failure - accessibility hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Dashboard group visibility failure - screenshot"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        XCTFail("Dashboard heading, HRV and RHR must be fully visible together before capture")
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
