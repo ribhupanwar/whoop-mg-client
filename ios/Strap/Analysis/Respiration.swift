@@ -226,38 +226,56 @@ enum Respiration {
         let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
         var segments: [[(unix: Int, rr: Int)]] = []
         var current: [(unix: Int, rr: Int)] = []
-        var lastUnix: Int?
-        var lastSpanS = 0.0
+        // Last-valid-beat anchor: the second and valid-beat span of the most
+        // recent record that contributed at least one valid beat. Records with
+        // no valid beat NEVER advance it, so a run of present-but-empty (or
+        // absent) seconds keeps widening the gap to the next real beat instead
+        // of being laundered into a fresh "last seen" time.
+        var anchorUnix: Int?
+        var anchorSpanS = 0.0
+        func closeSegment() {
+            if !current.isEmpty { segments.append(current) }
+            current = []
+            anchorUnix = nil
+            anchorSpanS = 0
+        }
         for sample in ordered {
+            // Hard boundaries. `wearing` already requires a valid HR (the decoder
+            // maps HR outside 25...230 to 0) and rejects tabletop artefacts.
             guard sample.wearing,
                   let motion = sample.dynamicAccelG,
                   motion.isFinite, (0...0.10).contains(motion) else {
-                if !current.isEmpty { segments.append(current); current = [] }
-                lastUnix = nil
-                lastSpanS = 0
+                closeSegment()
                 continue
             }
             let rr = sample.rrIntervalsMS.filter {
                 $0 >= V18Decoder.minRRMS && $0 <= V18Decoder.maxRRMS
             }
-            // Evaluate local gap: wall-clock advance minus last-observed beat duration.
-            // At low resting or sleeping heart rates, seconds without a heartbeat are
-            // physiologically normal: a 1.2s beat arriving 2 seconds later leaves a
-            // 0.8s gap, well within the 3-second tolerance. Only genuine acquisition
-            // dropouts or clock jumps should break the train.
-            if let lastUnix {
-                let wallClockGapS = Double(sample.unix - lastUnix)
-                let localGapS = wallClockGapS - lastSpanS
-                if sample.unix <= lastUnix || localGapS > gapToleranceS {
-                    if !current.isEmpty { segments.append(current) }
-                    current = []
+            guard !rr.isEmpty else {
+                // A worn, still record with an empty R-R array is normal at low
+                // heart rate and is simply not a beat: it neither extends nor
+                // breaks the train on its own. The next valid beat is judged
+                // against the last valid beat, so the gap tolerance still applies.
+                // A record that carried R-R words but not one valid interval is
+                // corrupted acquisition (original production behaviour): hard break.
+                if !sample.rrIntervalsMS.isEmpty { closeSegment() }
+                continue
+            }
+            // Local gap: wall-clock advance since the last valid-beat record minus
+            // that record's beat time. No cumulative surplus is carried, so earlier
+            // beat time cannot mask a later dropout. Beat times are reconstructed
+            // from R-R sums downstream; `unix` is integer seconds (sub-second
+            // evidence lives in header.timestamp and is intentionally not used
+            // here without recorded-data validation).
+            if let anchorUnix {
+                let localGapS = Double(sample.unix - anchorUnix) - anchorSpanS
+                if sample.unix <= anchorUnix || localGapS > gapToleranceS {
+                    closeSegment()
                 }
             }
-            // Append this second's RR intervals to the current segment.
-            let spanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
             for value in rr { current.append((unix: sample.unix, rr: value)) }
-            lastUnix = sample.unix
-            lastSpanS = spanS
+            anchorUnix = sample.unix
+            anchorSpanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
         }
         if !current.isEmpty { segments.append(current) }
         return segments

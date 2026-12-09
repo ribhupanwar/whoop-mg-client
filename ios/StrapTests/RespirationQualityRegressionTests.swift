@@ -97,18 +97,23 @@ final class RespirationQualityRegressionTests: XCTestCase {
         XCTAssertEqual(emptySegments.map { $0.map { $0.rr } }, [[900, 920]],
                        "Empty RR within 3s gap tolerance should preserve segment continuity")
         
-        // Invalid motion, wearing, etc. should still break segments immediately.
-        // Note: hr: 0 alone does NOT break segments; only wearing/motion guards break.
+        // Ten present-but-empty records are not a short physiological gap.
+        let tenEmpty = [row(0, rr: [900])] + (1..<11).map { row($0, rr: []) } + [row(11, rr: [920])]
+        XCTAssertEqual(Respiration.beatSegments(tenEmpty).map { $0.map { $0.rr } }, [[900], [920]])
+
+        // Invalid motion or heart rate (V18Sample.wearing is false when heartRate <= 0)
+        // must still break segments immediately.
         let rejected = [
             row(1, rr: [910], motion: nil),
             row(1, rr: [910], motion: -0.01),
             row(1, rr: [910], motion: .nan),
-            row(1, rr: [910], motion: 0.5)
+            row(1, rr: [910], motion: 0.5),
+            row(1, rr: [910], hr: 0)
         ]
         for middle in rejected {
             let segments = Respiration.beatSegments([left, middle, right])
             XCTAssertEqual(segments.map { $0.map { $0.rr } }, [[900], [920]],
-                           "Invalid motion \(middle.dynamicAccelG.map { "\($0)" } ?? "nil") should break segment")
+                           "Invalid motion/HR (motion \(middle.dynamicAccelG.map { "\($0)" } ?? "nil"), hr \(middle.heartRate)) should break segment")
         }
     }
 

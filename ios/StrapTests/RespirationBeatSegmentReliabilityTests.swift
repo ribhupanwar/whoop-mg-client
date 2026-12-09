@@ -2,326 +2,346 @@ import Foundation
 import XCTest
 @testable import Strap
 
-/// Regression tests for respiratory rate beat segment reliability at low heart rates.
-/// Verifies that empty RR seconds (physiologically normal at ~50 BPM during sleep)
-/// do not unnecessarily fragment beat segments when within permitted gap tolerance.
+/// Beat-segment continuity and respiratory availability regressions.
 ///
-/// Beat generation uses cumulative heartbeat timestamps, then bins them into
-/// integer-second records to reflect actual V18 wire protocol behavior.
+/// Fixtures are built from cumulative heartbeat timestamps: each beat is placed in
+/// the integer-second V18 record in which it completes, and EVERY second of the
+/// recording gets a record, so seconds without a beat are present-but-empty records
+/// exactly as the strap emits them at low heart rate.
+///
+/// V18Sample is immutable (`let` fields), so records are built once, never mutated.
+/// `V18Sample.wearing` requires heartRate > 0 (the decoder maps HR outside 25...230
+/// to 0) and rejects the cold-and-motionless tabletop signature, so off-wrist
+/// boundaries are produced with `hr: 0` or `skinTempC`, never a header flag.
 final class RespirationBeatSegmentReliabilityTests: XCTestCase {
     private let start = 1_800_000_000
 
-    private func sample(_ unix: Int, rr: [Int], hr: Int = 60, motion: Double? = 0.01,
-                        wearing: Bool = true) -> V18Sample {
-        V18Sample(header: BandRecordHeader(version: 18, flags: wearing ? 0x80 : 0x00,
-            recordIndex: UInt32(unix), unix: UInt32(start + unix), subsecQ15: 0),
-            heartRate: hr, rrIntervalsMS: rr, dynamicAccelG: motion)
+    private func record(_ second: Int, rr: [Int], hr: Int = 60, motion: Double? = 0.01,
+                        skinTempC: Double? = nil) -> V18Sample {
+        V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                                           recordIndex: UInt32(second),
+                                           unix: UInt32(start + second), subsecQ15: 0),
+                  heartRate: hr, rrIntervalsMS: rr, dynamicAccelG: motion, skinTempC: skinTempC)
     }
 
-    /// Generate physiologically correct beat records by accumulating beat timestamps
-    /// and binning them into integer-second records with valid RR intervals.
-    private func generateBeats(durationS: Int, heartRateMS: Double, respiratoryModulationMS: Double = 0,
-                               breathsPerMinute: Double = 15, motion: Double = 0.01) -> [V18Sample] {
-        var samples: [Int: V18Sample] = [:]
-        var elapsed = 0.0
-        var beatIndex = 0
+    private func empty(_ second: Int, hr: Int = 60, motion: Double? = 0.01) -> V18Sample {
+        record(second, rr: [], hr: hr, motion: motion)
+    }
 
-        while elapsed < Double(durationS) {
-            let respiratoryPhase = 2 * .pi * breathsPerMinute * elapsed / 60.0
-            let modulation = respiratoryModulationMS * sin(respiratoryPhase)
-            let rrMS = Int((heartRateMS + modulation).rounded())
-            let unix = Int(elapsed)
+    private func emptyRun(_ seconds: Range<Int>) -> [V18Sample] {
+        seconds.map { empty($0) }
+    }
 
-            // Bin this beat into the appropriate second
-            if samples[unix] == nil {
-                let hr = Int((60000.0 / heartRateMS).rounded())
-                samples[unix] = sample(unix, rr: [], hr: hr, motion: motion)
-            }
-            var existing = samples[unix]!
-            existing.rrIntervalsMS.append(rrMS)
-            samples[unix] = existing
+    private func rrs(_ segments: [[(unix: Int, rr: Int)]]) -> [[Int]] {
+        segments.map { $0.map { $0.rr } }
+    }
 
-            elapsed += Double(rrMS) / 1000.0
-            beatIndex += 1
+    private struct Fixture {
+        let records: [V18Sample]
+        let beatCount: Int
+    }
+
+    /// Cumulative-beat-time generator with respiratory sinus modulation.
+    private func fixture(durationS: Int, meanRRMS: Double, modulationMS: Double,
+                         breathsPerMinute: Double, motion: Double? = 0.01) -> Fixture {
+        var perSecond: [Int: [Int]] = [:]
+        var t = 0.0
+        var beats = 0
+        while true {
+            let phase = 2 * Double.pi * (breathsPerMinute / 60.0) * t
+            let rr = Int((meanRRMS + modulationMS * sin(phase)).rounded())
+            t += Double(rr) / 1000.0
+            if t >= Double(durationS) { break }
+            perSecond[Int(t), default: []].append(rr)
+            beats += 1
         }
-
-        return samples.keys.sorted().map { samples[$0]! }
+        let hr = Int((60_000.0 / meanRRMS).rounded())
+        let records = (0..<durationS).map { record($0, rr: perSecond[$0] ?? [], hr: hr, motion: motion) }
+        return Fixture(records: records, beatCount: beats)
     }
 
-    // MARK: - Core empty-RR-second handling
-
-    func testEmptyRRSecondWithinGapTolerancePreservesContinuity() {
-        // At 50 BPM (1200 ms per beat), a beat arriving 2 seconds later is normal.
-        // localGap = wallClockGap(2s) - lastSpan(1.2s) = 0.8s < 3s tolerance.
-        let rows = [
-            sample(0, rr: [1200]),
-            sample(1, rr: []),      // Empty RR second (no heartbeat in this second)
-            sample(2, rr: [1200])   // Next beat arrives here
-        ]
-        let segments = Respiration.beatSegments(rows)
-        XCTAssertEqual(segments.count, 1, "Single empty RR second should not break segment")
-        XCTAssertEqual(segments.first?.count, 2, "Segment should contain 2 beats")
-        XCTAssertEqual(segments.first?.map { $0.rr }, [1200, 1200])
-    }
-    func testMultipleConsecutiveEmptyRRSecondsWithinTolerance() {
-        // 50 BPM: beat at t=0, beat at t=4 (spanning 4 empty seconds)
-        // localGap = 4s - 1.2s = 2.8s < 3s tolerance.
-        let rows = [
-            sample(0, rr: [1200]),
-            sample(1, rr: []),
-            sample(2, rr: []),
-            sample(3, rr: []),
-            sample(4, rr: [1200])
-        ]
-        let segments = Respiration.beatSegments(rows)
-        XCTAssertEqual(segments.count, 1, "Multiple empty seconds within tolerance should not break segment")
-        XCTAssertEqual(segments.first?.count, 2)
-    }
-
-    func testExcessiveLocalGapBreaksSegment() {
-        // localGap = 10s - 1.2s = 8.8s > 3s tolerance: should break.
-        let rows = [
-            sample(0, rr: [1200]),
-            sample(10, rr: [1200])  // 10-second gap
-        ]
-        let segments = Respiration.beatSegments(rows)
-        XCTAssertEqual(segments.count, 2, "Excessive local gap should break segment")
-        XCTAssertEqual(segments[0].count, 1)
-        XCTAssertEqual(segments[1].count, 1)
-    }
-
-    func testGapToleranceExactBoundary() {
-        // Right at the 3-second tolerance boundary.
-        // localGap = 4.2s - 1.2s = 3.0s: should break (> not >=).
-        let rowsAtBoundary = [
-            sample(0, rr: [1200]),
-            sample(4, rr: [200])  // 4.2s wall clock, 1.2s last span -> 3.0s gap
-        ]
-        let segmentsAt = Respiration.beatSegments(rowsAtBoundary)
-        XCTAssertEqual(segmentsAt.count, 2, "Gap exactly at 3.0s should break segment")
-
-        // Just under the boundary: 2.9s gap should preserve.
-        // 4.1s - 1.2s = 2.9s < 3s.
-        let rowsUnder = [
-            sample(0, rr: [1200]),
-            sample(4, rr: [100])   // 4.1s wall clock, 1.2s last span -> 2.9s gap
-        ]
-        let segmentsUnder = Respiration.beatSegments(rowsUnder)
-        XCTAssertEqual(segmentsUnder.count, 1, "Gap under 3.0s should preserve segment")
-    }
-    func testEarlySurplusCannotMaskLateDropout() {
-        // Critical regression test: earlier beat-time surplus must not conceal later dropout.
-        // Seconds 0-5: 6 beats at 800ms each = 4.8s beat time in 6s wall clock (1.2s surplus)
-        // Seconds 6-15: 10-second dropout (no samples)
-        // Second 16: resume
-        // The 1.2s surplus from seconds 0-5 must NOT mask the 10s dropout at seconds 6-15.
-        var rows: [V18Sample] = []
-        for i in 0..<6 {
-            rows.append(sample(i, rr: [800]))
+    /// Overnight-style night: heart rate drifts slowly between about 45 and 60 BPM.
+    private func overnight(durationS: Int, breathsPerMinute: Double) -> Fixture {
+        var perSecond: [Int: [Int]] = [:]
+        var t = 0.0
+        var beats = 0
+        while true {
+            let mean = 1200.0 + 100.0 * sin(2 * Double.pi * t / 5400.0)
+            let phase = 2 * Double.pi * (breathsPerMinute / 60.0) * t
+            let rr = Int((mean + 60.0 * sin(phase)).rounded())
+            t += Double(rr) / 1000.0
+            if t >= Double(durationS) { break }
+            perSecond[Int(t), default: []].append(rr)
+            beats += 1
         }
-        // 10-second dropout: no samples from 6-15
-        rows.append(sample(16, rr: [800]))
-
-        let segments = Respiration.beatSegments(rows)
-        XCTAssertEqual(segments.count, 2, "Late dropout must break segment despite early surplus")
-        XCTAssertEqual(segments[0].count, 6, "First segment should have 6 beats")
-        XCTAssertEqual(segments[1].count, 1, "Second segment should have 1 beat")
-    }
-    // MARK: - Hard boundaries remain intact
-
-    func testOffWristBreaksSegmentImmediately() {
-        let rows = [
-            sample(0, rr: [1200]),
-            sample(1, rr: [1200]),
-            sample(2, rr: [1200], wearing: false),
-            sample(3, rr: [1200]),
-            sample(4, rr: [1200])
-        ]
-        let segments = Respiration.beatSegments(rows)
-        XCTAssertEqual(segments.count, 2, "Off-wrist should break segment")
-        XCTAssertEqual(segments[0].count, 2)
-        XCTAssertEqual(segments[1].count, 2)
+        let records = (0..<durationS).map { record($0, rr: perSecond[$0] ?? [], hr: 50) }
+        return Fixture(records: records, beatCount: beats)
     }
 
-    func testExcessiveMotionBreaksSegmentImmediately() {
-        let rows = [
-            sample(0, rr: [1200]),
-            sample(1, rr: [1200]),
-            sample(2, rr: [1200], motion: 0.11),  // Exceeds 0.10 threshold
-            sample(3, rr: [1200]),
-            sample(4, rr: [1200])
-        ]
-        let segments = Respiration.beatSegments(rows)
-        XCTAssertEqual(segments.count, 2, "Excessive motion should break segment")
+    // MARK: - Fixture sanity
+
+    func testGeneratedLowHeartRateFixtureContainsPresentEmptyRecords() {
+        let fx = fixture(durationS: 600, meanRRMS: 1200, modulationMS: 60, breathsPerMinute: 15)
+        XCTAssertEqual(fx.records.count, 600)
+        XCTAssertEqual(fx.records.reduce(0) { $0 + $1.rrIntervalsMS.count }, fx.beatCount)
+        XCTAssertGreaterThan(fx.records.filter { $0.rrIntervalsMS.isEmpty }.count, 50,
+                             "A 50 BPM fixture must contain many present-but-empty seconds")
+        XCTAssertTrue(fx.records.allSatisfy { $0.wearing })
     }
 
-    func testInvalidMotionBreaksSegmentImmediately() {
-        let invalidMotion: [Double?] = [nil, .nan, -0.01, 0.15]
+    // MARK: - Local gap tolerance with an empty-second run
+
+    func testNaturalEmptySecondKeepsOneSegment() {
+        let segments = Respiration.beatSegments([record(0, rr: [1200]), empty(1), record(2, rr: [1200])])
+        XCTAssertEqual(rrs(segments), [[1200, 1200]])
+    }
+
+    func testToleranceBoundaryUsesValidIntervalsAndIsNotExceededAtExactlyThreeSeconds() {
+        // Anchor span 1.000 s. Next beat 4 s later: local gap 3.0 s, which is NOT > 3.0 s.
+        let atTolerance = [record(0, rr: [1000])] + emptyRun(1..<4) + [record(4, rr: [1000])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(atTolerance)), [[1000, 1000]])
+        // Next beat 5 s later: local gap 4.0 s > 3.0 s.
+        let overTolerance = [record(0, rr: [1000])] + emptyRun(1..<5) + [record(5, rr: [1000])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(overTolerance)), [[1000], [1000]])
+        // Anchor span 0.800 s, next beat 4 s later: local gap 3.2 s > 3.0 s.
+        let shortSpan = [record(0, rr: [800])] + emptyRun(1..<4) + [record(4, rr: [800])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(shortSpan)), [[800], [800]])
+    }
+
+    func testTenPresentButEmptyRecordsBreakTheSegment() {
+        let rows = [record(0, rr: [1200])] + emptyRun(1..<11) + [record(11, rr: [1200])]
+        let segments = Respiration.beatSegments(rows)
+        XCTAssertEqual(rrs(segments), [[1200], [1200]])
+        XCTAssertEqual(segments.map { $0[0].unix }, [start, start + 11])
+    }
+
+    func testTwentyPresentButEmptyRecordsBreakTheSegment() {
+        let rows = [record(0, rr: [1200])] + emptyRun(1..<21) + [record(21, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200], [1200]])
+    }
+
+    func testEmptyRecordsNeverAdvanceTheAnchorEvenWhenEachIsWithinToleranceOfThePreviousRecord() {
+        // Each empty record is 1 s after the previous record, but the last valid beat
+        // is 6 s before the next one: local gap 6 - 1.2 = 4.8 s.
+        let rows = [record(0, rr: [1200])] + emptyRun(1..<6) + [record(6, rr: [1200]), record(7, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200], [1200, 1200]])
+    }
+
+    func testGenuinelyAbsentRecordsBreakTheSegment() {
+        var rows = (0..<6).map { record($0, rr: [800]) }
+        rows.append(record(16, rr: [800]))   // seconds 6...15 were never acquired
+        let segments = Respiration.beatSegments(rows)
+        XCTAssertEqual(segments.map { $0.count }, [6, 1])
+        XCTAssertEqual(segments.map { $0[0].unix }, [start, start + 16])
+    }
+
+    func testEarlyBeatTimeSurplusCannotMaskLaterDropout() {
+        // 60 s of two 600 ms beats per second (large cumulative beat-time surplus),
+        // then 8 present-but-empty records, then beats resume.
+        var rows = (0..<60).map { record($0, rr: [600, 600]) }
+        rows += emptyRun(60..<68)
+        rows.append(record(68, rr: [600, 600]))
+        let segments = Respiration.beatSegments(rows)
+        XCTAssertEqual(segments.map { $0.count }, [120, 2])
+        XCTAssertEqual(segments[1][0].unix, start + 68)
+    }
+
+    func testLeadingAndTrailingEmptyRecordsDoNotCreateOrBreakSegments() {
+        let rows = [empty(0), empty(1), record(2, rr: [1000]), record(3, rr: [1000]), empty(4), empty(5)]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1000, 1000]])
+    }
+
+    func testLowHeartRateWithNaturallyEmptySecondsStaysContinuous() {
+        // 40 BPM: beats complete at 1.5, 3.0, 4.5, 6.0 s ... leaving an empty second every other second.
+        let fx = fixture(durationS: 300, meanRRMS: 1500, modulationMS: 0, breathsPerMinute: 15)
+        let segments = Respiration.beatSegments(fx.records)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].count, fx.beatCount)
+    }
+
+    // MARK: - Invalid RR handling
+
+    func testInvalidOnlyRRRecordIsAHardBoundary() {
+        // Words present but none physiologically valid: corrupted acquisition,
+        // which original production behaviour treated as a boundary.
+        let rows = [record(0, rr: [1200]), record(1, rr: [100, 65_535]), record(2, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200], [1200]])
+    }
+
+    func testMixedValidAndInvalidRRKeepsOnlyTheValidIntervals() {
+        let rows = [record(0, rr: [1200]), record(1, rr: [1200, 100]), record(2, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200, 1200, 1200]])
+    }
+
+    func testReplayPaddingCannotDisplaceValidBeatsAtTheSameTimestamp() {
+        let valid = record(0, rr: [900, 920])
+        let padded = record(0, rr: [900, 0, 65_535])
+        for rows in [[padded, valid], [valid, padded]] {
+            XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[900, 920]])
+        }
+    }
+
+    // MARK: - Hard boundaries
+
+    func testInvalidHeartRateBreaksSegmentAtPresentRecordWithOrWithoutRR() {
+        // wearing == false whenever heartRate <= 0.
+        let withRR = [record(0, rr: [1200]), record(1, rr: [1200], hr: 0), record(2, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(withRR)), [[1200], [1200]])
+        let emptyOffWrist = [record(0, rr: [1200]), empty(1, hr: 0), record(2, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(emptyOffWrist)), [[1200], [1200]])
+    }
+
+    func testColdMotionlessTabletopSignatureBreaksSegment() {
+        let rows = [record(0, rr: [1200]),
+                    record(1, rr: [1200], motion: 0.001, skinTempC: 22.0),
+                    record(2, rr: [1200])]
+        XCTAssertFalse(rows[1].wearing)
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200], [1200]])
+    }
+
+    func testMotionBoundaryIsInclusiveAtPointOneZeroG() {
+        let atLimit = [record(0, rr: [1200]), record(1, rr: [1200], motion: 0.10), record(2, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(atLimit)), [[1200, 1200, 1200]])
+        let above = [record(0, rr: [1200]), record(1, rr: [1200], motion: 0.1001), record(2, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(above)), [[1200], [1200]])
+    }
+
+    func testInvalidMissingOrEmptyMotionBreaksSegment() {
+        let invalidMotion: [Double?] = [nil, .nan, -0.01, 0.5]
         for motion in invalidMotion {
-            let rows = [
-                sample(0, rr: [1200]),
-                sample(1, rr: [1200], motion: motion),
-                sample(2, rr: [1200])
-            ]
-            let segments = Respiration.beatSegments(rows)
-            XCTAssertEqual(segments.count, 2, "Invalid motion \(String(describing: motion)) should break segment")
+            let withBeat = [record(0, rr: [1200]), record(1, rr: [1200], motion: motion), record(2, rr: [1200])]
+            XCTAssertEqual(rrs(Respiration.beatSegments(withBeat)), [[1200], [1200]],
+                           "motion \(String(describing: motion)) with RR")
+            let withoutBeat = [record(0, rr: [1200]), empty(1, motion: motion), record(2, rr: [1200])]
+            XCTAssertEqual(rrs(Respiration.beatSegments(withoutBeat)), [[1200], [1200]],
+                           "motion \(String(describing: motion)) without RR")
         }
     }
 
-    func testClockBackwardBreaksSegment() {
-        // Deduplication keeps the most complete record per second.
-        // After sorting, unix=1 appears twice but only one is kept.
-        // The backward jump from 2→1 is eliminated by deduplication.
-        // Test explicit backward sequence after deduplication.
-        let rows = [
-            sample(0, rr: [1200]),
-            sample(2, rr: [1200]),
-            sample(1, rr: [1200])  // After sort: 0, 1, 2 - no backward jump
-        ]
-        // This doesn't test backward jump; it tests deduplication.
-        // Real backward jump: unix 3 arrives, then unix 2 arrives.
-        let backwardRows = [
-            sample(0, rr: [1200]),
-            sample(1, rr: [1200]),
-            sample(3, rr: [1200]),
-            sample(2, rr: [1200])  // After sort: 0,1,2,3 - still no backward jump in sorted
-        ]
-        // After deduplication and sorting, there's no backward jump.
-        // The existing code handles this correctly: sorting prevents backward jumps.
-        let segments = Respiration.beatSegments(backwardRows)
-        // After deduplication and sort: [0,1,2,3] - continuous.
-        XCTAssertEqual(segments.count, 1, "Sorted order prevents backward clock jump")
+    // MARK: - Ordering, duplicates, clock discontinuities
+
+    func testOutOfOrderRecordsAreSortedIntoOneSegment() {
+        let rows = [record(2, rr: [1200]), record(0, rr: [1200]), record(1, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200, 1200, 1200]])
     }
 
-    // MARK: - Duplicate RR handling
+    func testRetransmittedIdenticalRecordIsCountedOnce() {
+        let rows = [record(0, rr: [1200]), record(0, rr: [1200]), record(1, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200, 1200]])
+    }
 
-    func testDuplicateTimestampsPreferMostComplete() {
-        // Retransmitted record should replace less complete original
-        let valid = sample(0, rr: [900, 920])
-        let invalid = sample(0, rr: [900, 0, 65535])
-        
-        for rows in [[invalid, valid], [valid, invalid]] {
-            let segments = Respiration.beatSegments(rows)
-            XCTAssertEqual(segments.count, 1, "Should handle duplicate timestamps")
-            XCTAssertEqual(segments.first?.map { $0.rr }, [900, 920], "Should prefer most complete record")
+    func testForwardClockJumpBreaksSegment() {
+        let rows = [record(0, rr: [1200]), record(1, rr: [1200]), record(3_600, rr: [1200])]
+        XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1200, 1200], [1200]])
+    }
+
+    func testBackwardClockBlockSortsBeforeAndNeverStitchesToLaterBlock() {
+        let rows = (0..<5).map { record(1_000 + $0, rr: [1200]) } + (0..<5).map { record($0, rr: [1200]) }
+        let segments = Respiration.beatSegments(rows)
+        XCTAssertEqual(segments.map { $0.count }, [5, 5])
+        XCTAssertEqual(segments.map { $0[0].unix }, [start, start + 1_000])
+    }
+
+    // MARK: - Positive estimator availability (a missing estimate must fail)
+
+    func testHeartRateByRespirationMatrixProducesAccurateEstimates() throws {
+        let meanRRs: [(bpm: Int, ms: Double)] = [(40, 1500), (45, 1333), (50, 1200),
+                                                  (55, 1091), (60, 1000), (75, 800)]
+        for entry in meanRRs {
+            for breaths in [12.0, 15.0, 18.0] {
+                let fx = fixture(durationS: 900, meanRRMS: entry.ms, modulationMS: 60,
+                                 breathsPerMinute: breaths)
+                let segments = Respiration.beatSegments(fx.records)
+                XCTAssertEqual(segments.count, 1, "\(entry.bpm) BPM / \(breaths) rpm segmentation")
+                XCTAssertEqual(segments.first?.count, fx.beatCount, "\(entry.bpm) BPM beat count")
+                let result = Respiration.estimate(fx.records)
+                let rpm = try XCTUnwrap(result.breathsPerMinute,
+                                        "\(entry.bpm) BPM / \(breaths) rpm: \(result.reason ?? "no reason")")
+                XCTAssertEqual(rpm, breaths, accuracy: 1.0, "\(entry.bpm) BPM / \(breaths) rpm")
+                XCTAssertEqual(result.beats, fx.beatCount)
+                XCTAssertGreaterThanOrEqual(result.windows, 3)
+            }
         }
     }
 
-    // MARK: - Physiologically correct beat generation
-
-    func testFortyBPMWithRespiratoryModulation() throws {
-        // 40 BPM = 1500ms per beat, 15 breaths/min, ±80ms modulation
-        let rows = generateBeats(durationS: 600, heartRateMS: 1500,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 15)
-        let result = Respiration.estimate(rows)
-        // At 40 BPM, many seconds will be empty. The fix should preserve continuity.
-        XCTAssertGreaterThan(result.beats, 200, "Should preserve most beats at 40 BPM")
+    func testTenMinuteFiftyBPMFifteenBreathFixtureProducesEstimate() throws {
+        let fx = fixture(durationS: 600, meanRRMS: 1200, modulationMS: 60, breathsPerMinute: 15)
+        let segments = Respiration.beatSegments(fx.records)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].count, fx.beatCount)
+        let result = Respiration.estimate(fx.records)
+        let rpm = try XCTUnwrap(result.breathsPerMinute, result.reason ?? "no reason")
+        XCTAssertEqual(rpm, 15, accuracy: 1.0)
+        XCTAssertEqual(result.beats, fx.beatCount)
+        XCTAssertEqual(result.windows, 2)
     }
 
-    func testFortyFiveBPMWithRespiratoryModulation() throws {
-        // 45 BPM = 1333ms per beat
-        let rows = generateBeats(durationS: 600, heartRateMS: 1333,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 15)
-        let result = Respiration.estimate(rows)
-        XCTAssertGreaterThan(result.beats, 250, "Should preserve most beats at 45 BPM")
+    func testFourHourOvernightWithDriftingHeartRateProducesEstimate() throws {
+        let fx = overnight(durationS: 14_400, breathsPerMinute: 14)
+        XCTAssertGreaterThan(fx.records.filter { $0.rrIntervalsMS.isEmpty }.count, 1_000)
+        let segments = Respiration.beatSegments(fx.records)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].count, fx.beatCount)
+        let result = Respiration.estimate(fx.records)
+        let rpm = try XCTUnwrap(result.breathsPerMinute, result.reason ?? "no reason")
+        XCTAssertEqual(rpm, 14, accuracy: 0.6)
+        XCTAssertGreaterThanOrEqual(result.windows, 40)
     }
 
-    func testFiftyBPMWithTwelveBreathsPerMinute() throws {
-        // 50 BPM = 1200ms per beat, 12 breaths/min
-        let rows = generateBeats(durationS: 600, heartRateMS: 1200,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 12)
-        let result = Respiration.estimate(rows)
-        XCTAssertGreaterThan(result.beats, 400, "Should preserve most beats at 50 BPM")
-        if let rpm = result.breathsPerMinute {
-            XCTAssertEqual(rpm, 12, accuracy: 2.0, "Should detect 12 breaths/minute")
+    func testPreviouslyValidContinuousResultIsUnchanged() throws {
+        // One beat per second, no empty records: behaviour must be identical to before.
+        let rows = (0..<900).map { second in
+            record(second, rr: [1000 + Int(80 * sin(2 * Double.pi * 15 * Double(second) / 60))])
         }
+        XCTAssertEqual(Respiration.beatSegments(rows).map { $0.count }, [900])
+        let result = Respiration.estimate(rows)
+        let rpm = try XCTUnwrap(result.breathsPerMinute)
+        XCTAssertEqual(rpm, 15.0, accuracy: 0.05)
+        XCTAssertEqual(result.windows, 3)
+        XCTAssertEqual(result.beats, 900)
     }
 
-    func testFiftyBPMWithFifteenBreathsPerMinute() throws {
-        // 50 BPM = 1200ms per beat, 15 breaths/min
-        let rows = generateBeats(durationS: 600, heartRateMS: 1200,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 15)
-        let result = Respiration.estimate(rows)
-        XCTAssertGreaterThan(result.beats, 400, "Should preserve most beats at 50 BPM")
-        if let rpm = result.breathsPerMinute {
-            XCTAssertEqual(rpm, 15, accuracy: 2.0, "Should detect 15 breaths/minute")
-        }
-    }
+    // MARK: - Rejections stay rejections
 
-    func testFiftyBPMWithEighteenBreathsPerMinute() throws {
-        // 50 BPM = 1200ms per beat, 18 breaths/min
-        let rows = generateBeats(durationS: 600, heartRateMS: 1200,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 18)
-        let result = Respiration.estimate(rows)
-        XCTAssertGreaterThan(result.beats, 400, "Should preserve most beats at 50 BPM")
-        if let rpm = result.breathsPerMinute {
-            XCTAssertEqual(rpm, 18, accuracy: 2.0, "Should detect 18 breaths/minute")
-        }
+    func testTwelveSecondHoleInsideRecordingYieldsTwoSegmentsWithExactBeatCounts() {
+        // 12 s of present-but-empty records between two 330 s halves must not be stitched.
+        let first = fixture(durationS: 330, meanRRMS: 1200, modulationMS: 60, breathsPerMinute: 15)
+        let second = fixture(durationS: 330, meanRRMS: 1200, modulationMS: 60, breathsPerMinute: 15)
+        let rows = first.records + emptyRun(330..<342)
+            + second.records.enumerated().map { record(342 + $0.offset, rr: $0.element.rrIntervalsMS, hr: 50) }
+        let segments = Respiration.beatSegments(rows)
+        XCTAssertEqual(segments.count, 2)
+        XCTAssertEqual(segments[0].count, first.beatCount)
+        XCTAssertEqual(segments[1].count, second.beatCount)
     }
-
-    func testFiftyFiveBPMWithRespiratoryModulation() throws {
-        // 55 BPM = 1091ms per beat
-        let rows = generateBeats(durationS: 600, heartRateMS: 1091,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 15)
-        let result = Respiration.estimate(rows)
-        XCTAssertGreaterThan(result.beats, 450, "Should preserve most beats at 55 BPM")
-    }
-
-    func testSixtyBPMWithRespiratoryModulation() throws {
-        // 60 BPM = 1000ms per beat
-        let rows = generateBeats(durationS: 600, heartRateMS: 1000,
-                                 respiratoryModulationMS: 80, breathsPerMinute: 15)
-        let result = Respiration.estimate(rows)
-        // At 60 BPM, most seconds should have beats; minimal fragmentation expected.
-        XCTAssertGreaterThan(result.beats, 550, "Should preserve most beats at 60 BPM")
-        if let rpm = result.breathsPerMinute {
-            XCTAssertEqual(rpm, 15, accuracy: 1.5, "Should detect 15 breaths/minute")
-        }
-    }
-
-    func testSeventyFiveBPMWithRespiratoryModulation() throws {
-        // 75 BPM = 800ms per beat
-        let rows = generateBeats(durationS: 600, heartRateMS: 800,
-                                 respiratoryModulationMS: 60, breathsPerMinute: 15)
-        let result = Respiration.estimate(rows)
-        // At 75 BPM, every second should have at least one beat.
-        XCTAssertGreaterThan(result.beats, 700, "Should preserve most beats at 75 BPM")
-        if let rpm = result.breathsPerMinute {
-            XCTAssertEqual(rpm, 15, accuracy: 1.5, "Should detect 15 breaths/minute")
-        }
-    }
-    // MARK: - Existing quality protection
 
     func testFlatRRSignalRemainsUnavailable() {
-        // 10 minutes of flat RR (no respiratory modulation)
-        let rows = generateBeats(durationS: 600, heartRateMS: 1000, respiratoryModulationMS: 0)
-        let result = Respiration.estimate(rows)
-        XCTAssertNil(result.breathsPerMinute, "Flat RR should remain unavailable")
-        XCTAssertTrue(result.reason?.contains("no qualifying respiratory modulation") == true)
+        let fx = fixture(durationS: 600, meanRRMS: 1200, modulationMS: 0, breathsPerMinute: 15)
+        let result = Respiration.estimate(fx.records)
+        XCTAssertNil(result.breathsPerMinute)
+        XCTAssertTrue(result.reason?.contains("no qualifying respiratory modulation") == true,
+                      result.reason ?? "no reason")
     }
 
     func testInsufficientBeatsReturnsNil() {
-        // Only 20 beats, below minimum of 30
-        let rows = generateBeats(durationS: 20, heartRateMS: 1000)
-        let result = Respiration.estimate(rows)
-        XCTAssertNil(result.breathsPerMinute, "Should return nil for insufficient beats")
-        XCTAssertTrue(result.reason?.contains("at least 30") == true)
+        let fx = fixture(durationS: 20, meanRRMS: 1000, modulationMS: 60, breathsPerMinute: 15)
+        let result = Respiration.estimate(fx.records)
+        XCTAssertNil(result.breathsPerMinute)
+        XCTAssertTrue(result.reason?.contains("at least 30") == true, result.reason ?? "no reason")
     }
 
     func testTooShortSegmentReturnsNil() {
-        // 100 seconds < 150 seconds (windowS / 2.0)
-        let rows = generateBeats(durationS: 100, heartRateMS: 1000)
-        let result = Respiration.estimate(rows)
-        XCTAssertNil(result.breathsPerMinute, "Should return nil for short segment")
+        let fx = fixture(durationS: 100, meanRRMS: 1000, modulationMS: 60, breathsPerMinute: 15)
+        XCTAssertNil(Respiration.estimate(fx.records).breathsPerMinute)
     }
 
-    func testPreviouslyValidEstimatesRemainValid() throws {
-        // Baseline: existing behavior with continuous beats should remain unchanged
-        let rows = (0..<600).map { second in
-            sample(second, rr: [1000 + Int(80 * sin(2 * .pi * 15 * Double(second) / 60))], hr: 60)
-        }
-        let result = Respiration.estimate(rows)
-        let rpm = try XCTUnwrap(result.breathsPerMinute)
-        XCTAssertEqual(rpm, 15, accuracy: 0.5, "Should maintain existing estimation accuracy")
+    func testTwentyEmptyRecordsInTheMiddleOfARecordingLeaveTwoShortSegmentsAndNoEstimate() {
+        // Two 140 s halves cannot satisfy the 150 s window requirement once the
+        // twenty-second hole is no longer hidden.
+        let half = fixture(durationS: 140, meanRRMS: 1200, modulationMS: 60, breathsPerMinute: 15)
+        let rows = half.records + emptyRun(140..<160)
+            + half.records.enumerated().map { record(160 + $0.offset, rr: $0.element.rrIntervalsMS, hr: 50) }
+        XCTAssertEqual(Respiration.beatSegments(rows).count, 2)
+        XCTAssertNil(Respiration.estimate(rows).breathsPerMinute)
     }
 }
