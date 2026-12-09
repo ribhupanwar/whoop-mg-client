@@ -604,6 +604,8 @@ final class VisualCaptureTests: XCTestCase {
     func testSettingsAndAppPreferencesShareAppearanceWithoutChangingPreferences() throws {
         let app = launch()
         selectTab("more", in: app)
+        XCTAssertTrue(app.buttons["more.profile"].waitForExistence(timeout: 8),
+                      "The More screen must actually open, not only report a selected tab")
 
         let settingsLink = app.buttons["more.healthActivitySettings"]
         reveal(settingsLink, in: app)

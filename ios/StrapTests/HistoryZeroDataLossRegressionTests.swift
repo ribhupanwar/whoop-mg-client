@@ -1,0 +1,342 @@
+import SQLite3
+import XCTest
+@testable import Strap
+
+final class HistoryZeroDataLossRegressionTests: XCTestCase {
+    private let base = 1_800_000_000
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: directory)
+    }
+
+    private var archiveURL: URL { directory.appendingPathComponent("history.json") }
+
+    private func sample(
+        unix: Int,
+        index: UInt32,
+        hr: Int = 62,
+        rr: [Int] = [920],
+        temp: Double? = 33.4,
+        signalVar: Double? = nil
+    ) -> V18Sample {
+        V18Sample(
+            header: BandRecordHeader(
+                version: 18,
+                flags: 0x80,
+                recordIndex: index,
+                unix: UInt32(truncatingIfNeeded: unix),
+                subsecQ15: 0
+            ),
+            heartRate: hr,
+            rrIntervalsMS: rr,
+            dynamicAccelG: 0.02,
+            gravityXG: 0,
+            gravityYG: 0,
+            gravityZG: 1,
+            stepCounter: 100,
+            stepCadence: nil,
+            activityClass: 0,
+            skinTempC: temp,
+            tempAux1C: nil,
+            tempAux2C: nil,
+            sleepStateByte: nil,
+            sleepState: 2,
+            cardiacFlags: nil,
+            hrQualityFlags: 5,
+            spo2CandidateRaw: nil,
+            spo2CandidatePct: nil,
+            spo2CandidateKind: .absent,
+            signalQualityLogVariance: signalVar,
+            psnrB: nil,
+            psnrA: nil
+        )
+    }
+
+    // MARK: - 1. Actual Writer Connection Durability + Safe Corrupt Store Recovery
+
+    func testActualWriterConnectionPreservesFullSynchronousAndWalMode() throws {
+        let dbURL = directory.appendingPathComponent("durability.sqlite")
+        let writerDB = try HistoryDatabase(url: dbURL)
+        // Verify durability directly on the actual writer connection itself.
+        let writerPragmas = try writerDB.verifyWriterDurability()
+        XCTAssertEqual(writerPragmas.journalMode, "wal")
+        XCTAssertEqual(writerPragmas.synchronous, 2, "Raw historical writer connection must stay in FULL (2) durability")
+    }
+
+    func testSafeDatabaseRecoveryQuarantinesCorruptFileWithoutLosingHistory() throws {
+        let dbURL = directory.appendingPathComponent("corrupt_test.sqlite")
+        let rawSamples = (0..<12).map { sample(unix: base + $0, index: UInt32($0)) }
+        do {
+            let db = try HistoryDatabase(url: dbURL)
+            XCTAssertEqual(try db.commit(rawSamples, token: "seed"), 12)
+        }
+        // Corrupt the database header/file deterministically
+        try Data("NOT_A_VALID_SQLITE_HEADER_CORRUPT_STORE_TEST".utf8).write(to: dbURL)
+
+        let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(databaseURL: dbURL) {
+            rawSamples
+        }
+        if case .recovered(let quarantinedURL, let restoredRows) = outcome {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: quarantinedURL.path), "Corrupted original must be quarantined, never erased")
+            XCTAssertEqual(restoredRows, 12)
+        } else {
+            XCTFail("Expected corrupt database recovery outcome")
+        }
+
+        let reopened = try HistoryDatabase(url: dbURL)
+        XCTAssertEqual(try reopened.samples(from: base, through: base + 11).count, 12)
+    }
+
+    // MARK: - 2. Production BandLink Command Emission: NO 0x17 ACK on Incomplete Burst or Failed Commit
+
+    func testBandLinkProductionCommandEmissionWithholdsHardwareAckOnIncompleteBurst() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.beginAuthenticatedHistoricalDrainForTesting()
+
+        // Construct a HISTORY_END metadata packet declaring expected = 10 frames when 0 historical frames arrived!
+        // inner format: [0x31, seq=1, subtype=0x02(historyEnd), ts(4 bytes), pad(2 bytes), expected(4 bytes LE), token(8 bytes)]
+        var historyEndInner = [UInt8](repeating: 0, count: 21)
+        historyEndInner[0] = BandPacket.metadata
+        historyEndInner[1] = 0x01
+        historyEndInner[2] = BandPacket.historyEnd
+        // ts = 1_800_000_000
+        let ts = UInt32(1_800_000_000)
+        historyEndInner[3] = UInt8(ts & 0xFF)
+        historyEndInner[4] = UInt8((ts >> 8) & 0xFF)
+        historyEndInner[5] = UInt8((ts >> 16) & 0xFF)
+        historyEndInner[6] = UInt8((ts >> 24) & 0xFF)
+        // expected = 10 frames
+        historyEndInner[9] = 10
+        // 8-byte token at [13..<21]
+        for i in 0..<8 { historyEndInner[13 + i] = UInt8(0xA0 + i) }
+
+        band.feedHistoricalInnerForTesting(historyEndInner)
+
+        let emittedOpcodes = band.commandEmissionLogForTesting.map(\.opcode)
+        XCTAssertFalse(
+            emittedOpcodes.contains(BandCommand.historicalDataResult.rawValue),
+            "Production BandLink must NEVER enqueue destructive 0x17 ACK for an unvalidated incomplete burst"
+        )
+        XCTAssertTrue(
+            emittedOpcodes.contains(BandCommand.sendHistoricalData.rawValue),
+            "Incomplete burst within retry budget must request bounded historical retry (0x16)"
+        )
+        XCTAssertTrue(band.hasIncompleteHistoryForContract)
+        XCTAssertEqual(band.missingPacketCount, 10)
+    }
+
+    // MARK: - 3. Failed SQLite Commit Never ACKs & Checkpoint Stale Sequence Protection
+
+    func testFailedSQLiteCommitNeverInvokesAckAndStaleCheckpointRejected() throws {
+        let writer = HistoricalArchiveWriter(url: archiveURL)
+        try FileManager.default.createDirectory(at: writer.databaseURL, withIntermediateDirectories: true)
+
+        var hardwareAckSent = false
+        let done = expectation(description: "chunk commit attempt")
+        let batch = (0..<10).map { sample(unix: base + $0, index: UInt32($0)) }
+        let cp = HistoryDatabase.SyncCheckpoint(
+            lastToken: "deadbeef",
+            checkpointSequence: 5,
+            durableRecords: 10,
+            recordEpoch: 1,
+            lastRecordIndex: 9,
+            newestUnix: base + 9,
+            oldestUnix: base,
+            missingPackets: 0,
+            sequenceGaps: 0,
+            incompleteReason: nil,
+            updatedUnix: base + 10
+        )
+
+        writer.persistChunkReportingProgress(batch, token: "chunk-fail", checkpoint: cp) { result in
+            if case .success = result { hardwareAckSent = true }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 10)
+        XCTAssertFalse(hardwareAckSent)
+
+        try FileManager.default.removeItem(at: writer.databaseURL)
+        let retryDone = expectation(description: "retry commit")
+        var retryResult: Result<HistoryDatabase.CommitProgress, Error>?
+        writer.persistChunkReportingProgress([], token: "chunk-recovered", checkpoint: cp) { result in
+            retryResult = result
+            retryDone.fulfill()
+        }
+        wait(for: [retryDone], timeout: 10)
+        XCTAssertEqual(try XCTUnwrap(retryResult).get().changed, 10)
+
+        // Monotonic checkpoint sequence rejects stale async write overwrite
+        let db = try HistoryDatabase(url: writer.databaseURL)
+        let staleCP = HistoryDatabase.SyncCheckpoint(
+            lastToken: "stale-old-token",
+            checkpointSequence: 2,
+            durableRecords: 3,
+            recordEpoch: 1,
+            lastRecordIndex: 2,
+            newestUnix: base + 2,
+            oldestUnix: base,
+            missingPackets: 0,
+            sequenceGaps: 0,
+            incompleteReason: nil,
+            updatedUnix: base + 2
+        )
+        try db.commitSyncCheckpoint(staleCP)
+        XCTAssertEqual(try db.latestSyncCheckpoint()?.checkpointSequence, 5)
+        XCTAssertEqual(try db.latestSyncCheckpoint()?.durableRecords, 10)
+    }
+
+    // MARK: - 4. Background Execution: Eligibility Gating, Session Expiration Isolation & Races
+
+    func testBackgroundTaskSessionOwnershipAndUnpairedGating() {
+        let scheduler = BackgroundSyncScheduler.shared
+        var handlerInvokedWhenUnpaired = false
+        var outcomesUnpaired: [Bool] = []
+
+        scheduler.setSyncHandler(isEligible: { false }) { completion in
+            handlerInvokedWhenUnpaired = true
+            completion(true)
+        }
+        scheduler.runExecutionSession(
+            isPairedOverride: false,
+            submitter: { _ in XCTFail("Unpaired or explicitly disconnected device must not schedule background task") },
+            setTaskCompleted: { outcomesUnpaired.append($0) },
+            installExpiration: { _ in }
+        )
+        XCTAssertFalse(handlerInvokedWhenUnpaired)
+        XCTAssertEqual(outcomesUnpaired, [false])
+
+        // Session A expiration cannot cancel Session B once Session A finishes cleanly
+        var sessionAExpire: (() -> Void)?
+        var sessionBCompleted = false
+        scheduler.setSyncHandler(isEligible: { true }) { completion in
+            completion(true)
+        }
+        var outcomesA: [Bool] = []
+        scheduler.runExecutionSession(
+            isPairedOverride: true,
+            submitter: { _ in },
+            setTaskCompleted: { outcomesA.append($0) },
+            installExpiration: { sessionAExpire = $0 }
+        )
+        XCTAssertEqual(outcomesA, [true])
+
+        var outcomesB: [Bool] = []
+        scheduler.setSyncHandler(isEligible: { true }) { _ in
+            sessionBCompleted = true
+        }
+        scheduler.runExecutionSession(
+            isPairedOverride: true,
+            submitter: { _ in },
+            setTaskCompleted: { outcomesB.append($0) },
+            installExpiration: { _ in }
+        )
+        XCTAssertTrue(sessionBCompleted)
+        // Fire stale Session A expiration callback while Session B is active
+        sessionAExpire?()
+        XCTAssertEqual(outcomesA, [true], "Stale expiration from old session must not alter outcomes")
+    }
+
+    // MARK: - 5. Bit-Exact Canonical Fingerprint, Cross-Version Sequences, Resolved Gaps & Token Retry
+
+    func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
+        // Precise Double fields (temp 33.400001 vs 33.400002, signalQualityLogVariance) must NOT collide!
+        let a = sample(unix: base, index: 1, temp: 33.400001, signalVar: 0.123456789)
+        let b = sample(unix: base, index: 1, temp: 33.400002, signalVar: 0.123456789)
+        XCTAssertNotEqual(CanonicalRecordDigest.digest64(for: a), CanonicalRecordDigest.digest64(for: b))
+
+        // Global cross-version sequence index tracking avoids fake gaps across interleaved v26/v21 frames
+        var dedup = HistoryRecordDedupTracker(deviceIdentifier: "band-A")
+        XCTAssertEqual(dedup.evaluate(sample(unix: base, index: 100)), .acceptNew(epoch: 1, resolvedPreviousGap: false))
+        dedup.observeGlobalSequenceHeader(recordIndex: 101, unix: base + 1) // interleaved non-V18 frame
+        XCTAssertEqual(dedup.evaluate(sample(unix: base + 2, index: 102)), .acceptNew(epoch: 1, resolvedPreviousGap: false))
+        XCTAssertEqual(dedup.sequenceGapCount, 0)
+
+        // Out-of-order frame at index 104 creates temporary gap 103; delayed frame 103 resolves it cleanly!
+        XCTAssertEqual(dedup.evaluate(sample(unix: base + 4, index: 104)), .acceptNew(epoch: 1, resolvedPreviousGap: false))
+        XCTAssertEqual(dedup.sequenceGapCount, 1)
+        XCTAssertEqual(dedup.evaluate(sample(unix: base + 3, index: 103)), .acceptNew(epoch: 1, resolvedPreviousGap: true))
+        XCTAssertEqual(dedup.sequenceGapCount, 0)
+        XCTAssertEqual(dedup.recoveredGapCount, 1)
+
+        // Failed ACK allows subsequent legitimate retry for same HISTORY_END token, whereas acknowledged blocks duplicates
+        var integrity = HistoryTransferIntegrityTracker(maxGapRetries: 2)
+        let tok: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        XCTAssertEqual(
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false)
+        )
+        // Duplicate while in-flight -> ignored
+        XCTAssertEqual(
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            .ignoreDuplicateInFlight
+        )
+        // Mark failed -> next retry IS permitted!
+        integrity.markTokenPersistenceOrAckFailed(tok, reason: "disk error")
+        XCTAssertEqual(
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false)
+        )
+        // Mark acknowledged -> subsequent duplicate ignored!
+        integrity.markTokenAcknowledged(tok)
+        XCTAssertEqual(
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            .ignoreAlreadyAcknowledged
+        )
+    }
+
+    // MARK: - 6. Firmware Reset / Wraparound, Multi-Day 25k Eviction & Carbon Sleep/HRV Preservation
+
+    func testFirmwareResetWraparound25kIncrementalEvictionAndCarbonSleepPreservation() throws {
+        var dedup = HistoryRecordDedupTracker(deviceIdentifier: "band-1")
+        XCTAssertEqual(dedup.evaluate(sample(unix: base, index: UInt32.max)), .acceptNew(epoch: 1, resolvedPreviousGap: false))
+        // UInt32.max must not overflow prevHigh + 1; small post-wrap index starts new epoch cleanly!
+        XCTAssertEqual(dedup.evaluate(sample(unix: base + 1, index: 1)), .acceptNew(epoch: 2, resolvedPreviousGap: false))
+        XCTAssertEqual(dedup.firmwareResetCount, 1)
+
+        var buffer = HistoryDrainBuffer<V18Sample>(capacity: 2048)
+        var prefixTracker = ContiguousDurablePrefixTracker()
+        let writer = HistoricalArchiveWriter(url: archiveURL)
+
+        let total = 25_000
+        let batchSize = 500
+        var offset = 0
+        while offset < total {
+            let start = offset
+            let end = min(total, start + batchSize)
+            for idx in start..<end {
+                XCTAssertTrue(buffer.append(sample(unix: base + idx, index: UInt32(idx))))
+            }
+            let chunk = buffer.suffix(from: start)
+            let done = expectation(description: "chunk \(start)")
+            var outcome: Result<HistoryDatabase.CommitProgress, Error>?
+            writer.persistChunkReportingProgress(chunk, token: "tok-\(end)") {
+                outcome = $0
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 10)
+            XCTAssertEqual(try XCTUnwrap(outcome).get().changed, end - start)
+            let prefix = prefixTracker.markCommitted(start: start, end: end)
+            XCTAssertTrue(buffer.evictDurablePrefix(through: prefix))
+            XCTAssertEqual(buffer.retainedCount, 0)
+            offset = end
+        }
+
+        XCTAssertFalse(
+            SleepUpgradeReconciliation.shouldPersistReconciledStamp(
+                summary: nil, days: [], samples: [sample(unix: base, index: 1)],
+                hasUnsavedArchiveRecords: false, hasIncompleteHistory: true
+            )
+        )
+        let liveSamples = (0..<25).map { idx in
+            LiveSample(unix: base + idx, heartRate: 60, rrIntervalsMS: [900 + (idx % 2) * 35])
+        }
+        let hrv = Hrv.fromLiveSamples(liveSamples)
+        XCTAssertGreaterThan(hrv.rmssdMS ?? 0, 0)
+    }
+}
