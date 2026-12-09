@@ -522,7 +522,7 @@ enum PhysiologicalFeatureProvider {
                 return burstStart >= start && Int($0.endUnix) < end
             }
             let v26Bursts = v26RespiratoryBursts.filter {
-                let burstStart = Int($0.endUnix) - (V26RespiratoryEvidence.seconds - 1)
+                let burstStart = Int($0.endUnix) - 39
                 return burstStart >= start && Int($0.endUnix) < end
             }
             let ecgCount = range.filter { ecgByUnix[$0] != nil }.count

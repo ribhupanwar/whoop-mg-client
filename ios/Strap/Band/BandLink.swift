@@ -5413,7 +5413,7 @@ final class BandLink: NSObject, ObservableObject {
         switch result {
         case .success(let progress):
             self.syncRecoveryAuditState()
-            if progress.inserted > 0 || revisionHandoff.hasBatches {
+            if progress.changed > 0 || revisionHandoff.hasBatches {
                 self.archiveRevisionCounter += 1
                 self.syncAssessmentIdentity()
             }
