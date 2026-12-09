@@ -274,6 +274,22 @@ struct RootView: View {
         .padding(.horizontal, StrapDesign.Navigation.inset)
         .padding(.top, 3)
         .padding(.bottom, 2)
+        .background(alignment: .bottom) {
+            if tab == .home && showsTabCapsule && !reduceTransparency {
+                // A passive fade behind the floating controls, never over their
+                // hit areas. The content's safe-area reservation is unchanged.
+                LinearGradient(stops: [
+                    .init(color: .appHomeBottomFade.opacity(0), location: 0),
+                    .init(color: .appHomeBottomFade.opacity(0.45), location: 0.42),
+                    .init(color: .appHomeBottomFade, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 110)
+                    .frame(maxWidth: .infinity)
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
     }
 
@@ -283,7 +299,8 @@ struct RootView: View {
             ForEach(AppTab.allCases, id: \.self) { item in
                 let selected = tab == item
                 Button {
-                    guard !selected else { return }
+                    // Read the current binding, not the selection captured by an earlier render.
+                    guard tab != item else { return }
                     StrapFeedback.selection()
                     tab = item
                 } label: {
@@ -294,26 +311,32 @@ struct RootView: View {
                 .accessibilityHint("Switch to \(item.label) tab")
                 .accessibilityIdentifier("tab.\(item.rawValue)")
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityRemoveTraits(selected ? [] : .isSelected)
             }
         }
         .padding(.horizontal, 3)
         .background {
-            if reduceTransparency {
-                shape.fill(Color.appNavBarBG)
-            } else {
-                let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
-                shape.fill(material)
-                    .overlay {
-                        shape.fill(.linearGradient(
-                            colors: [Color.appRaised.opacity(0.82), Color.appBG.opacity(0.86)],
-                            startPoint: .top, endPoint: .bottom
-                        ))
-                    }
+            Group {
+                if reduceTransparency {
+                    shape.fill(Color.appNavBarBG)
+                } else {
+                    let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
+                    shape.fill(material)
+                        .overlay {
+                            shape.fill(.linearGradient(
+                                colors: [Color.appNavGlassTop.opacity(0.76), Color.appNavGlassBottom.opacity(0.78)],
+                                startPoint: .top, endPoint: .bottom
+                            ))
+                        }
+                }
             }
+            // The material and gradient are decoration, never a tap target.
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .overlay {
             shape.strokeBorder(
-                .linearGradient(colors: [Color.appFG.opacity(0.20), Color.appFG.opacity(0.04)],
+                .linearGradient(colors: [Color.appFG.opacity(0.12), Color.appFG.opacity(0.025)],
                                 startPoint: .top, endPoint: .bottom),
                 lineWidth: 0.8
             )
