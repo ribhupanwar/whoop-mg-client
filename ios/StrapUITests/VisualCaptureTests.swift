@@ -156,6 +156,10 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(rhr.exists)
         XCTAssertEqual(hrv.frame.height, rhr.frame.height, accuracy: 1)
         XCTAssertEqual(hrv.frame.width, rhr.frame.width, accuracy: 1)
+        // The reference has 60pt rows and 12pt gaps across 408pt of content.
+        let dashboardScale = min(1, max(0.9, hrv.frame.width / 408))
+        XCTAssertEqual(hrv.frame.height, 60 * dashboardScale, accuracy: 1)
+        XCTAssertEqual(rhr.frame.minY - hrv.frame.maxY, 12 * dashboardScale, accuracy: 1)
         try capture("home-dashboard", in: app, anchors: ["heading": heading, "hrv": hrv, "rhr": rhr])
     }
 

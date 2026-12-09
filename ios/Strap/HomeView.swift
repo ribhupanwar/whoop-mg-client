@@ -1574,7 +1574,7 @@ struct HomeView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-            DashboardRows(labelScale: homeFontScale)
+            DashboardRows(layoutScale: homeFontScale)
         }
     }
 

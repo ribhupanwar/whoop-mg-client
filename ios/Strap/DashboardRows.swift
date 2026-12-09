@@ -13,7 +13,7 @@ import UIKit
 /// what this stack shows.
 struct DashboardRows: View {
     @EnvironmentObject private var store: AppStore
-    var labelScale: CGFloat = 1
+    var layoutScale: CGFloat = 1
 
     private var demo: Bool { store.isPreview }
 
@@ -54,7 +54,7 @@ struct DashboardRows: View {
                           detailColor: .appMuted,
                           trendUp: demo ? true : hrvTrendUp,
                           trendFavourable: demo ? true : hrvTrendUp,
-                          labelScale: labelScale)
+                          layoutScale: layoutScale)
             }
         case .restingHR:
             historyRow(.rhr) {
@@ -64,34 +64,34 @@ struct DashboardRows: View {
                           detailColor: .appMuted,
                           trendUp: demo ? true : rhrTrendUp,
                           trendFavourable: demo ? false : rhrTrendUp.map { !$0 },
-                          labelScale: labelScale)
+                          layoutScale: layoutScale)
             }
         case .steps:
             historyRow(.steps) {
                 MetricRow(icon: "figure.walk", title: "Steps",
                           value: demo ? SampleData.steps.formatted() : stepsText,
                           detail: demo ? SampleData.stepsCompare.formatted() : stepsDetail,
-                          detailColor: demo ? .appWarn : .appMuted, labelScale: labelScale)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .zonesLow:
             historyRow(.zonesLow) {
                 MetricRow(icon: "zones.low", title: "HR zones 1–3 (weekly)",
                           value: demo ? SampleData.zones13 : zoneText(high: false),
                           detail: demo ? SampleData.zones13Compare : nil,
-                          detailColor: demo ? .appGood : .appMuted, labelScale: labelScale)
+                          detailColor: demo ? .appGood : .appMuted, layoutScale: layoutScale)
             }
         case .zonesHigh:
             historyRow(.zonesHigh) {
                 MetricRow(icon: "zones.high", title: "HR zones 4–5 (weekly)",
                           value: demo ? SampleData.zones45 : zoneText(high: true),
                           detail: demo ? SampleData.zones45Compare : nil,
-                          detailColor: demo ? .appWarn : .appMuted, labelScale: labelScale)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .strength:
             historyRow(.strength) {
                 MetricRow(icon: "dumbbell", title: "Strength activity time",
                           value: strengthText, detail: nil, detailColor: .appMuted,
-                          labelScale: labelScale)
+                          layoutScale: layoutScale)
             }
         case .vo2Max:
             vo2Block
@@ -101,7 +101,7 @@ struct DashboardRows: View {
                           value: demo ? SampleData.calories.formatted() : caloriesValue,
                           unit: nil,
                           detail: demo ? SampleData.caloriesCompare.formatted() : nil,
-                          detailColor: demo ? .appWarn : .appMuted, labelScale: labelScale)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .stress:
             stressRow
@@ -244,7 +244,7 @@ struct DashboardRows: View {
         historyRow(.vo2) {
             MetricRow(icon: "lungs", title: "VO₂ max",
                       value: demo ? String(format: "%.1f", SampleData.vo2) : vo2Text,
-                      showsDisclosure: true, labelScale: labelScale)
+                      showsDisclosure: true, layoutScale: layoutScale)
         }
     }
 
