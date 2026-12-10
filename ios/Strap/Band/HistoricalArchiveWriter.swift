@@ -234,6 +234,7 @@ final class HistoricalArchiveWriter {
         let recentFrames: [[UInt8]]
         let opticalV26Bursts: [V26RespiratoryEvidence.Candidate]
         let opticalV20Bursts: [V20OpticalRespiratoryEvidence.Candidate]
+        var imuSecondSummaries: [PhysiologicalFeatureProvider.V21SecondSummary] = []
     }
 
     /// Load durable counts, bounded chronological frame tail, AND full-night bounded
@@ -267,11 +268,13 @@ final class HistoricalArchiveWriter {
                 let counts = try db.revisionEvidenceCounts(source: source)
                 let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
                 let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
+                let imuSummaries = (try? db.imuSecondSummaries(source: source)) ?? []
                 return RevisionEvidenceSnapshotResult(
                     counts: counts,
                     recentFrames: frames,
                     opticalV26Bursts: bursts.v26,
-                    opticalV20Bursts: bursts.v20
+                    opticalV20Bursts: bursts.v20,
+                    imuSecondSummaries: imuSummaries
                 )
             }
             if case .failure(let error) = result {

@@ -22,7 +22,9 @@ struct SleepSession: Codable, Equatable {
     // v16: reject wake-dominated earlier fragments and protect corroborated onset on replay.
     // v17: onset protection is independent of modest wake contractions.
     // v18: repair unsplit wake-heavy preludes independently of the saved sleep cache.
-    static let algorithmVersion = 18
+    // v19: promote PSG & 20-night MG validated SleepStager V4 (autonomic log(SDNN/RMSSD)
+    //      balance + midrank flatness + corroborated quiet-wake cardiac gate).
+    static let algorithmVersion = 19
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int
@@ -545,7 +547,7 @@ struct SleepSession: Codable, Equatable {
         return SleepSession(
             version: algorithmVersion, sourceStartUnix: period.startUnix,
             startUnix: start, endUnix: end,
-            staging: SleepStager.stage(samples: night, period: window),
+            staging: SleepStager.stage(samples: night, period: window, decisionSink: nil, v2: .productionV4),
             heartRate: hr, movementBouts: bouts, isEdited: times != nil,
             sourceEndUnix: period.endUnix + 1,
             bandSleepConfirmed: Hrv.contiguousRuns(night.filter {

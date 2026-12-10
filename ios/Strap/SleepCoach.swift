@@ -173,14 +173,22 @@ enum SleepCoach {
     }
 
     /// A completed night cannot contribute to the target it is evaluated against.
+    /// Optional prior-day physiological strain adds restorative need (up to +0.75h at 21.0 strain)
+    /// and verified daytime naps credit against accumulated sleep debt.
     static func scoredNightNeed(baseNeedHours: Double, priorNights: [RecordedNight],
-                                wakeDate: Date, calendar: Calendar = .current) -> SleepNeedBreakdown {
+                                wakeDate: Date,
+                                priorDayStrain: Double? = nil,
+                                priorDayNapHours: Double = 0,
+                                calendar: Calendar = .current) -> SleepNeedBreakdown {
         let wakeDay = calendar.startOfDay(for: wakeDate)
         let priorDay = calendar.date(byAdding: .day, value: -1, to: wakeDay) ?? wakeDay
         let dateKey = JournalStore.dayKey(for: wakeDate, calendar: calendar)
         let eligible = recentNights(priorNights, ending: priorDay, calendar: calendar)
             .filter { $0.dateKey < dateKey }
-        return sleepNeed(baseNeedHours: baseNeedHours, debtHours: sleepDebt(nights: eligible))
+        let rawDebt = sleepDebt(nights: eligible)
+        let napCredit = priorDayNapHours.isFinite && priorDayNapHours > 0 ? min(3.0, priorDayNapHours) : 0
+        let adjustedDebt = rawDebt.map { max(0.0, $0 - napCredit) }
+        return sleepNeed(baseNeedHours: baseNeedHours, debtHours: adjustedDebt, dayStrain: priorDayStrain)
     }
 
     static func recommendation(
