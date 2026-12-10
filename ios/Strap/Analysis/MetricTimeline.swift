@@ -6,6 +6,41 @@ enum DetailMetric: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Presentation of the canonical latest night, independent of a lagging
+/// daily archive row. Never feeds scoring, baseline selection or persistence.
+struct LatestNightDisplay {
+    let dateKey: String
+    let pending: Bool
+    let recoveryScore: Double?
+    let sleepPerformance: Double?
+    let day: DayMetrics?
+
+    static func governs(_ metric: DetailMetric) -> Bool {
+        switch metric {
+        case .recovery, .sleepPerformance, .hrv, .rhr, .respiration: return true
+        default: return false
+        }
+    }
+
+    func value(_ metric: DetailMetric) -> Double? {
+        guard !pending else { return nil }
+        let raw: Double?
+        switch metric {
+        case .recovery: raw = recoveryScore
+        case .sleepPerformance: raw = sleepPerformance
+        case .hrv: raw = day?.lnRMSSD.map { exp($0) }
+        case .rhr: raw = day?.restingHR
+        case .respiration: raw = day?.respiratoryRate
+        default: return nil
+        }
+        guard let raw, raw.isFinite, raw >= 0 else { return nil }
+        if metric == .recovery || metric == .sleepPerformance {
+            return raw <= 100 ? raw : nil
+        }
+        return raw > 0 ? raw : nil
+    }
+}
+
 struct MetricDay: Identifiable {
     let date: Date
     let key: String
@@ -16,8 +51,10 @@ struct MetricDay: Identifiable {
     let strength: Double?
     var vo2: Double? = nil
     var imported: WhoopImportedDay? = nil
+    var latestNight: LatestNightDisplay? = nil
     var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
+        if latestNight != nil && LatestNightDisplay.governs(metric) { return false }
         guard imported != nil else { return false }
         switch metric {
         case .recovery: return recovery == nil && imported?.recovery != nil
@@ -33,6 +70,9 @@ struct MetricDay: Identifiable {
     var id: String { key }
 
     func value(_ metric: DetailMetric) -> Double? {
+        if let latestNight, LatestNightDisplay.governs(metric) {
+            return latestNight.value(metric)
+        }
         let result: Double?
         switch metric {
         case .strain: result = recorded?.strain ?? imported?.strain
@@ -59,6 +99,20 @@ struct MetricDay: Identifiable {
 /// Calendar days keep their slots, including DST and absent data. A baseline
 /// only sees earlier observations; missing measurements are never zeros.
 enum MetricTimeline {
+    /// Overlay only the latest night's date. Preserve archived rows, historical
+    /// baselines, activity coverage and imported reference data as stored.
+    static func applyingLatestNight(_ points: [MetricDay],
+                                    latestNight: LatestNightDisplay?) -> [MetricDay] {
+        guard let latestNight else { return points }
+        return points.map { point in
+            guard point.key == latestNight.dateKey else { return point }
+            return MetricDay(date: point.date, key: point.key, recorded: point.recorded,
+                             recovery: latestNight.value(.recovery), zones: point.zones,
+                             calories: point.calories, strength: point.strength,
+                             vo2: point.vo2, imported: point.imported, latestNight: latestNight)
+        }
+    }
+
     static func make(days: [DayMetrics], live: [LiveActivityRecord], manual: [ManualActivity],
                      caloriesByDay: [String: Double], ending: Date, count: Int = 37,
                      sleepNeedHours: Double, maxHR: Double? = nil,

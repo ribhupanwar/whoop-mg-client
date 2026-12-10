@@ -432,6 +432,76 @@ final class SleepPublicationGuardTests: XCTestCase {
         XCTAssertFalse(model.hasPendingRecoveryTimer)
         XCTAssertTrue(SleepPublicationGuard.recoveryAllowed(episodes: model.recoveryEpisodes))
     }
+
+    func testValueEqualityGenerationGuardPreventsStaleOverwriteAndSpuriousFullRecalcAborts() {
+        let initialRecovery = DayMetrics(
+            dateKey: "2026-12-08",
+            state: "sleep",
+            restingHR: 56,
+            lnRMSSD: 3.95,
+            hrvWindowSeconds: 300,
+            sleepHours: 6.5,
+            sleepStartUnix: 1_765_148_400,
+            sleepEndUnix: 1_765_171_799,
+            strain: nil,
+            steps: nil,
+            sleepDurationReliable: true
+        )
+        let refinedRecovery = DayMetrics(
+            dateKey: initialRecovery.dateKey,
+            state: initialRecovery.state,
+            restingHR: 53,
+            lnRMSSD: 4.12,
+            hrvWindowSeconds: initialRecovery.hrvWindowSeconds,
+            sleepHours: initialRecovery.sleepHours,
+            sleepStartUnix: initialRecovery.sleepStartUnix,
+            sleepEndUnix: initialRecovery.sleepEndUnix,
+            strain: initialRecovery.strain,
+            steps: initialRecovery.steps,
+            sleepDurationReliable: initialRecovery.sleepDurationReliable
+        )
+
+        // 1. Value refinement on an already non-nil immediateRecoveryDay must advance sleepPublicationGeneration
+        //    so a concurrent same-tail full-history pass begun earlier cannot overwrite it.
+        let changedWhenRecoveryRefined = initialRecovery != refinedRecovery
+        XCTAssertTrue(changedWhenRecoveryRefined)
+        XCTAssertTrue(
+            SleepPublicationGuard.shouldAdvanceSleepGeneration(
+                summaryChanged: false,
+                scoreOrRecoveryChanged: changedWhenRecoveryRefined
+            )
+        )
+        XCTAssertEqual(
+            SleepPublicationGuard.fullResultDecision(
+                sleepGenerationChanged: true,
+                tailStale: false,
+                retainedAdvanced: false,
+                retryAttempts: 0
+            ),
+            .retryFromFreshSnapshot
+        )
+
+        // 2. Identical estimatedSleepPerformance re-evaluation (78.0 == 78.0) must not spuriously advance generation.
+        let prevEstimated: Double? = 78.0
+        let nextEstimated: Double? = 78.0
+        let changedWhenIdentical = (prevEstimated != nextEstimated) || (initialRecovery != initialRecovery)
+        XCTAssertFalse(changedWhenIdentical)
+        XCTAssertFalse(
+            SleepPublicationGuard.shouldAdvanceSleepGeneration(
+                summaryChanged: false,
+                scoreOrRecoveryChanged: changedWhenIdentical
+            )
+        )
+        XCTAssertEqual(
+            SleepPublicationGuard.fullResultDecision(
+                sleepGenerationChanged: false,
+                tailStale: false,
+                retainedAdvanced: false,
+                retryAttempts: 0
+            ),
+            .publish
+        )
+    }
 }
 
 // MARK: - Deterministic Lane Model
