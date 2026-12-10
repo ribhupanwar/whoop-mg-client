@@ -888,11 +888,17 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path, *, authorized
         return report
 
     # 1. Reject unrelated / incomplete inputs.
+    a_token, a_source = _identity_token(a)
+    b_token, b_source = _identity_token(b)
     device_issue = _device_identity(a, b)
     if device_issue is not None:
         status, reason = device_issue
         report.checks.append(
-            CheckResult("snapshot_compatibility", status, {"reason": reason})
+            CheckResult("snapshot_compatibility", status, {
+                "reason": reason,
+                "identity_hash_a": a_token,
+                "identity_hash_b": b_token,
+            })
         )
         report.overall = status
         report.exit_code = EXIT_INCONCLUSIVE if status == "INCONCLUSIVE" else EXIT_FAIL
@@ -908,8 +914,6 @@ def verify(snapshot_a_dir: str | Path, snapshot_b_dir: str | Path, *, authorized
     report.checks.append(CheckResult("snapshot_completeness", "INCONCLUSIVE" if issues else "PASS",
                                     {"missing_evidence": issues}))
 
-    a_token, a_source = _identity_token(a)
-    b_token, b_source = _identity_token(b)
     report.checks.append(
         CheckResult("snapshot_compatibility", "PASS", {
             "device_identity_a": (a.exported_identity.to_dict() if a.exported_identity else None),
