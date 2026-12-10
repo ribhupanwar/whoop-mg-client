@@ -6,7 +6,7 @@ Pinned public references:
 - [OpenStrap Gen5 decoder](https://github.com/OpenStrap/protocol/blob/c8f2d792dad14b1946e45509d34523615787fa03/lib/src/gen5_records.dart): inner 30–32 raw, 98/99 separate quantized PD means, 100/101 signed diagnostic sentinel.
 - [NOOP sensor protocol](https://github.com/ryanbr/noop/blob/2a1de7609843b095505274ad6fc811757210be80/docs/PROTOCOL_SENSORS.md): frame 61–62 and 64 (inner 53–54 and 56) alternate counter and candidate override state.
 - [wearable5.0 findings](https://github.com/LeonardSEO/wearable5.0/blob/a43505fa7357675ae4e48250188ce875cccf38b6/FINDINGS.md): independent capture and comparison evidence, with explicit open questions.
-- Existing repository Ghidra evidence: docs/WHOOP_5802_GHIDRA_REPORT.md. No fresh 5.83.0 decompilation is claimed.
+- Existing repository Ghidra evidence: docs/WHOOP_5802_GHIDRA_REPORT.md. See the read-only 5.83.0 binary check below; no fresh full Ghidra decompilation is claimed.
 
 The new V18 fields preserve raw bytes, not inferred clinical units or a new
 step, oxygen, sleep, respiration or HR-quality algorithm. Older saved samples
@@ -38,3 +38,49 @@ on separately retained captures and use only independently qualified fields in
 physiological consumers. Never equate a patent or a reference decoder with a
 verified firmware-specific interpretation. No new real-corpus validation or native
 device performance benchmark is claimed in this PR; new CI and owner review required.
+
+## Recovered historical offset evidence and independent 5.83.0 binary check
+
+The owner's 5.83.0 IPA was opened read-only. The Mach-O is ARM64, 218,610,240
+bytes, and LC_ENCRYPTION_INFO_64 cryptid is zero. Static string/reflection
+inspection and small ARM64 instruction slices were performed using Python and
+LLVM, not a fresh full Ghidra decompilation. These are image virtual addresses,
+not offsets in a BLE record:
+
+| Address | Observed string |
+|---|---|
+| 0x109e6f3a0 | Spectrum Information Packet (R28) |
+| 0x109e6f3f0 | Processed Steps Data (R24) |
+| 0x109e6f410 | Maverick Research Data (R22) |
+| 0x109e6f430 | Raw Optical Data (R20) |
+| 0x109e6f470 | Processed PPG Data (R18) |
+| 0x109e6f490 | Filtered ECG Data (R17) |
+| 0x109e6f4b0 | Raw ECG Data (R16) |
+| 0x109e76810 | RRIntervalsPaddingBytesNotAllZeroes |
+| 0x109e76860 | RRIntervalsCountTooLarge |
+| 0x109e849e0 | MaverickRawImuData |
+
+These labels establish the app recognizes the categories, not a complete
+wire parser or validated physiological scale. In particular, R24 cannot be
+assumed to use the R18 layout merely from a name. The RR error strings and
+Swift reflection names alone do not establish that the same validation applies
+to R18 historical packets rather than realtime HR packets.
+
+An earlier conversation claimed Type 51/52 revision-1 counts at inner 20/22
+and samples at 24, with function address 0x10192ede4. Other earlier work
+reported inner 16/18 and arrays at 20. The 5.83.0 binary does contain executable
+ARM64 instructions at 0x10192ede4; the inspected slice does not establish its
+association with the claimed raw IMU layout. Keep both reports as hypotheses;
+do not activate either without verified parser cross-references and real frames.
+
+The 10 December V20 correction uses inner 17 as the leading block flag and
+inner 18 as the count; both conventions refer to the same descriptor. Prior
+V20 waveform offsets remain unchanged. All offsets in this PR exclude the
+eight-byte Gen5 wire header.
+
+Alternate public references were compared, including the newer NOOP community
+wire-contract corrections and OpenStrap Edge release notes. They confirm the
+need to preserve generation/shape identity and avoid rejection of complete
+V18 records because one field is absent. No alternative source verified a
+complete R28 payload, Type 51/52 physical scale, or the semantics of inner
+24/26/27/32/97. The auxiliary data remains diagnostic-only.
