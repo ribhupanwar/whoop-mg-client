@@ -4117,6 +4117,14 @@ final class BandLink: NSObject, ObservableObject {
         return updated
     }
 
+    /// Compute the save payload without consuming the live accumulator. A failed
+    /// workout archive write can be retried or resumed with the same step state.
+    func workoutStepSaveSnapshot(for sessionID: UUID, at date: Date) -> LiveWorkoutStepReading? {
+        guard liveWorkoutStepSession == sessionID else { return nil }
+        var snapshot = liveWorkoutStepAccumulator
+        return snapshot.finalize(at: date)
+    }
+
     @discardableResult
     func finalizeWorkoutSteps(for sessionID: UUID, save: Bool, at date: Date = Date()) -> LiveWorkoutStepReading? {
         if let cached = finalizedWorkoutStepsBySession[sessionID] {
@@ -6965,6 +6973,7 @@ final class BandLink: NSObject, ObservableObject {
     func applyWearingStateTransition(_ newState: WristContactState, source: String, explicit: Bool = false) {
         if explicit && newState == .offWrist {
             explicitOffBody = true
+            lastType40HRAt = nil
             hrStabilizationUntil = nil
         }
         if explicit && newState == .onWrist { explicitOffBody = false }
@@ -7038,7 +7047,6 @@ final class BandLink: NSObject, ObservableObject {
     // Shared by the decoded BLE path and deterministic regression tests.
     func handleType40Envelope(_ env: Type40HeartRate.Envelope, now: Date = Date()) {
         pendingPipelineDiagnostics.recordDecoded("type40")
-        lastType40HRAt = now
         type40HRPackets += 1
         if env.wearing == false {
             // During stabilization window (started on wrist-on or reconnect), suppress off-wrist
@@ -7054,6 +7062,7 @@ final class BandLink: NSObject, ObservableObject {
             applyWearingStateTransition(.onWrist, source: "Type-40 wearing=1", explicit: true)
         }
         guard acceptsUnconfirmedWearHR, env.hasValidHR else { return }
+        lastType40HRAt = now
         let bpm = env.bpm
         let rrMS = env.rrMS
         staleHRReconnects = 0
@@ -7075,7 +7084,7 @@ final class BandLink: NSObject, ObservableObject {
             status = .streaming(bpm: bpm)
         }
         recordLiveHR(bpm)
-        lastLiveHRAt = Date()
+        lastLiveHRAt = now
         // When a verified walking card already exists, update measured HR
         // at a system-friendly cadence. HR never increments the step count.
         let todaysStrain = liveDayStrainDateKey == JournalStore.dayKey(for: Date())
@@ -7179,6 +7188,11 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    func hasFreshType40HeartRate(at now: Date) -> Bool {
+        guard acceptsUnconfirmedWearHR, let lastType40HRAt else { return false }
+        return (0...LiveHeartRateState.freshnessSeconds).contains(now.timeIntervalSince(lastType40HRAt))
+    }
+
     private func handleHeartRate(_ characteristic: CBCharacteristic) {
         guard let value = characteristic.value,
               let reading = StandardHeartRate.parse(value),
@@ -7194,8 +7208,7 @@ final class BandLink: NSObject, ObservableObject {
             liveRRIntervalsMS = Array((liveRRIntervalsMS + reading.rrMS).suffix(120))
         }
         // Prefer the Gen5 stream while it is fresh; SIG remains a live fallback.
-        guard LiveHeartRateState.fresh(liveHeartRate, receivedAt: lastType40HRAt,
-                                       connected: isConnected, now: Date()) == nil else { return }
+        guard !hasFreshType40HeartRate(at: Date()) else { return }
         staleHRReconnects = 0
         liveHeartRate = reading.heartRate
         applyWearingStateTransition(.onWrist, source: "standard HR 0x2A37")
@@ -7793,7 +7806,7 @@ extension BandLink: CBPeripheralDelegate {
         confirmHelloIfReady()
         if characteristic.uuid == BandUUID.heartRateMeasurement {
             if !characteristic.isNotifying {
-                liveHeartRate = nil
+                if !hasFreshType40HeartRate(at: Date()) { liveHeartRate = nil }
                 if hrResubscribePending {
                     hrResubscribePending = false
                     peripheral.setNotifyValue(true, for: characteristic)

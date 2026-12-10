@@ -8,7 +8,7 @@ struct GPSRunView: View {
         var id: String { rawValue }
     }
 
-    @ObservedObject private var recorder = WorkoutRecorder.shared
+    @StateObject private var recorder: WorkoutRecorder
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,27 +31,32 @@ struct GPSRunView: View {
     @State private var search = ""
     @State private var activityCategory: ActivityPickerCategory = .all
     @State private var selectedActivity: ActivityKind = .run
-    @AppStorage("strap.activityStrainTargetEnabled") private var strainTargetEnabled = false
     @State private var trackRoute = true
     @State private var mapPosition: MapCameraPosition = .userLocation(fallback: .automatic)
-    @State private var showControls = false
+    @State private var liveMapPosition: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var countdown = WorkoutCountdown()
+    @State private var prestartLease: SensorConsumerLeaseToken?
     @State private var showDiscardConfirm = false
     @State private var workoutPage: WorkoutPage = .strain
-    @State private var hrHistory: [HeartRateSample] = []
+    private let visualFixture: Bool
+    private let holdCountdown: Bool
 
-    private var canRecordGPS: Bool {
-        switch selectedActivity {
-        case .run, .outdoorRun, .trailRun, .intervalRun,
-             .walk, .hiking, .cycling, .mountainBiking,
-             .crossCountrySkiing, .skiing, .snowboarding,
-             .rowing, .sailing, .kayaking, .canoeing,
-             .golf, .horsebackRiding, .mountaineering,
-             .obstacleCourseRacing, .parkour:
-            return true
-        default:
-            return false
-        }
+    init() {
+        #if DEBUG && targetEnvironment(simulator)
+        let arguments = ProcessInfo.processInfo.arguments
+        let fixture = StrapMotion.capturingFixture && arguments.contains("--activity-live-fixture")
+        visualFixture = fixture
+        holdCountdown = fixture && arguments.contains("--activity-countdown-fixture")
+        _recorder = StateObject(wrappedValue: fixture ? VisualCaptureFixtures.liveWorkoutRecorder() : .shared)
+        #else
+        visualFixture = false
+        holdCountdown = false
+        _recorder = StateObject(wrappedValue: .shared)
+        #endif
     }
+
+    private var canRecordGPS: Bool { WorkoutRecorder.activitySupportsGPS(selectedActivity) }
+    private var trackingRoute: Bool { canRecordGPS && trackRoute }
 
     private var dayStrain: Double? {
         let key = JournalStore.dayKey(for: Date())
@@ -62,18 +67,12 @@ struct GPSRunView: View {
         return saved
     }
 
-    private func liveBPM(at date: Date) -> Int? {
-        LiveHeartRateState.fresh(store.band.liveHeartRate, receivedAt: store.band.lastLiveHRAt,
-                                 connected: store.band.isConnected, now: date)
-    }
-
-    private func updateHRHistory() {
-        if let hr = liveBPM(at: Date()) {
-            hrHistory.append(HeartRateSample(time: Date(), bpm: hr))
-            // Keep last 30 minutes of samples
-            let cutoff = Date().addingTimeInterval(-30 * 60)
-            hrHistory.removeAll { $0.time < cutoff }
-        }
+    private var liveBPM: Int? {
+        #if DEBUG && targetEnvironment(simulator)
+        if visualFixture { return recorder.recentHeartRate.last?.bpm }
+        #endif
+        return LiveHeartRateState.fresh(store.band.liveHeartRate, receivedAt: store.band.lastLiveHRAt,
+                                        connected: store.band.isConnected, now: max(workoutClock, Date()))
     }
 
     private func export(_ workout: WorkoutSession, format: GPSRunExport.Format) {
@@ -104,38 +103,131 @@ struct GPSRunView: View {
     }
 
     var body: some View {
+        let request = countdown.id
         ZStack {
-            if showsPrestart {
+            if let number = countdown.number {
+                countdownView(number)
+                    .transition(.opacity)
+            } else if showsPrestart {
                 prestartView
+                    .transition(.opacity)
             } else {
                 liveWorkoutView
+                    .transition(.opacity)
             }
         }
-        .navigationTitle(showsPrestart ? "Start Activity" : (recorder.currentSession?.activityLabel ?? selectedActivity.label))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !showsPrestart {
-                ToolbarItem(placement: .primaryAction) {
-                    savedActivitiesButton
-                }
-            }
-        }
+        .animation(reduceMotion || StrapMotion.capturingFixture ? nil : .easeInOut(duration: 0.22),
+                   value: countdown.id)
+        .toolbar(.hidden, for: .navigationBar)
+        .interactiveDismissDisabled(request != nil)
         .sheet(item: $activitySheet) { sheet in
             switch sheet {
             case .history: savedActivities
             case .strainTarget: strainTargetSheet
             }
         }
-        .onAppear { workoutScreenVisible = true; updateIdleTimer() }
-        .onDisappear { workoutScreenVisible = false; restoreIdleTimer() }
-        .onChange(of: scenePhase) { _, _ in updateIdleTimer() }
+        .task(id: request) {
+            if let request { await runCountdown(request) }
+        }
+        .onAppear {
+            workoutScreenVisible = true
+            updateIdleTimer()
+            reconcilePrestartLease()
+        }
+        .onDisappear {
+            workoutScreenVisible = false
+            countdown.cancel()
+            restoreIdleTimer()
+            reconcilePrestartLease()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { recorder.refreshLocationServices() }
+            else { countdown.cancel() }
+            updateIdleTimer()
+            reconcilePrestartLease()
+        }
         .onChange(of: keepScreenOn) { _, _ in updateIdleTimer() }
-        .onChange(of: recorder.phase) { _, _ in updateIdleTimer() }
+        .onChange(of: recorder.phase) { _, _ in
+            updateIdleTimer()
+            reconcilePrestartLease()
+        }
         .onReceive(ticker) { date in
             workoutClock = date
             recorder.tick()
-            updateHRHistory()
         }
+    }
+
+    private func reconcilePrestartLease() {
+        if showsPrestart && workoutScreenVisible && scenePhase == .active && !store.isPreview && !visualFixture {
+            if prestartLease == nil {
+                prestartLease = store.band.acquireSensorLease(.foregroundDashboard, reason: "workout_prestart")
+            }
+        } else if let token = prestartLease {
+            prestartLease = nil
+            store.band.releaseSensorLease(token)
+        }
+    }
+
+    @MainActor
+    private func runCountdown(_ request: UUID) async {
+        while countdown.id == request, scenePhase == .active, !Task.isCancelled {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            do { try await Task.sleep(for: .seconds(holdCountdown ? 30 : 1)) }
+            catch { return }
+            guard !Task.isCancelled, scenePhase == .active, workoutScreenVisible else { return }
+            if countdown.advance(request) {
+                guard showsPrestart else { return }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                workoutPage = .strain
+                startWorkout()
+                return
+            }
+        }
+    }
+
+    private func startWorkout() {
+        recorder.updateProfile(
+            weightKg: store.settings.weightKG,
+            maxHR: store.maxHeartRate,
+            restingHR: store.measuredRestingHR,
+            sex: store.settings.sex,
+            heightCm: store.settings.heightCM,
+            age: store.settings.profileAge().map { Int($0) }
+        )
+        #if DEBUG && targetEnvironment(simulator)
+        if visualFixture {
+            VisualCaptureFixtures.startLiveWorkout(recorder, activity: selectedActivity)
+            liveMapPosition = .region(VisualCaptureFixtures.liveWorkoutRegion)
+            return
+        }
+        #endif
+        liveMapPosition = .userLocation(fallback: .automatic)
+        recorder.start(activity: selectedActivity, trackRoute: trackingRoute)
+    }
+
+    private func countdownView(_ number: Int) -> some View {
+        ZStack {
+            WorkoutAppearance.blueGradient.ignoresSafeArea()
+            Text(String(number))
+                .font(.system(size: 180, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText(countsDown: true))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: number)
+                .accessibilityLabel("Starting in \(number)")
+                .accessibilityIdentifier("workout.countdown")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) {
+            Button { countdown.cancel() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 19, weight: .semibold))
+                    .frame(width: 48, height: 48)
+            }
+            .accessibilityLabel("Cancel countdown")
+            .accessibilityIdentifier("workout.cancelCountdown")
+            .padding(12)
+        }
+        .foregroundStyle(.white)
     }
 
     private var savedActivitiesButton: some View {
@@ -233,183 +325,183 @@ struct GPSRunView: View {
 
     private var prestartView: some View {
         GeometryReader { geometry in
-            let compact = geometry.size.height < 650
-            let circleSize = min(geometry.size.width * 0.45, compact ? 240.0 : 320.0)
-            let accent = Color(red: 0.035, green: 0.60, blue: 0.93)
-            let connection = store.band.connectionPresentation
-            let battery = store.band.batteryPresentation(at: workoutClock)
-            ZStack(alignment: .top) {
+            let diameter = min(geometry.size.width * 0.52, 238)
+            ZStack {
                 Map(position: $mapPosition) { UserAnnotation() }
-                    .mapStyle(.standard(elevation: .flat, emphasis: .automatic))
+                    .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+                    .environment(\.colorScheme, .light)
                     .ignoresSafeArea()
                     .accessibilityIdentifier("running.prestartMap")
 
                 VStack(spacing: 0) {
-                    HStack(spacing: 18) {
-                        Button {
-                            if showPicker {
-                                withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
-                                    showPicker = false
-                                }
-                            } else {
-                                dismiss()
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 25, weight: .medium))
-                                .frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel(showPicker ? "Close activity picker" : "Close activity")
-                        .accessibilityIdentifier("running.closePicker")
-                        Button {
-                            withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
-                                showPicker.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: selectedActivity.icon)
-                                    .font(.system(size: 27, weight: .medium))
-                                Text(selectedActivity.label.uppercased())
-                                    .font(.system(size: 15, weight: .bold))
-                                    .tracking(1.8)
-                                Spacer()
-                                Image(systemName: showPicker ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 20, weight: .bold))
-                            }
-                        }
-                        .accessibilityIdentifier("running.activityPicker")
-                        // Prestart hides the navigation bar; history must live
-                        // in this visible header rather than its hidden toolbar.
-                        savedActivitiesButton
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .frame(height: 84)
-                    .background(Color.black.opacity(0.86))
-
+                    prestartHeader
                     if showPicker {
                         prestartActivityPicker
                     } else {
                         ZStack {
-                            VStack {
-                                HStack {
-                                    Spacer()
-                                    Toggle("Track Route", isOn: $trackRoute)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .toggleStyle(TransparentPrestartToggleStyle())
-                                        .fixedSize()
-                                        .disabled(!canRecordGPS)
-                                        .accessibilityIdentifier("running.trackRouteToggle")
-                                }
-                                .padding(.horizontal, 20)
-                                .padding(.top, 16)
+                            prestartHeartRate(diameter: diameter)
+                            HStack(spacing: 8) {
                                 Spacer()
+                                recenterButton("running.recenterPrestartMap", position: $mapPosition)
+                                Toggle("Track Route", isOn: Binding(
+                                    get: { trackingRoute },
+                                    set: { trackRoute = $0 }
+                                ))
+                                .font(.system(size: 13, weight: .semibold))
+                                .toggleStyle(TransparentPrestartToggleStyle())
+                                .fixedSize()
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 10)
+                                .background(.white, in: Capsule())
+                                .disabled(!canRecordGPS)
+                                .accessibilityIdentifier("running.trackRouteToggle")
                             }
-                            Circle()
-                                .fill(accent.opacity(0.19))
-                                .frame(width: circleSize * 1.22, height: circleSize * 1.25)
-                            Circle()
-                                .fill(accent.opacity(0.91))
-                                .frame(width: circleSize, height: circleSize)
-                                .overlay {
-                                    VStack(spacing: 10) {
-                                        StrapIconView(asset: .healthHeartRate, size: 36, frameWidth: 36)
-                                            .accessibilityHidden(true)
-                                        if let bpm = liveBPM(at: workoutClock), store.band.isConnected {
-                                            Text("\(bpm)")
-                                                .font(.system(size: 86, weight: .bold, design: .rounded))
-                                                .monospacedDigit()
-                                                .minimumScaleFactor(0.7)
-                                                .lineLimit(1)
-                                        } else {
-                                            Text(connection.title.uppercased())
-                                                .font(StrapTypography.body(compact ? 19 : 22, weight: .bold))
-                                                .multilineTextAlignment(.center)
-                                                .lineLimit(3)
-                                                .minimumScaleFactor(0.8)
-                                                .frame(maxWidth: circleSize * 0.8)
-                                            if connection.isReady {
-                                                Text("Waiting for live HR")
-                                                    .font(StrapTypography.body(13, weight: .medium))
-                                                    .multilineTextAlignment(.center)
-                                            }
-                                        }
-                                        if battery.percent != nil {
-                                            HStack(spacing: 4) {
-                                                BandBatteryGlyph(battery: battery)
-                                                Text(battery.compactText)
-                                            }
-                                                .font(StrapTypography.body(15, weight: .medium))
-                                                .foregroundStyle(.black.opacity(0.67))
-                                                .accessibilityElement(children: .ignore)
-                                                .accessibilityLabel(battery.accessibilityText)
-                                        }
-                                    }
-                                    .foregroundStyle(.white)
-                                }
-                                .accessibilityIdentifier("running.prestartStatusCircle")
+                            .frame(maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 16)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        VStack(spacing: 0) {
-                            HStack(spacing: 14) {
-                                Button { activitySheet = .strainTarget } label: {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "circle.dotted")
-                                            .foregroundStyle(Color(red: 0.035, green: 0.60, blue: 0.93))
-                                        Text(dayStrain.map { String(format: "%.1f", $0) } ?? "—")
-                                            .font(.system(size: 20, weight: .bold))
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                Spacer()
-                                Toggle(isOn: $strainTargetEnabled) {
-                                    Text("STRAIN TARGET")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .tracking(1.3)
-                                        .lineLimit(1)
-                                }
-                                .toggleStyle(TransparentPrestartToggleStyle())
-                                .accessibilityIdentifier("running.strainTargetToggle")
-                            }
-                            .padding(.horizontal, 22)
-                            .frame(height: 66)
-                            Button {
-                    hrHistory.removeAll()
-                    // Pass profile data for accurate calorie/HR/strain calculations
-                    recorder.updateProfile(
-                        weightKg: store.settings.weightKG,
-                        maxHR: store.maxHeartRate,
-                        restingHR: store.measuredRestingHR,
-                        sex: store.settings.sex,
-                        heightCm: store.settings.heightCM,
-                        age: store.settings.profileAge().map { Int($0) }
-                    )
-                    recorder.start(activity: selectedActivity, trackRoute: trackRoute && canRecordGPS)
-                            } label: {
-                                Text("START ACTIVITY")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .tracking(1.5)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 58)
-                                    .foregroundStyle(.white)
-                                    .background(Color(red: 0.035, green: 0.60, blue: 0.93), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 72)
-                            .padding(.top, 42)
-                            .padding(.bottom, 22)
-                            .accessibilityIdentifier("running.startActivity")
-                        }
-                        .padding(.top, 10)
-                        .padding(.bottom, 38)
-                        .background(Color(red: 0.965, green: 0.965, blue: 0.965), in: UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
-                        .foregroundStyle(.black)
+                        prestartActions
                     }
                 }
             }
         }
-        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var prestartHeader: some View {
+        HStack(spacing: 14) {
+            Button {
+                if showPicker {
+                    withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                        showPicker = false
+                    }
+                } else {
+                    dismiss()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 22, weight: .medium))
+                    .frame(width: 44, height: 48)
+            }
+            .accessibilityLabel(showPicker ? "Close activity picker" : "Close activity")
+            .accessibilityIdentifier("running.closePicker")
+
+            Button {
+                withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
+                    showPicker.toggle()
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: selectedActivity.icon)
+                        .font(.system(size: 24, weight: .medium))
+                    Text(selectedActivity.label.uppercased())
+                        .font(StrapTypography.body(15, weight: .bold))
+                        .tracking(1.4)
+                        .lineLimit(2)
+                    Spacer()
+                    Image(systemName: showPicker ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 14, weight: .bold))
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("running.activityPicker")
+            savedActivitiesButton
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .frame(height: 72)
+        .background(WorkoutAppearance.background.ignoresSafeArea(edges: .top))
+    }
+
+    private func prestartHeartRate(diameter: CGFloat) -> some View {
+        let connection = store.band.connectionPresentation
+        let battery = store.band.batteryPresentation(at: workoutClock)
+        return Circle()
+            .fill(WorkoutAppearance.blueGradient)
+            .frame(width: diameter, height: diameter)
+            .padding(diameter * 0.10)
+            .background(WorkoutAppearance.blue.opacity(0.19), in: Circle())
+            .overlay {
+                VStack(spacing: 5) {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 23))
+                        .accessibilityHidden(true)
+                    if let bpm = liveBPM {
+                        Text(String(bpm))
+                            .font(WorkoutAppearance.numerals(68))
+                            .lineLimit(1)
+                        Text("BPM").font(WorkoutAppearance.label)
+                    } else {
+                        Text(connection.title)
+                            .font(StrapTypography.body(19, weight: .bold))
+                            .multilineTextAlignment(.center)
+                        if connection.isReady {
+                            Text("Waiting for live HR")
+                                .font(StrapTypography.body(13, weight: .medium))
+                        }
+                    }
+                    if battery.percent != nil {
+                        HStack(spacing: 5) {
+                            BandBatteryGlyph(battery: battery)
+                            Text(battery.compactText)
+                        }
+                        .font(StrapTypography.body(14, weight: .semibold))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(battery.accessibilityText)
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: diameter * 0.82)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("running.prestartStatusCircle")
+    }
+
+    private var prestartActions: some View {
+        VStack(spacing: 14) {
+            Button { activitySheet = .strainTarget } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "circle.dotted")
+                        .foregroundStyle(WorkoutAppearance.blue)
+                    Text("STRAIN TARGET")
+                        .font(WorkoutAppearance.label)
+                        .tracking(1.2)
+                    Spacer()
+                    Text("Unavailable")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.black.opacity(0.64))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("running.strainTarget")
+            Button {
+                guard scenePhase == .active, showsPrestart else { return }
+                countdown.begin()
+            } label: {
+                Text("START ACTIVITY")
+                    .font(.system(size: 16, weight: .bold))
+                    .tracking(1.5)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 56)
+                    .foregroundStyle(.white)
+                    .background(WorkoutAppearance.blueGradient, in: Capsule())
+            }
+            .accessibilityIdentifier("running.startActivity")
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 14)
+        .foregroundStyle(.black)
+        .background {
+            Color(white: 0.97)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
+                .ignoresSafeArea(edges: .bottom)
+        }
     }
 
     private var prestartActivityPicker: some View {
@@ -526,7 +618,6 @@ struct GPSRunView: View {
     private func activityPickerRow(_ activity: ActivityKind) -> some View {
         Button {
             selectedActivity = activity
-            if !canRecordGPS { trackRoute = false }
             withAnimation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection) {
                 showPicker = false
             }
@@ -567,27 +658,24 @@ struct GPSRunView: View {
                 ZStack {
                     Circle()
                         .stroke(Color.secondary.opacity(0.2), lineWidth: 16)
-                        .frame(width: 200, height: 200)
+                        .frame(width: 148, height: 148)
                     VStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle")
                             .font(.system(size: 32))
                             .foregroundStyle(.secondary)
                         Text("UNAVAILABLE")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
+                            .accessibilityIdentifier("workout.targetUnavailable")
                             .foregroundStyle(.secondary)
-                        Text("Target requires validated formula")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
                     }
                 }
 
                 // Current metrics (day strain only — activity strain unknown pre-workout)
                 VStack(spacing: 12) {
                     MetricCard(label: "DAY STRAIN", value: dayStrain.map { String(format: "%.1f", $0) } ?? "—")
-                    MetricCard(label: "RECOVERY", value: "—")
                 }
 
-                Text("Recovery-based activity strain target is unavailable. No validated formula connects recovery to activity strain.")
+                Text("A recovery-based strain target is unavailable.")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -608,101 +696,105 @@ struct GPSRunView: View {
     }
 
     private var liveWorkoutView: some View {
-        let currentHR = liveBPM(at: workoutClock)
-        let bandCadence = store.band.nativeSensorSnapshot?.recentStepCadence(
-            at: workoutClock, connected: store.band.isConnected)
-
-        return ZStack(alignment: .top) {
-            // Exactly two swipe pages: combined strain/HR and GPS map
-            TabView(selection: $workoutPage) {
-                // PAGE 1: Activity Strain
-                ActivityStrainPage(
-                    elapsedSeconds: recorder.elapsedSeconds,
-                    distanceMeters: recorder.distanceMeters,
-                    currentHR: currentHR,
-                    avgHR: recorder.currentSession?.metrics.averageHeartRate,
-                    maxHR: recorder.currentSession?.metrics.maximumHeartRate,
-                    calories: recorder.liveCalories,
-                    activityStrain: recorder.liveActivityStrain,
-                    activityKind: selectedActivity,
-                    connection: store.band.connectionPresentation,
-                    isPaused: recorder.phase == .paused,
-                    bandBattery: store.band.batteryPresentation(at: workoutClock),
-                    bandCadence: bandCadence,
-                    profileMaxHR: store.maxHeartRate,
-                    profileRestingHR: store.measuredRestingHR
-                )
-                .tag(WorkoutPage.strain)
-
-                // PAGE 2: GPS map
-                MapPage(
-                    elapsedSeconds: recorder.elapsedSeconds,
-                    distanceMeters: recorder.distanceMeters,
-                    pace: currentPace,
-                    route: recorder.route,
-                    mapPosition: $mapPosition,
-                    hasGPS: recorder.currentSession?.hasGPS ?? false,
-                    isPaused: recorder.phase == .paused
-                )
-                .tag(WorkoutPage.map)
+        let heartRate = liveBPM
+        let restingHR = visualFixture ? 60 : store.measuredRestingHR
+        let maxHR = visualFixture ? 190 : store.maxHeartRate
+        let zones = restingHR.flatMap { Karvonen.zones(restingHR: $0, maxHR: maxHR) }
+        let zone = heartRate.flatMap { bpm in
+            zones.flatMap { Karvonen.zoneIndex(heartRate: Double(bpm), zones: $0) }
+        }
+        let intensity = heartRate.flatMap { bpm in
+            restingHR.flatMap {
+                Karvonen.getReserveWithHeartRate(heartRate: Double(bpm), restingHeartRate: $0,
+                                                maximumHeartRate: maxHR)
             }
-            .tabViewStyle(.page(indexDisplayMode: .always))
-            .indexViewStyle(.page(backgroundDisplayMode: .always))
+        }
+        let activity = recorder.currentSession.flatMap { ActivityKind(rawValue: $0.activityKind) } ?? selectedActivity
+        let paused = recorder.phase == .paused
+        let saving = recorder.phase == .saving
 
-            // Only the actual header overlays the pages. Keep its button
-            // tappable; the rest of the TabView remains available for swipes.
-            TimerHeader(
-                elapsedSeconds: recorder.elapsedSeconds,
-                currentHR: currentHR,
-                activityLabel: selectedActivity.label,
-                activityIcon: selectedActivity.icon,
-                isPaused: recorder.phase == .paused,
-                onTap: { showControls = true }
+        return VStack(spacing: 0) {
+            WorkoutTimerHeader(
+                elapsedSeconds: recorder.elapsedSeconds, activity: activity, paused: paused, saving: saving,
+                pause: { recorder.pause() }, resume: { recorder.resume() },
+                discard: { showDiscardConfirm = true }, save: { recorder.stop() }
             )
-            .padding(.top, 8)
-            .padding(.horizontal, 16)
-        }
-        .confirmationDialog("Workout Controls", isPresented: $showControls, titleVisibility: .visible) {
-            if recorder.phase == .recording {
-                Button("Pause", role: .none) { recorder.pause() }
-            } else if recorder.phase == .paused {
-                Button("Resume", role: .none) { recorder.resume() }
+
+            if recorder.saveFailed {
+                Text("Couldn’t save your workout. Try End & Save again.")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(12)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.red.opacity(0.36))
+                    .accessibilityIdentifier("workout.saveError")
             }
-            Button("End & Save", role: .none) { recorder.stop(save: true) }
-            Button("Discard", role: .destructive) { showDiscardConfirm = true }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            Text(recorder.phase == .paused ? "Workout paused" : "Workout in progress")
+            if visualFixture {
+                Text("SAMPLE WORKOUT")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(4)
+            }
+
+            TabView(selection: $workoutPage) {
+                HeartRatePage(currentHR: heartRate, zone: zone,
+                              summary: recorder.liveHeartRateSummary,
+                              strain: recorder.liveActivityStrain, calories: recorder.liveCalories,
+                              samples: recorder.recentHeartRate)
+                    .tag(WorkoutPage.heartRate)
+                ActivityStrainPage(activity: activity, currentHR: heartRate, zone: zone, intensity: intensity,
+                                   summary: recorder.liveHeartRateSummary,
+                                   strain: recorder.liveActivityStrain, calories: recorder.liveCalories)
+                    .tag(WorkoutPage.strain)
+                MapPage(elapsedSeconds: recorder.elapsedSeconds, distanceMeters: recorder.distanceMeters,
+                        pace: currentPace, route: recorder.route, mapPosition: $liveMapPosition,
+                        availability: visualFixture ? .available : recorder.gpsAvailability,
+                        recenterButton: recenterButton("running.recenterMap", position: $liveMapPosition,
+                                                      fallback: routeCameraFallback))
+                    .tag(WorkoutPage.map)
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            WorkoutPageIndicator(selection: $workoutPage)
         }
-        .confirmationDialog("Discard Workout?", isPresented: $showDiscardConfirm, titleVisibility: .visible) {
+        .background(WorkoutAppearance.background.ignoresSafeArea())
+        .foregroundStyle(.white)
+        .alert("Discard Workout?", isPresented: $showDiscardConfirm) {
+            Button("Cancel", role: .cancel) {}
             Button("Discard", role: .destructive) { recorder.discard() }
-            Button("Cancel", role: .cancel) { }
         } message: {
-            Text("This will permanently delete the current workout. This action cannot be undone.")
+            Text("Your route and workout measurements will be deleted.")
         }
-        .onAppear {
-            // WorkoutRecorder handles phase transitions; UI observes only.
-            // If we reach a terminal state, the recorder will stay there until start() is called.
+    }
+
+    private var routeCameraFallback: MapCameraPosition {
+        guard let point = recorder.route.last else { return .automatic }
+        return .region(MKCoordinateRegion(center: point.coordinate,
+                                          latitudinalMeters: 700, longitudinalMeters: 700))
+    }
+
+    private func recenterButton(_ id: String, position: Binding<MapCameraPosition>,
+                                fallback: MapCameraPosition = .automatic) -> some View {
+        Button {
+            recorder.requestLocationAccess()
+            position.wrappedValue = .userLocation(followsHeading: false, fallback: fallback)
+        } label: {
+            Image(systemName: "location.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(WorkoutAppearance.blue)
+                .frame(width: 44, height: 44)
+                .background(.white, in: Circle())
         }
+        .buttonStyle(.plain)
+        .disabled(!visualFixture && (recorder.locationAccess == .denied || recorder.locationAccess == .servicesDisabled))
+        .accessibilityLabel("Center on my location")
+        .accessibilityIdentifier(id)
     }
 
     private var currentPace: String? {
         guard recorder.distanceMeters >= 100, recorder.elapsedSeconds > 0 else { return nil }
         let pace = Double(recorder.elapsedSeconds) / (recorder.distanceMeters / 1000)
-        return String(format: "%d:%02d /km", Int(pace) / 60, Int(pace) % 60)
+        return String(format: "%d:%02d", Int(pace) / 60, Int(pace) % 60)
     }
-}
-
-// MARK: - Supporting Views
-
-enum WorkoutPage: Hashable {
-    case strain, map
-}
-
-struct HeartRateSample: Identifiable {
-    let id = UUID()
-    let time: Date
-    let bpm: Int
 }
 
 struct MetricCard: View {
@@ -722,570 +814,6 @@ struct MetricCard: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-    }
-}
-
-struct TimerHeader: View {
-    let elapsedSeconds: Int
-    let currentHR: Int?
-    let activityLabel: String
-    let activityIcon: String
-    let isPaused: Bool
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
-                Image(systemName: activityIcon)
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(Color(red: 0.04, green: 0.60, blue: 0.94))
-                Text(activityLabel.uppercased())
-                    .font(.system(size: 14, weight: .bold))
-                    .tracking(1.5)
-                    .foregroundStyle(.primary)
-                Spacer()
-                if let hr = currentHR {
-                    HStack(spacing: 4) {
-                        StrapIconView(asset: .healthHeartRate, size: 14, frameWidth: 14, color: .red)
-                            .accessibilityHidden(true)
-                        Text("\(hr) BPM")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(.primary)
-                    }
-                } else {
-                    Text("HR —")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                Text(formatTime(elapsedSeconds))
-                    .font(.system(size: 17, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .frame(width: 70, alignment: .trailing)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("workout.timerHeader")
-    }
-
-    private func formatTime(_ seconds: Int) -> String {
-        let h = seconds / 3600
-        let m = (seconds % 3600) / 60
-        let s = seconds % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        } else {
-            return String(format: "%d:%02d", m, s)
-        }
-    }
-}
-
-// PAGE 1: Activity Strain
-struct ActivityStrainPage: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let elapsedSeconds: Int
-    let distanceMeters: Double
-    let currentHR: Int?
-    let avgHR: Int?
-    let maxHR: Int?
-    let calories: Int?
-    let activityStrain: Double?
-    let activityKind: ActivityKind
-    let connection: BandConnectionPresentation
-    let isPaused: Bool
-    let bandBattery: BandBatteryPresentation
-    var bandCadence: Int? = nil
-    var profileMaxHR: Double? = nil
-    var profileRestingHR: Double? = nil
-
-    private var hrZone: HeartRateZone? {
-        guard let hr = currentHR,
-              let profileMaxHR,
-              let profileRestingHR else { return nil }
-        return HeartRateZone.zone(for: hr, maxHR: profileMaxHR, restingHR: profileRestingHR)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                // Strain Ring
-                ZStack {
-                    Circle()
-                        .stroke(Color.secondary.opacity(0.15), lineWidth: 18)
-                        .frame(width: 240, height: 240)
-                    if let strain = activityStrain {
-                        Circle()
-                            .trim(from: 0, to: min(strain / 21.0, 1.0))
-                            .stroke(
-                                AngularGradient(
-                                    gradient: Gradient(colors: [
-                                        Color(red: 0.04, green: 0.60, blue: 0.94),
-                                        Color(red: 0.07, green: 0.80, blue: 0.92)
-                                    ]),
-                                    center: .center
-                                ),
-                                style: StrokeStyle(lineWidth: 18, lineCap: .round)
-                            )
-                            .frame(width: 240, height: 240)
-                            .rotationEffect(.degrees(-90))
-                            .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.indicator,
-                                       value: strain)
-                    }
-                    VStack(spacing: 8) {
-                        Image(systemName: activityKind.icon)
-                            .font(.system(size: 36))
-                            .foregroundStyle(Color(red: 0.04, green: 0.60, blue: 0.94))
-                        Text(activityStrain.map { String(format: "%.1f", $0) } ?? "—")
-                            .font(.system(size: 56, weight: .bold))
-                            .foregroundStyle(.primary)
-                        Text("ACTIVITY STRAIN")
-                            .font(.system(size: 12, weight: .semibold))
-                            .tracking(1)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.top, 20)
-
-                // Compact Live HR & Zone Bar
-                VStack(spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Label("LIVE HR", systemImage: "heart.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.red)
-                        Spacer()
-                        Text(currentHR.map { "\($0) BPM" } ?? "—")
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
-                            .foregroundStyle(.primary)
-                            .accessibilityIdentifier("running.liveHR")
-                        if let zone = hrZone {
-                            Text(zone.rawValue)
-                                .font(.system(size: 11, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(zone.color.opacity(0.18), in: Capsule())
-                                .foregroundStyle(zone.color)
-                        }
-                    }
-                    HRZoneStrip(currentZone: hrZone)
-                }
-                .padding(.horizontal, 20)
-                .accessibilityIdentifier("running.hrZoneBar")
-
-                // Metrics Grid
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
-                    WorkoutMetric(
-                        label: "AVG HR",
-                        value: avgHR.map { "\($0) BPM" } ?? "—",
-                        icon: "heart.fill",
-                        color: .red
-                    )
-                    WorkoutMetric(
-                        label: "MAX HR",
-                        value: maxHR.map { "\($0) BPM" } ?? "—",
-                        icon: "bolt.heart.fill",
-                        color: .orange
-                    )
-                    WorkoutMetric(
-                        label: "CALORIES",
-                        value: calories.map { "\($0) kcal" } ?? "—",
-                        icon: "flame.fill",
-                        color: .orange
-                    )
-                    WorkoutMetric(
-                        label: "DISTANCE",
-                        value: distanceMeters >= 100 ? String(format: "%.2f km", distanceMeters / 1000) : "—",
-                        icon: "location.fill",
-                        color: .blue
-                    )
-                    WorkoutMetric(
-                        label: "BAND STEP CADENCE",
-                        value: bandCadence.map { "\($0) spm" } ?? "—",
-                        icon: "figure.walk",
-                        color: .blue
-                    )
-                    .accessibilityIdentifier("running.nativeCadence")
-                }
-                .padding(.horizontal, 20)
-
-                // Band status
-                VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
-                    BandConnectionIndicator(connection: connection)
-                        .accessibilityIdentifier("running.connectionStatus")
-                    if bandBattery.percent != nil || isPaused {
-                        HStack(spacing: StrapDesign.Layout.itemSpacing) {
-                            if bandBattery.percent != nil {
-                                HStack(spacing: 4) {
-                                    BandBatteryGlyph(battery: bandBattery)
-                                    Text(bandBattery.compactText)
-                                }
-                                .font(StrapTypography.body(12, weight: .medium))
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(bandBattery.accessibilityText)
-                                .accessibilityIdentifier("running.bandBattery")
-                            }
-                            Spacer(minLength: 0)
-                            if isPaused {
-                                Text("PAUSED")
-                                    .font(StrapTypography.body(11, weight: .bold))
-                                    .foregroundStyle(Color.appWarn)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(Color.appWarn.opacity(0.15), in: Capsule())
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .foregroundStyle(Color.appMuted)
-                .padding(.horizontal, 20)
-
-                Spacer(minLength: 100)
-            }
-        }
-        .background(Color(.systemBackground))
-    }
-}
-
-struct WorkoutMetric: View {
-    let label: String
-    let value: String
-    let icon: String
-    let color: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 14))
-                    .foregroundStyle(color)
-                Text(label)
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(0.5)
-                    .foregroundStyle(.secondary)
-            }
-            Text(value)
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(.primary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-    }
-}
-
-// PAGE 2: Heart Rate
-struct HeartRatePage: View {
-    let elapsedSeconds: Int
-    let currentHR: Int?
-    let avgHR: Int?
-    let activityStrain: Double?
-    let calories: Int?
-    let hrHistory: [HeartRateSample]
-    let isConnected: Bool
-    let isPaused: Bool
-    let maxHR: Double?
-    let restingHR: Double?
-
-    private var hrZone: HeartRateZone? {
-        guard let hr = currentHR,
-              let maxHR = maxHR,
-              let restingHR = restingHR else { return nil }
-        return HeartRateZone.zone(for: hr, maxHR: maxHR, restingHR: restingHR)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                // Large HR display
-                ZStack {
-                    Circle()
-                        .stroke(Color.secondary.opacity(0.15), lineWidth: 12)
-                        .frame(width: 200, height: 200)
-                    if let zone = hrZone {
-                        Circle()
-                            .trim(from: 0, to: 0.75)
-                            .stroke(zone.color, style: StrokeStyle(lineWidth: 12, lineCap: .round))
-                            .frame(width: 200, height: 200)
-                            .rotationEffect(.degrees(-135))
-                    }
-                    VStack(spacing: 4) {
-                        Text(currentHR.map { "\($0)" } ?? "—")
-                            .font(.system(size: 64, weight: .bold, design: .rounded))
-                            .foregroundStyle(.primary)
-                        Text("BPM")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        if let zone = hrZone {
-                            Text(zone.rawValue)
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(zone.color)
-                        }
-                    }
-                }
-                .padding(.top, 20)
-
-                // HR Zone strip
-                HRZoneStrip(currentZone: hrZone)
-                    .padding(.horizontal, 20)
-
-                // HR Trend Chart
-                if hrHistory.count > 1 {
-                    HRTrendChart(samples: hrHistory)
-                        .frame(height: 160)
-                        .padding(.horizontal, 20)
-                }
-
-                // Metrics
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
-                    WorkoutMetric(
-                        label: "AVG HR",
-                        value: avgHR.map { "\($0) BPM" } ?? "—",
-                        icon: "heart.fill",
-                        color: .red
-                    )
-                    WorkoutMetric(
-                        label: "ACTIVITY STRAIN",
-                        value: activityStrain.map { String(format: "%.1f", $0) } ?? "—",
-                        icon: "chart.xyaxis.line",
-                        color: .blue
-                    )
-                    WorkoutMetric(
-                        label: "CALORIES",
-                        value: calories.map { "\($0) kcal" } ?? "—",
-                        icon: "flame.fill",
-                        color: .orange
-                    )
-                    WorkoutMetric(
-                        label: "DURATION",
-                        value: formatTime(elapsedSeconds),
-                        icon: "clock.fill",
-                        color: .blue
-                    )
-                }
-                .padding(.horizontal, 20)
-
-                Spacer(minLength: 100)
-            }
-        }
-        .background(Color(.systemBackground))
-    }
-
-    private func formatTime(_ seconds: Int) -> String {
-        let h = seconds / 3600
-        let m = (seconds % 3600) / 60
-        let s = seconds % 60
-        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
-        return String(format: "%d:%02d", m, s)
-    }
-}
-
-enum HeartRateZone: String, CaseIterable {
-    case recovery = "Recovery"
-    case aerobic = "Aerobic"
-    case tempo = "Tempo"
-    case threshold = "Threshold"
-    case vo2max = "VO₂ Max"
-
-    var color: Color {
-        switch self {
-        case .recovery: return .blue
-        case .aerobic: return .green
-        case .tempo: return .yellow
-        case .threshold: return .orange
-        case .vo2max: return .red
-        }
-    }
-
-    var range: ClosedRange<Int> {
-        switch self {
-        case .recovery: return 0...114    // < 60% max
-        case .aerobic: return 115...133   // 60-70%
-        case .tempo: return 134...152     // 70-80%
-        case .threshold: return 153...171 // 80-90%
-        case .vo2max: return 172...220    // 90-100%
-        }
-    }
-
-    static func zone(for hr: Int, maxHR: Double = 190, restingHR: Double = 60) -> HeartRateZone? {
-        let hrr = (Double(hr) - restingHR) / (maxHR - restingHR)
-        switch hrr {
-        case ..<0.60: return .recovery
-        case 0.60..<0.70: return .aerobic
-        case 0.70..<0.80: return .tempo
-        case 0.80..<0.90: return .threshold
-        case 0.90...1.0: return .vo2max
-        default: return nil
-        }
-    }
-}
-
-struct HRZoneStrip: View {
-    let currentZone: HeartRateZone?
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(HeartRateZone.allCases, id: \.self) { zone in
-                Rectangle()
-                    .fill(zone.color.opacity(currentZone == zone ? 1.0 : 0.3))
-                    .frame(height: 8)
-                    .overlay(
-                        Text(zone.rawValue.prefix(3))
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(currentZone == zone ? .white : .clear)
-                    )
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-    }
-}
-
-struct HRTrendChart: View {
-    let samples: [HeartRateSample]
-
-    var body: some View {
-        GeometryReader { geo in
-            let width = geo.size.width
-            let height = geo.size.height
-            let validSamples = samples.suffix(1800) // Last 30 minutes
-
-            if validSamples.count < 2 {
-                Rectangle().fill(Color.clear)
-            } else {
-                let minHR = validSamples.map(\.bpm).min() ?? 40
-                let maxHR = validSamples.map(\.bpm).max() ?? 200
-                let hrRange = max(40, maxHR - minHR)
-
-                Path { path in
-                    for (index, sample) in validSamples.enumerated() {
-                        let x = width * CGFloat(index) / CGFloat(validSamples.count - 1)
-                        let y = height * (1 - CGFloat(sample.bpm - minHR) / CGFloat(hrRange))
-                        if index == 0 {
-                            path.move(to: CGPoint(x: x, y: y))
-                        } else {
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        }
-                    }
-                }
-                .stroke(
-                    LinearGradient(
-                        colors: [Color(red: 0.04, green: 0.60, blue: 0.94), Color(red: 0.07, green: 0.80, blue: 0.92)],
-                        startPoint: .leading, endPoint: .trailing
-                    ),
-                    style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
-                )
-            }
-        }
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-    }
-}
-
-// PAGE 3: Map
-struct MapPage: View {
-    let elapsedSeconds: Int
-    let distanceMeters: Double
-    let pace: String?
-    let route: [CLLocation]
-    @Binding var mapPosition: MapCameraPosition
-    let hasGPS: Bool
-    let isPaused: Bool
-
-    var body: some View {
-        ZStack {
-            if hasGPS && route.count >= 2 {
-                Map(position: $mapPosition) {
-                    MapPolyline(coordinates: route.map { $0.coordinate })
-                        .stroke(Color(red: 0.04, green: 0.60, blue: 0.94), lineWidth: 4)
-                    UserAnnotation()
-                }
-                .mapControls { MapCompass() }
-            } else {
-                // No GPS or insufficient route points
-                VStack(spacing: 16) {
-                    Image(systemName: hasGPS ? "location.slash" : "map")
-                        .font(.system(size: 48))
-                        .foregroundStyle(.secondary)
-                    Text(hasGPS ? "Recording route..." : "GPS Disabled")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("Route will appear when GPS fixes are available")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(.systemBackground))
-            }
-
-            // Stats overlay
-            VStack {
-                Spacer()
-                HStack(spacing: 24) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("DISTANCE")
-                            .font(.system(size: 11, weight: .bold))
-                            .tracking(0.5)
-                            .foregroundStyle(.secondary)
-                        Text(distanceMeters >= 100 ? String(format: "%.2f km", distanceMeters / 1000) : "—")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.primary)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("PACE")
-                            .font(.system(size: 11, weight: .bold))
-                            .tracking(0.5)
-                            .foregroundStyle(.secondary)
-                        Text(pace ?? "—")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.primary)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("DURATION")
-                            .font(.system(size: 11, weight: .bold))
-                            .tracking(0.5)
-                            .foregroundStyle(.secondary)
-                        Text(formatTime(elapsedSeconds))
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.primary)
-                    }
-                    Spacer()
-                }
-                .padding(20)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                .padding(.horizontal, 16)
-                .padding(.bottom, 20)
-
-                // Recenter button
-                Button {
-                    if hasGPS {
-                        mapPosition = .userLocation(fallback: .automatic)
-                    }
-                } label: {
-                    Image(systemName: "location.fill")
-                        .padding(12)
-                        .background(.regularMaterial, in: Circle())
-                }
-                .disabled(!hasGPS)
-                .padding(.bottom, 20)
-                .accessibilityIdentifier("running.recenterMap")
-            }
-        }
-        .background(Color(.systemBackground))
-    }
-
-    private func formatTime(_ seconds: Int) -> String {
-        let h = seconds / 3600
-        let m = (seconds % 3600) / 60
-        let s = seconds % 60
-        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
-        return String(format: "%d:%02d", m, s)
     }
 }
 
