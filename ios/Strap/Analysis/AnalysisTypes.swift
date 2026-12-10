@@ -411,10 +411,25 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil
     var oxygenCandidatePct: Double? = nil
+    var oxygenCandidateRecipe: String? = nil
     var zoneCoverageStartUnix: Int? = nil
     var zoneCoverageEndUnix: Int? = nil
 
     var id: String { dateKey }
+
+    var qualifiedOxygenCandidate: Double? {
+        guard oxygenCandidateRecipe == OxygenHighSignalEvidence.recipe,
+              let start = sleepStartUnix, let end = sleepEndUnix, start <= end,
+              let value = oxygenCandidatePct, (70...100).contains(value) else { return nil }
+        return value
+    }
+
+    mutating func removeStaleOxygenCandidate() {
+        if qualifiedOxygenCandidate == nil {
+            oxygenCandidatePct = nil
+            oxygenCandidateRecipe = nil
+        }
+    }
 
     var reliableSleepHours: Double? {
         guard sleepDurationReliable == true, sleepHours.isFinite, sleepHours >= 0 else { return nil }

@@ -39,7 +39,8 @@ struct WhoopImportedDay: Equatable {
             // A chart-only imported rate must not inherit the local estimator's failure reason.
             respiratoryReason: local.respiratoryRate == nil && respiratoryRate != nil ? nil : local.respiratoryReason,
             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
-            skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.oxygenCandidatePct,
+            skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.qualifiedOxygenCandidate,
+            oxygenCandidateRecipe: local.qualifiedOxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)
     }
 

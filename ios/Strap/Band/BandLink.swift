@@ -1552,6 +1552,15 @@ final class BandLink: NSObject, ObservableObject {
                 lastSleepAnalysis = saved
             }
         }
+        let migratedDays = days.map { day in
+            var migrated = day
+            migrated.removeStaleOxygenCandidate()
+            return migrated
+        }
+        if migratedDays != days {
+            days = migratedDays
+            persistMetricsSnapshot()
+        }
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
         let previousStamp: SleepUpgradeReconciliation.BuildStamp? = UserDefaults.standard
             .data(forKey: Keys.reconciledBuildStamp)
@@ -2175,6 +2184,8 @@ final class BandLink: NSObject, ObservableObject {
                 + Hrv.restingQualityReason(restSamples)
             // Persist the same night-bound report used by Sleep Analysis, so
             // weekly Recovery charts never substitute a different sleep score.
+            let oxygenArchive = try? HistoryDatabase(url: databaseURL, readOnly: true)
+            var daysWithCompleteOxygenCoverage = Set<String>()
             for index in freshDays.indices {
                 guard !cancellation.isCancelled else { return }
                 let day = freshDays[index]
@@ -2182,6 +2193,12 @@ final class BandLink: NSObject, ObservableObject {
                     $0.startUnix == day.sleepStartUnix && $0.endUnix - 1 == day.sleepEndUnix
                 }) else { continue }
                 let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+                if session.isComplete, let night = day.night, let oxygenArchive {
+                    let analyzedSeconds = Set(segment.map(\.unix)).count
+                    if (try? oxygenArchive.hasCompleteOxygenCoverage(in: night, analyzedSeconds: analyzedSeconds)) == true {
+                        daysWithCompleteOxygenCoverage.insert(day.dateKey)
+                    }
+                }
                 let respiration = Respiration.estimate(segment)
                 freshDays[index].respiratoryRate = respiration.breathsPerMinute
                 freshDays[index].respiratoryWindows = respiration.windows
@@ -2197,6 +2214,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             guard !cancellation.isCancelled else { return }
             let scoredDays = freshDays
+            let verifiedOxygenDays = daysWithCompleteOxygenCoverage
             let finalFresh = fresh
             let imuSleep = (finalFresh.sleepSessions ?? []).map {
                 SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
@@ -2294,7 +2312,8 @@ final class BandLink: NSObject, ObservableObject {
                 self.fullRecalcRetryAttempts = 0
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
-                           editedDays: editedDays, upgradeReconcile: upgradeReconcile)
+                           editedDays: editedDays, upgradeReconcile: upgradeReconcile,
+                           daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
                 if !finalFresh.latestSleepPublicationPending {
                     self.lastMorningEvaluatedTailUnix = max(self.lastMorningEvaluatedTailUnix ?? Int.min, resultTail)
@@ -3322,7 +3341,8 @@ final class BandLink: NSObject, ObservableObject {
                     skinTemperatureC: old.skinTemperatureC,
                     skinTemperatureSeconds: old.skinTemperatureSeconds,
                     skinTemperatureSource: old.skinTemperatureSource,
-                    oxygenCandidatePct: old.oxygenCandidatePct,
+                    oxygenCandidatePct: old.qualifiedOxygenCandidate,
+                    oxygenCandidateRecipe: old.qualifiedOxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                     zoneCoverageStartUnix: old.zoneCoverageStartUnix,
                     zoneCoverageEndUnix: old.zoneCoverageEndUnix
                 )
@@ -5977,7 +5997,8 @@ final class BandLink: NSObject, ObservableObject {
     private func merge(
         _ fresh: [DayMetrics], coverageStart: Int? = nil, coverageEnd: Int? = nil,
         editedDays: Set<String> = [],
-        upgradeReconcile: Bool = false
+        upgradeReconcile: Bool = false,
+        daysWithCompleteOxygenCoverage: Set<String>
     ) {
         guard !fresh.isEmpty else { return }
         let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
@@ -6005,7 +6026,9 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day, replacesSleep: replacesSleep)
+            map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
+                replacesSleep: replacesSleep,
+                oxygenCoverageIsComplete: daysWithCompleteOxygenCoverage.contains(day.dateKey))
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor
@@ -6200,6 +6223,14 @@ final class BandLink: NSObject, ObservableObject {
         // other characteristics toward the HISTORY_END transport total.
         let countedHistoryFrame = drainStartedAt != nil &&
             historyBurstAccounting.observe(inner, onDataCharacteristic: uuid == BandUUID.data)
+
+        // Archived integrity events are diagnostic evidence only; never replay
+        // them as live wear/charging transitions or consume them as biometrics.
+        if countedHistoryFrame, type == BandPacket.hardwareEvent,
+           let packet = BandHardwareEventPacket.decode(inner),
+           let diagnostic = packet.event?.sensorIntegrityDiagnostic {
+            pendingPipelineDiagnostics.recordDecoded("archived_\(diagnostic)")
+        }
 
         if uuid == BandUUID.events {
             if let puffin = PuffinPackEvent.decode(inner) {
@@ -6406,10 +6437,8 @@ final class BandLink: NSObject, ObservableObject {
                 let endDecision = transferIntegrityTracker.noteHistoryEnd(
                     token: token,
                     declaredExpectedFrames: expected,
-                    observedRawFrames: observed,
-                    distinctTransportFrames: transport.distinctFrames,
+                    transport: transport,
                     uniqueValidatedRecords: burstUnique,
-                    hasScopedBurst: transport.hasScopedBurst,
                     burstHadUndecodableV18: burstUndecodable > 0,
                     burstHadCorruptBytes: hadCorrupt
                 )
@@ -6424,7 +6453,7 @@ final class BandLink: NSObject, ObservableObject {
                     incompleteHistoryReason = transferIntegrityTracker.incompleteReason
                     hasIncompleteHistory = true
                     UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
-                    BLEDiagnosticLog.shared.log("historyBurst INCOMPLETE declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) scoped=\(transport.hasScopedBurst) decoded=\(burstUnique) deficit=\(deficit) retry=\(allowRetryRecovery) — withholding ACK")
+                    BLEDiagnosticLog.shared.log("historyBurst INCOMPLETE declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) scoped=\(transport.hasScopedBurst) decoded=\(burstUnique) deficit=\(deficit) retry=\(allowRetryRecovery) — withholding ACK")
                     if let writer = captureWriter {
                         persistHistoryChunk(token: token, writer: writer, allowHardwareAck: false)
                     }
@@ -6436,7 +6465,7 @@ final class BandLink: NSObject, ObservableObject {
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
-                    BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
+                    BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
                     persistHistoryChunk(token: token, writer: writer, allowHardwareAck: allowHardwareAck)
                 }
@@ -7218,6 +7247,13 @@ final class BandLink: NSObject, ObservableObject {
         BLEDiagnosticLog.shared.log("hwEvent id=0x\(String(format: "%04X", packet.rawEventID)) event=\(packet.event.map { "\($0)" } ?? "unknown") ts=\(packet.timestamp ?? 0)")
         if innerType == 0x30, let evidence = packet.staticBinaryLabel {
             BLEDiagnosticLog.shared.log("static5810Label=\(evidence.text) offset=0x\(String(evidence.fileOffset, radix: 16)) wireVerified=false")
+        }
+        if innerType == BandPacket.hardwareEvent,
+           let diagnostic = packet.event?.sensorIntegrityDiagnostic {
+            // A binary-reported integrity event is not a calibrated quality
+            // measurement. Observe it without changing physiological state.
+            pendingPipelineDiagnostics.recordDecoded(diagnostic)
+            return
         }
         switch packet.rawEventID {
         case UInt16(BandHardwareEvent.chargingOn.rawValue):

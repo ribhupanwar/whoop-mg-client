@@ -350,34 +350,70 @@ struct HistoryRecordDedupTracker: Equatable {
     }
 }
 
-/// HISTORY_END declares all archived packets on the history data route, not
-/// just 0x2F biometric records. Physical Gen5 captures show archived hardware
-/// events (0x30) and console logs (0x32) inside HISTORY_START / HISTORY_END.
-/// These opaque frames are retained by the raw capture writer, never converted
-/// into biometrics. Count only CRC-validated frames passed by the reassembler.
+/// A single, explicit classification policy for CRC-validated frames on the
+/// historical data route. Archived records, hardware events, console logs and
+/// Puffin events are known contributors to HISTORY_END. Live/control traffic
+/// is never counted. Unclassified traffic is retained as diagnostic evidence,
+/// but cannot authorize destructive trim ACKs without protocol validation.
 struct HistoryBurstFrameAccounting {
+    private enum Role {
+        case archived, excluded, unclassified
+    }
+
+    private static func role(for type: UInt8) -> Role {
+        switch type {
+        case BandPacket.historicalData, BandPacket.hardwareEvent,
+             BandPacket.consoleLog, BandPacket.puffinEventsFromStrap:
+            return .archived
+        case BandPacket.command, BandPacket.commandResponse,
+             BandPacket.puffinCommandResponse, BandPacket.realtimeData,
+             BandPacket.realtimeRawData, BandPacket.realtimeImuStream,
+             BandPacket.metadata:
+            return .excluded
+        default:
+            // Including 0x34 until its membership in a declared history
+            // burst is established by physical protocol evidence.
+            return .unclassified
+        }
+    }
+
     struct Evidence {
         let hasScopedBurst: Bool
-        let historicalRecords: Int
-        let hardwareEvents: Int
-        let consoleLogs: Int
+        let archivedTypeCounts: [UInt8: Int]
+        let unclassifiedTypeCounts: [UInt8: Int]
         let distinctFrames: Int
-        var total: Int { historicalRecords + hardwareEvents + consoleLogs }
+
+        var historicalRecords: Int { archivedTypeCounts[BandPacket.historicalData, default: 0] }
+        var hardwareEvents: Int { archivedTypeCounts[BandPacket.hardwareEvent, default: 0] }
+        var consoleLogs: Int { archivedTypeCounts[BandPacket.consoleLog, default: 0] }
+        var puffinEvents: Int { archivedTypeCounts[BandPacket.puffinEventsFromStrap, default: 0] }
+        var total: Int { archivedTypeCounts.values.reduce(0, +) }
+        var unclassifiedFrames: Int { unclassifiedTypeCounts.values.reduce(0, +) }
+        var candidateTotal: Int { total + unclassifiedFrames }
+        var typeSummary: String {
+            "archived=\(HistoryBurstFrameAccounting.describe(archivedTypeCounts)) " +
+            "unclassified=\(HistoryBurstFrameAccounting.describe(unclassifiedTypeCounts))"
+        }
+    }
+
+    static func describe(_ counts: [UInt8: Int]) -> String {
+        counts.keys.sorted().map { type in
+            String(format: "0x%02X:%d", Int(type), counts[type, default: 0])
+        }.joined(separator: ",")
     }
 
     private static let maximumFrames = 8192
     private(set) var hasOpenBurst = false
     private var boundaryInvalid = false
-    private var historicalRecords = 0
-    private var hardwareEvents = 0
-    private var consoleLogs = 0
+    private var candidateCount = 0
+    private var archivedTypeCounts: [UInt8: Int] = [:]
+    private var unclassifiedTypeCounts: [UInt8: Int] = [:]
     private var identities: Set<Data> = []
 
     mutating func begin() {
-        // An unexpected nested START must not erase an unsealed prefix and
-        // make the replacement suffix look complete.
-        let interrupted = boundaryInvalid || (hasOpenBurst &&
-            historicalRecords + hardwareEvents + consoleLogs > 0)
+        // A nested START must not erase an unsealed payload, including
+        // unclassified evidence, and make its replacement suffix look valid.
+        let interrupted = boundaryInvalid || (hasOpenBurst && candidateCount > 0)
         self = Self()
         hasOpenBurst = true
         boundaryInvalid = interrupted
@@ -385,35 +421,43 @@ struct HistoryBurstFrameAccounting {
 
     @discardableResult
     mutating func observe(_ inner: [UInt8], onDataCharacteristic: Bool) -> Bool {
-        guard onDataCharacteristic, let type = inner.first,
-              type == BandPacket.historicalData || type == BandPacket.hardwareEvent ||
-              type == BandPacket.consoleLog else { return false }
+        guard onDataCharacteristic, let type = inner.first else { return false }
+        let role = Self.role(for: type)
         guard hasOpenBurst else {
-            // Historical biometric records without a START are not evidence
-            // for a later trim token. Live events/logs outside a burst are
-            // excluded rather than treated as historical data.
             if type == BandPacket.historicalData { boundaryInvalid = true }
             return false
         }
-        guard historicalRecords + hardwareEvents + consoleLogs < Self.maximumFrames else {
+        switch role {
+        case .excluded:
+            return false
+        case .archived, .unclassified:
+            break
+        }
+        // Bound both verified and unclassified evidence; never silently
+        // accept a suffix after exceeding the memory budget.
+        guard candidateCount < Self.maximumFrames else {
             boundaryInvalid = true
+            return false
+        }
+        candidateCount += 1
+        switch role {
+        case .archived:
+            archivedTypeCounts[type, default: 0] += 1
+            // Exact duplicates cannot substitute for a missing distinct packet.
+            identities.insert(Data(SHA256.hash(data: Data(inner))))
             return true
+        case .unclassified:
+            unclassifiedTypeCounts[type, default: 0] += 1
+            return false
+        case .excluded:
+            return false
         }
-        switch type {
-        case BandPacket.historicalData: historicalRecords += 1
-        case BandPacket.hardwareEvent: hardwareEvents += 1
-        case BandPacket.consoleLog: consoleLogs += 1
-        default: break
-        }
-        // An exact duplicate cannot stand in for a missing distinct packet.
-        identities.insert(Data(SHA256.hash(data: Data(inner))))
-        return true
     }
 
     mutating func seal() -> Evidence {
         let result = Evidence(hasScopedBurst: hasOpenBurst && !boundaryInvalid,
-                              historicalRecords: historicalRecords,
-                              hardwareEvents: hardwareEvents, consoleLogs: consoleLogs,
+                              archivedTypeCounts: archivedTypeCounts,
+                              unclassifiedTypeCounts: unclassifiedTypeCounts,
                               distinctFrames: identities.count)
         self = Self()
         return result
@@ -444,6 +488,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
         let expected: UInt32
         let observedRaw: Int
         let uniqueValidated: Int
+        let unclassifiedTypeCounts: [UInt8: Int]
         let missingDeficit: Int
         let attempts: Int
     }
@@ -474,6 +519,26 @@ struct HistoryTransferIntegrityTracker: Equatable {
         incompleteReason = nil
     }
 
+    // Production passes the complete evidence object, so future packet-role
+    // changes cannot accidentally omit a validation input at the call site.
+    mutating func noteHistoryEnd(
+        token: [UInt8],
+        declaredExpectedFrames: UInt32,
+        transport: HistoryBurstFrameAccounting.Evidence,
+        uniqueValidatedRecords: Int,
+        burstHadUndecodableV18: Bool = false,
+        burstHadCorruptBytes: Bool = false
+    ) -> HistoryEndDecision {
+        noteHistoryEnd(token: token, declaredExpectedFrames: declaredExpectedFrames,
+                       observedRawFrames: transport.total,
+                       distinctTransportFrames: transport.distinctFrames,
+                       uniqueValidatedRecords: uniqueValidatedRecords,
+                       hasScopedBurst: transport.hasScopedBurst,
+                       burstHadUndecodableV18: burstHadUndecodableV18,
+                       burstHadCorruptBytes: burstHadCorruptBytes,
+                       unclassifiedTypeCounts: transport.unclassifiedTypeCounts)
+    }
+
     mutating func noteHistoryEnd(
         token: [UInt8],
         declaredExpectedFrames: UInt32,
@@ -482,7 +547,8 @@ struct HistoryTransferIntegrityTracker: Equatable {
         uniqueValidatedRecords: Int,
         hasScopedBurst: Bool = true,
         burstHadUndecodableV18: Bool = false,
-        burstHadCorruptBytes: Bool = false
+        burstHadCorruptBytes: Bool = false,
+        unclassifiedTypeCounts: [UInt8: Int] = [:]
     ) -> HistoryEndDecision {
         if let existing = tokenStates[token] {
             switch existing {
@@ -511,8 +577,12 @@ struct HistoryTransferIntegrityTracker: Equatable {
             previous?.expected == declaredExpectedFrames
         let actualDeficit = max(0, expected - max(0, min(observedRawFrames, distinctTransportFrames)))
         let deficit = markerOnlyRetry ? (previous?.missingDeficit ?? actualDeficit) : actualDeficit
+        let unresolvedTypes = markerOnlyRetry
+            ? (previous?.unclassifiedTypeCounts ?? unclassifiedTypeCounts)
+            : unclassifiedTypeCounts
         let burstInvalid = !hasScopedBurst || observedRawFrames != expected ||
-            distinctTransportFrames != expected || burstHadUndecodableV18 || burstHadCorruptBytes
+            distinctTransportFrames != expected || burstHadUndecodableV18 ||
+            burstHadCorruptBytes || !unresolvedTypes.isEmpty
 
         if burstInvalid {
             if burstHadCorruptBytes || burstHadUndecodableV18 {
@@ -541,12 +611,17 @@ struct HistoryTransferIntegrityTracker: Equatable {
                 expected: declaredExpectedFrames,
                 observedRaw: markerOnlyRetry ? (previous?.observedRaw ?? observedRawFrames) : observedRawFrames,
                 uniqueValidated: markerOnlyRetry ? (previous?.uniqueValidated ?? uniqueValidatedRecords) : uniqueValidatedRecords,
+                unclassifiedTypeCounts: unresolvedTypes,
                 missingDeficit: deficit,
                 attempts: nextAttempts
             )
-            incompleteReason = deficit > 0
-                ? "Unvalidated burst (missing \(deficit) packet(s)); trim ACK withheld"
-                : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
+            if !unresolvedTypes.isEmpty {
+                incompleteReason = "Unclassified history-route packets (\(HistoryBurstFrameAccounting.describe(unresolvedTypes))); \(deficit) unverified expected frame(s); trim ACK withheld"
+            } else {
+                incompleteReason = deficit > 0
+                    ? "Unvalidated burst (missing \(deficit) packet(s)); trim ACK withheld"
+                    : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
+            }
             return .persistOnlyIncomplete(deficit: deficit, allowRetryRecovery: canRetry)
         }
 

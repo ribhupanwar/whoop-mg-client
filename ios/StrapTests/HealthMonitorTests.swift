@@ -19,7 +19,8 @@ final class HealthMonitorTests: XCTestCase {
             sleepHours: 1, sleepStartUnix: wake - 3600, sleepEndUnix: wake - 1, strain: nil, steps: nil,
             sleepDurationReliable: true, respiratoryRate: 16, restingHRWindowSeconds: 300,
             respiratoryWindows: 1, skinTemperatureC: temp, skinTemperatureSeconds: 600,
-            skinTemperatureSource: NightTemperature.source, oxygenCandidatePct: 97)
+            skinTemperatureSource: NightTemperature.source, oxygenCandidatePct: 97,
+            oxygenCandidateRecipe: OxygenHighSignalEvidence.recipe)
     }
     func testNoGreenChecksWithoutPriorBaseline() {
         let report = HealthMonitor.make(days: [day(0)], session: session, calendar: calendar)
@@ -103,7 +104,7 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertFalse(report[.rhr].verifiedWithinRange)
         XCTAssertFalse(report[.hrv].verifiedWithinRange)
         XCTAssertEqual(report.withinCount, 1)
-        XCTAssertEqual(report[.oxygen].monitorStatusText, "Unverified estimate")
+        XCTAssertEqual(report[.oxygen].monitorStatusText, "Band estimate")
         XCTAssertFalse(report[.oxygen].verifiedWithinRange)
         XCTAssertNil(report[.oxygen].value)
         XCTAssertEqual(report[.temperature].monitorStatusText, "Unverified estimate")
@@ -179,6 +180,54 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertFalse(after[.oxygen].verifiedWithinRange)
         XCTAssertEqual(after.availableCount, before.availableCount)
         XCTAssertEqual(after.withinCount, before.withinCount)
+    }
+
+    func testQualifiedOxygenCandidatePresentationRemainsSeparateFromMeasurement() {
+        var saved = day(0)
+        saved.oxygenCandidatePct = 93.3
+        let snapshot = HealthMonitor.make(days: [saved], session: session, calendar: calendar)
+        let oxygen = snapshot[.oxygen]
+        XCTAssertEqual(oxygen.oxygenCandidateDisplayText, "93.3")
+        XCTAssertEqual(oxygen.monitorStatusText, "Band estimate")
+        XCTAssertNil(oxygen.monitorValueText)
+        XCTAssertNil(oxygen.value)
+        XCTAssertNil(oxygen.reference)
+        XCTAssertFalse(oxygen.verifiedWithinRange)
+        XCTAssertFalse(oxygen.monitorShowsPositiveDirection)
+        XCTAssertFalse(oxygen.monitorShowsWarning)
+
+        // A missing candidate, legacy provenance, invalid value or different
+        // sleep bounds must never acquire a visible candidate number.
+        var missing = saved
+        missing.oxygenCandidatePct = nil
+        var legacy = saved
+        legacy.oxygenCandidateRecipe = nil
+        var invalid = saved
+        invalid.oxygenCandidatePct = .nan
+        for day in [missing, legacy, invalid] {
+            XCTAssertNil(HealthMonitor.make(days: [day], session: session,
+                calendar: calendar)[.oxygen].oxygenCandidateDisplayText)
+        }
+        let corrected = session.applyingSavedBounds([
+            String(session.sourceStartUnix): [session.startUnix + 30, session.endUnix]
+        ])
+        XCTAssertNil(HealthMonitor.make(days: [saved], session: corrected,
+            calendar: calendar)[.oxygen].oxygenCandidateDisplayText)
+        XCTAssertNil(snapshot[.rhr].oxygenCandidateDisplayText)
+    }
+
+    func testLegacyOxygenIsRemovedOnRestoreAndRepeatedRefresh() throws {
+        var legacy = day(0)
+        legacy.oxygenCandidateRecipe = nil
+        var restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(legacy))
+        XCTAssertNil(restored.oxygenCandidateRecipe)
+        for _ in 0..<2 {
+            restored.removeStaleOxygenCandidate()
+            let oxygen = HealthMonitor.make(days: [restored], session: session, calendar: calendar)[.oxygen]
+            XCTAssertNil(restored.oxygenCandidatePct)
+            XCTAssertNil(oxygen.nightlyOxygenCandidate)
+            XCTAssertNil(oxygen.value)
+        }
     }
 
     func testSavedOxygenCandidateRoundTripsWithoutBecomingMeasuredValue() throws {

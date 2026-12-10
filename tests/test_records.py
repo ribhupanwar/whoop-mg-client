@@ -594,13 +594,15 @@ class TestV20(unittest.TestCase):
         struct.pack_into("<BBHBHBIh", buf, start, 3, 2, 200, 4, 0, 3, 32, -800)
         struct.pack_into("<3i", buf, start + 21, -524288, 524287, 524288)
         struct.pack_into("<3i", buf, start + 221, 7, 7, 7)
-        buf[start + 421] = 0xA5
+        buf[start - 1] = 0xA5
+        buf[2127] = 0x5A
 
         record = decode_v20(bytes(buf))
         self.assertEqual(record.sample_rate_hz, 25)
         self.assertEqual(record.blocks[0].detector_a.samples, ())
         block = record.blocks[4]
-        self.assertEqual((block.source_a, block.drive_a, block.reserved), (2, 200, 0xA5))
+        self.assertEqual((block.source_a, block.drive_a, block.flags), (2, 200, 0xA5))
+        self.assertEqual(record.padding, 0x5A)
         self.assertEqual((block.detector_a.selector, block.detector_a.range, block.detector_a.offset),
                          (3, 32, -800))
         self.assertEqual(block.detector_a.samples, (-524288, 524287, None))
@@ -609,6 +611,36 @@ class TestV20(unittest.TestCase):
         self.assertTrue(block.detector_b.is_flatline)
         buf[start] = 51
         self.assertIsNone(decode_v20(bytes(buf)))
+
+    def test_v20_leading_flags_metadata_and_all_waveform_offsets(self):
+        buf = bytearray(V20_INNER_LEN)
+        buf[:2] = b"\x2f\x14"
+        buf[13:17] = bytes((4, 7, 25, 0))
+        buf[2127] = 0xE9
+        for index in range(5):
+            start = 17 + index * 422
+            buf[start] = 0xA0 + index
+            struct.pack_into("<BBHBH", buf, start + 1, 50, 1,
+                             0 if index == 3 else 100, 2, 0)
+            buf[start + 8] = 3
+            buf[start + 15] = 4
+            struct.pack_into("<50i", buf, start + 22, *range(1000 * (index + 1), 1000 * (index + 1) + 50))
+            struct.pack_into("<50i", buf, start + 222, *range(2000 * (index + 1), 2000 * (index + 1) + 50))
+        record = decode_v20(bytes(buf))
+        self.assertIsNotNone(record)
+        self.assertEqual((record.afe_peripheral, record.collection_configuration, record.padding), (4, 7, 0xE9))
+        self.assertEqual(record.raw_body, bytes(buf[13:]))
+        self.assertEqual(record.sample_rate_hz, 25)
+        for index, block in enumerate(record.blocks):
+            self.assertEqual(block.flags, 0xA0 + index)
+            self.assertEqual((block.detector_a.selector, block.detector_b.selector), (3, 4))
+            self.assertEqual(block.detector_a.samples, tuple(range(1000 * (index + 1), 1000 * (index + 1) + 50)))
+            self.assertEqual(block.detector_b.samples, tuple(range(2000 * (index + 1), 2000 * (index + 1) + 50)))
+            self.assertEqual(block.is_dark_block, index == 3)
+        quality = V20DrainQuality()
+        quality.record(record)
+        self.assertEqual(quality.dark_active_blocks, 1)
+        self.assertEqual(quality.invalid_samples, 0)
 
     def test_decode_v20_rejection(self):
         buf = bytearray(V20_INNER_LEN)
@@ -635,7 +667,8 @@ class TestV20(unittest.TestCase):
         struct.pack_into("<BBHBHBIh", buf, start, 3, 2, 200, 4, 0, 3, 32, -800)
         struct.pack_into("<3i", buf, start + 21, -524288, 524287, 524288)
         struct.pack_into("<3i", buf, start + 221, 7, 7, 7)
-        buf[start + 421] = 0xA5
+        buf[start - 1] = 0xA5
+        buf[2127] = 0x5A
 
         record = decode_v20(bytes(buf))
         self.assertIsNotNone(record)

@@ -42,14 +42,30 @@ final class DailyIPAUpgradeLifecycleRegressionTests: XCTestCase {
         let analysis = SleepReport.analyze(
             samples: [], session: night, needHours: 8, nights: [], sleepBaseline: nil)
         let current = stamp(revision: "build-42")
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: night)
+        let canonicalDay = DayMetrics(
+            dateKey: JournalStore.dayKey(
+                for: Date(timeIntervalSince1970: Double(night.endUnix - 1)),
+                calendar: calendar),
+            state: "sleep", restingHR: 54, lnRMSSD: 4, hrvWindowSeconds: 300,
+            sleepHours: night.asleepHours ?? 8, sleepStartUnix: night.startUnix,
+            sleepEndUnix: night.endUnix - 1, strain: nil, steps: nil,
+            sleepDurationReliable: night.isComplete)
+
+        // A missing canonical wake-day row must not settle, even on the same build.
+        XCTAssertEqual(SleepUpgradeReconciliation.evaluateLaunch(
+            previousStamp: current, currentStamp: current, savedSummary: summary,
+            savedDays: [], savedSleepAnalysis: analysis,
+            savedEstimatedPerformance: analysis?.performancePct),
+            .reconcileNeeded(reason: "mismatched_saved_sleep_day"))
 
         var decision = SleepUpgradeReconciliation.evaluateLaunch(
             previousStamp: current, currentStamp: current, savedSummary: summary,
-            savedDays: [], savedSleepAnalysis: analysis, savedEstimatedPerformance: analysis?.performancePct)
+            savedDays: [canonicalDay], savedSleepAnalysis: analysis, savedEstimatedPerformance: analysis?.performancePct)
         for _ in 1...3 {
             let repeated = SleepUpgradeReconciliation.evaluateLaunch(
                 previousStamp: current, currentStamp: current, savedSummary: summary,
-                savedDays: [], savedSleepAnalysis: analysis, savedEstimatedPerformance: analysis?.performancePct)
+                savedDays: [canonicalDay], savedSleepAnalysis: analysis, savedEstimatedPerformance: analysis?.performancePct)
             XCTAssertEqual(repeated, decision)
             decision = repeated
         }
