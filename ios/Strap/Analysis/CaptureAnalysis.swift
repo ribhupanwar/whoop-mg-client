@@ -625,19 +625,23 @@ enum DailyAnalysis {
         }
         // Protect full-day Strain and HR zones against rolling 72h window edge tails
         // (e.g. a 50-minute bedtime tail must never overwrite a 16-hour day's strain to 0.0).
-        let prevDaytimeSpan: Int? = {
-            guard let s = previous.zoneCoverageStartUnix, let e = previous.zoneCoverageEndUnix, e > s else { return nil }
-            return e - s
-        }()
-        let freshDaytimeSpan: Int? = {
-            guard let s = fresh.zoneCoverageStartUnix, let e = fresh.zoneCoverageEndUnix, e > s else { return nil }
-            return e - s
-        }()
         let freshPreservesDaytimeCoverage: Bool = {
-            if replacesSleep { return true }
-            guard let prevSpan = prevDaytimeSpan else { return true }
-            guard let freshSpan = freshDaytimeSpan else { return false }
-            return Double(freshSpan) >= Double(prevSpan) * 0.80
+            guard let previousStart = previous.zoneCoverageStartUnix,
+                  let previousEnd = previous.zoneCoverageEndUnix, previousEnd > previousStart else {
+                return true // legacy row has no known coverage interval
+            }
+            guard let freshStart = fresh.zoneCoverageStartUnix,
+                  let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart,
+                  freshStart <= previousStart, freshEnd >= previousEnd else { return false }
+            // The same endpoints are not proof that intervening samples survived.
+            if let old = previous.zoneSeconds {
+                guard let new = fresh.zoneSeconds,
+                      old.allSatisfy({ $0 >= 0 }), new.allSatisfy({ $0 >= 0 }) else { return false }
+                let oldSeconds = old.reduce(0.0) { $0 + Double($1) }
+                let newSeconds = new.reduce(0.0) { $0 + Double($1) }
+                guard newSeconds >= oldSeconds else { return false }
+            }
+            return true
         }()
         let validFreshStrain = fresh.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
         let mergedStrain = (freshPreservesDaytimeCoverage ? validFreshStrain : nil) ?? previous.strain ?? validFreshStrain

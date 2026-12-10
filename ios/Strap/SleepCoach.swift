@@ -191,6 +191,43 @@ enum SleepCoach {
         return sleepNeed(baseNeedHours: baseNeedHours, debtHours: adjustedDebt, dayStrain: priorDayStrain)
     }
 
+    /// One target for canonical and bounded End Sleep paths. Daily sleepHours
+    /// already includes complete naps. A represented day cannot get another
+    /// nap credit; only complete, nonoverlapping, otherwise unrepresented naps can.
+    static func scoredNightNeed(baseNeedHours: Double, days: [DayMetrics],
+                                sessions: [SleepSession], imported: [String: WhoopImportedDay],
+                                corrections: [String: [Int]], session: SleepSession,
+                                calendar: Calendar = .current) -> SleepNeedBreakdown {
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let wakeCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let priorDay = wakeCalendar.date(byAdding: .day, value: -1,
+            to: wakeCalendar.startOfDay(for: wake)) ?? wake
+        let priorKey = JournalStore.dayKey(for: priorDay, calendar: wakeCalendar)
+        let recorded = recordedNights(days: days, sessions: sessions, imported: imported,
+            baselineHours: baseNeedHours, corrections: corrections, calendar: wakeCalendar)
+        let strain = days.first { $0.dateKey == priorKey }?.strain
+        var credited: [Range<Int>] = []
+        var napHours = 0.0
+        if !recorded.contains(where: { $0.dateKey == priorKey }) {
+            let candidates = sessions.filter {
+                $0.classification == .nap && $0.endUnix <= session.startUnix &&
+                $0.endUnix > $0.startUnix &&
+                JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)),
+                                    calendar: wakeCalendar) == priorKey
+            }.sorted { ($0.asleepHours ?? 0) > ($1.asleepHours ?? 0) }
+            for nap in candidates {
+                guard let hours = nap.asleepHours, hours.isFinite, hours > 0 else { continue }
+                let bounds = nap.startUnix..<nap.endUnix
+                guard !credited.contains(where: { $0.overlaps(bounds) }) else { continue }
+                credited.append(bounds)
+                napHours += hours
+            }
+        }
+        return scoredNightNeed(baseNeedHours: baseNeedHours, priorNights: recorded,
+            wakeDate: wake, priorDayStrain: strain, priorDayNapHours: napHours,
+            calendar: wakeCalendar)
+    }
+
     static func recommendation(
         baseNeedHours: Double,
         intent: SleepIntent,

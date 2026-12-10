@@ -102,7 +102,7 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
 
     // MARK: - Phase 4: Sleep Staging V4 Promotion & Conservation
 
-    func testSleepStagerProductionV4PreservesV1DefaultAndDurationConservation() {
+    func testSleepStagerV4CandidatesPreserveCanonicalV1AndDurationConservation() {
         let start = 1_796_000_000
         var samples: [V18Sample] = []
         for s in 0..<(3 * 3600) {
@@ -124,15 +124,19 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         let v1Defaults = SleepStager.stage(samples: samples, period: period, decisionSink: nil, v2: SleepStager.V2Options())
         XCTAssertEqual(v1, v1Defaults, "Default V2Options must remain bit-for-bit identical to V1")
 
-        let v4 = SleepStager.stage(samples: samples, period: period, decisionSink: nil, v2: .productionV4)
+        let v4 = SleepStager.stage(samples: samples, period: period, decisionSink: nil, v2: .candidateV4)
         XCTAssertNil(v4.reason)
         XCTAssertEqual(v4.deepMinutes + v4.lightMinutes + v4.remMinutes + v4.wakeMinutes, 180.0, accuracy: 1e-6)
 
         let session = SleepSession.make(samples: samples, period: period)
         XCTAssertEqual(session.version, SleepSession.algorithmVersion)
-        XCTAssertEqual(session.staging, v4)
+        XCTAssertEqual(session.staging, v1, "Unqualified V4 must not replace canonical staging")
+        let qualityGated = SleepStager.stage(samples: samples, period: period,
+            decisionSink: nil, v2: .candidateV4QualityGated)
+        XCTAssertTrue(SleepStagerReplay.conservationHolds(qualityGated, period: period))
+        XCTAssertTrue(SleepStagerReplay.standardVariants.contains { $0.name == "candidate_v4_quality_gated" })
 
-        var bad = SleepStager.V2Options.productionV4
+        var bad = SleepStager.V2Options.candidateV4
         bad.autonomicRatioWeight = .nan
         XCTAssertEqual(bad.sanitized().autonomicRatioWeight, 0.0)
         bad.autonomicRatioWeight = -5.0
@@ -180,6 +184,38 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertEqual(withStrainAndNap.appliedDebtHours, 1.5, accuracy: 1e-9, "3.0h raw debt minus 1.5h nap = 1.5h")
         XCTAssertEqual(withStrainAndNap.additionalHours, 0.75, accuracy: 1e-9, "21.0 strain adds 0.75h restorative need")
         XCTAssertEqual(withStrainAndNap.totalHours, 10.25, accuracy: 1e-9)
+    }
+
+    func testSharedSleepTargetDoesNotCreditRecordedNapTwice() {
+        let wake = utc.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 7))!
+        let end = Int(wake.timeIntervalSince1970)
+        let start = end - 7 * 3600
+        let period = SleepPeriod(startUnix: start, endUnix: end - 1, quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let session = SleepSession.make(samples: [], period: period, timezoneIdentifier: "UTC")
+        let priorDay = end - 86_400
+        let napStart = priorDay + 5 * 3600
+        let napEnd = napStart + 90 * 60
+        let nap = SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: napStart,
+            startUnix: napStart, endUnix: napEnd,
+            staging: SleepStaging(segments: [SleepStageSegment(startUnix: napStart, endUnix: napEnd, stage: .light)],
+                deepMinutes: 0, lightMinutes: 90, remMinutes: 0, wakeMinutes: 0, epochs: 180,
+                hrCoverage: 1, reason: nil),
+            heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: napEnd,
+            bandSleepConfirmed: true, timezoneIdentifier: "UTC")
+        XCTAssertEqual(nap.classification, .nap)
+        XCTAssertEqual(nap.asleepHours, 1.5)
+        let days = (0..<3).map { i in
+            let e = priorDay - i * 86_400
+            return DayMetrics(dateKey: JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(e)), calendar: utc),
+                state: "sleep", restingHR: 60, lnRMSSD: 4, hrvWindowSeconds: 300,
+                sleepHours: 7, sleepStartUnix: e - 7 * 3600, sleepEndUnix: e - 1,
+                strain: i == 0 ? 21 : nil, steps: nil, sleepDurationReliable: true)
+        }
+        let target = SleepCoach.scoredNightNeed(baseNeedHours: 8, days: days, sessions: [session, nap],
+            imported: [:], corrections: [:], session: session, calendar: utc)
+        XCTAssertEqual(target.appliedDebtHours, 2.0)
+        XCTAssertEqual(target.additionalHours, 0.75)
+        XCTAssertEqual(target.totalHours, 10.75)
     }
 
     // MARK: - Phase 6: Recovery Outlier-Resistant Baseline
@@ -250,9 +286,23 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertEqual(merged.zoneSeconds, [1800, 900, 300, 0, 0])
         XCTAssertEqual(merged.zoneCoverageStartUnix, fullDay.zoneCoverageStartUnix)
 
-        // Conversely, a full-day recomputation CAN replace an overestimated strain.
-        var fullRecompute = fullDay
-        fullRecompute.strain = 11.4
+        let sleepReplacement = DailyAnalysis.mergeDay(previous: fullDay, fresh: bedtimeTail, replacesSleep: true)
+        XCTAssertEqual(sleepReplacement.strain, 13.0)
+        XCTAssertEqual(sleepReplacement.zoneSeconds, fullDay.zoneSeconds)
+
+        // A full-day recomputation CAN replace an overestimated strain.
+        let fullRecompute = DayMetrics(dateKey: fullDay.dateKey, state: fullDay.state,
+            restingHR: fullDay.restingHR, lnRMSSD: fullDay.lnRMSSD,
+            hrvWindowSeconds: fullDay.hrvWindowSeconds, sleepHours: fullDay.sleepHours,
+            sleepStartUnix: fullDay.sleepStartUnix, sleepEndUnix: fullDay.sleepEndUnix,
+            strain: 11.4, steps: fullDay.steps, sleepDurationReliable: fullDay.sleepDurationReliable,
+            zoneSeconds: fullDay.zoneSeconds, zoneCoverageStartUnix: fullDay.zoneCoverageStartUnix,
+            zoneCoverageEndUnix: fullDay.zoneCoverageEndUnix)
+        var gapped = fullRecompute
+        gapped.zoneSeconds = [0, 0, 0, 0, 0]
+        let sparseReplacement = DailyAnalysis.mergeDay(previous: fullDay, fresh: gapped, replacesSleep: true)
+        XCTAssertEqual(sparseReplacement.strain, fullDay.strain)
+        XCTAssertEqual(sparseReplacement.zoneSeconds, fullDay.zoneSeconds)
         let replaced = DailyAnalysis.mergeDay(previous: fullDay, fresh: fullRecompute, replacesSleep: false)
         XCTAssertEqual(replaced.strain, 11.4)
     }
@@ -382,6 +432,9 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
             fullHistory.filter { $0.unix >= startU && $0.unix <= endU }
         }
         XCTAssertNotNil(ref)
+        let leaking = StressEngineV3.Reference(hr: Array(repeating: 70, count: 18),
+            lnRMSSD: Array(repeating: 4, count: 18), days: 3, endUnix: now - 60)
+        XCTAssertFalse(StressEngineV3.isValidCachedReference(leaking, nowUnix: now))
         let unlocked = StressEngineV3.build(
             samples: recentOnly, sleep: [], workouts: [],
             nowUnix: now, calendar: utc, cachedReference: ref

@@ -2392,26 +2392,10 @@ final class BandLink: NSObject, ObservableObject {
             let sleepBaseline = DailyAnalysis.baseline(
                 from: Array(allDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays))
             )
-            let recordedNights = SleepCoach.recordedNights(days: allDays, sessions: scoredSessions,
-                imported: importedNights, baselineHours: needSnapshot, corrections: corrections, calendar: calendar)
             func target(for session: SleepSession) -> SleepNeedBreakdown {
-                let wakeDate = Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1))
-                let wakeCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
-                let priorDayDate = wakeCalendar.date(byAdding: .day, value: -1, to: wakeCalendar.startOfDay(for: wakeDate)) ?? wakeDate
-                let priorKey = JournalStore.dayKey(for: priorDayDate, calendar: wakeCalendar)
-                let priorStrain = allDays.first(where: { $0.dateKey == priorKey })?.strain
-                let priorNaps = scoredSessions
-                    .filter { $0.classification == .nap && $0.endUnix <= session.startUnix }
-                    .filter {
-                        JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval($0.endUnix - 1)), calendar: wakeCalendar) == priorKey
-                    }
-                    .compactMap(\.asleepHours)
-                    .reduce(0.0, +)
-                return SleepCoach.scoredNightNeed(
-                    baseNeedHours: needSnapshot, priorNights: recordedNights,
-                    wakeDate: wakeDate, priorDayStrain: priorStrain,
-                    priorDayNapHours: priorNaps, calendar: wakeCalendar
-                )
+                SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: allDays,
+                    sessions: scoredSessions, imported: importedNights, corrections: corrections,
+                    session: session, calendar: calendar)
             }
             let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
                 let need = target(for: session)
@@ -3333,14 +3317,14 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 let nights = Array(combinedDays.suffix(14)).compactMap(\.night)
                 let baseline = DailyAnalysis.baseline(from: Array(combinedDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays)))
-                let recorded = SleepCoach.recordedNights(days: combinedDays, sessions: eligible,
-                    imported: imported, baselineHours: needSnapshot, corrections: corrections, calendar: wakeCal)
-                let need = SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, priorNights: recorded,
-                    wakeDate: Date(timeIntervalSince1970: Double(session.endUnix - 1)), calendar: wakeCal)
+                let need = SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: combinedDays,
+                    sessions: eligible, imported: imported, corrections: corrections,
+                    session: session, calendar: wakeCal)
                 // Bounded scoring is transient until canonical history merges.
                 // Do not substitute an unrelated night's sleep-stress report.
                 let report = SleepReport.analyze(samples: nightRows, session: session, needHours: need.totalHours,
-                    nights: nights, sleepBaseline: baseline, sleepNeedBreakdown: need, allowNearCompleteEstimate: true)
+                    nights: nights, sleepBaseline: baseline, sleepNeedBreakdown: need,
+                    allowNearCompleteEstimate: true, calendar: wakeCal)
                 // Never feed an estimated near-complete sleep score into
                 // production DayMetrics or Recovery.
                 nightlyDay?.sleepPerformancePct = session.isComplete ? report?.performancePct : nil

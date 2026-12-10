@@ -203,16 +203,26 @@ enum SleepStager {
             return options
         }
 
-        /// Independently validated V4 production profile (zero-shot validated on
+        /// V4 shadow profile (reported Python reference benchmark on
         /// 8,223 clinical DOD-H PSG epochs: kappa 0.159->0.231, Macro F1 0.352->0.410,
         /// REM F1 0.297->0.407, Deep F1 0.455->0.491; and 20 real WHOOP 5.0 MG nights:
         /// Deep 18.6%->23.9%, REM 13.4%->23.4%, Light 68.0%->52.8%, Wake F1 0.50->0.54).
-        static var productionV4: V2Options {
+        static var candidateV4: V2Options {
             var options = V2Options()
             options.missingFlatnessNeutral = true
             options.midrankFlatnessRank = true
             options.autonomicRatioWeight = 0.45
             options.quietWakeCorroboratedV4 = true
+            return options
+        }
+
+        /// Additional V4 candidate for native replay. Use the same scoring model
+        /// but refuse autonomic evidence from low-coverage or motion-corrupted RR.
+        static var candidateV4QualityGated: V2Options {
+            var options = candidateV4
+            options.strictRRContinuity = true
+            options.minNNCoverage = 0.5
+            options.rmssdRequiresQuiescence = true
             return options
         }
 
@@ -256,7 +266,8 @@ enum SleepStager {
                 }),
                 ("candidate_v2", candidate),
                 ("candidate_v3", candidateV3),
-                ("production_v4", productionV4)
+                ("candidate_v4", candidateV4),
+                ("candidate_v4_quality_gated", candidateV4QualityGated)
             ]
         }
     }
@@ -1459,7 +1470,7 @@ enum SleepStager {
     }
 
     private static func qualifiedAutonomicLogRatio(_ epoch: Epoch, _ options: V2Options) -> Double? {
-        guard let rmssd = qualifiedRMSSD(epoch, options), rmssd > 0,
+        guard let rmssd = gatedRMSSD(epoch, options), rmssd > 0,
               let sdnn = epoch.sdnn, sdnn.isFinite, sdnn > 0 else { return nil }
         let ratio = log(sdnn / rmssd)
         return ratio.isFinite ? ratio : nil

@@ -188,8 +188,11 @@ enum StressEngineV3 {
 
     static func isValidCachedReference(_ ref: Reference?, nowUnix: Int) -> Bool {
         guard let ref, ref.days >= 3, ref.hr.count >= 18, ref.lnRMSSD.count >= 18,
-              ref.endUnix <= nowUnix,
-              Double(nowUnix) - Double(ref.endUnix) <= 2 * Double(horizon) else { return false }
+              ref.endUnix > 0,
+              Double(ref.endUnix) <= Double(nowUnix) - Double(horizon) - Double(window),
+              Double(nowUnix) - Double(ref.endUnix) <= 2 * Double(horizon),
+              ref.hr.allSatisfy({ $0.isFinite && $0 > 0 }),
+              ref.lnRMSSD.allSatisfy({ $0.isFinite }) else { return false }
         return true
     }
 
@@ -218,12 +221,12 @@ enum StressEngineV3 {
             samples: ordered, sleep: sleep, workouts: workouts, nowUnix: nowUnix, calendar: calendar
         )
         let resolvedReference: Reference?
-        if let freshReference {
-            resolvedReference = freshReference
-        } else if isValidCachedReference(cachedReference, nowUnix: nowUnix) {
+        if let cachedReference, isValidCachedReference(cachedReference, nowUnix: nowUnix),
+           cachedReference.days > (freshReference?.days ?? 0) {
             resolvedReference = cachedReference
         } else {
-            resolvedReference = nil
+            resolvedReference = freshReference
+                ?? (isValidCachedReference(cachedReference, nowUnix: nowUnix) ? cachedReference : nil)
         }
         guard let reference = resolvedReference else {
             return Report(model: version, reference: nil, points: [],
