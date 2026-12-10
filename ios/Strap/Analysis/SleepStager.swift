@@ -1787,7 +1787,10 @@ enum SleepStager {
 
             // Compute posture/orientation delta from epoch median V21 gravity-Z if present.
             let midUnix = q.startUnix..<q.endUnixExclusive
-            let zValues = midUnix.compactMap { provider.imuByUnix[$0]?.meanGravityZG }
+            let zValues = midUnix.compactMap { unix -> Double? in
+                guard let row = provider.imuByUnix[unix], !row.hasConflictingFrames else { return nil }
+                return row.meanGravityZG
+            }
             let meanZ = zValues.isEmpty ? nil : Stats.mean(zValues)
             let tiltDelta: Double? = {
                 guard let meanZ else { return nil }

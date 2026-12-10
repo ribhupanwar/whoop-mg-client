@@ -61,6 +61,7 @@ final class HistoryDatabase {
                         PRIMARY KEY(source, revision, packet_type, epoch, subsec, sequence, conflicting_payload)
                     ) WITHOUT ROWID
                     """)
+                try execute("CREATE INDEX IF NOT EXISTS revision_conflict_epoch ON revision_evidence_conflict(source, revision, epoch)")
                 // Persistent capture corpus inventory, verified source attribution, and atomic byte-offset checkpoints.
                 try execute("""
                     CREATE TABLE IF NOT EXISTS capture_inventory (
@@ -1019,11 +1020,18 @@ final class HistoryDatabase {
         guard sqlite3_bind_text(lookup, 1, source, -1, transient) == SQLITE_OK,
               sqlite3_bind_int64(lookup, 2, Int64(summary.unix)) == SQLITE_OK else { throw failure() }
         var toStore = summary
-        if sqlite3_step(lookup) == SQLITE_ROW {
-            if let existing = try? decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: blob(lookup, column: 0)) {
+        let lookupStatus = sqlite3_step(lookup)
+        if lookupStatus == SQLITE_ROW {
+            let data = try blob(lookup, column: 0)
+            if let existing = try? decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: data) {
                 toStore = PhysiologicalFeatureProvider.V21SecondSummary.merge(existing, with: summary)
+                if toStore == existing { return }
+            } else {
+                // A corrupt derived cache must not block retention of new raw evidence.
+                // Preserve an explicitly unqualified replacement until verified replay.
+                toStore.hasConflictingFrames = true
             }
-        }
+        } else if lookupStatus != SQLITE_DONE { throw failure() }
         let encoded = try encoder.encode(toStore)
         let st = try prepare("INSERT OR REPLACE INTO imu_second_summary (source, unix, payload) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(st) }
@@ -1035,81 +1043,111 @@ final class HistoryDatabase {
         guard bindStatus == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
     }
 
-    /// Bounded chronological V21 per-second motion/posture summaries for one concrete device identity
-    /// covering up to the latest `maxAgeSeconds` (default 72h). Lazily backfills from persisted raw
-    /// V21 `revision_evidence` when an existing database upgrades without `imu_second_summary` rows.
+    /// Resume upgrade migration even if new packets already populated part of
+    /// the summary table. Commit a bounded newest-first cursor with its cache.
+    /// Newly arriving and late raw rows continue to be summarized on insertion.
+    private func advanceIMUSummaryBackfill(source: String, cutoff: Int64, latest: Int64) throws {
+        let key = "imu_summary_backfill_v2:" + source
+        let checkpoint = try metadata(key)
+        if checkpoint == "done" { return }
+        let upper = min(checkpoint.flatMap { Int64($0) } ?? latest, latest)
+        guard upper >= cutoff else {
+            try transaction { try setMetadata(key, value: "done") }
+            return
+        }
+        try transaction {
+            let st = try prepare("""
+                WITH selected_seconds AS (
+                    SELECT DISTINCT epoch FROM revision_evidence
+                    WHERE source = ? AND revision = 21 AND epoch BETWEEN ? AND ?
+                    ORDER BY epoch DESC LIMIT 1024
+                )
+                SELECT r.epoch, r.payload FROM selected_seconds s
+                JOIN revision_evidence r ON r.source = ? AND r.revision = 21 AND r.epoch = s.epoch
+                ORDER BY r.epoch DESC, r.subsec DESC, r.sequence DESC, r.payload
+                """)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, upper) == SQLITE_OK,
+                  sqlite3_bind_text(st, 4, source, -1, transient) == SQLITE_OK else { throw failure() }
+            var summaries: [Int: PhysiologicalFeatureProvider.V21SecondSummary] = [:]
+            var earliest: Int64?
+            var distinctSeconds = 0
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                if earliest != epoch { distinctSeconds += 1; earliest = epoch }
+                let bytes = [UInt8](try blob(st, column: 1))
+                if let summary = PhysiologicalFeatureProvider.V21SecondSummary.from(frame: bytes) {
+                    if let existing = summaries[summary.unix] {
+                        summaries[summary.unix] = PhysiologicalFeatureProvider.V21SecondSummary.merge(existing, with: summary)
+                    } else {
+                        summaries[summary.unix] = summary
+                    }
+                }
+            }
+            for item in summaries.values { try upsertIMUSecondSummary(source: source, summary: item) }
+            let next: String
+            if distinctSeconds == 1024, let earliest, earliest > cutoff {
+                next = String(earliest - 1)
+            } else {
+                next = "done"
+            }
+            try setMetadata(key, value: next)
+        }
+    }
+
+    func imuSummaryBackfillPending(source: String) throws -> Bool {
+        guard try revisionEvidenceLatest(source: source, revision: 21) != nil else { return false }
+        return try metadata("imu_summary_backfill_v2:" + source) != "done"
+    }
+
+    /// Bounded chronological source-scoped summaries. The migration always
+    /// covers the complete retained 72h window, independent of a caller's
+    /// narrower query. Quarantined seconds remain visible to diagnostics but
+    /// are not eligible for physiological consumers.
     func imuSecondSummaries(
         source: String,
         maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
         limit: Int = 259_200
     ) throws -> [PhysiologicalFeatureProvider.V21SecondSummary] {
-        guard !source.isEmpty else { return [] }
+        guard !source.isEmpty,
+              let latestRaw = try revisionEvidenceLatest(source: source, revision: 21),
+              latestRaw.isFinite, latestRaw >= 0, latestRaw < Double(UInt32.max) + 1 else { return [] }
+        let latest = Int64(latestRaw)
+        let retainedAge = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
+        let age = Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds)))
+        let cutoff = max(0, latest - age)
         let cappedLimit = max(1, min(limit, 259_200))
-        var maxUnix: Int64?
-        do {
-            let maxSt = try prepare("SELECT MAX(unix) FROM imu_second_summary WHERE source = ?")
-            defer { sqlite3_finalize(maxSt) }
-            guard sqlite3_bind_text(maxSt, 1, source, -1, transient) == SQLITE_OK else { throw failure() }
-            if sqlite3_step(maxSt) == SQLITE_ROW, sqlite3_column_type(maxSt, 0) != SQLITE_NULL {
-                maxUnix = sqlite3_column_int64(maxSt, 0)
-            }
+        if sqlite3_db_readonly(db, "main") == 0 {
+            try advanceIMUSummaryBackfill(source: source, cutoff: max(0, latest - retainedAge), latest: latest)
         }
-        if maxUnix == nil {
-            // One-time upgrade backfill for the latest bounded window of raw V21 frames.
-            if let latestRaw = try revisionEvidenceLatest(source: source, revision: 21) {
-                let latestSec = Int64(latestRaw)
-                let minSec = max(0, latestSec - Int64(max(1, maxAgeSeconds)))
-                let rawSt = try prepare(
-                    "SELECT payload FROM revision_evidence WHERE source = ? AND revision = 21 AND epoch >= ? ORDER BY epoch ASC, subsec ASC, sequence ASC LIMIT ?"
-                )
-                defer { sqlite3_finalize(rawSt) }
-                guard sqlite3_bind_text(rawSt, 1, source, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_int64(rawSt, 2, minSec) == SQLITE_OK,
-                      sqlite3_bind_int(rawSt, 3, Int32(min(cappedLimit, 65_536))) == SQLITE_OK else { throw failure() }
-                var backfilled: [Int: PhysiologicalFeatureProvider.V21SecondSummary] = [:]
-                while true {
-                    let status = sqlite3_step(rawSt)
-                    if status == SQLITE_DONE { break }
-                    guard status == SQLITE_ROW else { throw failure() }
-                    let bytes = [UInt8](try blob(rawSt, column: 0))
-                    if let summary = PhysiologicalFeatureProvider.V21SecondSummary.from(frame: bytes) {
-                        if let existing = backfilled[summary.unix] {
-                            backfilled[summary.unix] = PhysiologicalFeatureProvider.V21SecondSummary.merge(existing, with: summary)
-                        } else {
-                            backfilled[summary.unix] = summary
-                        }
-                    }
-                }
-                if !backfilled.isEmpty {
-                    let sortedSummaries = backfilled.values.sorted { $0.unix < $1.unix }
-                    // Best-effort cache write; read-only connections still return decoded summaries.
-                    try? transaction {
-                        for item in sortedSummaries {
-                            try upsertIMUSecondSummary(source: source, summary: item)
-                        }
-                    }
-                    return sortedSummaries
-                }
-            }
-            return []
-        }
-        guard let latest = maxUnix else { return [] }
-        let cutoff = max(0, latest - Int64(max(1, maxAgeSeconds)))
-        let st = try prepare(
-            "SELECT payload FROM imu_second_summary WHERE source = ? AND unix >= ? ORDER BY unix DESC LIMIT ?"
-        )
+        let st = try prepare("""
+            SELECT s.payload, EXISTS(
+                SELECT 1 FROM revision_evidence_conflict c
+                WHERE c.source = s.source AND c.revision = 21 AND c.epoch = s.unix
+            )
+            FROM imu_second_summary s
+            WHERE s.source = ? AND s.unix BETWEEN ? AND ?
+            ORDER BY s.unix DESC LIMIT ?
+            """)
         defer { sqlite3_finalize(st) }
         guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
               sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
-              sqlite3_bind_int(st, 3, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
+              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
         var rows: [PhysiologicalFeatureProvider.V21SecondSummary] = []
         while true {
             let status = sqlite3_step(st)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
-            if let decoded = try? decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: blob(st, column: 0)) {
-                rows.append(decoded)
-            }
+            var decoded = try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+                from: blob(st, column: 0))
+            decoded.hasConflictingFrames = decoded.hasConflictingFrames || sqlite3_column_int(st, 1) != 0
+            rows.append(decoded)
         }
         rows.reverse()
         return rows

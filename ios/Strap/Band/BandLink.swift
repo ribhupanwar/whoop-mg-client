@@ -7044,7 +7044,7 @@ final class BandLink: NSObject, ObservableObject {
             switch result {
             case .success(let snapshot):
                 let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
-                self.revisionHydratedDeviceID = capturedDeviceID
+                self.revisionHydratedDeviceID = snapshot.imuBackfillPending ? nil : capturedDeviceID
                 let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
                 if self.durableRevisionFrameCounts != mappedCounts {
                     self.durableRevisionFrameCounts = mappedCounts
@@ -7054,12 +7054,20 @@ final class BandLink: NSObject, ObservableObject {
                     authoritativeV20: snapshot.opticalV20Bursts,
                     minLiveEpochExclusive: capturedBurstEpoch
                 )
-                if !snapshot.imuSecondSummaries.isEmpty {
-                    self.retainedIMUSummaries = snapshot.imuSecondSummaries
-                    self.retainedIMUSummariesDeviceID = capturedDeviceID
-                } else if self.retainedIMUSummariesDeviceID != capturedDeviceID {
-                    self.retainedIMUSummaries = []
-                    self.retainedIMUSummariesDeviceID = capturedDeviceID
+                let hadIMUSummaries = !self.retainedIMUSummaries.isEmpty
+                self.retainedIMUSummaries = snapshot.imuSecondSummaries
+                self.retainedIMUSummariesDeviceID = capturedDeviceID
+                if snapshot.imuBackfillPending && self.historyForegroundActive {
+                    // Yield between bounded migration slices. Never compete with
+                    // morning analysis or a recovery pass, and discard stale device work.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.liveRevisionHydrationMinInterval) { [weak self] in
+                        guard let self, self.historyForegroundActive,
+                              self.activeRevisionDeviceID == capturedDeviceID,
+                              self.revisionHydrationGeneration == capturedGeneration,
+                              !self.revisionHydrationInFlight,
+                              !self.historyRecoveryRunning, !self.isAnalyzingHistory else { return }
+                        self.hydrateRevisionEvidenceIfNeeded()
+                    }
                 }
                 if !snapshot.recentFrames.isEmpty {
                     self.retainedDeepFrames = snapshot.recentFrames
@@ -7087,7 +7095,7 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
                 self.syncRecoveryAuditState()
-                if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || !snapshot.imuSecondSummaries.isEmpty || hadPublishedBursts {
+                if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || !snapshot.imuSecondSummaries.isEmpty || hadIMUSummaries || hadPublishedBursts {
                     self.refreshRetainedDeepEvidenceReports(
                         expectedDeviceID: capturedDeviceID,
                         expectedGeneration: capturedGeneration,
@@ -7101,6 +7109,9 @@ final class BandLink: NSObject, ObservableObject {
                 }
             case .failure(let error):
                 self.revisionHydratedDeviceID = nil
+                self.retainedIMUSummaries = []
+                self.retainedIMUSummariesDeviceID = nil
+                self.multimodalSleepReport = nil
                 self.reconcilePublishedOpticalBursts(
                     authoritativeV26: [],
                     authoritativeV20: [],

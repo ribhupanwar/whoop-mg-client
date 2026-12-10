@@ -141,10 +141,12 @@ enum PhysiologicalFeatureProvider {
         }
 
         static func merge(_ existing: V21SecondSummary, with candidate: V21SecondSummary) -> V21SecondSummary {
-            let same = (existing.accelSampleCount == candidate.accelSampleCount
-                && existing.gyroSampleCount == candidate.gyroSampleCount
-                && abs(existing.centeredAccelerationRMSG - candidate.centeredAccelerationRMSG) <= 1e-6
-                && abs(existing.angularVelocityRMSDPS - candidate.angularVelocityRMSDPS) <= 1e-6)
+            var left = existing
+            var right = candidate
+            left.hasConflictingFrames = false
+            right.hasConflictingFrames = false
+            // Do not ignore changed posture merely because centered RMS is identical.
+            let same = left == right
             let conflicted = existing.hasConflictingFrames || candidate.hasConflictingFrames || !same
             let candidateScore = candidate.accelSampleCount + candidate.gyroSampleCount
             let existingScore = existing.accelSampleCount + existing.gyroSampleCount
@@ -407,7 +409,7 @@ enum PhysiologicalFeatureProvider {
                 confidence: rrValues.count >= 12 ? .high : (rrValues.isEmpty ? .unavailable : .low)
             )
 
-            let imuRows = range.compactMap { imuByUnix[$0] }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let imuCov = Double(imuRows.count) / Double(width)
             let imuIntensity = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.centeredAccelerationRMSG))
             let imuGyro = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.angularVelocityRMSDPS))
@@ -534,7 +536,7 @@ enum PhysiologicalFeatureProvider {
             }()
             let respCoverage = Double(overlapSeconds.count) / Double(width)
             let motionMeasuredInEpoch = range.contains { unix in
-                imuByUnix[unix] != nil || v22ByUnix[unix]?.accelCenteredRMSG != nil || v18ByUnix[unix]?.dynamicAccelG != nil
+                imuByUnix[unix].map { !$0.hasConflictingFrames } == true || v22ByUnix[unix]?.accelCenteredRMSG != nil || v18ByUnix[unix]?.dynamicAccelG != nil
             }
             let highMotionInEpoch = (imuIntensity ?? 0) > 0.08
                 || (v22AccelValues.isEmpty ? false : Stats.mean(v22AccelValues) > 0.08)
@@ -637,7 +639,7 @@ enum PhysiologicalFeatureProvider {
             let total = Double(end - start)
             let range = start..<end
             let v18Count = range.filter { v18ByUnix[$0] != nil }.count
-            let imuRows = range.compactMap { imuByUnix[$0] }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v22Count = range.filter { v22ByUnix[$0] != nil }.count
             let v26ValidCount = range.filter { v26ByUnix[$0]?.isClean25Hz == true }.count
@@ -731,7 +733,7 @@ enum PhysiologicalFeatureProvider {
             let range = session.startUnix...session.endUnix
             let width = Double(max(1, session.endUnix - session.startUnix + 1))
             let v18Rows = range.compactMap { v18ByUnix[$0] }.filter { $0.wearing && (35...220).contains($0.heartRate) }
-            let imuRows = range.compactMap { imuByUnix[$0] }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let v22Accel = range.compactMap { v22ByUnix[$0]?.accelCenteredRMSG }
 
             let hrCov = Double(v18Rows.count) / width
@@ -742,7 +744,7 @@ enum PhysiologicalFeatureProvider {
             let v22Cov = Double(v22Accel.count) / width
             let meanV22 = v22Accel.isEmpty ? nil : Stats.mean(v22Accel)
 
-            let paired = range.filter { v18ByUnix[$0] != nil && imuByUnix[$0] != nil }.count
+            let paired = range.filter { v18ByUnix[$0] != nil && imuByUnix[$0].map { !$0.hasConflictingFrames } == true }.count
             let highMotionCount = imuRows.filter { $0.centeredAccelerationRMSG >= 0.08 }.count
             let artifactFrac = imuRows.isEmpty ? nil : Double(highMotionCount) / Double(imuRows.count)
 
@@ -926,7 +928,7 @@ enum PhysiologicalFeatureProvider {
                 .compactMap(\.spo2CandidatePct).map(Double.init)
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v20Qual = v20Rows.compactMap(\.validFraction)
-            let imuRows = range.compactMap { imuByUnix[$0] }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let ecgCount = range.filter { ecgByUnix[$0] != nil }.count
 
             return DailyWindowFeatureQuery(

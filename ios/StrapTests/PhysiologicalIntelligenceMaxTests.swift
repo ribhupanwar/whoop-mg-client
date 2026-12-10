@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import Strap
 
@@ -100,7 +101,49 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNotNil(provider.imuByUnix[Int(baseUnix) + 359])
     }
 
-    // MARK: - Phase 4: Sleep Staging V4 Promotion & Conservation
+    func testV21PartialUpgradeBackfillAndConflictingPostureAreNotCleanEvidence() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhysMax-V21-Partial-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let source = "band-partial"
+        let base: UInt32 = 1_796_000_000
+        let frames = (0..<1100).map { makeV21Frame(unix: base + UInt32($0), seq: UInt32($0 + 1)) }
+        _ = try db.commitRevisionEvidenceBatched(source: source, frames: frames)
+
+        // Simulate legacy raw rows plus one summary already populated by new writes.
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(connection, "DELETE FROM imu_second_summary WHERE unix < 1796001099", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+        XCTAssertEqual(try db.imuSecondSummaries(source: source).count, 1024)
+        XCTAssertTrue(try db.imuSummaryBackfillPending(source: source))
+        let reopened = try HistoryDatabase(url: url)
+        let recovered = try reopened.imuSecondSummaries(source: source)
+        XCTAssertEqual(recovered.count, 1100)
+        XCTAssertFalse(try reopened.imuSummaryBackfillPending(source: source))
+        XCTAssertEqual(recovered.first?.unix, Int(base))
+        // Same-identity divergent bytes must poison the derived second even
+        // when the primary count and centered RMS do not change.
+        let conflict = makeV21Frame(unix: base, seq: 1, accelZRaw: 2048)
+        let outcome = try reopened.commitRevisionEvidenceBatchedAudited(source: source, frames: [conflict])
+        XCTAssertEqual(outcome.conflictingPayloads, 1)
+        XCTAssertEqual(try reopened.revisionEvidenceConflictCount(source: source), 1)
+        let rows = try reopened.imuSecondSummaries(source: source)
+        XCTAssertEqual(rows.first?.hasConflictingFrames, true)
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: source, archiveRevision: 1, hydrationGeneration: 1,
+            samples: [], deepFrames: [frames[0]], persistedIMUSummaries: rows,
+            now: Date(timeIntervalSince1970: Double(base) + 1200))
+        XCTAssertEqual(provider.imuByUnix[Int(base)]?.hasConflictingFrames, true)
+        let query = provider.querySleepEpoch(expectedDeviceID: source, sleepSessionID: "conflict",
+            epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 1)
+        XCTAssertNil(query.imuMovementIntensityG.value)
+    }
+
+    // MARK: - Phase 4: Sleep Staging V4 Shadow Qualification & Conservation
 
     func testSleepStagerV4CandidatesPreserveCanonicalV1AndDurationConservation() {
         let start = 1_796_000_000
@@ -202,7 +245,7 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
                 hrCoverage: 1, reason: nil),
             heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: napEnd,
             bandSleepConfirmed: true, timezoneIdentifier: "UTC")
-        XCTAssertEqual(nap.classification, .nap)
+        XCTAssertTrue(nap.classification == .nap)
         XCTAssertEqual(nap.asleepHours, 1.5)
         let days = (0..<3).map { i in
             let e = priorDay - i * 86_400
