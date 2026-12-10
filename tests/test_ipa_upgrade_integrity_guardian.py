@@ -347,5 +347,146 @@ class TestIPAUpgradeIntegrityGuardian(unittest.TestCase):
         self.assertEqual(self._exit(a, b), EXIT_FAIL)
 
 
+class TestDailyReliabilityRegressionScenarios(unittest.TestCase):
+    """Daily regression scenarios layered on Guardian V1.1 (PR #536).
+
+    These reuse ``verify`` and the synthetic snapshot builder. They do not
+    re-implement Guardian checks and do not weaken existing assertions.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="strap-daily-reliability-"))
+        self.records = [(BASE_UNIX + i, {"heartRate": 60 + i}) for i in range(30)]
+        self.manifest = {"algorithmVersion": 15, "deviceId": "band-daily", "build": "ipa-41"}
+        self.default_days = [{"dateKey": "2023-11-15", "state": "sleep", "lnRMSSD": 3.2,
+                              "restingHR": 50, "strain": 4.2, "sleepHours": 8,
+                              "sleepPerformancePct": 90}]
+
+    def _snapshot(self, name, sessions, *, days=None, manifest=None, records=None):
+        return make_snapshot(self.tmp, name, self.records if records is None else records,
+                             sessions, dict(manifest or self.manifest))
+
+    def _set_days(self, snap, days):
+        path = snap / "persisted-records.plist"
+        prefs = plistlib.loads(path.read_bytes())
+        prefs["strap.days.v1"] = json.dumps(days).encode()
+        path.write_bytes(plistlib.dumps(prefs))
+        _refresh_manifest(snap)
+
+    # 1. Historical boundaries survive an upgrade.
+
+    def test_historical_sleep_boundaries_survive_an_upgrade(self):
+        pre_session = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800, version=14)
+        edited = sleep_session(BASE_UNIX + 90000, BASE_UNIX + 94320,
+                               BASE_UNIX + 120000, version=14, edited=True)
+        pre_manifest = dict(self.manifest, algorithmVersion=14, build="ipa-40")
+
+        post_session = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800, version=15)
+        post_edited = sleep_session(BASE_UNIX + 90000, BASE_UNIX + 94320,
+                                    BASE_UNIX + 120000, version=15, edited=True)
+
+        a = self._snapshot("pre", [pre_session, edited], manifest=pre_manifest)
+        b = self._snapshot("post", [post_session, post_edited])
+
+        report = verify(str(a), str(b), authorized_migration=(14, 15))
+        self.assertEqual(report.exit_code, EXIT_PASS)
+        self.assertEqual(len(report.sleep.matched), 2)
+        for before, after, reasons in report.sleep.matched:
+            self.assertEqual(before.start_unix, after.start_unix)
+            self.assertEqual(before.end_unix, after.end_unix)
+            self.assertTrue(all(is_version for _, is_version in reasons))
+        self.assertFalse(report.sleep.boundary_or_correction_change)
+
+    # 2. Manual corrections survive the upgrade.
+
+    def test_manual_corrections_survive_an_upgrade(self):
+        edited = sleep_session(BASE_UNIX, BASE_UNIX + 1800, BASE_UNIX + 27000,
+                               version=14, edited=True)
+        pre_manifest = dict(self.manifest, algorithmVersion=14, build="ipa-40")
+        a = self._snapshot("pre", [edited], manifest=pre_manifest)
+        b = self._snapshot("post", [dict(edited, version=15)])
+
+        report = verify(str(a), str(b), authorized_migration=(14, 15))
+        self.assertEqual(report.exit_code, EXIT_PASS)
+        self.assertEqual(report.sleep.sessions_a[0].is_edited, True)
+        self.assertEqual(report.sleep.sessions_b[0].is_edited, True)
+        self.assertEqual(report.sleep.sessions_a[0].content_hash,
+                         report.sleep.sessions_b[0].content_hash)
+        correction_check = next(c for c in report.checks if c.name == "manual_corrections")
+        self.assertEqual(correction_check.status, "PASS")
+
+    # 3. Persisted daily metrics are preserved unless recalculated.
+
+    def test_persisted_daily_metrics_are_preserved_across_the_upgrade(self):
+        session = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800, version=14)
+        pre_manifest = dict(self.manifest, algorithmVersion=14, build="ipa-40")
+        a = self._snapshot("pre", [session], manifest=pre_manifest)
+        b = self._snapshot("post", [dict(session, version=15)])
+
+        report = verify(str(a), str(b), authorized_migration=(14, 15))
+        self.assertEqual(report.exit_code, EXIT_PASS)
+        self.assertFalse(any(m.has_unintended_change for m in report.metrics))
+
+        # An unvalidated metric rewrite is still a failure, even during a
+        # version transition.
+        changed = [dict(self.default_days[0], sleepPerformancePct=64)]
+        self._set_days(b, changed)
+        changed_report = verify(str(a), str(b), authorized_migration=(14, 15))
+        self.assertEqual(changed_report.exit_code, EXIT_FAIL)
+        metric_check = next(c for c in changed_report.checks if c.name == "metrics")
+        self.assertEqual(metric_check.status, "FAIL")
+
+    # 4. A new algorithm version must not expand a confirmed night.
+
+    def test_new_algorithm_version_does_not_expand_a_confirmed_session(self):
+        pre_session = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800, version=14)
+        expanded = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 30600, version=15)
+        pre_manifest = dict(self.manifest, algorithmVersion=14, build="ipa-40")
+
+        a = self._snapshot("pre", [pre_session], manifest=pre_manifest)
+        b = self._snapshot("post", [expanded])
+
+        report = verify(str(a), str(b), authorized_migration=(14, 15))
+        self.assertEqual(report.exit_code, EXIT_FAIL)
+        # The confirmed wake cannot be replaced by an expanded identity, even
+        # with an authorized version bump.
+        self.assertEqual(len(report.sleep.missing_in_b), 1)
+        self.assertEqual(len(report.sleep.missing_in_a), 1)
+        self.assertTrue(report.sleep.boundary_or_correction_change)
+        self.assertEqual(report.sleep.missing_in_b[0].end_unix, BASE_UNIX + 28800)
+
+    # 5. Incomplete reconciliation never publishes a fabricated result.
+
+    def test_incomplete_archive_reconciliation_never_passes(self):
+        session = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800)
+        # Neither snapshot has raw history or day metrics: reconciliation
+        # cannot certify a result, so it must never publish PASS.
+        a = make_snapshot(self.tmp, "pre", [], [session], dict(self.manifest))
+        b = make_snapshot(self.tmp, "post", [], [session], dict(self.manifest))
+        self._set_days(a, [])
+        self._set_days(b, [])
+
+        report = verify(str(a), str(b))
+        self.assertEqual(report.exit_code, EXIT_INCONCLUSIVE)
+        self.assertNotEqual(report.overall, "PASS")
+        completeness = next(c for c in report.checks if c.name == "snapshot_completeness")
+        self.assertEqual(completeness.status, "INCONCLUSIVE")
+        self.assertTrue(completeness.details["missing_evidence"])
+
+    # 6. Repeated app launches stay consistent.
+
+    def test_repeated_app_launches_stay_consistent(self):
+        session = sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800)
+        a = self._snapshot("launch-1", [session], manifest=self.manifest)
+        b = self._snapshot("launch-2", [session], manifest=self.manifest)
+
+        reports = [verify(str(a), str(b)) for _ in range(3)]
+        for report in reports:
+            self.assertEqual(report.exit_code, EXIT_PASS)
+        first = reports[0].to_dict()
+        for report in reports[1:]:
+            self.assertEqual(report.to_dict(), first)
+
+
 if __name__ == "__main__":
     unittest.main()

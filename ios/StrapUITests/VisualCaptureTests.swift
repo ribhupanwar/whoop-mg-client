@@ -503,6 +503,81 @@ final class VisualCaptureTests: XCTestCase {
                       "Closing idle prestart must return to Home without starting a workout")
     }
 
+    func testWorkoutCountdownCaptureAndCancellation() throws {
+        let app = launch(arguments: ["--preview-activity", "--activity-live-fixture", "--activity-countdown-fixture"])
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        start.tap()
+        let number = app.staticTexts["workout.countdown"]
+        let cancel = app.buttons["workout.cancelCountdown"]
+        XCTAssertTrue(number.waitForExistence(timeout: 5))
+        XCTAssertEqual(number.label, "Starting in 3")
+        XCTAssertFalse(app.buttons["workout.timerHeader"].exists)
+        try capture("workout-countdown", in: app, anchors: ["countdown": number, "cancel": cancel])
+        cancel.tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["workout.timerHeader"].exists)
+    }
+
+    func testWorkoutLivePagesAndInlineControls() throws {
+        let app = launch(arguments: ["--preview-activity", "--activity-live-fixture"])
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        let target = app.buttons["running.strainTarget"]
+        target.tap()
+        let unavailable = app.staticTexts["workout.targetUnavailable"]
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 5))
+        try capture("workout-strain-target", in: app, anchors: ["target": unavailable, "done": app.buttons["Done"]])
+        app.buttons["Done"].tap()
+        assertHittable(start, "Strain Target dismissal must return to the Start button")
+        start.tap()
+
+        let timer = app.buttons["workout.timerHeader"]
+        let strain = app.staticTexts["workout.strain.value"]
+        XCTAssertTrue(timer.waitForExistence(timeout: 10))
+        XCTAssertTrue(strain.isHittable, "Workout must open on Activity Strain")
+        XCTAssertTrue(timer.label.contains("00:07:32"))
+        try capture("workout-live-strain", in: app, anchors: ["timer": timer, "strain": strain])
+
+        // Swiping right from the middle page reaches Heart Rate.
+        let viewport = app.windows.firstMatch
+        viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.43))
+            .press(forDuration: 0.03, thenDragTo: viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.43)))
+        let heartRate = app.staticTexts["workout.heartRate.value"]
+        assertHittable(heartRate, "Swiping from Strain must reach Heart Rate")
+        try capture("workout-live-heart-rate", in: app, anchors: [
+            "timer": timer, "heart-rate": heartRate, "graph": element("workout.heartRate.chart", in: app)
+        ])
+
+        app.buttons["workout.page.map"].tap()
+        let recenter = app.buttons["running.recenterMap"]
+        assertHittable(recenter, "Map must have a usable recenter control")
+        try capture("workout-live-map", in: app, anchors: [
+            "timer": timer, "recenter": recenter, "metrics": element("workout.mapMetrics", in: app)
+        ])
+
+        timer.tap()
+        let discard = app.buttons["workout.discard"]
+        let save = app.buttons["workout.save"]
+        let resume = app.buttons["workout.resumeTimer"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        XCTAssertTrue(recenter.isHittable, "Pause must preserve the selected page")
+        try capture("workout-paused", in: app, anchors: ["discard": discard, "save": save, "resume": resume])
+
+        discard.tap()
+        let alert = app.alerts["Discard Workout?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        try capture("workout-discard-confirmation", in: app, anchors: ["alert": alert])
+        alert.buttons["Cancel"].tap()
+        resume.tap()
+        assertHittable(timer, "Resuming must restore the recording timer")
+        XCTAssertTrue(recenter.isHittable, "Resume must preserve the selected page")
+        timer.tap()
+        discard.tap()
+        alert.buttons["Discard"].tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+    }
+
     func testSavedActivityDetailsWithIsolatedSyntheticFixture() throws {
         let app = launch(arguments: ["--preview-activity-detail"])
         let duration = app.staticTexts["activityDetail.duration"]

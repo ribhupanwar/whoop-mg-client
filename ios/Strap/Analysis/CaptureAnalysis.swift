@@ -350,9 +350,10 @@ enum DailyAnalysis {
             ?? recoveryDay(for: session, in: immediateDay.map { [$0] } ?? [], calendar: calendar)
         let recordedKey = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
         let scoreCalendar = selected?.dateKey == recordedKey ? recordedCalendar : calendar
-        // A timezone alias of the current physical night is not a prior night.
-        let prior = days.filter {
-            !($0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1)
+        // A timezone or pre-upgrade bounds alias of the current physical night is not a prior night.
+        let prior = days.filter { candidate in
+            guard let s = candidate.sleepStartUnix, let e = candidate.sleepEndUnix else { return true }
+            return !(max(s, session.startUnix) < min(e + 1, session.endUnix))
         }
         return DatedRecovery.evaluate(day: selected, priorDays: prior, date: wake,
             sleepNeedHours: sleepNeedHours, calendar: scoreCalendar)
@@ -433,7 +434,9 @@ enum DailyAnalysis {
             }
             struct DayContext: Codable {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
-                var respirationRecipe: Int = 2
+                // 3: beatSegments anchors continuity on the last valid beat (empty R-R records
+                // no longer hide dropouts), so cached respiratory results must be recomputed.
+                var respirationRecipe: Int = 3
                 let key: String
                 let sex: Sex
                 let maxHR: Double?

@@ -218,8 +218,10 @@ struct StrapAICoachView: View {
                     PhotosPicker(selection: $selectedPhoto, matching: .images) {
                         Label("UPLOAD IMAGE", systemImage: "photo")
                     }
-                    Button { showAttachments = false; showCamera = true } label: {
-                        Label("TAKE PICTURE", systemImage: "camera")
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button { showAttachments = false; showCamera = true } label: {
+                            Label("TAKE PICTURE", systemImage: "camera")
+                        }
                     }
                     Button { showFileImporter = true } label: {
                         Label("UPLOAD FILE", systemImage: "doc")

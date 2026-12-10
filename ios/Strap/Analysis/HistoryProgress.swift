@@ -76,6 +76,20 @@ enum HistorySyncPolicy {
         hasIncompleteHistory || shouldSync(now: now, lastAttempt: lastAttempt, foreground: foreground)
     }
 
+    /// A first explicit End Sleep can request the normal authenticated
+    /// history pull when recent measurements are missing, even if the
+    /// previous drain completed normally. Use the existing foreground
+    /// freshness/cooldown rather than introducing a new sensor threshold.
+    /// A future-dated measurement does not authorize another pull.
+    static func shouldRefreshForManualSleepEnd(now: Date, latestRetainedUnix: Int?,
+                                                lastAttempt: Date?, alreadyAcknowledged: Bool) -> Bool {
+        guard !alreadyAcknowledged,
+              shouldSync(now: now, lastAttempt: lastAttempt, foreground: true) else { return false }
+        guard let latestRetainedUnix else { return true }
+        let age = now.timeIntervalSince1970 - Double(latestRetainedUnix)
+        return age >= foregroundSeconds
+    }
+
     /// Chase only a genuinely advancing, still-old backlog. Never spin on
     /// duplicate/empty chunks or a future-dated strap clock.
     static func shouldContinue(timedOut: Bool, sealedAndAcknowledged: Bool, newestInserted: Int?, previous: Int?, attempts: Int, now: Date) -> Bool {

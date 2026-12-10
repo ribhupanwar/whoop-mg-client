@@ -129,6 +129,12 @@ final class WorkoutLiveActivityCoordinator {
         self.maxHeartRateProvider = maxHeartRate
         self.isPreviewProvider = isPreview
         self.onDayChange = onDayChange
+        recorder.liveStepSessionSnapshot = { [weak band] sessionID, date in
+            guard let reading = band?.workoutStepSaveSnapshot(for: sessionID, at: date) else { return nil }
+            return WorkoutRecorder.LiveStepSummary(steps: reading.count,
+                                                   cadenceSPM: reading.exactSessionCadenceSPM,
+                                                   observedAt: reading.observedAt, isEstimated: true)
+        }
         recorder.liveStepSessionFinalizer = { [weak band] sessionID, save, date in
             guard let reading = band?.finalizeWorkoutSteps(for: sessionID, save: save, at: date) else {
                 return nil
@@ -165,17 +171,29 @@ final class WorkoutLiveActivityCoordinator {
             .dropFirst()
             // Pair the BPM with the timestamp before asynchronous delivery.
             .map { [weak band] observed in
-                (band?.liveHeartRate, observed, band?.isConnected ?? false)
+                (band?.liveHeartRate, observed, band?.isConnected ?? false, band?.connectionGeneration)
             }
             .receive(on: RunLoop.main)
             .sink { [weak self] observation in
-                guard let self else { return }
+                guard let self, observation.3 == self.band.connectionGeneration else { return }
                 self.handleLiveHR(
                     bpm: observation.0,
                     observedAt: observation.1,
                     connected: observation.2 && self.band.isConnected,
                     now: Date()
                 )
+            }
+            .store(in: &cancellables)
+
+        band.$liveHeartRate
+            .removeDuplicates()
+            .dropFirst()
+            .filter { $0 == nil }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.recorder.phase == .recording || self.recorder.phase == .paused else { return }
+                self.recorder.breakEnergyInterval()
+                self.pushUpdate()
             }
             .store(in: &cancellables)
 
@@ -285,12 +303,12 @@ final class WorkoutLiveActivityCoordinator {
     }
 
     func handleLiveHR(bpm: Int?, observedAt: Date?, connected: Bool, now: Date = Date()) {
-        if !connected || bpm.map({ !(35...220).contains($0) }) != false { recorder.breakEnergyInterval() }
-        guard let observedAt else { return }
-        if recorder.phase == .recording,
-           (lastRecordedHRAt.map { observedAt > $0 } ?? true),
-           let freshBPM = LiveHeartRateState.fresh(bpm, receivedAt: observedAt, connected: connected, now: now) {
-            recorder.addHeartRateSample(freshBPM, observedAt: observedAt)
+        let fresh = LiveHeartRateState.fresh(bpm, receivedAt: observedAt, connected: connected, now: now)
+        if fresh.map({ (35...220).contains($0) }) != true {
+            recorder.breakEnergyInterval()
+        } else if recorder.phase == .recording, let observedAt, let fresh,
+                  lastRecordedHRAt.map({ observedAt > $0 }) ?? true {
+            recorder.addHeartRateSample(fresh, observedAt: observedAt)
             lastRecordedHRAt = observedAt
             requestWorkoutStepsIfNeeded(now: now)
         }

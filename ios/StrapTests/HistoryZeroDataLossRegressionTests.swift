@@ -98,6 +98,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
     func testBandLinkProductionCommandEmissionWithholdsHardwareAckOnIncompleteBurst() {
         let band = BandLink(restoreIdentifier: nil)
         band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart, 0])
 
         // Construct a HISTORY_END metadata packet declaring expected = 10 frames when 0 historical frames arrived!
         // inner format: [0x31, seq=1, subtype=0x02(historyEnd), ts(4 bytes), pad(2 bytes), expected(4 bytes LE), token(8 bytes)]
@@ -268,26 +269,126 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         var integrity = HistoryTransferIntegrityTracker(maxGapRetries: 2)
         let tok: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
         XCTAssertEqual(
-            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5),
             .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false)
         )
         // Duplicate while in-flight -> ignored
         XCTAssertEqual(
-            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5),
             .ignoreDuplicateInFlight
         )
         // Mark failed -> next retry IS permitted!
         integrity.markTokenPersistenceOrAckFailed(tok, reason: "disk error")
         XCTAssertEqual(
-            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5),
             .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false)
         )
         // Mark acknowledged -> subsequent duplicate ignored!
         integrity.markTokenAcknowledged(tok)
         XCTAssertEqual(
-            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, uniqueValidatedRecords: 5),
+            integrity.noteHistoryEnd(token: tok, declaredExpectedFrames: 5, observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5),
             .ignoreAlreadyAcknowledged
         )
+    }
+
+    func testHistoryTransportCountsAll53PacketsAndExcludesOtherRoutes() {
+        var accounting = HistoryBurstFrameAccounting()
+        XCTAssertFalse(accounting.observe([BandPacket.consoleLog, 0], onDataCharacteristic: true))
+        accounting.begin()
+        for i in 0..<45 {
+            XCTAssertTrue(accounting.observe([BandPacket.historicalData, UInt8(i)], onDataCharacteristic: true))
+        }
+        for i in 0..<8 {
+            XCTAssertTrue(accounting.observe([BandPacket.consoleLog, UInt8(i)], onDataCharacteristic: true))
+        }
+        XCTAssertFalse(accounting.observe([BandPacket.hardwareEvent, 99], onDataCharacteristic: false))
+        XCTAssertFalse(accounting.observe([BandPacket.realtimeData, 99], onDataCharacteristic: true))
+        XCTAssertFalse(accounting.observe([BandPacket.commandResponse, 99], onDataCharacteristic: true))
+        let evidence = accounting.seal()
+        XCTAssertTrue(evidence.hasScopedBurst)
+        XCTAssertEqual(evidence.total, 53)
+        XCTAssertEqual(evidence.distinctFrames, 53)
+        XCTAssertEqual(evidence.historicalRecords, 45)
+        XCTAssertEqual(evidence.consoleLogs, 8)
+        var tracker = HistoryTransferIntegrityTracker()
+        let token: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 53,
+            observedRawFrames: evidence.total, distinctTransportFrames: evidence.distinctFrames,
+            uniqueValidatedRecords: 45, hasScopedBurst: evidence.hasScopedBurst),
+            .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
+        let repeated = accounting.seal()
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 53,
+            observedRawFrames: repeated.total, distinctTransportFrames: repeated.distinctFrames,
+            uniqueValidatedRecords: 0, hasScopedBurst: repeated.hasScopedBurst), .ignoreDuplicateInFlight)
+        tracker.markTokenAcknowledged(token)
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 53,
+            observedRawFrames: 0, distinctTransportFrames: 0,
+            uniqueValidatedRecords: 0, hasScopedBurst: false), .ignoreAlreadyAcknowledged)
+        XCTAssertEqual(tracker.missingPacketCount, 0)
+    }
+
+    func testHistoryTransportMixedEventLogBurstAndDuplicateMasking() {
+        var accounting = HistoryBurstFrameAccounting()
+        accounting.begin()
+        for i in 0..<60 {
+            accounting.observe([BandPacket.historicalData, UInt8(i)], onDataCharacteristic: true)
+        }
+        accounting.observe([BandPacket.hardwareEvent, 1], onDataCharacteristic: true)
+        accounting.observe([BandPacket.hardwareEvent, 2], onDataCharacteristic: true)
+        accounting.observe([BandPacket.consoleLog, 1], onDataCharacteristic: true)
+        let full = accounting.seal()
+        XCTAssertEqual(full.total, 63)
+        XCTAssertEqual(full.distinctFrames, 63)
+        XCTAssertEqual(full.hardwareEvents, 2)
+        accounting.begin()
+        accounting.observe([BandPacket.historicalData, 1], onDataCharacteristic: true)
+        accounting.observe([BandPacket.historicalData, 1], onDataCharacteristic: true)
+        accounting.observe([BandPacket.consoleLog, 1], onDataCharacteristic: true)
+        let dup = accounting.seal()
+        XCTAssertEqual(dup.total, 3)
+        XCTAssertEqual(dup.distinctFrames, 2)
+        var tracker = HistoryTransferIntegrityTracker()
+        XCTAssertEqual(tracker.noteHistoryEnd(token: [1], declaredExpectedFrames: 3,
+            observedRawFrames: dup.total, distinctTransportFrames: dup.distinctFrames,
+            uniqueValidatedRecords: 1, hasScopedBurst: dup.hasScopedBurst),
+            .persistOnlyIncomplete(deficit: 1, allowRetryRecovery: true))
+        XCTAssertEqual(tracker.missingPacketCount, 1)
+    }
+
+    func testHistoryTransportRepeatedIncompleteEndDoesNotInflateDeficit() {
+        var tracker = HistoryTransferIntegrityTracker(maxGapRetries: 2)
+        let token: [UInt8] = [1]
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 53,
+            observedRawFrames: 45, distinctTransportFrames: 45, uniqueValidatedRecords: 45),
+            .persistOnlyIncomplete(deficit: 8, allowRetryRecovery: true))
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 53,
+            observedRawFrames: 0, distinctTransportFrames: 0, uniqueValidatedRecords: 0,
+            hasScopedBurst: false), .persistOnlyIncomplete(deficit: 8, allowRetryRecovery: true))
+        XCTAssertEqual(tracker.missingPacketCount, 8)
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 53,
+            observedRawFrames: 53, distinctTransportFrames: 53, uniqueValidatedRecords: 45),
+            .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
+        XCTAssertEqual(tracker.missingPacketCount, 0)
+    }
+
+    func testHistoryTransportRejectsUnscopedAndOvercountedBursts() {
+        var accounting = HistoryBurstFrameAccounting()
+        XCTAssertFalse(accounting.observe([BandPacket.historicalData, 1], onDataCharacteristic: true))
+        accounting.begin()
+        accounting.observe([BandPacket.historicalData, 2], onDataCharacteristic: true)
+        XCTAssertFalse(accounting.seal().hasScopedBurst)
+        accounting.begin()
+        accounting.observe([BandPacket.historicalData, 1], onDataCharacteristic: true)
+        accounting.begin()
+        accounting.observe([BandPacket.historicalData, 2], onDataCharacteristic: true)
+        XCTAssertFalse(accounting.seal().hasScopedBurst)
+        var tracker = HistoryTransferIntegrityTracker()
+        XCTAssertEqual(tracker.noteHistoryEnd(token: [1], declaredExpectedFrames: 0,
+            observedRawFrames: 0, distinctTransportFrames: 0, uniqueValidatedRecords: 0,
+            hasScopedBurst: false), .persistOnlyIncomplete(deficit: 0, allowRetryRecovery: true))
+        XCTAssertEqual(tracker.noteHistoryEnd(token: [2], declaredExpectedFrames: 2,
+            observedRawFrames: 3, distinctTransportFrames: 3, uniqueValidatedRecords: 3),
+            .persistOnlyIncomplete(deficit: 0, allowRetryRecovery: true))
     }
 
     // MARK: - 6. Firmware Reset / Wraparound, Multi-Day 25k Eviction & Carbon Sleep/HRV Preservation

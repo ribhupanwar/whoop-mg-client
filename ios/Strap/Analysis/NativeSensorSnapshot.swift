@@ -161,7 +161,7 @@ struct NativeDeepTelemetry: Equatable {
             angularVelocityRMSDPS = Self.vectorRMS(record.angularVelocityDPS, centered: false)
         }
 
-        private static func vectorRMS(_ axes: [[Double]], centered: Bool) -> Double {
+        static func vectorRMS(_ axes: [[Double]], centered: Bool) -> Double {
             guard let count = axes.first?.count, count > 0 else { return 0 }
             let sum = axes.reduce(0.0) { total, axis in
                 let mean = centered ? axis.reduce(0, +) / Double(count) : 0
@@ -174,6 +174,23 @@ struct NativeDeepTelemetry: Equatable {
     struct Optical: Equatable {
         let unix: UInt32
         let bytes: Int
+        let sampleRateHz: UInt16?
+        let activeBlockCount: Int
+        let distinctEmitterConfigs: Int
+
+        init(
+            unix: UInt32,
+            bytes: Int,
+            sampleRateHz: UInt16? = nil,
+            activeBlockCount: Int = 0,
+            distinctEmitterConfigs: Int = 0
+        ) {
+            self.unix = unix
+            self.bytes = bytes
+            self.sampleRateHz = sampleRateHz
+            self.activeBlockCount = activeBlockCount
+            self.distinctEmitterConfigs = distinctEmitterConfigs
+        }
     }
 
     struct Tagged: Equatable {
@@ -183,14 +200,24 @@ struct NativeDeepTelemetry: Equatable {
         let queuedChannel: UInt8?
         let queuedSampleCount: Int?
         let firstAmbiguousIndex: Int?
+        let queuedPackedMetadata: UInt16?
         let windowCount: Int?
         let embeddedUnix: UInt32?
         let accelSamplesPerAxis: Int?
+        let accelCenteredRMSG: Double?
+        let motionDeltaRaw: Double?
+        let channelStateRaw: UInt16?
+        let primaryFlagsRaw: UInt8?
         let ambiguousWindowCount: Int?
     }
 
     struct PIP: Equatable {
         let unix: UInt32
+        let sampleRateHz: Int
+        let pipStateCounter: UInt16
+        let channelStateWord: UInt16
+        let primaryFlagsByte: UInt8
+        let morphologyByte: UInt8
         let deltaCount: Int
         let deltaRMSADC: Double?
         let firstADC: Int32
@@ -201,6 +228,11 @@ struct NativeDeepTelemetry: Equatable {
 
         init(_ record: Gen5V26Record) {
             unix = record.header.unix
+            sampleRateHz = record.header.ppgSampleRateHz
+            pipStateCounter = record.pipStateCounter
+            channelStateWord = record.channelStateWord
+            primaryFlagsByte = record.primaryFlagsByte
+            morphologyByte = record.morphologyByte
             deltaCount = record.opticalDeltas.count
             let squares = record.opticalDeltas.reduce(0.0) { total, value in
                 total + Double(value) * Double(value)
@@ -215,12 +247,65 @@ struct NativeDeepTelemetry: Equatable {
         }
     }
 
+    /// Research-only summary of decoded R16 raw / R17 filtered ECG packets and
+    /// `NativeECGStatus` headers. Uncalibrated; never promotes raw words into
+    /// overnight HRV, RHR, or clinical ECG interpretations.
+    struct ECGSummary: Equatable {
+        let revision: UInt8
+        let unix: UInt32
+        let sampleCount: Int
+        let leadSlotCount: Int
+        let qualityCode: UInt8
+        let electrodePresent: Bool
+        let classifierCode: UInt8
+        let classifierState: UInt8
+        let progressRaw: UInt8
+        let hasCompletedProgress: Bool
+        let hasCandidateRhythmVerdict: Bool
+        let unreadableReasons: [String]
+        let averageHR: UInt8
+        let liveHR: UInt8
+        let heartKeyStressRaw: UInt8
+        let variabilityRaw: UInt16?
+        let variabilityCandidateMatches: Bool?
+
+        init(
+            revision: UInt8,
+            unix: UInt32,
+            sampleCount: Int,
+            leadSlotCount: Int,
+            status: NativeECGStatus,
+            variabilityCandidateMatches: Bool?
+        ) {
+            self.revision = revision
+            self.unix = unix
+            self.sampleCount = sampleCount
+            self.leadSlotCount = leadSlotCount
+            self.qualityCode = status.qualityCode
+            self.electrodePresent = status.presence
+            self.classifierCode = status.classifierCode
+            self.classifierState = status.classifierState
+            self.progressRaw = status.progressRaw
+            self.hasCompletedProgress = status.hasCompletedProgress
+            self.hasCandidateRhythmVerdict = status.hasCandidateRhythmVerdict
+            self.unreadableReasons = status.unreadableReasons
+            self.averageHR = status.hrRelatedRaw
+            self.liveHR = status.additionalHRRaw
+            self.heartKeyStressRaw = status.heartKeyStressRaw
+            self.variabilityRaw = status.variabilityRaw
+            self.variabilityCandidateMatches = variabilityCandidateMatches
+        }
+    }
+
     private(set) var respiratoryEvidence = V26RespiratoryEvidence()
+    private(set) var v20RespiratoryEvidence = V20OpticalRespiratoryEvidence()
     private(set) var pulseEvidence = V26PulseEvidence()
     private(set) var rhythm = IMURhythmWindow()
     private(set) var rawECGFrames = 0
+    private(set) var filteredECGFrames = 0
     private(set) var rawECGSampleCount: Int?
     private(set) var rawECGLeadCount: Int?
+    private(set) var ecgSummary: ECGSummary?
     private(set) var opticalQuality = Gen5V20DrainQuality()
     private(set) var opticalPulseEvidence = V20MultiChannelPulseEvidence()
     var v20Frames: Int { opticalQuality.frames }
@@ -228,8 +313,9 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var v22Frames = 0
     private(set) var unknownV22Frames = 0
     private(set) var v26Frames = 0
+    private(set) var v26Non25HzFrames = 0
     var hasAnyRecords: Bool {
-        rawECGFrames > 0 || v20Frames > 0 || imuFrames > 0 || v22Frames > 0 || v26Frames > 0
+        rawECGFrames > 0 || filteredECGFrames > 0 || v20Frames > 0 || imuFrames > 0 || v22Frames > 0 || v26Frames > 0
     }
     private(set) var optical: Optical?
     private(set) var motion: Motion?
@@ -243,8 +329,35 @@ struct NativeDeepTelemetry: Equatable {
             rawECGFrames += 1
             rawECGSampleCount = record.samples.count
             rawECGLeadCount = record.leadI.count
+            if ecgSummary.map({ record.strapSeconds >= $0.unix }) ?? true {
+                ecgSummary = ECGSummary(
+                    revision: 16,
+                    unix: record.strapSeconds,
+                    sampleCount: record.samples.count,
+                    leadSlotCount: record.leadI.count,
+                    status: record.status,
+                    variabilityCandidateMatches: nil
+                )
+            }
+        } else if let record = MGEcgPacket.decodeVerifiedInner(inner) {
+            filteredECGFrames += 1
+            if let status = record.status,
+               ecgSummary.map({ record.strapSeconds >= $0.unix }) ?? true {
+                let candidateMatch = record.samples.count >= 30 ? record.variabilityCandidate().matches : nil
+                ecgSummary = ECGSummary(
+                    revision: 17,
+                    unix: record.strapSeconds,
+                    sampleCount: record.samples.count,
+                    leadSlotCount: 0,
+                    status: status,
+                    variabilityCandidateMatches: candidateMatch
+                )
+            }
         } else if let record = Gen5V26Record.decode(inner) {
             v26Frames += 1
+            if record.header.ppgSampleRateHz != 25 {
+                v26Non25HzFrames += 1
+            }
             pulseEvidence.ingest(record)
             respiratoryEvidence.ingest(record)
             if pip.map({ record.header.unix >= $0.unix }) ?? true {
@@ -259,8 +372,21 @@ struct NativeDeepTelemetry: Equatable {
         } else if let record = Gen5V20Record.decode(inner) {
             opticalQuality.record(record)
             opticalPulseEvidence.ingest(record)
+            v20RespiratoryEvidence.ingest(record)
             if optical.map({ record.header.unix >= $0.unix }) ?? true {
-                optical = Optical(unix: record.header.unix, bytes: record.rawBody.count)
+                let nonEmptyBlocks = record.blocks.filter {
+                    !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty
+                }
+                let distinctEmitters = Set(nonEmptyBlocks.map {
+                    "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)"
+                }).count
+                optical = Optical(
+                    unix: record.header.unix,
+                    bytes: record.rawBody.count,
+                    sampleRateHz: record.sampleRateHz,
+                    activeBlockCount: nonEmptyBlocks.count,
+                    distinctEmitterConfigs: distinctEmitters
+                )
             }
         } else if let record = Gen5V22Record.decode(inner) {
             v22Frames += 1
@@ -268,12 +394,28 @@ struct NativeDeepTelemetry: Equatable {
             if tagged.map({ record.header.unix >= $0.unix }) ?? true {
                 let queued = record.queuedOptical
                 let fields = record.taggedFields
-                tagged = Tagged(unix: record.header.unix, tag: record.tag, known: record.hasKnownLayout,
-                                queuedChannel: queued?.channel, queuedSampleCount: queued?.sampleBits.count,
-                                firstAmbiguousIndex: queued?.firstAmbiguousIndex,
-                                windowCount: fields?.windows.count, embeddedUnix: fields?.embeddedUnix,
-                                accelSamplesPerAxis: fields?.accelerationAxesG.first?.count,
-                                ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count)
+                let accelRMSG = fields.flatMap { f -> Double? in
+                    guard f.accelerationAxesG.count == 3,
+                          let count = f.accelerationAxesG.first?.count, count > 0 else { return nil }
+                    return Motion.vectorRMS(f.accelerationAxesG, centered: true)
+                }
+                tagged = Tagged(
+                    unix: record.header.unix,
+                    tag: record.tag,
+                    known: record.hasKnownLayout,
+                    queuedChannel: queued?.channel,
+                    queuedSampleCount: queued?.sampleBits.count,
+                    firstAmbiguousIndex: queued?.firstAmbiguousIndex,
+                    queuedPackedMetadata: queued?.packedMetadata,
+                    windowCount: fields?.windows.count,
+                    embeddedUnix: fields?.embeddedUnix,
+                    accelSamplesPerAxis: fields?.accelerationAxesG.first?.count,
+                    accelCenteredRMSG: accelRMSG,
+                    motionDeltaRaw: fields?.motionDeltaRaw,
+                    channelStateRaw: fields?.channelStateRaw,
+                    primaryFlagsRaw: fields?.primaryFlagsRaw,
+                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count
+                )
             }
         } else {
             return false

@@ -110,8 +110,10 @@ struct MetricDetailView: View {
             #endif
             return preview
         }
-        return MetricTimelineMemoizer.shared.timeline(days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
-                                                      caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours, imported: store.whoopImportedDays)
+        return store.applyingLatestNight(to: MetricTimelineMemoizer.shared.timeline(
+            days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
+            caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours,
+            imported: store.whoopImportedDays))
     }
 
     var body: some View {
@@ -440,13 +442,16 @@ struct WeeklyMetricChart: View {
                             RoundedRectangle(cornerRadius: 5).fill(Color.appFG.opacity(0.08))
                                 .frame(width: slot * 0.62, height: height + 50).position(x: x, y: (height + 50) / 2)
                         }
-                        if let value = day.value(metric) {
-                            let barHeight = height * CGFloat(max(0, value - low) / range)
+                        if let value = day.value(metric), value.isFinite, range.isFinite, range > 0, low.isFinite {
+                            let ratio = min(1, max(0, (value - low) / range))
+                            let barHeight = height * CGFloat(ratio.isFinite ? ratio : 0)
                             if !metric.isLine {
-                                if let zones = day.zones, metric == .zonesLow || metric == .zonesHigh {
+                                if let zones = day.zones, zones.count >= zonePalette.count, zones.allSatisfy({ $0.isFinite }),
+                                   metric == .zonesLow || metric == .zonesHigh {
                                     ForEach(zoneIndices, id: \.self) { zone in
-                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { $0 + zones[$1] / 60 }
-                                        let part = height * CGFloat(zones[zone] / 60 / range)
+                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { acc, idx in let v = zones[idx]; return acc + (v.isFinite ? max(0, v) : 0) / 60 }
+                                        let partRatio = max(0, zones[zone] / 60 / range)
+                                        let part = height * CGFloat(partRatio.isFinite ? partRatio : 0)
                                         Rectangle().fill(zonePalette[zone]).frame(width: min(15, slot * 0.38), height: part)
                                             .position(x: x, y: height - height * CGFloat(preceding / range) - part / 2)
                                     }

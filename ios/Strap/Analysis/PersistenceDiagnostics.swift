@@ -40,10 +40,10 @@ enum PersistenceDiagnostics {
         let persistedRecords: [RecordInventory]
         let missing: [String]
         let note: String
-        // Privacy-preserving stable device fingerprint (SHA-256 of the sync
-        // checkpoint device_identifier). Never a raw identifier; enables
-        // cross-upgrade export comparison without exposing band identity.
-        let deviceFingerprint: String?
+        /// Optional privacy-preserving paired-band identity evidence. Older
+        /// archives have no such block and still decode (nil), so strict
+        /// restore validation and the Python verifier stay compatible.
+        let deviceIdentity: DeviceIdentityEvidence.Record?
     }
     struct Failure: LocalizedError {
         let message: String
@@ -109,7 +109,8 @@ enum PersistenceDiagnostics {
 
     static func write(support: URL, documents: URL, preferences: [String: Any],
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
-                      fullBackup: Bool = false) throws -> URL {
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard) throws -> URL {
         let fm = FileManager.default
         let folder = destinationDirectory.appendingPathComponent("STRAP-\(fullBackup ? "backup" : "diagnostics")-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -126,8 +127,11 @@ enum PersistenceDiagnostics {
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
+        var checkpoint: DeviceIdentityEvidence.CheckpointIdentity?
         if fm.fileExists(atPath: databaseURL.path) {
             database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"))
+            // Read checkpoint identity from the standalone copy, never the live file.
+            checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
             // Inventory sidecars, but do not copy live WAL/SHM independently: they
             // can change between reads. The online snapshot is the coherent copy.
@@ -187,12 +191,17 @@ enum PersistenceDiagnostics {
                 try record("sleep-recovery/" + url.lastPathComponent)
             }
         }
+        // Optional identity evidence for the upgrade verifier. Contains only a
+        // salted SHA-256 of the paired-band identifier, never the raw value.
+        let deviceIdentity = DeviceIdentityEvidence.make(
+            identifier: DeviceIdentityEvidence.preferredBandID(preferences: preferences, defaults: defaults),
+            checkpoint: checkpoint)
         let manifest = Manifest(formatVersion: 1, purpose: fullBackup ? "strap-backup" : "diagnostics", createdAt: Date(),
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
             files: files.sorted { $0.path < $1.path }, persistedRecords: inventory(safe), missing: missing,
             note: "Versioned persisted-record snapshot; health data is private. Source sidecar checksums are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
-            deviceFingerprint: deviceFingerprint(folder: folder))
+            deviceIdentity: deviceIdentity)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -209,27 +218,6 @@ enum PersistenceDiagnostics {
             try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate)
             return destination
         } catch { try? fm.removeItem(at: destination); throw error }
-    }
-
-    /// SHA-256 digest of the sync-checkpoint device_identifier, or nil if
-    /// unavailable. The raw identifier is never stored or returned; only the
-    /// digest is used as a privacy-preserving cross-upgrade device fingerprint.
-    static func deviceFingerprint(folder: URL) -> String? {
-        let db = folder.appendingPathComponent("history.sqlite")
-        guard FileManager.default.fileExists(atPath: db.path) else { return nil }
-        var pointer: OpaquePointer?
-        guard sqlite3_open_v2(db.path, &pointer, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_close(pointer) }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(pointer, "SELECT device_identifier FROM history_sync_checkpoint LIMIT 1", -1, &stmt, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        guard sqlite3_column_type(stmt, 0) != SQLITE_NULL else { return nil }
-        guard let cstr = sqlite3_column_text(stmt, 0) else { return nil }
-        let id = String(cString: cstr)
-        guard !id.isEmpty else { return nil }
-        let data = Data(id.utf8)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     static func snapshot(_ source: URL, to destination: URL) throws -> DatabaseRecord {
