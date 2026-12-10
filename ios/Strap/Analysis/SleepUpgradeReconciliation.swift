@@ -259,12 +259,11 @@ enum SleepUpgradeReconciliation {
 
     static let steadyHydrationWindowSeconds = 72 * 3600
     static let maxUpgradeHydrationWindowSeconds = 14 * 24 * 3600
-    private static let preOnsetHydrationPaddingSeconds = 12 * 3600
-
-    /// Expands SQLite hydration beyond the steady-state 72h window while an
-    /// upgrade reconciliation is pending so multi-day historical sessions and
-    /// DayMetrics (such as nights 3-14 days ago) are genuinely re-evaluated
-    /// from durable SQLite rows rather than clipped at the 72h boundary.
+    /// A missing calendar day may have no saved session or DayMetrics at all.
+    /// Audit the entire bounded archive horizon on an actual upgrade, rather
+    /// than deriving coverage from the very cache that is being repaired.
+    /// The SQLite query anchors this duration to its durable newest timestamp.
+    /// Never interpret absence of rows as a recovered night.
     static func hydrationWindowSeconds(
         upgradePending: Bool,
         summary: CaptureSummary?,
@@ -272,41 +271,18 @@ enum SleepUpgradeReconciliation {
         referenceUnix: Int = Int(Date().timeIntervalSince1970),
         calendar: Calendar = .current
     ) -> Int {
-        guard upgradePending else { return steadyHydrationWindowSeconds }
-        let anchor = max(referenceUnix, summary?.lastUnix ?? 0)
-        guard anchor > 0 else { return maxUpgradeHydrationWindowSeconds }
-        let horizonFloor = max(1, anchor - maxUpgradeHydrationWindowSeconds)
-        var candidateStarts: [Int] = []
-        for session in summary?.sleepSessions ?? [] {
-            let start = min(session.startUnix, session.sourceStartUnix)
-            if start >= horizonFloor { candidateStarts.append(start) }
-        }
-        for day in days {
-            if let start = day.sleepStartUnix, start >= horizonFloor {
-                candidateStarts.append(start)
-            } else if day.state != "sleep" || day.sleepDurationReliable != true || day.sleepPerformancePct == nil,
-                      let dayStart = dayStartUnix(for: day.dateKey, calendar: calendar),
-                      dayStart >= horizonFloor {
-                candidateStarts.append(dayStart)
-            }
-        }
-        guard let earliest = candidateStarts.min() else {
-            return maxUpgradeHydrationWindowSeconds
-        }
-        let needed = anchor - earliest + preOnsetHydrationPaddingSeconds
-        return min(maxUpgradeHydrationWindowSeconds, max(steadyHydrationWindowSeconds, needed))
+        upgradePending ? maxUpgradeHydrationWindowSeconds : steadyHydrationWindowSeconds
     }
 
-    private static func dayStartUnix(for dateKey: String, calendar: Calendar) -> Int? {
-        let parts = dateKey.split(separator: "-")
-        guard parts.count == 3,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let day = Int(parts[2]),
-              let date = calendar.date(from: DateComponents(year: year, month: month, day: day)) else {
-            return nil
-        }
-        return Int(calendar.startOfDay(for: date).timeIntervalSince1970)
+    /// Presentation and publication share the same nil fallback and validity
+    /// rule. A present but invalid primary score must not become a fake 0/100
+    /// or silently borrow an older estimate.
+    static func displaySleepPerformance(
+        report: Double?, estimated: Double?, pending: Bool
+    ) -> Double? {
+        guard !pending, let score = report ?? estimated,
+              score.isFinite, (0...100).contains(score) else { return nil }
+        return score
     }
 
     /// Only genuine upgrade or cross-store mismatch reasons arm score
@@ -337,8 +313,9 @@ enum SleepUpgradeReconciliation {
               session.isComplete || session.isEdited || session.nearCompleteAsleepHours != nil else {
             return false
         }
-        let score = sleepAnalysis?.performancePct ?? estimatedSleepPerformance
-        guard let score, score.isFinite, (0...100).contains(score) else {
+        guard displaySleepPerformance(report: sleepAnalysis?.performancePct,
+                                      estimated: estimatedSleepPerformance,
+                                      pending: false) != nil else {
             return false
         }
         let matchedDay = DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
@@ -473,6 +450,13 @@ enum SleepUpgradeReconciliation {
             return .reconcileCanonicalHistory
         }
         return .attemptSettlement
+    }
+
+    /// Eligibility is not persistence. An asynchronous write must succeed
+    /// and the settlement must still be eligible at callback time.
+    static func canFinalizeSettlement(snapshotSaved: Bool, initial: UpgradeSettlement,
+                                      final: UpgradeSettlement) -> Bool {
+        snapshotSaved && initial.persistReconciledStamp && final.persistReconciledStamp
     }
 
     /// Determines whether upgrade reconciliation has genuinely settled and is safe

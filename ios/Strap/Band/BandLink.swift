@@ -1403,7 +1403,7 @@ final class BandLink: NSObject, ObservableObject {
         historyNeedsHydration = false
         let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
         let hydrationWindow = SleepUpgradeReconciliation.hydrationWindowSeconds(
-            upgradePending: upgradeReconciliationPending,
+            upgradePending: upgradeReconciliationPending && upgradeWithholdsStaleScores,
             summary: summary,
             days: days
         )
@@ -1937,15 +1937,9 @@ final class BandLink: NSObject, ObservableObject {
                 analyzedLastUnix: nil
             )
             refreshUpgradePresentationFlags()
+            // Presentation may release independently above. Durable pending
+            // state is cleared exclusively by the acknowledged snapshot callback.
             attemptUpgradeSettlementIfReady(samples: [])
-            if upgradeReconciliationPending,
-               !hasUnsavedArchiveRecords,
-               !hasIncompleteHistory,
-               !upgradeSettlementLocalWorkPending {
-                upgradeReconciliationPending = false
-                upgradeWithholdsStaleScores = false
-                refreshUpgradePresentationFlags()
-            }
             return
         }
         fullRecalcRetryAttempts = SleepPublicationGuard.initialFullRecalcRetryAttempts(
@@ -5910,7 +5904,13 @@ final class BandLink: NSObject, ObservableObject {
                   self.sleepPublicationGeneration == publishedGeneration,
                   self.canonicalSleepGeneration == canonicalGeneration,
                   self.lastCanonicalReconciliation == expectedCanonicalStamp else { return }
-            guard saved, initialSettlement.persistReconciledStamp else { return }
+            guard saved else {
+                if self.upgradeReconciliationPending {
+                    BLEDiagnosticLog.shared.log("sleepUpgradeReconciliation outcome=snapshot_save_failed")
+                }
+                return
+            }
+            guard initialSettlement.persistReconciledStamp else { return }
             let finalSettlement = SleepUpgradeReconciliation.evaluateSettlement(
                 summary: self.summary,
                 days: self.days,
@@ -5920,16 +5920,28 @@ final class BandLink: NSObject, ObservableObject {
                 hasPendingLocalWork: self.upgradeSettlementLocalWorkPending,
                 canonicalPublicationCurrent: self.upgradeCanonicalPublicationCurrent
             )
-            guard finalSettlement.persistReconciledStamp else { return }
-            if let encoded = try? JSONEncoder().encode(currentStamp) {
-                UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
+            guard SleepUpgradeReconciliation.canFinalizeSettlement(
+                snapshotSaved: saved, initial: initialSettlement, final: finalSettlement
+            ) else { return }
+            guard let encoded = try? JSONEncoder().encode(currentStamp) else {
+                BLEDiagnosticLog.shared.log("sleepUpgradeReconciliation outcome=stamp_encode_failed")
+                return
             }
+            UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
             BLEDiagnosticLog.shared.log(
                 "sleepUpgradeReconciliation outcome=settled revision=\(currentStamp.buildRevision)"
             )
             if finalSettlement.clearUpgradePending {
+                let releaseExtendedWindow = self.upgradeReconciliationPending
+                    && self.upgradeWithholdsStaleScores
                 self.upgradeReconciliationPending = false
                 self.upgradeWithholdsStaleScores = false
+                if releaseExtendedWindow {
+                    // Release the writer's shared extended buffer. The next
+                    // normal foreground hydration returns to the 72h window.
+                    self.archiveWriter.discardExtendedHydration()
+                    self.historyNeedsHydration = true
+                }
             }
             if finalSettlement.clearReconcilingFlag {
                 self.refreshUpgradePresentationFlags()

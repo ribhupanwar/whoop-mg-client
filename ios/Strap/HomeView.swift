@@ -640,11 +640,13 @@ struct HomeView: View {
         if dayOffset != 0 {
             return selectedHistoricalSleepPending ? nil : selectedHistoricalScores?.sleepPercent
         }
-        guard !store.band.isReconcilingSleepUpgrade,
-              store.band.summary?.latestSleepPublicationPending != true,
-              let score = store.band.lastSleepAnalysis?.performancePct ?? store.band.estimatedSleepPerformance,
-              score.isFinite else { return nil }
-        return Int(min(100, max(0, score)).rounded())
+        let pending = store.band.isReconcilingSleepUpgrade
+            || store.band.summary?.latestSleepPublicationPending == true
+        guard let score = SleepUpgradeReconciliation.displaySleepPerformance(
+            report: store.band.lastSleepAnalysis?.performancePct,
+            estimated: store.band.estimatedSleepPerformance, pending: pending
+        ) else { return nil }
+        return Int(score.rounded())
     }
 
     private var recoveryScore: Double? {
