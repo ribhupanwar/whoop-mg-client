@@ -152,6 +152,12 @@ final class HistoryDatabase {
                                  token: String?,
                                  checkpoint: SyncCheckpoint? = nil,
                                  revisionBatches: [(source: String, frames: [[UInt8]])] = []) throws -> CommitProgress {
+        // A hydration-only request has no durable work to commit. Keep real
+        // tokens, checkpoints and revision batches on the FULL-sync path.
+        guard !rows.isEmpty || token != nil || checkpoint != nil
+                || revisionBatches.contains(where: { !$0.frames.isEmpty }) else {
+            return CommitProgress()
+        }
         func commitBatch() throws -> CommitProgress {
             let started = Date()
             var result = try transaction {
@@ -458,7 +464,7 @@ final class HistoryDatabase {
     }
     func cache<T: Encodable>(_ result: T, key: String, fingerprint: String) throws {
         let data = try encoder.encode(result)
-        let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result")
+        let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result WHERE analysis_checkpoint.fingerprint IS NOT excluded.fingerprint OR analysis_checkpoint.result IS NOT excluded.result")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
         bind(data, to: s, column: 3)
@@ -524,7 +530,10 @@ final class HistoryDatabase {
             sqlite3_bind_int64(lookup, 1, Int64(row.unix))
             let status = sqlite3_step(lookup)
             if status == SQLITE_ROW {
-                if let old = try? decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) {
+                // Exact retransmissions need neither JSON decoding nor a row
+                // rewrite. Nonidentical records still use the existing policy.
+                if let retained = try? blob(lookup, column: 0), retained != data,
+                   let old = try? decoder.decode(V18Sample.self, from: retained) {
                     if HistoricalRecordSelection.prefers(row, over: old) {
                         sqlite3_reset(update); sqlite3_clear_bindings(update)
                         bind(data, to: update, column: 1)
@@ -550,7 +559,8 @@ final class HistoryDatabase {
     }
     @discardableResult
     func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
-        try transaction { try insertLiveRR(rows) }
+        guard !rows.isEmpty else { return 0 }
+        return try transaction { try insertLiveRR(rows) }
     }
     func liveRRCount() throws -> Int {
         let statement = try prepare("SELECT COUNT(*) FROM live_rr_record")
@@ -912,7 +922,7 @@ final class HistoryDatabase {
     }
 
     private func setMetadata(_ key: String, value: String) throws {
-        let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE history_meta.value IS NOT excluded.value")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, value, -1, transient)
         guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }

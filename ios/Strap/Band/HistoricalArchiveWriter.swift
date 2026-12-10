@@ -28,12 +28,12 @@ final class HistoricalArchiveWriter {
     /// One copy-on-write buffer, shared with the returned analysis window.
     /// Owned by the serial archive queue; discarded on history changes,
     /// external SQLite writes, reopen or return to the steady window.
-    private struct ExtendedHydration {
+    private struct CachedHydration {
         let seconds: Int
         let dataVersion: Int64
         let samples: [V18Sample]
     }
-    private var extendedHydration: ExtendedHydration?
+    private var cachedHydration: CachedHydration?
     private var pending: [Int: V18Sample] = [:]
     private var pendingRevisions: [String: [[UInt8]]] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
@@ -90,37 +90,33 @@ final class HistoricalArchiveWriter {
                 let db = try self.open()
                 let boundedWindow = min(max(0, windowSeconds),
                                         SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
-                let extended = boundedWindow > SleepUpgradeReconciliation.steadyHydrationWindowSeconds
-                if extended {
-                    let version = try db.hydrationDataVersion()
-                    if let cached = self.extendedHydration,
-                       cached.seconds == boundedWindow, cached.dataVersion == version {
-                        return (samples: cached.samples, progress: progress)
-                    }
-                    self.extendedHydration = nil
-                    let samples = try db.recentSamples(windowSeconds: boundedWindow)
-                    self.noteHydration()
-                    // An external commit during the SELECT may have advanced
-                    // the archive. Do not cache a potentially older snapshot.
-                    if try db.hydrationDataVersion() == version {
-                        self.extendedHydration = ExtendedHydration(
-                            seconds: boundedWindow, dataVersion: version, samples: samples)
-                    }
-                    return (samples: samples, progress: progress)
+                // Both the steady 72h and upgrade windows can reuse a single
+                // immutable, copy-on-write snapshot. Local row changes clear
+                // it in commit(); any external SQLite commit invalidates the
+                // connection-local data_version. Never reuse across reopen.
+                let version = try db.hydrationDataVersion()
+                if let cached = self.cachedHydration,
+                   cached.seconds == boundedWindow, cached.dataVersion == version {
+                    return (samples: cached.samples, progress: progress)
                 }
-                self.extendedHydration = nil
+                self.cachedHydration = nil
                 let samples = try db.recentSamples(windowSeconds: boundedWindow)
                 self.noteHydration()
+                // Do not cache if another connection committed during the read.
+                if try db.hydrationDataVersion() == version {
+                    self.cachedHydration = CachedHydration(
+                        seconds: boundedWindow, dataVersion: version, samples: samples)
+                }
                 return (samples: samples, progress: progress)
             }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    /// Release extended hydration after durable reconciliation, without
+    /// Release the shared window after durable upgrade reconciliation, without
     /// deleting any SQLite records or scheduling another historical read.
     func discardExtendedHydration() {
-        queue.async { self.extendedHydration = nil }
+        queue.async { self.cachedHydration = nil }
     }
 
     /// Persist without loading the analysis window, especially in background.
@@ -278,7 +274,7 @@ final class HistoricalArchiveWriter {
 
     private func open() throws -> HistoryDatabase {
         if let database { return database }
-        extendedHydration = nil
+        cachedHydration = nil
         do {
             let opened = try HistoryDatabase(url: databaseURL)
             try opened.migrateLegacyJSON(at: legacyURL)
@@ -395,7 +391,7 @@ final class HistoricalArchiveWriter {
             )
             // PRAGMA data_version excludes commits on this connection.
             // Invalidate on any actual insert or replacement of V18 rows.
-            if progress.changed > 0 { extendedHydration = nil }
+            if progress.changed > 0 { cachedHydration = nil }
             // Extract and durably store full-night optical respiratory bursts per source
             // across incremental chunks so relaunches never truncate to the last 300 frames.
             for batch in orderedRevisionBatches {
