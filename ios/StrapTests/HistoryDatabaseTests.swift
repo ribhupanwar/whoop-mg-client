@@ -703,6 +703,16 @@ extension HistoryDatabaseTests {
         XCTAssertEqual(oooSnap?.opticalV26Bursts.map(\.endUnix), [UInt32(baseUnix + 39)])
         XCTAssertEqual(oooSnap?.opticalV26Bursts.first?.breathsPerMinute ?? 0, 15.0, accuracy: 0.5)
 
+        // Identical duplicate retransmission of already-persisted frames must insert 0 rows and trigger 0 rebuilds.
+        let oooDBURL = oooJSON.deletingPathExtension().appendingPathExtension("sqlite")
+        let oooDBBeforeDup = try HistoryDatabase(url: oooDBURL)
+        let dupExpect = expectation(description: "identical retransmission")
+        writerB.persistChunkReportingProgress([], token: "c2-dup", revisionBatches: [
+            HistoricalArchiveWriter.RevisionBatch(source: "BAND-OOO", frames: v26Frames)
+        ]) { _ in dupExpect.fulfill() }
+        wait(for: [dupExpect], timeout: 5.0)
+        XCTAssertNil(try oooDBBeforeDup.opticalRespiratoryBurstDirtyState(source: "BAND-OOO"))
+
         // True conflicting same-unix payload must invalidate the derived 40s burst
         // on rebuild while retaining raw revision_evidence rows.
         var conflicting = v26Frames[15]
@@ -712,8 +722,86 @@ extension HistoryDatabaseTests {
             HistoricalArchiveWriter.RevisionBatch(source: "BAND-OOO", frames: [conflicting])
         ]) { _ in e4.fulfill() }
         wait(for: [e4], timeout: 5.0)
-        let oooDB = try HistoryDatabase(url: oooJSON.deletingPathExtension().appendingPathExtension("sqlite"))
+
+        let oooDBMid = try HistoryDatabase(url: oooDBURL)
+        // Before coalesced rebuild completes: raw evidence is already durable (41 frames) and dirty bursts refuse publication.
+        XCTAssertEqual(try oooDBMid.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+        XCTAssertThrowsError(try oooDBMid.opticalRespiratoryBursts(source: "BAND-OOO"))
+
+        let flushExp = expectation(description: "coalesced rebuild flush")
+        writerB.flush { flushRes in
+            XCTAssertNoThrow(try flushRes.get())
+            flushExp.fulfill()
+        }
+        wait(for: [flushExp], timeout: 5.0)
+
+        let oooDB = try HistoryDatabase(url: oooDBURL)
         XCTAssertTrue(try oooDB.opticalRespiratoryBursts(source: "BAND-OOO").v26.isEmpty)
         XCTAssertEqual(try oooDB.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+    }
+
+    func testOpticalBurstRebuildRetainsMoreThan128BurstsUpTo2048Limit() throws {
+        let baseUnix = 1_800_100_000
+        let totalBursts = 140
+        let frames = makeCleanV26RespiratoryFrames(startUnix: baseUnix, count: totalBursts * 40)
+        let db = try HistoryDatabase(url: url)
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-140", frames: frames)
+        XCTAssertEqual(try db.opticalRespiratoryBurstDirtyState(source: "BAND-140"),
+                       .range(minUnix: UInt32(baseUnix), maxUnix: UInt32(baseUnix + totalBursts * 40 - 1)))
+
+        let rebuilt = try db.rebuildOpticalRespiratoryBurstsFromRevisionEvidence(source: "BAND-140")
+        // Underlying physiological detector keeps its 128-item rolling property unchanged,
+        // while SQLite rebuild retains all 140 bursts (up to 2048 per revision).
+        XCTAssertEqual(rebuilt.v26.acceptedBursts.count, 128)
+        let persisted = try db.opticalRespiratoryBursts(source: "BAND-140", limitPerRevision: 2048)
+        XCTAssertEqual(persisted.v26.count, totalBursts)
+        XCTAssertEqual(persisted.v26.first?.endUnix, UInt32(baseUnix + 39))
+        XCTAssertEqual(persisted.v26.last?.endUnix, UInt32(baseUnix + totalBursts * 40 - 1))
+        XCTAssertNil(try db.opticalRespiratoryBurstDirtyState(source: "BAND-140"))
+    }
+
+    func testIdenticalRetransmissionAndDirtyFailureRetryPreserveIntegrity() throws {
+        let baseUnix = 1_800_200_000
+        let frames80 = makeCleanV26RespiratoryFrames(startUnix: baseUnix, count: 80)
+        let db = try HistoryDatabase(url: url)
+
+        // First sequential chunk [0..<40] marks dirty and rebuilds cleanly once.
+        let p1 = try db.commitReportingProgress(
+            [], token: "t1",
+            revisionBatches: [(source: "BAND-DIRTY", frames: Array(frames80[0..<40]))]
+        )
+        XCTAssertEqual(p1.insertedOpticalSources, ["BAND-DIRTY"])
+        _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: "BAND-DIRTY")
+        let countAfterFirst = db.opticalBurstRebuildCount
+        XCTAssertEqual(countAfterFirst, 1)
+        XCTAssertNil(try db.opticalRespiratoryBurstDirtyState(source: "BAND-DIRTY"))
+
+        // Identical retransmission of the exact same 40 frames must NOT dirty or trigger any rebuild.
+        let pDup = try db.commitReportingProgress(
+            [], token: "t1-dup",
+            revisionBatches: [(source: "BAND-DIRTY", frames: Array(frames80[0..<40]))]
+        )
+        XCTAssertTrue(pDup.insertedOpticalSources.isEmpty)
+        XCTAssertNil(try db.opticalRespiratoryBurstDirtyState(source: "BAND-DIRTY"))
+        XCTAssertNil(try db.ensureOpticalRespiratoryBurstsCurrent(source: "BAND-DIRTY"))
+        XCTAssertEqual(db.opticalBurstRebuildCount, countAfterFirst)
+
+        // Append second burst [40..<80] while injecting rebuild failure: dirty state stays set and
+        // opticalRespiratoryBursts must throw rather than return only the partial/stale candidate.
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-DIRTY", frames: Array(frames80[40..<80]))
+        XCTAssertEqual(try db.opticalRespiratoryBurstDirtyState(source: "BAND-DIRTY"),
+                       .range(minUnix: UInt32(baseUnix + 40), maxUnix: UInt32(baseUnix + 79)))
+
+        db.opticalBurstRebuildErrorForTesting = HistoryDatabase.Failure(message: "injected optical failure")
+        XCTAssertThrowsError(try db.ensureOpticalRespiratoryBurstsCurrent(source: "BAND-DIRTY"))
+        XCTAssertNotNil(try db.opticalRespiratoryBurstDirtyState(source: "BAND-DIRTY"))
+        XCTAssertThrowsError(try db.opticalRespiratoryBursts(source: "BAND-DIRTY"))
+
+        // Retry succeeds cleanly once the transient error clears.
+        db.opticalBurstRebuildErrorForTesting = nil
+        _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: "BAND-DIRTY")
+        XCTAssertNil(try db.opticalRespiratoryBurstDirtyState(source: "BAND-DIRTY"))
+        let bursts = try db.opticalRespiratoryBursts(source: "BAND-DIRTY").v26
+        XCTAssertEqual(bursts.map(\.endUnix), [UInt32(baseUnix + 39), UInt32(baseUnix + 79)])
     }
 }

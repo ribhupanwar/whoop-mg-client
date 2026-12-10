@@ -47,6 +47,9 @@ final class HistoricalArchiveWriter {
     private var streamingV20RespBySource: [String: V20OpticalRespiratoryEvidence] = [:]
     private var streamingV26LastUnixBySource: [String: UInt32] = [:]
     private var streamingV20LastUnixBySource: [String: UInt32] = [:]
+    private var pendingOpticalRebuildSources: Set<String> = []
+    private var scheduledOpticalRebuildWorkItem: DispatchWorkItem?
+    private var lastOpticalRebuildErrorBySource: [String: Error] = [:]
 
     init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
@@ -209,7 +212,16 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 let db = try self.open()
-                _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: source)
+                if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(source: source) {
+                    if ensured.didRebuildFromRaw {
+                        self.streamingV26RespBySource[source] = ensured.v26
+                        self.streamingV20RespBySource[source] = ensured.v20
+                        self.streamingV26LastUnixBySource[source] = try db.revisionEvidenceLatest(source: source, revision: 26).map { UInt32(max(0, $0)) }
+                        self.streamingV20LastUnixBySource[source] = try db.revisionEvidenceLatest(source: source, revision: 20).map { UInt32(max(0, $0)) }
+                    }
+                }
+                self.pendingOpticalRebuildSources.remove(source)
+                self.lastOpticalRebuildErrorBySource.removeValue(forKey: source)
                 let counts = try db.revisionEvidenceCounts(source: source)
                 let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
                 let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
@@ -219,6 +231,9 @@ final class HistoricalArchiveWriter {
                     opticalV26Bursts: bursts.v26,
                     opticalV20Bursts: bursts.v20
                 )
+            }
+            if case .failure(let error) = result {
+                self.lastOpticalRebuildErrorBySource[source] = error
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -255,9 +270,52 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 _ = try self.commit([], token: nil)
-                return try self.commitLiveRR([])
+                let liveCount = try self.commitLiveRR([])
+                try self.drainPendingOpticalBurstRebuilds(throwingOnFailure: true)
+                return liveCount
             }
             DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func scheduleCoalescedOpticalBurstRebuild() {
+        guard !pendingOpticalRebuildSources.isEmpty, scheduledOpticalRebuildWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scheduledOpticalRebuildWorkItem = nil
+            try? self.drainPendingOpticalBurstRebuilds(throwingOnFailure: false)
+        }
+        scheduledOpticalRebuildWorkItem = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(25), execute: work)
+    }
+
+    private func drainPendingOpticalBurstRebuilds(throwingOnFailure: Bool) throws {
+        scheduledOpticalRebuildWorkItem?.cancel()
+        scheduledOpticalRebuildWorkItem = nil
+        let sources = pendingOpticalRebuildSources.sorted()
+        guard !sources.isEmpty else { return }
+        let opened = try open()
+        var firstError: Error?
+        for source in sources {
+            do {
+                if let ensured = try opened.ensureOpticalRespiratoryBurstsCurrent(source: source) {
+                    if ensured.didRebuildFromRaw {
+                        streamingV26RespBySource[source] = ensured.v26
+                        streamingV20RespBySource[source] = ensured.v20
+                        streamingV26LastUnixBySource[source] = try opened.revisionEvidenceLatest(source: source, revision: 26).map { UInt32(max(0, $0)) }
+                        streamingV20LastUnixBySource[source] = try opened.revisionEvidenceLatest(source: source, revision: 20).map { UInt32(max(0, $0)) }
+                    }
+                }
+                pendingOpticalRebuildSources.remove(source)
+                lastOpticalRebuildErrorBySource.removeValue(forKey: source)
+            } catch {
+                BLEDiagnosticLog.shared.log("coalesced optical burst rebuild failed source=\(source) error=\(error.localizedDescription)")
+                lastOpticalRebuildErrorBySource[source] = error
+                if firstError == nil { firstError = error }
+            }
+        }
+        if throwingOnFailure, let firstError {
+            throw firstError
         }
     }
     private func commitLiveRR(_ records: [LiveRRRecord]) throws -> Int {
@@ -390,6 +448,17 @@ final class HistoricalArchiveWriter {
             }
         do {
             let opened = try open()
+            var wasDirtyOrStaleBySource: [String: Bool] = [:]
+            var hadPriorV26BeforeCommit: [String: Bool] = [:]
+            var hadPriorV20BeforeCommit: [String: Bool] = [:]
+            for batch in orderedRevisionBatches {
+                let dirty = try opened.opticalRespiratoryBurstDirtyState(source: batch.source)
+                let recipe = try opened.opticalRespiratoryBurstRecipe(source: batch.source)
+                wasDirtyOrStaleBySource[batch.source] = (dirty != nil) || (recipe != HistoryDatabase.opticalRespiratoryBurstRecipe)
+                hadPriorV26BeforeCommit[batch.source] = (try opened.revisionEvidenceLatest(source: batch.source, revision: 26)) != nil
+                hadPriorV20BeforeCommit[batch.source] = (try opened.revisionEvidenceLatest(source: batch.source, revision: 20)) != nil
+            }
+
             let progress = try opened.commitReportingProgress(
                 Array(pending.values),
                 token: token,
@@ -399,16 +468,29 @@ final class HistoricalArchiveWriter {
             // PRAGMA data_version excludes commits on this connection.
             // Invalidate on any actual insert or replacement of V18 rows.
             if progress.changed > 0 { extendedHydration = nil }
-            // Extract and durably store full-night optical respiratory bursts per source in
-            // strict chronological order across chunks so relaunches or out-of-order BLE chunks
-            // never truncate or drop valid bursts.
+            pending.removeAll(keepingCapacity: true)
+            pendingRevisions.removeAll(keepingCapacity: true)
+
+            // Maintain derived optical respiratory bursts after durable Phase 1 commit so raw durability
+            // and BLE ACK progress never stall or lose state. Identical retransmissions insert zero new
+            // optical frames and skip rebuilds; out-of-order / dirty / cold batches coalesce asynchronously.
             for batch in orderedRevisionBatches {
-                if let migration = try? opened.ensureOpticalRespiratoryBurstsCurrent(source: batch.source),
-                   migration.didRebuildFromRaw {
-                    streamingV26RespBySource[batch.source] = migration.v26
-                    streamingV20RespBySource[batch.source] = migration.v20
-                    streamingV26LastUnixBySource[batch.source] = try? opened.revisionEvidenceLatest(source: batch.source, revision: 26).map { UInt32(max(0, $0)) }
-                    streamingV20LastUnixBySource[batch.source] = try? opened.revisionEvidenceLatest(source: batch.source, revision: 20).map { UInt32(max(0, $0)) }
+                let insertedNewOptical = progress.insertedOpticalSources.contains(batch.source)
+                let wasDirtyOrStale = wasDirtyOrStaleBySource[batch.source] ?? false
+
+                if !insertedNewOptical {
+                    if wasDirtyOrStale {
+                        pendingOpticalRebuildSources.insert(batch.source)
+                        scheduleCoalescedOpticalBurstRebuild()
+                    }
+                    continue
+                }
+
+                if wasDirtyOrStale {
+                    streamingV26RespBySource[batch.source] = nil
+                    streamingV20RespBySource[batch.source] = nil
+                    pendingOpticalRebuildSources.insert(batch.source)
+                    scheduleCoalescedOpticalBurstRebuild()
                     continue
                 }
 
@@ -435,33 +517,36 @@ final class HistoricalArchiveWriter {
                 let prevV20Last = streamingV20LastUnixBySource[batch.source]
                 let v26OutOfOrder = prevV26Last.flatMap { lastU in v26Decoded.first.map { $0.rec.header.unix <= lastU } } ?? false
                 let v20OutOfOrder = prevV20Last.flatMap { lastU in v20Decoded.first.map { $0.rec.header.unix <= lastU } } ?? false
-                // Also rebuild from durable revision_evidence if streaming memory is cold (post-relaunch)
-                // and a prior optical history already exists in revision_evidence, preserving cross-launch boundaries.
+
+                // Cold post-relaunch sequential writes also coalesce through the bounded range rebuild
+                // so a tail chunk seamlessly bridges across the previous session's trailing second.
                 let coldBoundaryV26 = !v26Decoded.isEmpty && prevV26Last == nil
-                    && ((try? opened.hasOpticalRevisionEvidence(source: batch.source)) ?? false)
+                    && (hadPriorV26BeforeCommit[batch.source] ?? false)
                     && streamingV26RespBySource[batch.source] == nil
                 let coldBoundaryV20 = !v20Decoded.isEmpty && prevV20Last == nil
-                    && ((try? opened.hasOpticalRevisionEvidence(source: batch.source)) ?? false)
+                    && (hadPriorV20BeforeCommit[batch.source] ?? false)
                     && streamingV20RespBySource[batch.source] == nil
 
                 if v26OutOfOrder || v20OutOfOrder || coldBoundaryV26 || coldBoundaryV20 {
-                    if let rebuilt = try? opened.rebuildOpticalRespiratoryBurstsFromRevisionEvidence(source: batch.source) {
-                        streamingV26RespBySource[batch.source] = rebuilt.v26
-                        streamingV20RespBySource[batch.source] = rebuilt.v20
-                        if let max26 = v26Decoded.last?.rec.header.unix {
-                            streamingV26LastUnixBySource[batch.source] = max(prevV26Last ?? max26, max26)
-                        }
-                        if let max20 = v20Decoded.last?.rec.header.unix {
-                            streamingV20LastUnixBySource[batch.source] = max(prevV20Last ?? max20, max20)
-                        }
+                    streamingV26RespBySource[batch.source] = nil
+                    streamingV20RespBySource[batch.source] = nil
+                    if let max26 = v26Decoded.last?.rec.header.unix {
+                        streamingV26LastUnixBySource[batch.source] = max(prevV26Last ?? max26, max26)
                     }
+                    if let max20 = v20Decoded.last?.rec.header.unix {
+                        streamingV20LastUnixBySource[batch.source] = max(prevV20Last ?? max20, max20)
+                    }
+                    pendingOpticalRebuildSources.insert(batch.source)
+                    scheduleCoalescedOpticalBurstRebuild()
                     continue
                 }
 
                 var v26State = streamingV26RespBySource[batch.source] ?? V26RespiratoryEvidence()
                 var v20State = streamingV20RespBySource[batch.source] ?? V20OpticalRespiratoryEvidence()
-                let prevV26End = v26State.acceptedBursts.last?.endUnix
-                let prevV20End = v20State.acceptedBursts.last?.endUnix
+                var newV26: [V26RespiratoryEvidence.Candidate] = []
+                var newV20: [V20OpticalRespiratoryEvidence.Candidate] = []
+                var lastNewV26End = v26State.acceptedBursts.last?.endUnix
+                var lastNewV20End = v20State.acceptedBursts.last?.endUnix
 
                 var idx26 = 0
                 while idx26 < v26Decoded.count {
@@ -473,7 +558,14 @@ final class HistoricalArchiveWriter {
                         if v26Decoded[j].raw != firstRaw { conflicted = true }
                         j += 1
                     }
-                    if !conflicted { v26State.ingest(v26Decoded[idx26].rec) }
+                    if !conflicted {
+                        v26State.ingest(v26Decoded[idx26].rec)
+                        if let cand = v26State.acceptedBursts.last,
+                           lastNewV26End.map({ cand.endUnix > $0 }) ?? true {
+                            newV26.append(cand)
+                            lastNewV26End = cand.endUnix
+                        }
+                    }
                     idx26 = j
                 }
 
@@ -487,7 +579,14 @@ final class HistoricalArchiveWriter {
                         if v20Decoded[j].raw != firstRaw { conflicted = true }
                         j += 1
                     }
-                    if !conflicted { v20State.ingest(v20Decoded[idx20].rec) }
+                    if !conflicted {
+                        v20State.ingest(v20Decoded[idx20].rec)
+                        if let cand = v20State.acceptedBursts.last,
+                           lastNewV20End.map({ cand.endUnix > $0 }) ?? true {
+                            newV20.append(cand)
+                            lastNewV20End = cand.endUnix
+                        }
+                    }
                     idx20 = j
                 }
 
@@ -495,14 +594,24 @@ final class HistoricalArchiveWriter {
                 streamingV20RespBySource[batch.source] = v20State
                 if let max26 = v26Decoded.last?.rec.header.unix { streamingV26LastUnixBySource[batch.source] = max26 }
                 if let max20 = v20Decoded.last?.rec.header.unix { streamingV20LastUnixBySource[batch.source] = max20 }
-                let newV26 = prevV26End.map { cut in v26State.acceptedBursts.filter { $0.endUnix > cut } } ?? v26State.acceptedBursts
-                let newV20 = prevV20End.map { cut in v20State.acceptedBursts.filter { $0.endUnix > cut } } ?? v20State.acceptedBursts
-                if !newV26.isEmpty || !newV20.isEmpty {
-                    _ = try? opened.commitOpticalRespiratoryBursts(source: batch.source, v26: newV26, v20: newV20)
+
+                do {
+                    _ = try opened.commitOpticalRespiratoryBursts(
+                        source: batch.source,
+                        v26: newV26,
+                        v20: newV20,
+                        clearDirtyIfCurrent: true
+                    )
+                    lastOpticalRebuildErrorBySource.removeValue(forKey: batch.source)
+                } catch {
+                    BLEDiagnosticLog.shared.log("sequential optical burst commit failed source=\(batch.source) error=\(error.localizedDescription)")
+                    lastOpticalRebuildErrorBySource[batch.source] = error
+                    streamingV26RespBySource[batch.source] = nil
+                    streamingV20RespBySource[batch.source] = nil
+                    pendingOpticalRebuildSources.insert(batch.source)
+                    scheduleCoalescedOpticalBurstRebuild()
                 }
             }
-            pending.removeAll(keepingCapacity: true)
-            pendingRevisions.removeAll(keepingCapacity: true)
             return progress
         } catch {
             // Reopen after a storage failure: don't reuse a connection whose

@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 @testable import Strap
 
 final class ClientIntelligencePhase2Tests: XCTestCase {
@@ -1049,5 +1050,85 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 5.0) { bandRR4.completedOpticalBursts.count == 2 })
         XCTAssertEqual(bandRR4.completedOpticalBursts.first?.endUnix, earlyBurst.endUnix)
         XCTAssertEqual(bandRR4.completedOpticalBursts.last?.endUnix, lateBurst.endUnix)
+
+        // F. Shifted 40s phase in bounded local recentFrames must NOT discard valid persisted bursts.
+        var contiguous80V26: [[UInt8]] = []
+        for s in 0..<80 {
+            var v26 = [UInt8](repeating: 0, count: 76)
+            v26[0] = 0x2F; v26[1] = 26; v26[2] = 0x80
+            writeU32(UInt32(1000 + s), into: &v26, offset: 3)
+            writeU32(UInt32(baseUnix + s), into: &v26, offset: 7)
+            let mod = sin(2.0 * Double.pi * Double(s) / 4.0)
+            let baseline = 5000.0 + 200.0 * mod
+            let amplitude = 1000.0 + 300.0 * mod
+            let codes = (0..<25).map { i -> Int32 in
+                Int32((baseline + amplitude * sin(2.0 * Double.pi * Double(i) / 25.0)).rounded())
+            }
+            writeU32(UInt32(bitPattern: codes[0]), into: &v26, offset: 15)
+            for j in 1..<25 {
+                writeU16(UInt16(bitPattern: Int16(codes[j] - codes[j - 1])), into: &v26, offset: 19 + 2 * (j - 1))
+            }
+            writeU32(Float(0.01).bitPattern, into: &v26, offset: 67)
+            v26[74] = 1
+            contiguous80V26.append(v26)
+        }
+        var canonicalResp = V26RespiratoryEvidence()
+        for f in contiguous80V26 { canonicalResp.ingest(Gen5V26Record.decode(f)!) }
+        XCTAssertEqual(canonicalResp.acceptedBursts.map(\.endUnix), [UInt32(baseUnix + 39), UInt32(baseUnix + 79)])
+        // Shifted recentFrames starts mid-window at offset +16 (so local replay peaks at +55 instead of +39/+79).
+        let shiftedRecent = Array(contiguous80V26[16..<80])
+        let phaseSnap = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-PHASE",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            samples: [],
+            deepFrames: shiftedRecent,
+            persistedV26Bursts: canonicalResp.acceptedBursts
+        )
+        XCTAssertEqual(phaseSnap.v26RespiratoryBursts.map(\.endUnix),
+                       [UInt32(baseUnix + 39), UInt32(baseUnix + 79)],
+                       "Persisted bursts must survive bounded local replay starting on a different 40s phase")
+
+        // G. BandLink generation-safe reconciliation prunes removed/empty snapshots while keeping newer live bursts.
+        var ledger = BandLink.OpticalBurstReconciliationLedger()
+        let b1 = V26RespiratoryEvidence.Candidate(endUnix: UInt32(baseUnix + 39), breathsPerMinute: 15.0, intensityConcentration: 0.80, amplitudeConcentration: 0.78, morphology: nil)
+        let b2 = V26RespiratoryEvidence.Candidate(endUnix: UInt32(baseUnix + 79), breathsPerMinute: 15.0, intensityConcentration: 0.80, amplitudeConcentration: 0.78, morphology: nil)
+        let b3 = V26RespiratoryEvidence.Candidate(endUnix: UInt32(baseUnix + 119), breathsPerMinute: 16.0, intensityConcentration: 0.82, amplitudeConcentration: 0.79, morphology: nil)
+        ledger.recordLive(v26: [b1, b2])
+        let preSnapshotEpoch = ledger.currentEpoch
+        // Empty authoritative snapshot with no newer live arrivals clears stale bursts cleanly.
+        let cleared = ledger.reconcile(authoritativeV26: [], authoritativeV20: [], minLiveEpochExclusive: preSnapshotEpoch)
+        XCTAssertTrue(cleared.v26.isEmpty)
+
+        // Newer live arrival after snapshot capture survives authoritative replacement of older stale items.
+        ledger.recordLive(v26: [b1, b2])
+        let readEpoch = ledger.currentEpoch
+        ledger.recordLive(v26: [b3])
+        let reconciled = ledger.reconcile(authoritativeV26: [b1], authoritativeV20: [], minLiveEpochExclusive: readEpoch)
+        XCTAssertEqual(reconciled.v26.map(\.endUnix), [b1.endUnix, b3.endUnix])
+
+        // H. BandLink end-to-end failed rebuild clears stale published bursts rather than leaving them active.
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-RR4", frames: Array(contiguous80V26[0..<40]))
+        var triggerDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(sqliteURL.path, &triggerDB, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(triggerDB, "CREATE TRIGGER fail_burst_rebuild BEFORE INSERT ON optical_respiratory_burst BEGIN SELECT RAISE(ABORT, 'injected rebuild failure'); END;", nil, nil, nil),
+            SQLITE_OK
+        )
+        sqlite3_close(triggerDB)
+
+        bandRR4.forceHydrateRevisionEvidenceForTesting()
+        XCTAssertTrue(waitUntil(timeout: 5.0) { bandRR4.completedOpticalBursts.isEmpty })
+        XCTAssertNil(bandRR4.respiratoryEvidenceSummary)
+
+        var recoverDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(sqliteURL.path, &recoverDB, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(recoverDB, "DROP TRIGGER IF EXISTS fail_burst_rebuild;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(recoverDB)
+
+        bandRR4.forceHydrateRevisionEvidenceForTesting()
+        XCTAssertTrue(waitUntil(timeout: 5.0) {
+            bandRR4.completedOpticalBursts.map(\.endUnix) == [UInt32(baseUnix + 39)]
+        })
     }
 }

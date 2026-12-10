@@ -1188,39 +1188,43 @@ enum PhysiologicalFeatureProvider {
                 if let rec = v26RecordsByUnix[unix] { v26Resp.ingest(rec) }
             }
 
-            let v20CoveredRange: ClosedRange<Int>? = {
-                guard let lo = v20RecordsByUnix.keys.min(), let hi = v20RecordsByUnix.keys.max(), hi - lo >= 39 else { return nil }
-                return (lo + 39)...hi
-            }()
             var v20BurstMap: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
+            var persistedV20Ends: Set<UInt32> = []
             for item in persistedV20Bursts {
                 if let cutoff, Int(item.endUnix) < cutoff { continue }
-                if let v20CoveredRange, v20CoveredRange.contains(Int(item.endUnix)),
-                   (Int(item.endUnix) - 39...Int(item.endUnix)).allSatisfy({ v20RecordsByUnix[$0] != nil }) {
-                    // Authoritative local frame replay covers the entire 40 s window; let v20Resp decide.
-                    continue
+                let windowConflict = (Int(item.endUnix) - 39...Int(item.endUnix)).contains {
+                    v20ByUnix[$0]?.hasConflictingFrames == true
                 }
+                if windowConflict { continue }
                 v20BurstMap[item.endUnix] = item
+                persistedV20Ends.insert(item.endUnix)
             }
             for item in v20Resp.acceptedBursts {
+                if !persistedV20Ends.contains(item.endUnix),
+                   persistedV20Ends.contains(where: { abs(Int($0) - Int(item.endUnix)) < 40 }) {
+                    // Bounded recentFrames replay began mid-run with a shifted 40 s phase;
+                    // preserve the canonical persisted burst instead of emitting overlapping duplicates.
+                    continue
+                }
                 v20BurstMap[item.endUnix] = item
             }
 
-            let v26CoveredRange: ClosedRange<Int>? = {
-                guard let lo = v26RecordsByUnix.keys.min(), let hi = v26RecordsByUnix.keys.max(), hi - lo >= 39 else { return nil }
-                return (lo + 39)...hi
-            }()
             var v26BurstMap: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
+            var persistedV26Ends: Set<UInt32> = []
             for item in persistedV26Bursts {
                 if let cutoff, Int(item.endUnix) < cutoff { continue }
-                if let v26CoveredRange, v26CoveredRange.contains(Int(item.endUnix)),
-                   (Int(item.endUnix) - 39...Int(item.endUnix)).allSatisfy({ v26RecordsByUnix[$0] != nil }) {
-                    // Authoritative local frame replay covers the entire 40 s window; let v26Resp decide.
-                    continue
+                let windowConflict = (Int(item.endUnix) - 39...Int(item.endUnix)).contains {
+                    v26ByUnix[$0]?.hasConflictingFrames == true
                 }
+                if windowConflict { continue }
                 v26BurstMap[item.endUnix] = item
+                persistedV26Ends.insert(item.endUnix)
             }
             for item in v26Resp.acceptedBursts {
+                if !persistedV26Ends.contains(item.endUnix),
+                   persistedV26Ends.contains(where: { abs(Int($0) - Int(item.endUnix)) < 40 }) {
+                    continue
+                }
                 v26BurstMap[item.endUnix] = item
             }
 
