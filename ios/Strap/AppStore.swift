@@ -224,7 +224,7 @@ final class AppStore: ObservableObject {
     /// Evaluated only after a completed recorded night, never as a live medical alarm.
     func checkRestingHRTrend() {
         guard defaults.bool(forKey: "strap.rhrTrendAlertsEnabled"), !isPreview,
-              !band.isAnalyzingHistory,
+              !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade,
               let night = band.recoveryNight,
               night.dateKey == JournalStore.dayKey(for: Date()),
               defaults.string(forKey: "strap.rhrTrendAlert.lastDay") != night.dateKey,
@@ -257,12 +257,13 @@ final class AppStore: ObservableObject {
 
     func checkRecoveryRecap() {
         let today = JournalStore.dayKey(for: Date())
-        guard !isPreview, !band.isAnalyzingHistory, band.recoveryNight?.dateKey == today,
+        guard !isPreview, !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade,
+              band.recoveryNight?.dateKey == today,
               let score = band.recovery.score, score.isFinite, (0...100).contains(score) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await LocalWellnessNotice.post(.recovery, id: today, defaults: self.defaults) {
-                !self.isPreview && !self.band.isAnalyzingHistory &&
+                !self.isPreview && !self.band.isAnalyzingHistory && !self.band.isReconcilingSleepUpgrade &&
                     self.band.recoveryNight?.dateKey == today && JournalStore.dayKey(for: Date()) == today &&
                     self.band.recovery.score.map { $0.isFinite && (0...100).contains($0) } == true
             }
@@ -277,7 +278,7 @@ final class AppStore: ObservableObject {
             }
             return
         }
-        guard !band.isAnalyzingHistory else { return }
+        guard !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade else { return }
         let now = Date()
         let key = JournalStore.dayKey(for: now)
         let night = band.recoveryNight.flatMap { $0.dateKey == key ? $0 : nil }
@@ -472,6 +473,27 @@ final class AppStore: ObservableObject {
         } catch { whoopImportReadError = "WHOOP import data could not be read; original bytes preserved." }
         band.sleepPlanningImports = whoopImportedDays
         band.recalculateRetainedMetrics()
+    }
+
+    /// Current-night display values follow the exact same session as Home.
+    /// A pending or stale daily row must not win over the canonical summary.
+    var latestNightDisplay: LatestNightDisplay? {
+        guard !isPreview, let session = band.latestSleepSession else { return nil }
+        let pending = band.isReconcilingSleepUpgrade || band.summary?.latestSleepPublicationPending == true
+        let day = band.recoveryNight
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: session)
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let key = day?.dateKey ?? JournalStore.dayKey(for: wake, calendar: calendar)
+        return LatestNightDisplay(dateKey: key, pending: pending,
+            recoveryScore: pending ? nil : band.recovery.score,
+            sleepPerformance: SleepUpgradeReconciliation.displaySleepPerformance(
+                report: band.lastSleepAnalysis?.performancePct,
+                estimated: band.estimatedSleepPerformance, pending: pending),
+            day: day)
+    }
+
+    func applyingLatestNight(to points: [MetricDay]) -> [MetricDay] {
+        MetricTimeline.applyingLatestNight(points, latestNight: latestNightDisplay)
     }
 
     /// Display-only union. It never writes WHOOP fields over band history.

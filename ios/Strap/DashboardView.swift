@@ -256,10 +256,14 @@ struct DashboardView: View {
         formatter.calendar = calendar
         formatter.dateFormat = "yyyy-MM-dd"
         let daysByKey = Dictionary(uniqueKeysWithValues: store.historyDays.map { ($0.dateKey, $0) })
+        let latestNight = store.latestNightDisplay
         let end = calendar.startOfDay(for: Date())
         return (0..<trendWindow).compactMap { offset -> (date: Date, score: Double?)? in
             guard let date = calendar.date(byAdding: .day, value: offset - trendWindow + 1, to: end) else { return nil }
             let key = formatter.string(from: date)
+            if let latestNight, latestNight.dateKey == key {
+                return (date: date, score: latestNight.value(.recovery))
+            }
             guard daysByKey[key] != nil else { return (date: date, score: nil) }
             let result = DatedRecovery.evaluate(day: store.band.days.last { $0.dateKey == key },
                 priorDays: store.band.days, date: date, sleepNeedHours: store.settings.sleepNeedHours,

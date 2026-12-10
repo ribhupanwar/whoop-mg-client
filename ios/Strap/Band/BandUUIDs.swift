@@ -98,9 +98,12 @@ enum BandPacket {
     static let realtimeData: UInt8 = 0x28
     static let realtimeRawData: UInt8 = 0x2B
     static let historicalData: UInt8 = 0x2F
+    static let hardwareEvent: UInt8 = 0x30
     static let metadata: UInt8 = 0x31
+    static let consoleLog: UInt8 = 0x32
     static let realtimeImuStream: UInt8 = 0x33
     static let historicalImuStream: UInt8 = 0x34
     static let puffinEventsFromStrap: UInt8 = 0x36
+    static let historyStart: UInt8 = 0x01
     static let historyEnd: UInt8 = 0x02
 }

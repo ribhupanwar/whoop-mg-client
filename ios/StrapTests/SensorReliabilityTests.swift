@@ -173,11 +173,26 @@ final class SensorReliabilityTests: XCTestCase {
     // MARK: - Fixture 6: Reconnection during history sync preserves cursors
 
     func testReconnectionPreservesHistoryContinuationFrontier() {
+        // BandLink restores this timestamp from persistent defaults. Isolate the
+        // fixture from earlier tests that completed a history drain, then verify
+        // both a genuinely clean launch and restoration of a known checkpoint.
+        let defaults = UserDefaults.standard
+        let key = "strap.history.lastComplete.v1"
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        defaults.removeObject(forKey: key)
         let link = BandLink(restoreIdentifier: nil)
-
-        // Verify clean initial state
         XCTAssertNil(link.lastHistorySyncAt)
         XCTAssertFalse(link.isSavingHistory)
+
+        let checkpoint = Date(timeIntervalSince1970: 1_765_000_000)
+        defaults.set(checkpoint, forKey: key)
+        let restored = BandLink(restoreIdentifier: nil)
+        XCTAssertEqual(restored.lastHistorySyncAt, checkpoint)
+        XCTAssertFalse(restored.isSavingHistory)
     }
 
     // MARK: - Fixture 7: App suspension and restoration options
