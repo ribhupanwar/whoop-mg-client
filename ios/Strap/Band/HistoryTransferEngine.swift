@@ -352,13 +352,16 @@ struct HistoryRecordDedupTracker: Equatable {
 
 /// HISTORY_END declares all archived packets on the history data route, not
 /// just 0x2F biometric records. Physical Gen5 captures show archived hardware
-/// events (0x30) and console logs (0x32) inside HISTORY_START / HISTORY_END.
+/// events (0x30), console logs (0x32), and Puffin battery-pack events (0x36)
+/// inside HISTORY_START / HISTORY_END. All three event/log types contribute
+/// to the declared transport total, including bursts without biometric rows.
 /// These opaque frames are retained by the raw capture writer, never converted
 /// into biometrics. Count only CRC-validated frames passed by the reassembler.
 struct HistoryBurstFrameAccounting {
     struct Evidence {
         let hasScopedBurst: Bool
         let historicalRecords: Int
+        /// Archived hardware and Puffin battery-pack event frames.
         let hardwareEvents: Int
         let consoleLogs: Int
         let distinctFrames: Int
@@ -387,7 +390,7 @@ struct HistoryBurstFrameAccounting {
     mutating func observe(_ inner: [UInt8], onDataCharacteristic: Bool) -> Bool {
         guard onDataCharacteristic, let type = inner.first,
               type == BandPacket.historicalData || type == BandPacket.hardwareEvent ||
-              type == BandPacket.consoleLog else { return false }
+              type == BandPacket.consoleLog || type == BandPacket.puffinEventsFromStrap else { return false }
         guard hasOpenBurst else {
             // Historical biometric records without a START are not evidence
             // for a later trim token. Live events/logs outside a burst are
@@ -401,7 +404,7 @@ struct HistoryBurstFrameAccounting {
         }
         switch type {
         case BandPacket.historicalData: historicalRecords += 1
-        case BandPacket.hardwareEvent: hardwareEvents += 1
+        case BandPacket.hardwareEvent, BandPacket.puffinEventsFromStrap: hardwareEvents += 1
         case BandPacket.consoleLog: consoleLogs += 1
         default: break
         }
