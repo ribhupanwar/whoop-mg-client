@@ -143,3 +143,52 @@ unknown fields. Inner 26/27 combined timing semantics remain unqualified.
 R11 exact wire offsets, R12/R19/R24/R25/R28 Gen5 schemas, R22 v8, and Format-2
 framing remain next research priorities; do not dispatch a guessed layout.
 Native compilation and fresh physical replay are separate verification gates.
+
+## Phase 5: WHOOP 5.83.0 static body and envelope evidence
+
+Independent reinspection of the owner's complete recovered ARM64 executable
+(build 805928; SHA-256
+`c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e`).
+No proprietary binary or private capture is included in the repository.
+
+- R11 reflection descriptor `0x10a978c60`; channel descriptor
+  `0x10a978c7c`. Parser body evidence from `0x101945ee8`, channel
+  offset helper `0x1018611bc`, channel parser `0x101947ec8`.
+  Body-relative 425-byte blocks begin at 0, 425, 850 and 1275. Each
+  includes a 25-byte metadata prefix, 50 signed i32 readings at +25 and
+  another 50 at +225. Ambient metadata begins at 1700, 50 signed i32
+  readings at 1709. Keep up to three zero padding bytes as observed
+  static parser-body candidate; do not infer the body start in a BLE
+  frame, actual sample count/rate, wavelengths or physical calibration.
+- Format-2 descriptor `0x10a976b44`, parser `0x10189412c`, offset
+  helper `0x1019329dc`: frame/revision at 0/1, u16 length at 2,
+  destination/source at 4/5, u16 header CRC at 6, payload at 8, category
+  selector byte at 9, trailer at length-4. Length comparison at
+  `0x101895210`; header CRC call at `0x101894d6c`; payload CRC call
+  at `0x1018953dc`. The research helper validates length and CRCs
+  but not category validity, firmware negotiation or ACK semantics.
+- In the same Swift reflection type table (31,498 nonempty descriptors
+  inspected), `StrapSensorDataType` at `0x10a976db0` names R9, R10,
+  R11, R12, R16, R17, R18, R19, R20, R21, R22, R24, R25, R26, R28.
+  Named RawDataPacketRev structures found only for 10/11/20/21.
+  `StrapSensorDataEnvelopePacket` at `0x10a976d78` retains a payload;
+  `StrapHistoricalDataPacketEntry` at `0x10a985540` has packet type,
+  frame revision, seconds, subseconds, payload CRC and data.
+  `UploadSipDataRequest` at `0x10a985024` has file URL and hardware/
+  firmware/DSP/binary revision metadata. The binary contains
+  `/pip-metrics-service/v1/sip/upload` at `0x109e84190`.
+  This is strong evidence for a raw storage/upload architecture, NOT
+  proof of every runtime path or absence of an inlined parser.
+  No R19/R24/R25/R28 body schema is established.
+- R22: current NOOP sensor and configuration documentation confirms a
+  188-byte wrapper with emitted variant at frame 21 and subversion at 22.
+  The v8 body is still unqualified. Retain the complete raw frame and
+  opaque body; never apply v9 interpretation to v8. Firmware-specific
+  readback and physical acquisition are still required.
+  Sources: https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_SENSORS.md
+  and https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_CONFIGURATION.md.
+
+New helpers are offline research only, with constructed-fixture regression
+coverage. The existing production format-1 reassembler, command handling,
+BLE activation, physiological computations, and native routing are unchanged.
+Real R11/R22/Format-2 hardware frames and native CI are not claimed.

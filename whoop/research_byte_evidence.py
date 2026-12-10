@@ -1,9 +1,10 @@
 """Read-only WHOOP 5/MG wire evidence, never a physiological estimator.
 
 References: NOOP PROTOCOL_SENSORS.md, PROTOCOL_TRANSPORT.md, issue #103.
-Format-1 paths require the existing length and CRC validator. Format-2 is
-only a documented prefix candidate; no envelope/trailer validation is claimed.
-No BLE writes, no activation, no production routing.
+Format-1 paths require the existing length and CRC validator. Format-2 has a separate CRC-checked envelope candidate from static binary evidence.
+The older prefix recognizer alone still does not validate a frame. Neither path
+establishes physical capture, session negotiation, or production routing.
+No BLE writes or activation.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import math
 import struct
 from dataclasses import dataclass
 
+from .crc import crc16_modbus, crc32
 from .framing import parse_frame
 
 
@@ -146,3 +148,114 @@ def format2_reply_prefix_candidate(data: bytes) -> Format2ReplyPrefixCandidate |
         bytes(data), _u32(data, 11), _u16(data, 15), _u32(data, 17),
         _u16(data, 28), _u32(data, 30), _u32(data, 35), data[40:],
     )
+
+# Independent static evidence: WHOOP 5.83.0 build 805928.
+# Input is an explicitly identified parser body, not an inferred wire position.
+@dataclass(frozen=True)
+class R11OpticalChannelEvidence:
+    flags: int
+    sample_count_raw: int
+    led_a_source: int
+    led_a_raw: int
+    led_b_source: int
+    led_b_raw: int
+    led_c_source: int
+    led_c_raw: int
+    pd_a_phase_source: int
+    pd_a_range_raw: int
+    pd_a_offset_raw: int
+    pd_b_phase_source: int
+    pd_b_range_raw: int
+    pd_b_offset_raw: int
+    pd_a_samples: tuple[int, ...]
+    pd_b_samples: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class R11BodyEvidence:
+    raw_body: bytes
+    channels: tuple[R11OpticalChannelEvidence, ...]
+    ambient_flags: int
+    ambient_count_raw: int
+    ambient_source: int
+    ambient_range_raw: int
+    ambient_offset_raw: int
+    ambient_samples: tuple[int, ...]
+    padding: bytes
+
+
+def r11_body_evidence(body: bytes) -> R11BodyEvidence | None:
+    """Offline fixed parser-body layout; caller must establish body identity.
+
+    Preserve raw count, all 50 positions per array, and padding. Do not infer
+    active samples, frequency, wavelength, calibration, or Gen5 routing.
+    """
+    if not 1909 <= len(body) <= 1912 or any(body[1909:]):
+        return None
+    channels = []
+    for base in (0, 425, 850, 1275):
+        fields = struct.unpack_from("<BBBH B H B H B I h B I h", body, base)
+        channels.append(R11OpticalChannelEvidence(
+            *fields, struct.unpack_from("<50i", body, base + 25),
+            struct.unpack_from("<50i", body, base + 225),
+        ))
+    ambient = struct.unpack_from("<BBBIh", body, 1700)
+    return R11BodyEvidence(
+        bytes(body), tuple(channels), *ambient,
+        struct.unpack_from("<50i", body, 1709), bytes(body[1909:]),
+    )
+
+
+@dataclass(frozen=True)
+class Format2EnvelopeEvidence:
+    raw_frame: bytes
+    destination_raw: int
+    source_raw: int
+    payload: bytes
+    category_selector_raw: int
+    payload_crc: int
+
+
+def format2_envelope_evidence(data: bytes) -> Format2EnvelopeEvidence | None:
+    """Offline envelope integrity only, not a category parser or ACK.
+
+    Static parser reads selector at frame 9, payload beginning at 8, trailer
+    at len-4. Check complete length and both CRCs. No claim that a valid
+    envelope implies an accepted category or firmware negotiation.
+    """
+    if len(data) < 14 or data[:2] != b"\xaa\x02":
+        return None
+    declared = _u16(data, 2)
+    if declared != len(data) - 8:
+        return None
+    if crc16_modbus(data[:6]) != _u16(data, 6):
+        return None
+    checksum = _u32(data, len(data) - 4)
+    payload = bytes(data[8:-4])
+    if crc32(payload) != checksum:
+        return None
+    return Format2EnvelopeEvidence(
+        bytes(data), data[4], data[5], payload, payload[1], checksum,
+    )
+
+
+@dataclass(frozen=True)
+class R22VariantEvidence:
+    raw_frame: bytes
+    version_raw: int
+    subversion_raw: int
+    opaque_body: bytes
+
+
+def r22_variant_evidence(frame: bytes) -> R22VariantEvidence | None:
+    """Retain the known 188-byte R22 wrapper without guessing variant schemas.
+
+    The first two body bytes identify the emitted version/subversion. All
+    remaining 161 bytes remain opaque here, including for v8 or future variants.
+    This function does not coerce v8 to v9 or enable a device feature flag.
+    """
+    if len(frame) != 188 or frame[8:10] != b"\x2f\x16":
+        return None
+    if parse_frame(frame) is None:
+        return None
+    return R22VariantEvidence(bytes(frame), frame[21], frame[22], bytes(frame[23:-4]))

@@ -6,7 +6,10 @@ from whoop.framing import build_frame
 from whoop.research_byte_evidence import (
     dedicated_imu_span_candidate, format2_reply_prefix_candidate,
     v18_wire_evidence, v22_metadata_evidence,
+    r11_body_evidence, format2_envelope_evidence, r22_variant_evidence,
 )
+from whoop.crc import crc16_modbus, crc32
+
 
 
 def wire(layout, length):
@@ -100,6 +103,78 @@ class TestByteEvidence(unittest.TestCase):
         self.assertIsNone(format2_reply_prefix_candidate(bytes(raw[:39])))
         raw[34] = 0
         self.assertIsNone(format2_reply_prefix_candidate(bytes(raw)))
+
+
+    def test_r11_static_body_signed_samples_and_exact_spans(self):
+        body = bytearray(1911)
+        for k, base in enumerate((0, 425, 850, 1275)):
+            struct.pack_into("<BBBH B H B H B I h B I h", body, base,
+                             k, 50, 1, 65535, 2, 1234, 3, 4321, 4,
+                             0xffffffff, -32768, 5, 0xabcdef12, -1)
+            struct.pack_into("<50i", body, base + 25, *[k * 100 + i for i in range(50)])
+            struct.pack_into("<50i", body, base + 225, *[-k * 100 - i for i in range(50)])
+        struct.pack_into("<BBBIh", body, 1700, 8, 50, 7, 0xffffffff, -9)
+        struct.pack_into("<50i", body, 1709, *[-2147483648] + [2147483647] * 49)
+        result = r11_body_evidence(bytes(body))
+        self.assertEqual(result.raw_body, bytes(body))
+        self.assertEqual(len(result.channels), 4)
+        self.assertEqual(result.padding, bytes(2))
+        for k, channel in enumerate(result.channels):
+            self.assertEqual(channel.flags, k)
+            self.assertEqual(channel.led_a_raw, 65535)
+            self.assertEqual(channel.pd_a_range_raw, 0xffffffff)
+            self.assertEqual(channel.pd_a_offset_raw, -32768)
+            self.assertEqual(channel.pd_b_offset_raw, -1)
+            self.assertEqual(channel.pd_a_samples[-1], k * 100 + 49)
+            self.assertEqual(channel.pd_b_samples[-1], -k * 100 - 49)
+        self.assertEqual(result.ambient_samples[0], -2147483648)
+        self.assertEqual(result.ambient_samples[-1], 2147483647)
+        self.assertEqual(result.ambient_offset_raw, -9)
+        self.assertEqual(result.ambient_count_raw, 50)
+        self.assertIsNone(r11_body_evidence(bytes(body[:1908])))
+        self.assertIsNotNone(r11_body_evidence(bytes(body[:1909])))
+        self.assertIsNotNone(r11_body_evidence(bytes(body) + bytes(1)))
+        self.assertIsNone(r11_body_evidence(bytes(body) + bytes(2)))
+        body[-1] = 1
+        self.assertIsNone(r11_body_evidence(bytes(body)))
+
+    def test_format2_envelope_integrity_not_production_dispatch(self):
+        payload = bytes((0x40, 1)) + bytes(range(30))
+        header = bytes((0xaa, 2)) + struct.pack("<HBB", len(payload) + 4, 1, 0)
+        frame = header + struct.pack("<H", crc16_modbus(header))
+        frame += payload + struct.pack("<I", crc32(payload))
+        result = format2_envelope_evidence(frame)
+        self.assertEqual(result.raw_frame, frame)
+        self.assertEqual(result.payload, payload)
+        self.assertEqual(result.category_selector_raw, 1)
+        self.assertEqual((result.destination_raw, result.source_raw), (1, 0))
+        self.assertEqual(result.payload_crc, crc32(payload))
+        for offset in range(len(frame)):
+            bad = bytearray(frame)
+            bad[offset] ^= 1
+            self.assertIsNone(format2_envelope_evidence(bytes(bad)))
+        self.assertIsNone(format2_envelope_evidence(frame[:-1]))
+        self.assertIsNone(format2_envelope_evidence(frame + bytes(1)))
+        self.assertIsNone(format2_envelope_evidence(build_frame(payload)))
+
+    def test_r22_v8_retained_without_v9_interpretation(self):
+        inner = wire(22, 176)
+        inner[13:15] = bytes((8, 0))
+        inner[15:] = bytes(i & 255 for i in range(161))
+        frame = build_frame(bytes(inner))
+        result = r22_variant_evidence(frame)
+        self.assertEqual((result.version_raw, result.subversion_raw), (8, 0))
+        self.assertEqual(result.opaque_body, bytes(inner[15:]))
+        self.assertEqual(result.raw_frame, frame)
+        self.assertIsNone(v22_metadata_evidence(frame))
+        inner[14] = 255
+        self.assertEqual(r22_variant_evidence(build_frame(bytes(inner))).subversion_raw, 255)
+        self.assertIsNone(r22_variant_evidence(frame[:-1]))
+        bad = bytearray(frame)
+        bad[50] ^= 1
+        self.assertIsNone(r22_variant_evidence(bytes(bad)))
+        inner[0] = 43
+        self.assertIsNone(r22_variant_evidence(build_frame(bytes(inner))))
 
 
 if __name__ == "__main__":
