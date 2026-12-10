@@ -41,7 +41,8 @@ final class Gen5V20V22Tests: XCTestCase {
                               with: [0, 0, 248, 255, 255, 255, 7, 0, 0, 0, 8, 0])
         let b = blockStart + 221
         bytes.replaceSubrange(b..<(b + 12), with: [7, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0])
-        bytes[blockStart + 421] = 0xA5
+        bytes[blockStart - 1] = 0xA5
+        bytes[2127] = 0x5A
 
         let record = try XCTUnwrap(Gen5V20Record.decode(bytes))
         XCTAssertEqual(record.sampleRateHz, 25)
@@ -49,7 +50,8 @@ final class Gen5V20V22Tests: XCTestCase {
         let block = record.blocks[4]
         XCTAssertEqual(block.sourceA, 2)
         XCTAssertEqual(block.driveA, 200)
-        XCTAssertEqual(block.reserved, 0xA5)
+        XCTAssertEqual(block.flags, 0xA5)
+        XCTAssertEqual(record.padding, 0x5A)
         XCTAssertEqual(block.detectorA.selector, 3)
         XCTAssertEqual(block.detectorA.range, 32)
         XCTAssertEqual(block.detectorA.offset, -800)
@@ -68,6 +70,55 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(quality.flatlineSlots, 1)
         bytes[blockStart] = 51
         XCTAssertNil(Gen5V20Record.decode(bytes))
+    }
+
+    func testV20LeadingFlagsAndMetadataPreserveEveryWaveformOffset() throws {
+        var bytes = [UInt8](repeating: 0, count: 2128)
+        bytes[0] = 0x2F
+        bytes[1] = 20
+        bytes[13] = 4
+        bytes[14] = 7
+        bytes[15] = 25
+        bytes[2127] = 0xE9
+        for index in 0..<5 {
+            let start = 17 + index * 422
+            bytes[start] = UInt8(0xA0 + index)
+            bytes[start + 1] = 50
+            bytes[start + 2] = 1
+            bytes[start + 3] = index == 3 ? 0 : 100
+            bytes[start + 5] = 2
+            bytes[start + 8] = 3
+            bytes[start + 15] = 4
+            for sample in 0..<50 {
+                let codeA = UInt32(1000 * (index + 1) + sample)
+                let codeB = UInt32(2000 * (index + 1) + sample)
+                for shift in 0..<4 {
+                    bytes[start + 22 + sample * 4 + shift] = UInt8(truncatingIfNeeded: codeA >> (8 * shift))
+                    bytes[start + 222 + sample * 4 + shift] = UInt8(truncatingIfNeeded: codeB >> (8 * shift))
+                }
+            }
+        }
+        let record = try XCTUnwrap(Gen5V20Record.decode(bytes))
+        XCTAssertEqual(record.afePeripheral, 4)
+        XCTAssertEqual(record.collectionConfiguration, 7)
+        XCTAssertEqual(record.padding, 0xE9)
+        XCTAssertEqual(record.rawBody, Array(bytes[13...]))
+        XCTAssertEqual(record.sampleRateHz, 25)
+        for index in 0..<5 {
+            let block = record.blocks[index]
+            XCTAssertEqual(block.flags, UInt8(0xA0 + index))
+            XCTAssertEqual(block.detectorA.selector, 3)
+            XCTAssertEqual(block.detectorB.selector, 4)
+            XCTAssertEqual(block.detectorA.samples, (0..<50).map { Optional(Int32(1000 * (index + 1) + $0)) })
+            XCTAssertEqual(block.detectorB.samples, (0..<50).map { Optional(Int32(2000 * (index + 1) + $0)) })
+            XCTAssertEqual(block.isDarkBlock, index == 3)
+        }
+        var quality = Gen5V20DrainQuality()
+        quality.record(record)
+        XCTAssertEqual(quality.darkActiveBlocks, 1)
+        XCTAssertEqual(quality.declaredSamples, 500)
+        XCTAssertEqual(quality.validSamples, 500)
+        XCTAssertEqual(quality.validSampleFraction, 1)
     }
 
     func testGen5V20RejectsInvalidLengthOrVersion() {
@@ -199,9 +250,10 @@ extension Gen5V20V22Tests {
             let detector = Gen5V20Record.Detector(selector: 1, range: changedRange ? 33 : 32,
                                                   offset: 0, samples: samples)
             return Gen5V20Record.Block(sourceA: 1, driveA: 100, sourceB: 0, driveB: 0,
-                                       detectorA: detector, detectorB: detector, reserved: 0)
+                                       detectorA: detector, detectorB: detector, flags: 0)
         }
-        return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks)
+        return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks,
+                             afePeripheral: 0, collectionConfiguration: 0, padding: 0)
     }
 
     func testV20MultiBlockPulseConsensusAndReplay() throws {

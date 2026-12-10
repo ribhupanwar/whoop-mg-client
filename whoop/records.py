@@ -28,7 +28,7 @@ V20 = 20
 V20_INNER_LEN = 2128
 V20_NUM_BLOCKS = 5
 V20_BLOCK_LEN = 422
-V20_BODY_START = 18
+V20_BODY_START = 17  # leading per-channel flags; count at +1
 
 V22 = 22
 V22_INNER_LEN = 176
@@ -607,7 +607,11 @@ class V20OpticalBlock:
     drive_b: int
     detector_a: V20Detector
     detector_b: V20Detector
-    reserved: int
+    flags: int
+
+    @property
+    def is_dark_block(self) -> bool:
+        return self.drive_a == 0 and self.drive_b == 0
 
 
 @dataclass
@@ -616,6 +620,9 @@ class V20OpticalBuffer:
     raw_body: bytes
     sample_rate_hz: int | None
     blocks: list[V20OpticalBlock]
+    afe_peripheral: int
+    collection_configuration: int
+    padding: int
 
     @property
     def unix(self) -> int:
@@ -640,17 +647,18 @@ def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
     blocks = []
     for index in range(V20_NUM_BLOCKS):
         start = V20_BODY_START + index * V20_BLOCK_LEN
-        count, source_a, drive_a, source_b, drive_b = struct.unpack_from("<BBHBH", inner, start)
+        count, source_a, drive_a, source_b, drive_b = struct.unpack_from("<BBHBH", inner, start + 1)
         if count > 50:
             return None
         blocks.append(V20OpticalBlock(
             source_a, drive_a, source_b, drive_b,
-            detector(start + 7, start + 21, count),
-            detector(start + 14, start + 221, count),
-            inner[start + 421],
+            detector(start + 8, start + 22, count),
+            detector(start + 15, start + 222, count),
+            inner[start],
         ))
     rate, = struct.unpack_from("<H", inner, 15)
-    return V20OpticalBuffer(header, inner[13:], rate or None, blocks)
+    return V20OpticalBuffer(header, inner[13:], rate or None, blocks,
+                            inner[13], inner[14], inner[2127])
 
 
 def v20_group3_alignment_candidates(inner: bytes) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None:
@@ -683,10 +691,13 @@ class V20DrainQuality:
     invalid_samples: int = 0
     saturated_samples: int = 0
     flatline_slots: int = 0
+    dark_active_blocks: int = 0
 
     def record(self, frame: V20OpticalBuffer) -> None:
         self.frames += 1
         for block in frame.blocks:
+            if block.is_dark_block and (block.detector_a.samples or block.detector_b.samples):
+                self.dark_active_blocks += 1
             for slot in (block.detector_a, block.detector_b):
                 self.invalid_samples += sum(sample is None for sample in slot.samples)
                 self.saturated_samples += slot.saturated_sample_count
