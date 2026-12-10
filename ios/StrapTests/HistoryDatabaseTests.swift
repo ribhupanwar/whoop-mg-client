@@ -560,3 +560,160 @@ extension HistoryDatabaseTests {
         XCTAssertNil(try database.metadata("last_history_chunk"))
     }
 }
+
+extension HistoryDatabaseTests {
+    private func writeLE32(_ value: UInt32, into bytes: inout [UInt8], offset: Int) {
+        bytes[offset] = UInt8(value & 0xff)
+        bytes[offset + 1] = UInt8((value >> 8) & 0xff)
+        bytes[offset + 2] = UInt8((value >> 16) & 0xff)
+        bytes[offset + 3] = UInt8((value >> 24) & 0xff)
+    }
+
+    private func writeLE16(_ value: UInt16, into bytes: inout [UInt8], offset: Int) {
+        bytes[offset] = UInt8(value & 0xff)
+        bytes[offset + 1] = UInt8((value >> 8) & 0xff)
+    }
+
+    private func makeCleanV26RespiratoryFrames(startUnix: Int, count: Int) -> [[UInt8]] {
+        (0..<count).map { s in
+            var v26 = [UInt8](repeating: 0, count: 76)
+            v26[0] = 0x2F; v26[1] = 26; v26[2] = 0x80
+            writeLE32(UInt32(200 + s), into: &v26, offset: 3)
+            writeLE32(UInt32(startUnix + s), into: &v26, offset: 7)
+            let mod = sin(2.0 * Double.pi * Double(s) / 4.0) // 15.0 breaths/min
+            let baseline = 5000.0 + 200.0 * mod
+            let amplitude = 1000.0 + 300.0 * mod
+            let codes = (0..<25).map { i -> Int32 in
+                Int32((baseline + amplitude * sin(2.0 * Double.pi * Double(i) / 25.0)).rounded())
+            }
+            writeLE32(UInt32(bitPattern: codes[0]), into: &v26, offset: 15)
+            for j in 1..<25 {
+                writeLE16(UInt16(bitPattern: Int16(codes[j] - codes[j - 1])), into: &v26, offset: 19 + 2 * (j - 1))
+            }
+            writeLE32(Float(0.01).bitPattern, into: &v26, offset: 67)
+            v26[74] = 1
+            return v26
+        }
+    }
+
+    func testLegacyOpticalBurstSchemaMigrationPreservesRawHistoryAndDropsStaleRecipeCandidates() throws {
+        // Seed a legacy pre-recipe SQLite DB (4-column optical_respiratory_burst without recipe)
+        // alongside raw history_sample and revision_evidence rows.
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let setupSQL = """
+            CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE revision_evidence (source TEXT NOT NULL, revision INTEGER NOT NULL, epoch INTEGER NOT NULL, subsec INTEGER NOT NULL, sequence INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, epoch, subsec, sequence, payload)) WITHOUT ROWID;
+            CREATE TABLE optical_respiratory_burst (source TEXT NOT NULL, revision INTEGER NOT NULL, end_unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, end_unix)) WITHOUT ROWID;
+            CREATE TABLE history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            """
+        XCTAssertEqual(sqlite3_exec(handle, setupSQL, nil, nil, nil), SQLITE_OK)
+
+        let rawRow = try JSONEncoder().encode(historySample(1_800_000_000, hr: 56, rr: [1071]))
+        let staleCandidate = V26RespiratoryEvidence.Candidate(
+            endUnix: 1_800_000_039, breathsPerMinute: 12.0,
+            intensityConcentration: 0.70, amplitudeConcentration: 0.70, morphology: nil
+        )
+        let stalePayload = try JSONEncoder().encode(staleCandidate)
+        let v24Frame = [UInt8]([0x2F, 24, 0x80, 1, 0, 0, 0, 0x80, 0x3b, 0x4b, 0x6b, 0, 0] + [UInt8](repeating: 0, count: 11))
+
+        var st: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(handle, "INSERT INTO history_sample (unix, payload) VALUES (?, ?)", -1, &st, nil), SQLITE_OK)
+        sqlite3_bind_int64(st, 1, 1_800_000_000)
+        rawRow.withUnsafeBytes { _ = sqlite3_bind_blob(st, 2, $0.baseAddress, Int32(rawRow.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+        XCTAssertEqual(sqlite3_step(st), SQLITE_DONE)
+        sqlite3_finalize(st)
+
+        XCTAssertEqual(sqlite3_prepare_v2(handle, "INSERT INTO revision_evidence (source, revision, epoch, subsec, sequence, payload) VALUES ('BAND-MIG', 24, 1800000000, 0, 1, ?)", -1, &st, nil), SQLITE_OK)
+        v24Frame.withUnsafeBytes { _ = sqlite3_bind_blob(st, 1, $0.baseAddress, Int32(v24Frame.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+        XCTAssertEqual(sqlite3_step(st), SQLITE_DONE)
+        sqlite3_finalize(st)
+
+        XCTAssertEqual(sqlite3_prepare_v2(handle, "INSERT INTO optical_respiratory_burst (source, revision, end_unix, payload) VALUES ('BAND-MIG', 26, 1800000039, ?)", -1, &st, nil), SQLITE_OK)
+        stalePayload.withUnsafeBytes { _ = sqlite3_bind_blob(st, 1, $0.baseAddress, Int32(stalePayload.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+        XCTAssertEqual(sqlite3_step(st), SQLITE_DONE)
+        sqlite3_finalize(st)
+        sqlite3_close(handle)
+
+        // Open through HistoryDatabase and run recipe currency check (simulating IPA upgrade).
+        let upgraded = try HistoryDatabase(url: url)
+        _ = try upgraded.ensureOpticalRespiratoryBurstsCurrent(source: "BAND-MIG")
+
+        // Raw history & raw revision frames are 100% preserved; stale unversioned burst cannot reappear.
+        XCTAssertEqual(try upgraded.samples(from: 0, through: Int.max).count, 1)
+        XCTAssertEqual(try upgraded.revisionEvidenceCounts(source: "BAND-MIG")[24], 1)
+        XCTAssertTrue(try upgraded.opticalRespiratoryBursts(source: "BAND-MIG").v26.isEmpty)
+        XCTAssertEqual(try upgraded.opticalRespiratoryBurstRecipe(source: "BAND-MIG"), HistoryDatabase.opticalRespiratoryBurstRecipe)
+    }
+
+    func testVersionedOpticalBurstInvalidationRebuildsChronologicallyAcrossOutOfOrderAndDuplicateChunks() throws {
+        let baseUnix = 1_800_000_000
+        let v26Frames = makeCleanV26RespiratoryFrames(startUnix: baseUnix, count: 40)
+        let db = try HistoryDatabase(url: url)
+        try db.commit([historySample(baseUnix, hr: 54, rr: [1110])])
+
+        // Inject stale recipe=1 burst alongside real raw V26 frames in revision_evidence.
+        try db.commitRevisionEvidence(source: "BAND-UPG", frames: v26Frames)
+        let stale = V26RespiratoryEvidence.Candidate(
+            endUnix: UInt32(baseUnix + 999), breathsPerMinute: 11.0,
+            intensityConcentration: 0.71, amplitudeConcentration: 0.69, morphology: nil
+        )
+        try db.commitOpticalRespiratoryBursts(source: "BAND-UPG", v26: [stale], v20: [], recipe: 1)
+
+        // Archive writer upgrade hydration must purge stale recipe=1, rebuild canonical burst, and preserve raw data.
+        let writer = HistoricalArchiveWriter(url: directory.appendingPathComponent("history.json"))
+        let exp = expectation(description: "hydrate after upgrade")
+        var snapshot: HistoricalArchiveWriter.RevisionEvidenceSnapshotResult?
+        writer.revisionEvidenceWithOpticalBursts(source: "BAND-UPG") { res in
+            snapshot = try? res.get()
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+        let loaded = try XCTUnwrap(snapshot)
+        XCTAssertEqual(loaded.opticalV26Bursts.map(\.endUnix), [UInt32(baseUnix + 39)])
+        XCTAssertFalse(loaded.opticalV26Bursts.contains(where: { $0.endUnix == UInt32(baseUnix + 999) }))
+        XCTAssertEqual(try db.samples(from: 0, through: Int.max).count, 1)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-UPG")[26], 40)
+
+        // Out-of-order reverse BLE chunks + duplicate delivery across app restart must yield the same 1 burst.
+        let oooDir = directory.appendingPathComponent("ooo", isDirectory: true)
+        try FileManager.default.createDirectory(at: oooDir, withIntermediateDirectories: true)
+        let oooJSON = oooDir.appendingPathComponent("history.json")
+        let writerA = HistoricalArchiveWriter(url: oooJSON)
+        let batch1 = HistoricalArchiveWriter.RevisionBatch(source: "BAND-OOO", frames: Array(v26Frames[20..<40].reversed()))
+        let batch2 = HistoricalArchiveWriter.RevisionBatch(source: "BAND-OOO", frames: Array(v26Frames[0..<20].reversed()) + [v26Frames[10]])
+
+        let e1 = expectation(description: "chunk 1")
+        writerA.persistChunkReportingProgress([], token: "c1", revisionBatches: [batch1]) { _ in e1.fulfill() }
+        wait(for: [e1], timeout: 5.0)
+
+        let e2 = expectation(description: "chunk 2")
+        writerA.persistChunkReportingProgress([], token: "c2", revisionBatches: [batch2]) { _ in e2.fulfill() }
+        wait(for: [e2], timeout: 5.0)
+
+        // Simulated relaunch with fresh writer instance:
+        let writerB = HistoricalArchiveWriter(url: oooJSON)
+        let e3 = expectation(description: "relaunch hydrate")
+        var oooSnap: HistoricalArchiveWriter.RevisionEvidenceSnapshotResult?
+        writerB.revisionEvidenceWithOpticalBursts(source: "BAND-OOO") { res in
+            oooSnap = try? res.get()
+            e3.fulfill()
+        }
+        wait(for: [e3], timeout: 5.0)
+        XCTAssertEqual(oooSnap?.opticalV26Bursts.map(\.endUnix), [UInt32(baseUnix + 39)])
+        XCTAssertEqual(oooSnap?.opticalV26Bursts.first?.breathsPerMinute ?? 0, 15.0, accuracy: 0.5)
+
+        // True conflicting same-unix payload must invalidate the derived 40s burst
+        // on rebuild while retaining raw revision_evidence rows.
+        var conflicting = v26Frames[15]
+        conflicting[67] = conflicting[67] ^ 0x01
+        let e4 = expectation(description: "conflicting frame chunk")
+        writerB.persistChunkReportingProgress([], token: "c3", revisionBatches: [
+            HistoricalArchiveWriter.RevisionBatch(source: "BAND-OOO", frames: [conflicting])
+        ]) { _ in e4.fulfill() }
+        wait(for: [e4], timeout: 5.0)
+        let oooDB = try HistoryDatabase(url: oooJSON.deletingPathExtension().appendingPathExtension("sqlite"))
+        XCTAssertTrue(try oooDB.opticalRespiratoryBursts(source: "BAND-OOO").v26.isEmpty)
+        XCTAssertEqual(try oooDB.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+    }
+}

@@ -1188,18 +1188,36 @@ enum PhysiologicalFeatureProvider {
                 if let rec = v26RecordsByUnix[unix] { v26Resp.ingest(rec) }
             }
 
+            let v20CoveredRange: ClosedRange<Int>? = {
+                guard let lo = v20RecordsByUnix.keys.min(), let hi = v20RecordsByUnix.keys.max(), hi - lo >= 39 else { return nil }
+                return (lo + 39)...hi
+            }()
             var v20BurstMap: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
             for item in persistedV20Bursts {
                 if let cutoff, Int(item.endUnix) < cutoff { continue }
+                if let v20CoveredRange, v20CoveredRange.contains(Int(item.endUnix)),
+                   (Int(item.endUnix) - 39...Int(item.endUnix)).allSatisfy({ v20RecordsByUnix[$0] != nil }) {
+                    // Authoritative local frame replay covers the entire 40 s window; let v20Resp decide.
+                    continue
+                }
                 v20BurstMap[item.endUnix] = item
             }
             for item in v20Resp.acceptedBursts {
                 v20BurstMap[item.endUnix] = item
             }
 
+            let v26CoveredRange: ClosedRange<Int>? = {
+                guard let lo = v26RecordsByUnix.keys.min(), let hi = v26RecordsByUnix.keys.max(), hi - lo >= 39 else { return nil }
+                return (lo + 39)...hi
+            }()
             var v26BurstMap: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
             for item in persistedV26Bursts {
                 if let cutoff, Int(item.endUnix) < cutoff { continue }
+                if let v26CoveredRange, v26CoveredRange.contains(Int(item.endUnix)),
+                   (Int(item.endUnix) - 39...Int(item.endUnix)).allSatisfy({ v26RecordsByUnix[$0] != nil }) {
+                    // Authoritative local frame replay covers the entire 40 s window; let v26Resp decide.
+                    continue
+                }
                 v26BurstMap[item.endUnix] = item
             }
             for item in v26Resp.acceptedBursts {

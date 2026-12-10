@@ -335,6 +335,50 @@ final class RespirationBeatSegmentReliabilityTests: XCTestCase {
         XCTAssertNil(Respiration.estimate(fx.records).breathsPerMinute)
     }
 
+    func testHigherHeartRateEmptyRRBreaksSegmentToPreventConsensusCollapse() {
+        // Empirical Dec 10 history shows empty rrIntervalsMS occurs in 32.74% of worn still
+        // seconds >= 60 bpm (up to 92.4% at 120-129 bpm). Bridging > 60 bpm empty seconds
+        // inflates attemptedWindows with distorted omission runs (PR #543: 6/26 -> 0/26 nights).
+        for higherHR in [61, 75, 85, 110] {
+            let rows = [record(0, rr: [800], hr: higherHR),
+                        empty(1, hr: higherHR),
+                        record(2, rr: [800], hr: higherHR)]
+            XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[800], [800]],
+                           "Empty R-R at hr=\(higherHR) must break segment")
+        }
+        // Slow HR <= 60 bpm stays continuous across single-second integer boundary waits.
+        for lowHR in [50, 60] {
+            let rows = [record(0, rr: [1150], hr: lowHR),
+                        empty(1, hr: lowHR),
+                        record(2, rr: [1150], hr: lowHR)]
+            XCTAssertEqual(rrs(Respiration.beatSegments(rows)), [[1150, 1150]],
+                           "Empty R-R at hr=\(lowHR) should stay continuous within 3 s local gap")
+        }
+    }
+
+    func testMixedHeartRateOvernightWithHigherHROmissionGapsPublishesLowHRSignal() throws {
+        // Reproduces PR #543 nightly collapse profile: a valid sleeping slow-HR segment
+        // (55 bpm, 19 bpm RSA with natural empty seconds) followed by quiet elevated-HR
+        // epochs (~80 bpm, ~0.90 coverage via 2-beat catchup seconds + every-5th-sec empty voids
+        // and slow out-of-band 4 bpm drift). Without the <= 60 bpm guard, PR #543 bridges those
+        // voids into ~3 non-respiratory attempted windows that collapse consensus below 50%.
+        let sleeping = fixture(durationS: 660, meanRRMS: 1091, modulationMS: 65, breathsPerMinute: 19)
+        let elevatedWithGaps: [V18Sample] = (700..<1600).map { offset in
+            let s = offset - 700
+            let drift = Int((40.0 * sin(2.0 * Double.pi * (4.0 / 60.0) * Double(s))).rounded())
+            let mod = s % 5
+            if mod == 4 {
+                return empty(offset, hr: 80)
+            } else if mod == 0 || mod == 2 {
+                return record(offset, rr: [750 + drift, 750 + drift], hr: 80)
+            }
+            return record(offset, rr: [750 + drift], hr: 80)
+        }
+        let result = Respiration.estimate(sleeping.records + elevatedWithGaps)
+        let rpm = try XCTUnwrap(result.breathsPerMinute, result.reason ?? "unexpected consensus drop")
+        XCTAssertEqual(rpm, 19.0, accuracy: 1.0)
+    }
+
     func testTwentyEmptyRecordsInTheMiddleOfARecordingLeaveTwoShortSegmentsAndNoEstimate() {
         // Two 140 s halves cannot satisfy the 150 s window requirement once the
         // twenty-second hole is no longer hidden.

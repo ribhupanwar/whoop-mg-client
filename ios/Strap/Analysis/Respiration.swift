@@ -18,6 +18,7 @@ enum Respiration {
     static let minBeats = 30
     static let minimumBeatCoverage = 0.80
     static let rateAgreementRPM = 2.0
+    static let lowHREmptyBridgeMaxBPM = 60
 
     static func estimate(_ samples: [V18Sample]) -> RespRate {
         let segments = beatSegments(samples)
@@ -252,13 +253,17 @@ enum Respiration {
                 $0 >= V18Decoder.minRRMS && $0 <= V18Decoder.maxRRMS
             }
             guard !rr.isEmpty else {
-                // A worn, still record with an empty R-R array is normal at low
-                // heart rate and is simply not a beat: it neither extends nor
-                // breaks the train on its own. The next valid beat is judged
-                // against the last valid beat, so the gap tolerance still applies.
-                // A record that carried R-R words but not one valid interval is
-                // corrupted acquisition (original production behaviour): hard break.
-                if !sample.rrIntervalsMS.isEmpty { closeSegment() }
+                // Empty `rrIntervalsMS` with a valid heart rate (`<= 60 bpm`, where beat
+                // period >= 1000 ms) happens normally when a single slow beat spans two
+                // integer-second boundaries; keep the segment open and let `localGapS`
+                // enforce the 3 s bound at the next real beat. Above 60 bpm (`32.7%` of
+                // quiet worn records in Dec 10 history), empty seconds represent firmware
+                // RR omission gaps whose bridging bloats `attemptedWindows` and destroys
+                // spectral consensus (`6/26 -> 0/26` on physical replay). Records carrying
+                // R-R words with zero valid intervals also remain hard boundaries.
+                if !sample.rrIntervalsMS.isEmpty || sample.heartRate > lowHREmptyBridgeMaxBPM {
+                    closeSegment()
+                }
                 continue
             }
             // Local gap: wall-clock advance since the last valid-beat record minus

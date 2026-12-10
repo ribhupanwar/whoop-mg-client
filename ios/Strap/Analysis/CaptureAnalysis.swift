@@ -434,9 +434,9 @@ enum DailyAnalysis {
             }
             struct DayContext: Codable {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
-                // 3: beatSegments anchors continuity on the last valid beat (empty R-R records
-                // no longer hide dropouts), so cached respiratory results must be recomputed.
-                var respirationRecipe: Int = 3
+                // 3: PR #543 last-valid-beat continuity; 4: restrict empty-RR bridging
+                // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
+                var respirationRecipe: Int = 4
                 let key: String
                 let sex: Sex
                 let maxHR: Double?

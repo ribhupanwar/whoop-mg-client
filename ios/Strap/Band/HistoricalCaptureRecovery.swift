@@ -206,8 +206,7 @@ enum HistoricalCaptureRecovery {
             var reassemblers: [String: FrameReassembler] = [:]
             var batch: [V18Sample] = []
             var revisionBatch: [[UInt8]] = []
-            var v26Resp = V26RespiratoryEvidence()
-            var v20Resp = V20OpticalRespiratoryEvidence()
+            var sawOpticalRevisionFrames = false
             batch.reserveCapacity(limit)
             revisionBatch.reserveCapacity(256)
             func accept(_ frames: [[UInt8]]) throws {
@@ -230,10 +229,8 @@ enum HistoricalCaptureRecovery {
                     if HistoryDatabase.isPersistableRevisionFrame(bytes),
                        bytes.count > 1, bytes[1] != 18 {
                         if needRevisions, let src = resolvedSource {
-                            if let v26 = Gen5V26Record.decode(bytes) {
-                                v26Resp.ingest(v26)
-                            } else if let v20 = Gen5V20Record.decode(bytes) {
-                                v20Resp.ingest(v20)
+                            if bytes[1] == 20 || bytes[1] == 26 {
+                                sawOpticalRevisionFrames = true
                             }
                             revisionBatch.append(bytes)
                             if revisionBatch.count >= 256 {
@@ -293,13 +290,8 @@ enum HistoricalCaptureRecovery {
                     _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
                     totalRevisionsRecovered += revisionBatch.count
                 }
-                if needRevisions, let src = resolvedSource,
-                   (!v26Resp.acceptedBursts.isEmpty || !v20Resp.acceptedBursts.isEmpty) {
-                    _ = try database.commitOpticalRespiratoryBursts(
-                        source: src,
-                        v26: v26Resp.acceptedBursts,
-                        v20: v20Resp.acceptedBursts
-                    )
+                if needRevisions, let src = resolvedSource, sawOpticalRevisionFrames {
+                    _ = try database.rebuildOpticalRespiratoryBurstsFromRevisionEvidence(source: src)
                 }
             }
             if hadTruncatedTrailingLine {

@@ -45,6 +45,8 @@ final class HistoricalArchiveWriter {
     private var _lastRecoveryAudit: RecoveryAuditReport?
     private var streamingV26RespBySource: [String: V26RespiratoryEvidence] = [:]
     private var streamingV20RespBySource: [String: V20OpticalRespiratoryEvidence] = [:]
+    private var streamingV26LastUnixBySource: [String: UInt32] = [:]
+    private var streamingV20LastUnixBySource: [String: UInt32] = [:]
 
     init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
@@ -207,6 +209,7 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 let db = try self.open()
+                _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: source)
                 let counts = try db.revisionEvidenceCounts(source: source)
                 let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
                 let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
@@ -396,19 +399,102 @@ final class HistoricalArchiveWriter {
             // PRAGMA data_version excludes commits on this connection.
             // Invalidate on any actual insert or replacement of V18 rows.
             if progress.changed > 0 { extendedHydration = nil }
-            // Extract and durably store full-night optical respiratory bursts per source
-            // across incremental chunks so relaunches never truncate to the last 300 frames.
+            // Extract and durably store full-night optical respiratory bursts per source in
+            // strict chronological order across chunks so relaunches or out-of-order BLE chunks
+            // never truncate or drop valid bursts.
             for batch in orderedRevisionBatches {
+                if let migration = try? opened.ensureOpticalRespiratoryBurstsCurrent(source: batch.source),
+                   migration.didRebuildFromRaw {
+                    streamingV26RespBySource[batch.source] = migration.v26
+                    streamingV20RespBySource[batch.source] = migration.v20
+                    streamingV26LastUnixBySource[batch.source] = try? opened.revisionEvidenceLatest(source: batch.source, revision: 26).map { UInt32(max(0, $0)) }
+                    streamingV20LastUnixBySource[batch.source] = try? opened.revisionEvidenceLatest(source: batch.source, revision: 20).map { UInt32(max(0, $0)) }
+                    continue
+                }
+
+                var v26Decoded: [(rec: Gen5V26Record, raw: [UInt8])] = []
+                var v20Decoded: [(rec: Gen5V20Record, raw: [UInt8])] = []
+                for frame in batch.frames {
+                    if let v26 = Gen5V26Record.decode(frame) { v26Decoded.append((v26, frame)) }
+                    else if let v20 = Gen5V20Record.decode(frame) { v20Decoded.append((v20, frame)) }
+                }
+                guard !v26Decoded.isEmpty || !v20Decoded.isEmpty else { continue }
+
+                v26Decoded.sort {
+                    if $0.rec.header.unix != $1.rec.header.unix { return $0.rec.header.unix < $1.rec.header.unix }
+                    if $0.rec.header.subsecQ15 != $1.rec.header.subsecQ15 { return $0.rec.header.subsecQ15 < $1.rec.header.subsecQ15 }
+                    return $0.rec.header.recordIndex < $1.rec.header.recordIndex
+                }
+                v20Decoded.sort {
+                    if $0.rec.header.unix != $1.rec.header.unix { return $0.rec.header.unix < $1.rec.header.unix }
+                    if $0.rec.header.subsecQ15 != $1.rec.header.subsecQ15 { return $0.rec.header.subsecQ15 < $1.rec.header.subsecQ15 }
+                    return $0.rec.header.recordIndex < $1.rec.header.recordIndex
+                }
+
+                let prevV26Last = streamingV26LastUnixBySource[batch.source]
+                let prevV20Last = streamingV20LastUnixBySource[batch.source]
+                let v26OutOfOrder = prevV26Last.flatMap { lastU in v26Decoded.first.map { $0.rec.header.unix <= lastU } } ?? false
+                let v20OutOfOrder = prevV20Last.flatMap { lastU in v20Decoded.first.map { $0.rec.header.unix <= lastU } } ?? false
+                // Also rebuild from durable revision_evidence if streaming memory is cold (post-relaunch)
+                // and a prior optical history already exists in revision_evidence, preserving cross-launch boundaries.
+                let coldBoundaryV26 = !v26Decoded.isEmpty && prevV26Last == nil
+                    && ((try? opened.hasOpticalRevisionEvidence(source: batch.source)) ?? false)
+                    && streamingV26RespBySource[batch.source] == nil
+                let coldBoundaryV20 = !v20Decoded.isEmpty && prevV20Last == nil
+                    && ((try? opened.hasOpticalRevisionEvidence(source: batch.source)) ?? false)
+                    && streamingV20RespBySource[batch.source] == nil
+
+                if v26OutOfOrder || v20OutOfOrder || coldBoundaryV26 || coldBoundaryV20 {
+                    if let rebuilt = try? opened.rebuildOpticalRespiratoryBurstsFromRevisionEvidence(source: batch.source) {
+                        streamingV26RespBySource[batch.source] = rebuilt.v26
+                        streamingV20RespBySource[batch.source] = rebuilt.v20
+                        if let max26 = v26Decoded.last?.rec.header.unix {
+                            streamingV26LastUnixBySource[batch.source] = max(prevV26Last ?? max26, max26)
+                        }
+                        if let max20 = v20Decoded.last?.rec.header.unix {
+                            streamingV20LastUnixBySource[batch.source] = max(prevV20Last ?? max20, max20)
+                        }
+                    }
+                    continue
+                }
+
                 var v26State = streamingV26RespBySource[batch.source] ?? V26RespiratoryEvidence()
                 var v20State = streamingV20RespBySource[batch.source] ?? V20OpticalRespiratoryEvidence()
                 let prevV26End = v26State.acceptedBursts.last?.endUnix
                 let prevV20End = v20State.acceptedBursts.last?.endUnix
-                for frame in batch.frames {
-                    if let v26 = Gen5V26Record.decode(frame) { v26State.ingest(v26) }
-                    else if let v20 = Gen5V20Record.decode(frame) { v20State.ingest(v20) }
+
+                var idx26 = 0
+                while idx26 < v26Decoded.count {
+                    let unix = v26Decoded[idx26].rec.header.unix
+                    let firstRaw = v26Decoded[idx26].raw
+                    var conflicted = false
+                    var j = idx26 + 1
+                    while j < v26Decoded.count && v26Decoded[j].rec.header.unix == unix {
+                        if v26Decoded[j].raw != firstRaw { conflicted = true }
+                        j += 1
+                    }
+                    if !conflicted { v26State.ingest(v26Decoded[idx26].rec) }
+                    idx26 = j
                 }
+
+                var idx20 = 0
+                while idx20 < v20Decoded.count {
+                    let unix = v20Decoded[idx20].rec.header.unix
+                    let firstRaw = v20Decoded[idx20].raw
+                    var conflicted = false
+                    var j = idx20 + 1
+                    while j < v20Decoded.count && v20Decoded[j].rec.header.unix == unix {
+                        if v20Decoded[j].raw != firstRaw { conflicted = true }
+                        j += 1
+                    }
+                    if !conflicted { v20State.ingest(v20Decoded[idx20].rec) }
+                    idx20 = j
+                }
+
                 streamingV26RespBySource[batch.source] = v26State
                 streamingV20RespBySource[batch.source] = v20State
+                if let max26 = v26Decoded.last?.rec.header.unix { streamingV26LastUnixBySource[batch.source] = max26 }
+                if let max20 = v20Decoded.last?.rec.header.unix { streamingV20LastUnixBySource[batch.source] = max20 }
                 let newV26 = prevV26End.map { cut in v26State.acceptedBursts.filter { $0.endUnix > cut } } ?? v26State.acceptedBursts
                 let newV20 = prevV20End.map { cut in v20State.acceptedBursts.filter { $0.endUnix > cut } } ?? v20State.acceptedBursts
                 if !newV26.isEmpty || !newV20.isEmpty {
