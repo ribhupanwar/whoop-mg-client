@@ -70,11 +70,83 @@ struct RawByteEvidence: Equatable, Codable {
         }
     }
 
+    /// Sampled, non-causal comparisons of exact R18 raw fields.
+    /// These are diagnostics only: no quality threshold or physiological unit is inferred.
+    struct V18RelationshipEvidence: Equatable, Codable {
+        struct Group: Equatable, Codable {
+            var frames = 0
+            var framesWithValidDeclaredRR = 0
+            var framesWithAnyPSNRUnavailable = 0
+            var framesWithBothPSNRUnavailable = 0
+            var framesWithInBandOxygenCandidate = 0
+
+            mutating func observe(validRR: Bool, unavailableA: Bool, unavailableB: Bool,
+                                  inBandOxygen: Bool) {
+                frames += 1
+                if validRR { framesWithValidDeclaredRR += 1 }
+                if unavailableA || unavailableB { framesWithAnyPSNRUnavailable += 1 }
+                if unavailableA && unavailableB { framesWithBothPSNRUnavailable += 1 }
+                if inBandOxygen { framesWithInBandOxygenCandidate += 1 }
+            }
+        }
+
+        var frames = 0
+        var bit24And28Bit6Matches = 0
+        var bit27And73StateGroupMatches = 0
+        var byte32Equals255 = Group()
+        var byte32Other = Group()
+        var byte97EqualsZero = Group()
+        var byte97Nonzero = Group()
+
+        mutating func observe(_ inner: [UInt8]) {
+            guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return }
+            frames += 1
+            if (inner[24] & 0x40) == (inner[28] & 0x40) { bit24And28Bit6Matches += 1 }
+            if ((inner[27] >> 5) & 3) == ((inner[73] >> 4) & 3) {
+                bit27And73StateGroupMatches += 1
+            }
+
+            // Inspect only declared RR slots (inner 16...23, NOT inner 24...31).
+            // Count the presence of any usable declared beat, not a quality score.
+            let count = Int(inner[15])
+            var validRR = false
+            if (1...4).contains(count) {
+                for index in 0..<count {
+                    let offset = 16 + index * 2
+                    let raw = UInt16(inner[offset]) | (UInt16(inner[offset + 1]) << 8)
+                    if (200...3000).contains(Int(Int16(bitPattern: raw))) {
+                        validRR = true
+                        break
+                    }
+                }
+            }
+            let unavailableA = inner[101] == 0x80
+            let unavailableB = inner[100] == 0x80
+            let inBandOxygen = (70...100).contains(Int(inner[74]))
+            if inner[32] == 255 {
+                byte32Equals255.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            } else {
+                byte32Other.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            }
+            if inner[97] == 0 {
+                byte97EqualsZero.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            } else {
+                byte97Nonzero.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            }
+        }
+    }
+
     struct Layout: Equatable, Codable {
         let offsets: [Int]
         var observations: [OffsetEvidence]
         var framesSeen = 0
         var framesSampled = 0
+        // Optional so older exported layouts decode without these counters.
+        var v18Relationships: V18RelationshipEvidence? = nil
 
         init(offsets: [Int]) {
             self.offsets = offsets
@@ -89,6 +161,12 @@ struct RawByteEvidence: Equatable, Codable {
             framesSampled += 1
             for index in offsets.indices {
                 observations[index].observe(inner[offsets[index]])
+            }
+            // Follow the existing sample cadence and layout budget. No raw copying,
+            // extra storage transaction, or cross-device/characteristic aggregation.
+            if inner.count == 112, inner[0] == 0x2F, inner[1] == 18 {
+                if v18Relationships == nil { v18Relationships = V18RelationshipEvidence() }
+                v18Relationships?.observe(inner)
             }
         }
     }

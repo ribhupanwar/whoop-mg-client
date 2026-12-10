@@ -124,3 +124,22 @@ unseen revision layouts or physical scaling.
 ## Phase 3: additional exact-width reference fields
 
 The pinned NOOP sensor contract describes the alternate source bit and independent hold bit in R18 inner 28, four two-bit groups in inner 73, and the hardware/software counter selection convention for inner 49–50, 53–54 and 56. The native and Python decoder expose separate diagnostic counter candidates, preserve the original step counter, and withhold a hardware candidate on contradictory inactive-override records. The upper state group and quality bit 6 are raw, not a physiological enum. R22 v9/sub0 exposes every remaining documented body region: prefix words, anchor bits, raw signed deltas, suffix word, complete packed metadata including bit 3, flag, reserved byte, channel and the exact opaque tail. No future layout is coerced to v9. These are reference-derived interpretations with synthetic regression coverage, not new device calibration or native execution results. Earlier retained V18 evidence supports the observed override flag, but R22 output is still absent from the physical corpus. Do not convert WHOOP 4 R24/R25 offsets into Gen5 layouts. R18 24/26/27/32/97, other unknown fields, R11/R12/R19/R24/R25/R28 schemas and format 2 remain unqualified.
+
+## Phase 4: sampled V18 relationship counters (not semantic promotion)
+
+The raw auxiliary vector already preserves offsets 24/26/27/32/97. The RR
+slots are inner 16–23 (wire 24–31), not inner 24–31. Do not change the existing
+RR decoder. The diagnostic layout summary now counts matches and contradictions
+between inner 24 bit 6 and inner 28 bit 6, and between inner 27 bits 5–6 and
+inner 73 bits 4–5. It also records group denominators for byte 32 == 255 versus
+other values and byte 97 == 0 versus nonzero, with valid declared RR presence,
+either/both pSNR 0x80 sentinel presence, and in-band oxygen candidate counts.
+These are observed occurrences on the existing bounded sampling cadence, not
+unique records or a full archive replay. Counts are isolated by layout and
+characteristic. No group may reject data, replace a state, or gate scoring.
+
+No physiological meaning, scaling, or mandatory equality is asserted for these
+unknown fields. Inner 26/27 combined timing semantics remain unqualified.
+R11 exact wire offsets, R12/R19/R24/R25/R28 Gen5 schemas, R22 v8, and Format-2
+framing remain next research priorities; do not dispatch a guessed layout.
+Native compilation and fresh physical replay are separate verification gates.

@@ -78,6 +78,61 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertNil(V18Decoder.decode(Array(inner.prefix(109)))?.auxiliaryDiagnostics)
     }
 
+    func testV18RelationshipEvidenceCountsMatchesAndContradictionsWithoutGating() throws {
+        var evidence = RawByteEvidence()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[15] = 1
+        inner[16] = 0xE8; inner[17] = 0x03 // 1000 ms
+        inner[24] = 0x40; inner[28] = 0x40
+        inner[27] = 0x60; inner[73] = 0x30
+        inner[32] = 255
+        inner[74] = 98
+        inner[97] = 0
+        inner[100] = 33; inner[101] = 34
+        evidence.record(characteristic: "test", inner: inner)
+
+        // Deliberate contradictory states, invalid declared count, optical sentinel.
+        inner[24] = 0
+        inner[27] = 0
+        inner[15] = 5
+        inner[32] = 42
+        inner[97] = 1
+        inner[100] = 0x80; inner[101] = 0x80
+        // Even contradictory in-band candidates must be counted, not suppressed.
+        evidence.record(characteristic: "test", inner: inner)
+        XCTAssertEqual(V18Decoder.decode(inner)?.heartRate, 70)
+        XCTAssertEqual(V18Decoder.decode(inner)?.spo2CandidatePct, 98)
+
+        let layout = try XCTUnwrap(evidence.layouts["test|47|18|112"])
+        let result = try XCTUnwrap(layout.v18Relationships)
+        XCTAssertEqual(result.frames, 2)
+        XCTAssertEqual(result.bit24And28Bit6Matches, 1)
+        XCTAssertEqual(result.bit27And73StateGroupMatches, 1)
+        XCTAssertEqual(result.byte32Equals255.framesWithValidDeclaredRR, 1)
+        XCTAssertEqual(result.byte32Other.framesWithValidDeclaredRR, 0)
+        XCTAssertEqual(result.byte97EqualsZero.framesWithAnyPSNRUnavailable, 0)
+        XCTAssertEqual(result.byte97Nonzero.framesWithAnyPSNRUnavailable, 1)
+        XCTAssertEqual(result.byte97Nonzero.framesWithBothPSNRUnavailable, 1)
+        XCTAssertEqual(result.byte97Nonzero.framesWithInBandOxygenCandidate, 1)
+
+        var otherRevision = inner
+        otherRevision[1] = 22
+        evidence.record(characteristic: "test", inner: otherRevision)
+        evidence.record(characteristic: "test", inner: Array(inner.prefix(109)))
+        XCTAssertNil(evidence.layouts["test|47|22|112"]?.v18Relationships)
+        XCTAssertNil(evidence.layouts["test|47|18|109"]?.v18Relationships)
+
+        let encoded = try JSONEncoder().encode(layout)
+        XCTAssertEqual(try JSONDecoder().decode(RawByteEvidence.Layout.self, from: encoded), layout)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "v18Relationships")
+        let old = try JSONDecoder().decode(RawByteEvidence.Layout.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.v18Relationships)
+        XCTAssertEqual(old.framesSampled, 2)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
