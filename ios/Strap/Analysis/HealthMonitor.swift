@@ -54,8 +54,18 @@ struct HealthReading {
     var monitorValueText: String? {
         value.map { String(format: monitorNumberFormat, $0) }
     }
+    /// Presentation of the qualified V18 research candidate only. This is
+    /// deliberately separate from monitorValueText and the measured value.
+    /// A percentage-like wire byte is not a calibrated saturation reading.
+    var oxygenCandidateDisplayText: String? {
+        guard vital == .oxygen, status == .candidate, value == nil, reference == nil,
+              let candidate = nightlyOxygenCandidate, candidate.isFinite,
+              (70...100).contains(candidate) else { return nil }
+        return String(format: "%.1f", candidate)
+    }
+
     var monitorStatusText: String {
-        if status == .candidate { return "Unverified estimate" }
+        if status == .candidate { return vital == .oxygen ? "Band estimate" : "Unverified estimate" }
         guard let value, let reference else { return statusText }
         let format = monitorNumberFormat
         let low = String(format: format, reference.lowerBound)
@@ -165,11 +175,10 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             }
         }
 
-        // SPO-3: Value and confidence MUST originate from consistent evidence.
-        // Only expose a candidate percentage backed by qualified session high-signal seconds.
-        let consistentCandidatePct: Double? = (highSignal.acceptedSeconds >= 5 && highSignal.candidateMean != nil)
-            ? highSignal.candidateMean
-            : ((highSignal.acceptedSeconds >= 5) ? day?.oxygenCandidatePct : nil)
+        // Use the same V2 recipe as daily persistence. A partial set of
+        // seconds from separate, unqualified bursts cannot authorize a value
+        // or borrow a candidate from a previous analysis snapshot.
+        let consistentCandidatePct = highSignal.candidateMedian
 
         let provenance: CalibrationProvenance
         let confidence: FeatureConfidence
@@ -183,7 +192,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             provenance = .multipleEmitterConfigsUnverifiedWavelengths
             confidence = .low
             blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
-        } else if consistentCandidatePct != nil && highSignal.acceptedSeconds >= 5 {
+        } else if consistentCandidatePct != nil && highSignal.acceptedWindows > 0 {
             provenance = .hardwareDerivedCandidate
             confidence = .low
             blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
@@ -202,7 +211,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             archiveRevision: provider?.archiveRevision ?? 0,
             sleepSessionID: session?.lifecycleID,
             v18CandidatePct: consistentCandidatePct,
-            v18QualifiedSeconds: highSignal.acceptedSeconds,
+            v18QualifiedSeconds: highSignal.acceptedWindowSeconds,
             v20ActiveSeconds: v20Active,
             v20DistinctEmitterConfigs: maxEmitterConfigs,
             v20SaturatedOrFlatlineSeconds: v20ArtifactSeconds,
@@ -330,7 +339,7 @@ enum HealthMonitor {
             guard day.sleepDurationReliable == true, (day.skinTemperatureSeconds ?? 0) >= 300,
                   day.skinTemperatureSource == NightTemperature.source else { return nil }
             value = day.skinTemperatureC
-        case .oxygen: value = day.oxygenCandidatePct
+        case .oxygen: value = day.qualifiedOxygenCandidate
         }
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {

@@ -327,6 +327,151 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertEqual(tracker.missingPacketCount, 0)
     }
 
+    // Synthetic fixture reproduces the observed 50-frame archived event/log
+    // burst (9 hardware + 34 console + 7 Puffin), without personal raw data.
+    func testHistoryTransportCountsPuffinEventOnlyBurst() {
+        var accounting = HistoryBurstFrameAccounting()
+        XCTAssertFalse(accounting.observe([BandPacket.puffinEventsFromStrap, 0], onDataCharacteristic: true))
+        accounting.begin()
+        for i in 0..<9 {
+            XCTAssertTrue(accounting.observe([BandPacket.hardwareEvent, UInt8(i)], onDataCharacteristic: true))
+        }
+        for i in 0..<34 {
+            XCTAssertTrue(accounting.observe([BandPacket.consoleLog, UInt8(i)], onDataCharacteristic: true))
+        }
+        for i in 0..<7 {
+            XCTAssertTrue(accounting.observe([BandPacket.puffinEventsFromStrap, UInt8(i)], onDataCharacteristic: true))
+        }
+        XCTAssertFalse(accounting.observe([BandPacket.puffinEventsFromStrap, 99], onDataCharacteristic: false))
+        XCTAssertFalse(accounting.observe([BandPacket.realtimeData, 99], onDataCharacteristic: true))
+        let evidence = accounting.seal()
+        XCTAssertTrue(evidence.hasScopedBurst)
+        XCTAssertEqual(evidence.total, 50)
+        XCTAssertEqual(evidence.distinctFrames, 50)
+        XCTAssertEqual(evidence.historicalRecords, 0)
+        XCTAssertEqual(evidence.hardwareEvents, 9)
+        XCTAssertEqual(evidence.puffinEvents, 7)
+        XCTAssertEqual(evidence.consoleLogs, 34)
+        XCTAssertEqual(evidence.unclassifiedFrames, 0)
+        XCTAssertEqual(evidence.candidateTotal, 50)
+        var tracker = HistoryTransferIntegrityTracker()
+        XCTAssertEqual(tracker.noteHistoryEnd(token: [1], declaredExpectedFrames: 50,
+            transport: evidence, uniqueValidatedRecords: 0),
+            .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
+        XCTAssertEqual(tracker.missingPacketCount, 0)
+        XCTAssertFalse(accounting.observe([BandPacket.puffinEventsFromStrap, 7], onDataCharacteristic: true))
+    }
+
+    func testHistoryTransportPuffinMissingOrDuplicateStillWithholdsAck() {
+        for duplicateLast in [false, true] {
+            var accounting = HistoryBurstFrameAccounting()
+            accounting.begin()
+            for i in 0..<9 {
+                accounting.observe([BandPacket.hardwareEvent, UInt8(i)], onDataCharacteristic: true)
+            }
+            for i in 0..<34 {
+                accounting.observe([BandPacket.consoleLog, UInt8(i)], onDataCharacteristic: true)
+            }
+            for i in 0..<6 {
+                accounting.observe([BandPacket.puffinEventsFromStrap, UInt8(i)], onDataCharacteristic: true)
+            }
+            if duplicateLast {
+                accounting.observe([BandPacket.puffinEventsFromStrap, 5], onDataCharacteristic: true)
+            }
+            let evidence = accounting.seal()
+            XCTAssertEqual(evidence.total, duplicateLast ? 50 : 49)
+            XCTAssertEqual(evidence.distinctFrames, 49)
+            var tracker = HistoryTransferIntegrityTracker()
+            XCTAssertEqual(tracker.noteHistoryEnd(token: [2], declaredExpectedFrames: 50,
+                transport: evidence, uniqueValidatedRecords: 0),
+                .persistOnlyIncomplete(deficit: 1, allowRetryRecovery: true))
+            XCTAssertEqual(tracker.missingPacketCount, 1)
+        }
+    }
+
+    func testHistoryTransportInventoryExcludesLiveAndControlTraffic() {
+        var accounting = HistoryBurstFrameAccounting()
+        accounting.begin()
+        for type in [BandPacket.historicalData, BandPacket.hardwareEvent,
+                     BandPacket.consoleLog, BandPacket.puffinEventsFromStrap] {
+            XCTAssertTrue(accounting.observe([type, 1], onDataCharacteristic: true))
+            XCTAssertFalse(accounting.observe([type, 2], onDataCharacteristic: false))
+        }
+        for type in [BandPacket.command, BandPacket.commandResponse,
+                     BandPacket.puffinCommandResponse, BandPacket.realtimeData,
+                     BandPacket.realtimeRawData, BandPacket.realtimeImuStream,
+                     BandPacket.metadata] {
+            XCTAssertFalse(accounting.observe([type, 1], onDataCharacteristic: true))
+        }
+        let evidence = accounting.seal()
+        XCTAssertEqual(evidence.total, 4)
+        XCTAssertEqual(evidence.distinctFrames, 4)
+        XCTAssertEqual(evidence.unclassifiedFrames, 0)
+        XCTAssertEqual(evidence.archivedTypeCounts.count, 4)
+        XCTAssertTrue(evidence.hasScopedBurst)
+    }
+
+    func testHistoryTransportUnknownTypeNeverAuthorizesTrimOrDisguisesLoss() {
+        let token: [UInt8] = [3]
+        var tracker = HistoryTransferIntegrityTracker(maxGapRetries: 3)
+        var accounting = HistoryBurstFrameAccounting()
+        accounting.begin()
+        XCTAssertTrue(accounting.observe([BandPacket.hardwareEvent, 1], onDataCharacteristic: true))
+        XCTAssertFalse(accounting.observe([0xFE, 1], onDataCharacteristic: true))
+        XCTAssertFalse(accounting.observe([0xFD, 1], onDataCharacteristic: false))
+        let unknown = accounting.seal()
+        XCTAssertEqual(unknown.total, 1)
+        XCTAssertEqual(unknown.candidateTotal, 2)
+        XCTAssertEqual(unknown.distinctFrames, 1)
+        XCTAssertEqual(unknown.unclassifiedTypeCounts, [0xFE: 1])
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 2,
+            transport: unknown, uniqueValidatedRecords: 0),
+            .persistOnlyIncomplete(deficit: 1, allowRetryRecovery: true))
+        XCTAssertTrue(tracker.incompleteReason?.contains("0xFE:1") == true)
+        XCTAssertEqual(tracker.incompleteBursts[token]?.unclassifiedTypeCounts, [0xFE: 1])
+        // Marker-only retry must not erase the unresolved type or inflate loss.
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 2,
+            transport: accounting.seal(), uniqueValidatedRecords: 0),
+            .persistOnlyIncomplete(deficit: 1, allowRetryRecovery: true))
+        XCTAssertEqual(tracker.incompleteBursts[token]?.unclassifiedTypeCounts, [0xFE: 1])
+        XCTAssertEqual(tracker.missingPacketCount, 1)
+        // Even when eligible counts match, an unexplained scoped type is not
+        // permission to trim. A subsequent clean retransmission can settle.
+        accounting.begin()
+        accounting.observe([BandPacket.hardwareEvent, 1], onDataCharacteristic: true)
+        accounting.observe([BandPacket.puffinEventsFromStrap, 2], onDataCharacteristic: true)
+        accounting.observe([BandPacket.historicalImuStream, 3], onDataCharacteristic: true)
+        let extra = accounting.seal()
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 2,
+            transport: extra, uniqueValidatedRecords: 0),
+            .persistOnlyIncomplete(deficit: 0, allowRetryRecovery: true))
+        XCTAssertTrue(tracker.hasUnrecoverableMissing)
+        accounting.begin()
+        accounting.observe([BandPacket.hardwareEvent, 1], onDataCharacteristic: true)
+        accounting.observe([BandPacket.puffinEventsFromStrap, 2], onDataCharacteristic: true)
+        XCTAssertEqual(tracker.noteHistoryEnd(token: token, declaredExpectedFrames: 2,
+            transport: accounting.seal(), uniqueValidatedRecords: 0),
+            .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
+        XCTAssertFalse(tracker.hasUnrecoverableMissing)
+        XCTAssertNil(tracker.incompleteReason)
+    }
+
+    func testHistoryTransportUnknownPrefixAndCapacityCannotBeErased() {
+        var accounting = HistoryBurstFrameAccounting()
+        XCTAssertFalse(accounting.observe([0xFE, 1], onDataCharacteristic: true))
+        accounting.begin()
+        accounting.observe([0xFE, 1], onDataCharacteristic: true)
+        accounting.begin()
+        accounting.observe([BandPacket.puffinEventsFromStrap, 1], onDataCharacteristic: true)
+        XCTAssertFalse(accounting.seal().hasScopedBurst)
+        accounting.begin()
+        for _ in 0..<8193 { accounting.observe([0xFE, 1], onDataCharacteristic: true) }
+        let overflow = accounting.seal()
+        XCTAssertFalse(overflow.hasScopedBurst)
+        XCTAssertEqual(overflow.unclassifiedFrames, 8192)
+        XCTAssertEqual(overflow.total, 0)
+    }
+
     // Event-only history bursts still have a nonzero transport count. These
     // synthetic identities exercise accounting, not Puffin payload decoding.
     func testHistoryTransportCountsPuffinEventsInScopedEventOnlyBurst() {

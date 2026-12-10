@@ -625,6 +625,20 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(start)); sqlite3_bind_int64(s, 2, Int64(end))
         return try readSamples(s)
     }
+    /// Require one committed history row for every second in the half-open night.
+    /// The primary key makes retries unable to hide a missing second.
+    func hasCompleteOxygenCoverage(in night: NightSpan, analyzedSeconds: Int) throws -> Bool {
+        guard night.startUnix >= 0, night.endUnix > night.startUnix else { return false }
+        let expected = night.endUnix - night.startUnix
+        guard analyzedSeconds == expected else { return false }
+        let statement = try prepare("SELECT COUNT(*) FROM history_sample WHERE unix >= ? AND unix < ?")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(night.startUnix))
+        sqlite3_bind_int64(statement, 2, Int64(night.endUnix))
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        return sqlite3_column_int64(statement, 0) == Int64(expected)
+    }
+
     func metadata(_ key: String) throws -> String? {
         let s = try prepare("SELECT value FROM history_meta WHERE key = ?")
         defer { sqlite3_finalize(s) }

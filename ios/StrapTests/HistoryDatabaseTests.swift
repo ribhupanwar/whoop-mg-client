@@ -90,6 +90,42 @@ final class HistoryDatabaseTests: XCTestCase {
     }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
 
+    func testCompleteOxygenCoverageRequiresEveryAnalyzedAndCommittedSecond() throws {
+        let night = NightSpan(startUnix: 1000, endUnix: 1004)
+        let database = try HistoryDatabase(url: url)
+        let first = historySample(1000)
+        try database.commit([historySample(999), first, first, historySample(1001),
+                             historySample(1003), historySample(1004)])
+
+        // Both endpoints exist, and a replay plus out-of-night rows cannot fill the gap.
+        XCTAssertFalse(try database.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 4))
+
+        try database.commit([historySample(1002)])
+        let reopened = try HistoryDatabase(url: url)
+        // An analysis snapshot taken before the gap was filled is still incomplete.
+        XCTAssertFalse(try reopened.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 3))
+        XCTAssertTrue(try reopened.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 4))
+
+        let shifted = NightSpan(startUnix: 1002, endUnix: 1006)
+        XCTAssertFalse(try reopened.hasCompleteOxygenCoverage(in: shifted, analyzedSeconds: 4))
+    }
+
+    func testReadOnlyOxygenCoverageSeesBackfillOnlyAfterCommit() throws {
+        let night = NightSpan(startUnix: 1000, endUnix: 1003)
+        let writer = try HistoryDatabase(url: url)
+        try writer.commit([historySample(1000), historySample(1002)])
+
+        var coverageReader: HistoryDatabase?
+        try writer.restoreMissing([historySample(1001)], token: "oxygen-backfill") {
+            let reader = try HistoryDatabase(url: url, readOnly: true)
+            XCTAssertFalse(try reader.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 3))
+            coverageReader = reader
+        }
+
+        let reader = try XCTUnwrap(coverageReader)
+        XCTAssertTrue(try reader.hasCompleteOxygenCoverage(in: night, analyzedSeconds: 3))
+    }
+
     func testLegacyMigrationIsLosslessAndDoesNotRepeatAfterReopen() throws {
         let legacy = directory.appendingPathComponent("history.json")
         let rows = [historySample(1000, rr: [900, 900]), historySample(999)]

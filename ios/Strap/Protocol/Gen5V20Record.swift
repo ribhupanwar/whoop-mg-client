@@ -27,19 +27,27 @@ struct Gen5V20Record: Equatable {
         let driveB: UInt16
         let detectorA: Detector
         let detectorB: Detector
-        let reserved: UInt8
+        /// Leading channel flags, not the next channel's first byte.
+        let flags: UInt8
+
+        /// Zero emitter drive; preserve raw ambient/dark samples.
+        var isDarkBlock: Bool { driveA == 0 && driveB == 0 }
     }
 
     static let version = 20
     static let innerLength = 2128
     static let numBlocks = 5
     static let blockLength = 422
-    static let bodyStart = 18
+    // Leading channel flags; sample count follows at +1.
+    static let bodyStart = 17
 
     let header: BandRecordHeader
     let rawBody: [UInt8]
     let sampleRateHz: UInt16?
     let blocks: [Block]
+    let afePeripheral: UInt8
+    let collectionConfiguration: UInt8
+    let padding: UInt8
 
     static func decode(_ bytes: [UInt8]) -> Gen5V20Record? {
         guard bytes.count == innerLength, bytes[0] == 0x2F, bytes[1] == version,
@@ -54,7 +62,7 @@ struct Gen5V20Record: Equatable {
         var blocks: [Block] = []
         for index in 0..<numBlocks {
             let start = bodyStart + index * blockLength
-            let count = Int(bytes[start])
+            let count = Int(bytes[start + 1])
             guard count <= 50 else { return nil }
             func detector(metadata: Int, data: Int) -> Detector {
                 let samples: [Int32?] = (0..<count).map { index in
@@ -64,15 +72,17 @@ struct Gen5V20Record: Equatable {
                 return Detector(selector: bytes[metadata], range: u32(metadata + 1),
                                 offset: Int16(bitPattern: u16(metadata + 5)), samples: samples)
             }
-            blocks.append(Block(sourceA: bytes[start + 1], driveA: u16(start + 2),
-                                sourceB: bytes[start + 4], driveB: u16(start + 5),
-                                detectorA: detector(metadata: start + 7, data: start + 21),
-                                detectorB: detector(metadata: start + 14, data: start + 221),
-                                reserved: bytes[start + 421]))
+            blocks.append(Block(sourceA: bytes[start + 2], driveA: u16(start + 3),
+                                sourceB: bytes[start + 5], driveB: u16(start + 6),
+                                detectorA: detector(metadata: start + 8, data: start + 22),
+                                detectorB: detector(metadata: start + 15, data: start + 222),
+                                flags: bytes[start]))
         }
         let rate = u16(15)
         return Gen5V20Record(header: header, rawBody: Array(bytes[13...]),
-                             sampleRateHz: rate == 0 ? nil : rate, blocks: blocks)
+                             sampleRateHz: rate == 0 ? nil : rate, blocks: blocks,
+                             afePeripheral: bytes[13], collectionConfiguration: bytes[14],
+                             padding: bytes[2127])
     }
 }
 
@@ -85,6 +95,7 @@ struct Gen5V20DrainQuality: Equatable {
     private(set) var invalidSamples = 0
     private(set) var saturatedSamples = 0
     private(set) var flatlineSlots = 0
+    private(set) var darkActiveBlocks = 0
 
     /// Quality coverage uses declared detector samples, not fixed 50-sample
     /// capacity: padding is not a valid optical observation.
@@ -96,6 +107,9 @@ struct Gen5V20DrainQuality: Equatable {
     mutating func record(_ frame: Gen5V20Record) {
         frames += 1
         for block in frame.blocks {
+            if block.isDarkBlock && (!block.detectorA.samples.isEmpty || !block.detectorB.samples.isEmpty) {
+                darkActiveBlocks += 1
+            }
             for slot in [block.detectorA, block.detectorB] {
                 declaredSamples += slot.samples.count
                 validSamples += slot.samples.filter { $0 != nil }.count
