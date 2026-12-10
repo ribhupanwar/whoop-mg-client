@@ -4416,8 +4416,8 @@ final class BandLink: NSObject, ObservableObject {
         if drainStartedAt == nil, !pendingRevisionEntries.isEmpty {
             flushLivePendingRevisionsNow()
         }
-        captureWriter?.flushToDisk {}
-        rawCaptureWriter?.flushToDisk {}
+        captureWriter?.flushToDisk { _ in }
+        rawCaptureWriter?.flushToDisk { _ in }
         persistLiveRRArchive(force: true)
     }
 
