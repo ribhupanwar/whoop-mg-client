@@ -6646,6 +6646,15 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             self.revisionHydrationInFlight = false
+            // A retry arriving during the failed read must not be lost. A
+            // successful snapshot already satisfies a coalesced request.
+            // defer also handles successful snapshots with no recent frames.
+            defer {
+                if self.revisionHydrationPending {
+                    self.revisionHydrationPending = false
+                    self.hydrateRevisionEvidenceIfNeeded()
+                }
+            }
             switch result {
             case .success(let snapshot):
                 self.revisionHydratedDeviceID = capturedDeviceID
