@@ -192,3 +192,47 @@ New helpers are offline research only, with constructed-fixture regression
 coverage. The existing production format-1 reassembler, command handling,
 BLE activation, physiological computations, and native routing are unchanged.
 Real R11/R22/Format-2 hardware frames and native CI are not claimed.
+
+## Phase 6: acquisition identity and archive boundary
+
+Independent review of the active #556 head found that structured revision
+persistence accepts only a qualified allowlist and that R24's alias label
+and fixture lengths are not evidence of a Gen5 wire schema. Coordinate
+that archive fix on #556; do not weaken its validation or claim durable
+retention from a sampled diagnostic counter. The offline research identity
+helper accepts CRC-verified complete format-1 historical/raw frames without
+that revision allowlist, including R28/R19 and future selectors. It preserves
+the entire inner and wire frame, without assuming timestamp or sensor fields.
+
+Native sampled byte evidence now distinguishes the actual R22 emitted
+version/subversion at inner 13/14 for exact 176-byte historical wrappers.
+Older exports keep their previous pooled layout keys. The new suffix is
+`|variant=V.S`; no configuration value is treated as emitted data. Unknown
+sizes stay opaque. Existing layout count and offset budgets remain enforced.
+No new database writes, history ACK changes, configuration writes, sensor
+consumer changes or clinical interpretations are introduced.
+
+Cross-check of public research, 2026-12-10:
+- NOOP PROTOCOL_SENSORS.md identifies the 188-byte R22 wire wrapper, not
+  the 112-byte R18 or 76-byte R26 inner record. WHOOP 4 v24/v25 are distinct
+  from unverified Gen5 R24/R25 layouts.
+- NOOP PROTOCOL_CONFIGURATION.md reports that on its 50.42.1.0 reference
+  firmware, R22 master 1 permits publication; 0/2 do not. Version
+  preference order is 9,6,5,4,3,2,1 with runtime fallback; v8 selection
+  remains unresolved. Older official-app writes in NOOP issue #103
+  do not independently establish effective state. The older 40-byte
+  command body is not evidence for the newer 65-byte semantic contract.
+- NOOP WHOOP5_DEEP_DATA.md reports that firmware console sequence is u8
+  at frame byte 9, not a u16 record counter. Console text can indicate
+  producer activity but is not a numerical physiological result.
+
+Sources:
+https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_SENSORS.md
+https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_CONFIGURATION.md
+https://github.com/ryanbr/noop/blob/main/docs/WHOOP5_DEEP_DATA.md
+https://github.com/ryanbr/noop/issues/103
+
+R28/R19/R24/R25/R12 exact body layouts, R22 v8 semantics, and actual
+emission remain unqualified. Tests are constructed fixtures; fresh native
+execution, complete archive replay and actual hardware capture are not
+claimed for this change.

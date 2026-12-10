@@ -165,6 +165,39 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
             from: JSONEncoder().encode(diag)), diag)
     }
 
+    func testUnknownR22VariantsKeepIndependentByteEvidence() throws {
+        var diag = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 22, length: 176)
+        inner[13] = 8
+        inner[14] = 0
+        inner[50] = 19
+        diag.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[13] = 9
+        inner[50] = 240
+        diag.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[14] = 1
+        diag.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let evidence = try XCTUnwrap(diag.byteEvidence)
+        let v8 = try XCTUnwrap(evidence.layouts["data|47|22|176|variant=8.0"])
+        let v9 = try XCTUnwrap(evidence.layouts["data|47|22|176|variant=9.0"])
+        XCTAssertEqual(v8.framesSeen, 1)
+        XCTAssertEqual(v9.framesSeen, 1)
+        XCTAssertEqual(v8.observations[50].maximum, 19)
+        XCTAssertEqual(v9.observations[50].minimum, 240)
+        XCTAssertEqual(evidence.layouts["data|47|22|176|variant=9.1"]?.framesSeen, 1)
+        XCTAssertNil(evidence.layouts["data|47|22|176"])
+        diag.recordParsedInner(characteristicUUID: "data",
+            inner: Array(inner.prefix(172)), wroteJSONL: true)
+        XCTAssertEqual(diag.byteEvidence?.layouts["data|47|22|172"]?.framesSeen, 1)
+
+        let r28 = makeHistInner(version: 28, length: 64)
+        diag.recordParsedInner(characteristicUUID: "data", inner: r28, wroteJSONL: true)
+        let unknown = try XCTUnwrap(diag.byteEvidence?.layouts["data|47|28|64"])
+        XCTAssertEqual(unknown.framesSeen, 1)
+        XCTAssertEqual(unknown.offsets, Array(0..<64))
+        XCTAssertNil(unknown.v18Relationships)
+    }
+
     func testEveryPacketFamilyCountedAndSensorPayloadFullySampled() throws {
         var diagnostics = RawPipelineDiagnostics()
         let packets: [[UInt8]] = [

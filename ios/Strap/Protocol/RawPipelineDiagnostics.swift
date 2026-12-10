@@ -192,7 +192,16 @@ struct RawByteEvidence: Equatable, Codable {
         // group. Do not split control/console by changing sequence numbers.
         let hasSelector = type == 0x28 || type == 0x2B || type == 0x2F
         let selector = hasSelector && inner.count >= 2 ? String(inner[1]) : "-"
-        let key = "\(characteristic)|\(type)|\(selector)|\(inner.count)"
+        // R22 has multiple emitted layouts of the same length. Preserve the
+        // actual raw version/subversion, never the requested configuration.
+        // Only the documented historical wrapper establishes these offsets.
+        let baseKey = "\(characteristic)|\(type)|\(selector)|\(inner.count)"
+        let key: String
+        if type == 0x2F, inner.count == 176, inner[1] == 22 {
+            key = baseKey + "|variant=\(inner[13]).\(inner[14])"
+        } else {
+            key = baseKey
+        }
         if layouts[key] == nil {
             guard layouts.count < Self.maxLayouts else {
                 additionalLayoutFrames += 1

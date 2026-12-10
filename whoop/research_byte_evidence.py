@@ -259,3 +259,36 @@ def r22_variant_evidence(frame: bytes) -> R22VariantEvidence | None:
     if parse_frame(frame) is None:
         return None
     return R22VariantEvidence(bytes(frame), frame[21], frame[22], bytes(frame[23:-4]))
+
+@dataclass(frozen=True)
+class SensorWireIdentityEvidence:
+    raw_frame: bytes
+    packet_type_raw: int
+    selector_raw: int
+    inner: bytes
+    r22_variant_raw: tuple[int, int] | None
+
+    @property
+    def layout_key(self) -> tuple[int, int, int, tuple[int, int] | None]:
+        return (self.packet_type_raw, self.selector_raw, len(self.inner),
+                self.r22_variant_raw)
+
+
+def sensor_wire_identity_evidence(frame: bytes) -> SensorWireIdentityEvidence | None:
+    """CRC-verified opaque sensor evidence independent of revision allowlists.
+
+    Accept only complete format-1 frames with a historical/raw packet type.
+    The second byte is kept as a raw selector; no timestamp, count, physical
+    field, revision alias or semantic decoder is assumed for unfamiliar types.
+    Exact R22 historical wrappers retain emitted variant identity. This is an
+    offline evidence object, not a durable archive write, decoding success,
+    permission to ACK history, or proof of hardware emission.
+    """
+    inner = parse_frame(frame)
+    if inner is None or len(inner) < 2 or inner[0] not in (0x2F, 0x2B):
+        return None
+    variant = ((inner[13], inner[14])
+               if len(inner) == 176 and inner[:2] == b"\x2f\x16"
+               else None)
+    return SensorWireIdentityEvidence(bytes(frame), inner[0], inner[1],
+                                      bytes(inner), variant)

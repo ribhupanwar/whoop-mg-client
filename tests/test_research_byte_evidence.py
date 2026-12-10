@@ -7,6 +7,7 @@ from whoop.research_byte_evidence import (
     dedicated_imu_span_candidate, format2_reply_prefix_candidate,
     v18_wire_evidence, v22_metadata_evidence,
     r11_body_evidence, format2_envelope_evidence, r22_variant_evidence,
+    sensor_wire_identity_evidence,
 )
 from whoop.crc import crc16_modbus, crc32
 
@@ -175,6 +176,38 @@ class TestByteEvidence(unittest.TestCase):
         self.assertIsNone(r22_variant_evidence(bytes(bad)))
         inner[0] = 43
         self.assertIsNone(r22_variant_evidence(build_frame(bytes(inner))))
+
+
+    def test_opaque_sensor_identity_not_blocked_by_revision_allowlist(self):
+        for revision in (9, 10, 11, 12, 19, 24, 25, 28, 255):
+            for packet_type in (0x2F, 0x2B):
+                inner = bytes((packet_type, revision)) + bytes(range(62))
+                frame = build_frame(inner)
+                result = sensor_wire_identity_evidence(frame)
+                self.assertEqual(result.raw_frame, frame)
+                self.assertEqual(result.inner, inner)
+                self.assertEqual(result.layout_key, (packet_type, revision, 64, None))
+                bad = bytearray(frame)
+                bad[-1] ^= 1
+                self.assertIsNone(sensor_wire_identity_evidence(bytes(bad)))
+                self.assertIsNone(sensor_wire_identity_evidence(frame[:-1]))
+        self.assertIsNone(sensor_wire_identity_evidence(build_frame(bytes((0x24, 28, 0, 0)))))
+
+    def test_opaque_r22_variants_are_not_pooled(self):
+        keys = []
+        inner = wire(22, 176)
+        for variant in ((8, 0), (9, 0), (9, 1), (255, 255)):
+            inner[13:15] = bytes(variant)
+            frame = build_frame(bytes(inner))
+            result = sensor_wire_identity_evidence(frame)
+            self.assertEqual(result.r22_variant_raw, variant)
+            self.assertEqual(result.raw_frame, frame)
+            keys.append(result.layout_key)
+        self.assertEqual(len(set(keys)), 4)
+        short = sensor_wire_identity_evidence(build_frame(bytes(inner[:172])))
+        self.assertIsNone(short.r22_variant_raw)
+        inner[0] = 0x2B
+        self.assertIsNone(sensor_wire_identity_evidence(build_frame(bytes(inner))).r22_variant_raw)
 
 
 if __name__ == "__main__":
