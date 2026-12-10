@@ -170,6 +170,13 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") {
+        guard !filename.isEmpty, !source.isEmpty else { return }
+        queue.async {
+            try? self.open().registerCaptureSource(filename: filename, source: source, confidence: confidence)
+        }
+    }
+
     /// Persist CRC-validated Gen5 historical revision frames (`V16/V17/V20/V21/V22/V26`, etc.)
     /// into SQLite `revision_evidence` without dropping records across incremental drains.
     func persistRevisionEvidence(source: String,

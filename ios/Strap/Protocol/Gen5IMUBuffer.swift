@@ -84,8 +84,15 @@ struct Gen5IMUBuffer: Equatable {
         guard bytes.count == 1232 else {
             return (nil, "v21_bad_length_\(bytes.count)")
         }
+        guard bytes[1] == 21 else {
+            return (nil, "v21_wrong_revision_\(bytes[1])")
+        }
         func word(_ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
         func dword(_ offset: Int) -> UInt32 { UInt32(word(offset)) | UInt32(word(offset + 2)) << 16 }
+        let subsec = word(11)
+        guard subsec < 32768 else {
+            return (nil, "v21_invalid_subsec_\(subsec)")
+        }
         let accelCount = Int(word(16)), gyroCount = Int(word(622))
         // Real WHOOP 5.0 firmware (50.43.1.0) startup frames can carry accel=100, gyro=0
         // before gyroscope warmup completes. Accept 0...100 per block if at least one block is populated.

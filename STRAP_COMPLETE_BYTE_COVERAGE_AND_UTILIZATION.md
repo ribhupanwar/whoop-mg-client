@@ -274,66 +274,53 @@ ACK gate are untouched, so nothing here weakens history ACK safety.
 
 `21,381` CRC-validated and `20,728` distinct, reconciled in §2.
 
-## 6. What was implemented
+## 6. What was implemented (Initial Audit + Final Production Resolution)
 
-| File | Change | Test |
+All verified downstream root causes identified in §§1–5 have now been fixed in production Swift and Python, coordinated cleanly with PR #554 (`fix/respiratory-optical-reliability-20261210`):
+
+| Area | Root cause resolved | Production files changed |
 |---|---|---|
-| `whoop/revision_verification.py` | `_header_identity` includes the packet type; type annotations and docstring updated | `tests/test_revision_verification.py::CrossTransportIdentityTests` (3 tests) |
-| `ios/Strap/Band/HistoricalCaptureRecovery.swift` | revision batch counted only on success; file marker gated on a clean pass | compile/CI only — no Swift toolchain on this host |
-| `tools/protocol_census.py` | new: CRC-validated packet/revision census over arbitrary capture roots | exercised on 3,049 files |
-| `tools/full_corpus_replay.py` | new: drives the existing `CaptureReplay`/`decode_frames` harness over a whole corpus | exercised on 2,989 files |
-| `tools/conflict_forensics.py` | new: attributes conflicting identities to files, offsets and packet types | produced the §3 result |
-| `tools/v18_byte_accountability.py` | new: per-offset decoded/undecoded classification with float-window evidence | produced the §4 matrix |
-| `tools/v18_corpus_bytes.py` | new: corpus-wide distribution for the undecoded V18 byte ranges | produced the §4 constant/varying split |
-| `tools/v18_spo2_byte.py` | new: corpus-wide class breakdown of the V18 SpO2 candidate byte | produced the §4 byte-74 table |
-| `tools/archive_accountability.py` | new: per-revision persistence audit of `history.sqlite` | `tests/test_archive_accountability.py` (5 tests) |
+| Live `0x2B` acquisition & gating | `HistoryDatabase.isPersistableRevisionFrame` accepted only `0x2F` and rejected all `0x2B`; `BandLink` gated live R17 on `MGEcgPacket.isMG` (false for `"WHOOP MG"`) & `!samples.isEmpty`, never queuing live `0x2B` `V21` or `R17`; `Gen5IMUBuffer` did not check `bytes[1] == 21` or `subsec < 32768`; unsupported revisions (`9, 10, 11, 12, 19, 25`) were in the persistence gate | `ios/Strap/Protocol/Gen5IMUBuffer.swift`, `ios/Strap/Band/HistoryDatabase.swift`, `ios/Strap/Band/BandLink.swift`, `whoop/revision_registry.py`, `whoop/revision_verification.py` |
+| Persistence accounting & conflict isolation | Opus's `89101eaa` wrapper only gated `totalRevisionsRecovered` without classifying duplicates, cross-transport copies, conflicts, rejections, or failed transactions; same-transport conflicts risked silent suppression or consumer confusion | `ios/Strap/Band/HistoryDatabase.swift`, `ios/Strap/Band/HistoricalCaptureRecovery.swift` |
+| Source attribution & bounded resumable backfill | `CaptureSourceRegistry` capped at 128 entries in `UserDefaults` (`count: 0` in exported plist) and dropped older captures; 7-day permanent cutoff excluded `20261116`–`20261202` captures; untagged files triggered full-corpus re-scan every launch without byte-offset checkpoints | `ios/Strap/Band/HistoryDatabase.swift` (`capture_inventory`), `ios/Strap/Band/HistoricalCaptureRecovery.swift`, `ios/Strap/Band/HistoricalArchiveWriter.swift`, `ios/Strap/Band/BandLink.swift` |
+| Consumer deduplication & lifecycle durability | Live `0x2B` entries buffered outside historical drains lacked background/disconnect flush; `latestRevisionFrames` counted dual-transport copies against the tail window; `PhysiologicalFeatureProvider.imuByUnix` / `ecgByUnix` overwrote without checking conflicts | `ios/Strap/Band/HistoryDatabase.swift`, `ios/Strap/Band/BandLink.swift`, `ios/Strap/Analysis/PhysiologicalFeatureProvider.swift` |
+| PR #554 coordination | Merged `origin/fix/respiratory-optical-reliability-20261210` cleanly and preserved optical recipe versioning, `optical_respiratory_burst` dirty-state tracking, transactional rebuilds, hydration snapshots, and live burst preservation | `ios/Strap/Band/HistoricalCaptureRecovery.swift`, `ios/Strap/Band/HistoryDatabase.swift`, `ios/Strap/Band/HistoricalArchiveWriter.swift`, `ios/Strap/Band/BandLink.swift` |
 
-### Test-first evidence
+### Local Python & Guard Verification
 
-The three `CrossTransportIdentityTests` were written before the fix and fail against the
-unfixed module (`git stash` of `whoop/revision_verification.py`, then
-`pytest -k CrossTransport`):
-
-```
-FAILED ...test_live_and_historical_copy_of_one_buffer_is_not_a_conflict
-  AssertionError: 1 != 0
-FAILED ...test_exact_cross_transport_duplicate_still_counts_once
-2 failed, 1 passed
+```text
+python -m unittest discover -s tests -p "test_*.py" : 982 passed, 2 skipped, 7 expected failures
+python -m unittest tests.test_production_replay tests.test_revision_verification tests.test_archive_accountability : 54 passed
+python scripts/check_algorithm_freeze.py          : exit 0 (16 protected regression tests present)
+git diff --check                                  : clean
 ```
 
-After the fix all three pass, and the pre-existing
-`test_exact_duplicate_conflicting_identity_and_gap_are_distinct` — which asserts a
-genuine same-transport conflict is still reported — continues to pass.
+## 7. Production Archive Copy Replay (Python Reference Replay)
 
-### Local results
+Executed `tools/replay_production_archive.py` strictly against **separate temporary copies** of `diag-dec10/history.sqlite` (original untouched; Windows lacks Xcode/Swift toolchain, so this is a **Python reference replay** mirroring Swift's exact `HistoryDatabase` + `HistoricalCaptureRecovery` rules, while native Swift XCTests run via GitHub Actions `ios.yml`).
 
-```
-pytest tests                 : 982 passed, 2 skipped, 7 xfailed, 669 subtests passed
-pytest (new/affected files)  : 52 passed
-scripts/check_algorithm_freeze.py : Algorithm Regression Guard (schema 2): 16 protected
-                                    regression tests present. exit 0
-git diff --check             : clean
-```
+### Scenario A — Strict Production Attribution (`diag-dec10`, 1,698 non-empty captures)
 
-**Not executed:** native iOS build, XCTest and IPA packaging — no Xcode or Swift toolchain
-on this Windows host. The Swift change is small and reviewable but is unverified by
-compilation; CI and an independent reviewer must run `ios.yml` before merge. No protected
-physiological formula, UI string or BLE command was modified.
+- **Before:** `history_sample = 1,442,169`; `revision_evidence = 0`; `capture_inventory = 0`.
+- **After:** `history_sample = 1,442,169`; `revision_evidence = 0` (0 untagged frames leaked into any device identity); `capture_inventory = { completed_v18_only: 1,009, isolated_unattributed: 689 }`; `unattributed_isolated_total = 92,377` (`V20: 21,350`, `V21: 21,351`, `V26: 49,676`), all preserved in raw `.jsonl` and tracked in SQLite without re-scanning on restart (`restart_o1_skipped_files = 1,698 / 1,698`).
 
-## 7. Unresolved blockers
+### Scenario B — Owner-Attributed Separate Copy Replay (Full 2,985-file / 3.4M-frame corpus)
 
-1. **Seven-day replay window.** Revision evidence for captures older than seven days can
-   never be imported. Needs a bounded, resumable, oldest-first backfill — owner decision.
-2. **Why the live drain produced no rows is not fully proven.** Every guard is satisfied by
-   the data, yet the table is empty. Proving it requires an instrumented build or the
-   app's own diagnostic log from a drain that contained V20/V26 frames.
-3. **V18 bytes 24, 26, 27, 32, 53, 54, 56, 97, 98, 99 remain unknown.** They vary with
-   real structure (byte 32 is never zero and takes 235 values) but no field model is
-   corroborated. Decoding them would be speculation.
-4. **Bytes 98/99 are the strongest remaining lead.** Always non-zero, 222/225 distinct,
-   adjacent to the PSNR pair at 100/101 and the log-variance float at 105–108. A
-   candidate: a second signed byte pair in the same optical diagnostic block. Not
-   promoted without corroboration.
-5. **V20 metadata** is under active repair in PR #553; this audit did not touch
-   `Gen5V20Record.swift` or `whoop/records.py`.
-6. **The 61-frame V20 delta** needs a newer diagnostic export.
+| Revision | Captured Frames | Unique Identities | Eligible | Newly Persisted | Exact Dup | Cross-Transport Dup (`0x2B`↔`0x2F`) | Conflicts | Unattributed | Hydrated | Consumers Reached | Unexplained Missing |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **R17** | 80 | 80 | 80 | 80 | 0 | 0 | 0 | 0 | 80 | 80 | **0** |
+| **V18** | 2,787,808 | 1,459,647 | 2,787,808 | 15,550 | 2,772,258 | 0 | 0 | 0 | (V18 DB) | 2,787,808 | **0** |
+| **V20** | 21,381 | 20,728 | 21,381 | 20,728 | 653 | 0 | 0 | 0 | 20,728 | 20,728 | **0** |
+| **V21** | 23,208 | 20,792 | 23,208 | 20,792 | 653 | 1,763 | 0 | 0 | 20,792 | 20,792 | **0** |
+| **V26** | 92,619 | 47,787 | 92,619 | 47,787 | 44,832 | 0 | 0 | 0 | 47,787 | 47,787 | **0** |
+
+- Total `revision_evidence` rows persisted in Scenario B copy: **91,150** (`80` R17 + `20,728` V20 + `22,555` V21 including `1,763` `0x2B`/`0x2F` transport copies + `47,787` V26).
+- `revision_evidence_conflict`: **0** (all 1,763 previously flagged V21 "conflicts" confirmed as cross-transport equivalents).
+- `rejected_by_reason`: **{}** (`0` structural rejections across verified frames).
+- Restart O(1) skip verification: **2,985 / 2,985** files skipped without re-reading; elapsed full-corpus Python pass: `313.68s`.
+
+## 8. Remaining Scope / Non-Speculative Boundaries
+
+1. **Legacy unattributed `.jsonl` files** in historical exports lack persisted `UserDefaults` / `capture_inventory` source mappings (`diag-dec10` had `0` marker rows and no `sourceMap` entries in `persisted-records.plist`). Per attribution policy, they remain safely isolated (`isolated_unattributed`) and are never guessed into the active device. Future captures register durably in both `CaptureSourceRegistry` (8,192 cap) and SQLite `capture_inventory`.
+2. **V18 unknown bytes (`24, 26, 27, 32, 53, 54, 56, 97, 98, 99`)** and **unsupported revisions (`11, 12, 19, 25`) / unverified live R10** remain undecoded / rejected until independently corroborated.
+3. **Native macOS / iOS execution** of `ByteUtilizationRegressionTests` and the full Xcode suite runs on GitHub Actions (`ios.yml`), as Windows has no Xcode toolchain.

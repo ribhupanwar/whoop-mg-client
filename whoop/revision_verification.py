@@ -75,11 +75,13 @@ def _u32(payload: bytes, offset: int) -> int:
 def _raw_identity(inner: bytes) -> tuple[int, int, int, int, bytes] | None:
     """Return the exact identity used by ``revision_evidence``.
 
-    Tuple order is revision, epoch, subsecond, sequence, payload digest. Live
-    Type-43 packets also have the header fields, but production's bounded raw
-    revision archive accepts only Type-47 records.
+    Tuple order is revision, epoch, subsecond, sequence, payload digest.
+    Mirrors HistoryDatabase.validateRevisionFrame transport support (0x2B for
+    live R16/R17/V21 and 0x2F for historical revisions in ARCHIVE_REVISIONS).
     """
-    if len(inner) < 13 or inner[0] != 0x2F or inner[1] not in ARCHIVE_REVISIONS:
+    if len(inner) < 13 or inner[0] not in (0x2B, 0x2F) or inner[1] not in ARCHIVE_REVISIONS:
+        return None
+    if inner[0] == 0x2B and inner[1] not in (16, 17, 21):
         return None
     return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3), _digest(inner))
 
@@ -916,18 +918,25 @@ def audit_archive(
                 ):
                     audit.invalid_revision_rows += 1
                     continue
-                digest = identity[4]
+                # Compare body digest excluding transport packet-type byte (payload[0])
+                # so dual-transport copies (0x2B + 0x2F) are recognized as equivalent
+                # while genuine payload divergences still count as identity conflicts.
+                body_digest = _digest(payload[1:])
                 local_key = (str(source),) + identity[:4]
-                if local_key in local_identities and local_identities[local_key] != digest:
+                if local_key in local_identities and local_identities[local_key] != body_digest:
                     audit.revision_identity_conflicts += 1
-                local_identities[local_key] = digest
+                local_identities[local_key] = body_digest
                 cross_key = identity[:4]
-                if cross_key in cross_source_identities and cross_source_identities[cross_key] != digest:
+                if cross_key in cross_source_identities and cross_source_identities[cross_key] != body_digest:
                     audit.cross_source_revision_conflicts += 1
-                cross_source_identities[cross_key] = digest
+                cross_source_identities[cross_key] = body_digest
                 if identity in wanted_raw:
                     audit.matched_revision_keys.add(identity)
                     audit.matched_revisions[revision] += 1
+        if "revision_evidence_conflict" in tables:
+            conflict_rows = connection.execute("SELECT COUNT(*) FROM revision_evidence_conflict").fetchone()
+            if conflict_rows:
+                audit.revision_identity_conflicts += int(conflict_rows[0])
     finally:
         connection.close()
     return audit

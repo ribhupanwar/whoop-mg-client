@@ -279,10 +279,11 @@ REGISTRY: dict[int, RevisionSpec] = {
     ),
 }
 
-# The bounded revision set the archive is willing to persist as raw evidence.
-# Mirrors HistoryDatabase.commitRevisionEvidence in Swift.
+# The verified revision set the archive is willing to persist as raw evidence.
+# Mirrors HistoryDatabase.validateRevisionFrame / commitRevisionEvidence in Swift.
+# Unsupported or undocumented revisions (9, 10, 11, 12, 19, 25) are excluded until verified.
 ARCHIVE_REVISIONS: frozenset[int] = frozenset(
-    {9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26}
+    {16, 17, 18, 20, 21, 22, 24, 26}
 )
 
 # Revisions that are genuinely implemented somewhere in this repository.

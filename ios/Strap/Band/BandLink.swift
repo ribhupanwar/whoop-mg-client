@@ -319,6 +319,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private var pendingNativeDeepTelemetry = NativeDeepTelemetry()
     private var pendingRevisionEntries: [PendingRevisionEntry] = []
+    private var liveRevisionFlushWork: DispatchWorkItem?
     private var revisionHandoffSequence: UInt64 = 0
     private var revisionPersistenceFailed = false
     private var revisionHydrationGeneration = 0
@@ -342,8 +343,14 @@ final class BandLink: NSObject, ObservableObject {
         if pendingRevisionEntries.count >= Self.maxPendingRevisionEntries {
             if drainStartedAt != nil {
                 stopHistoryAtCapacity("pending revision buffer budget")
+                pendingPipelineDiagnostics.recordRejected("revision_buffer_full")
+                return
             }
-            return
+            flushLivePendingRevisionsNow()
+            if pendingRevisionEntries.count >= Self.maxPendingRevisionEntries {
+                pendingPipelineDiagnostics.recordRejected("revision_buffer_full")
+                return
+            }
         }
         pendingRevisionEntries.append(PendingRevisionEntry(
             id: UUID(),
@@ -351,6 +358,55 @@ final class BandLink: NSObject, ObservableObject {
             frame: frame,
             handoffSequence: nil
         ))
+        if drainStartedAt == nil {
+            scheduleLiveRevisionFlushIfNeeded(immediate: pendingRevisionEntries.count >= 64)
+        }
+    }
+
+    private func scheduleLiveRevisionFlushIfNeeded(immediate: Bool = false) {
+        guard drainStartedAt == nil else { return }
+        if immediate {
+            liveRevisionFlushWork?.cancel()
+            liveRevisionFlushWork = nil
+            flushLivePendingRevisionsNow()
+            return
+        }
+        guard liveRevisionFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.liveRevisionFlushWork = nil
+            guard self.drainStartedAt == nil else { return }
+            self.flushLivePendingRevisionsNow()
+        }
+        liveRevisionFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
+    private func flushLivePendingRevisionsNow() {
+        liveRevisionFlushWork?.cancel()
+        liveRevisionFlushWork = nil
+        let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
+        guard revisionHandoff.hasBatches else { return }
+        pendingArchiveWrites += 1
+        isSavingHistory = true
+        archiveWriter.persistRecordsReportingProgress(
+            [],
+            revisionBatches: revisionHandoff.batches
+        ) { [weak self] result in
+            guard let self else { return }
+            self.pendingArchiveWrites -= 1
+            self.isSavingHistory = self.pendingArchiveWrites > 0
+            switch result {
+            case .success:
+                self.completeRevisionHandoff(revisionHandoff, succeeded: true)
+                self.hasUnsavedArchiveRecords = self.revisionPersistenceFailed
+                self.hydrateRevisionEvidenceSnapshot(force: true)
+            case .failure(let error):
+                self.completeRevisionHandoff(revisionHandoff, succeeded: false)
+                self.hasUnsavedArchiveRecords = true
+                self.historySyncError = "Live sensor revision persistence failed; buffered frames retained: " + error.localizedDescription
+            }
+        }
     }
 
     private func snapshotPendingRevisionBatchesForArchiveEnqueue() -> RevisionHandoff {
@@ -1783,8 +1839,9 @@ final class BandLink: NSObject, ObservableObject {
         analysisQueue.async(qos: .utility) { [weak self] in
             let result = Result {
                 let database = try HistoryDatabase(url: databaseURL)
-                return try HistoricalCaptureRecovery.replayInto(
+                return try HistoricalCaptureRecovery.replayIntoAudited(
                     directory: directory, database: database,
+                    budget: .backgroundDefault,
                     shouldContinue: { !cancellation.isCancelled })
             }
             DispatchQueue.main.async { [weak self] in
@@ -1792,10 +1849,26 @@ final class BandLink: NSObject, ObservableObject {
                 self.historyRecoveryRunning = false
                 self.recoveryCancellation = nil
                 self.historyNeedsHydration = true
+                var scheduledFollowUp = false
                 switch result {
-                case .success(let complete):
-                    self.historyRecoveryPending = self.historyRecoveryPending || !complete
+                case .success(let audit):
+                    let needsMoreWork = !audit.completed || audit.failedTransactions > 0
+                    self.historyRecoveryPending = self.historyRecoveryPending || needsMoreWork
                     self.revisionHydratedDeviceID = nil
+                    if !audit.partialCaptureFiles.isEmpty || audit.failedTransactions > 0 {
+                        self.hasIncompleteHistory = true
+                        UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+                        if audit.failedTransactions > 0 {
+                            self.incompleteHistoryReason = "Saved capture replay had failed SQLite transactions (\(audit.failedTransactions))"
+                        }
+                    }
+                    if self.historyRecoveryPending, !cancellation.isCancelled, audit.failedTransactions == 0,
+                       self.historyForegroundActive, self.drainStartedAt == nil {
+                        scheduledFollowUp = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                            self?.recoverSavedCaptures()
+                        }
+                    }
                 case .failure(let error):
                     self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
                     // Retry at the next foreground entry, not in a tight loop.
@@ -1806,9 +1879,11 @@ final class BandLink: NSObject, ObservableObject {
                     self.recoverSavedCaptures()
                     return
                 }
-                self.historyNeedsHydration = false
-                self.mergeHistoricalArchive([]) { [weak self] in
-                    self?.recalculateRetainedMetrics()
+                if !scheduledFollowUp || self.historyNeedsHydration {
+                    self.historyNeedsHydration = false
+                    self.mergeHistoricalArchive([]) { [weak self] in
+                        self?.recalculateRetainedMetrics()
+                    }
                 }
             }
         }
@@ -4338,6 +4413,11 @@ final class BandLink: NSObject, ObservableObject {
             stopBoundedRawIMUCapture(reason: "app_backgrounded")
         }
         syncSensorStreamPlan(reason: "app_backgrounded")
+        if drainStartedAt == nil, !pendingRevisionEntries.isEmpty {
+            flushLivePendingRevisionsNow()
+        }
+        captureWriter?.flushToDisk {}
+        rawCaptureWriter?.flushToDisk {}
         persistLiveRRArchive(force: true)
     }
 
@@ -5208,8 +5288,13 @@ final class BandLink: NSObject, ObservableObject {
         if let path = lastCapturePath {
             UserDefaults.standard.set(path, forKey: Keys.capturePath)
             if let source = activeRevisionDeviceID {
+                let filename = URL(fileURLWithPath: path).lastPathComponent
                 CaptureSourceRegistry.register(
-                    filename: URL(fileURLWithPath: path).lastPathComponent,
+                    filename: filename,
+                    source: source
+                )
+                archiveWriter.registerCaptureSource(
+                    filename: filename,
                     source: source
                 )
             }
@@ -6174,6 +6259,11 @@ final class BandLink: NSObject, ObservableObject {
         if uuid == BandUUID.data, type == 0x2B, let motion = Gen5IMUBuffer.decode(inner) {
             pendingPipelineDiagnostics.recordDecoded("type43_imu", rawIMUUnix: Int(motion.unix))
             handledDataType = true
+            pendingIMUClassifierEvidence.ingest(motion)
+            _ = pendingNativeDeepTelemetry.ingest(inner)
+            if Self.isPersistableRevisionFrame(inner), let revisionSource = activeRevisionDeviceID {
+                queuePendingRevisionFrame(inner, source: revisionSource)
+            }
             if workoutIMURequested, wristState != .offWrist {
                 _ = ingestLiveWorkoutIMU(motion, at: Date())
             } else if liveWorkoutStepSession == nil || wristState == .offWrist {
@@ -6226,13 +6316,23 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
 
-        if uuid == BandUUID.data, type == 0x2B, MGEcgPacket.isMG(model: currentBandModel),
-           let packet = MGEcgPacket.decodeVerifiedInner(inner), !packet.samples.isEmpty {
-            passiveECG = packet
+        if uuid == BandUUID.data, type == 0x2B,
+           let packet = MGEcgPacket.decodeVerifiedInner(inner),
+           Self.isPersistableRevisionFrame(inner) {
+            _ = pendingNativeDeepTelemetry.ingest(inner)
             pendingPipelineDiagnostics.recordDecoded("type43_ecg")
             handledDataType = true
-            pendingNativeRoutes.recordECG(packet, at: Date())
-            publishNativeRoutes()
+            if !packet.samples.isEmpty {
+                passiveECG = packet
+                pendingNativeRoutes.recordECG(packet, at: Date())
+                publishNativeRoutes()
+            }
+            if let revisionSource = activeRevisionDeviceID {
+                queuePendingRevisionFrame(inner, source: revisionSource)
+                if drainStartedAt == nil {
+                    scheduleLiveRevisionFlushIfNeeded(immediate: !packet.samples.isEmpty || pendingRevisionEntries.count >= 16)
+                }
+            }
         }
         if uuid == BandUUID.data, type == 0x2B, !handledDataType {
             pendingPipelineDiagnostics.recordRejected("type43_unrecognized")
@@ -7011,6 +7111,14 @@ final class BandLink: NSObject, ObservableObject {
         handleFrame(inner, uuid: BandUUID.events, captureNotificationTime: nil, rawNotificationTime: nil)
     }
 
+    func feedDataInnerForTesting(_ inner: [UInt8]) {
+        handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
+    }
+
+    func flushLivePendingRevisionsForTesting() {
+        flushLivePendingRevisionsNow()
+    }
+
     private func recordBattery(_ percent: Double, source: BandBatteryEvidence.Source, at now: Date = Date()) {
         batteryEvidence.record(percent, source: source, at: now)
         publishBattery(at: now)
@@ -7689,6 +7797,9 @@ extension BandLink: CBCentralManagerDelegate {
             lastDisconnectionReason = .pairingInformationRemoved
         } else {
             lastDisconnectionReason = .peripheralDisconnected(code: nsError?.code, domain: nsError?.domain)
+        }
+        if drainStartedAt == nil, !pendingRevisionEntries.isEmpty {
+            flushLivePendingRevisionsNow()
         }
         resetLink()
         isLiveSession = false

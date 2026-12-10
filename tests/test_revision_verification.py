@@ -149,8 +149,8 @@ class RevisionRegistryTests(unittest.TestCase):
             self.assertIsNone(spec.decode)
 
     def test_archive_revision_set_matches_swift_databases(self):
-        # HistoryDatabase.commitRevisionEvidence binds exactly this set.
-        self.assertEqual(ARCHIVE_REVISIONS, frozenset({9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26}))
+        # HistoryDatabase.validateRevisionFrame / commitRevisionEvidence binds this verified set.
+        self.assertEqual(ARCHIVE_REVISIONS, frozenset({16, 17, 18, 20, 21, 22, 24, 26}))
 
     def test_implemented_revisions_have_callable_decoders(self):
         for rev in IMPLEMENTED_REVISIONS:

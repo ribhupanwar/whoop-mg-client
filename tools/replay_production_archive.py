@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Python reference replay harness mirroring STRAP's native persistence pipeline.
+
+Operates strictly on a separate copy of a ``history.sqlite`` archive (never the
+original) and reconciles every CRC-verified captured frame through:
+
+    captured -> structural validation -> attribution -> SQLite persistence
+             -> conflict isolation -> hydration -> existing consumers
+
+This is a Python reference replay (not native Swift/XCTest execution on Windows).
+No device identifiers or raw physiological values are emitted in output summaries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import shutil
+import sqlite3
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from whoop.records import (  # noqa: E402
+    R16_MIN_INNER_LEN,
+    V18_INNER_LEN,
+    V20_INNER_LEN,
+    V21_INNER_LEN,
+    V22_INNER_LEN,
+    V26_INNER_LEN,
+    V20DrainQuality,
+    decode_r16,
+    decode_r17,
+    decode_v18,
+    decode_v20,
+    decode_v21,
+    decode_v22,
+    decode_v26,
+)
+from whoop.revision_verification import CaptureReplay  # noqa: E402
+
+R17_VERIFIED_LEN = 228
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS revision_evidence (
+    source TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    subsec INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    payload BLOB NOT NULL,
+    PRIMARY KEY(source, revision, epoch, subsec, sequence, payload)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS revision_evidence_conflict (
+    source TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    packet_type INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    subsec INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    first_payload_sha256 TEXT NOT NULL,
+    conflicting_payload_sha256 TEXT NOT NULL,
+    conflicting_payload BLOB NOT NULL,
+    detected_unix INTEGER NOT NULL,
+    PRIMARY KEY(source, revision, packet_type, epoch, subsec, sequence, conflicting_payload)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS capture_inventory (
+    filename TEXT PRIMARY KEY,
+    source TEXT,
+    source_confidence TEXT NOT NULL DEFAULT 'unattributed',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    modified_unix REAL NOT NULL DEFAULT 0,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    v18_complete INTEGER NOT NULL DEFAULT 0,
+    revision_complete INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempted_records INTEGER NOT NULL DEFAULT 0,
+    valid_records INTEGER NOT NULL DEFAULT 0,
+    newly_inserted_records INTEGER NOT NULL DEFAULT 0,
+    exact_duplicates INTEGER NOT NULL DEFAULT 0,
+    cross_transport_duplicates INTEGER NOT NULL DEFAULT 0,
+    conflicting_payloads INTEGER NOT NULL DEFAULT 0,
+    rejected_records INTEGER NOT NULL DEFAULT 0,
+    failed_transactions INTEGER NOT NULL DEFAULT 0,
+    unattributed_records INTEGER NOT NULL DEFAULT 0,
+    durably_persisted_records INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_unix REAL NOT NULL DEFAULT 0
+);
+"""
+
+
+def _u16(b: bytes, i: int) -> int:
+    return b[i] | (b[i + 1] << 8)
+
+
+def _u32(b: bytes, i: int) -> int:
+    return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)
+
+
+def _peak_rss_mib() -> float | None:
+    if sys.platform == "win32":
+        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+        counters = PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return round(counters.PeakWorkingSetSize / (1024 * 1024), 2)
+    return None
+
+
+def validate_revision_frame(frame: bytes) -> tuple[bool, str | None]:
+    """Mirror HistoryDatabase.validateRevisionFrame exactly."""
+    n = len(frame)
+    if not (13 <= n <= 4096):
+        return False, f"invalid_length_{n}"
+    pkt = frame[0]
+    rev = frame[1]
+    epoch = _u32(frame, 7)
+    subsec = _u16(frame, 11)
+    if subsec >= 32768:
+        return False, f"invalid_subsec_{subsec}"
+    if pkt == 0x2B:
+        if rev == 16:
+            if n != R16_MIN_INNER_LEN or frame[1571] != 0 or decode_r16(frame) is None:
+                return False, "r16_invalid_structure"
+            return (True, None) if epoch > 0 else (False, "r16_zero_timestamp")
+        if rev == 17:
+            if n != R17_VERIFIED_LEN or frame[226] != 0 or frame[227] != 0:
+                return False, "r17_invalid_structure"
+            sample_count = _u16(frame, 24)
+            if sample_count > 100 or decode_r17(frame) is None:
+                return False, "r17_invalid_structure"
+            return (True, None) if (epoch > 0 or sample_count > 0) else (False, "r17_control_or_zero_timestamp")
+        if rev == 21:
+            if n != V21_INNER_LEN:
+                return False, f"v21_bad_length_{n}"
+            accel_count = _u16(frame, 16)
+            gyro_count = _u16(frame, 622)
+            if accel_count > 100 or gyro_count > 100 or (accel_count == 0 and gyro_count == 0):
+                return False, "v21_invalid_structure"
+            return (True, None) if epoch > 0 else (False, "v21_zero_timestamp")
+        return False, f"unsupported_live_revision_{rev}"
+    if pkt == 0x2F:
+        if rev == 16:
+            if n != R16_MIN_INNER_LEN or frame[1571] != 0 or decode_r16(frame) is None:
+                return False, "r16_invalid_structure"
+            return (True, None) if epoch > 0 else (False, "r16_zero_timestamp")
+        if rev == 17:
+            if n != R17_VERIFIED_LEN or frame[226] != 0 or frame[227] != 0 or decode_r17(frame) is None:
+                return False, "r17_invalid_structure"
+            return (True, None) if epoch > 0 else (False, "r17_zero_timestamp")
+        if rev == 18:
+            if n != V18_INNER_LEN:
+                return False, f"v18_bad_length_{n}"
+            return (True, None) if epoch > 0 else (False, "v18_zero_timestamp")
+        if rev == 20:
+            if n != V20_INNER_LEN:
+                return False, f"v20_bad_length_{n}"
+            for blk in range(5):
+                if frame[18 + blk * 422] > 50:
+                    return False, "v20_invalid_structure"
+            return (True, None) if epoch > 0 else (False, "v20_zero_timestamp")
+        if rev == 21:
+            if n != V21_INNER_LEN:
+                return False, f"v21_bad_length_{n}"
+            accel_count = _u16(frame, 16)
+            gyro_count = _u16(frame, 622)
+            if accel_count > 100 or gyro_count > 100 or (accel_count == 0 and gyro_count == 0):
+                return False, "v21_invalid_structure"
+            return (True, None) if epoch > 0 else (False, "v21_zero_timestamp")
+        if rev == 22:
+            if n != V22_INNER_LEN:
+                return False, f"v22_bad_length_{n}"
+            return (True, None) if epoch > 0 else (False, "v22_zero_timestamp")
+        if rev == 24:
+            if n not in (24, V18_INNER_LEN):
+                return False, f"v24_bad_length_{n}"
+            return (True, None) if epoch > 0 else (False, "v24_zero_timestamp")
+        if rev == 26:
+            if n != V26_INNER_LEN:
+                return False, f"v26_bad_length_{n}"
+            return (True, None) if epoch > 0 else (False, "v26_zero_timestamp")
+        return False, f"unsupported_historical_revision_{rev}"
+    return False, f"unsupported_packet_type_0x{pkt:02X}"
+
+
+def snapshot_db(conn: sqlite3.Connection) -> dict:
+    rev_rows = Counter(
+        dict(conn.execute("SELECT revision, COUNT(*) FROM revision_evidence GROUP BY revision").fetchall())
+    )
+    conflict_rows = Counter()
+    try:
+        conflict_rows = Counter(
+            dict(conn.execute("SELECT revision, COUNT(*) FROM revision_evidence_conflict GROUP BY revision").fetchall())
+        )
+    except sqlite3.DatabaseError:
+        pass
+    history_samples = conn.execute("SELECT COUNT(*) FROM history_sample").fetchone()[0]
+    inv_status = Counter()
+    unattr_total = 0
+    try:
+        for st, cnt, unattr in conn.execute(
+            "SELECT status, COUNT(*), COALESCE(SUM(unattributed_records), 0) FROM capture_inventory GROUP BY status"
+        ):
+            inv_status[st] = cnt
+            unattr_total += int(unattr or 0)
+    except sqlite3.DatabaseError:
+        pass
+    return {
+        "history_sample": history_samples,
+        "revision_evidence": dict(sorted(rev_rows.items())),
+        "revision_evidence_conflict": dict(sorted(conflict_rows.items())),
+        "capture_inventory_status": dict(sorted(inv_status.items())),
+        "unattributed_isolated_total": unattr_total,
+    }
+
+
+def run_replay(
+    archive_path: Path,
+    copy_path: Path,
+    capture_roots: list[Path],
+    attributed_source: str | None = None,
+) -> dict:
+    copy_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(archive_path, copy_path)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(archive_path) + suffix)
+        if sidecar.exists():
+            shutil.copy2(sidecar, Path(str(copy_path) + suffix))
+
+    conn = sqlite3.connect(str(copy_path))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(SCHEMA_SQL)
+        conn.commit()
+        before = snapshot_db(conn)
+
+        files: list[Path] = []
+        for root in capture_roots:
+            if root.is_dir():
+                files.extend(sorted(p for p in root.rglob("*.jsonl") if p.is_file() and p.stat().st_size > 0))
+            elif root.is_file() and root.stat().st_size > 0:
+                files.append(root)
+        seen_paths: set[Path] = set()
+        unique_files: list[Path] = []
+        for f in files:
+            rf = f.resolve()
+            if rf not in seen_paths:
+                seen_paths.add(rf)
+                unique_files.append(f)
+
+        existing_sources: dict[str, str] = {}
+        for fn, src in conn.execute("SELECT filename, source FROM capture_inventory WHERE source IS NOT NULL"):
+            existing_sources[fn] = src
+
+        t0 = time.perf_counter()
+
+        captured_by_rev: Counter[int] = Counter()
+        unique_identities: dict[int, set[tuple[int, int, int, int]]] = defaultdict(set)
+        eligible_by_rev: Counter[int] = Counter()
+        newly_inserted_by_rev: Counter[int] = Counter()
+        exact_dup_by_rev: Counter[int] = Counter()
+        cross_dup_by_rev: Counter[int] = Counter()
+        conflict_by_rev: Counter[int] = Counter()
+        rejected_by_reason: Counter[str] = Counter()
+        unattributed_by_rev: Counter[int] = Counter()
+        hydrated_by_rev: Counter[int] = Counter()
+        consumed_by_rev: Counter[int] = Counter()
+        files_skipped_restart = 0
+
+        existing_v18_unix = set(row[0] for row in conn.execute("SELECT unix FROM history_sample"))
+        now_ts = int(time.time())
+
+        for idx_file, path in enumerate(unique_files, start=1):
+            if idx_file % 500 == 0:
+                print(f"[replay] {idx_file}/{len(unique_files)} files...", file=sys.stderr, flush=True)
+            st = path.stat()
+            replay = CaptureReplay()
+            replay.ingest_file(path)
+            src = existing_sources.get(path.name) or attributed_source
+            unattr_in_file = 0
+            file_attempted = 0
+            file_valid = 0
+            file_new = 0
+            file_exact = 0
+            file_cross = 0
+            file_conf = 0
+            file_rej = 0
+            file_persisted = 0
+
+            with conn:
+                for item in replay.frames:
+                    inner = item.inner
+                    if not inner or inner[0] not in (0x2B, 0x2F) or len(inner) < 13:
+                        continue
+                    rev = inner[1]
+                    captured_by_rev[rev] += 1
+                    ok, reason = validate_revision_frame(inner)
+                    seq = _u32(inner, 3)
+                    epoch = _u32(inner, 7)
+                    subsec = _u16(inner, 11)
+                    if not ok:
+                        file_attempted += 1
+                        file_rej += 1
+                        rejected_by_reason[f"rev{rev}:{reason}"] += 1
+                        continue
+
+                    unique_identities[rev].add((rev, epoch, subsec, seq))
+                    if rev == 18:
+                        eligible_by_rev[18] += 1
+                        consumed_by_rev[18] += 1
+                        if epoch in existing_v18_unix:
+                            exact_dup_by_rev[18] += 1
+                        else:
+                            newly_inserted_by_rev[18] += 1
+                            existing_v18_unix.add(epoch)
+                        continue
+
+                    file_attempted += 1
+                    file_valid += 1
+                    eligible_by_rev[rev] += 1
+                    if src is None:
+                        unattributed_by_rev[rev] += 1
+                        unattr_in_file += 1
+                        continue
+
+                    existing = [
+                        bytes(r[0])
+                        for r in conn.execute(
+                            "SELECT payload FROM revision_evidence WHERE source=? AND revision=? AND epoch=? AND subsec=? AND sequence=?",
+                            (src, rev, epoch, subsec, seq),
+                        ).fetchall()
+                    ]
+                    if any(p == inner for p in existing):
+                        exact_dup_by_rev[rev] += 1
+                        file_exact += 1
+                        continue
+                    same_transport = next((p for p in existing if p[0] == inner[0]), None)
+                    if same_transport is not None:
+                        conflict_by_rev[rev] += 1
+                        file_conf += 1
+                        conn.execute(
+                            """INSERT OR IGNORE INTO revision_evidence_conflict(
+                                source, revision, packet_type, epoch, subsec, sequence,
+                                first_payload_sha256, conflicting_payload_sha256, conflicting_payload, detected_unix
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                src, rev, inner[0], epoch, subsec, seq,
+                                hashlib.sha256(same_transport).hexdigest(),
+                                hashlib.sha256(inner).hexdigest(),
+                                inner, now_ts,
+                            ),
+                        )
+                        continue
+                    is_cross = False
+                    if existing:
+                        if any(p[1:] == inner[1:] for p in existing):
+                            is_cross = True
+                            cross_dup_by_rev[rev] += 1
+                            file_cross += 1
+                        else:
+                            conflict_by_rev[rev] += 1
+                            file_conf += 1
+                            conn.execute(
+                                """INSERT OR IGNORE INTO revision_evidence_conflict(
+                                    source, revision, packet_type, epoch, subsec, sequence,
+                                    first_payload_sha256, conflicting_payload_sha256, conflicting_payload, detected_unix
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (
+                                    src, rev, inner[0], epoch, subsec, seq,
+                                    hashlib.sha256(existing[0]).hexdigest(),
+                                    hashlib.sha256(inner).hexdigest(),
+                                    inner, now_ts,
+                                ),
+                            )
+                            continue
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO revision_evidence(source, revision, epoch, subsec, sequence, payload) VALUES (?, ?, ?, ?, ?, ?)",
+                        (src, rev, epoch, subsec, seq, inner),
+                    )
+                    rc = cur.rowcount
+                    file_persisted += rc
+                    if not is_cross and rc > 0:
+                        newly_inserted_by_rev[rev] += rc
+                        file_new += rc
+
+                status = "completed" if src else ("isolated_unattributed" if unattr_in_file > 0 else "completed_v18_only")
+                conn.execute(
+                    """INSERT OR REPLACE INTO capture_inventory(
+                        filename, source, source_confidence, file_size, modified_unix, byte_offset,
+                        v18_complete, revision_complete, status, attempted_records, valid_records,
+                        newly_inserted_records, exact_duplicates, cross_transport_duplicates,
+                        conflicting_payloads, rejected_records, failed_transactions,
+                        unattributed_records, durably_persisted_records, last_error, updated_unix
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        path.name, src, "replay_attributed" if src else "unattributed",
+                        st.st_size, st.st_mtime, st.st_size, 1,
+                        1 if (src is not None or unattr_in_file == 0) else 0,
+                        status, file_attempted, file_valid, file_new, file_exact,
+                        file_cross, file_conf, file_rej, 0, unattr_in_file, file_persisted,
+                        None, float(now_ts),
+                    ),
+                )
+
+        inv_map = {
+            row[0]: (row[1], row[2], row[3])
+            for row in conn.execute("SELECT filename, file_size, status, revision_complete FROM capture_inventory")
+        }
+        for path in unique_files:
+            entry = inv_map.get(path.name)
+            if entry and entry[0] == path.stat().st_size and (entry[2] == 1 or entry[1] == "isolated_unattributed"):
+                files_skipped_restart += 1
+
+        if attributed_source:
+            seen_hydrated_identities: dict[int, set[tuple[int, int, int]]] = defaultdict(set)
+            v20q = V20DrainQuality()
+            for rev, epoch, subsec, seq, payload in conn.execute(
+                "SELECT revision, epoch, subsec, sequence, payload FROM revision_evidence WHERE source=? ORDER BY epoch, subsec, sequence",
+                (attributed_source,),
+            ):
+                payload_b = bytes(payload)
+                key = (epoch, subsec, seq)
+                if key in seen_hydrated_identities[rev]:
+                    continue
+                seen_hydrated_identities[rev].add(key)
+                hydrated_by_rev[rev] += 1
+                if rev == 20:
+                    rec = decode_v20(payload_b)
+                    if rec is not None:
+                        v20q.record(rec)
+                        consumed_by_rev[20] += 1
+                elif rev == 21 and decode_v21(payload_b) is not None:
+                    consumed_by_rev[21] += 1
+                elif rev == 26 and decode_v26(payload_b) is not None:
+                    consumed_by_rev[26] += 1
+                elif rev == 17 and decode_r17(payload_b) is not None:
+                    consumed_by_rev[17] += 1
+                elif rev == 22 and decode_v22(payload_b) is not None:
+                    consumed_by_rev[22] += 1
+
+        elapsed = time.perf_counter() - t0
+        after = snapshot_db(conn)
+    finally:
+        conn.close()
+
+    return {
+        "mode": "python_reference_replay",
+        "files_examined": len(unique_files),
+        "restart_o1_skipped_files": files_skipped_restart,
+        "elapsed_seconds": round(elapsed, 3),
+        "peak_rss_mib": _peak_rss_mib(),
+        "before": before,
+        "after": after,
+        "per_revision": {
+            str(rev): {
+                "captured_frames": captured_by_rev[rev],
+                "unique_identities": len(unique_identities[rev]),
+                "eligible_records": eligible_by_rev[rev],
+                "newly_persisted": newly_inserted_by_rev[rev],
+                "exact_duplicates": exact_dup_by_rev[rev],
+                "cross_transport_duplicates": cross_dup_by_rev[rev],
+                "conflicts": conflict_by_rev[rev],
+                "unattributed": unattributed_by_rev[rev],
+                "hydrated": hydrated_by_rev[rev],
+                "reaching_consumers": consumed_by_rev[rev],
+            }
+            for rev in sorted(set(captured_by_rev) | set(eligible_by_rev))
+        },
+        "rejected_by_reason": dict(rejected_by_reason),
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--archive", required=True)
+    parser.add_argument("--copy-out", required=True)
+    parser.add_argument("--capture-root", action="append", required=True)
+    parser.add_argument("--attribute-all-source", default=None)
+    parser.add_argument("--json-out", default=None)
+    args = parser.parse_args(argv)
+
+    import json
+    result = run_replay(
+        archive_path=Path(args.archive),
+        copy_path=Path(args.copy_out),
+        capture_roots=[Path(r) for r in args.capture_root],
+        attributed_source=args.attribute_all_source,
+    )
+    rendered = json.dumps(result, indent=2)
+    print(rendered)
+    if args.json_out:
+        Path(args.json_out).write_text(rendered, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
