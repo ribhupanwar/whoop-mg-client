@@ -361,8 +361,9 @@ struct HistoryBurstFrameAccounting {
         let historicalRecords: Int
         let hardwareEvents: Int
         let consoleLogs: Int
+        let puffinEvents: Int
         let distinctFrames: Int
-        var total: Int { historicalRecords + hardwareEvents + consoleLogs }
+        var total: Int { historicalRecords + hardwareEvents + consoleLogs + puffinEvents }
     }
 
     private static let maximumFrames = 8192
@@ -371,13 +372,15 @@ struct HistoryBurstFrameAccounting {
     private var historicalRecords = 0
     private var hardwareEvents = 0
     private var consoleLogs = 0
+    private var puffinEvents = 0
+    private var totalFrames: Int { historicalRecords + hardwareEvents + consoleLogs + puffinEvents }
     private var identities: Set<Data> = []
 
     mutating func begin() {
         // An unexpected nested START must not erase an unsealed prefix and
         // make the replacement suffix look complete.
         let interrupted = boundaryInvalid || (hasOpenBurst &&
-            historicalRecords + hardwareEvents + consoleLogs > 0)
+            totalFrames > 0)
         self = Self()
         hasOpenBurst = true
         boundaryInvalid = interrupted
@@ -387,7 +390,8 @@ struct HistoryBurstFrameAccounting {
     mutating func observe(_ inner: [UInt8], onDataCharacteristic: Bool) -> Bool {
         guard onDataCharacteristic, let type = inner.first,
               type == BandPacket.historicalData || type == BandPacket.hardwareEvent ||
-              type == BandPacket.consoleLog else { return false }
+              type == BandPacket.consoleLog ||
+              type == BandPacket.puffinEventsFromStrap else { return false }
         guard hasOpenBurst else {
             // Historical biometric records without a START are not evidence
             // for a later trim token. Live events/logs outside a burst are
@@ -395,7 +399,7 @@ struct HistoryBurstFrameAccounting {
             if type == BandPacket.historicalData { boundaryInvalid = true }
             return false
         }
-        guard historicalRecords + hardwareEvents + consoleLogs < Self.maximumFrames else {
+        guard totalFrames < Self.maximumFrames else {
             boundaryInvalid = true
             return true
         }
@@ -403,6 +407,7 @@ struct HistoryBurstFrameAccounting {
         case BandPacket.historicalData: historicalRecords += 1
         case BandPacket.hardwareEvent: hardwareEvents += 1
         case BandPacket.consoleLog: consoleLogs += 1
+        case BandPacket.puffinEventsFromStrap: puffinEvents += 1
         default: break
         }
         // An exact duplicate cannot stand in for a missing distinct packet.
@@ -414,7 +419,7 @@ struct HistoryBurstFrameAccounting {
         let result = Evidence(hasScopedBurst: hasOpenBurst && !boundaryInvalid,
                               historicalRecords: historicalRecords,
                               hardwareEvents: hardwareEvents, consoleLogs: consoleLogs,
-                              distinctFrames: identities.count)
+                              puffinEvents: puffinEvents, distinctFrames: identities.count)
         self = Self()
         return result
     }
