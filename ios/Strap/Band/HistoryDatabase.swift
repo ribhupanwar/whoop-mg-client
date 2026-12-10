@@ -93,9 +93,6 @@ final class HistoryDatabase {
 
     struct CommitProgress {
         var changed = 0
-        if let injectedError = opticalBurstRebuildErrorForTesting {
-            throw injectedError
-        }
         var newestInserted: Int?
         var transactionDurationSeconds: TimeInterval = 0
         var insertedOpticalSources: Set<String> = []
@@ -593,9 +590,6 @@ final class HistoryDatabase {
         let statement = try prepare("INSERT OR IGNORE INTO live_rr_record(source_id, unix, payload) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(statement) }
         var changed = 0
-        if let injectedError = opticalBurstRebuildErrorForTesting {
-            throw injectedError
-        }
         for row in rows {
             sqlite3_reset(statement); sqlite3_clear_bindings(statement)
             sqlite3_bind_text(statement, 1, row.id, -1, transient)
@@ -907,7 +901,6 @@ final class HistoryDatabase {
         if let injectedError = opticalBurstRebuildErrorForTesting {
             throw injectedError
         }
-        opticalBurstRebuildCount += 1
         let st = try prepare("""
             INSERT INTO optical_respiratory_burst (recipe, source, revision, end_unix, payload)
             VALUES (?, ?, ?, ?, ?)
@@ -915,9 +908,6 @@ final class HistoryDatabase {
             """)
         defer { sqlite3_finalize(st) }
         var changed = 0
-        if let injectedError = opticalBurstRebuildErrorForTesting {
-            throw injectedError
-        }
         for item in v26 {
             sqlite3_reset(st); sqlite3_clear_bindings(st)
             sqlite3_bind_int(st, 1, Int32(recipe))
@@ -1478,9 +1468,6 @@ final class HistoryDatabase {
             let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload) VALUES (?, ?, ?)")
             defer { sqlite3_finalize(statement) }
             var changed = 0
-        if let injectedError = opticalBurstRebuildErrorForTesting {
-            throw injectedError
-        }
             for minute in minutes {
                 sqlite3_reset(statement); sqlite3_clear_bindings(statement)
                 sqlite3_bind_int64(statement, 1, Int64(modelVersion))
