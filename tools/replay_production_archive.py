@@ -105,10 +105,12 @@ def _u32(b: bytes, i: int) -> int:
 
 def _peak_rss_mib() -> float | None:
     if sys.platform == "win32":
+        import ctypes.wintypes as wintypes
+
         class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
             _fields_ = [
-                ("cb", ctypes.c_ulong),
-                ("PageFaultCount", ctypes.c_ulong),
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
                 ("PeakWorkingSetSize", ctypes.c_size_t),
                 ("WorkingSetSize", ctypes.c_size_t),
                 ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
@@ -118,11 +120,29 @@ def _peak_rss_mib() -> float | None:
                 ("PagefileUsage", ctypes.c_size_t),
                 ("PeakPagefileUsage", ctypes.c_size_t),
             ]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+        kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         counters = PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(counters)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+        handle = kernel32.GetCurrentProcess()
+        if kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
             return round(counters.PeakWorkingSetSize / (1024 * 1024), 2)
+    else:
+        try:
+            import resource
+            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # macOS returns bytes; Linux returns KiB.
+            divisor = (1024 * 1024) if sys.platform == "darwin" else 1024
+            return round(ru / divisor, 2)
+        except Exception:
+            pass
     return None
 
 
@@ -288,15 +308,26 @@ def run_replay(
         files_skipped_restart = 0
 
         existing_v18_unix = set(row[0] for row in conn.execute("SELECT unix FROM history_sample"))
+        additional_v18_epochs: set[int] = set()
         now_ts = int(time.time())
+        r17_with_samples = 0
+
+        # Track unique inventory key across multi-root corpora (iOS uses a single flat captures dir).
+        basename_counts = Counter(p.name for p in unique_files)
+
+        def _inv_key(p: Path) -> str:
+            if basename_counts[p.name] == 1:
+                return p.name
+            return f"{p.parent.name}/{p.name}"
 
         for idx_file, path in enumerate(unique_files, start=1):
             if idx_file % 500 == 0:
                 print(f"[replay] {idx_file}/{len(unique_files)} files...", file=sys.stderr, flush=True)
             st = path.stat()
+            inv_key = _inv_key(path)
             replay = CaptureReplay()
             replay.ingest_file(path)
-            src = existing_sources.get(path.name) or attributed_source
+            src = existing_sources.get(inv_key) or existing_sources.get(path.name) or attributed_source
             unattr_in_file = 0
             file_attempted = 0
             file_valid = 0
@@ -327,12 +358,11 @@ def run_replay(
                     unique_identities[rev].add((rev, epoch, subsec, seq))
                     if rev == 18:
                         eligible_by_rev[18] += 1
-                        consumed_by_rev[18] += 1
                         if epoch in existing_v18_unix:
                             exact_dup_by_rev[18] += 1
+                            consumed_by_rev[18] += 1
                         else:
-                            newly_inserted_by_rev[18] += 1
-                            existing_v18_unix.add(epoch)
+                            additional_v18_epochs.add(epoch)
                         continue
 
                     file_attempted += 1
@@ -413,7 +443,7 @@ def run_replay(
                         unattributed_records, durably_persisted_records, last_error, updated_unix
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        path.name, src, "replay_attributed" if src else "unattributed",
+                        inv_key, src, "replay_attributed" if src else "unattributed",
                         st.st_size, st.st_mtime, st.st_size, 1,
                         1 if (src is not None or unattr_in_file == 0) else 0,
                         status, file_attempted, file_valid, file_new, file_exact,
@@ -427,7 +457,7 @@ def run_replay(
             for row in conn.execute("SELECT filename, file_size, status, revision_complete FROM capture_inventory")
         }
         for path in unique_files:
-            entry = inv_map.get(path.name)
+            entry = inv_map.get(_inv_key(path))
             if entry and entry[0] == path.stat().st_size and (entry[2] == 1 or entry[1] == "isolated_unattributed"):
                 files_skipped_restart += 1
 
@@ -453,8 +483,12 @@ def run_replay(
                     consumed_by_rev[21] += 1
                 elif rev == 26 and decode_v26(payload_b) is not None:
                     consumed_by_rev[26] += 1
-                elif rev == 17 and decode_r17(payload_b) is not None:
-                    consumed_by_rev[17] += 1
+                elif rev == 17:
+                    rec17 = decode_r17(payload_b)
+                    if rec17 is not None:
+                        consumed_by_rev[17] += 1
+                        if len(rec17.samples) > 0:
+                            r17_with_samples += 1
                 elif rev == 22 and decode_v22(payload_b) is not None:
                     consumed_by_rev[22] += 1
 
@@ -462,6 +496,33 @@ def run_replay(
         after = snapshot_db(conn)
     finally:
         conn.close()
+
+    def _native_consumer_reach(rev: int) -> dict:
+        if rev == 18:
+            return {
+                "pipeline": "history_sample -> SleepDetect/Recovery/HRV/Steps (full 72h+ retained window)",
+                "preexisting_history_sample_rows": before["history_sample"],
+                "additional_captured_epochs_not_inserted_by_harness": len(additional_v18_epochs),
+            }
+        if rev in (20, 26):
+            return {
+                "pipeline": "optical_respiratory_burst (full-night rebuild up to 2048 bursts) + latestRevisionFrames(300) tail",
+                "relaunch_raw_tail_cap": min(hydrated_by_rev[rev], 300),
+                "full_night_optical_burst_eligible_frames": hydrated_by_rev[rev],
+            }
+        if rev == 21:
+            return {
+                "pipeline": "latestRevisionFrames(300) tail -> PhysiologicalFeatureProvider.imuByUnix / NativeIMUClassifierEvidence",
+                "relaunch_raw_tail_cap": min(hydrated_by_rev[21], 300),
+                "durable_only_beyond_tail": max(0, hydrated_by_rev[21] - 300),
+            }
+        if rev == 17:
+            return {
+                "pipeline": "latestRevisionFrames(300) tail -> NativeDeepTelemetry.ecgSummary / PhysiologicalFeatureProvider.ecgByUnix; passiveECG requires sampleCount > 0",
+                "relaunch_raw_tail_cap": min(hydrated_by_rev[17], 300),
+                "frames_with_waveform_samples": r17_with_samples,
+            }
+        return {"relaunch_raw_tail_cap": min(hydrated_by_rev[rev], 300)}
 
     return {
         "mode": "python_reference_replay",
@@ -481,8 +542,8 @@ def run_replay(
                 "cross_transport_duplicates": cross_dup_by_rev[rev],
                 "conflicts": conflict_by_rev[rev],
                 "unattributed": unattributed_by_rev[rev],
-                "hydrated": hydrated_by_rev[rev],
-                "reaching_consumers": consumed_by_rev[rev],
+                "hydrated_and_decodable": consumed_by_rev[rev] if rev != 18 else 0,
+                "native_swift_consumer_reach": _native_consumer_reach(rev),
             }
             for rev in sorted(set(captured_by_rev) | set(eligible_by_rev))
         },

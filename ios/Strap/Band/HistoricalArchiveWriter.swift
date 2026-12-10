@@ -177,6 +177,41 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    /// Runs one bounded, serialized capture-recovery slice on the single SQLite writer
+    /// queue to prevent dual-connection WAL contention with live BLE ingestion.
+    func replayCapturesSlice(
+        directory: URL,
+        budget: HistoricalCaptureRecovery.ReplayBudget,
+        scope: HistoricalCaptureRecovery.ReplayScope = .all,
+        shouldContinue: @escaping () -> Bool,
+        completion: @escaping (Result<HistoricalCaptureRecovery.ReplayAudit, Error>) -> Void
+    ) {
+        queue.async(qos: .utility) {
+            let result = Result {
+                let db = try self.open()
+                let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+                    directory: directory,
+                    database: db,
+                    budget: budget,
+                    scope: scope,
+                    rebuildOpticalBeforeReturn: false,
+                    shouldContinue: shouldContinue
+                )
+                if audit.recoveredSamples > 0 {
+                    self.extendedHydration = nil
+                }
+                if !audit.opticalDirtySources.isEmpty {
+                    for src in audit.opticalDirtySources {
+                        self.pendingOpticalRebuildSources.insert(src)
+                    }
+                    self.scheduleCoalescedOpticalBurstRebuild()
+                }
+                return audit
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     /// Persist CRC-validated Gen5 historical revision frames (`V16/V17/V20/V21/V22/V26`, etc.)
     /// into SQLite `revision_evidence` without dropping records across incremental drains.
     func persistRevisionEvidence(source: String,

@@ -306,21 +306,28 @@ Executed `tools/replay_production_archive.py` strictly against **separate tempor
 
 ### Scenario B — Owner-Attributed Separate Copy Replay (Full 2,985-file / 3.4M-frame corpus)
 
-| Revision | Captured Frames | Unique Identities | Eligible | Newly Persisted | Exact Dup | Cross-Transport Dup (`0x2B`↔`0x2F`) | Conflicts | Unattributed | Hydrated | Consumers Reached | Unexplained Missing |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **R17** | 80 | 80 | 80 | 80 | 0 | 0 | 0 | 0 | 80 | 80 | **0** |
-| **V18** | 2,787,808 | 1,459,647 | 2,787,808 | 15,550 | 2,772,258 | 0 | 0 | 0 | (V18 DB) | 2,787,808 | **0** |
-| **V20** | 21,381 | 20,728 | 21,381 | 20,728 | 653 | 0 | 0 | 0 | 20,728 | 20,728 | **0** |
-| **V21** | 23,208 | 20,792 | 23,208 | 20,792 | 653 | 1,763 | 0 | 0 | 20,792 | 20,792 | **0** |
-| **V26** | 92,619 | 47,787 | 92,619 | 47,787 | 44,832 | 0 | 0 | 0 | 47,787 | 47,787 | **0** |
+| Revision | Captured Frames | Unique Identities | Eligible | Newly Persisted (`revision_evidence`) | Exact Dup | Cross-Transport Dup (`0x2B`↔`0x2F`) | Conflicts | Hydrated & Decodable (Python) | Native Swift Consumer Reach | Unexplained Missing |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **R17** | 80 | 80 | 80 | 80 | 0 | 0 | 0 | 80 | Up to 300-frame relaunch tail into `NativeDeepTelemetry.ecgSummary` / `PhysiologicalFeatureProvider.ecgByUnix` (`passiveECG` requires `sampleCount > 0`; all 80 captured R17 status frames have `sampleCount == 0`) | **0** |
+| **V18** | 2,787,808 | 1,459,647 | 2,787,808 | (lives in `history_sample`: 1,442,169 pre-existing rows; 15,550 additional captured epochs outside copy) | 2,772,258 | 0 | 0 | (V18 DB) | Full 72h+ retained window -> `SleepDetect`, `Recovery`, `HRV`, `Steps` | **0** |
+| **V20** | 21,381 | 20,728 | 21,381 | 20,728 | 653 | 0 | 0 | 20,728 | Full-night `optical_respiratory_burst` rebuild (up to 2,048 bursts) + 300-frame `latestRevisionFrames` tail | **0** |
+| **V21** | 23,208 | 20,792 | 23,208 | 20,792 (22,555 rows with dual-transport) | 653 | 1,763 | 0 | 20,792 | Bounded 300-frame (`~5 min`) `latestRevisionFrames` tail into `PhysiologicalFeatureProvider.imuByUnix` / `NativeIMUClassifierEvidence`; remaining 20,492 durable in SQLite | **0** |
+| **V26** | 92,619 | 47,787 | 92,619 | 47,787 | 44,832 | 0 | 0 | 47,787 | Full-night `optical_respiratory_burst` rebuild (up to 2,048 bursts) + 300-frame `latestRevisionFrames` tail | **0** |
 
 - Total `revision_evidence` rows persisted in Scenario B copy: **91,150** (`80` R17 + `20,728` V20 + `22,555` V21 including `1,763` `0x2B`/`0x2F` transport copies + `47,787` V26).
 - `revision_evidence_conflict`: **0** (all 1,763 previously flagged V21 "conflicts" confirmed as cross-transport equivalents).
 - `rejected_by_reason`: **{}** (`0` structural rejections across verified frames).
-- Restart O(1) skip verification: **2,985 / 2,985** files skipped without re-reading; elapsed full-corpus Python pass: `313.68s`.
+- Restart O(1) skip verification: **2,985 / 2,985** files skipped without re-reading.
 
-## 8. Remaining Scope / Non-Speculative Boundaries
+## 8. Production Reliability Repairs (Post-Audit Hardening)
 
-1. **Legacy unattributed `.jsonl` files** in historical exports lack persisted `UserDefaults` / `capture_inventory` source mappings (`diag-dec10` had `0` marker rows and no `sourceMap` entries in `persisted-records.plist`). Per attribution policy, they remain safely isolated (`isolated_unattributed`) and are never guessed into the active device. Future captures register durably in both `CaptureSourceRegistry` (8,192 cap) and SQLite `capture_inventory`.
+- **Native compilation & test fixes**: Fixed `CaptureWriter.flushToDisk` completion signatures in `BandLink.handleApplicationDidEnterBackground`, added `UIApplication.shared.beginBackgroundTask` lease via thread-safe `BackgroundTaskLease`, fixed `HistoricalArchiveWriter(url:)` in `ByteUtilizationRegressionTests`, merged `origin/main` (preserving SpO₂ `oxygenRecipe`, PR #553 V20 metadata, PR #552 Puffin accounting, and PR #554 optical/respiration reliability + non-throwing flush test).
+- **Two-lane serialized backfill & Sleep/Recovery isolation**: Split `recoverSavedCaptures()` (Lane 1: recent `<= 72h` only) from `runHistoricalBackfillSlice()` (Lane 2: older `> 72h` backlog only), both serialized through `HistoricalArchiveWriter.replayCapturesSlice` on the single SQLite writer queue. Older backfill never blocks `recalculateRetainedMetrics()`, never triggers 72h archive reloads, never stalls BLE drains, and never interferes with IPA upgrade settlement.
+- **Live `0x2B` throttling & zero-allocation validation**: Batched live `0x2B` flushes (`5s` / `64` frames; `0.5s` for R17 bursts) without mutating `isSavingHistory`, throttled live hydration (`>= 10s`), and replaced full sample-allocating decoders inside `HistoryDatabase.validateRevisionFrame` with zero-allocation structural validation.
+- **Late attribution & atomic checkpoints**: Fixed `HistoricalCaptureRecovery` to reset `resumeOffset = 0` whenever a previously `isolated_unattributed` capture gains verified attribution (including via `registerCaptureSource`), short-circuited unchanged files in `capture_inventory` to eliminate redundant `history_meta` queries per launch, committed `raw-replay-v1` / `raw-rev-replay-v1` atomically with `capture_inventory`, and synchronized `lineOffsetBase` on oversized line discards and mid-frame interruptions.
+
+## 9. Remaining Scope / Non-Speculative Boundaries
+
+1. **Legacy unattributed `.jsonl` files** in historical exports lack persisted `UserDefaults` / `capture_inventory` source mappings (`diag-dec10` had `0` marker rows and no `sourceMap` entries in `persisted-records.plist`). Per attribution policy, they remain safely isolated (`isolated_unattributed`) and are never guessed into the active device; if verified attribution is later registered, `HistoricalCaptureRecovery` re-scans from byte 0 and recovers all frames.
 2. **V18 unknown bytes (`24, 26, 27, 32, 53, 54, 56, 97, 98, 99`)** and **unsupported revisions (`11, 12, 19, 25`) / unverified live R10** remain undecoded / rejected until independently corroborated.
-3. **Native macOS / iOS execution** of `ByteUtilizationRegressionTests` and the full Xcode suite runs on GitHub Actions (`ios.yml`), as Windows has no Xcode toolchain.
+3. **Native macOS / iOS execution** runs on GitHub Actions (`ios.yml` & `visual-regression`), as Windows has no Xcode toolchain. Physical-device BLE timing with real hardware drains remains a device-level verification step.

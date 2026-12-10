@@ -766,7 +766,9 @@ extension HistoryDatabaseTests {
 
         let flushExp = expectation(description: "coalesced rebuild flush")
         writerB.flush { flushRes in
-            XCTAssertNoThrow(try flushRes.get())
+            if case .failure(let error) = flushRes {
+                XCTFail("Coalesced rebuild flush failed: \(error)")
+            }
             flushExp.fulfill()
         }
         wait(for: [flushExp], timeout: 5.0)

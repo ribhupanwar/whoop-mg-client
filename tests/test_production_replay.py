@@ -92,10 +92,14 @@ class ProductionReplayTests(unittest.TestCase):
             self.assertEqual(res_attr["per_revision"]["21"]["newly_persisted"], 1)
             self.assertEqual(res_attr["per_revision"]["21"]["cross_transport_duplicates"], 1)
             self.assertEqual(res_attr["per_revision"]["21"]["conflicts"], 1)
-            self.assertEqual(res_attr["per_revision"]["21"]["hydrated"], 1)
+            self.assertEqual(res_attr["per_revision"]["21"]["hydrated_and_decodable"], 1)
+            self.assertEqual(res_attr["per_revision"]["21"]["native_swift_consumer_reach"]["relaunch_raw_tail_cap"], 1)
             self.assertEqual(res_attr["per_revision"]["17"]["newly_persisted"], 1)
+            self.assertEqual(res_attr["per_revision"]["17"]["native_swift_consumer_reach"]["frames_with_waveform_samples"], 0)
             self.assertEqual(res_attr["after"]["revision_evidence_conflict"].get(21), 1)
             self.assertEqual(res_attr["restart_o1_skipped_files"], 1)
+            self.assertIsNotNone(res_attr["peak_rss_mib"])
+            self.assertGreater(res_attr["peak_rss_mib"], 0)
 
 
 if __name__ == "__main__":

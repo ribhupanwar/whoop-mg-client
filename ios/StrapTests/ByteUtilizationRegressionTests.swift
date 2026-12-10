@@ -257,10 +257,12 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         let file = captures.appendingPathComponent("capture-resume.jsonl")
         var data = Data()
         let baseUnix: UInt32 = 1_769_300_000
-        for i in 0..<40 {
+        // Put 2 complete frames, then a frame split across 2 chunk lines right at the interruption point,
+        // followed by 38 more complete frames so cancellation genuinely hits mid-frame (`reassembler.pending > 0`).
+        for i in 0..<2 {
             data.append(try jsonlChunkLine(makeV21Frame(packetType: 0x2F, unix: baseUnix + UInt32(i), seq: UInt32(i + 1))))
         }
-        let splitInner = makeV21Frame(packetType: 0x2F, unix: baseUnix + 40, seq: 41)
+        let splitInner = makeV21Frame(packetType: 0x2F, unix: baseUnix + 2, seq: 3)
         let splitFramed = Gen5Frame.build(splitInner)
         let cut = splitFramed.count / 2
         let part1Obj: [String: Any] = ["t": 1.0, "uuid": BandUUID.data.uuidString.lowercased(), "chunk": splitFramed.prefix(cut).map { String(format: "%02x", $0) }.joined()]
@@ -269,17 +271,21 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         var part2 = try JSONSerialization.data(withJSONObject: part2Obj); part2.append(0x0A)
         data.append(part1)
         data.append(part2)
+        for i in 3..<41 {
+            data.append(try jsonlChunkLine(makeV21Frame(packetType: 0x2F, unix: baseUnix + UInt32(i), seq: UInt32(i + 1))))
+        }
         try data.write(to: file)
 
         let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
         try db.registerCaptureSource(filename: file.lastPathComponent, source: "BAND-RESUME")
 
         var checks = 0
+        // checks: 1 (outer file loop), 2 (while read), 3 (line 0), 4 (line 1), 5 (line 2 = part1 mid-frame -> stop!)
         let firstAudit = try HistoricalCaptureRecovery.replayIntoAudited(
             directory: captures,
             database: db,
             batchSize: 8,
-            shouldContinue: { checks += 1; return checks < 6 }
+            shouldContinue: { checks += 1; return checks < 5 }
         )
         XCTAssertFalse(firstAudit.completed)
         let midEntry = try XCTUnwrap(db.captureInventoryEntry(filename: file.lastPathComponent))
@@ -441,7 +447,7 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         let archiveURL = dir.appendingPathComponent("history.json")
         let sqliteURL = dir.appendingPathComponent("history.sqlite")
 
-        let writer = HistoricalArchiveWriter(archiveURL: archiveURL)
+        let writer = HistoricalArchiveWriter(url: archiveURL)
         let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
         band.setPreferredBandIDForTesting("BAND-CONC")
 
@@ -597,5 +603,125 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertNotNil(shadow)
         let detectedAfter = SleepDetect.detect(v18Samples)
         XCTAssertEqual(detectedAfter, detectedPeriods)
+    }
+
+    // 15. Recent (<=72h) recovery is strictly isolated from older (>72h) historical backfill and serializes on archiveWriter
+    func test15RecentRecoveryAndOlderBackfillScopesAreIsolatedAndSerialized() throws {
+        let dir = try makeDir("ScopeIsolation")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let sqliteURL = dir.appendingPathComponent("history.sqlite")
+
+        let now = Date()
+        let recentFile = captures.appendingPathComponent("cap-recent.jsonl")
+        try jsonlFrameLine(makeV21Frame(packetType: 0x2F, unix: 1_770_200_000, seq: 1)).write(to: recentFile)
+
+        let oldFile = captures.appendingPathComponent("cap-old-14d.jsonl")
+        try jsonlFrameLine(makeV21Frame(packetType: 0x2F, unix: 1_769_000_000, seq: 2)).write(to: oldFile)
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-14 * 86400)],
+            ofItemAtPath: oldFile.path
+        )
+
+        let db = try HistoryDatabase(url: sqliteURL)
+        try db.registerCaptureSource(filename: recentFile.lastPathComponent, source: "BAND-SCOPE")
+        try db.registerCaptureSource(filename: oldFile.lastPathComponent, source: "BAND-SCOPE")
+
+        // Lane 1: recentOnly recovers only cap-recent and completes immediately without touching 14-day backlog
+        let recentAudit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures,
+            database: db,
+            now: now,
+            scope: .recentOnly(maxAgeSeconds: 72 * 3600)
+        )
+        XCTAssertTrue(recentAudit.completed)
+        XCTAssertEqual(recentAudit.filesProcessed, 1)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-SCOPE")[21], 1)
+
+        // Lane 2: serialized slice through HistoricalArchiveWriter processes only the >72h backlog
+        let writer = HistoricalArchiveWriter(url: archiveURL, captureDirectory: captures)
+        let exp = expectation(description: "serialized older backlog slice")
+        var backlogAudit: HistoricalCaptureRecovery.ReplayAudit?
+        writer.replayCapturesSlice(
+            directory: captures,
+            budget: .backgroundBacklogSlice,
+            scope: .olderBacklog(minAgeSeconds: 72 * 3600),
+            shouldContinue: { true }
+        ) { res in
+            if case .success(let audit) = res { backlogAudit = audit }
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5)
+        XCTAssertEqual(backlogAudit?.completed, true)
+        XCTAssertEqual(backlogAudit?.filesProcessed, 1)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-SCOPE")[21], 2)
+    }
+
+    // 16. Background transition flushes live 0x2B revisions durably without mutating isSavingHistory
+    func test16BackgroundTransitionFlushesLiveRevisionsWithoutBlockingSavingFlag() throws {
+        let dir = try makeDir("BgFlush")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let sqliteURL = dir.appendingPathComponent("history.sqlite")
+
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-BG-LIVE")
+        band.feedDataInnerForTesting(makeV21Frame(packetType: 0x2B, unix: 1_770_300_000, seq: 1))
+        band.feedDataInnerForTesting(makeR17Frame(packetType: 0x2B, unix: 1_770_300_001, seq: 2, sampleCount: 4))
+        XCTAssertFalse(band.isSavingHistory, "Live 0x2B buffering must not block isSavingHistory")
+
+        band.handleApplicationDidEnterBackground()
+        XCTAssertFalse(band.isSavingHistory, "Background live 0x2B flush must not block drain isSavingHistory")
+        XCTAssertTrue(waitUntil { !band.hasPendingRevisionEntriesForTesting })
+
+        let db = try HistoryDatabase(url: sqliteURL)
+        let counts = try db.revisionEvidenceCounts(source: "BAND-BG-LIVE")
+        XCTAssertEqual(counts[21], 1)
+        XCTAssertEqual(counts[17], 1)
+    }
+
+    // 17. Completion metadata keys commit and roll back atomically with capture_inventory
+    func test17CompletionMetadataCommitsAndRollsBackAtomicallyWithInventory() throws {
+        let dir = try makeDir("AtomicMeta")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        let valid = makeV21Frame(packetType: 0x2F, unix: 1_770_400_000, seq: 1)
+        var bad = [UInt8](repeating: 0, count: 64)
+        bad[0] = 0x2F; bad[1] = 19; writeLE32(1_770_400_001, into: &bad, offset: 7)
+
+        let cp = HistoryDatabase.CaptureInventoryEntry(
+            filename: "meta-atomic.jsonl", source: "BAND-META", sourceConfidence: "test",
+            fileSize: 100, modifiedUnix: 2000, byteOffset: 100,
+            v18Complete: true, revisionComplete: true, status: "completed",
+            attemptedRecords: 0, validRecords: 0, newlyInsertedRecords: 0,
+            exactDuplicates: 0, crossTransportDuplicates: 0, conflictingPayloads: 0,
+            rejectedRecords: 0, failedTransactions: 0, unattributedRecords: 0,
+            durablyPersistedRecords: 0, lastError: nil, updatedUnix: 2000
+        )
+
+        XCTAssertThrowsError(try db.commitReplayBatchAtomically(
+            v18Samples: [],
+            revisionSource: "BAND-META",
+            revisionFrames: [valid, bad],
+            inventoryCheckpoint: cp,
+            completionMetaKeys: [(key: "raw-rev-replay-v1:meta-atomic.jsonl", fingerprint: "100:2000")]
+        ))
+        XCTAssertNil(try db.metadata("raw-rev-replay-v1:meta-atomic.jsonl"))
+        XCTAssertNil(try db.captureInventoryEntry(filename: "meta-atomic.jsonl"))
+
+        _ = try db.commitReplayBatchAtomically(
+            v18Samples: [],
+            revisionSource: "BAND-META",
+            revisionFrames: [valid],
+            inventoryCheckpoint: cp,
+            completionMetaKeys: [(key: "raw-rev-replay-v1:meta-atomic.jsonl", fingerprint: "100:2000")]
+        )
+        XCTAssertEqual(try db.metadata("raw-rev-replay-v1:meta-atomic.jsonl"), "100:2000")
+        XCTAssertEqual(try db.captureInventoryEntry(filename: "meta-atomic.jsonl")?.status, "completed")
     }
 }

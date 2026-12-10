@@ -219,33 +219,59 @@ final class HistoryDatabase {
         guard subsec < 32768 else {
             return .rejected(reason: "invalid_subsec_\(subsec)")
         }
+        func validateR16Structure() -> String? {
+            guard frame.count == 1572, frame[1571] == 0 else { return "r16_invalid_structure" }
+            let sampleCount = Int(u16(24))
+            let leadCount = Int(frame[1526])
+            guard sampleCount <= 500, leadCount <= 11 else { return "r16_invalid_structure" }
+            return nil
+        }
+        func validateR17Structure() -> (error: String?, sampleCount: Int) {
+            guard frame.count == 228, frame[226] == 0, frame[227] == 0 else {
+                return ("r17_invalid_structure", 0)
+            }
+            let sampleCount = Int(u16(24))
+            guard sampleCount <= 100 else { return ("r17_invalid_structure", 0) }
+            return (nil, sampleCount)
+        }
+        func validateV21Structure() -> String? {
+            guard frame.count == 1232 else { return "v21_bad_length_\(frame.count)" }
+            let accelCount = Int(u16(16))
+            let gyroCount = Int(u16(622))
+            guard accelCount <= 100 else { return "v21_accel_count_gt_100_\(accelCount)" }
+            guard gyroCount <= 100 else { return "v21_gyro_count_gt_100_\(gyroCount)" }
+            guard accelCount > 0 || gyroCount > 0 else { return "v21_both_counts_zero" }
+            return nil
+        }
+        func validateV20Structure() -> String? {
+            guard frame.count == Gen5V20Record.innerLength else {
+                return "v20_bad_length_\(frame.count)"
+            }
+            for idx in 0..<Gen5V20Record.numBlocks {
+                let countOffset = Gen5V20Record.bodyStart + idx * Gen5V20Record.blockLength + 1
+                if frame[countOffset] > 50 {
+                    return "v20_invalid_structure"
+                }
+            }
+            return nil
+        }
         switch packetType {
         case 0x2B:
             switch revision {
             case 16:
-                guard MGRawECGPacket.decodeVerifiedInner(frame) != nil else {
-                    return .rejected(reason: "r16_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "r16_zero_timestamp")
-                }
+                if let err = validateR16Structure() { return .rejected(reason: err) }
+                guard epoch > 0 else { return .rejected(reason: "r16_zero_timestamp") }
                 return .valid(revision: revision, packetType: packetType, epoch: epoch, subsec: subsec, sequence: sequence, transport: .live0x2B)
             case 17:
-                guard let ecg = MGEcgPacket.decodeVerifiedInner(frame) else {
-                    return .rejected(reason: "r17_invalid_structure")
-                }
-                guard epoch > 0 || !ecg.samples.isEmpty else {
+                let r17 = validateR17Structure()
+                if let err = r17.error { return .rejected(reason: err) }
+                guard epoch > 0 || r17.sampleCount > 0 else {
                     return .rejected(reason: "r17_control_or_zero_timestamp")
                 }
                 return .valid(revision: revision, packetType: packetType, epoch: epoch, subsec: subsec, sequence: sequence, transport: .live0x2B)
             case 21:
-                let decoded = Gen5IMUBuffer.decodeWithReason(frame)
-                guard decoded.record != nil else {
-                    return .rejected(reason: decoded.reason ?? "v21_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v21_zero_timestamp")
-                }
+                if let err = validateV21Structure() { return .rejected(reason: err) }
+                guard epoch > 0 else { return .rejected(reason: "v21_zero_timestamp") }
                 return .valid(revision: revision, packetType: packetType, epoch: epoch, subsec: subsec, sequence: sequence, transport: .live0x2B)
             default:
                 return .rejected(reason: "unsupported_live_revision_\(revision)")
@@ -253,66 +279,35 @@ final class HistoryDatabase {
         case 0x2F:
             switch revision {
             case 16:
-                guard MGRawECGPacket.decodeVerifiedInner(frame) != nil else {
-                    return .rejected(reason: "r16_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "r16_zero_timestamp")
-                }
+                if let err = validateR16Structure() { return .rejected(reason: err) }
+                guard epoch > 0 else { return .rejected(reason: "r16_zero_timestamp") }
             case 17:
-                guard MGEcgPacket.decodeVerifiedInner(frame) != nil else {
-                    return .rejected(reason: "r17_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "r17_zero_timestamp")
-                }
+                let r17 = validateR17Structure()
+                if let err = r17.error { return .rejected(reason: err) }
+                guard epoch > 0 else { return .rejected(reason: "r17_zero_timestamp") }
             case 18:
-                guard frame.count == 112 else {
-                    return .rejected(reason: "v18_bad_length_\(frame.count)")
-                }
-                guard V18Decoder.decode(frame) != nil else {
-                    return .rejected(reason: "v18_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v18_zero_timestamp")
-                }
+                guard frame.count == 112 else { return .rejected(reason: "v18_bad_length_\(frame.count)") }
+                guard epoch > 0 else { return .rejected(reason: "v18_zero_timestamp") }
             case 20:
-                guard Gen5V20Record.decode(frame) != nil else {
-                    return .rejected(reason: "v20_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v20_zero_timestamp")
-                }
+                if let err = validateV20Structure() { return .rejected(reason: err) }
+                guard epoch > 0 else { return .rejected(reason: "v20_zero_timestamp") }
             case 21:
-                let decoded = Gen5IMUBuffer.decodeWithReason(frame)
-                guard decoded.record != nil else {
-                    return .rejected(reason: decoded.reason ?? "v21_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v21_zero_timestamp")
-                }
+                if let err = validateV21Structure() { return .rejected(reason: err) }
+                guard epoch > 0 else { return .rejected(reason: "v21_zero_timestamp") }
             case 22:
                 guard frame.count == Gen5V22Record.innerLength else {
                     return .rejected(reason: "v22_bad_length_\(frame.count)")
                 }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v22_zero_timestamp")
-                }
+                guard epoch > 0 else { return .rejected(reason: "v22_zero_timestamp") }
             case 24:
                 // Vendor alias fixture compatibility (HistoryDatabaseTests).
                 guard frame.count == 24 || frame.count == 112 else {
                     return .rejected(reason: "v24_bad_length_\(frame.count)")
                 }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v24_zero_timestamp")
-                }
+                guard epoch > 0 else { return .rejected(reason: "v24_zero_timestamp") }
             case 26:
-                guard Gen5V26Record.decode(frame) != nil else {
-                    return .rejected(reason: "v26_invalid_structure")
-                }
-                guard epoch > 0 else {
-                    return .rejected(reason: "v26_zero_timestamp")
-                }
+                guard frame.count == 76 else { return .rejected(reason: "v26_bad_length_\(frame.count)") }
+                guard epoch > 0 else { return .rejected(reason: "v26_zero_timestamp") }
             default:
                 return .rejected(reason: "unsupported_historical_revision_\(revision)")
             }
@@ -1407,13 +1402,14 @@ final class HistoryDatabase {
     }
 
     /// Atomically commits V18 samples, validated revision frames, optical dirty tracking,
-    /// and the file's byte-offset inventory checkpoint inside one SQLite transaction.
-    /// Any SQLite error rolls back both rows and the byte-offset checkpoint together.
+    /// completion metadata keys, and the file's byte-offset inventory checkpoint inside one
+    /// SQLite transaction. Any SQLite error rolls back all writes together.
     func commitReplayBatchAtomically(
         v18Samples: [V18Sample],
         revisionSource: String?,
         revisionFrames: [[UInt8]],
-        inventoryCheckpoint: CaptureInventoryEntry
+        inventoryCheckpoint: CaptureInventoryEntry,
+        completionMetaKeys: [(key: String, fingerprint: String)] = []
     ) throws -> (v18Inserted: Int, revisionOutcome: RevisionInsertOutcome) {
         try transaction {
             var v18Inserted = 0
@@ -1439,6 +1435,9 @@ final class HistoryDatabase {
             finalEntry.durablyPersistedRecords += revisionOutcome.durablyPersistedRecords
             finalEntry.updatedUnix = Date().timeIntervalSince1970
             try upsertCaptureInventoryCheckpoint(finalEntry)
+            for item in completionMetaKeys {
+                try setMetadata(item.key, value: item.fingerprint)
+            }
             return (v18Inserted, revisionOutcome)
         }
     }
