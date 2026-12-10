@@ -23,6 +23,11 @@ final class StressLiveContinuityTests: XCTestCase {
         XCTAssertEqual(result.measuredDurationSeconds, 0)
         XCTAssertTrue(result.estimated)
         XCTAssertGreaterThan(result.index, 0)
+        let ln = try XCTUnwrap(Hrv.fromLiveSamples(
+            windows.samplesBySource(at: now)[result.source.rawValue] ?? []).lnRMSSD)
+        let shared = try XCTUnwrap(StressEngineV2.hybridDeviation(lnRMSSD: ln, hr: 60, reference: reference))
+        XCTAssertEqual(try XCTUnwrap(result.unclampedScore), shared, accuracy: 1e-10)
+        XCTAssertEqual(result.index, Stats.rounded(max(0, min(3, shared)), 2))
         XCTAssertLessThanOrEqual(result.rrBeats, 180)
         XCTAssertNil(StressEngineV2.estimateLive(windows: windows, reference: reference,
             nowUnix: now, onWrist: false, workoutActive: false))
