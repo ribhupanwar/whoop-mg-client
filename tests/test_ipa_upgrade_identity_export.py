@@ -123,6 +123,27 @@ class TestExportedDeviceIdentity(unittest.TestCase):
         self.assertTrue(any(c.name == "snapshot_compatibility" and c.status == "FAIL"
                             for c in report.checks))
 
+    def test_report_fingerprints_never_expose_raw_checkpoint_identifier(self):
+        a = self._snap("privacy-a", None)
+        for name, raw_id, expected in (
+            ("same", RAW_BAND_ID, EXIT_PASS),
+            ("different", RAW_BAND_ID_B, EXIT_FAIL),
+            ("missing", None, EXIT_INCONCLUSIVE),
+        ):
+            with self.subTest(name=name):
+                b = self._snap("privacy-" + name, None, device_id=raw_id)
+                report = verify(str(a), str(b))
+                self.assertEqual(report.exit_code, expected)
+                compat = next(c for c in report.checks if c.name == "snapshot_compatibility")
+                self.assertEqual(compat.details["identity_hash_a"],
+                                 _band_identity_hash(RAW_BAND_ID, BAND_IDENTITY_HASH_PREFIX))
+                expected_b = (_band_identity_hash(raw_id, BAND_IDENTITY_HASH_PREFIX)
+                              if raw_id else None)
+                self.assertEqual(compat.details["identity_hash_b"], expected_b)
+                rendered = json.dumps(report.to_dict()).lower()
+                self.assertNotIn(RAW_BAND_ID.lower(), rendered)
+                self.assertNotIn(RAW_BAND_ID_B.lower(), rendered)
+
     def test_conflicting_exported_and_checkpoint_evidence_fails(self):
         # Exported block claims band A while the checkpoint row names band B.
         identity = exported_identity(RAW_BAND_ID, checkpoint_id=RAW_BAND_ID_B)
