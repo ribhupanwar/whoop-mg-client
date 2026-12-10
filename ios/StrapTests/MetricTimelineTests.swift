@@ -10,9 +10,9 @@ final class MetricTimelineTests: XCTestCase {
     private func date(_ day: Int) -> Date {
         calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: 12))!
     }
-    private func day(_ number: Int, steps: Int? = 0, zones: [Int]? = nil) -> DayMetrics {
+    private func day(_ number: Int, steps: Int? = 0, zones: [Int]? = nil, hrvMS: Double = 44) -> DayMetrics {
         DayMetrics(dateKey: JournalStore.dayKey(for: date(number), calendar: calendar), state: "sleep",
-                   restingHR: 60, lnRMSSD: log(44), hrvWindowSeconds: 300, sleepHours: 8,
+                   restingHR: 60, lnRMSSD: log(hrvMS), hrvWindowSeconds: 300, sleepHours: 8,
                    sleepStartUnix: nil, sleepEndUnix: nil, strain: 4.7, steps: steps,
                    sleepDurationReliable: true, zoneSeconds: zones)
     }
@@ -20,6 +20,88 @@ final class MetricTimelineTests: XCTestCase {
         MetricTimeline.make(days: days, live: live, manual: [], caloriesByDay: [:], ending: date(10),
                             count: count, sleepNeedHours: 8, calendar: calendar)
     }
+    func testLatestNightDisplayReplacesOnlyPresentationNotArchive() throws {
+        var stale = day(10, steps: 321)
+        stale.sleepPerformancePct = 52
+        var fresh = day(10, hrvMS: 50)
+        fresh.sleepPerformancePct = 77
+        fresh.respiratoryRate = 16
+        let history = timeline([day(9), stale])
+        let presentation = LatestNightDisplay(dateKey: stale.dateKey, pending: false,
+            recoveryScore: 71, sleepPerformance: 77, day: fresh)
+        let shown = MetricTimeline.applyingLatestNight(history, latestNight: presentation)
+        let latest = try XCTUnwrap(shown.last)
+        XCTAssertEqual(latest.recovery, 71)
+        XCTAssertEqual(latest.value(.recovery), 71)
+        XCTAssertEqual(latest.value(.sleepPerformance), 77)
+        XCTAssertEqual(try XCTUnwrap(latest.value(.hrv)), 50, accuracy: 0.000001)
+        XCTAssertEqual(latest.value(.respiration), 16)
+        XCTAssertEqual(latest.value(.steps), 321)
+        XCTAssertEqual(latest.recorded, stale)
+        XCTAssertEqual(shown[shown.count - 2].value(.hrv), history[history.count - 2].value(.hrv))
+        XCTAssertEqual(history.last?.value(.sleepPerformance), 52)
+    }
+
+    func testPendingLatestNightHidesStaleScoreAndDoesNotBorrowImportedValues() throws {
+        var stale = day(10, steps: 321)
+        stale.sleepPerformancePct = 52
+        var imported = WhoopImportedDay(dateKey: stale.dateKey)
+        imported.recovery = 91
+        imported.performance = 99
+        imported.hrvMS = 90
+        let history = MetricTimeline.make(days: [stale], live: [], manual: [],
+            caloriesByDay: [:], ending: date(10), count: 2, sleepNeedHours: 8,
+            imported: [stale.dateKey: imported], calendar: calendar)
+        let pending = LatestNightDisplay(dateKey: stale.dateKey, pending: true,
+            recoveryScore: 71, sleepPerformance: 77, day: stale)
+        let row = try XCTUnwrap(MetricTimeline.applyingLatestNight(history, latestNight: pending).last)
+        for metric in [DetailMetric.recovery, .sleepPerformance, .hrv, .rhr, .respiration] {
+            XCTAssertNil(row.value(metric))
+            XCTAssertFalse(row.usesWHOOP(metric))
+        }
+        XCTAssertEqual(row.value(.steps), 321)
+        XCTAssertEqual(row.recorded, stale)
+    }
+
+    func testImmediateNightAppearsBeforeDailyRowAndAfterPendingClears() throws {
+        let fresh = day(10)
+        let history = timeline([day(9)])
+        let active = LatestNightDisplay(dateKey: fresh.dateKey, pending: false,
+            recoveryScore: 70, sleepPerformance: 67, day: fresh)
+        let row = try XCTUnwrap(MetricTimeline.applyingLatestNight(history, latestNight: active).last)
+        XCTAssertNil(row.recorded)
+        XCTAssertEqual(row.value(.recovery), 70)
+        XCTAssertEqual(row.value(.sleepPerformance), 67)
+        XCTAssertEqual(row.value(.rhr), 60)
+        XCTAssertNil(row.value(.steps))
+    }
+
+    func testLatestNightScoreFallbackMatchesHomeAndRejectsInvalidValues() throws {
+        let fresh = day(10)
+        let score = SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: 67, pending: false)
+        XCTAssertEqual(score, 67)
+        let presentation = LatestNightDisplay(dateKey: fresh.dateKey, pending: false,
+            recoveryScore: nil, sleepPerformance: score, day: fresh)
+        let row = try XCTUnwrap(MetricTimeline.applyingLatestNight(
+            timeline([day(9)]), latestNight: presentation).last)
+        XCTAssertEqual(row.value(.sleepPerformance), 67)
+        XCTAssertEqual(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: 0, estimated: 67, pending: false), 0)
+        XCTAssertEqual(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: 100, estimated: 67, pending: false), 100)
+        XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: 67, pending: true))
+        XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: nil, pending: false))
+        for invalid in [Double.nan, Double.infinity, -1, 101] {
+            XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+                report: invalid, estimated: 67, pending: false))
+            XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+                report: nil, estimated: invalid, pending: false))
+        }
+    }
+
     func testDayWithoutStrengthActivityDoesNotInventZeroStrengthMinutes() {
         let points = timeline([day(10)])
         XCTAssertNil(points.last?.value(.strength),
