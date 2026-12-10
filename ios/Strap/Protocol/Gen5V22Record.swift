@@ -31,10 +31,44 @@ struct Gen5V22Record: Equatable {
         // availability or freshness is inferred from the packed word.
         var metadataGroupRaw: UInt16 { packedMetadata & 0x3 }
         var metadataBit2Raw: UInt16 { (packedMetadata >> 2) & 1 }
+        var metadataBit3Raw: UInt16 { (packedMetadata >> 3) & 1 }
         var metadataBits4To5Raw: UInt16 { (packedMetadata >> 4) & 0x3 }
         var metadataBits6To7Raw: UInt16 { (packedMetadata >> 6) & 0x3 }
         var metadataBits8To11Raw: UInt16 { (packedMetadata >> 8) & 0xF }
         var metadataUpperNibbleRaw: UInt16 { (packedMetadata >> 12) & 0xF }
+    }
+
+    /// Remaining documented v9/sub0 fields. Raw words retain their full widths;
+    /// the opaque tail is not treated as padding, samples, or a freshness flag.
+    struct QueuedWireFields: Equatable {
+        let prefixWordRaw: UInt32
+        let prefixHalfwordRaw: UInt16
+        let numericFieldRaw: UInt16
+        let anchorBits: UInt32
+        let deltasRaw: [Int16]
+        let suffixWordRaw: UInt32
+        let packedMetadataRaw: UInt16
+        let flagRaw: UInt8
+        let reservedByteRaw: UInt8
+        let channelRaw: UInt8
+        let opaqueTail: [UInt8]
+    }
+
+    var queuedWireFields: QueuedWireFields? {
+        guard rawBody.count == 163, rawBody[0] == 9, rawBody[1] == 0,
+              rawBody[120] <= 5 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        return QueuedWireFields(prefixWordRaw: u32(2), prefixHalfwordRaw: u16(6),
+            numericFieldRaw: u16(8), anchorBits: u32(10),
+            deltasRaw: (0..<49).map { Int16(bitPattern: u16(14 + 2 * $0)) },
+            suffixWordRaw: u32(112), packedMetadataRaw: u16(116),
+            flagRaw: rawBody[118], reservedByteRaw: rawBody[119],
+            channelRaw: rawBody[120], opaqueTail: Array(rawBody[121..<163]))
     }
 
     var queuedOptical: QueuedOptical? {

@@ -120,3 +120,7 @@ of full new archive coverage or fresh Ghidra decompilation is made. The complete
 prior census had 1,967,603 validated frame occurrences across 9 packet types,
 with no observed Type 51/52. The raw captured sensor offsets cannot establish
 unseen revision layouts or physical scaling.
+
+## Phase 3: additional exact-width reference fields
+
+The pinned NOOP sensor contract describes the alternate source bit and independent hold bit in R18 inner 28, four two-bit groups in inner 73, and the hardware/software counter selection convention for inner 49–50, 53–54 and 56. The native and Python decoder expose separate diagnostic counter candidates, preserve the original step counter, and withhold a hardware candidate on contradictory inactive-override records. The upper state group and quality bit 6 are raw, not a physiological enum. R22 v9/sub0 exposes every remaining documented body region: prefix words, anchor bits, raw signed deltas, suffix word, complete packed metadata including bit 3, flag, reserved byte, channel and the exact opaque tail. No future layout is coerced to v9. These are reference-derived interpretations with synthetic regression coverage, not new device calibration or native execution results. Earlier retained V18 evidence supports the observed override flag, but R22 output is still absent from the physical corpus. Do not convert WHOOP 4 R24/R25 offsets into Gen5 layouts. R18 24/26/27/32/97, other unknown fields, R11/R12/R19/R24/R25/R28 schemas and format 2 remain unqualified.

@@ -253,6 +253,32 @@ class V18Sample:
         return self.step_motion_counter
 
     @property
+    def alternate_source_hold_bit(self) -> bool | None:
+        return None if self.hr_quality_flags is None else bool(self.hr_quality_flags & 0x20)
+
+    @property
+    def quality_bit6_raw(self) -> int | None:
+        return None if self.hr_quality_flags is None else (self.hr_quality_flags >> 6) & 1
+
+    @property
+    def additional_state_raw(self) -> int | None:
+        return None if self.sleep_state_byte is None else (self.sleep_state_byte >> 6) & 3
+
+    @property
+    def hardware_step_counter_candidate(self) -> int | None:
+        override = self.step_override_candidate
+        alternate = self.alternate_step_counter_raw
+        if override is None or alternate is None:
+            return None
+        if override:
+            return alternate
+        return self.step_motion_counter if alternate == 0 else None
+
+    @property
+    def software_step_counter_candidate(self) -> int | None:
+        return self.step_motion_counter if self.step_override_candidate is True else None
+
+    @property
     def optical_saturated(self) -> bool | None:
         """True when high nibble of inner[71:73] status_word_2 indicates optical saturation."""
         if self.status_word_2 is None:
@@ -775,6 +801,10 @@ class V22QueuedOptical:
         return (self.packed_metadata >> 2) & 1
 
     @property
+    def metadata_bit3_raw(self) -> int:
+        return (self.packed_metadata >> 3) & 1
+
+    @property
     def metadata_bits4_to5_raw(self) -> int:
         return (self.packed_metadata >> 4) & 3
 
@@ -824,6 +854,21 @@ class V22TaggedFields:
     acceleration_axes_g: list[list[float]]
 
 
+@dataclass(frozen=True)
+class V22QueuedWireFields:
+    prefix_word_raw: int
+    prefix_halfword_raw: int
+    numeric_field_raw: int
+    anchor_bits: int
+    deltas_raw: tuple[int, ...]
+    suffix_word_raw: int
+    packed_metadata_raw: int
+    flag_raw: int
+    reserved_byte_raw: int
+    channel_raw: int
+    opaque_tail: bytes
+
+
 @dataclass
 class V22ResearchRecord:
     header: RecordHeader
@@ -833,6 +878,22 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def queued_wire_fields(self) -> V22QueuedWireFields | None:
+        body = self.raw_body
+        if len(body) != 163 or body[:2] != b"\x09\x00" or body[120] > 5:
+            return None
+        return V22QueuedWireFields(
+            struct.unpack_from("<I", body, 2)[0],
+            struct.unpack_from("<H", body, 6)[0],
+            struct.unpack_from("<H", body, 8)[0],
+            struct.unpack_from("<I", body, 10)[0],
+            struct.unpack_from("<49h", body, 14),
+            struct.unpack_from("<I", body, 112)[0],
+            struct.unpack_from("<H", body, 116)[0],
+            body[118], body[119], body[120], body[121:163],
+        )
 
     @property
     def queued_optical(self) -> V22QueuedOptical | None:

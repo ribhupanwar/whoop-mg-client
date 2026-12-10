@@ -18,6 +18,29 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         return bytes
     }
 
+    func testReferenceCounterSourceAndHoldBitRemainDiagnostic() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[28] = 0x60
+        inner[73] = 0xC0
+        inner[49] = 12
+        inner[53] = 99
+        inner[56] = 0x10
+        let active = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(active.hardwareStepCounterCandidate, 99)
+        XCTAssertEqual(active.softwareStepCounterCandidate, 12)
+        XCTAssertEqual(active.stepCounter, 12)
+        XCTAssertEqual(active.irSourceSelected, false)
+        XCTAssertEqual(active.alternateSourceHoldBit, true)
+        XCTAssertEqual(active.qualityBit6Raw, 1)
+        XCTAssertEqual(active.additionalStateRaw, 3)
+        inner[56] = 0
+        XCTAssertNil(V18Decoder.decode(inner)?.hardwareStepCounterCandidate)
+        inner[53] = 0
+        XCTAssertEqual(V18Decoder.decode(inner)?.hardwareStepCounterCandidate, 12)
+        XCTAssertNil(V18Decoder.decode(inner)?.softwareStepCounterCandidate)
+    }
+
     func testV18AuxiliaryFieldsRoundTripAndLegacyMissing() throws {
         var inner = makeHistInner(version: 18, length: 112)
         inner[14] = 70

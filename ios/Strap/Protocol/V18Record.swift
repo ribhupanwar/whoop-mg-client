@@ -238,6 +238,26 @@ struct V18Sample: Equatable, Codable {
         guard let flags = hrQualityFlags else { return nil }
         return flags & 0x0F
     }
+    // NOOP reference source-selection/hold relationship. Diagnostic only:
+    // a hold bit can persist after selection clears; neither is a quality gate.
+    var alternateSourceHoldBit: Bool? { hrQualityFlags.map { ($0 & 0x20) != 0 } }
+    var qualityBit6Raw: Int? { hrQualityFlags.map { ($0 >> 6) & 1 } }
+    var additionalStateRaw: Int? { sleepStateByte.map { ($0 >> 6) & 3 } }
+
+    /// Separate counter sources according to the documented override convention.
+    /// An inconsistent inactive override/alternate word remains unclassified.
+    /// Never use this view to add steps or change existing step totals.
+    var hardwareStepCounterCandidate: Int? {
+        guard let aux = auxiliaryDiagnostics, let override = aux.stepOverrideCandidate,
+              let alternate = aux.alternateStepCounterRaw else { return nil }
+        if override { return alternate }
+        return alternate == 0 ? stepCounter : nil
+    }
+    var softwareStepCounterCandidate: Int? {
+        guard auxiliaryDiagnostics?.stepOverrideCandidate == true else { return nil }
+        return stepCounter
+    }
+
     var opticalSaturated: Bool? {
         guard let word2 = statusWord2 else { return nil }
         return ((word2 >> 12) & 0x0F) != 0

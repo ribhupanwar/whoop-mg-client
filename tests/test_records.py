@@ -65,6 +65,25 @@ class TestHeader(unittest.TestCase):
 
 
 class TestV18AuxiliaryDiagnostics(unittest.TestCase):
+    def test_reference_counter_source_and_hold_bits(self):
+        frame = bytearray(REAL_V18)
+        frame[28], frame[73], frame[56] = 0x60, 0xC0, 0x10
+        struct.pack_into("<H", frame, 49, 12)
+        struct.pack_into("<H", frame, 53, 99)
+        sample = decode_v18(bytes(frame))
+        self.assertEqual(sample.hardware_step_counter_candidate, 99)
+        self.assertEqual(sample.software_step_counter_candidate, 12)
+        self.assertEqual(sample.step_motion_counter, 12)
+        self.assertFalse(sample.ir_source_selected)
+        self.assertTrue(sample.alternate_source_hold_bit)
+        self.assertEqual(sample.quality_bit6_raw, 1)
+        self.assertEqual(sample.additional_state_raw, 3)
+        frame[56] = 0
+        self.assertIsNone(decode_v18(bytes(frame)).hardware_step_counter_candidate)
+        struct.pack_into("<H", frame, 53, 0)
+        self.assertEqual(decode_v18(bytes(frame)).hardware_step_counter_candidate, 12)
+        self.assertIsNone(decode_v18(bytes(frame)).software_step_counter_candidate)
+
     def test_raw_fields_and_sentinel_without_changing_metrics(self):
         frame = bytearray(REAL_V18)
         frame[24], frame[26], frame[27] = 7, 22, 33
@@ -731,6 +750,26 @@ class TestV20(unittest.TestCase):
 
 
 class TestV22(unittest.TestCase):
+    def test_queued_wire_fields_preserve_all_body_regions(self):
+        buf = bytearray(V22_INNER_LEN)
+        buf[0], buf[1], buf[13] = 47, 22, 9
+        struct.pack_into("<IHHIh", buf, 15, 0x12345678, 0xABCD, 0xBEEF, 0xFFFFFFFF, -32768)
+        struct.pack_into("<IHBBB", buf, 125, 0x01020304, 0x0C0A, 1, 0xA5, 5)
+        buf[134:176] = bytes(range(42))
+        record = decode_v22(bytes(buf))
+        wire = record.queued_wire_fields
+        self.assertEqual((wire.prefix_word_raw, wire.prefix_halfword_raw,
+                          wire.numeric_field_raw, wire.anchor_bits),
+                         (0x12345678, 0xABCD, 0xBEEF, 0xFFFFFFFF))
+        self.assertEqual(wire.deltas_raw, (-32768,) + (0,) * 48)
+        self.assertEqual((wire.suffix_word_raw, wire.packed_metadata_raw,
+                          wire.flag_raw, wire.reserved_byte_raw, wire.channel_raw),
+                         (0x01020304, 0x0C0A, 1, 0xA5, 5))
+        self.assertEqual(wire.opaque_tail, bytes(range(42)))
+        self.assertEqual(record.queued_optical.metadata_bit3_raw, 1)
+        buf[14] = 1
+        self.assertIsNone(decode_v22(bytes(buf)).queued_wire_fields)
+
     def test_version9_packed_metadata_preserves_raw_and_ambiguous_availability(self):
         buf = bytearray(V22_INNER_LEN)
         buf[0], buf[1], buf[13], buf[133] = 0x2F, V22, 9, 5
