@@ -552,6 +552,37 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertEqual(bursts.last?.endUnix, UInt32(baseUnix + 79))
     }
 
+    func testOpticalConflictOnlyReplaySchedulesInvalidationWithoutInsertingPrimaryRows() throws {
+        let dir = try makeDir("OpticalConflictReplay")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let source = "BAND-OPT-CONFLICT-REPLAY"
+        let frames = makeV26Frames(startUnix: 1_770_000_000, count: 40)
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        _ = try db.commitRevisionEvidenceBatched(source: source, frames: frames)
+        _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: source)
+        XCTAssertEqual(try db.opticalRespiratoryBursts(source: source).v26.count, 1)
+
+        var conflict = frames[15]
+        conflict[67] ^= 0x01
+        let capture = captures.appendingPathComponent("optical-conflict.jsonl")
+        try jsonlFrameLine(conflict).write(to: capture)
+        try db.registerCaptureSource(filename: capture.lastPathComponent, source: source)
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: db, rebuildOpticalBeforeReturn: false
+        )
+        XCTAssertTrue(audit.completed)
+        XCTAssertEqual(audit.newlyInsertedRevisionRecords, 0)
+        XCTAssertEqual(audit.conflictingRevisionPayloads, 1)
+        XCTAssertEqual(audit.opticalDirtySources, Set([source]))
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: source)[26], 40)
+        XCTAssertEqual(try db.revisionEvidenceConflictCount(source: source), 1)
+        XCTAssertThrowsError(try db.opticalRespiratoryBursts(source: source))
+        _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: source)
+        XCTAssertTrue(try db.opticalRespiratoryBursts(source: source).v26.isEmpty)
+    }
+
     // 14. Existing protected sleep detection & sleep/recovery calculations remain bit-for-bit identical
     func test14NoRegressionInSleepAndRecoveryPublication() throws {
         let baseUnix = 1_770_100_000

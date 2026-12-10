@@ -586,7 +586,7 @@ enum HistoricalCaptureRecovery {
                     totalCrossDup += result.revisionOutcome.crossTransportDuplicates
                     totalConflicts += result.revisionOutcome.conflictingPayloads
                     totalDurablyPersisted += result.revisionOutcome.durablyPersistedRecords
-                    if result.revisionOutcome.opticalInserted > 0, let src = resolvedSource {
+                    if result.revisionOutcome.opticalDirtyTouched, let src = resolvedSource {
                         opticalSourcesToRebuild.insert(src)
                     }
                     currentEntry = checkpoint
