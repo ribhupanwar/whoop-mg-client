@@ -35,7 +35,8 @@ final class DailyCrossScreenMetricConsistencyTests: XCTestCase {
             restingHRWindowSeconds: 300, respiratoryWindows: 3,
             skinTemperatureC: 34.2, skinTemperatureSeconds: 900,
             skinTemperatureSource: NightTemperature.source,
-            oxygenCandidatePct: 97)
+            oxygenCandidatePct: 97,
+            oxygenCandidateRecipe: OxygenHighSignalEvidence.recipe)
     }
 
     private func priorDays(before session: SleepSession, count: Int = 7) -> [DayMetrics] {
@@ -98,6 +99,8 @@ final class DailyCrossScreenMetricConsistencyTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(monitor[.hrv].value), 47, accuracy: 0.0001)
         XCTAssertEqual(monitor[.respiration].value, 15)
         XCTAssertEqual(monitor[.oxygen].nightlyOxygenCandidate, 97)
+        XCTAssertNil(monitor[.oxygen].value)
+        XCTAssertEqual(monitor[.oxygen].status, .candidate)
         XCTAssertEqual(monitor[.temperature].nightlyTemperatureCandidate, 34.2)
         XCTAssertEqual(monitor.availableCount, 3)
     }
