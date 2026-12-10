@@ -437,6 +437,7 @@ enum DailyAnalysis {
                 // 3: beatSegments anchors continuity on the last valid beat (empty R-R records
                 // no longer hide dropouts), so cached respiratory results must be recomputed.
                 var respirationRecipe: Int = 3
+                var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
@@ -505,6 +506,8 @@ enum DailyAnalysis {
             let sleepHours = daySleep.reduce(0.0) { $0 + ($1.asleepHours ?? 0) }
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
             let temperature = NightTemperature.measure(primaryRows, session: longest)
+            let oxygenCandidate = longest?.isComplete == true
+                ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
             // Training load needs a measured resting reference, not sleep stages
             // or R-R intervals. A verified five-minute daytime rest can supply it.
             let overlappingPeriods = periods.filter { $0.startUnix <= last && $0.endUnix >= first }
@@ -554,7 +557,8 @@ enum DailyAnalysis {
                     skinTemperatureC: temperature.celsius,
                     skinTemperatureSeconds: temperature.seconds,
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
-                    oxygenCandidatePct: Recovery.spo2Summary(primaryRows).pct,
+                    oxygenCandidatePct: oxygenCandidate,
+                    oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                     zoneCoverageStartUnix: zoneSeconds == nil ? nil : zoneSamples.first?.unix,
                     zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 }
                 )
@@ -577,7 +581,8 @@ enum DailyAnalysis {
     /// from different windows cannot be combined. A legacy gap in `previous`
     /// is filled from `fresh` only when both rows carry the same known sleep
     /// bounds, and only for a group that is entirely absent in `previous`.
-    static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool) -> DayMetrics {
+    static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
+                         oxygenCoverageIsComplete: Bool = false) -> DayMetrics {
         let sameSession: Bool = {
             guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
             return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
@@ -591,7 +596,13 @@ enum DailyAnalysis {
         let useFreshTemperature = replacesSleep || (legacyFillAllowed
             && previous.skinTemperatureC == nil && previous.skinTemperatureSeconds == nil
             && previous.skinTemperatureSource == nil)
-        let useFreshOxygen = replacesSleep || (legacyFillAllowed && previous.oxygenCandidatePct == nil)
+        let oxygenCandidate: Double?
+        if sameSession {
+            oxygenCandidate = oxygenCoverageIsComplete ? fresh.qualifiedOxygenCandidate
+                : previous.qualifiedOxygenCandidate ?? fresh.qualifiedOxygenCandidate
+        } else {
+            oxygenCandidate = replacesSleep ? fresh.qualifiedOxygenCandidate : previous.qualifiedOxygenCandidate
+        }
         var merged = DayMetrics(
                 dateKey: fresh.dateKey,
                 state: replacesSleep || fresh.state == "sleep" ? fresh.state : previous.state,
@@ -624,7 +635,8 @@ enum DailyAnalysis {
                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
-                oxygenCandidatePct: useFreshOxygen ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
+                oxygenCandidatePct: oxygenCandidate,
+                oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                 zoneCoverageStartUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageStartUnix : fresh.zoneCoverageStartUnix,
                 zoneCoverageEndUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageEndUnix : fresh.zoneCoverageEndUnix
             )

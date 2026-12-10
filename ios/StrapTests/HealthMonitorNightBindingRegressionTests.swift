@@ -32,7 +32,8 @@ final class HealthMonitorNightBindingRegressionTests: XCTestCase {
             hrvWindowSeconds: 300, sleepHours: 8,
             sleepStartUnix: session.startUnix + offset, sleepEndUnix: session.endUnix - 1 + offset,
             strain: nil, steps: nil, sleepDurationReliable: true, respiratoryRate: rpm,
-            restingHRWindowSeconds: 300, respiratoryWindows: 3, oxygenCandidatePct: 96)
+            restingHRWindowSeconds: 300, respiratoryWindows: 3, oxygenCandidatePct: 96,
+            oxygenCandidateRecipe: OxygenHighSignalEvidence.recipe)
     }
 
     func testRecordedNightRemainsVisibleAfterTravelChangesCalendarDate() {
