@@ -1080,7 +1080,7 @@ enum PhysiologicalFeatureProvider {
                     let activeBlocks = v20.blocks.filter { !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty }
                     let configs = Set(activeBlocks.map { "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)" }).count
                     let clean25 = v20.sampleRateHz == 25 && (q.validSampleFraction ?? 0) >= 0.9 && q.saturatedSamples == 0 && q.flatlineSlots == 0
-                    var candidate = V20SecondSummary(
+                    let candidate = V20SecondSummary(
                         unix: unix,
                         sampleRateHz: v20.sampleRateHz,
                         activeBlockCount: activeBlocks.count,
@@ -1135,7 +1135,7 @@ enum PhysiologicalFeatureProvider {
                     let squares = v26.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
                     let rms = v26.opticalDeltas.isEmpty ? nil : sqrt(squares / Double(v26.opticalDeltas.count))
                     let dec = v26.reconstruction
-                    var candidate = V26SecondSummary(
+                    let candidate = V26SecondSummary(
                         unix: unix,
                         sampleRateHz: v26.header.ppgSampleRateHz,
                         pipStateCounter: v26.pipStateCounter,

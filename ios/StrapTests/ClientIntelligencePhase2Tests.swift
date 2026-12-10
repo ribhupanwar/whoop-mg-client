@@ -1128,7 +1128,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
 
         bandRR4.forceHydrateRevisionEvidenceForTesting()
         XCTAssertTrue(waitUntil(timeout: 5.0) {
-            bandRR4.completedOpticalBursts.map(\.endUnix) == [UInt32(baseUnix + 39)]
+            bandRR4.completedOpticalBursts.map(\.endUnix) == [UInt32(baseUnix + 39), lateBurst.endUnix]
         })
     }
 }

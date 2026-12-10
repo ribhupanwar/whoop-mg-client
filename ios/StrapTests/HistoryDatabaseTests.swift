@@ -760,8 +760,11 @@ extension HistoryDatabaseTests {
         wait(for: [e4], timeout: 5.0)
 
         let oooDBMid = try HistoryDatabase(url: oooDBURL)
-        // Before coalesced rebuild completes: raw evidence is already durable (41 frames) and dirty bursts refuse publication.
-        XCTAssertEqual(try oooDBMid.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+        // Before coalesced rebuild completes: primary raw evidence stays deterministic (40 frames),
+        // the conflicting payload is isolated in revision_evidence_conflict (1 row -> 41 total raw frames),
+        // and dirty optical bursts refuse publication.
+        XCTAssertEqual(try oooDBMid.revisionEvidenceCounts(source: "BAND-OOO")[26], 40)
+        XCTAssertEqual(try oooDBMid.revisionEvidenceConflictCount(source: "BAND-OOO"), 1)
         XCTAssertThrowsError(try oooDBMid.opticalRespiratoryBursts(source: "BAND-OOO"))
 
         let flushExp = expectation(description: "coalesced rebuild flush")
@@ -775,7 +778,8 @@ extension HistoryDatabaseTests {
 
         let oooDB = try HistoryDatabase(url: oooDBURL)
         XCTAssertTrue(try oooDB.opticalRespiratoryBursts(source: "BAND-OOO").v26.isEmpty)
-        XCTAssertEqual(try oooDB.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+        XCTAssertEqual(try oooDB.revisionEvidenceCounts(source: "BAND-OOO")[26], 40)
+        XCTAssertEqual(try oooDB.revisionEvidenceConflictCount(source: "BAND-OOO"), 1)
     }
 
     func testOpticalBurstRebuildRetainsMoreThan128BurstsUpTo2048Limit() throws {

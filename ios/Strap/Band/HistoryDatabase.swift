@@ -333,7 +333,7 @@ final class HistoryDatabase {
                 if let checkpoint { try writeSyncCheckpoint(checkpoint) }
                 for batch in revisionBatches where !batch.frames.isEmpty {
                     let outcome = try insertRevisionEvidenceChunked(source: batch.source, frames: batch.frames)
-                    if outcome.opticalInserted > 0,
+                    if outcome.opticalDirtyTouched,
                        let minU = outcome.opticalMinUnix,
                        let maxU = outcome.opticalMaxUnix {
                         try markOpticalRespiratoryBurstDirty(
@@ -794,8 +794,11 @@ final class HistoryDatabase {
         var durablyPersistedRecords = 0
         var totalInserted = 0
         var opticalInserted = 0
+        var opticalConflicted = 0
         var opticalMinUnix: UInt32?
         var opticalMaxUnix: UInt32?
+
+        var opticalDirtyTouched: Bool { opticalInserted > 0 || opticalConflicted > 0 }
 
         mutating func merge(_ other: RevisionInsertOutcome) {
             attemptedRecords += other.attemptedRecords
@@ -811,6 +814,7 @@ final class HistoryDatabase {
             durablyPersistedRecords += other.durablyPersistedRecords
             totalInserted += other.totalInserted
             opticalInserted += other.opticalInserted
+            opticalConflicted += other.opticalConflicted
             if let minU = other.opticalMinUnix {
                 opticalMinUnix = opticalMinUnix.map { min($0, minU) } ?? minU
             }
@@ -934,6 +938,11 @@ final class HistoryDatabase {
                 guard cBind == SQLITE_OK,
                       sqlite3_bind_int64(conflictSt, 10, detectedUnix) == SQLITE_OK,
                       sqlite3_step(conflictSt) == SQLITE_DONE else { throw failure() }
+                if revision == 20 || revision == 26 {
+                    outcome.opticalConflicted += 1
+                    outcome.opticalMinUnix = outcome.opticalMinUnix.map { min($0, epoch) } ?? epoch
+                    outcome.opticalMaxUnix = outcome.opticalMaxUnix.map { max($0, epoch) } ?? epoch
+                }
                 continue
             }
 
@@ -963,6 +972,11 @@ final class HistoryDatabase {
                     guard cBind == SQLITE_OK,
                           sqlite3_bind_int64(conflictSt, 10, detectedUnix) == SQLITE_OK,
                           sqlite3_step(conflictSt) == SQLITE_DONE else { throw failure() }
+                    if revision == 20 || revision == 26 {
+                        outcome.opticalConflicted += 1
+                        outcome.opticalMinUnix = outcome.opticalMinUnix.map { min($0, epoch) } ?? epoch
+                        outcome.opticalMaxUnix = outcome.opticalMaxUnix.map { max($0, epoch) } ?? epoch
+                    }
                     continue
                 }
             }
@@ -1031,7 +1045,7 @@ final class HistoryDatabase {
         }
         return try transaction {
             let outcome = try insertRevisionEvidenceValidated(source: source, frames: frames)
-            if outcome.opticalInserted > 0,
+            if outcome.opticalDirtyTouched,
                let minU = outcome.opticalMinUnix,
                let maxU = outcome.opticalMaxUnix {
                 try markOpticalRespiratoryBurstDirty(source: source, minUnix: minU, maxUnix: maxU)
@@ -1089,7 +1103,7 @@ final class HistoryDatabase {
         }
         let persisted = try transaction {
             let chunkOutcome = try insertRevisionEvidenceChunked(source: source, frames: validFrames)
-            if chunkOutcome.opticalInserted > 0,
+            if chunkOutcome.opticalDirtyTouched,
                let minU = chunkOutcome.opticalMinUnix,
                let maxU = chunkOutcome.opticalMaxUnix {
                 try markOpticalRespiratoryBurstDirty(source: source, minUnix: minU, maxUnix: maxU)
@@ -1419,7 +1433,7 @@ final class HistoryDatabase {
             var revisionOutcome = RevisionInsertOutcome()
             if !revisionFrames.isEmpty, let src = revisionSource, !src.isEmpty {
                 revisionOutcome = try insertRevisionEvidenceChunked(source: src, frames: revisionFrames)
-                if revisionOutcome.opticalInserted > 0,
+                if revisionOutcome.opticalDirtyTouched,
                    let minU = revisionOutcome.opticalMinUnix,
                    let maxU = revisionOutcome.opticalMaxUnix {
                     try markOpticalRespiratoryBurstDirty(source: src, minUnix: minU, maxUnix: maxU)
@@ -1759,6 +1773,26 @@ final class HistoryDatabase {
         retainedV26: inout [V26RespiratoryEvidence.Candidate],
         retainedV20: inout [V20OpticalRespiratoryEvidence.Candidate]
     ) throws {
+        var conflictSQL = "SELECT DISTINCT epoch FROM revision_evidence_conflict WHERE source = ? AND revision = ?"
+        if minEpoch != nil { conflictSQL += " AND epoch >= ?" }
+        if maxEpoch != nil { conflictSQL += " AND epoch <= ?" }
+        var conflictedEpochs = Set<UInt32>()
+        do {
+            let cSt = try prepare(conflictSQL)
+            defer { sqlite3_finalize(cSt) }
+            var cIdx: Int32 = 1
+            sqlite3_bind_text(cSt, cIdx, source, -1, transient); cIdx += 1
+            sqlite3_bind_int(cSt, cIdx, Int32(revision)); cIdx += 1
+            if let minEpoch { sqlite3_bind_int64(cSt, cIdx, Int64(minEpoch)); cIdx += 1 }
+            if let maxEpoch { sqlite3_bind_int64(cSt, cIdx, Int64(maxEpoch)); cIdx += 1 }
+            while true {
+                let cStatus = sqlite3_step(cSt)
+                if cStatus == SQLITE_DONE { break }
+                guard cStatus == SQLITE_ROW else { throw failure() }
+                conflictedEpochs.insert(UInt32(max(0, sqlite3_column_int64(cSt, 0))))
+            }
+        }
+
         var sql = "SELECT payload FROM revision_evidence WHERE source = ? AND revision = ?"
         if minEpoch != nil { sql += " AND epoch >= ?" }
         if maxEpoch != nil { sql += " AND epoch <= ?" }
@@ -1817,6 +1851,7 @@ final class HistoryDatabase {
                     flushCurrent()
                 }
                 curUnix = rec.header.unix; curV20Rec = rec; curBytes = bytes
+                if conflictedEpochs.contains(rec.header.unix) { curConflicted = true }
             } else if revision == 26, let rec = Gen5V26Record.decode(bytes) {
                 if let pending = curUnix {
                     if rec.header.unix == pending {
@@ -1826,6 +1861,7 @@ final class HistoryDatabase {
                     flushCurrent()
                 }
                 curUnix = rec.header.unix; curV26Rec = rec; curBytes = bytes
+                if conflictedEpochs.contains(rec.header.unix) { curConflicted = true }
             }
         }
         flushCurrent()

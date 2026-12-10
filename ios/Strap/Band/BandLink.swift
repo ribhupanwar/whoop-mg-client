@@ -1237,7 +1237,7 @@ final class BandLink: NSObject, ObservableObject {
                 try SleepStagingDiagnosticsExport.write(["provenance.txt": provenance], to: directory)
                 // Keep the new export plus two recent older exports. Cleanup is
                 // best effort and cannot turn a successful export into a failure.
-                try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
+                _ = try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
                     keepCount: max(0, SleepStagingExportCleanup.defaultKeepCount - 1), keep: [directory])
                 return (names + ["provenance.txt"]).sorted().map { directory.appendingPathComponent($0) }
             } catch {

@@ -555,19 +555,26 @@ final class ByteUtilizationRegressionTests: XCTestCase {
     // 14. Existing protected sleep detection & sleep/recovery calculations remain bit-for-bit identical
     func test14NoRegressionInSleepAndRecoveryPublication() throws {
         let baseUnix = 1_770_100_000
+        let awakeBeforeSeconds = 7200
+        let sleepSeconds = 14400
+        let awakeAfterSeconds = 3600
+        let totalSeconds = awakeBeforeSeconds + sleepSeconds + awakeAfterSeconds
         var v18Samples: [V18Sample] = []
-        v18Samples.reserveCapacity(14400)
+        v18Samples.reserveCapacity(totalSeconds)
         let oxygen = V18Decoder.spo2Candidate(raw: nil)
-        for i in 0..<14400 {
+        for i in 0..<totalSeconds {
             let u = baseUnix + i
-            let rr = [1000 - ((i % 7) * 5)]
+            let asleep = i >= awakeBeforeSeconds && i < awakeBeforeSeconds + sleepSeconds
+            let hr = asleep ? 54 : 78
+            let rr = [asleep ? (1000 - ((i % 7) * 5)) : (770 - ((i % 5) * 4))]
+            let accel = asleep ? 0.002 : 0.14
             let s = V18Sample(
                 header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(i + 1), unix: UInt32(u), subsecQ15: 0),
-                heartRate: 54, rrIntervalsMS: rr, dynamicAccelG: 0.002,
+                heartRate: hr, rrIntervalsMS: rr, dynamicAccelG: accel,
                 gravityXG: 0, gravityYG: 0, gravityZG: 1,
                 stepCounter: 0, stepCadence: nil, activityClass: 0,
                 skinTempC: 33.4, tempAux1C: nil, tempAux2C: nil,
-                sleepStateByte: nil, sleepState: 2, cardiacFlags: nil, hrQualityFlags: 5,
+                sleepStateByte: nil, sleepState: asleep ? 2 : 0, cardiacFlags: nil, hrQualityFlags: 5,
                 spo2CandidateRaw: nil, spo2CandidatePct: oxygen.pct, spo2CandidateKind: oxygen.kind,
                 signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
             )
@@ -576,7 +583,8 @@ final class ByteUtilizationRegressionTests: XCTestCase {
 
         let detectedPeriods = SleepDetect.detect(v18Samples)
         XCTAssertEqual(detectedPeriods.count, 1)
-        let session = SleepSession.make(samples: v18Samples, period: detectedPeriods[0])
+        let period = try XCTUnwrap(detectedPeriods.first)
+        let session = SleepSession.make(samples: v18Samples, period: period)
         let sleepAnalysis = SleepReport.analyze(
             samples: v18Samples,
             session: session,
@@ -587,9 +595,9 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertNotNil(sleepAnalysis)
 
         // Building a multimodal PhysiologicalFeatureProvider with V21/V26/R17 never alters V18 sleep metrics
-        let deepFrames = makeV26Frames(startUnix: baseUnix, count: 40) + [
-            makeV21Frame(packetType: 0x2B, unix: UInt32(baseUnix), seq: 1),
-            makeR17Frame(packetType: 0x2B, unix: UInt32(baseUnix + 1), seq: 2, sampleCount: 8)
+        let deepFrames = makeV26Frames(startUnix: baseUnix + awakeBeforeSeconds, count: 40) + [
+            makeV21Frame(packetType: 0x2B, unix: UInt32(baseUnix + awakeBeforeSeconds), seq: 1),
+            makeR17Frame(packetType: 0x2B, unix: UInt32(baseUnix + awakeBeforeSeconds + 1), seq: 2, sampleCount: 8)
         ]
         let snap = PhysiologicalFeatureProvider.build(
             deviceID: "BAND-NO-REG",
@@ -598,7 +606,7 @@ final class ByteUtilizationRegressionTests: XCTestCase {
             samples: v18Samples,
             deepFrames: deepFrames
         )
-        XCTAssertEqual(snap.v18ByUnix.count, 14400)
+        XCTAssertEqual(snap.v18ByUnix.count, totalSeconds)
         let shadow = SleepStager.evaluateMultimodalShadow(provider: snap, deviceID: "BAND-NO-REG", session: session)
         XCTAssertNotNil(shadow)
         let detectedAfter = SleepDetect.detect(v18Samples)
