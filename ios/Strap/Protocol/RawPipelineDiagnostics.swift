@@ -34,7 +34,9 @@ enum RawIMUCommandSequence {
 /// truth: this is a sampled runtime summary, not a census or a new decoder.
 /// Never add a database write or waveform copy to the BLE frame callback.
 struct RawByteEvidence: Equatable, Codable {
-    static let maxLayouts = 16
+    static let maxLayouts = 64
+    static let maxTrackedOffsets = 16_384
+    static let maximumFullLayoutLength = 4096
     static let initialSamples = 16
     static let sampleStride = 64
 
@@ -81,7 +83,8 @@ struct RawByteEvidence: Equatable, Codable {
 
         mutating func observe(_ inner: [UInt8]) {
             framesSeen += 1
-            guard framesSeen <= RawByteEvidence.initialSamples ||
+            guard !offsets.isEmpty,
+                  framesSeen <= RawByteEvidence.initialSamples ||
                   framesSeen % RawByteEvidence.sampleStride == 0 else { return }
             framesSampled += 1
             for index in offsets.indices {
@@ -94,33 +97,36 @@ struct RawByteEvidence: Equatable, Codable {
     private(set) var additionalLayoutFrames = 0
 
     static func offsets(for inner: [UInt8]) -> [Int] {
+        guard let type = inner.first else { return [] }
+        // Do not export raw control-plane or console byte distributions: they
+        // may contain device identifiers. Count every shape regardless.
+        guard [UInt8(0x28), 0x2B, 0x2F, 0x33, 0x34].contains(type) else { return [] }
         let length = inner.count
-        let version = Int(inner[1])
-        // Include every position in the small layouts. Large waveform buffers
-        // retain exact raw bytes in captures; sample metadata here, not every ADC.
-        if length <= 176 { return Array(0..<length) }
-        if version == 21 && length == 1232 {
-            return Array(0..<20) + Array(620..<632)
-        }
-        if version == 20 && length == 2128 {
-            return Array(0..<17) + (0..<5).flatMap { block -> [Int] in
-                let start = 17 + block * 422
-                return Array(start..<(start + 22))
-            } + [2127]
-        }
+        if length <= maximumFullLayoutLength { return Array(0..<length) }
+        // Very large dedicated streams are still tracked as a layout. Exact
+        // per-position accounting is available in local archive replay.
         return Array(0..<32) + Array((length - 16)..<length)
     }
 
     mutating func record(characteristic: String, inner: [UInt8]) {
-        guard inner.count >= 2, inner[0] == 0x2F || inner[0] == 0x2B else { return }
-        // The second byte on an unverified 0x2B shape is only a raw tag.
-        let key = "\(characteristic)|\(inner[0])|\(inner[1])|\(inner.count)"
+        guard let type = inner.first else { return }
+        // Only data families with a documented selector get a secondary-byte
+        // group. Do not split control/console by changing sequence numbers.
+        let hasSelector = type == 0x28 || type == 0x2B || type == 0x2F
+        let selector = hasSelector && inner.count >= 2 ? String(inner[1]) : "-"
+        let key = "\(characteristic)|\(type)|\(selector)|\(inner.count)"
         if layouts[key] == nil {
             guard layouts.count < Self.maxLayouts else {
                 additionalLayoutFrames += 1
                 return
             }
-            layouts[key] = Layout(offsets: Self.offsets(for: inner))
+            let offsets = Self.offsets(for: inner)
+            let used = layouts.values.reduce(0) { $0 + $1.offsets.count }
+            // Count-only layout when the global memory bound is reached.
+            // Empty offsets explicitly mean no byte observations, not zeros.
+            let available = offsets.count <= max(0, Self.maxTrackedOffsets - used)
+                ? offsets : []
+            layouts[key] = Layout(offsets: available)
         }
         layouts[key]?.observe(inner)
     }
@@ -266,10 +272,8 @@ struct RawPipelineDiagnostics: Equatable, Codable {
             parsedHistoricalVersionCounts[histVersion, default: 0] += 1
         }
         parsedPayloadLengthCounts[inner.count, default: 0] += 1
-        if (type == 0x2F || type == 0x2B) && inner.count >= 2 {
-            if byteEvidence == nil { byteEvidence = RawByteEvidence() }
-            byteEvidence?.record(characteristic: charKey, inner: inner)
-        }
+        if byteEvidence == nil { byteEvidence = RawByteEvidence() }
+        byteEvidence?.record(characteristic: charKey, inner: inner)
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {

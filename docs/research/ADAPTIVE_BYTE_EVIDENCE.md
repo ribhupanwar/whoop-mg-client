@@ -84,3 +84,39 @@ need to preserve generation/shape identity and avoid rejection of complete
 V18 records because one field is absent. No alternative source verified a
 complete R28 payload, Type 51/52 physical scale, or the semantics of inner
 24/26/27/32/97. The auxiliary data remains diagnostic-only.
+
+## Phase 2: all observed packet families and complete-position replay
+
+All parsed nonempty packet families now enter the bounded native layout tracker,
+including Type 40/51/52 and unknown type values. Known sensor shapes up to 4096
+bytes sample every position (first 16, then every 64th frame); larger streams
+sample leading/trailing positions. The total tracked offset budget is 16,384
+and the layout cap is 64. New layouts exceeding the offset budget are count-only;
+additional frames exceeding the layout cap are counted. Control, event, console
+and unclassified types are count-only in native exports to avoid leaking
+identifiers in byte-distribution summaries. Raw capture remains authoritative.
+This is not continuous raw durability and does not make every observed value a
+decoded physiological measurement.
+
+R22 v9/sub0 now exposes reference-documented raw metadata group and bit fields
+in Swift and Python, without assigning units or using the ambiguous 0x0c00
+pattern as a definitive availability indicator. See the pinned NOOP R22 metadata
+refinement. Actual R22 hardware output remains unobserved in the retained census.
+
+The retained CRC-valid capture matrices inspected on 2026-12-10 yielded:
+
+| Revision | Frame occurrences | Inner bytes | Varying offsets | Constant offsets | All-zero offsets |
+|---|---:|---:|---:|---:|---:|
+| R18 | 1576806 | 112 | 73 | 39 | 35 |
+| R20 | 21442 | 2128 | 450 | 1678 | 1639 |
+| R21 (43 + 47) | 21443 | 1232 | 1211 | 21 | 12 |
+| R26 | 51916 | 76 | 71 | 5 | 2 |
+
+These are occurrence-level min/max scans across every offset of the existing
+CRC-checked matrices, not unique sensor records or evidence that constant
+positions are reserved. They do not constitute a fresh complete ZIP replay.
+The materialized archive available in this environment is truncated; no claim
+of full new archive coverage or fresh Ghidra decompilation is made. The complete
+prior census had 1,967,603 validated frame occurrences across 9 packet types,
+with no observed Type 51/52. The raw captured sensor offsets cannot establish
+unseen revision layouts or physical scaling.

@@ -765,6 +765,31 @@ class V22QueuedOptical:
     def is_retained_channel(self) -> bool:
         return self.channel != 0
 
+    # R22 v9/sub0 reference-defined raw bit groups, not physical units.
+    @property
+    def metadata_group_raw(self) -> int:
+        return self.packed_metadata & 3
+
+    @property
+    def metadata_bit2_raw(self) -> int:
+        return (self.packed_metadata >> 2) & 1
+
+    @property
+    def metadata_bits4_to5_raw(self) -> int:
+        return (self.packed_metadata >> 4) & 3
+
+    @property
+    def metadata_bits6_to7_raw(self) -> int:
+        return (self.packed_metadata >> 6) & 3
+
+    @property
+    def metadata_bits8_to11_raw(self) -> int:
+        return (self.packed_metadata >> 8) & 15
+
+    @property
+    def metadata_upper_nibble_raw(self) -> int:
+        return (self.packed_metadata >> 12) & 15
+
 
 @dataclass
 class V22OpticalWindow:

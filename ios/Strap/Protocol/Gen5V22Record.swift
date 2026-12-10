@@ -26,6 +26,15 @@ struct Gen5V22Record: Equatable {
         let firstAmbiguousIndex: Int?
         let packedMetadata: UInt16
         var isRetainedChannel: Bool { channel != 0 }
+
+        // Numeric bit fields documented for v9/sub0 only. No physical meaning,
+        // availability or freshness is inferred from the packed word.
+        var metadataGroupRaw: UInt16 { packedMetadata & 0x3 }
+        var metadataBit2Raw: UInt16 { (packedMetadata >> 2) & 1 }
+        var metadataBits4To5Raw: UInt16 { (packedMetadata >> 4) & 0x3 }
+        var metadataBits6To7Raw: UInt16 { (packedMetadata >> 6) & 0x3 }
+        var metadataBits8To11Raw: UInt16 { (packedMetadata >> 8) & 0xF }
+        var metadataUpperNibbleRaw: UInt16 { (packedMetadata >> 12) & 0xF }
     }
 
     var queuedOptical: QueuedOptical? {

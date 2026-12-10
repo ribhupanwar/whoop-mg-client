@@ -204,6 +204,27 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(record.tag, 0xFE)
     }
 
+    func testR22Version9PackedMetadataExtractsRawFieldsWithoutAvailabilityGuess() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F; bytes[1] = 22; bytes[13] = 9
+        bytes[129] = 0xE6; bytes[130] = 0xAB // body offset 116, little endian
+        bytes[133] = 5 // numeric channel; physical mapping unknown
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let q = try XCTUnwrap(record.queuedOptical)
+        XCTAssertEqual(q.packedMetadata, 0xABE6)
+        XCTAssertEqual(q.metadataGroupRaw, 2)
+        XCTAssertEqual(q.metadataBit2Raw, 1)
+        XCTAssertEqual(q.metadataBits4To5Raw, 2)
+        XCTAssertEqual(q.metadataBits6To7Raw, 3)
+        XCTAssertEqual(q.metadataBits8To11Raw, 11)
+        XCTAssertEqual(q.metadataUpperNibbleRaw, 10)
+        // The apparent unavailable pattern may also be emitted by valid metadata.
+        bytes[129] = 2; bytes[130] = 0x0C
+        XCTAssertNotNil(Gen5V22Record.decode(bytes)?.queuedOptical)
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.queuedOptical)
+    }
+
     func testGen5V22RejectsInvalidLengthOrVersion() {
         var bytes = [UInt8](repeating: 0, count: 176)
         bytes[0] = 0x2F

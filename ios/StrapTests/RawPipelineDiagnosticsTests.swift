@@ -77,14 +77,54 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         let index = try XCTUnwrap(motion.offsets.firstIndex(of: 628))
         XCTAssertEqual(motion.observations[index].maximum, 231)
         XCTAssertEqual(diag.jsonlSkippedFrames, 1)
-        for version in 30..<70 {
+        for version in 30..<100 {
             diag.recordParsedInner(characteristicUUID: "data",
                 inner: [0x2F, UInt8(version), 0, 0], wroteJSONL: false)
         }
         XCTAssertEqual(diag.byteEvidence?.layouts.count, RawByteEvidence.maxLayouts)
-        XCTAssertEqual(diag.byteEvidence?.additionalLayoutFrames, 26)
+        XCTAssertEqual(diag.byteEvidence?.additionalLayoutFrames, 72 - RawByteEvidence.maxLayouts)
         XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
             from: JSONEncoder().encode(diag)), diag)
+    }
+
+    func testEveryPacketFamilyCountedAndSensorPayloadFullySampled() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        let packets: [[UInt8]] = [
+            [0x28, 2] + Array(repeating: 0x65, count: 18),
+            [0x33] + Array(repeating: 0xA5, count: 23),
+            [0x34] + Array(repeating: 0x57, count: 27),
+            [0x24, 1, 0x91, 0x42],
+            [0x32, 1, 0x41, 0x42],
+            [0xFE, 1, 0x10, 0x20],
+            [0x2F, 20] + Array(repeating: 0xB3, count: 2126),
+        ]
+        for packet in packets {
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: packet, wroteJSONL: true)
+        }
+        let evidence = try XCTUnwrap(diagnostics.byteEvidence)
+        XCTAssertEqual(evidence.layouts.values.reduce(0) { $0 + $1.framesSeen }, packets.count)
+        for (key, length) in [("data|40|2|20", 20), ("data|51|-|24", 24),
+                              ("data|52|-|28", 28), ("data|47|20|2128", 2128)] {
+            let layout = try XCTUnwrap(evidence.layouts[key])
+            XCTAssertEqual(layout.offsets, Array(0..<length))
+            XCTAssertEqual(layout.observations.count, length)
+            XCTAssertEqual(layout.framesSampled, 1)
+        }
+        for key in ["data|36|-|4", "data|50|-|4", "data|254|-|4"] {
+            let layout = try XCTUnwrap(evidence.layouts[key])
+            XCTAssertEqual(layout.framesSeen, 1)
+            XCTAssertEqual(layout.framesSampled, 0)
+            XCTAssertTrue(layout.offsets.isEmpty)
+        }
+        // The global budget bounds memory, even with many large shapes.
+        for length in stride(from: 3000, through: 3064, by: 4) {
+            diagnostics.recordParsedInner(characteristicUUID: "data",
+                inner: [0x33] + Array(repeating: 0x5A, count: length - 1), wroteJSONL: false)
+        }
+        let bounded = try XCTUnwrap(diagnostics.byteEvidence)
+        XCTAssertLessThanOrEqual(bounded.layouts.values.reduce(0) { $0 + $1.offsets.count },
+                                 RawByteEvidence.maxTrackedOffsets)
+        XCTAssertEqual(bounded.layouts["data|51|-|3064"]?.framesSeen, 1)
     }
 
     func testVerifiedWhoop5RawIMUCommandSequenceAndOpcodes() {

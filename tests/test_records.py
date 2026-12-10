@@ -731,6 +731,21 @@ class TestV20(unittest.TestCase):
 
 
 class TestV22(unittest.TestCase):
+    def test_version9_packed_metadata_preserves_raw_and_ambiguous_availability(self):
+        buf = bytearray(V22_INNER_LEN)
+        buf[0], buf[1], buf[13], buf[133] = 0x2F, V22, 9, 5
+        struct.pack_into("<H", buf, 129, 0xABE6)
+        q = decode_v22(bytes(buf)).queued_optical
+        self.assertIsNotNone(q)
+        self.assertEqual(q.packed_metadata, 0xABE6)
+        self.assertEqual((q.metadata_group_raw, q.metadata_bit2_raw,
+            q.metadata_bits4_to5_raw, q.metadata_bits6_to7_raw,
+            q.metadata_bits8_to11_raw, q.metadata_upper_nibble_raw), (2, 1, 2, 3, 11, 10))
+        struct.pack_into("<H", buf, 129, 0x0C02)
+        self.assertIsNotNone(decode_v22(bytes(buf)).queued_optical)
+        buf[14] = 1
+        self.assertIsNone(decode_v22(bytes(buf)).queued_optical)
+
     def test_decode_v22_valid_telemetry(self):
         buf = bytearray(V22_INNER_LEN)
         buf[0] = 0x2F
