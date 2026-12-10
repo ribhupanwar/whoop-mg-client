@@ -210,6 +210,22 @@ enum HistoricalCaptureRecovery {
             var v20Resp = V20OpticalRespiratoryEvidence()
             batch.reserveCapacity(limit)
             revisionBatch.reserveCapacity(256)
+            // commitRevisionEvidenceBatched returns sqlite3_changes, so repeats
+            // suppressed by INSERT OR IGNORE report 0 and its return value is not a
+            // recovered count. Track acceptance per batch instead, and never mark a
+            // file's revision replay complete when a batch failed: the marker is the
+            // only thing that stops the frame from being imported on a later launch.
+            var failedRevisionBatches = 0
+            func commitRevisionBatch(_ frames: [[UInt8]], source: String) throws {
+                guard !frames.isEmpty else { return }
+                do {
+                    _ = try database.commitRevisionEvidenceBatched(source: source, frames: frames)
+                    totalRevisionsRecovered += frames.count
+                } catch {
+                    failedRevisionBatches += 1
+                    throw error
+                }
+            }
             func accept(_ frames: [[UInt8]]) throws {
                 for bytes in frames {
                     if needV18, let sample = V18Decoder.decode(bytes) {
@@ -237,8 +253,7 @@ enum HistoricalCaptureRecovery {
                             }
                             revisionBatch.append(bytes)
                             if revisionBatch.count >= 256 {
-                                _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
-                                totalRevisionsRecovered += revisionBatch.count
+                                try commitRevisionBatch(revisionBatch, source: src)
                                 revisionBatch.removeAll(keepingCapacity: true)
                             }
                         } else if resolvedSource == nil {
@@ -290,8 +305,8 @@ enum HistoricalCaptureRecovery {
                     totalSamplesRecovered += batch.count
                 }
                 if needRevisions, let src = resolvedSource, !revisionBatch.isEmpty {
-                    _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
-                    totalRevisionsRecovered += revisionBatch.count
+                    try commitRevisionBatch(revisionBatch, source: src)
+                    revisionBatch.removeAll(keepingCapacity: true)
                 }
                 if needRevisions, let src = resolvedSource,
                    (!v26Resp.acceptedBursts.isEmpty || !v20Resp.acceptedBursts.isEmpty) {
@@ -314,7 +329,9 @@ enum HistoricalCaptureRecovery {
             let after = try fresh.resourceValues(forKeys: keys)
             if signature(after) == fingerprint {
                 if needV18 { try database.markRawReplayComplete(key: key, fingerprint: fingerprint) }
-                if needRevisions { try database.markRawReplayComplete(key: revKey, fingerprint: fingerprint) }
+                if needRevisions, failedRevisionBatches == 0 {
+                    try database.markRawReplayComplete(key: revKey, fingerprint: fingerprint)
+                }
             } else {
                 partialFiles.append(file.lastPathComponent)
             }

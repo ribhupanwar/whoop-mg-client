@@ -84,11 +84,19 @@ def _raw_identity(inner: bytes) -> tuple[int, int, int, int, bytes] | None:
     return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3), _digest(inner))
 
 
-def _header_identity(inner: bytes) -> tuple[int, int, int, int] | None:
-    """Return revision, epoch, subsecond and sequence for duplicate analysis."""
+def _header_identity(inner: bytes) -> tuple[int, int, int, int, int] | None:
+    """Return packet type, revision, epoch, subsecond and sequence.
+
+    The packet type is part of the identity because the same sensor record is
+    delivered on two different transports: live Type-43 (0x2B) and historical
+    Type-47 (0x2F). On retained WHOOP 5.0 data the two copies of a V21 buffer
+    are byte-identical apart from offset 0, so omitting the packet type reports
+    1,763 false ``conflicting_frame_identities`` findings for revision 21 and
+    hides genuine same-transport conflicts among the noise.
+    """
     if len(inner) < 13 or inner[0] not in (0x2B, 0x2F):
         return None
-    return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3))
+    return (inner[0], inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3))
 
 
 @dataclass(frozen=True)
@@ -148,7 +156,7 @@ class RevisionChain:
     ordered_unix: list[int] = field(default_factory=list)
     observed_unix: set[int] = field(default_factory=set)
     _digests: set[bytes] = field(default_factory=set, repr=False)
-    _identities: dict[tuple[int, int, int, int], set[bytes]] = field(
+    _identities: dict[tuple[int, int, int, int, int], set[bytes]] = field(
         default_factory=lambda: defaultdict(set), repr=False
     )
     _timestamp_counts: Counter = field(default_factory=Counter, repr=False)
