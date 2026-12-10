@@ -12,6 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Compile exact staging core and run synthetic regressions
         run: python3 tools/validation/run_exact_sleep_staging.py
