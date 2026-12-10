@@ -1,0 +1,17 @@
+name: isolated-native-sleep-staging
+on:
+  push:
+    branches:
+      - validation/sleep-staging-04e84da6
+permissions:
+  contents: read
+jobs:
+  swift-stage-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Compile exact staging core and run synthetic regressions
+        run: python3 tools/validation/run_exact_sleep_staging.py
