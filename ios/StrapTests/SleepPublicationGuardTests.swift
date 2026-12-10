@@ -447,9 +447,19 @@ final class SleepPublicationGuardTests: XCTestCase {
             steps: nil,
             sleepDurationReliable: true
         )
-        var refinedRecovery = initialRecovery
-        refinedRecovery.lnRMSSD = 4.12
-        refinedRecovery.restingHR = 53
+        let refinedRecovery = DayMetrics(
+            dateKey: initialRecovery.dateKey,
+            state: initialRecovery.state,
+            restingHR: 53,
+            lnRMSSD: 4.12,
+            hrvWindowSeconds: initialRecovery.hrvWindowSeconds,
+            sleepHours: initialRecovery.sleepHours,
+            sleepStartUnix: initialRecovery.sleepStartUnix,
+            sleepEndUnix: initialRecovery.sleepEndUnix,
+            strain: initialRecovery.strain,
+            steps: initialRecovery.steps,
+            sleepDurationReliable: initialRecovery.sleepDurationReliable
+        )
 
         // 1. Value refinement on an already non-nil immediateRecoveryDay must advance sleepPublicationGeneration
         //    so a concurrent same-tail full-history pass begun earlier cannot overwrite it.
