@@ -79,7 +79,7 @@ struct LiveSessionView: View {
     private func heartPanel(now: Date) -> some View {
         Panel {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(freshHeartRate(now: now).map { "\($0)" } ?? "â€”")
+                Text(freshHeartRate(now: now).map { "\($0)" } ?? "—")
                     .font(StrapTypography.body(52, weight: .medium))
                     .foregroundStyle(Color.appFG)
                 Text("bpm")
@@ -91,13 +91,13 @@ struct LiveSessionView: View {
                     .monospacedDigit()
                     .foregroundStyle(Color.appMuted)
             }
-            Text("LIVE HEART RATE Â· WHOOP BAND")
+            Text("LIVE HEART RATE · WHOOP BAND")
                 .font(StrapTypography.body(10, weight: .medium))
                 .tracking(0.7)
                 .foregroundStyle(Color.appMuted)
                 .padding(.top, 2)
             if store.band.liveHeartRate != nil && freshHeartRate(now: now) == nil {
-                Hint("Waiting for a fresh HR notification â€” reconnecting stream.")
+                Hint("Waiting for a fresh HR notification — reconnecting stream.")
             }
             if let message = store.band.lastMessage {
                 Hint(message)
@@ -139,7 +139,7 @@ struct LiveSessionView: View {
                     .padding(.vertical, 4)
                 }
             } else {
-                Text("â€”")
+                Text("—")
                     .font(StrapTypography.body(21, weight: .medium))
                     .foregroundStyle(Color.appFG)
                 Text(zones == nil
@@ -159,9 +159,9 @@ struct LiveSessionView: View {
             SectionTitle("Beat-to-beat")
             let hrv = store.band.currentLiveHRV
             HStack(spacing: 18) {
-                stat(label: "R-R BEATS", value: hrv.beats > 0 ? "\(hrv.beats)" : "â€”")
-                stat(label: "RMSSD", value: hrv.rmssdMS.map { String(format: "%.0f ms", $0) } ?? "â€”")
-                stat(label: "MEAN R-R", value: hrv.meanRRMS.map { String(format: "%.0f ms", $0) } ?? "â€”")
+                stat(label: "R-R BEATS", value: hrv.beats > 0 ? "\(hrv.beats)" : "—")
+                stat(label: "RMSSD", value: hrv.rmssdMS.map { String(format: "%.0f ms", $0) } ?? "—")
+                stat(label: "MEAN R-R", value: hrv.meanRRMS.map { String(format: "%.0f ms", $0) } ?? "—")
             }
             Hint("R-R beats require a supported beat-to-beat stream; live BPM alone cannot produce HRV. A steady 30+ seconds of valid R-R data is needed.")
         }
