@@ -30,6 +30,102 @@ enum RawIMUCommandSequence {
     }
 }
 
+/// Bounded, passive byte evidence. Full raw capture remains the source of
+/// truth: this is a sampled runtime summary, not a census or a new decoder.
+/// Never add a database write or waveform copy to the BLE frame callback.
+struct RawByteEvidence: Equatable, Codable {
+    static let maxLayouts = 16
+    static let initialSamples = 16
+    static let sampleStride = 64
+
+    struct OffsetEvidence: Equatable, Codable {
+        var minimum = 255
+        var maximum = 0
+        var nonzero = 0
+        // Four bit masks represent the exact observed set of UInt8 values.
+        var seen0: UInt64 = 0
+        var seen1: UInt64 = 0
+        var seen2: UInt64 = 0
+        var seen3: UInt64 = 0
+
+        var distinctValues: Int {
+            seen0.nonzeroBitCount + seen1.nonzeroBitCount +
+            seen2.nonzeroBitCount + seen3.nonzeroBitCount
+        }
+
+        mutating func observe(_ byte: UInt8) {
+            let value = Int(byte)
+            minimum = min(minimum, value)
+            maximum = max(maximum, value)
+            if value != 0 { nonzero += 1 }
+            let bit: UInt64 = 1 << (value & 63)
+            switch value >> 6 {
+            case 0: seen0 |= bit
+            case 1: seen1 |= bit
+            case 2: seen2 |= bit
+            default: seen3 |= bit
+            }
+        }
+    }
+
+    struct Layout: Equatable, Codable {
+        let offsets: [Int]
+        var observations: [OffsetEvidence]
+        var framesSeen = 0
+        var framesSampled = 0
+
+        init(offsets: [Int]) {
+            self.offsets = offsets
+            observations = Array(repeating: OffsetEvidence(), count: offsets.count)
+        }
+
+        mutating func observe(_ inner: [UInt8]) {
+            framesSeen += 1
+            guard framesSeen <= RawByteEvidence.initialSamples ||
+                  framesSeen % RawByteEvidence.sampleStride == 0 else { return }
+            framesSampled += 1
+            for index in offsets.indices {
+                observations[index].observe(inner[offsets[index]])
+            }
+        }
+    }
+
+    private(set) var layouts: [String: Layout] = [:]
+    private(set) var additionalLayoutFrames = 0
+
+    static func offsets(for inner: [UInt8]) -> [Int] {
+        let length = inner.count
+        let version = Int(inner[1])
+        // Include every position in the small layouts. Large waveform buffers
+        // retain exact raw bytes in captures; sample metadata here, not every ADC.
+        if length <= 176 { return Array(0..<length) }
+        if version == 21 && length == 1232 {
+            return Array(0..<20) + Array(620..<632)
+        }
+        if version == 20 && length == 2128 {
+            return Array(0..<17) + (0..<5).flatMap { block -> [Int] in
+                let start = 17 + block * 422
+                return Array(start..<(start + 22))
+            } + [2127]
+        }
+        return Array(0..<32) + Array((length - 16)..<length)
+    }
+
+    mutating func record(characteristic: String, inner: [UInt8]) {
+        guard inner.count >= 2, inner[0] == 0x2F || inner[0] == 0x2B else { return }
+        // The second byte on an unverified 0x2B shape is only a raw tag.
+        let key = "\(characteristic)|\(inner[0])|\(inner[1])|\(inner.count)"
+        if layouts[key] == nil {
+            guard layouts.count < Self.maxLayouts else {
+                additionalLayoutFrames += 1
+                return
+            }
+            layouts[key] = Layout(offsets: Self.offsets(for: inner))
+        }
+        layouts[key]?.observe(inner)
+    }
+}
+
 /// Passive per-layer telemetry diagnostics tracking BLE notification -> reassembly/CRC ->
 /// parsed inner -> raw JSONL write -> decoder outcome without storing identifiers or secrets.
 struct RawPipelineDiagnostics: Equatable, Codable {
@@ -70,6 +166,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var parsedPacketTypeCounts: [String: Int] = [:]
     private(set) var parsedHistoricalVersionCounts: [Int: Int] = [:]
     private(set) var parsedPayloadLengthCounts: [Int: Int] = [:]
+
+    // Optional for backward compatibility with existing exported diagnostics.
+    private(set) var byteEvidence: RawByteEvidence? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -167,6 +266,10 @@ struct RawPipelineDiagnostics: Equatable, Codable {
             parsedHistoricalVersionCounts[histVersion, default: 0] += 1
         }
         parsedPayloadLengthCounts[inner.count, default: 0] += 1
+        if (type == 0x2F || type == 0x2B) && inner.count >= 2 {
+            if byteEvidence == nil { byteEvidence = RawByteEvidence() }
+            byteEvidence?.record(characteristic: charKey, inner: inner)
+        }
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {

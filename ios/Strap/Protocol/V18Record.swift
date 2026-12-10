@@ -19,6 +19,58 @@ enum Spo2CandidateKind: String, Codable {
     case diagnostic
 }
 
+/// Fixed-layout auxiliary evidence, not new physiological measurements.
+/// The compact byte vector is persisted with newly decoded V18 samples.
+/// These offsets are inner-relative, excluding the eight-byte wire header.
+struct V18AuxiliaryDiagnostics: Equatable, Codable {
+    static let offsets = [24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99]
+    private let bytes: Data
+
+    init?(inner: [UInt8]) {
+        guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return nil }
+        bytes = Data(Self.offsets.map { inner[$0] })
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let data = try c.decode(Data.self)
+        guard data.count == Self.offsets.count else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unexpected V18 auxiliary layout")
+        }
+        bytes = data
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(bytes)
+    }
+
+    func rawByte(at offset: Int) -> Int? {
+        guard let index = Self.offsets.firstIndex(of: offset) else { return nil }
+        return Int(bytes[index])
+    }
+
+    private func word(at offset: Int) -> Int? {
+        guard let lo = rawByte(at: offset), let hi = rawByte(at: offset + 1) else { return nil }
+        return lo | (hi << 8)
+    }
+
+    var packedRRRaw: Int? { word(at: 30) }
+    var cardiacStatusRaw: Int? { rawByte(at: 32) }
+    var alternateStepCounterRaw: Int? { word(at: 53) }
+    var stepOverrideRaw: Int? { rawByte(at: 56) }
+    // NOOP reports exactly 0x10 as software override; other codes remain unknown.
+    var stepOverrideCandidate: Bool? {
+        switch stepOverrideRaw {
+        case 0: return false
+        case 0x10: return true
+        default: return nil
+        }
+    }
+    var photodiodeMeanBRaw: Int? { rawByte(at: 98) }
+    var photodiodeMeanARaw: Int? { rawByte(at: 99) }
+}
+
 /// One second of v18 biometrics. Every field can be absent; an implausible
 /// value is dropped on its own rather than discarding the whole second.
 struct V18Sample: Equatable, Codable {
@@ -66,6 +118,12 @@ struct V18Sample: Equatable, Codable {
     let statusWord: Int?
     let statusWord1: Int?
     let statusWord2: Int?
+    let auxiliaryDiagnostics: V18AuxiliaryDiagnostics?
+
+    /// Signed diagnostic views exclude the firmware's unavailable sentinel.
+    /// Legacy raw values are retained; do not use this as a new score gate.
+    var availablePSNRB: Int? { psnrB.flatMap { $0 == -128 ? nil : $0 } }
+    var availablePSNRA: Int? { psnrA.flatMap { $0 == -128 ? nil : $0 } }
 
     init(
         header: BandRecordHeader,
@@ -96,7 +154,8 @@ struct V18Sample: Equatable, Codable {
         heartRateAlt: Int? = nil,
         statusWord: Int? = nil,
         statusWord1: Int? = nil,
-        statusWord2: Int? = nil
+        statusWord2: Int? = nil,
+        auxiliaryDiagnostics: V18AuxiliaryDiagnostics? = nil
     ) {
         self.header = header
         self.heartRate = heartRate
@@ -127,6 +186,7 @@ struct V18Sample: Equatable, Codable {
         self.statusWord = statusWord
         self.statusWord1 = statusWord1
         self.statusWord2 = statusWord2
+        self.auxiliaryDiagnostics = auxiliaryDiagnostics
     }
 
     init(from decoder: Decoder) throws {
@@ -160,6 +220,7 @@ struct V18Sample: Equatable, Codable {
         self.statusWord = try container.decodeIfPresent(Int.self, forKey: .statusWord)
         self.statusWord1 = try container.decodeIfPresent(Int.self, forKey: .statusWord1)
         self.statusWord2 = try container.decodeIfPresent(Int.self, forKey: .statusWord2)
+        self.auxiliaryDiagnostics = try container.decodeIfPresent(V18AuxiliaryDiagnostics.self, forKey: .auxiliaryDiagnostics)
     }
 
     var unix: Int { Int(header.unix) }
@@ -364,7 +425,8 @@ enum V18Decoder {
             heartRateAlt: inner.count > 29 ? Int(inner[29]) : nil,
             statusWord: u16(inner, 67),
             statusWord1: u16(inner, 69),
-            statusWord2: u16(inner, 71)
+            statusWord2: u16(inner, 71),
+            auxiliaryDiagnostics: V18AuxiliaryDiagnostics(inner: inner)
         )
     }
 

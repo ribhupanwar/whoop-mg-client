@@ -181,6 +181,51 @@ class V18Sample:
     status_word: int | None = None
     status_word_1: int | None = None
     status_word_2: int | None = None
+    # Exact layout, not an interpretation of unknown values. Mirrors Swift.
+    auxiliary_diagnostic_bytes: tuple[int, ...] | None = None
+
+    def auxiliary_byte(self, offset: int) -> int | None:
+        offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+        if self.auxiliary_diagnostic_bytes is None or offset not in offsets:
+            return None
+        return self.auxiliary_diagnostic_bytes[offsets.index(offset)]
+
+    def _auxiliary_word(self, offset: int) -> int | None:
+        lo, hi = self.auxiliary_byte(offset), self.auxiliary_byte(offset + 1)
+        return None if lo is None or hi is None else lo | (hi << 8)
+
+    @property
+    def packed_rr_raw(self) -> int | None:
+        return self._auxiliary_word(30)
+
+    @property
+    def cardiac_status_raw(self) -> int | None:
+        return self.auxiliary_byte(32)
+
+    @property
+    def alternate_step_counter_raw(self) -> int | None:
+        return self._auxiliary_word(53)
+
+    @property
+    def step_override_candidate(self) -> bool | None:
+        raw = self.auxiliary_byte(56)
+        return {0: False, 0x10: True}.get(raw)
+
+    @property
+    def photodiode_mean_b_raw(self) -> int | None:
+        return self.auxiliary_byte(98)
+
+    @property
+    def photodiode_mean_a_raw(self) -> int | None:
+        return self.auxiliary_byte(99)
+
+    @property
+    def available_psnr_b(self) -> int | None:
+        return None if self.psnr_b == -128 else self.psnr_b
+
+    @property
+    def available_psnr_a(self) -> int | None:
+        return None if self.psnr_a == -128 else self.psnr_a
 
     @property
     def unix(self) -> int:
@@ -369,6 +414,9 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         status_word=_u16(inner, 67),
         status_word_1=_u16(inner, 69),
         status_word_2=_u16(inner, 71),
+        auxiliary_diagnostic_bytes=tuple(inner[i] for i in
+            (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99))
+            if len(inner) == 112 else None,
     )
 
 

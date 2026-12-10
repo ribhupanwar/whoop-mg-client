@@ -18,6 +18,75 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         return bytes
     }
 
+    func testV18AuxiliaryFieldsRoundTripAndLegacyMissing() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[24] = 7; inner[26] = 22; inner[27] = 33
+        inner[30] = 0x34; inner[31] = 0x12; inner[32] = 0xC1
+        inner[49] = 12; inner[53] = 0xFE; inner[54] = 0x12; inner[56] = 0x10
+        inner[97] = 3; inner[98] = 77; inner[99] = 99
+        inner[100] = 0x80; inner[101] = 0xF6
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        let extra = try XCTUnwrap(sample.auxiliaryDiagnostics)
+        XCTAssertEqual(extra.rawByte(at: 24), 7)
+        XCTAssertEqual(extra.rawByte(at: 26), 22)
+        XCTAssertEqual(extra.rawByte(at: 27), 33)
+        XCTAssertEqual(extra.packedRRRaw, 0x1234)
+        XCTAssertEqual(extra.cardiacStatusRaw, 0xC1)
+        XCTAssertEqual(extra.alternateStepCounterRaw, 0x12FE)
+        XCTAssertEqual(extra.stepOverrideCandidate, true)
+        XCTAssertEqual(extra.rawByte(at: 97), 3)
+        XCTAssertEqual(extra.photodiodeMeanBRaw, 77)
+        XCTAssertEqual(extra.photodiodeMeanARaw, 99)
+        XCTAssertEqual(sample.stepCounter, 12)
+        XCTAssertEqual(sample.psnrB, -128)
+        XCTAssertNil(sample.availablePSNRB)
+        XCTAssertEqual(sample.availablePSNRA, -10)
+        let encoded = try JSONEncoder().encode(sample)
+        XCTAssertEqual(try JSONDecoder().decode(V18Sample.self, from: encoded), sample)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "auxiliaryDiagnostics")
+        let old = try JSONDecoder().decode(V18Sample.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.auxiliaryDiagnostics)
+        XCTAssertEqual(old.heartRate, sample.heartRate)
+        inner[56] = 0xFF
+        XCTAssertNil(V18Decoder.decode(inner)?.auxiliaryDiagnostics?.stepOverrideCandidate)
+        XCTAssertNil(V18Decoder.decode(Array(inner.prefix(109)))?.auxiliaryDiagnostics)
+    }
+
+    func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
+        var diag = RawPipelineDiagnostics()
+        var v18 = makeHistInner(version: 18, length: 112)
+        for i in 1...128 {
+            v18[32] = UInt8(i)
+            diag.recordParsedInner(characteristicUUID: "data", inner: v18, wroteJSONL: true)
+        }
+        let evidence = try XCTUnwrap(diag.byteEvidence)
+        let layout = try XCTUnwrap(evidence.layouts["data|47|18|112"])
+        XCTAssertEqual(layout.framesSeen, 128)
+        XCTAssertEqual(layout.framesSampled, 18)
+        XCTAssertEqual(layout.observations[32].distinctValues, 18)
+        XCTAssertEqual(layout.observations[32].minimum, 1)
+        XCTAssertEqual(layout.observations[32].maximum, 128)
+        var imu = makeHistInner(version: 21, length: 1232)
+        imu[0] = 0x2B
+        imu[628] = 231
+        diag.recordParsedInner(characteristicUUID: "data", inner: imu, wroteJSONL: false)
+        let motion = try XCTUnwrap(diag.byteEvidence?.layouts["data|43|21|1232"])
+        let index = try XCTUnwrap(motion.offsets.firstIndex(of: 628))
+        XCTAssertEqual(motion.observations[index].maximum, 231)
+        XCTAssertEqual(diag.jsonlSkippedFrames, 1)
+        for version in 30..<70 {
+            diag.recordParsedInner(characteristicUUID: "data",
+                inner: [0x2F, UInt8(version), 0, 0], wroteJSONL: false)
+        }
+        XCTAssertEqual(diag.byteEvidence?.layouts.count, RawByteEvidence.maxLayouts)
+        XCTAssertEqual(diag.byteEvidence?.additionalLayoutFrames, 26)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diag)), diag)
+    }
+
     func testVerifiedWhoop5RawIMUCommandSequenceAndOpcodes() {
         XCTAssertEqual(BandCommand.startRawData.rawValue, 0x51)
         XCTAssertEqual(BandCommand.stopRawData.rawValue, 0x52)

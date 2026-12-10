@@ -64,6 +64,38 @@ class TestHeader(unittest.TestCase):
         self.assertIsNone(parse_header(b"\x2f\x12"))
 
 
+class TestV18AuxiliaryDiagnostics(unittest.TestCase):
+    def test_raw_fields_and_sentinel_without_changing_metrics(self):
+        frame = bytearray(REAL_V18)
+        frame[24], frame[26], frame[27] = 7, 22, 33
+        frame[30:32] = b"\x34\x12"
+        frame[32] = 193
+        frame[53:55] = b"\xfe\x12"
+        frame[56] = 0x10
+        frame[97:102] = bytes((3, 77, 99, 128, 246))
+        old = decode_v18(REAL_V18)
+        value = decode_v18(bytes(frame))
+        self.assertEqual(value.auxiliary_byte(24), 7)
+        self.assertEqual(value.auxiliary_byte(26), 22)
+        self.assertEqual(value.auxiliary_byte(27), 33)
+        self.assertEqual(value.packed_rr_raw, 0x1234)
+        self.assertEqual(value.cardiac_status_raw, 193)
+        self.assertEqual(value.alternate_step_counter_raw, 0x12FE)
+        self.assertIs(value.step_override_candidate, True)
+        self.assertEqual(value.auxiliary_byte(97), 3)
+        self.assertEqual(value.photodiode_mean_b_raw, 77)
+        self.assertEqual(value.photodiode_mean_a_raw, 99)
+        self.assertEqual(value.psnr_b, -128)
+        self.assertIsNone(value.available_psnr_b)
+        self.assertEqual(value.available_psnr_a, -10)
+        self.assertEqual(value.heart_rate, old.heart_rate)
+        self.assertEqual(value.rr_intervals_ms, old.rr_intervals_ms)
+        self.assertEqual(value.step_motion_counter, old.step_motion_counter)
+        frame[56] = 255
+        self.assertIsNone(decode_v18(bytes(frame)).step_override_candidate)
+        self.assertIsNone(decode_v18(bytes(frame[:109])).auxiliary_diagnostic_bytes)
+
+
 class TestSpo2Candidate(unittest.TestCase):
     def test_in_band_values_are_candidates(self):
         for raw in (70, 95, 100):
