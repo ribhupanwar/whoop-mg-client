@@ -110,7 +110,7 @@ struct MetricDetailView: View {
             #endif
             return preview
         }
-        return store.applyingLatestNight(to: MetricTimeline.make(
+        return store.applyingLatestNight(to: MetricTimelineMemoizer.shared.timeline(
             days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
             caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours,
             imported: store.whoopImportedDays))
@@ -293,10 +293,10 @@ struct MetricDetailView: View {
             }
             .foregroundStyle(Color.appMuted)
             .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            .background(Color.appInsetPill, in: RoundedRectangle(cornerRadius: 8)).padding(.top, 10)
+            .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 6)).padding(.top, 10)
         }
         .overlay(alignment: .top) {
-            SleepMetricNotch().fill(Color.appCardTop).frame(width: 20, height: 10).offset(y: -10)
+            SleepMetricNotch().fill(Color(hex: 0x2B3236)).frame(width: 20, height: 10).offset(y: -10)
         }
     }
 
@@ -442,14 +442,14 @@ struct WeeklyMetricChart: View {
                             RoundedRectangle(cornerRadius: 5).fill(Color.appFG.opacity(0.08))
                                 .frame(width: slot * 0.62, height: height + 50).position(x: x, y: (height + 50) / 2)
                         }
-                        if let value = day.value(metric), value.isFinite {
+                        if let value = day.value(metric), value.isFinite, range.isFinite, range > 0, low.isFinite {
                             let ratio = min(1, max(0, (value - low) / range))
                             let barHeight = height * CGFloat(ratio.isFinite ? ratio : 0)
                             if !metric.isLine {
-                                if let zones = day.zones, zones.count >= zonePalette.count,
+                                if let zones = day.zones, zones.count >= zonePalette.count, zones.allSatisfy({ $0.isFinite }),
                                    metric == .zonesLow || metric == .zonesHigh {
                                     ForEach(zoneIndices, id: \.self) { zone in
-                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { $0 + max(0, zones[$1]) / 60 }
+                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { acc, idx in let v = zones[idx]; return acc + (v.isFinite ? max(0, v) : 0) / 60 }
                                         let partRatio = max(0, zones[zone] / 60 / range)
                                         let part = height * CGFloat(partRatio.isFinite ? partRatio : 0)
                                         Rectangle().fill(zonePalette[zone]).frame(width: min(15, slot * 0.38), height: part)
@@ -518,7 +518,7 @@ struct WeeklyMetricChart: View {
     }
 }
 
-struct SleepMetricNotch: Shape {
+private struct SleepMetricNotch: Shape {
     func path(in rect: CGRect) -> Path {
         Path { path in
             path.move(to: CGPoint(x: 0, y: rect.maxY))

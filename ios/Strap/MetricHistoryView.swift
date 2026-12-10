@@ -45,7 +45,7 @@ struct MetricHistoryView: View {
             return MetricPreviewTimeline.make(ending: ending, count: window,
                 referenceToday: StrapPreviewClock.now(isPreview: true))
         }
-        return store.applyingLatestNight(to: MetricTimeline.make(
+        return store.applyingLatestNight(to: MetricTimelineMemoizer.shared.timeline(
             days: store.band.days,
             live: store.liveActivities,
             manual: store.manualActivities,

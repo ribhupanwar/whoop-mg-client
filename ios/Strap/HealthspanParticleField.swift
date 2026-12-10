@@ -19,11 +19,10 @@ struct HealthspanOrbParticle: Equatable {
         return (0..<360).map { index in
             let angle = next() * 2 * .pi
             let depth = next()
-            let radialBias = pow(depth, 0.72)
-            return Self(angle: angle + 0.16 * sin(4 * angle), phase: next(),
-                        period: 7 + 13 * next(), drift: (next() - 0.5) * 0.44,
-                        startRadius: 0.40 + 0.42 * radialBias,
-                        size: (index.isMultiple(of: 14) ? 2.6 : 0.6) + depth * 1.25)
+            return Self(angle: angle + 0.21 * sin(3 * angle), phase: next(),
+                        period: 6 + 12 * next(), drift: (next() - 0.5) * 0.52,
+                        startRadius: 0.29 + 0.41 * depth,
+                        size: (index.isMultiple(of: 9) ? 3.2 : 0.65) + depth * 1.4)
         }
     }
 
@@ -31,11 +30,11 @@ struct HealthspanOrbParticle: Equatable {
         let lifetime = phase + elapsed / period
         let progress = lifetime - floor(lifetime)
         // Ease radial travel into a luminous outer shell instead of a hard rim.
-        let eased = 1 - pow(1 - progress, 1.8)
-        let radius = startRadius + (0.98 - startRadius) * eased
-        let fade = min(1, min(progress * 5, (1 - progress) * 4.5))
-        return (angle + drift * progress + 0.06 * sin(4 * progress + phase * 6),
-                radius, fade * (0.38 + radius * 0.62))
+        let eased = 1 - pow(1 - progress, 1.7)
+        let radius = startRadius + (0.985 - startRadius) * eased
+        let fade = min(1, min(progress * 6, (1 - progress) * 5))
+        return (angle + drift * progress + 0.08 * sin(4 * progress + phase * 6),
+                radius, fade * (0.43 + radius * 0.57))
     }
 }
 
@@ -45,7 +44,6 @@ struct HealthspanParticleField: View {
     @State private var visible = false
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var epoch = Date()
-    var accent: Color = Color(hex: 0x6ADCF0)
 
     static func animates(reduceMotion: Bool, active: Bool, visible: Bool, lowPower: Bool) -> Bool {
         !reduceMotion && active && visible && !lowPower
@@ -55,17 +53,16 @@ struct HealthspanParticleField: View {
     // Bounded radius and continuous time; never invent a pace-of-aging input.
     static func membrane(_ angle: Double, elapsed: Double) -> Double {
         let t = elapsed
-        return 1 + 0.028 * sin(5 * angle - t * 0.72)
-            + 0.020 * cos(7 * angle + t * 0.51)
-            + 0.014 * sin(3 * angle + t * 0.34)
-            + 0.009 * sin(9 * angle - t * 0.43)
-            + 0.006 * cos(11 * angle + t * 0.29)
+        return 1 + 0.065 * sin(3 * angle - t * 0.82)
+            + 0.038 * cos(5 * angle + t * 0.57)
+            + 0.022 * sin(2 * angle + t * 0.31)
+            + 0.012 * sin(8 * angle - t * 0.47)
     }
 
     var body: some View {
         GeometryReader { proxy in
             if Self.animates(reduceMotion: reduceMotion || StrapMotion.capturingFixture, active: scenePhase == .active,
-                             visible: visible, lowPower: lowPower), proxy.size.width >= 80 {
+                             visible: visible, lowPower: lowPower), proxy.size.width >= 150 {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
                     canvas(elapsed: max(0, timeline.date.timeIntervalSince(epoch)))
                 }
@@ -84,8 +81,8 @@ struct HealthspanParticleField: View {
         Canvas(opaque: false, rendersAsynchronously: true) { context, size in
             let diameter = min(size.width, size.height)
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let cyan = accent
-            let base = diameter * 0.448 * (1 + 0.009 * sin(elapsed * 0.68))
+            let cyan = Color(hex: 0x69DBF0)
+            let base = diameter * 0.438 * (1 + 0.012 * sin(elapsed * 0.72))
             func membrane(_ angle: Double) -> Double {
                 Self.membrane(angle, elapsed: elapsed)
             }
@@ -94,76 +91,54 @@ struct HealthspanParticleField: View {
             }
 
             var edge = Path()
-            let steps = 120
-            for index in 0..<steps {
-                let angle = Double(index) * 2 * .pi / Double(steps)
+            for index in 0..<96 {
+                let angle = Double(index) * 2 * .pi / 96
                 let position = point(angle: angle, radius: base * membrane(angle))
                 if index == 0 { edge.move(to: position) } else { edge.addLine(to: position) }
             }
             edge.closeSubpath()
-
+            // Diffuse halo outside the membrane; clip only the inner particles.
             let scale = diameter / 300
-            // Soft outer atmosphere outside the organic rim.
             context.drawLayer { halo in
-                halo.addFilter(.blur(radius: 10 * scale))
-                halo.stroke(edge, with: .color(cyan.opacity(0.26)), lineWidth: 7 * scale)
+                halo.addFilter(.blur(radius: 8 * scale))
+                halo.stroke(edge, with: .color(cyan.opacity(0.34)), lineWidth: 6 * scale)
             }
-            // Volumetric dark-to-teal-to-cyan shell.
             context.fill(edge, with: .radialGradient(
-                Gradient(stops: [.init(color: Color(hex: 0x03080B), location: 0.0),
-                                 .init(color: Color(hex: 0x051117), location: 0.42),
-                                 .init(color: Color(hex: 0x0D3D4E), location: 0.68),
-                                 .init(color: Color(hex: 0x22829A), location: 0.89),
-                                 .init(color: Color(hex: 0x45B9CE), location: 0.96),
-                                 .init(color: Color(hex: 0x1B6C82), location: 1.0)]),
-                center: center, startRadius: 0, endRadius: base * 1.04))
-
+                Gradient(stops: [.init(color: Color(hex: 0x071014), location: 0.0),
+                                 .init(color: Color(hex: 0x061A21), location: 0.49),
+                                 .init(color: Color(hex: 0x124A5C), location: 0.78),
+                                 .init(color: Color(hex: 0x258CA1), location: 0.94),
+                                 .init(color: Color(hex: 0x135164), location: 1)]),
+                center: center, startRadius: 0, endRadius: base))
             var clipped = context
             clipped.clip(to: edge)
-
-            // Slow drifting volumetric caustics inside the translucent shell.
-            clipped.drawLayer { caustics in
-                caustics.addFilter(.blur(radius: max(4, 22 * scale)))
-                for lobe in 0..<4 {
-                    let a = Double(lobe) * (.pi / 2) + elapsed * (lobe.isMultiple(of: 2) ? 0.14 : -0.11)
-                    let lobeCenter = point(angle: a, radius: base * 0.78)
-                    let r = base * (0.34 + 0.06 * sin(elapsed * 0.5 + Double(lobe)))
-                    let rect = CGRect(x: lobeCenter.x - r, y: lobeCenter.y - r, width: r * 2, height: r * 2)
-                    caustics.fill(Path(ellipseIn: rect), with: .color(cyan.opacity(0.16)))
-                }
-            }
-
             var dust = Array(repeating: Path(), count: 5)
-            var softOrbs = Path()
+            var glows = Path()
             for particle in HealthspanOrbParticle.field {
                 let state = particle.position(at: elapsed)
                 let location = point(angle: state.angle, radius: base * membrane(state.angle) * state.radius)
                 let dot = particle.size * scale
-                // Suppress particles directly behind the central metric numeral.
-                let centerMask = min(1.0, max(0.0, (state.radius - 0.36) / 0.24))
-                let shell = (0.35 + 0.65 * state.radius * state.radius) * centerMask
+                let shell = 0.45 + 0.55 * state.radius * state.radius
                 let level = min(4, Int(state.opacity * shell * 6))
                 guard level > 0 else { continue }
                 dust[level].addEllipse(in: CGRect(x: location.x - dot / 2, y: location.y - dot / 2,
                                                   width: dot, height: dot))
-                if particle.size > 2.2 && level >= 2 {
-                    let glow = dot * 2.1
-                    softOrbs.addEllipse(in: CGRect(x: location.x - glow / 2, y: location.y - glow / 2,
-                                                   width: glow, height: glow))
+                if particle.size > 2.9 && level >= 2 {
+                    let glow = dot * 2.4
+                    glows.addEllipse(in: CGRect(x: location.x - glow / 2, y: location.y - glow / 2,
+                                                width: glow, height: glow))
                 }
             }
             clipped.drawLayer { glow in
-                glow.addFilter(.blur(radius: max(0.6, 1.8 * scale)))
-                glow.fill(softOrbs, with: .color(cyan.opacity(0.50)))
+                glow.addFilter(.blur(radius: max(0.5, 2 * scale)))
+                glow.fill(glows, with: .color(cyan.opacity(0.72)))
             }
             for level in 1..<dust.count {
-                clipped.fill(dust[level], with: .color(Color.white.opacity(Double(level) * 0.12).opacity(0.9)))
-                clipped.fill(dust[level], with: .color(cyan.opacity(Double(level) * 0.20)))
+                clipped.fill(dust[level], with: .color(cyan.opacity(Double(level) * 0.24)))
             }
-            // Refined ice-cyan rim highlight without harsh bloom.
             context.stroke(edge, with: .linearGradient(
-                Gradient(colors: [Color(hex: 0x9CEEFE).opacity(0.75), Color(hex: 0x4581BB).opacity(0.18), cyan.opacity(0.65)]),
-                startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height)), lineWidth: max(0.6, 1.0 * scale))
+                Gradient(colors: [cyan.opacity(0.65), Color(hex: 0x4581BB).opacity(0.12), cyan.opacity(0.55)]),
+                startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height)), lineWidth: max(0.5, 0.8 * scale))
         }
     }
 }

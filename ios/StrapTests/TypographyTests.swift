@@ -8,9 +8,7 @@ final class TypographyTests: XCTestCase {
         XCTAssertEqual(StrapTypography.bodyCandidates(.regular), ["ProximaNova-Regular"])
         XCTAssertEqual(StrapTypography.bodyCandidates(.semibold), ["ProximaNova-Semibold", "ProximaNova-Bold"])
         XCTAssertEqual(StrapTypography.metricCandidates(.light), ["DINPro-Light", "DINPro-Regular"])
-        XCTAssertEqual(StrapTypography.metricCandidates(.medium), ["DINPro-Medium", "DINPro-Regular"])
-        XCTAssertEqual(StrapTypography.metricCandidates(.bold), ["DINPro-Bold", "DINPro-Medium"])
-        XCTAssertTrue(PrivateTypography.supportedNames.contains("DINPro-Medium"))
+        XCTAssertEqual(StrapTypography.metricCandidates(.bold), ["DINPro-Bold"])
         XCTAssertEqual(PrivateTypography.firstAvailable(StrapTypography.bodyCandidates(.semibold),
             available: ["ProximaNova-Bold"]), "ProximaNova-Bold")
         XCTAssertNil(PrivateTypography.firstAvailable(StrapTypography.metricCandidates(.bold),
@@ -27,21 +25,13 @@ final class TypographyTests: XCTestCase {
         XCTAssertFalse(PrivateTypography.resolvesInCoreTextAndUIKit("STRAP-UnavailableTestFace"))
     }
 
-    func testPrivateBundleResolvesLicensedFacesOrDistributableBundleOmitsThem() {
-        if Bundle.main.object(forInfoDictionaryKey: "StrapPrivateTypographyEnabled") as? Bool == true {
-            XCTAssertNotNil(PrivateTypography.bundledDirectory)
-            let required = PrivateTypography.supportedNames.subtracting(["DINPro-Medium"])
-            XCTAssertTrue(required.isSubset(of: PrivateTypography.activeNames))
-            XCTAssertTrue(PrivateTypography.activeNames.isSubset(of: PrivateTypography.supportedNames))
-            for name in PrivateTypography.activeNames {
-                XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
-            }
-            return
+    func testAppBundleRegistersEveryLicensedFaceInCoreTextAndUIKit() {
+        XCTAssertNotNil(PrivateTypography.bundledDirectory)
+        XCTAssertEqual(PrivateTypography.activeNames, PrivateTypography.supportedNames)
+        for name in PrivateTypography.supportedNames {
+            XCTAssertEqual(PrivateTypography.activeSources[name], .bundled, name)
+            XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
         }
-        XCTAssertNil(PrivateTypography.bundledDirectory)
-        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "UIAppFonts"))
-        XCTAssertNil(Bundle.main.url(forResource: "ProximaNova-Regular", withExtension: "ttf"))
-        XCTAssertNil(Bundle.main.url(forResource: "DINPro-Bold", withExtension: "ttf"))
     }
 }
 

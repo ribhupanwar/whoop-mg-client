@@ -21,11 +21,13 @@
       ]
     },
     "home-collapsed": {},
+    "home-dashboard": {},
     "home-empty": {},
     "home-history": {},
     "home-refresh": {},
     "home-refresh-collapsed": {},
     "home-scores": {},
+    "home-tonight-sleep": {},
     "humans": {
       "dynamic_anchors": [
         "app-open-streak"
@@ -61,7 +63,14 @@
     "sleep-timeline": {},
     "strain": {},
     "stress-monitor": {},
-    "training-plan": {}
+    "training-plan": {},
+    "workout-countdown": {},
+    "workout-discard-confirmation": {},
+    "workout-live-heart-rate": {},
+    "workout-live-map": {},
+    "workout-live-strain": {},
+    "workout-paused": {},
+    "workout-strain-target": {}
   },
   "thresholds": {
     "minimum_ssim": 0.98,

@@ -3,14 +3,14 @@ import CoreText
 import Foundation
 import UIKit
 
-/// Owner-supplied licensed faces from local imports or an opt-in private build.
+/// Owner-supplied licensed faces from the app bundle or local imports.
 /// Changes apply at launch, outside live tracking.
 enum PrivateTypography {
     static let supportedNames: Set<String> = [
         "ProximaNova-Regular", "ProximaNova-Light", "ProximaNova-Medium",
         "ProximaNova-Semibold", "ProximaNova-Bold",
         "ProximaNova-LightIt", "ProximaNova-RegularIt", "ProximaNova-BoldIt",
-        "DINPro-Regular", "DINPro-Light", "DINPro-Bold", "DINPro-Medium"
+        "DINPro-Regular", "DINPro-Light", "DINPro-Bold"
     ]
     private static let extensions = ["ttf", "otf"]
     private static let maximumBytes = 4 * 1024 * 1024
@@ -65,7 +65,7 @@ enum PrivateTypography {
 
     enum Source: String {
         case imported = "Imported"
-        case privateBuild = "Private build"
+        case bundled = "App bundle"
     }
 
     static let bundledDirectory = Bundle.main.url(forResource: "PrivateFontResources", withExtension: nil)
@@ -74,15 +74,18 @@ enum PrivateTypography {
     static let activeSources: [String: Source] = {
         var active: [String: Source] = [:]
         for name in supportedNames.sorted() {
+            if let folder = bundledDirectory {
+                let url = folder.appendingPathComponent(name).appendingPathExtension("ttf")
+                if register(name, at: url) {
+                    active[name] = .bundled
+                    continue
+                }
+            }
             for ext in extensions {
                 if register(name, at: fileURL(name: name, ext: ext)) {
                     active[name] = .imported
                     break
                 }
-            }
-            if active[name] == nil, let folder = bundledDirectory {
-                let url = folder.appendingPathComponent(name).appendingPathExtension("ttf")
-                if register(name, at: url) { active[name] = .privateBuild }
             }
         }
         return active

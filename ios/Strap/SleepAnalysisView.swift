@@ -305,19 +305,6 @@ struct SleepAnalysisView: View {
                     .font(StrapTypography.body(10, weight: .bold))
                     .tracking(0.8)
                     .multilineTextAlignment(.center)
-                if let performancePct, performancePct.isFinite {
-                    let level = performancePct >= 80 ? 2 : (performancePct >= 70 ? 1 : 0)
-                    HStack(spacing: 4) {
-                        ForEach(0..<3, id: \.self) { index in
-                            Capsule()
-                                .fill(level == index
-                                      ? (index == 0 ? Color.appStressHigh : index == 1 ? Color.appMuted : Color.appStressMedium)
-                                      : Color.white.opacity(0.14))
-                                .frame(width: 20, height: 3.5)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
             }
             .padding(18)
         }
@@ -388,7 +375,7 @@ struct SleepAnalysisView: View {
 
     private var componentsPanel: some View {
         Panel {
-            componentRow(title: "Hours vs. needed", symbol: "moon.zzz", percent: demo ? Double(SampleData.hoursVsNeeded) : reconciledHoursVsNeededPct)
+            componentRow(title: "Hours vs. needed", symbol: "moon.zzz", asset: .alarmSleepGoal, percent: demo ? Double(SampleData.hoursVsNeeded) : reconciledHoursVsNeededPct)
             Divider().overlay(Color.appLine)
             componentRow(title: "Sleep consistency", symbol: "moon", percent: demo ? Double(SampleData.sleepConsistency) : analysis?.consistencyPct)
             Divider().overlay(Color.appLine)
@@ -396,25 +383,18 @@ struct SleepAnalysisView: View {
             Divider().overlay(Color.appLine)
             componentRow(title: "High sleep stress", symbol: "gauge.with.needle", percent: demo ? Double(SampleData.highSleepStress) : analysis?.stress.highPct, lowerIsBetter: true)
             HStack(spacing: 12) {
-                legendKey("Poor", .appStressHigh)
+                legendKey("Poor", .appWarn)
                 legendKey("Sufficient", .appMuted)
-                legendKey("Optimal", .appStressMedium)
+                legendKey("Optimal", .appGood)
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            .background(Color.appInsetPill, in: RoundedRectangle(cornerRadius: 8))
-        }
-        .overlay(alignment: .top) {
-            SleepMetricNotch()
-                .fill(Color.appCardTop)
-                .frame(width: 20, height: 10)
-                .offset(y: -10)
-                .allowsHitTesting(false)
+            .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
         }
     }
 
     private func legendKey(_ title: String, _ color: Color) -> some View {
         HStack(spacing: 7) {
-            Capsule().fill(color).frame(width: 12, height: 3.5)
+            RoundedRectangle(cornerRadius: 1).fill(color).frame(width: 11, height: 3)
             Text(title).font(StrapTypography.body(10)).foregroundStyle(Color.appMuted)
         }
     }
@@ -425,10 +405,10 @@ struct SleepAnalysisView: View {
             StrapIconView(symbol, asset: asset, size: 16, weight: .light, frameWidth: 21, color: .appMuted)
             Text(title.uppercased()).font(StrapTypography.body(10, weight: .bold)).tracking(0.7)
             Spacer(minLength: 4)
-            HStack(spacing: 3) {
+            HStack(spacing: 2) {
                 ForEach(0..<3, id: \.self) { index in
-                    Capsule().fill(level == index ? (index == 0 ? Color.appStressHigh : index == 1 ? Color.appMuted : Color.appStressMedium) : Color.white.opacity(0.10))
-                        .frame(width: 22, height: 4.5)
+                    Rectangle().fill(level == index ? (index == 0 ? Color.appWarn : index == 1 ? Color.appMuted : Color.appGood) : Color.appRaised)
+                        .frame(width: 18, height: 4)
                 }
             }
             Text(percentText(percent)).font(StrapTypography.metric(20))
@@ -888,10 +868,11 @@ struct SleepAnalysisView: View {
             HStack(alignment: .center, spacing: 8) {
                 if let icon {
                     Image(systemName: icon)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.appFG.opacity(0.9))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(color)
                         .frame(width: AppLayout.sleepStageBadgeDiameter, height: AppLayout.sleepStageBadgeDiameter)
-                        .overlay(Circle().strokeBorder(Color.appFG.opacity(0.85), lineWidth: 1.5))
+                        .background(color.opacity(0.10), in: Circle())
+                        .overlay(Circle().strokeBorder(color, lineWidth: 1.5))
                         .accessibilityHidden(true)
                 }
                 Text(title.uppercased())
@@ -964,7 +945,7 @@ struct SleepAnalysisView: View {
                     Text("HOURS OF SLEEP")
                         .font(StrapTypography.body(10, weight: .bold))
                         .tracking(0.7)
-                        .foregroundStyle(Color.appMuted)
+                        .foregroundStyle(Color.appFG)
                     Spacer()
                     Text(demo ? SampleData.sleepHours : asleepHours.map(CoachFormat.duration) ?? "—")
                         .font(StrapTypography.metric(15, weight: .bold))
@@ -972,42 +953,43 @@ struct SleepAnalysisView: View {
                 }
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.28))
-                        RoundedRectangle(cornerRadius: 4)
+                        Capsule().fill(Color(hex: 0x22262E))
+                        Capsule()
                             .fill(LinearGradient(
-                                colors: [Color(hex: 0x3D5970), Color(hex: 0x8EBEE0)],
+                                colors: [Color(hex: 0x4B7395), Color(hex: 0x8EBEE0)],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             ))
                             .frame(width: geo.size.width * CGFloat(hoursVsNeededFraction))
                     }
                 }
-                .frame(height: 15)
+                .frame(height: 14)
+            }
 
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.08))
-                        let targetFraction = CGFloat(hoursVsNeededFraction)
-                        let markerWidth: CGFloat = 8
-                        let markerX = max(0, min(geo.size.width - markerWidth, geo.size.width * targetFraction - markerWidth / 2))
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(Color(hex: 0x369BF6))
-                            .frame(width: markerWidth, height: 15)
-                            .offset(x: markerX)
-                    }
-                }
-                .frame(height: 15)
-
+            VStack(spacing: 6) {
                 HStack {
                     Text("SLEEP NEEDED")
                         .font(StrapTypography.body(10, weight: .bold))
                         .tracking(0.7)
-                        .foregroundStyle(Color.appMuted)
+                        .foregroundStyle(Color.appFG)
                     Spacer()
                     Text(demo ? SampleData.needTotal : analysis.map { CoachFormat.duration($0.needHours) } ?? "—")
                         .font(StrapTypography.metric(15, weight: .bold))
                         .foregroundStyle(Color.appFG)
                 }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color(hex: 0x2A2E35))
+                        let targetFraction = CGFloat(hoursVsNeededFraction)
+                        let markerWidth: CGFloat = 8
+                        let markerX = max(0, min(geo.size.width - markerWidth, geo.size.width * targetFraction - markerWidth / 2))
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(Color(hex: 0x369BF6))
+                            .frame(width: markerWidth, height: 14)
+                            .offset(x: markerX)
+                    }
+                }
+                .frame(height: 14)
             }
 
             DisclosureGroup("Sleep need breakdown") {

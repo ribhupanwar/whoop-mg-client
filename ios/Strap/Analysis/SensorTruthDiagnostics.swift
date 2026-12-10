@@ -260,7 +260,7 @@ enum SensorTruthDiagnostics {
         if let previousRecordIndex,
            let firstRecordIndex = sortedSamples.first?.header.recordIndex,
            previousRecordIndex >= firstRecordIndex {
-            expectedRecords = max(1, Int(previousRecordIndex - firstRecordIndex + 1))
+            expectedRecords = max(1, Int(UInt64(previousRecordIndex) - UInt64(firstRecordIndex) + 1))
         } else {
             expectedRecords = max(1, sortedSamples.count)
         }

@@ -588,7 +588,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         guard !samples.isEmpty else { return nil }
         // Remove outliers (top/bottom 20%)
         let sorted = samples.sorted()
-        let trimCount = max(1, Int(Double(sorted.count) * 0.2))
+        let trimCount = min(max(1, Int(Double(sorted.count) * 0.2)), (sorted.count - 1) / 2)
         let trimmed = Array(sorted[trimCount..<sorted.count-trimCount])
         return trimmed.reduce(0, +) / Double(trimmed.count)
     }
@@ -644,7 +644,7 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         if isOffRoute != wasOffRoute {
             if isOffRoute {
                 playHaptic(.failure)
-                status = "OFF ROUTE · \(Int(minDistance))m"
+                status = minDistance.isFinite && minDistance < 1_000_000 ? "OFF ROUTE � \(Int(minDistance))m" : "OFF ROUTE"
             } else {
                 playHaptic(.success)
                 status = gpsEnabled ? "Recording · GPS" : "Recording · No GPS"
@@ -799,9 +799,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
             let projectedRemainingTime = remainingDistance / 1000 * avgPace
             let projectedFinishTime = Date().addingTimeInterval(projectedRemainingTime)
             ghost.projectedFinishTime = projectedFinishTime
-            
+
             let targetFinishTime = currentSession?.startedAt.addingTimeInterval(TimeInterval(ghost.targetDurationSeconds)) ?? Date()
-            ghost.timeDeltaSeconds = Int(projectedFinishTime.timeIntervalSince(targetFinishTime))
+            let delta = projectedFinishTime.timeIntervalSince(targetFinishTime); ghost.timeDeltaSeconds = delta.isFinite ? Int(min(Double(Int.max), max(Double(Int.min), delta))) : 0
             ghost.isAhead = ghost.timeDeltaSeconds < 0
         }
         
@@ -902,7 +902,9 @@ final class WatchWorkoutManager: NSObject, ObservableObject, CLLocationManagerDe
         cadenceSamples = crashState.cadenceSamples
         
         // Recalculate live metrics
-        liveCalories = Int(energyTotal.rounded())
+        if energyTotal.isFinite, abs(energyTotal) < Double(Int32.max) {
+            liveCalories = Int(energyTotal.rounded())
+        }
         liveActivityStrain = min(21, activityTRIMP / 10)
         
         if let avgHR = averageHeartRate() { /* already calculated */ }

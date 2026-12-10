@@ -8,6 +8,7 @@ options:
     iOS: "18.0"
     watchOS: "11.0"
   createIntermediateGroups: true
+  preGenCommand: python3 ../scripts/prepare_private_typography.py --from-repository
 
 settings:
   base:
@@ -41,6 +42,10 @@ targets:
       - path: Strap
         excludes:
           - "Info.plist"
+          - "Fonts"
+      - path: PrivateFontResources
+        type: folder
+        buildPhase: resources
     info:
       # XcodeGen writes this plist at generation time. The BLE usage string
       # and background-central mode are what BandLink needs to keep reading.
@@ -161,6 +166,8 @@ targets:
     platform: iOS
     sources:
       - StrapUITests
+      - path: PrivateFontResources/ProximaNova-Bold.ttf
+        buildPhase: resources
     dependencies:
       - target: Strap
     settings:

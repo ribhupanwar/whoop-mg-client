@@ -81,6 +81,11 @@ enum BandHardwareEvent: UInt8 {
     case bleBonded = 0x1F                  // 31: BLE pairing/bonding completed (Gen5; not 23)
     case bleRealtimeHROn = 0x21            // 33: Realtime HR stream enabled
     case bleRealtimeHROff = 0x22           // 34: Realtime HR stream disabled
+    // WHOOP 5.83.0 binary-reported event IDs; passive framed diagnostics only.
+    case afeReset = 0x24
+    case ch1SaturationDetected = 0x28
+    case ch2SaturationDetected = 0x29
+    case accelerometerSaturationDetected = 0x2A
     case bleHRProfileEnable = 0x18         // 24: Standard 0x180D HR broadcast active
     case hapticsFired = 0x3C               // 60: Haptics pattern fired
     case extendedBatteryInformation = 0x3F // 63: Extended battery telemetry
@@ -89,6 +94,16 @@ enum BandHardwareEvent: UInt8 {
     case temperatureLevel = 0x6F           // 111: Skin temperature level update (Gen5; not 17)
     case genericFirmwareEvent = 0x7B       // 123: Generic firmware event (u16 sub-id at body[1])
     case genericFirmwareEvent0x7C = 0x7C // 124: Generic firmware event 0x7C (opaque; do not assign semantic meaning)
+
+    var sensorIntegrityDiagnostic: String? {
+        switch self {
+        case .afeReset: return "afe_reset"
+        case .ch1SaturationDetected: return "ch1_saturation"
+        case .ch2SaturationDetected: return "ch2_saturation"
+        case .accelerometerSaturationDetected: return "accelerometer_saturation"
+        default: return nil
+        }
+    }
 }
 
 enum BandPacket {
@@ -98,9 +113,12 @@ enum BandPacket {
     static let realtimeData: UInt8 = 0x28
     static let realtimeRawData: UInt8 = 0x2B
     static let historicalData: UInt8 = 0x2F
+    static let hardwareEvent: UInt8 = 0x30
     static let metadata: UInt8 = 0x31
+    static let consoleLog: UInt8 = 0x32
     static let realtimeImuStream: UInt8 = 0x33
     static let historicalImuStream: UInt8 = 0x34
     static let puffinEventsFromStrap: UInt8 = 0x36
+    static let historyStart: UInt8 = 0x01
     static let historyEnd: UInt8 = 0x02
 }

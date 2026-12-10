@@ -13,6 +13,7 @@ import UIKit
 /// what this stack shows.
 struct DashboardRows: View {
     @EnvironmentObject private var store: AppStore
+    var layoutScale: CGFloat = 1
 
     private var demo: Bool { store.isPreview }
 
@@ -22,7 +23,7 @@ struct DashboardRows: View {
                 block(for: row)
             }
             if store.visibleDashboardRows.isEmpty {
-                Panel {
+                Panel(fill: .appCanvasCard) {
                     SectionTitle("No rows shown")
                     Hint("Every dashboard row is hidden. Open Customize to bring rows back.")
                 }
@@ -52,7 +53,8 @@ struct DashboardRows: View {
                           detail: demo ? "\(SampleData.hrvCompare)" : compactComparison(hrvDetail),
                           detailColor: .appMuted,
                           trendUp: demo ? true : hrvTrendUp,
-                          trendFavourable: demo ? true : hrvTrendUp)
+                          trendFavourable: demo ? true : hrvTrendUp,
+                          layoutScale: layoutScale)
             }
         case .restingHR:
             historyRow(.rhr) {
@@ -61,33 +63,35 @@ struct DashboardRows: View {
                           detail: demo ? "\(SampleData.rhrCompare)" : compactComparison(rhrDetail),
                           detailColor: .appMuted,
                           trendUp: demo ? true : rhrTrendUp,
-                          trendFavourable: demo ? false : rhrTrendUp.map { !$0 })
+                          trendFavourable: demo ? false : rhrTrendUp.map { !$0 },
+                          layoutScale: layoutScale)
             }
         case .steps:
             historyRow(.steps) {
                 MetricRow(icon: "figure.walk", title: "Steps",
                           value: demo ? SampleData.steps.formatted() : stepsText,
                           detail: demo ? SampleData.stepsCompare.formatted() : stepsDetail,
-                          detailColor: demo ? .appWarn : .appMuted)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .zonesLow:
             historyRow(.zonesLow) {
                 MetricRow(icon: "zones.low", title: "HR zones 1–3 (weekly)",
                           value: demo ? SampleData.zones13 : zoneText(high: false),
                           detail: demo ? SampleData.zones13Compare : nil,
-                          detailColor: demo ? .appGood : .appMuted)
+                          detailColor: demo ? .appGood : .appMuted, layoutScale: layoutScale)
             }
         case .zonesHigh:
             historyRow(.zonesHigh) {
                 MetricRow(icon: "zones.high", title: "HR zones 4–5 (weekly)",
                           value: demo ? SampleData.zones45 : zoneText(high: true),
                           detail: demo ? SampleData.zones45Compare : nil,
-                          detailColor: demo ? .appWarn : .appMuted)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .strength:
             historyRow(.strength) {
                 MetricRow(icon: "dumbbell", title: "Strength activity time",
-                          value: strengthText, detail: nil, detailColor: .appMuted)
+                          value: strengthText, detail: nil, detailColor: .appMuted,
+                          layoutScale: layoutScale)
             }
         case .vo2Max:
             vo2Block
@@ -97,7 +101,7 @@ struct DashboardRows: View {
                           value: demo ? SampleData.calories.formatted() : caloriesValue,
                           unit: nil,
                           detail: demo ? SampleData.caloriesCompare.formatted() : nil,
-                          detailColor: demo ? .appWarn : .appMuted)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .stress:
             stressRow
@@ -108,6 +112,7 @@ struct DashboardRows: View {
                                            @ViewBuilder content: () -> Content) -> some View {
         NavigationLink(value: Route.metricHistory(metric), label: content)
             .buttonStyle(.plain)
+            .accessibilityIdentifier("dashboard.metric." + metric.rawValue)
     }
 
     // MARK: Live values
@@ -178,14 +183,14 @@ struct DashboardRows: View {
     }
 
     private var stepsDetail: String {
-        guard todayRecordedSteps != nil else { return "needs band history sync" }
-        if !store.band.isConnected { return "recorded minimum · disconnected" }
+        guard todayRecordedSteps != nil else { return "Needs history sync" }
+        if !store.band.isConnected { return "Recorded minimum" }
         guard let observed = store.band.capturedTodayStepAt else {
-            return "recorded minimum · last historical sync"
+            return "Last synced steps"
         }
         return Date().timeIntervalSince(observed) > 10 * 60
-            ? "recorded minimum · stale history"
-            : "today · recorded minimum"
+            ? "Last synced steps"
+            : "Recorded minimum"
     }
 
     private func zoneText(high: Bool) -> String {
@@ -228,38 +233,19 @@ struct DashboardRows: View {
     }
 
     private var stressCaption: String {
-        store.band.stress.reason ?? "Awake-quiet baseline"
+        guard let stamp = store.band.stress.diagnostics?.lastUpdateUnix else { return "No recent reading" }
+        let date = Date(timeIntervalSince1970: Double(stamp))
+        return "Last updated " + date.formatted(date: .omitted, time: .shortened)
     }
 
     // MARK: VO₂ max — published estimate, never a strap reading
 
     private var vo2Block: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            NavigationLink(value: Route.metricHistory(.vo2)) {
-                HStack(spacing: 11) {
-                    DashboardMetricIcon(symbol: "lungs")
-                    Text("VO₂ MAX")
-                        .font(StrapTypography.body(12.5, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Color.appFG)
-                    Spacer()
-                    Text(demo ? String(format: "%.1f", SampleData.vo2) : vo2Text)
-                        .font(StrapTypography.metric(21, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.appFG)
-                    Text("›")
-                        .font(StrapTypography.body(15))
-                        .foregroundStyle(Color.appMuted)
-                }
-                .padding(.horizontal, AppLayout.cardInset)
-                .frame(minHeight: AppLayout.dashboardRowHeight)
-                .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
-                .overlay(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).strokeBorder(Color.appLine.opacity(0.25), lineWidth: 0.5))
-            }
-            .buttonStyle(.plain)
-
+        historyRow(.vo2) {
+            MetricRow(icon: "lungs", title: "VO₂ max",
+                      value: demo ? String(format: "%.1f", SampleData.vo2) : vo2Text,
+                      showsDisclosure: true, layoutScale: layoutScale)
         }
-        .padding(.bottom, AppLayout.dashboardRowSpacing)
     }
 
     // MARK: Stress monitor row
@@ -281,8 +267,7 @@ struct DashboardRows: View {
                         .foregroundStyle(Color.appMuted)
                     Spacer()
                     Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue)
-                        .font(StrapTypography.body(11, weight: .medium))
-                        .tracking(0.5)
+                        .font(StrapTypography.metric(13, compactFallback: true))
                         .foregroundStyle(demo ? Color.appAccent : Color.appFG)
                 }
                 if demo {
@@ -293,7 +278,7 @@ struct DashboardRows: View {
                 }
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 13).fill(LinearGradient.dashboardCard))
+            .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
         }
         .buttonStyle(.plain)

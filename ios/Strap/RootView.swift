@@ -90,6 +90,11 @@ struct RootView: View {
     @StateObject private var owner = AppStoreOwner()
     private var store: AppStore { owner.store }
     @State private var tab: AppTab = .home
+    @State private var navigationViewportWidth = StrapDesign.Navigation.referenceViewportWidth
+
+    private var navigationHeight: CGFloat {
+        StrapDesign.Navigation.referenceBarHeight(viewportWidth: navigationViewportWidth)
+    }
     @State private var showInsights = false
     @State private var showPlan = false
     @State private var showCoach = false
@@ -164,6 +169,13 @@ struct RootView: View {
         .preferredColorScheme(preferredAppearance)
         .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom, spacing: 0) { navigationBar }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width.isFinite && width > 0 && abs(width - navigationViewportWidth) >= 0.5 {
+                navigationViewportWidth = width
+            }
+        }
         .sheet(isPresented: $showInsights) { DailyInsightsView().environmentObject(store) }
         .sheet(isPresented: $showPlan) { NavigationStack { PlanView().strapDestinations() }.environmentObject(store) }
         .sheet(isPresented: $showCoach) {
@@ -198,9 +210,8 @@ struct RootView: View {
                 // Count app launches even when returning to Health, Train, Plan or More.
                 AppOpenDayTracker.recordOpen()
                 if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
-                    let preferences = UserDefaults.standard.dictionaryRepresentation()
                     Task.detached(priority: .utility) {
-                        await DailyLocalBackup.shared.runIfDue(preferences: preferences)
+                        await DailyLocalBackup.shared.runIfDueDeferred()
                     }
                 }
                 store.band.historyForegroundDidBecomeActive()
@@ -216,9 +227,8 @@ struct RootView: View {
             store.refreshHealthWidget()
             AppOpenDayTracker.recordOpen()
             if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
-                let preferences = UserDefaults.standard.dictionaryRepresentation()
                 Task.detached(priority: .utility) {
-                    await DailyLocalBackup.shared.runIfDue(preferences: preferences)
+                    await DailyLocalBackup.shared.runIfDueDeferred()
                 }
             }
             store.band.autoConnectIfNeeded()
@@ -274,6 +284,22 @@ struct RootView: View {
         .padding(.horizontal, StrapDesign.Navigation.inset)
         .padding(.top, 3)
         .padding(.bottom, 2)
+        .background(alignment: .bottom) {
+            if tab == .home && showsTabCapsule && !reduceTransparency {
+                // A passive fade behind the floating controls, never over their
+                // hit areas. The content's safe-area reservation is unchanged.
+                LinearGradient(stops: [
+                    .init(color: .appHomeBottomFade.opacity(0), location: 0),
+                    .init(color: .appHomeBottomFade.opacity(0.45), location: 0.42),
+                    .init(color: .appHomeBottomFade, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 110)
+                    .frame(maxWidth: .infinity)
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .animation(reduceMotion || StrapMotion.capturingFixture ? nil : StrapMotion.selection, value: tab)
     }
 
@@ -283,7 +309,8 @@ struct RootView: View {
             ForEach(AppTab.allCases, id: \.self) { item in
                 let selected = tab == item
                 Button {
-                    guard !selected else { return }
+                    // Read the current binding, not the selection captured by an earlier render.
+                    guard tab != item else { return }
                     StrapFeedback.selection()
                     tab = item
                 } label: {
@@ -294,26 +321,32 @@ struct RootView: View {
                 .accessibilityHint("Switch to \(item.label) tab")
                 .accessibilityIdentifier("tab.\(item.rawValue)")
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityRemoveTraits(selected ? [] : .isSelected)
             }
         }
         .padding(.horizontal, 3)
         .background {
-            if reduceTransparency {
-                shape.fill(Color.appNavBarBG)
-            } else {
-                let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
-                shape.fill(material)
-                    .overlay {
-                        shape.fill(.linearGradient(
-                            colors: [Color.appRaised.opacity(0.70), Color.appBG.opacity(0.66)],
-                            startPoint: .top, endPoint: .bottom
-                        ))
-                    }
+            Group {
+                if reduceTransparency {
+                    shape.fill(Color.appNavBarBG)
+                } else {
+                    let material: Material = navigationGlass ? .regularMaterial : .ultraThinMaterial
+                    shape.fill(material)
+                        .overlay {
+                            shape.fill(.linearGradient(
+                                colors: [Color.appNavGlassTop.opacity(0.76), Color.appNavGlassBottom.opacity(0.78)],
+                                startPoint: .top, endPoint: .bottom
+                            ))
+                        }
+                }
             }
+            // The material and gradient are decoration, never a tap target.
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .overlay {
             shape.strokeBorder(
-                .linearGradient(colors: [Color.appFG.opacity(0.20), Color.appFG.opacity(0.04)],
+                .linearGradient(colors: [Color.appFG.opacity(0.12), Color.appFG.opacity(0.025)],
                                 startPoint: .top, endPoint: .bottom),
                 lineWidth: 0.8
             )
@@ -336,23 +369,20 @@ struct RootView: View {
                     .frame(width: 30, height: 30)
                 Circle().strokeBorder(glow, lineWidth: 1.1)
                     .frame(width: 30, height: 30)
-                StrapCoachGlyph()
-                    .stroke(Color.white, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
-                    .frame(width: 17, height: 15)
+                StrapCoachSignal()
+                    .stroke(.white, style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                    .frame(width: 18, height: 15)
+                    .accessibilityHidden(true)
             }
-            .frame(width: StrapDesign.Navigation.coachSize, height: StrapDesign.Navigation.coachSize)
+            .frame(width: navigationHeight, height: navigationHeight)
             .background {
                 if reduceTransparency {
                     shape.fill(Color(hex: 0x29303C))
                 } else {
-                    shape.fill(.ultraThinMaterial)
-                        .overlay {
-                            shape.fill(RadialGradient(
-                                colors: [Color(hex: 0x263B6B).opacity(0.82),
-                                         Color(hex: 0x2F2657).opacity(0.76),
-                                         Color(hex: 0x181C26).opacity(0.92)],
-                                center: .center, startRadius: 4, endRadius: 42))
-                        }
+                    shape.fill(.linearGradient(
+                        colors: [Color(hex: 0x38354D), Color(hex: 0x282F3B), Color(hex: 0x1C2831)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
                 }
             }
             .overlay {
@@ -378,21 +408,26 @@ struct RootView: View {
                 .multilineTextAlignment(.center)
         }
         .foregroundStyle(selected ? Color.appFG : Color.appMuted.opacity(0.82))
-        .frame(maxWidth: .infinity, minHeight: AppLayout.navHeight)
+        .frame(maxWidth: .infinity, minHeight: navigationHeight)
         .contentShape(Rectangle())
     }
 }
 
-private struct StrapCoachGlyph: Shape {
+/// STRAP's independent compact signal mark, with an unfilled line so the
+/// Coach button reads as a light signal rather than an equalizer.
+struct StrapCoachSignal: Shape {
     func path(in rect: CGRect) -> Path {
-        var p = Path()
-        p.move(to: CGPoint(x: rect.minX + rect.width * 0.10, y: rect.minY + rect.height * 0.56))
-        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.28, y: rect.minY + rect.height * 0.56))
-        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.41, y: rect.minY + rect.height * 0.12))
-        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.59, y: rect.minY + rect.height * 0.88))
-        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.72, y: rect.minY + rect.height * 0.44))
-        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.90, y: rect.minY + rect.height * 0.44))
-        return p
+        let inset = rect.insetBy(dx: 1.0, dy: 1.0)
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: inset.minX + x * inset.width, y: inset.minY + y * inset.height)
+        }
+        var path = Path()
+        path.move(to: point(0.03, 0.24))
+        path.addLine(to: point(0.25, 0.82))
+        path.addLine(to: point(0.49, 0.32))
+        path.addLine(to: point(0.68, 0.70))
+        path.addLine(to: point(0.97, 0.13))
+        return path
     }
 }
 

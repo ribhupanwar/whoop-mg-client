@@ -1,0 +1,698 @@
+import CryptoKit
+import Foundation
+
+/// Exact, bit-level canonical record digest with explicit optional presence tags.
+/// Uses SHA-256 (cross-launch stable, never Swift Hasher, never lossy Float32 casts).
+enum CanonicalRecordDigest {
+    static func digest64(for sample: V18Sample) -> UInt64 {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(128 + sample.rrIntervalsMS.count * 2)
+
+        func appendU8(_ value: UInt8) { bytes.append(value) }
+        func appendU16(_ value: UInt16) {
+            bytes.append(UInt8(value & 0xFF))
+            bytes.append(UInt8((value >> 8) & 0xFF))
+        }
+        func appendU32(_ value: UInt32) {
+            bytes.append(UInt8(value & 0xFF))
+            bytes.append(UInt8((value >> 8) & 0xFF))
+            bytes.append(UInt8((value >> 16) & 0xFF))
+            bytes.append(UInt8((value >> 24) & 0xFF))
+        }
+        func appendU64(_ value: UInt64) {
+            for shift in stride(from: 0, to: 64, by: 8) {
+                bytes.append(UInt8((value >> shift) & 0xFF))
+            }
+        }
+        func appendOptInt(_ value: Int?) {
+            if let v = value {
+                appendU8(1)
+                appendU64(UInt64(bitPattern: Int64(v)))
+            } else {
+                appendU8(0)
+            }
+        }
+        func appendOptUInt8(_ value: UInt8?) {
+            if let v = value { appendU8(1); appendU8(v) } else { appendU8(0) }
+        }
+        func appendOptDouble(_ value: Double?) {
+            if let v = value {
+                appendU8(1)
+                appendU64(v.bitPattern)
+            } else {
+                appendU8(0)
+            }
+        }
+
+        // Fixed header + physiological payload
+        appendU8(UInt8(truncatingIfNeeded: sample.header.version))
+        appendU8(UInt8(truncatingIfNeeded: sample.header.flags))
+        appendU32(sample.header.unix)
+        appendU16(UInt16(truncatingIfNeeded: sample.header.subsecQ15))
+        appendU64(UInt64(bitPattern: Int64(sample.heartRate)))
+
+        appendU32(UInt32(sample.rrIntervalsMS.count))
+        for rr in sample.rrIntervalsMS {
+            appendU64(UInt64(bitPattern: Int64(rr)))
+        }
+
+        appendOptDouble(sample.dynamicAccelG)
+        appendOptDouble(sample.gravityXG)
+        appendOptDouble(sample.gravityYG)
+        appendOptDouble(sample.gravityZG)
+        appendOptInt(sample.stepCounter)
+        appendOptInt(sample.stepCadence)
+        appendOptInt(sample.activityClass)
+        appendOptDouble(sample.skinTempC)
+        appendOptDouble(sample.tempAux1C)
+        appendOptDouble(sample.tempAux2C)
+        appendOptInt(sample.sleepStateByte)
+        appendOptInt(sample.sleepState)
+        appendOptInt(sample.cardiacFlags)
+        appendOptInt(sample.hrQualityFlags)
+        appendOptInt(sample.spo2CandidateRaw)
+        appendOptInt(sample.spo2CandidatePct)
+        appendU8(sample.spo2CandidateKind == .pct ? 1 : (sample.spo2CandidateKind == .saturated ? 2 : (sample.spo2CandidateKind == .diagnostic ? 3 : 0)))
+        appendOptDouble(sample.signalQualityLogVariance)
+        appendOptInt(sample.psnrB)
+        appendOptInt(sample.psnrA)
+        appendU8(sample.rrPaddingValid ? 1 : 0)
+        appendOptInt(sample.nativeRespRateRPM)
+        appendOptInt(sample.heartRateAlt)
+        appendOptInt(sample.statusWord)
+        appendOptInt(sample.statusWord1)
+        appendOptInt(sample.statusWord2)
+
+        let digest = SHA256.hash(data: Data(bytes))
+        var out: UInt64 = 0
+        for (idx, b) in digest.prefix(8).enumerated() {
+            out |= UInt64(b) << (idx * 8)
+        }
+        return out
+    }
+}
+
+/// Tracks out-of-order and incremental chunk commits so safely persisted prefixes
+/// can be evicted from `HistoryDrainBuffer` immediately without waiting for all
+/// concurrent flushes to finish.
+struct ContiguousDurablePrefixTracker: Equatable {
+    struct Span: Equatable {
+        let start: Int
+        let end: Int
+    }
+
+    private(set) var durablePrefixOffset: Int = 0
+    private var committedSpans: [Span] = []
+
+    mutating func reset() {
+        durablePrefixOffset = 0
+        committedSpans.removeAll(keepingCapacity: false)
+    }
+
+    @discardableResult
+    mutating func markCommitted(start: Int, end: Int) -> Int {
+        guard end > start else { return durablePrefixOffset }
+        committedSpans.append(Span(start: start, end: end))
+        committedSpans.sort {
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.end < $1.end
+        }
+        var consumed = 0
+        for span in committedSpans {
+            if span.end <= durablePrefixOffset {
+                consumed += 1
+            } else if span.start <= durablePrefixOffset {
+                durablePrefixOffset = span.end
+                consumed += 1
+            } else {
+                break
+            }
+        }
+        if consumed > 0 {
+            committedSpans.removeFirst(consumed)
+        }
+        return durablePrefixOffset
+    }
+}
+
+/// Compact quality signature matching `HistoricalRecordSelection.prefers(_:over:)`
+/// without retaining full duplicate `V18Sample` copies in RAM across large backfills.
+struct SlotQualitySignature: Equatable {
+    let recordIndex: UInt32
+    let digest64: UInt64
+    let hrValid: Bool
+    let isZeroHR: Bool
+    let auxRichness: Int
+    let validRRCount: Int
+    let invalidRRCount: Int
+    let hasMotion: Bool
+    let hasValidOxygen: Bool
+
+    init(_ sample: V18Sample, digest64: UInt64) {
+        self.recordIndex = sample.header.recordIndex
+        self.digest64 = digest64
+        self.hrValid = (V18Decoder.minHR...V18Decoder.maxHR).contains(sample.heartRate)
+        self.isZeroHR = sample.heartRate == 0
+        self.auxRichness = (sample.dynamicAccelG != nil ? 1 : 0)
+            + (sample.stepCadence != nil ? 1 : 0)
+            + (sample.skinTempC != nil ? 1 : 0)
+        let validRR = sample.rrIntervalsMS.filter {
+            (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0)
+        }.count
+        self.validRRCount = validRR
+        self.invalidRRCount = sample.rrIntervalsMS.count - validRR
+        self.hasMotion = sample.dynamicAccelG != nil
+        self.hasValidOxygen = sample.wearing && sample.spo2CandidateKind == .pct
+            && sample.spo2CandidatePct.map { (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains($0) } == true
+    }
+
+    func prefersCandidate(_ candidate: SlotQualitySignature) -> Bool {
+        if candidate.hrValid != hrValid { return candidate.hrValid }
+        if candidate.isZeroHR && isZeroHR {
+            if candidate.auxRichness != auxRichness { return candidate.auxRichness > auxRichness }
+        }
+        if candidate.validRRCount != validRRCount { return candidate.validRRCount > validRRCount }
+        if candidate.invalidRRCount != invalidRRCount { return candidate.invalidRRCount < invalidRRCount }
+        if candidate.hasMotion != hasMotion { return candidate.hasMotion }
+        if candidate.hasValidOxygen != hasValidOxygen { return candidate.hasValidOxygen }
+        if candidate.recordIndex != recordIndex { return candidate.recordIndex < recordIndex }
+        return false
+    }
+}
+
+/// Reboot-safe, wraparound-safe, and cross-version sequence-aware deduplication tracker.
+///
+/// Uses an O(1) circular ring array (`ringKeys`) instead of `Array.removeFirst()`,
+/// tracks resolved sequence gaps per epoch so delayed/out-of-order packets clear
+/// temporary gaps cleanly, and avoids storing duplicate full `V18Sample` values.
+struct HistoryRecordDedupTracker: Equatable {
+    enum Verdict: Equatable {
+        case acceptNew(epoch: UInt64, resolvedPreviousGap: Bool)
+        case upgradeRicher(epoch: UInt64)
+        case duplicate
+    }
+
+    struct TimeSlotKey: Hashable {
+        let unix: Int
+        let subsecQ15: UInt16
+    }
+
+    struct GapKey: Hashable {
+        let epoch: UInt64
+        let recordIndex: UInt32
+    }
+
+    let maxTrackedSlots: Int
+    private(set) var deviceIdentifier: String?
+    private(set) var currentEpoch: UInt64
+    private(set) var highestRecordIndexInEpoch: UInt32?
+    private(set) var lastObservedUnix: Int?
+    private(set) var duplicateCount: Int = 0
+    private(set) var firmwareResetCount: Int = 0
+    private(set) var richerRetransmissionCount: Int = 0
+    private(set) var recoveredGapCount: Int = 0
+    private(set) var openSequenceGaps: Set<GapKey> = []
+
+    var sequenceGapCount: Int { openSequenceGaps.count }
+
+    private var slotsByTime: [TimeSlotKey: SlotQualitySignature] = [:]
+    private var ringKeys: [TimeSlotKey?]
+    private var ringCursor: Int = 0
+
+    init(
+        deviceIdentifier: String? = nil,
+        initialEpoch: UInt64 = 1,
+        initialLastRecordIndex: UInt32? = nil,
+        maxTrackedSlots: Int = 65_536
+    ) {
+        self.deviceIdentifier = deviceIdentifier
+        self.currentEpoch = max(1, initialEpoch)
+        self.highestRecordIndexInEpoch = initialLastRecordIndex
+        self.maxTrackedSlots = max(256, maxTrackedSlots)
+        self.ringKeys = [TimeSlotKey?](repeating: nil, count: self.maxTrackedSlots)
+    }
+
+    mutating func beginNewPass(deviceIdentifier: String? = nil, preserveEpoch: Bool = true) {
+        let deviceChanged = deviceIdentifier != self.deviceIdentifier && (deviceIdentifier != nil || self.deviceIdentifier != nil)
+        self.deviceIdentifier = deviceIdentifier
+        if !preserveEpoch || deviceChanged {
+            currentEpoch = 1
+        } else {
+            currentEpoch &+= 1
+        }
+        highestRecordIndexInEpoch = nil
+        lastObservedUnix = nil
+        duplicateCount = 0
+        firmwareResetCount = 0
+        richerRetransmissionCount = 0
+        recoveredGapCount = 0
+        openSequenceGaps.removeAll(keepingCapacity: false)
+        slotsByTime.removeAll(keepingCapacity: false)
+        ringKeys = [TimeSlotKey?](repeating: nil, count: maxTrackedSlots)
+        ringCursor = 0
+    }
+
+    /// Every `0x2F` frame header (`v18`, `v20`, `v21`, `v22`, `v26`, etc.) shares the strap's
+    /// global flash sequence space. Observing non-V18 frame headers prevents misclassifying
+    /// interleaved deep telemetry packets as missing V18 gaps.
+    mutating func observeGlobalSequenceHeader(recordIndex idx: UInt32, unix: Int) {
+        let gapKey = GapKey(epoch: currentEpoch, recordIndex: idx)
+        if openSequenceGaps.remove(gapKey) != nil {
+            recoveredGapCount += 1
+        }
+
+        if let prevHigh = highestRecordIndexInEpoch {
+            let isLikely24BitWrap = prevHigh > 0x00F0_0000 && prevHigh <= 0x00FF_FFFF && idx < 0x0001_0000
+            let isLikely32BitWrap = prevHigh > 0xFFF0_0000 && idx < 0x0010_0000
+            let unixNotEarlier = lastObservedUnix.map { unix >= $0 } ?? true
+            let isRebootReset = idx < prevHigh && (prevHigh - idx) > 32 && unixNotEarlier
+
+            if isLikely24BitWrap || isLikely32BitWrap || isRebootReset {
+                currentEpoch &+= 1
+                firmwareResetCount += 1
+                highestRecordIndexInEpoch = idx
+                lastObservedUnix = unix
+                return
+            }
+
+            if prevHigh < UInt32.max && idx > prevHigh &+ 1 {
+                let delta = Int(idx - prevHigh - 1)
+                if delta <= 4_096 {
+                    var gapIndex = prevHigh &+ 1
+                    while gapIndex < idx {
+                        openSequenceGaps.insert(GapKey(epoch: currentEpoch, recordIndex: gapIndex))
+                        if gapIndex == UInt32.max { break }
+                        gapIndex &+= 1
+                    }
+                }
+            }
+            if idx > prevHigh {
+                highestRecordIndexInEpoch = idx
+            }
+        } else {
+            highestRecordIndexInEpoch = idx
+        }
+
+        if let lastUnix = lastObservedUnix {
+            if unix > lastUnix { lastObservedUnix = unix }
+        } else {
+            lastObservedUnix = unix
+        }
+    }
+
+    mutating func evaluate(_ sample: V18Sample) -> Verdict {
+        let unix = sample.unix
+        let subsec = sample.header.subsecQ15
+        let idx = sample.header.recordIndex
+        let digest = CanonicalRecordDigest.digest64(for: sample)
+        let candidateSig = SlotQualitySignature(sample, digest64: digest)
+        let key = TimeSlotKey(unix: unix, subsecQ15: UInt16(truncatingIfNeeded: subsec))
+
+        let wasGap = openSequenceGaps.remove(GapKey(epoch: currentEpoch, recordIndex: idx)) != nil
+        if wasGap {
+            recoveredGapCount += 1
+        }
+
+        if let existing = slotsByTime[key] {
+            if existing.digest64 == digest {
+                duplicateCount += 1
+                return .duplicate
+            }
+            if existing.prefersCandidate(candidateSig) {
+                slotsByTime[key] = candidateSig
+                richerRetransmissionCount += 1
+                return .upgradeRicher(epoch: currentEpoch)
+            }
+            duplicateCount += 1
+            return .duplicate
+        }
+
+        observeGlobalSequenceHeader(recordIndex: idx, unix: unix)
+
+        if let evicted = ringKeys[ringCursor] {
+            slotsByTime.removeValue(forKey: evicted)
+        }
+        ringKeys[ringCursor] = key
+        ringCursor = (ringCursor + 1) % maxTrackedSlots
+        slotsByTime[key] = candidateSig
+
+        return .acceptNew(epoch: currentEpoch, resolvedPreviousGap: wasGap)
+    }
+
+    var openGapSummary: String? {
+        guard !openSequenceGaps.isEmpty else { return nil }
+        let sorted = openSequenceGaps.sorted {
+            if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
+            return $0.recordIndex < $1.recordIndex
+        }
+        let sampleList = sorted.prefix(8).map { "e\($0.epoch):#\($0.recordIndex)" }.joined(separator: ",")
+        return sorted.count > 8 ? "\(sampleList),+\(sorted.count - 8)" : sampleList
+    }
+}
+
+/// A single, explicit classification policy for CRC-validated frames on the
+/// historical data route. Archived records, hardware events, console logs and
+/// Puffin events are known contributors to HISTORY_END. Live/control traffic
+/// is never counted. Unclassified traffic is retained as diagnostic evidence,
+/// but cannot authorize destructive trim ACKs without protocol validation.
+struct HistoryBurstFrameAccounting {
+    private enum Role {
+        case archived, excluded, unclassified
+    }
+
+    private static func role(for type: UInt8) -> Role {
+        switch type {
+        case BandPacket.historicalData, BandPacket.hardwareEvent,
+             BandPacket.consoleLog, BandPacket.puffinEventsFromStrap:
+            return .archived
+        case BandPacket.command, BandPacket.commandResponse,
+             BandPacket.puffinCommandResponse, BandPacket.realtimeData,
+             BandPacket.realtimeRawData, BandPacket.realtimeImuStream,
+             BandPacket.metadata:
+            return .excluded
+        default:
+            // Including 0x34 until its membership in a declared history
+            // burst is established by physical protocol evidence.
+            return .unclassified
+        }
+    }
+
+    struct Evidence {
+        let hasScopedBurst: Bool
+        let archivedTypeCounts: [UInt8: Int]
+        let unclassifiedTypeCounts: [UInt8: Int]
+        let distinctFrames: Int
+
+        var historicalRecords: Int { archivedTypeCounts[BandPacket.historicalData, default: 0] }
+        var hardwareEvents: Int { archivedTypeCounts[BandPacket.hardwareEvent, default: 0] }
+        var consoleLogs: Int { archivedTypeCounts[BandPacket.consoleLog, default: 0] }
+        var puffinEvents: Int { archivedTypeCounts[BandPacket.puffinEventsFromStrap, default: 0] }
+        var total: Int { archivedTypeCounts.values.reduce(0, +) }
+        var unclassifiedFrames: Int { unclassifiedTypeCounts.values.reduce(0, +) }
+        var candidateTotal: Int { total + unclassifiedFrames }
+        var typeSummary: String {
+            "archived=\(HistoryBurstFrameAccounting.describe(archivedTypeCounts)) " +
+            "unclassified=\(HistoryBurstFrameAccounting.describe(unclassifiedTypeCounts))"
+        }
+    }
+
+    static func describe(_ counts: [UInt8: Int]) -> String {
+        counts.keys.sorted().map { type in
+            String(format: "0x%02X:%d", Int(type), counts[type, default: 0])
+        }.joined(separator: ",")
+    }
+
+    private static let maximumFrames = 8192
+    private(set) var hasOpenBurst = false
+    private var boundaryInvalid = false
+    private var candidateCount = 0
+    private var archivedTypeCounts: [UInt8: Int] = [:]
+    private var unclassifiedTypeCounts: [UInt8: Int] = [:]
+    private var identities: Set<Data> = []
+
+    mutating func begin() {
+        // A nested START must not erase an unsealed payload, including
+        // unclassified evidence, and make its replacement suffix look valid.
+        let interrupted = boundaryInvalid || (hasOpenBurst && candidateCount > 0)
+        self = Self()
+        hasOpenBurst = true
+        boundaryInvalid = interrupted
+    }
+
+    @discardableResult
+    mutating func observe(_ inner: [UInt8], onDataCharacteristic: Bool) -> Bool {
+        guard onDataCharacteristic, let type = inner.first else { return false }
+        let role = Self.role(for: type)
+        guard hasOpenBurst else {
+            if type == BandPacket.historicalData { boundaryInvalid = true }
+            return false
+        }
+        switch role {
+        case .excluded:
+            return false
+        case .archived, .unclassified:
+            break
+        }
+        // Bound both verified and unclassified evidence; never silently
+        // accept a suffix after exceeding the memory budget.
+        guard candidateCount < Self.maximumFrames else {
+            boundaryInvalid = true
+            return false
+        }
+        candidateCount += 1
+        switch role {
+        case .archived:
+            archivedTypeCounts[type, default: 0] += 1
+            // Exact duplicates cannot substitute for a missing distinct packet.
+            identities.insert(Data(SHA256.hash(data: Data(inner))))
+            return true
+        case .unclassified:
+            unclassifiedTypeCounts[type, default: 0] += 1
+            return false
+        case .excluded:
+            return false
+        }
+    }
+
+    mutating func seal() -> Evidence {
+        let result = Evidence(hasScopedBurst: hasOpenBurst && !boundaryInvalid,
+                              archivedTypeCounts: archivedTypeCounts,
+                              unclassifiedTypeCounts: unclassifiedTypeCounts,
+                              distinctFrames: identities.count)
+        self = Self()
+        return result
+    }
+}
+
+/// Validates burst metadata (`HISTORY_END`), tracks token lifecycles (so duplicates
+/// are rejected while failed ACKs remain retryable), and enforces NO trim ACK (`0x17`)
+/// on unvalidated or incomplete bursts.
+struct HistoryTransferIntegrityTracker: Equatable {
+    enum TokenLifecycle: Equatable {
+        case inFlightPersistence
+        case acknowledged
+        case ackFailed
+        case incompleteNeedsRetry(attempts: Int, deficit: Int)
+        case exhaustedUnrecoverable(deficit: Int)
+    }
+
+    enum HistoryEndDecision: Equatable {
+        case ignoreDuplicateInFlight
+        case ignoreAlreadyAcknowledged
+        case persistAndAcknowledge(allowHardwareAck: Bool, allowRetryRecovery: Bool)
+        case persistOnlyIncomplete(deficit: Int, allowRetryRecovery: Bool)
+    }
+
+    struct IncompleteBurstRecord: Equatable {
+        let tokenHex: String
+        let expected: UInt32
+        let observedRaw: Int
+        let uniqueValidated: Int
+        let unclassifiedTypeCounts: [UInt8: Int]
+        let missingDeficit: Int
+        let attempts: Int
+    }
+
+    let maxGapRetries: Int
+    private var tokenStates: [[UInt8]: TokenLifecycle] = [:]
+    private(set) var incompleteBursts: [[UInt8]: IncompleteBurstRecord] = [:]
+
+    private(set) var duplicateHistoryEndCount: Int = 0
+    private(set) var missingPacketCount: Int = 0
+    private(set) var recoveredMissingCount: Int = 0
+    private(set) var corruptBurstCount: Int = 0
+    private(set) var retryExhaustedBursts: Int = 0
+    private(set) var incompleteReason: String?
+
+    init(maxGapRetries: Int = 3) {
+        self.maxGapRetries = max(0, maxGapRetries)
+    }
+
+    mutating func reset() {
+        tokenStates.removeAll(keepingCapacity: false)
+        incompleteBursts.removeAll(keepingCapacity: false)
+        duplicateHistoryEndCount = 0
+        missingPacketCount = 0
+        recoveredMissingCount = 0
+        corruptBurstCount = 0
+        retryExhaustedBursts = 0
+        incompleteReason = nil
+    }
+
+    // Production passes the complete evidence object, so future packet-role
+    // changes cannot accidentally omit a validation input at the call site.
+    mutating func noteHistoryEnd(
+        token: [UInt8],
+        declaredExpectedFrames: UInt32,
+        transport: HistoryBurstFrameAccounting.Evidence,
+        uniqueValidatedRecords: Int,
+        burstHadUndecodableV18: Bool = false,
+        burstHadCorruptBytes: Bool = false
+    ) -> HistoryEndDecision {
+        noteHistoryEnd(token: token, declaredExpectedFrames: declaredExpectedFrames,
+                       observedRawFrames: transport.total,
+                       distinctTransportFrames: transport.distinctFrames,
+                       uniqueValidatedRecords: uniqueValidatedRecords,
+                       hasScopedBurst: transport.hasScopedBurst,
+                       burstHadUndecodableV18: burstHadUndecodableV18,
+                       burstHadCorruptBytes: burstHadCorruptBytes,
+                       unclassifiedTypeCounts: transport.unclassifiedTypeCounts)
+    }
+
+    mutating func noteHistoryEnd(
+        token: [UInt8],
+        declaredExpectedFrames: UInt32,
+        observedRawFrames: Int,
+        distinctTransportFrames: Int,
+        uniqueValidatedRecords: Int,
+        hasScopedBurst: Bool = true,
+        burstHadUndecodableV18: Bool = false,
+        burstHadCorruptBytes: Bool = false,
+        unclassifiedTypeCounts: [UInt8: Int] = [:]
+    ) -> HistoryEndDecision {
+        if let existing = tokenStates[token] {
+            switch existing {
+            case .inFlightPersistence:
+                duplicateHistoryEndCount += 1
+                return .ignoreDuplicateInFlight
+            case .acknowledged:
+                duplicateHistoryEndCount += 1
+                return .ignoreAlreadyAcknowledged
+            case .ackFailed:
+                break // Legitimate retry after prior failed write/ACK!
+            case .incompleteNeedsRetry:
+                break // Re-evaluate recovery attempt!
+            case .exhaustedUnrecoverable:
+                duplicateHistoryEndCount += 1
+                return .ignoreDuplicateInFlight
+            }
+        }
+
+        let expected = Int(clamping: declaredExpectedFrames)
+        let previous = incompleteBursts[token]
+        // A repeated END without a new START/payload is not a new 0-record
+        // transfer. Preserve the earlier deficit and its evidence while
+        // keeping the bounded retry policy. Never authorize an ACK from it.
+        let markerOnlyRetry = !hasScopedBurst && observedRawFrames == 0 &&
+            previous?.expected == declaredExpectedFrames
+        let actualDeficit = max(0, expected - max(0, min(observedRawFrames, distinctTransportFrames)))
+        let deficit = markerOnlyRetry ? (previous?.missingDeficit ?? actualDeficit) : actualDeficit
+        let unresolvedTypes = markerOnlyRetry
+            ? (previous?.unclassifiedTypeCounts ?? unclassifiedTypeCounts)
+            : unclassifiedTypeCounts
+        let burstInvalid = !hasScopedBurst || observedRawFrames != expected ||
+            distinctTransportFrames != expected || burstHadUndecodableV18 ||
+            burstHadCorruptBytes || !unresolvedTypes.isEmpty
+
+        if burstInvalid {
+            if burstHadCorruptBytes || burstHadUndecodableV18 {
+                corruptBurstCount += 1
+            }
+            let priorAttempts: Int
+            if case .incompleteNeedsRetry(let prev, _) = tokenStates[token] {
+                priorAttempts = prev
+            } else {
+                priorAttempts = 0
+            }
+            let nextAttempts = priorAttempts + 1
+            let canRetry = nextAttempts <= maxGapRetries
+            if canRetry {
+                tokenStates[token] = .incompleteNeedsRetry(attempts: nextAttempts, deficit: deficit)
+            } else {
+                tokenStates[token] = .exhaustedUnrecoverable(deficit: deficit)
+                retryExhaustedBursts += 1
+            }
+            // Replace the token's prior deficit rather than accumulating
+            // multiple reports of the same incomplete transfer.
+            missingPacketCount = max(0, missingPacketCount - (previous?.missingDeficit ?? 0)) + deficit
+            let hex = token.map { String(format: "%02x", $0) }.joined()
+            incompleteBursts[token] = IncompleteBurstRecord(
+                tokenHex: hex,
+                expected: declaredExpectedFrames,
+                observedRaw: markerOnlyRetry ? (previous?.observedRaw ?? observedRawFrames) : observedRawFrames,
+                uniqueValidated: markerOnlyRetry ? (previous?.uniqueValidated ?? uniqueValidatedRecords) : uniqueValidatedRecords,
+                unclassifiedTypeCounts: unresolvedTypes,
+                missingDeficit: deficit,
+                attempts: nextAttempts
+            )
+            if !unresolvedTypes.isEmpty {
+                incompleteReason = "Unclassified history-route packets (\(HistoryBurstFrameAccounting.describe(unresolvedTypes))); \(deficit) unverified expected frame(s); trim ACK withheld"
+            } else {
+                incompleteReason = deficit > 0
+                    ? "Unvalidated burst (missing \(deficit) packet(s)); trim ACK withheld"
+                    : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
+            }
+            return .persistOnlyIncomplete(deficit: deficit, allowRetryRecovery: canRetry)
+        }
+
+        // Valid burst: if this token previously had missing packets that are now recovered, resolve cleanly.
+        if let recovered = incompleteBursts.removeValue(forKey: token) {
+            recoveredMissingCount += recovered.missingDeficit
+            missingPacketCount = max(0, missingPacketCount - recovered.missingDeficit)
+            if incompleteBursts.isEmpty && corruptBurstCount == 0 {
+                incompleteReason = nil
+            }
+        }
+
+        tokenStates[token] = .inFlightPersistence
+        return .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false)
+    }
+
+    mutating func markTokenAcknowledged(_ token: [UInt8]) {
+        tokenStates[token] = .acknowledged
+    }
+
+    mutating func markTokenPersistenceOrAckFailed(_ token: [UInt8], reason: String) {
+        tokenStates[token] = .ackFailed
+        incompleteReason = reason
+    }
+
+    var unrecoverableMissingCount: Int {
+        missingPacketCount + (corruptBurstCount > 0 ? 1 : 0)
+    }
+
+    var hasUnrecoverableMissing: Bool {
+        !incompleteBursts.isEmpty || missingPacketCount > 0 || corruptBurstCount > 0 || retryExhaustedBursts > 0
+    }
+}
+
+/// Lightweight telemetry structure for measuring real-world iPhone connection,
+/// restoration, background sync, and historical durability in the field.
+struct ConnectionPerformanceMetrics: Equatable {
+    var coldStartConnectLatencySeconds: TimeInterval?
+    var reconnectLatencySeconds: TimeInterval?
+    var authenticatedReadinessLatencySeconds: TimeInterval?
+    var historyThroughputBytesPerSecond: Double = 0
+    var historyThroughputRecordsPerSecond: Double = 0
+    var receivedRecords: Int = 0
+    var durableRecords: Int = 0
+    var acknowledgedRecords: Int = 0
+    var missingPacketCount: Int = 0
+    var recoveredPacketCount: Int = 0
+    var sequenceGapCount: Int = 0
+    var duplicatePacketCount: Int = 0
+    var richerRetransmissionCount: Int = 0
+    var btInterruptionRecoveryCount: Int = 0
+    var lastBTInterruptionRecoverySeconds: TimeInterval?
+    var restorationResumeCount: Int = 0
+    var upgradeReconciliationLatencySeconds: TimeInterval?
+    var backgroundSyncAttempts: Int = 0
+    var backgroundSyncSuccesses: Int = 0
+    var backgroundSyncExpirations: Int = 0
+    var backgroundSyncDeferredPendingReady: Int = 0
+    var backgroundSyncAdoptedActiveDrain: Int = 0
+    var sqliteTransactionDurationSeconds: TimeInterval = 0
+    var databaseBytes: Int64 = 0
+    var walBytes: Int64 = 0
+    var peakHistoryBufferRecords: Int = 0
+
+    var summaryLogLine: String {
+        let cold = coldStartConnectLatencySeconds.map { String(format: "%.2fs", $0) } ?? "nil"
+        let auth = authenticatedReadinessLatencySeconds.map { String(format: "%.2fs", $0) } ?? "nil"
+        let rateBps = String(format: "%.0fB/s", historyThroughputBytesPerSecond)
+        let rateRps = String(format: "%.1frec/s", historyThroughputRecordsPerSecond)
+        let dbKB = databaseBytes / 1024
+        let walKB = walBytes / 1024
+        return "perf cold=\(cold) ready=\(auth) recv=\(receivedRecords) durable=\(durableRecords) acked=\(acknowledgedRecords) miss=\(missingPacketCount) recov=\(recoveredPacketCount) gaps=\(sequenceGapCount) dup=\(duplicatePacketCount) upgraded=\(richerRetransmissionCount) peakBuf=\(peakHistoryBufferRecords) db=\(dbKB)KB/\(walKB)KB rate=\(rateBps)/\(rateRps) btRecov=\(btInterruptionRecoveryCount) restore=\(restorationResumeCount) bg=\(backgroundSyncSuccesses)/\(backgroundSyncAttempts) exp=\(backgroundSyncExpirations)"
+    }
+}

@@ -25,9 +25,8 @@ enum StrapTypography {
     static func metricCandidates(_ weight: Font.Weight) -> [String] {
         switch weight {
         case .ultraLight, .thin, .light: return ["DINPro-Light", "DINPro-Regular"]
-        case .regular: return ["DINPro-Regular"]
-        case .medium: return ["DINPro-Medium", "DINPro-Regular"]
-        default: return ["DINPro-Bold", "DINPro-Medium"]
+        case .medium, .regular: return ["DINPro-Regular"]
+        default: return ["DINPro-Bold"]
         }
     }
 
@@ -39,11 +38,12 @@ enum StrapTypography {
         return italic ? fallback.italic() : fallback
     }
 
-    static func metric(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
+    static func metric(_ size: CGFloat, weight: Font.Weight = .bold, compactFallback: Bool = false) -> Font {
         if let name = PrivateTypography.firstAvailable(metricCandidates(weight), available: PrivateTypography.activeNames) {
             return Font.custom(name, fixedSize: size).monospacedDigit()
         }
-        return .system(size: size, weight: weight).width(.condensed).monospacedDigit()
+        let fallback = Font.system(size: size, weight: weight)
+        return (compactFallback ? fallback.width(.condensed) : fallback).monospacedDigit()
     }
 
     static func configureUIKitAppearance() {

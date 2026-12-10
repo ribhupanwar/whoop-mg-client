@@ -13,9 +13,12 @@ class HomeRingGeometryGuardTests(unittest.TestCase):
         components = (HOME.parent / "Components.swift").read_text(encoding="utf-8")
         self.assertRegex(
             components,
-            r'Text\("%"\)\s*\.font\(StrapTypography\.metric\(size \* AppLayout\.percentSignScale, weight: weight\)\)',
+            r'Text\("%"\)\s*\.font\(StrapTypography\.metric\(size \* AppLayout\.percentSignScale,\s*weight: weight, compactFallback: true\)\)',
             "Percent sign should share the score’s numeric weight and use the central scale.",
         )
+        self.assertIn("StrapTypography.metric(size, weight: weight, compactFallback: true)", components)
+        self.assertIn(r'Text("\(digits)\(sign)")', components)
+
 
     def test_primary_score_ring_stroke_and_center_font(self):
         source = HOME.read_text(encoding="utf-8")
@@ -26,7 +29,7 @@ class HomeRingGeometryGuardTests(unittest.TestCase):
         self.assertIn("StrapDesign.Ring.homeDiameter(contentWidth: scoreContentWidth)", source)
         self.assertEqual(source.count("ringSize: diameter"), 3)
         tokens = (HOME.parent.parent / "Shared" / "StrapDesign.swift").read_text(encoding="utf-8")
-        for name, value in [("referenceHomeDiameter", 88), ("referenceHomeStroke", 6), ("referenceHomeValueSize", 28)]:
+        for name, value in [("referenceHomeDiameter", 81), ("referenceHomeStroke", 6), ("referenceHomeValueSize", 26)]:
             self.assertIn(f"static let {name}: CGFloat = {value}", tokens)
 
     def test_ring_row_uses_shared_spacing(self):

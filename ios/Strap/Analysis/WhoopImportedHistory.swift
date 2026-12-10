@@ -2,7 +2,7 @@ import Foundation
 
 /// Official source values are chart overlays, never replacement band records.
 /// Stage totals stay totals: the CSV does not establish epoch-level staging.
-struct WhoopImportedDay {
+struct WhoopImportedDay: Equatable {
     let dateKey: String
     var recovery: Double?
     var strain: Double?
@@ -39,7 +39,8 @@ struct WhoopImportedDay {
             // A chart-only imported rate must not inherit the local estimator's failure reason.
             respiratoryReason: local.respiratoryRate == nil && respiratoryRate != nil ? nil : local.respiratoryReason,
             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
-            skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.oxygenCandidatePct,
+            skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.qualifiedOxygenCandidate,
+            oxygenCandidateRecipe: local.qualifiedOxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)
     }
 

@@ -136,7 +136,10 @@ final class AppStore: ObservableObject {
             summary: band.$summary.eraseToAnyPublisher(),
             analyzing: band.$isAnalyzingHistory.eraseToAnyPublisher(),
             reconciling: band.$isReconcilingSleepUpgrade.eraseToAnyPublisher(),
-            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher())
+            immediateRecoveryDay: band.$immediateRecoveryDay.eraseToAnyPublisher(),
+            oxygenAssessment: band.$oxygenPipelineAssessment.eraseToAnyPublisher(),
+            respiratoryAssessment: band.$respiratoryEvidenceSummary.eraseToAnyPublisher(),
+            assessmentIdentity: band.$assessmentIdentity.eraseToAnyPublisher())
             .sink { [weak self] snapshot in
                 self?.healthMonitor = snapshot
                 DispatchQueue.main.async {
@@ -221,7 +224,7 @@ final class AppStore: ObservableObject {
     /// Evaluated only after a completed recorded night, never as a live medical alarm.
     func checkRestingHRTrend() {
         guard defaults.bool(forKey: "strap.rhrTrendAlertsEnabled"), !isPreview,
-              !band.isAnalyzingHistory,
+              !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade,
               let night = band.recoveryNight,
               night.dateKey == JournalStore.dayKey(for: Date()),
               defaults.string(forKey: "strap.rhrTrendAlert.lastDay") != night.dateKey,
@@ -254,12 +257,13 @@ final class AppStore: ObservableObject {
 
     func checkRecoveryRecap() {
         let today = JournalStore.dayKey(for: Date())
-        guard !isPreview, !band.isAnalyzingHistory, band.recoveryNight?.dateKey == today,
+        guard !isPreview, !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade,
+              band.recoveryNight?.dateKey == today,
               let score = band.recovery.score, score.isFinite, (0...100).contains(score) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await LocalWellnessNotice.post(.recovery, id: today, defaults: self.defaults) {
-                !self.isPreview && !self.band.isAnalyzingHistory &&
+                !self.isPreview && !self.band.isAnalyzingHistory && !self.band.isReconcilingSleepUpgrade &&
                     self.band.recoveryNight?.dateKey == today && JournalStore.dayKey(for: Date()) == today &&
                     self.band.recovery.score.map { $0.isFinite && (0...100).contains($0) } == true
             }
@@ -274,7 +278,7 @@ final class AppStore: ObservableObject {
             }
             return
         }
-        guard !band.isAnalyzingHistory else { return }
+        guard !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade else { return }
         let now = Date()
         let key = JournalStore.dayKey(for: now)
         let night = band.recoveryNight.flatMap { $0.dateKey == key ? $0 : nil }
@@ -482,7 +486,9 @@ final class AppStore: ObservableObject {
         let key = day?.dateKey ?? JournalStore.dayKey(for: wake, calendar: calendar)
         return LatestNightDisplay(dateKey: key, pending: pending,
             recoveryScore: pending ? nil : band.recovery.score,
-            sleepPerformance: pending ? nil : band.lastSleepAnalysis?.performancePct,
+            sleepPerformance: SleepUpgradeReconciliation.displaySleepPerformance(
+                report: band.lastSleepAnalysis?.performancePct,
+                estimated: band.estimatedSleepPerformance, pending: pending),
             day: day)
     }
 
@@ -513,6 +519,11 @@ final class AppStore: ObservableObject {
         return SleepCoach.recommendation(baseNeedHours: settings.sleepNeedHours, intent: settings.sleepIntent,
             debtHours: SleepCoach.sleepDebt(nights: nights), wakeMinutes: wake,
             measuredEfficiency: SleepCoach.efficiency(nights: nights), scheduledWake: isPreview ? nil : nextWake)
+    }
+
+    /// Independent transport readiness, historical synchronization, and metric calculation contract.
+    var connectionStateContract: BandConnectionUIStateContract {
+        band.connectionStateContract
     }
 
     func connectBand() {

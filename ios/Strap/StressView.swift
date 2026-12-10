@@ -143,6 +143,8 @@ struct StressView: View {
         }
         .task {
             guard !demo else { return }
+            store.band.setLiveStressMonitorActive(true)
+            defer { store.band.setLiveStressMonitorActive(false) }
             while !Task.isCancelled {
                 store.band.refreshStressHistoryIfNeeded()
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
@@ -223,48 +225,54 @@ struct StressView: View {
     }
 
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
-        Panel {
-            VStack(spacing: 4) {
-                ZStack(alignment: .bottom) {
-                    StressGauge(value: demo ? SampleData.stressGauge : display.index)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Stress dial")
-                        .accessibilityIdentifier("stress.gauge")
-                    VStack(spacing: 3) {
-                        Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
-                             display.index.map { String(format: "%.1f", $0) } ?? "—")
-                            .font(StrapTypography.metric(38, weight: .bold))
-                            .foregroundStyle(Color.appFG)
-                        Text(demo ? "HIGH · SAMPLE" : display.band)
-                            .font(StrapTypography.body(11, weight: .bold))
-                            .tracking(1.1)
-                            .foregroundStyle(demo ? Color.appStressHigh :
-                                             display.band == "LOW" ? Color.appStressLow :
-                                             display.band == "MEDIUM" ? Color.appStressMedium :
-                                             display.band == "HIGH" ? Color.appStressHigh : Color.appMuted)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("stress.readout")
-                    .padding(.bottom, 38)
+        let value: Double? = demo ? SampleData.stressGauge : display.index
+        let band = demo ? "HIGH · SAMPLE" : display.band
+        return VStack(spacing: 8) {
+            ZStack {
+                StressGauge(value: value)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Stress dial")
+                    .accessibilityIdentifier("stress.gauge")
+                VStack(spacing: 5) {
+                    Text(value.map { String(format: "%.1f", $0) } ?? "—")
+                        .font(StrapTypography.metric(49))
+                        .foregroundStyle(Color.appFG)
+                    Text(band)
+                        .font(StrapTypography.body(13, weight: .bold))
+                        .tracking(1.2)
+                        .foregroundStyle(stressDialTint(band))
                 }
-                HStack {
-                    Text("0.0")
-                    Spacer()
-                    Text("3.0")
-                }
-                .font(StrapTypography.metric(11, weight: .medium))
-                .foregroundStyle(Color.appMuted)
-                .padding(.horizontal, 28)
+                .offset(y: 18)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("stress.readout")
             }
-            .frame(width: 248)
-            .frame(maxWidth: .infinity)
+            HStack {
+                Text("0.0")
+                Spacer()
+                Text("3.0")
+            }
+            .font(StrapTypography.metric(11))
+            .foregroundStyle(Color.appMuted)
+            .padding(.horizontal, 12)
+            .frame(width: StressGauge.width)
             if !demo {
                 Text(display.status)
                     .font(StrapTypography.body(12, weight: .medium))
                     .foregroundStyle(display.isRecent ? Color.appGood : Color.appWarn)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 10)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
             }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, AppLayout.cardSpacing)
+    }
+
+    private func stressDialTint(_ band: String) -> Color {
+        switch band {
+        case "LOW": return StressGauge.lowTint
+        case "MEDIUM": return .appGood
+        case "HIGH", "HIGH · SAMPLE": return StressGauge.highTint
+        default: return .appMuted
         }
     }
 
@@ -471,8 +479,8 @@ struct StressDayChart: View {
                 let x = size.width * CGFloat((Double(reading.unix) - day.start.timeIntervalSince1970) / day.duration)
                 let y = 3 + max(0, size.height - 6) * CGFloat(1 - reading.index / 3)
                 let position = CGPoint(x: x, y: y)
-                let color: Color = reading.index >= highThreshold ? .appStressHigh :
-                    (reading.index >= mediumThreshold ? .appStressMedium : .appStressLow)
+                let color: Color = reading.index >= highThreshold ? .appWarn :
+                    (reading.index >= mediumThreshold ? .appAccent : .appGood)
                 if let previous, let previousPosition,
                    reading.unix - previous.unix == cadenceSeconds {
                     var line = Path()

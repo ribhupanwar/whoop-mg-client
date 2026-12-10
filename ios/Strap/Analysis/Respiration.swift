@@ -226,36 +226,56 @@ enum Respiration {
         let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
         var segments: [[(unix: Int, rr: Int)]] = []
         var current: [(unix: Int, rr: Int)] = []
-        var lastUnix: Int?
-        var lastSpanS = 0.0
+        // Last-valid-beat anchor: the second and valid-beat span of the most
+        // recent record that contributed at least one valid beat. Records with
+        // no valid beat NEVER advance it, so a run of present-but-empty (or
+        // absent) seconds keeps widening the gap to the next real beat instead
+        // of being laundered into a fresh "last seen" time.
+        var anchorUnix: Int?
+        var anchorSpanS = 0.0
+        func closeSegment() {
+            if !current.isEmpty { segments.append(current) }
+            current = []
+            anchorUnix = nil
+            anchorSpanS = 0
+        }
         for sample in ordered {
+            // Hard boundaries. `wearing` already requires a valid HR (the decoder
+            // maps HR outside 25...230 to 0) and rejects tabletop artefacts.
             guard sample.wearing,
                   let motion = sample.dynamicAccelG,
                   motion.isFinite, (0...0.10).contains(motion) else {
-                if !current.isEmpty { segments.append(current); current = [] }
-                lastUnix = nil
-                lastSpanS = 0
+                closeSegment()
                 continue
             }
             let rr = sample.rrIntervalsMS.filter {
                 $0 >= V18Decoder.minRRMS && $0 <= V18Decoder.maxRRMS
             }
-            // A missing RR second must break the train: otherwise a dropout
-            // can be mistaken for an uninterrupted breathing modulation.
             guard !rr.isEmpty else {
-                if !current.isEmpty { segments.append(current); current = [] }
-                lastUnix = nil
-                lastSpanS = 0
+                // A worn, still record with an empty R-R array is normal at low
+                // heart rate and is simply not a beat: it neither extends nor
+                // breaks the train on its own. The next valid beat is judged
+                // against the last valid beat, so the gap tolerance still applies.
+                // A record that carried R-R words but not one valid interval is
+                // corrupted acquisition (original production behaviour): hard break.
+                if !sample.rrIntervalsMS.isEmpty { closeSegment() }
                 continue
             }
-            if let lastUnix, (sample.unix <= lastUnix ||
-                Double(sample.unix - lastUnix) - lastSpanS > gapToleranceS) {
-                if !current.isEmpty { segments.append(current) }
-                current = []
+            // Local gap: wall-clock advance since the last valid-beat record minus
+            // that record's beat time. No cumulative surplus is carried, so earlier
+            // beat time cannot mask a later dropout. Beat times are reconstructed
+            // from R-R sums downstream; `unix` is integer seconds (sub-second
+            // evidence lives in header.timestamp and is intentionally not used
+            // here without recorded-data validation).
+            if let anchorUnix {
+                let localGapS = Double(sample.unix - anchorUnix) - anchorSpanS
+                if sample.unix <= anchorUnix || localGapS > gapToleranceS {
+                    closeSegment()
+                }
             }
             for value in rr { current.append((unix: sample.unix, rr: value)) }
-            lastUnix = sample.unix
-            lastSpanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
+            anchorUnix = sample.unix
+            anchorSpanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
         }
         if !current.isEmpty { segments.append(current) }
         return segments
@@ -688,5 +708,194 @@ enum RespirationV4Evidence {
             return diff * diff
         }
         return sqrt(Stats.mean(squared)) * 1000
+    }
+}
+
+/// Phase 4 multisource respiratory assessment comparing frozen V18 RR RSA output,
+/// V26 25 Hz PIP optical modulation, and V20 25 Hz multi-block optical modulation
+/// under V21/V22 motion-artifact and wear-state quality gates.
+/// Does NOT replace `Respiration.estimate(...)` or modify protected DayMetrics scores.
+struct RespiratoryEvidenceSummary: Equatable, Codable {
+    enum SourceAgreement: String, Codable, Equatable {
+        case corroborated
+        case singleSourceV18
+        case singleSourceOptical
+        case discordant
+        case unavailable
+    }
+
+    let deviceID: String
+    let archiveRevision: Int
+    let sleepSessionID: String
+    let v18ProductionRPM: Double?
+    let v18ValidWindows: Int
+    let v26OpticalRPM: Double?
+    let v26ValidBursts: Int
+    let v20OpticalRPM: Double?
+    let v20ValidBursts: Int
+    let rejectedNon25HzFrames: Int
+    let motionArtifactRejectedWindows: Int
+    let coverageFraction: Double
+    let agreement: SourceAgreement
+    let confidence: FeatureConfidence
+    let safeFallbackReason: String?
+
+    func belongsTo(deviceID: String?, archiveRevision: Int?, sleepSessionID: String?) -> Bool {
+        guard let sleepSessionID, self.sleepSessionID == sleepSessionID else { return false }
+        if let deviceID, !deviceID.isEmpty, self.deviceID != deviceID { return false }
+        if let archiveRevision, self.archiveRevision != archiveRevision { return false }
+        return true
+    }
+
+    static func evaluate(
+        provider: PhysiologicalFeatureProvider.Snapshot,
+        deviceID: String,
+        samples: [V18Sample],
+        session: SleepSession,
+        minArchiveRevision: Int = 0
+    ) -> RespiratoryEvidenceSummary? {
+        let sessionQuery = provider.querySleepSession(
+            expectedDeviceID: deviceID,
+            session: session,
+            minArchiveRevision: minArchiveRevision
+        )
+        guard !sessionQuery.staleOrMismatched else { return nil }
+        guard provider.clockReliable else {
+            return RespiratoryEvidenceSummary(
+                deviceID: deviceID,
+                archiveRevision: provider.archiveRevision,
+                sleepSessionID: session.lifecycleID,
+                v18ProductionRPM: nil,
+                v18ValidWindows: 0,
+                v26OpticalRPM: nil,
+                v26ValidBursts: 0,
+                v20OpticalRPM: nil,
+                v20ValidBursts: 0,
+                rejectedNon25HzFrames: 0,
+                motionArtifactRejectedWindows: 0,
+                coverageFraction: 0,
+                agreement: .unavailable,
+                confidence: .unavailable,
+                safeFallbackReason: "Band clock unreliable during capture; respiratory evidence excluded"
+            )
+        }
+
+        let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+        let rrResult = Respiration.estimate(segment)
+        let rrRPM = rrResult.breathsPerMinute
+
+        // Require complete 40s burst boundaries inside the sleep session, >=80% clean
+        // 25 Hz optical coverage, and >=80% positive wear + measured stillness (never
+        // treating missing motion or missing wear as motion-free).
+        func validBurst(_ endUnix: UInt32, isV26: Bool) -> Bool {
+            let end = Int(endUnix)
+            let start = end - 39
+            guard start >= session.startUnix, end < session.endUnix else { return false }
+            let window = start...end
+
+            var opticalClean = 0
+            var wearConfirmed = 0
+            var measuredStill = 0
+
+            for unix in window {
+                if isV26 {
+                    guard let v26 = provider.v26ByUnix[unix], v26.isClean25Hz else { return false }
+                    opticalClean += 1
+                } else {
+                    guard let v20 = provider.v20ByUnix[unix], v20.sampleRateHz == 25,
+                          !v20.hasConflictingFrames, v20.saturatedSamples == 0, v20.flatlineSlots == 0 else { return false }
+                    if v20.isConflictFreeClean25Hz { opticalClean += 1 }
+                }
+
+                guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
+                wearConfirmed += 1
+
+                let imuG = provider.imuByUnix[unix]?.centeredAccelerationRMSG
+                let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
+                let v18G = v18.dynamicAccelG
+                if let g = imuG, g > 0.08 { return false }
+                if let g = v22G, g > 0.08 { return false }
+                if let g = v18G, g > 0.08 { return false }
+                if imuG != nil || v22G != nil || v18G != nil {
+                    measuredStill += 1
+                }
+            }
+            return opticalClean >= 32 && wearConfirmed >= 32 && measuredStill >= 32
+        }
+
+        let cleanV26 = sessionQuery.v26RespiratoryBursts.filter { validBurst($0.endUnix, isV26: true) }
+        let cleanV20 = sessionQuery.v20RespiratoryBursts.filter { validBurst($0.endUnix, isV26: false) }
+        let rejectedMotion = (sessionQuery.v26RespiratoryBursts.count - cleanV26.count)
+            + (sessionQuery.v20RespiratoryBursts.count - cleanV20.count)
+
+        let rejectedNon25Hz = (session.startUnix..<session.endUnix).filter { unix in
+            if let v26 = provider.v26ByUnix[unix], v26.sampleRateHz != 25 { return true }
+            if let v20 = provider.v20ByUnix[unix], v20.sampleRateHz != 25 { return true }
+            return false
+        }.count
+
+        let v26RPM = cleanV26.isEmpty ? nil : Stats.median(cleanV26.map(\.breathsPerMinute))
+        let v20RPM = cleanV20.isEmpty ? nil : Stats.median(cleanV20.map(\.breathsPerMinute))
+        let opticalValues = [v26RPM, v20RPM].compactMap { $0 }
+
+        let agreement: SourceAgreement = {
+            if let rrRPM, !opticalValues.isEmpty {
+                let agrees = opticalValues.allSatisfy { abs($0 - rrRPM) <= 1.5 }
+                return agrees ? .corroborated : .discordant
+            }
+            if rrRPM != nil { return .singleSourceV18 }
+            if !opticalValues.isEmpty { return .singleSourceOptical }
+            return .unavailable
+        }()
+
+        let confidence: FeatureConfidence = {
+            switch agreement {
+            case .corroborated:
+                return rrResult.windows >= 5 ? .high : .moderate
+            case .singleSourceV18:
+                return rrResult.windows >= 5 ? .moderate : .low
+            case .singleSourceOptical:
+                return (cleanV26.count + cleanV20.count) >= 3 ? .moderate : .low
+            case .discordant:
+                return .low
+            case .unavailable:
+                return .unavailable
+            }
+        }()
+
+        let fallbackReason: String? = {
+            switch agreement {
+            case .corroborated:
+                return nil
+            case .singleSourceV18:
+                return rejectedNon25Hz > 0
+                    ? "Optical modulation unavailable (non-25 Hz frames excluded); using V18 RR"
+                    : "Using validated V18 RR RSA windows"
+            case .singleSourceOptical:
+                return rrResult.reason ?? "V18 RR sparse; optical modulation available as candidate only"
+            case .discordant:
+                return "Optical and V18 RR estimates differ >1.5 rpm; retaining V18 RR conservatively"
+            case .unavailable:
+                return rrResult.reason ?? "Insufficient motion-free wearing windows"
+            }
+        }()
+
+        return RespiratoryEvidenceSummary(
+            deviceID: deviceID,
+            archiveRevision: provider.archiveRevision,
+            sleepSessionID: session.lifecycleID,
+            v18ProductionRPM: rrRPM,
+            v18ValidWindows: rrResult.windows,
+            v26OpticalRPM: v26RPM,
+            v26ValidBursts: cleanV26.count,
+            v20OpticalRPM: v20RPM,
+            v20ValidBursts: cleanV20.count,
+            rejectedNon25HzFrames: rejectedNon25Hz,
+            motionArtifactRejectedWindows: rejectedMotion,
+            coverageFraction: max(sessionQuery.v18CoverageFraction, sessionQuery.v20CoverageFraction),
+            agreement: agreement,
+            confidence: confidence,
+            safeFallbackReason: fallbackReason
+        )
     }
 }

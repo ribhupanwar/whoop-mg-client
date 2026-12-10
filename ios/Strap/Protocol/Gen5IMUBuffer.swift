@@ -300,6 +300,27 @@ struct NativeIMUClassifierEvidence: Equatable {
         rows[row.unix] = row
     }
 
+    /// Merge newly decoded IMU second summaries into retained evidence,
+    /// preserving conflict resolution and the 86,400-second memory cap.
+    mutating func merge(_ other: NativeIMUClassifierEvidence) {
+        guard !other.rows.isEmpty || !other.conflicts.isEmpty else { return }
+        for conflict in other.conflicts {
+            rows.removeValue(forKey: conflict)
+            conflicts.insert(conflict)
+        }
+        for (unix, row) in other.rows where !conflicts.contains(unix) {
+            if let existing = rows[unix] {
+                if existing != row {
+                    rows.removeValue(forKey: unix)
+                    conflicts.insert(unix)
+                }
+                continue
+            }
+            guard rows.count + conflicts.count < Self.maximumSeconds else { break }
+            rows[unix] = row
+        }
+    }
+
     /// The consumer uses the same final edited sleep and detected activity
     /// intervals as the published analysis. Missing/replayed data never
     /// becomes evidence for or against a classification.

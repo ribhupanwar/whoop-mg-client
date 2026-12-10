@@ -203,7 +203,8 @@ struct SleepSession: Codable, Equatable {
     }
 
     /// Protect a previously complete, independently band-corroborated night
-    /// from a new earlier onset that is contradicted by dense wake telemetry.
+    /// from a new earlier onset that is contradicted by dense wake telemetry,
+    /// or from sub-3-minute settling-grid jitter across bounded vs multi-day windows.
     /// Do not freeze automatic boundaries: a genuinely corroborated earlier
     /// sleep period, missing/unknown telemetry, and explicit edits retain
     /// the existing behavior. This is shared by full and morning analysis.
@@ -211,20 +212,53 @@ struct SleepSession: Codable, Equatable {
                                        previous: [SleepSession],
                                        samples: [V18Sample]) -> SleepPeriod {
         let candidates = previous.filter { old in
-            !old.isEdited && old.isComplete && old.bandSleepConfirmed == true
-                && old.classification == .overnight
-                && period.startUnix < old.startUnix
-                // Detector periods are inclusive; saved sessions are exclusive.
-                // A slightly earlier observed wake must not remove independent
-                // onset evidence. Require substantial retained sleep overlap
-                // (at least half the old window and the normal minimum night).
-                && period.endUnix >= old.startUnix
-                && period.endUnix - old.startUnix + 1 >= max(SleepDetect.minSleepS,
-                    (old.endUnix - old.startUnix) / 2)
-                && SleepDetect.hasWakeDominatedPrefix(from: period.startUnix,
-                    to: old.startUnix, samples: samples)
+            guard !old.isEdited && old.isComplete && old.bandSleepConfirmed == true
+                    && old.classification == .overnight
+                    && period.startUnix != old.startUnix
+                    && period.endUnix >= old.startUnix else {
+                return false
+            }
+            // Detector periods are inclusive; saved sessions are exclusive.
+            // A slightly earlier observed wake must not remove independent
+            // onset evidence. Require substantial retained sleep overlap
+            // (at least half the old window and the normal minimum night).
+            let overlap = min(period.endUnix + 1, old.endUnix) - max(period.startUnix, old.startUnix)
+            guard overlap >= max(SleepDetect.minSleepS, (old.endUnix - old.startUnix) / 2) else {
+                return false
+            }
+            if period.startUnix < old.startUnix,
+               SleepDetect.hasWakeDominatedPrefix(from: period.startUnix,
+                                                  to: old.startUnix, samples: samples) {
+                return true
+            }
+            // Preserve exact confirmed onset across <= 180s settling-stride jitter.
+            // An earlier proposal is rejected by independent firmware sleep (2) or
+            // upright activity (3) before the saved onset; a later proposal only by
+            // upright activity (3), since sleep after the saved onset confirms it.
+            if abs(period.startUnix - old.startUnix) <= 180 {
+                let lo = min(period.startUnix, old.startUnix)
+                let hi = max(period.startUnix, old.startUnix)
+                let earlier = period.startUnix < old.startUnix
+                let hasConflictingState = samples.contains { row in
+                    lo <= row.unix && row.unix < hi
+                        && (row.sleepState == 3 || (earlier && row.sleepState == 2))
+                }
+                let hasQuietSettledAnchor = samples.contains { row in
+                    row.unix == old.startUnix
+                        && row.wearing
+                        && (35...220).contains(row.heartRate)
+                        && row.dynamicAccelG.map { $0.isFinite && (0...0.02).contains($0) } == true
+                }
+                if !hasConflictingState && hasQuietSettledAnchor {
+                    return true
+                }
+            }
+            return false
         }
         guard let old = candidates.max(by: { $0.timeInBedHours < $1.timeInBedHours }) else {
+            return period
+        }
+        guard period.endUnix - old.startUnix + 1 >= SleepDetect.minSleepS else {
             return period
         }
         // Rebuild from sensor samples over the corrected automatic window.

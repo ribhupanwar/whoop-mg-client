@@ -76,6 +76,32 @@ final class MetricTimelineTests: XCTestCase {
         XCTAssertNil(row.value(.steps))
     }
 
+    func testLatestNightScoreFallbackMatchesHomeAndRejectsInvalidValues() throws {
+        let fresh = day(10)
+        let score = SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: 67, pending: false)
+        XCTAssertEqual(score, 67)
+        let presentation = LatestNightDisplay(dateKey: fresh.dateKey, pending: false,
+            recoveryScore: nil, sleepPerformance: score, day: fresh)
+        let row = try XCTUnwrap(MetricTimeline.applyingLatestNight(
+            timeline([day(9)]), latestNight: presentation).last)
+        XCTAssertEqual(row.value(.sleepPerformance), 67)
+        XCTAssertEqual(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: 0, estimated: 67, pending: false), 0)
+        XCTAssertEqual(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: 100, estimated: 67, pending: false), 100)
+        XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: 67, pending: true))
+        XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: nil, pending: false))
+        for invalid in [Double.nan, Double.infinity, -1, 101] {
+            XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+                report: invalid, estimated: 67, pending: false))
+            XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+                report: nil, estimated: invalid, pending: false))
+        }
+    }
+
     func testDayWithoutStrengthActivityDoesNotInventZeroStrengthMinutes() {
         let points = timeline([day(10)])
         XCTAssertNil(points.last?.value(.strength),
