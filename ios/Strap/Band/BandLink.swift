@@ -325,6 +325,7 @@ final class BandLink: NSObject, ObservableObject {
     private var revisionHydrationInFlight = false
     private var revisionHydrationPending = false
     private var revisionHydratedDeviceID: String?
+    private var opticalBurstLedger = OpticalBurstReconciliationLedger()
     private static let maxPendingRevisionEntries = 4096
     private let customCaptureDirectory: URL?
     private let customArchiveURL: URL?
@@ -405,6 +406,7 @@ final class BandLink: NSObject, ObservableObject {
         durableRevisionFrameCounts = [:]
         completedOpticalBursts = []
         completedV20OpticalBursts = []
+        opticalBurstLedger.reset()
         oxygenWindowEvidence = nil
         oxygenWindowEvidenceSessionID = nil
         oxygenWindowEvidenceArchiveRevision = nil
@@ -6575,8 +6577,55 @@ final class BandLink: NSObject, ObservableObject {
         HistoryDatabase.isPersistableRevisionFrame(inner)
     }
 
+    struct OpticalBurstReconciliationLedger {
+        private(set) var currentEpoch: UInt64 = 0
+        private var liveV26: [UInt32: (epoch: UInt64, candidate: V26RespiratoryEvidence.Candidate)] = [:]
+        private var liveV20: [UInt32: (epoch: UInt64, candidate: V20OpticalRespiratoryEvidence.Candidate)] = [:]
+
+        mutating func reset() {
+            currentEpoch &+= 1
+            liveV26.removeAll()
+            liveV20.removeAll()
+        }
+
+        mutating func recordLive(
+            v26 incomingV26: [V26RespiratoryEvidence.Candidate],
+            v20 incomingV20: [V20OpticalRespiratoryEvidence.Candidate] = []
+        ) {
+            guard !incomingV26.isEmpty || !incomingV20.isEmpty else { return }
+            currentEpoch &+= 1
+            let epoch = currentEpoch
+            for item in incomingV26 { liveV26[item.endUnix] = (epoch, item) }
+            for item in incomingV20 { liveV20[item.endUnix] = (epoch, item) }
+        }
+
+        mutating func reconcile(
+            authoritativeV26: [V26RespiratoryEvidence.Candidate],
+            authoritativeV20: [V20OpticalRespiratoryEvidence.Candidate],
+            minLiveEpochExclusive: UInt64,
+            maxPerRevision: Int = 2048
+        ) -> (v26: [V26RespiratoryEvidence.Candidate], v20: [V20OpticalRespiratoryEvidence.Candidate]) {
+            liveV26 = liveV26.filter { $0.value.epoch > minLiveEpochExclusive }
+            liveV20 = liveV20.filter { $0.value.epoch > minLiveEpochExclusive }
+
+            var mergedV26: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
+            for item in authoritativeV26 { mergedV26[item.endUnix] = item }
+            for (endUnix, entry) in liveV26 { mergedV26[endUnix] = entry.candidate }
+
+            var mergedV20: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
+            for item in authoritativeV20 { mergedV20[item.endUnix] = item }
+            for (endUnix, entry) in liveV20 { mergedV20[endUnix] = entry.candidate }
+
+            return (
+                Array(mergedV26.values.sorted { $0.endUnix < $1.endUnix }.suffix(maxPerRevision)),
+                Array(mergedV20.values.sorted { $0.endUnix < $1.endUnix }.suffix(maxPerRevision))
+            )
+        }
+    }
+
     private func mergeCompletedOpticalBursts(_ incoming: [V26RespiratoryEvidence.Candidate]) {
         guard !incoming.isEmpty else { return }
+        opticalBurstLedger.recordLive(v26: incoming)
         var byEnd: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
         for item in completedOpticalBursts { byEnd[item.endUnix] = item }
         for item in incoming { byEnd[item.endUnix] = item }
@@ -6585,10 +6634,25 @@ final class BandLink: NSObject, ObservableObject {
 
     private func mergeCompletedV20OpticalBursts(_ incoming: [V20OpticalRespiratoryEvidence.Candidate]) {
         guard !incoming.isEmpty else { return }
+        opticalBurstLedger.recordLive(v26: [], v20: incoming)
         var byEnd: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
         for item in completedV20OpticalBursts { byEnd[item.endUnix] = item }
         for item in incoming { byEnd[item.endUnix] = item }
         completedV20OpticalBursts = Array(byEnd.values.sorted { $0.endUnix < $1.endUnix }.suffix(2048))
+    }
+
+    private func reconcilePublishedOpticalBursts(
+        authoritativeV26: [V26RespiratoryEvidence.Candidate],
+        authoritativeV20: [V20OpticalRespiratoryEvidence.Candidate],
+        minLiveEpochExclusive: UInt64
+    ) {
+        let reconciled = opticalBurstLedger.reconcile(
+            authoritativeV26: authoritativeV26,
+            authoritativeV20: authoritativeV20,
+            minLiveEpochExclusive: minLiveEpochExclusive
+        )
+        completedOpticalBursts = reconciled.v26
+        completedV20OpticalBursts = reconciled.v20
     }
 
     func hydrateRevisionEvidenceIfNeeded() {
@@ -6610,6 +6674,7 @@ final class BandLink: NSObject, ObservableObject {
         revisionHydrationPending = false
         revisionHydrationGeneration += 1
         let capturedGeneration = revisionHydrationGeneration
+        let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
         revisionHydrationInFlight = true
         archiveWriter.revisionEvidenceWithOpticalBursts(
@@ -6634,13 +6699,17 @@ final class BandLink: NSObject, ObservableObject {
             }
             switch result {
             case .success(let snapshot):
+                let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
                 self.revisionHydratedDeviceID = capturedDeviceID
                 let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
                 if self.durableRevisionFrameCounts != mappedCounts {
                     self.durableRevisionFrameCounts = mappedCounts
                 }
-                self.mergeCompletedOpticalBursts(snapshot.opticalV26Bursts)
-                self.mergeCompletedV20OpticalBursts(snapshot.opticalV20Bursts)
+                self.reconcilePublishedOpticalBursts(
+                    authoritativeV26: snapshot.opticalV26Bursts,
+                    authoritativeV20: snapshot.opticalV20Bursts,
+                    minLiveEpochExclusive: capturedBurstEpoch
+                )
                 if !snapshot.recentFrames.isEmpty {
                     self.retainedDeepFrames = snapshot.recentFrames
                     self.retainedDeepFramesDeviceID = capturedDeviceID
@@ -6662,14 +6731,12 @@ final class BandLink: NSObject, ObservableObject {
                         }
                     }
                     self.completedIMUClassifierEvidence.merge(rehydratedIMU)
-                    self.mergeCompletedOpticalBursts(rehydratedDeep.respiratoryEvidence.acceptedBursts)
-                    self.mergeCompletedV20OpticalBursts(rehydratedDeep.v20RespiratoryEvidence.acceptedBursts)
                     if let latestEcg, self.passiveECG == nil {
                         self.passiveECG = latestEcg
                     }
                 }
                 self.syncRecoveryAuditState()
-                if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty {
+                if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || hadPublishedBursts {
                     self.refreshRetainedDeepEvidenceReports(
                         expectedDeviceID: capturedDeviceID,
                         expectedGeneration: capturedGeneration,
@@ -6683,6 +6750,13 @@ final class BandLink: NSObject, ObservableObject {
                 }
             case .failure(let error):
                 self.revisionHydratedDeviceID = nil
+                self.reconcilePublishedOpticalBursts(
+                    authoritativeV26: [],
+                    authoritativeV20: [],
+                    minLiveEpochExclusive: capturedBurstEpoch
+                )
+                self.respiratoryEvidenceSummary = nil
+                self.opticalRRComparison = nil
                 self.syncRecoveryAuditState()
                 BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
                 if self.revisionHydrationPending {
@@ -6886,6 +6960,10 @@ final class BandLink: NSObject, ObservableObject {
     func setPreferredBandIDForTesting(_ id: String?) {
         preferredBandID = id
         resetPublishedRevisionTelemetry(incrementGeneration: true)
+    }
+
+    func forceHydrateRevisionEvidenceForTesting() {
+        hydrateRevisionEvidenceSnapshot(force: true)
     }
 
     func setBackgroundSyncCompletionForTesting(_ completion: @escaping (Bool) -> Void) {
