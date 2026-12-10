@@ -69,7 +69,7 @@ final class DailyBLEInterruptionRecoveryRegressionTests: XCTestCase {
         XCTAssertEqual(
             integrity.noteHistoryEnd(
                 token: token, declaredExpectedFrames: 10,
-                observedRawFrames: 8, uniqueValidatedRecords: 8),
+                observedRawFrames: 8, distinctTransportFrames: 8, uniqueValidatedRecords: 8),
             .persistOnlyIncomplete(deficit: 2, allowRetryRecovery: true))
         XCTAssertEqual(integrity.missingPacketCount, 2)
 
@@ -82,7 +82,7 @@ final class DailyBLEInterruptionRecoveryRegressionTests: XCTestCase {
         XCTAssertEqual(
             integrity.noteHistoryEnd(
                 token: token, declaredExpectedFrames: 10,
-                observedRawFrames: 10, uniqueValidatedRecords: 10),
+                observedRawFrames: 10, distinctTransportFrames: 10, uniqueValidatedRecords: 10),
             .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
         XCTAssertEqual(integrity.missingPacketCount, 0)
         XCTAssertEqual(integrity.recoveredMissingCount, 2)
@@ -115,20 +115,20 @@ final class DailyBLEInterruptionRecoveryRegressionTests: XCTestCase {
         let token: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
         let decision = integrity.noteHistoryEnd(
             token: token, declaredExpectedFrames: 5,
-            observedRawFrames: 5, uniqueValidatedRecords: 5)
+            observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5)
         XCTAssertEqual(decision, .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
 
         XCTAssertEqual(
             integrity.noteHistoryEnd(
                 token: token, declaredExpectedFrames: 5,
-                observedRawFrames: 5, uniqueValidatedRecords: 5),
+                observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5),
             .ignoreDuplicateInFlight)
 
         integrity.markTokenAcknowledged(token)
         XCTAssertEqual(
             integrity.noteHistoryEnd(
                 token: token, declaredExpectedFrames: 5,
-                observedRawFrames: 5, uniqueValidatedRecords: 5),
+                observedRawFrames: 5, distinctTransportFrames: 5, uniqueValidatedRecords: 5),
             .ignoreAlreadyAcknowledged)
         XCTAssertEqual(integrity.duplicateHistoryEndCount, 2)
 
@@ -155,12 +155,12 @@ final class DailyBLEInterruptionRecoveryRegressionTests: XCTestCase {
         let token: [UInt8] = [9, 9, 9, 9, 9, 9, 9, 9]
         _ = integrity.noteHistoryEnd(
             token: token, declaredExpectedFrames: 6,
-            observedRawFrames: 6, uniqueValidatedRecords: 6)
+            observedRawFrames: 6, distinctTransportFrames: 6, uniqueValidatedRecords: 6)
         integrity.markTokenPersistenceOrAckFailed(token, reason: "disk error")
         XCTAssertEqual(
             integrity.noteHistoryEnd(
                 token: token, declaredExpectedFrames: 6,
-                observedRawFrames: 6, uniqueValidatedRecords: 6),
+                observedRawFrames: 6, distinctTransportFrames: 6, uniqueValidatedRecords: 6),
             .persistAndAcknowledge(allowHardwareAck: true, allowRetryRecovery: false))
 
         try FileManager.default.removeItem(at: writer.databaseURL)
