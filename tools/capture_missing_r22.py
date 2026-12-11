@@ -77,6 +77,7 @@ class R22State(BridgeState):
         self.history = defaultdict(Counter)
         self.latest = {}
         self.r22_shapes = defaultdict(Counter)
+        self.r22_valid = Counter()
         self.r22_fresh = Counter()
         self.fresh_cutoff = None
 
@@ -100,19 +101,22 @@ class R22State(BridgeState):
         if record is None or not stamp:
             self.r22_shapes[self.phase]["invalid_identity"] += 1
             return
+        self.r22_valid[self.phase] += 1
         tag = f"v{inner[13]}/sub{inner[14]}"
-        shape = tag + (":known" if record.has_known_layout else ":opaque")
+        known = bool(getattr(record, "has_known_layout", False))
+        shape = tag + (":known" if known else ":opaque")
         self.r22_shapes[self.phase][shape] += 1
         if self.fresh_cutoff is not None and stamp >= self.fresh_cutoff:
             self.r22_fresh[self.phase] += 1
         self.marker("r22_observed", phase=self.phase, layout=tag,
-                    known=record.has_known_layout, record_unix=stamp,
+                    known=known, record_unix=stamp,
                     after_cutoff=(self.fresh_cutoff is not None and stamp >= self.fresh_cutoff))
 
     def snapshot(self, phase):
         return {"history_by_revision": dict(self.history[phase]),
                 "latest_record_unix": self.latest.get(phase),
                 "r22_shapes": dict(self.r22_shapes[phase]),
+                "r22_valid_records": self.r22_valid[phase],
                 "r22_after_cutoff": self.r22_fresh[phase]}
 
 
@@ -231,9 +235,11 @@ async def run_experiment(session, pending, seconds):
            or readings[k].get("stored_policy") != v for k, v in EXPECTED.items()):
         raise RuntimeError("Current configuration differs from verified baseline; no writes")
     base = await peek(session, "baseline", 15)
-    if base["r22_shapes"]:
+    if base["r22_valid_records"]:
         print("R22 already observed in baseline; no setting change needed.")
         return 0
+    if base["r22_shapes"]:
+        raise RuntimeError("Malformed R22-like frames in baseline; inspect before any SET")
     state.data_range_info = None
     range_ack = await asyncio.wait_for(session.send_command_and_await_ack(34, force_response=True), 15)
     empty = bool(range_ack and range_ack.is_success and state.data_range_info
