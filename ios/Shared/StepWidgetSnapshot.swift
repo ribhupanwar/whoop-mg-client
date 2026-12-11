@@ -66,6 +66,8 @@ struct HealthWidgetSnapshot: Codable, Equatable {
     var stressObservedAt: Date? = nil
     // Unknown in legacy snapshots; saving does not prove a battery observation.
     var batteryObservedAt: Date? = nil
+    var hrv: Double? = nil
+    var rhr: Double? = nil
 
     func isForDay(_ date: Date, calendar: Calendar = .current) -> Bool {
         let formatter = DateFormatter()

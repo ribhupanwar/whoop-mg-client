@@ -11,7 +11,8 @@ extension AppStore {
         oxygenAssessment: OxygenPipelineAssessment? = nil,
         respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
         expectedDeviceID: String? = nil,
-        expectedArchiveRevision: Int? = nil
+        expectedArchiveRevision: Int? = nil,
+        dailyVitals: DailyMetricPresentation? = nil
     ) -> HealthMonitorSnapshot {
         guard let summary, !summary.latestSleepPublicationPending,
               let session = summary.latestSleepSession else {
@@ -20,7 +21,8 @@ extension AppStore {
                 session: nil,
                 analyzing: analyzing,
                 oxygenAssessment: nil,
-                respiratoryAssessment: nil
+                respiratoryAssessment: nil,
+                dailyVitals: dailyVitals
             )
         }
         // Reject stale assessments whose device, archive revision, or canonical
@@ -49,7 +51,8 @@ extension AppStore {
                 session: session,
                 analyzing: analyzing,
                 oxygenAssessment: scopedOxygen,
-                respiratoryAssessment: scopedRespiratory
+                respiratoryAssessment: scopedRespiratory,
+                dailyVitals: dailyVitals
             )
         }
         return HealthMonitor.make(
@@ -57,7 +60,8 @@ extension AppStore {
             session: session,
             analyzing: analyzing,
             oxygenAssessment: scopedOxygen,
-            respiratoryAssessment: scopedRespiratory
+            respiratoryAssessment: scopedRespiratory,
+            dailyVitals: dailyVitals
         )
     }
 
