@@ -541,4 +541,38 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(exhausted, .persistOnlyIncomplete(deficit: 7, allowRetryRecovery: false))
         XCTAssertTrue(tracker.hasUnrecoverableMissing)
     }
+
+    func testRestoredSessionCyclesStaleNotifyingCCCDBeforeConfirmingSubscription() {
+        var rearm = RestoredCCCDRearmTracker()
+        var gate = BandDiscoverySubscriptionGate()
+        gate.notePrimaryServiceDiscovered()
+        gate.noteCommandWriteDiscovered()
+
+        // Fresh connection: already-notifying characteristic is accepted, non-notifying requests enable.
+        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.data, isNotifying: false), .enableNotify)
+        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.commandFrom, isNotifying: true), .alreadyActive)
+
+        // Restored session (willRestoreState): CoreBluetooth reports isNotifying == true even when
+        // FD4B0005 / FD4B0003 delivery is stale. Must force off->on cycle before readiness.
+        rearm.markRestoredSessionNeedsRearm()
+        for uuid in [BandUUID.commandFrom, BandUUID.data] {
+            XCTAssertEqual(rearm.actionOnDiscovery(uuid: uuid, isNotifying: true), .cycleOffThenOn)
+            gate.noteNotifiableDiscovered(uuid, isNotifying: false)
+        }
+        XCTAssertFalse(gate.isSubscriptionReadyForHelloConfirmation)
+
+        // Off callback triggers re-enable exactly once per characteristic.
+        XCTAssertTrue(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.data, isNotifying: false))
+        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.data, isNotifying: false))
+        XCTAssertTrue(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: false))
+
+        // On callbacks confirm real active delivery and unblock readiness.
+        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.data, isNotifying: true))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertFalse(gate.isSubscriptionReadyForHelloConfirmation)
+
+        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: true))
+        gate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
+        XCTAssertTrue(gate.isSubscriptionReadyForHelloConfirmation)
+    }
 }

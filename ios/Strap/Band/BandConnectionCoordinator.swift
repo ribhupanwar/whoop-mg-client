@@ -381,3 +381,49 @@ struct BandRestoredStateCoordinator: Equatable {
             && restored.stateRaw == CBPeripheralState.connecting.rawValue
     }
 }
+
+/// Forces one explicit `setNotifyValue(false)` -> `setNotifyValue(true)` CCCD cycle
+/// for restored peripherals whose CoreBluetooth characteristics report `isNotifying == true`
+/// without delivering active notifications (proven in Dec 11 `ble-diagnostics.log` after
+/// `willRestoreState`, and independently corroborated by NOOP #613).
+struct RestoredCCCDRearmTracker: Equatable {
+    enum DiscoveryAction: Equatable {
+        case alreadyActive
+        case enableNotify
+        case cycleOffThenOn
+    }
+
+    private(set) var needsRearm = false
+    private(set) var pendingOffUUIDs: Set<CBUUID> = []
+
+    mutating func markRestoredSessionNeedsRearm() {
+        needsRearm = true
+        pendingOffUUIDs.removeAll()
+    }
+
+    mutating func reset() {
+        needsRearm = false
+        pendingOffUUIDs.removeAll()
+    }
+
+    mutating func clearPending(_ uuid: CBUUID) {
+        pendingOffUUIDs.remove(uuid)
+    }
+
+    mutating func actionOnDiscovery(uuid: CBUUID, isNotifying: Bool) -> DiscoveryAction {
+        guard isNotifying else { return .enableNotify }
+        if needsRearm {
+            pendingOffUUIDs.insert(uuid)
+            return .cycleOffThenOn
+        }
+        return .alreadyActive
+    }
+
+    mutating func shouldReenableAfterNotifyState(uuid: CBUUID, isNotifying: Bool) -> Bool {
+        if !isNotifying {
+            return pendingOffUUIDs.remove(uuid) != nil
+        }
+        pendingOffUUIDs.remove(uuid)
+        return false
+    }
+}

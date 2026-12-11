@@ -1155,6 +1155,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private var generationGate = BandConnectionGenerationGate()
     private var restorationCoordinator = BandRestoredStateCoordinator()
+    private var restoredCCCDRearm = RestoredCCCDRearmTracker()
     private var discoveryGate = BandDiscoverySubscriptionGate()
     private var restoredConnectingDeadline: DispatchWorkItem?
     private var singleFlightConnectTargetID: UUID?
@@ -4020,6 +4021,7 @@ final class BandLink: NSObject, ObservableObject {
     func unpair() {
         explicitlyDisconnected = true
         restorationCoordinator.clear()
+        restoredCCCDRearm.reset()
         restoredConnectingDeadline?.cancel()
         restoredConnectingDeadline = nil
         lastDisconnectionReason = .unpaired
@@ -4167,6 +4169,7 @@ final class BandLink: NSObject, ObservableObject {
     func disconnect() {
         explicitlyDisconnected = true
         restorationCoordinator.clear()
+        restoredCCCDRearm.reset()
         restoredConnectingDeadline?.cancel()
         restoredConnectingDeadline = nil
         lastDisconnectionReason = .explicitDisconnect
@@ -5098,6 +5101,7 @@ final class BandLink: NSObject, ObservableObject {
         handshakeDeadline?.cancel()
         handshakeDeadline = nil
         helloExchange = nil
+        restoredCCCDRearm.reset()
         hrBondConfirmed = true
         deviceSetupPhase = nil
         handshakeFailureCountedOnLink = false
@@ -8621,6 +8625,7 @@ extension BandLink: CBCentralManagerDelegate {
             wantsConnection = true
             peripheral = restored
             restored.delegate = self
+            restoredCCCDRearm.markRestoredSessionNeedsRearm()
             bandName = restored.name ?? preferredBandName
             status = .connecting(bandName ?? "Restored strap")
             transportLifecycle = .restoring(peripheralID: restored.identifier, awaitingPowerOn: true)
@@ -8631,6 +8636,7 @@ extension BandLink: CBCentralManagerDelegate {
             wantsConnection = true
             peripheral = restored
             restored.delegate = self
+            restoredCCCDRearm.markRestoredSessionNeedsRearm()
             bandName = restored.name ?? preferredBandName
             status = .connecting(bandName ?? "Restored strap")
             centralManager(central, didConnect: restored)
@@ -8638,6 +8644,7 @@ extension BandLink: CBCentralManagerDelegate {
             wantsConnection = true
             peripheral = restored
             restored.delegate = self
+            restoredCCCDRearm.markRestoredSessionNeedsRearm()
             bandName = restored.name ?? preferredBandName
             status = .connecting(bandName ?? "Restored strap")
             transportLifecycle = .connecting(attempt: max(1, reconnectAttempt + 1))
@@ -8681,6 +8688,7 @@ extension BandLink: CBCentralManagerDelegate {
                 }
             } else {
                 restorationCoordinator.clear()
+                restoredCCCDRearm.reset()
             }
             if !explicitlyDisconnected, !pickerMode, pendingPairID == nil, bondRecoveryPausedAt == nil,
                wantsConnection || preferredBandID != nil {
@@ -8694,6 +8702,7 @@ extension BandLink: CBCentralManagerDelegate {
             lastDisconnectionReason = .bluetoothPoweredOff
             bluetoothInterruptedAt = Date()
             restorationCoordinator.clear()
+            restoredCCCDRearm.reset()
             resetLink()
             isLiveSession = false
             sessionStartedUnix = nil
@@ -8855,6 +8864,7 @@ extension BandLink: CBCentralManagerDelegate {
             return
         }
         restorationCoordinator.clear()
+        restoredCCCDRearm.reset()
         if pendingPairID != nil {
             abortPendingPair(error?.localizedDescription ?? "Could not pair selected band.")
             return
@@ -8896,6 +8906,7 @@ extension BandLink: CBCentralManagerDelegate {
             return
         }
         restorationCoordinator.clear()
+        restoredCCCDRearm.reset()
         if pendingPairID != nil {
             abortPendingPair(lastMessage ?? error?.localizedDescription ?? "Selected band disconnected before pairing completed.")
             return
@@ -9053,11 +9064,17 @@ extension BandLink: CBPeripheralDelegate {
                 if BandUUID.notifiable.contains(characteristic.uuid),
                    !notifyCharacteristics.contains(where: { $0.uuid == characteristic.uuid }) {
                     notifyCharacteristics.append(characteristic)
-                    discoveryGate.noteNotifiableDiscovered(characteristic.uuid, isNotifying: characteristic.isNotifying)
-                    if characteristic.isNotifying {
+                    switch restoredCCCDRearm.actionOnDiscovery(uuid: characteristic.uuid, isNotifying: characteristic.isNotifying) {
+                    case .alreadyActive:
+                        discoveryGate.noteNotifiableDiscovered(characteristic.uuid, isNotifying: true)
                         subscribed.insert(characteristic.uuid)
-                    } else {
+                    case .enableNotify:
+                        discoveryGate.noteNotifiableDiscovered(characteristic.uuid, isNotifying: false)
                         peripheral.setNotifyValue(true, for: characteristic)
+                    case .cycleOffThenOn:
+                        discoveryGate.noteNotifiableDiscovered(characteristic.uuid, isNotifying: false)
+                        BLEDiagnosticLog.shared.log("restored CCCD off->on re-arm uuid=\(characteristic.uuid.uuidString) gen=\(linkGeneration)")
+                        peripheral.setNotifyValue(false, for: characteristic)
                     }
                 }
             }
@@ -9083,6 +9100,7 @@ extension BandLink: CBPeripheralDelegate {
             return
         }
         if let error {
+            restoredCCCDRearm.clearPending(characteristic.uuid)
             if characteristic.uuid == BandUUID.heartRateMeasurement {
                 hrResubscribePending = false
             }
@@ -9106,6 +9124,13 @@ extension BandLink: CBPeripheralDelegate {
                     lastDisconnectionReason = .notificationSubscriptionFailed(error.localizedDescription)
                 }
             }
+            return
+        }
+        if restoredCCCDRearm.shouldReenableAfterNotifyState(uuid: characteristic.uuid, isNotifying: characteristic.isNotifying) {
+            subscribed.remove(characteristic.uuid)
+            discoveryGate.noteSubscriptionState(characteristic.uuid, isNotifying: false)
+            BLEDiagnosticLog.shared.log("restored CCCD re-enabling uuid=\(characteristic.uuid.uuidString) gen=\(linkGeneration)")
+            peripheral.setNotifyValue(true, for: characteristic)
             return
         }
         if characteristic.isNotifying {
