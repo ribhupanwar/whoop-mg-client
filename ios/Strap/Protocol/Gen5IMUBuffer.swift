@@ -21,10 +21,33 @@ struct Gen5IMUBuffer: Equatable {
     }
 
     struct RawMetadata: Equatable {
-        // Preserve exact unclassified header bytes. Do not label them as ODR,
-        // sensor range or bias until the parser load widths/offsets are verified.
+        // Offsets verified against WHOOP 5.83.0 RawDataPacketRev21 (__swift5_fieldmd @ 0x10ace6998)
+        // and physical WHOOP 5.0 (50.43.1.0) captures. Existing sample scales remain fixed
+        // until the firmware range-enum table is independently verified.
         let accelPrefix: [UInt8] // inner 13..<20
         let gyroPrefix: [UInt8] // inner 620..<632
+
+        var imuPeripheral: UInt8? { accelPrefix.first }
+        var accelODRHz: UInt16? {
+            guard accelPrefix.count >= 3 else { return nil }
+            return UInt16(accelPrefix[1]) | (UInt16(accelPrefix[2]) << 8)
+        }
+        var accelRangeRaw: UInt8? { accelPrefix.count >= 6 ? accelPrefix[5] : nil }
+        var accelFlagsRaw: UInt8? { accelPrefix.count >= 7 ? accelPrefix[6] : nil }
+
+        var gyroODRHz: UInt16? {
+            guard gyroPrefix.count >= 2 else { return nil }
+            return UInt16(gyroPrefix[0]) | (UInt16(gyroPrefix[1]) << 8)
+        }
+        var gyroRangeRaw: UInt8? { gyroPrefix.count >= 5 ? gyroPrefix[4] : nil }
+        var gyroFlagsRaw: UInt8? { gyroPrefix.count >= 6 ? gyroPrefix[5] : nil }
+        var gyroBiasRaw: (x: Int16, y: Int16, z: Int16)? {
+            guard gyroPrefix.count >= 12 else { return nil }
+            func i16(_ offset: Int) -> Int16 {
+                Int16(bitPattern: UInt16(gyroPrefix[offset]) | (UInt16(gyroPrefix[offset + 1]) << 8))
+            }
+            return (i16(6), i16(8), i16(10))
+        }
 
         var summary: String {
             func hex(_ bytes: [UInt8]) -> String {

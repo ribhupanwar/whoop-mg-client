@@ -307,12 +307,14 @@ final class HistoricalArchiveWriter {
         let opticalV20Bursts: [V20OpticalRespiratoryEvidence.Candidate]
     }
 
-    /// Load durable counts, bounded chronological frame tail, AND full-night bounded
+    /// Load durable counts, bounded chronological or exact-window frames, AND full-night bounded
     /// optical respiratory bursts strictly scoped to one concrete device identity.
     func revisionEvidenceWithOpticalBursts(
         source: String,
         revisions: [UInt8] = [16, 17, 20, 21, 22, 26],
         limitPerRevision: Int = 64,
+        windowStartUnix: Int64? = nil,
+        windowEndUnixExclusive: Int64? = nil,
         burstLimit: Int = 2048,
         completion: @escaping (Result<RevisionEvidenceSnapshotResult, Error>) -> Void
     ) {
@@ -339,7 +341,29 @@ final class HistoricalArchiveWriter {
                 self.pendingOpticalRebuildSources.remove(source)
                 self.lastOpticalRebuildErrorBySource.removeValue(forKey: source)
                 let counts = try db.revisionEvidenceCounts(source: source)
-                let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                let frames: [[UInt8]]
+                if let start = windowStartUnix, let end = windowEndUnixExclusive, end > start {
+                    frames = try db.revisionFramesInWindow(
+                        source: source,
+                        revisions: revisions,
+                        startUnix: start,
+                        endUnixExclusive: end,
+                        maxFramesPerRevision: limitPerRevision
+                    )
+                } else if limitPerRevision > 512,
+                          let newest = try db.latestRevisionEpoch(source: source, revisions: revisions) {
+                    let horizon = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
+                    let start = max(0, newest - horizon)
+                    frames = try db.revisionFramesInWindow(
+                        source: source,
+                        revisions: revisions,
+                        startUnix: start,
+                        endUnixExclusive: newest + 1,
+                        maxFramesPerRevision: limitPerRevision
+                    )
+                } else {
+                    frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                }
                 let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
                 return RevisionEvidenceSnapshotResult(
                     counts: counts,
