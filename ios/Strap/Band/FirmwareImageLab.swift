@@ -18,6 +18,21 @@ struct FirmwareImageInspection: Equatable, Sendable {
     let name: String
     let byteCount: Int
     let sha256: String
+    enum ChecksumMatch: Equatable {
+        case invalid, different, matching
+    }
+
+    /// Compare an independently supplied digest. A match verifies integrity
+    /// against that digest only. The publisher still needs a trusted signature.
+    func compareSHA256(_ expected: String) -> ChecksumMatch {
+        let normalized = expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.utf8.count == 64,
+              normalized.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return .invalid
+        }
+        return normalized == sha256 ? .matching : .different
+    }
+
     var chunkCount: Int {
         (byteCount + Self.plannedChunkBytes - 1) / Self.plannedChunkBytes
     }
@@ -52,7 +67,7 @@ struct FirmwareImageInspection: Equatable, Sendable {
 /// verified or installed image.
 struct FirmwareDryRun {
     enum Phase: Equatable {
-        case idle, staging, awaitingVerification, verified, committed, failed, commitUnknown
+        case idle, staging, awaitingVerification, verified, committed, failed, commitUnknown, postUpdateVerified
     }
     enum CommitReply { case accepted, rejected, unknown }
     let image: FirmwareImageInspection
@@ -101,5 +116,16 @@ struct FirmwareDryRun {
         case .staging, .awaitingVerification, .verified: phase = .failed
         default: break
         }
+    }
+
+    @discardableResult
+    mutating func verifyAfterRestart(expectedFirmware: String, observedFirmware: String?,
+                                     sameBand: Bool, authenticatedLink: Bool,
+                                     newDurableHistoryRecords: Int) -> Bool {
+        guard phase == .committed || phase == .commitUnknown,
+              !expectedFirmware.isEmpty, observedFirmware == expectedFirmware,
+              sameBand, authenticatedLink, newDurableHistoryRecords > 0 else { return false }
+        phase = .postUpdateVerified
+        return true
     }
 }

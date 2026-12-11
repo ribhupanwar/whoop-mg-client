@@ -18,6 +18,15 @@ final class FirmwareImageLabTests: XCTestCase {
         XCTAssertEqual(try FirmwareImageInspection.inspect(url).byteCount, 3)
     }
 
+    func testExpectedSHA256RequiresAnExactWellFormedDigest() throws {
+        let image = try FirmwareImageInspection(name: "sample", data: Data("abc".utf8))
+        XCTAssertEqual(image.compareSHA256("  " + image.sha256.uppercased() + "\n"), .matching)
+        XCTAssertEqual(image.compareSHA256(String(repeating: "0", count: 64)), .different)
+        XCTAssertEqual(image.compareSHA256(String(repeating: "g", count: 64)), .invalid)
+        XCTAssertEqual(image.compareSHA256(String(image.sha256.dropLast())), .invalid)
+        XCTAssertEqual(image.compareSHA256("SHA-256: " + image.sha256), .invalid)
+    }
+
     func testSyntheticTransferAndUnknownCommitCannotRetry() throws {
         let image = try FirmwareImageInspection(name: "dummy", data: Data(count: 129))
         var run = FirmwareDryRun(image: image)
@@ -50,5 +59,28 @@ final class FirmwareImageLabTests: XCTestCase {
         cancelled.cancel()
         XCTAssertEqual(cancelled.phase, .failed)
         XCTAssertFalse(cancelled.acknowledgeChunk(offset: 0, count: 128, accepted: true))
+    }
+
+    func testPostUpdateSimulationRequiresMatchingVersionLinkAndNewDurableHistory() throws {
+        let image = try FirmwareImageInspection(name: "dummy", data: Data(count: 1))
+        var run = FirmwareDryRun(image: image)
+        XCTAssertTrue(run.start(simulatedBattery: 80, simulatedReady: true))
+        XCTAssertTrue(run.acknowledgeChunk(offset: 0, count: 1, accepted: true))
+        run.verify(simulatedAcceptance: true)
+        XCTAssertFalse(run.verifyAfterRestart(expectedFirmware: "50.1.2.3", observedFirmware: "50.1.2.3",
+            sameBand: true, authenticatedLink: true, newDurableHistoryRecords: 1))
+        run.commit(confirmed: true, reply: .unknown)
+        XCTAssertFalse(run.verifyAfterRestart(expectedFirmware: "50.1.2.3", observedFirmware: "50.1.2.2",
+            sameBand: true, authenticatedLink: true, newDurableHistoryRecords: 1))
+        XCTAssertFalse(run.verifyAfterRestart(expectedFirmware: "50.1.2.3", observedFirmware: "50.1.2.3",
+            sameBand: false, authenticatedLink: true, newDurableHistoryRecords: 1))
+        XCTAssertFalse(run.verifyAfterRestart(expectedFirmware: "50.1.2.3", observedFirmware: "50.1.2.3",
+            sameBand: true, authenticatedLink: false, newDurableHistoryRecords: 1))
+        XCTAssertFalse(run.verifyAfterRestart(expectedFirmware: "50.1.2.3", observedFirmware: "50.1.2.3",
+            sameBand: true, authenticatedLink: true, newDurableHistoryRecords: 0))
+        XCTAssertEqual(run.phase, .commitUnknown)
+        XCTAssertTrue(run.verifyAfterRestart(expectedFirmware: "50.1.2.3", observedFirmware: "50.1.2.3",
+            sameBand: true, authenticatedLink: true, newDurableHistoryRecords: 1))
+        XCTAssertEqual(run.phase, .postUpdateVerified)
     }
 }
