@@ -40,6 +40,43 @@ final class DataRangeResponseTests: XCTestCase {
         return body
     }
 
+    func testBandLinkRangeHandlerRejectsWrongRouteWrongSequenceAndDuplicate() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.sqlite"))
+        func reply(_ origin: UInt8, write: UInt32) -> [UInt8] {
+            [0x24, 1, BandCommand.getDataRange.rawValue, origin, 1] + makePayload(writeP: write)
+        }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.armHistoryRangePreflightForTesting(sequence: 42)
+        let original = band.lastDataRangeResponse
+        let originalClock = band.lastClockDriftObservation
+        band.feedHistoryCommandReplyForTesting(reply(41, write: 150))
+        XCTAssertEqual(band.lastDataRangeResponse, original)
+        XCTAssertEqual(band.lastClockDriftObservation, originalClock)
+        band.feedHistoryCommandReplyForTesting(reply(42, write: 150), onCommandRoute: false)
+        XCTAssertEqual(band.lastDataRangeResponse, original)
+        XCTAssertEqual(band.lastClockDriftObservation, originalClock)
+
+        band.feedHistoryCommandReplyForTesting(reply(42, write: 130))
+        XCTAssertEqual(band.lastDataRangeResponse?.writePage, 130)
+        let acceptedClock = band.lastClockDriftObservation
+        band.feedHistoryCommandReplyForTesting(reply(42, write: 170))
+        XCTAssertEqual(band.lastDataRangeResponse?.writePage, 130)
+        XCTAssertEqual(band.lastClockDriftObservation, acceptedClock)
+
+        // A newly armed drain must not accept the old query's response.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.armHistoryRangePreflightForTesting(sequence: 43)
+        band.feedHistoryCommandReplyForTesting(reply(42, write: 180))
+        XCTAssertEqual(band.lastDataRangeResponse?.writePage, 130)
+        band.feedHistoryCommandReplyForTesting(reply(43, write: 140))
+        XCTAssertEqual(band.lastDataRangeResponse?.writePage, 140)
+    }
+
     func testDecodeValidPayload() {
         let payload = makePayload()
         guard let res = DataRangeResponse.decode(payload) else {
