@@ -512,6 +512,8 @@ class CaptureReplay:
 
     @staticmethod
     def _hex(value: object) -> bytes | None:
+        if isinstance(value, bytes):
+            return value
         try:
             return bytes.fromhex(str(value))
         except (ValueError, TypeError):
@@ -527,53 +529,62 @@ class CaptureReplay:
             except json.JSONDecodeError:
                 self.corrupt_lines += 1
                 continue
-            if not isinstance(obj, dict):
-                continue
-            if "marker" in obj:
-                self.markers.append(obj)
-                if self.firmware is None and obj.get("firmware"):
-                    self.firmware = str(obj["firmware"])
-                continue
-            if "chunk" in obj:
-                raw = self._hex(obj.get("chunk"))
-                if raw is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                self._feed_transport(characteristic, raw, "chunk")
-                continue
-            if obj.get("event") == "notify" and "hex" in obj:
-                raw = self._hex(obj.get("hex"))
-                if raw is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                self._feed_transport(characteristic, raw, "event_notify")
-                continue
-            if isinstance(obj.get("frame"), dict):
-                frame = obj["frame"]
-                inner = self._hex(frame.get("inner"))
-                if inner is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(frame.get("uuid", "")))
-                self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True, crc_verified=False)
-                continue
-            if obj.get("event") == "frame" and "inner_hex" in obj:
-                inner = self._hex(obj.get("inner_hex"))
-                if inner is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                self._feed_explicit(
-                    characteristic,
-                    inner,
-                    source="event_frame_crc" if obj.get("crc_ok") is True else "event_frame_crc_failed",
-                    crc_validated=obj.get("crc_ok") is True,
-                    crc_verified=False,
-                )
+            if isinstance(obj, dict):
+                self.ingest_record(obj)
+
+    def ingest_record(self, obj: dict) -> None:
+        if "marker" in obj:
+            self.markers.append(obj)
+            if self.firmware is None and obj.get("firmware"):
+                self.firmware = str(obj["firmware"])
+            return
+        if "chunk" in obj:
+            raw = self._hex(obj.get("chunk"))
+            if raw is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+            self._feed_transport(characteristic, raw, "chunk")
+            return
+        if obj.get("event") == "notify" and "hex" in obj:
+            raw = self._hex(obj.get("hex"))
+            if raw is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+            self._feed_transport(characteristic, raw, "event_notify")
+            return
+        if isinstance(obj.get("frame"), dict):
+            frame = obj["frame"]
+            inner = self._hex(frame.get("inner"))
+            if inner is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(frame.get("uuid", "")))
+            self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True, crc_verified=False)
+            return
+        if obj.get("event") == "frame" and "inner_hex" in obj:
+            inner = self._hex(obj.get("inner_hex"))
+            if inner is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+            self._feed_explicit(
+                characteristic,
+                inner,
+                source="event_frame_crc" if obj.get("crc_ok") is True else "event_frame_crc_failed",
+                crc_validated=obj.get("crc_ok") is True,
+                crc_verified=False,
+            )
 
     def ingest_file(self, path: str | Path) -> None:
+        if Path(path).suffix.lower() == ".strapcap":
+            from tools.capture_reader import read_capture
+            for obj in read_capture(path):
+                if "chunk" in obj:
+                    self._mirror_pending.clear()
+                self.ingest_record(obj)
+            return
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             self.ingest_lines(handle)
 

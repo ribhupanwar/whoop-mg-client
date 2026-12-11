@@ -138,6 +138,28 @@ struct CaptureSummary: Codable, Equatable {
         skinTempMax: nil, motionMeanG: nil, steps: nil, strain: nil
     )
 
+    /// SQLite hydration already returns ascending timestamps. Share its buffer
+    /// on the hot path and preserve stable timestamp ordering for external callers.
+    fileprivate static func chronological(_ samples: [V18Sample]) -> [V18Sample] {
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix <= $0.1.unix }) { return samples }
+        return samples.sorted { $0.unix < $1.unix }
+    }
+
+    private struct SummaryStats {
+        var count = 0
+        var total = 0.0
+        var minimum: Double?
+        var maximum: Double?
+        var mean: Double? { count == 0 ? nil : total / Double(count) }
+
+        mutating func add(_ value: Double) {
+            count += 1
+            total += value
+            minimum = min(minimum ?? value, value)
+            maximum = max(maximum ?? value, value)
+        }
+    }
+
     static func make(
         samples: [V18Sample],
         sex: Sex,
@@ -148,34 +170,45 @@ struct CaptureSummary: Codable, Equatable {
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
         sleepTraceSink: SleepDetect.TraceSink? = nil,
         reuseStressCalibration: Bool = false,
-        previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current
+        previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current,
+        shouldContinue: () -> Bool = { true }
     ) -> CaptureSummary {
-        let ordered = samples.sorted { $0.unix < $1.unix }
-        guard !ordered.isEmpty else { return .empty }
-        let wearing = ordered.filter { $0.wearing }
-        let heartRates = wearing.map { Double($0.heartRate) }
-        // Skin temperature is only meaningful while worn. Off-wrist samples
-        // can reflect room temperature and corrupt the nightly baseline.
-        // Band v18 offset 65 is a skin-contact sensor candidate. Ignore
-        // disconnected/invalid temperatures; don't substitute phone weather
-        // or ambient sensors. This is not core body temperature.
-        let skinTemps = wearing.compactMap { sample -> Double? in
-            guard let temp = sample.skinTempC, temp.isFinite,
-                  (20.0...43.0).contains(temp) else { return nil }
-            return temp
+        guard !samples.isEmpty, shouldContinue() else { return .empty }
+        let ordered = chronological(samples)
+        var heartRate = SummaryStats()
+        var temperature = SummaryStats()
+        var motion = SummaryStats()
+        var series: [Double] = []
+        var minute: Int?
+        var minuteSum = 0.0
+        var minuteCount = 0
+        var lastHeartRate: Int?
+        for sample in ordered {
+            if let accel = sample.dynamicAccelG { motion.add(accel) }
+            guard sample.wearing else { continue }
+            let bpm = Double(sample.heartRate)
+            heartRate.add(bpm)
+            lastHeartRate = sample.heartRate
+            if let temp = sample.skinTempC, (20...43).contains(temp) { temperature.add(temp) }
+            let bucket = sample.unix / 60
+            if minute != bucket {
+                if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
+                minute = bucket
+                minuteSum = 0
+                minuteCount = 0
+            }
+            minuteCount += 1
+            minuteSum += bpm
         }
-        let motion = ordered.compactMap { $0.dynamicAccelG }
+        if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
 
-        var minuteBuckets: [Int: [Double]] = [:]
-        for sample in wearing {
-            minuteBuckets[sample.unix / 60, default: []].append(Double(sample.heartRate))
-        }
-        let series = minuteBuckets.keys.sorted().map { Stats.mean(minuteBuckets[$0]!) }
-
+        guard shouldContinue() else { return .empty }
         let resting = Hrv.restingHeartRate(ordered)
         let restingWindow = Hrv.restingHRV(ordered)
 
+        guard shouldContinue() else { return .empty }
         let periods = SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
+        guard shouldContinue() else { return .empty }
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
                                             cache: analysisCache, progress: sleepProgress,
                                             previous: previousSleepSessions, calendar: sleepCalendar)
@@ -185,11 +218,12 @@ struct CaptureSummary: Codable, Equatable {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
                         quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
         }
-        let awakeSamples = ordered.filter { sample in
-            !canonicalPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
-        }
+        guard shouldContinue() else { return .empty }
         var strain: Double?
         if let maxHR, let resting, maxHR > resting {
+            let awakeSamples = ordered.filter { sample in
+                !canonicalPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+            }
             strain = WhoopDerivedStrain.score(awakeSamples, restingHR: resting, maxHR: maxHR)
         }
 
@@ -206,6 +240,7 @@ struct CaptureSummary: Codable, Equatable {
         // Stress Engine V2: hybrid HRV + HR estimator alongside the protected
         // StressWindows path. Sleep windows excluded from awake split;
         // workout windows excluded from outside-workout split.
+        guard shouldContinue() else { return .empty }
         let stressEngineV2 = StressEngineV2.build(
             samples: ordered,
             sleepWindows: sleepWindows,
@@ -215,18 +250,21 @@ struct CaptureSummary: Codable, Equatable {
 
         let firstUnix = ordered.first?.unix
         let lastUnix = ordered.last?.unix
-        let span = (firstUnix != nil && lastUnix != nil) ? max(0, lastUnix! - firstUnix!) : 0
+        let span = firstUnix.flatMap { first in lastUnix.map { last in
+            let (difference, overflow) = last.subtractingReportingOverflow(first)
+            return overflow ? Int.max : max(0, difference)
+        } } ?? 0
 
         var summary = CaptureSummary(
             sampleCount: ordered.count,
-            wearingCount: wearing.count,
+            wearingCount: heartRate.count,
             firstUnix: firstUnix,
             lastUnix: lastUnix,
             spanSeconds: span,
-            lastHeartRate: ordered.last(where: { $0.wearing })?.heartRate,
-            heartRateMin: heartRates.min().map { Int($0) },
-            heartRateMax: heartRates.max().map { Int($0) },
-            heartRateMean: heartRates.isEmpty ? nil : Stats.mean(heartRates),
+            lastHeartRate: lastHeartRate,
+            heartRateMin: heartRate.minimum.flatMap { Int(exactly: $0) },
+            heartRateMax: heartRate.maximum.flatMap { Int(exactly: $0) },
+            heartRateMean: heartRate.mean,
             heartRateSeries: series,
             restingHeartRate: resting,
             hrv: restingWindow.result,
@@ -245,10 +283,10 @@ struct CaptureSummary: Codable, Equatable {
             ),
             stressSeries: stressSeries.isEmpty ? nil : stressSeries,
             stressEngineV2: stressEngineV2,
-            skinTempMean: skinTemps.isEmpty ? nil : Stats.mean(skinTemps),
-            skinTempMin: skinTemps.min(),
-            skinTempMax: skinTemps.max(),
-            motionMeanG: motion.isEmpty ? nil : Stats.mean(motion),
+            skinTempMean: temperature.mean,
+            skinTempMin: temperature.minimum,
+            skinTempMax: temperature.maximum,
+            motionMeanG: motion.mean,
             steps: steps,
             strain: strain
         )
@@ -373,31 +411,27 @@ enum DailyAnalysis {
         diagnostic: ((String, String, Int) -> Void)? = nil,
         progress: ((Int, Int, Bool) -> Void)? = nil
     ) -> [DayMetrics] {
-        let ordered = samples.sorted { $0.unix < $1.unix }
-        guard !ordered.isEmpty else { return [] }
+        let ordered = CaptureSummary.chronological(samples)
+        guard !ordered.isEmpty, shouldContinue() else { return [] }
 
-        var byDay: [String: [V18Sample]] = [:]
-        var currentDayKey = ""
-        var currentDayStartUnix = Int.max
-        var currentDayEndUnix = Int.min
-
-        for sample in ordered {
-            if sample.unix >= currentDayStartUnix && sample.unix < currentDayEndUnix {
-                byDay[currentDayKey, default: []].append(sample)
-            } else {
-                let date = Date(timeIntervalSince1970: TimeInterval(sample.unix))
-                let key = JournalStore.dayKey(for: date, calendar: calendar)
-                currentDayKey = key
-                if let interval = calendar.dateInterval(of: .day, for: date) {
-                    currentDayStartUnix = Int(interval.start.timeIntervalSince1970)
-                    currentDayEndUnix = Int(interval.end.timeIntervalSince1970)
-                } else {
-                    currentDayStartUnix = sample.unix
-                    currentDayEndUnix = sample.unix + 1
-                }
-                byDay[key, default: []].append(sample)
+        // Keep index ranges rather than copying every archived sample into a
+        // second dictionary. A single day's data is materialized when needed.
+        var byDay: [String: [Range<Int>]] = [:]
+        var runStart = ordered.startIndex
+        var dayKey: String?
+        var dayEnd = -Double.infinity
+        for index in ordered.indices {
+            let unix = Double(ordered[index].unix)
+            guard unix >= dayEnd else { continue }
+            if let dayKey {
+                byDay[dayKey, default: []].append(runStart..<index)
             }
+            let date = Date(timeIntervalSince1970: unix)
+            dayKey = JournalStore.dayKey(for: date, calendar: calendar)
+            dayEnd = calendar.dateInterval(of: .day, for: date)?.end.timeIntervalSince1970 ?? unix
+            runStart = index
         }
+        if let dayKey { byDay[dayKey, default: []].append(runStart..<ordered.endIndex) }
         let sleepSessions = analyzedSleepSessions ?? SleepSession.makeAll(
             samples: ordered, periods: SleepDetect.detect(ordered), overrides: sleepCorrections
         )
@@ -427,7 +461,7 @@ enum DailyAnalysis {
                 stageStart = now
             }
             mark("begin")
-            let daySamples = byDay[key]!
+            let daySamples = byDay[key, default: []].flatMap { ordered[$0] }
             let dayPeriods = periods.filter {
                 let end = Date(timeIntervalSince1970: TimeInterval($0.endUnix))
                 return JournalStore.dayKey(for: end, calendar: calendar) == key

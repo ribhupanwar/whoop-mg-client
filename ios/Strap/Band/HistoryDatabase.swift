@@ -8,6 +8,15 @@ final class HistoryDatabase {
     static let opticalRespiratoryBurstRecipe = 2
 
     private var db: OpaquePointer?
+    private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
+
+    private enum HistoryStatement: String {
+        case insert = "INSERT INTO history_sample (unix, payload) VALUES (?, ?) ON CONFLICT(unix) DO NOTHING"
+        case lookup = "SELECT payload FROM history_sample WHERE unix = ?"
+        case update = "UPDATE history_sample SET payload = ? WHERE unix = ?"
+        case tail = "SELECT MAX(unix) FROM history_sample"
+        case range = "SELECT payload FROM history_sample WHERE unix BETWEEN ? AND ? ORDER BY unix"
+    }
     var opticalBurstRebuildErrorForTesting: Error?
     private(set) var opticalBurstRebuildCount = 0
     private let encoder = JSONEncoder()
@@ -36,6 +45,10 @@ final class HistoryDatabase {
             sqlite3_busy_timeout(db, 5000)
             try execute("PRAGMA journal_mode=WAL")
             try execute("PRAGMA synchronous=FULL")
+            // Bound recycled WAL space. Active readers can pin pages until
+            // their snapshot ends, and FULL durability remains in force.
+            try execute("PRAGMA wal_autocheckpoint=1000")
+            try execute("PRAGMA journal_size_limit=8388608")
             // One durable schema commit, rather than a FULL fsync for every
             // table during the first morning sync or retry on a slow device.
             try transaction {
@@ -61,6 +74,7 @@ final class HistoryDatabase {
                         PRIMARY KEY(source, revision, packet_type, epoch, subsec, sequence, conflicting_payload)
                     ) WITHOUT ROWID
                     """)
+                try execute("CREATE INDEX IF NOT EXISTS revision_conflict_epoch ON revision_evidence_conflict(source, revision, epoch)")
                 // Persistent capture corpus inventory, verified source attribution, and atomic byte-offset checkpoints.
                 try execute("""
                     CREATE TABLE IF NOT EXISTS capture_inventory (
@@ -127,7 +141,27 @@ final class HistoryDatabase {
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
-    deinit { sqlite3_close(db) }
+    deinit {
+        finalizeHistoryStatements()
+        sqlite3_close(db)
+    }
+
+    private func finalizeHistoryStatements() {
+        for statement in historyStatements.values { sqlite3_finalize(statement) }
+        historyStatements.removeAll()
+    }
+
+    private func historyStatement(_ query: HistoryStatement) throws -> OpaquePointer {
+        if let existing = historyStatements[query] { return existing }
+        let statement = try prepare(query.rawValue)
+        historyStatements[query] = statement
+        return statement
+    }
+
+    private func reset(_ statement: OpaquePointer) {
+        sqlite3_reset(statement)
+        sqlite3_clear_bindings(statement)
+    }
 
     /// Decoded rows and their chunk token either commit together or roll back.
     @discardableResult
@@ -138,6 +172,7 @@ final class HistoryDatabase {
     struct CommitProgress {
         var changed = 0
         var newestInserted: Int?
+        var earliestChangedUnix: Int?
         var transactionDurationSeconds: TimeInterval = 0
         var insertedOpticalSources: Set<String> = []
     }
@@ -325,6 +360,9 @@ final class HistoryDatabase {
                                  token: String?,
                                  checkpoint: SyncCheckpoint? = nil,
                                  revisionBatches: [(source: String, frames: [[UInt8]])] = []) throws -> CommitProgress {
+        guard !rows.isEmpty || token != nil || checkpoint != nil || revisionBatches.contains(where: { !$0.frames.isEmpty }) else {
+            return CommitProgress()
+        }
         func commitBatch() throws -> CommitProgress {
             let started = Date()
             var result = try transaction {
@@ -563,6 +601,7 @@ final class HistoryDatabase {
         guard let db else { return }
         let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         guard rc == SQLITE_OK else { throw failure() }
+        finalizeHistoryStatements()
         sqlite3_close(db)
         self.db = nil
     }
@@ -614,11 +653,20 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(max(0, windowSeconds)))
         return try readSamples(s)
     }
+    func newestHistoryUnix() throws -> Int? {
+        let statement = try historyStatement(.tail)
+        defer { reset(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        guard sqlite3_column_type(statement, 0) != SQLITE_NULL else { return nil }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
     func samples(from start: Int, through end: Int) throws -> [V18Sample] {
-        let s = try prepare("SELECT payload FROM history_sample WHERE unix BETWEEN ? AND ? ORDER BY unix")
-        defer { sqlite3_finalize(s) }
-        sqlite3_bind_int64(s, 1, Int64(start)); sqlite3_bind_int64(s, 2, Int64(end))
-        return try readSamples(s)
+        let statement = try historyStatement(.range)
+        defer { reset(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        return try readSamples(statement)
     }
     /// Require one committed history row for every second in the half-open night.
     /// The primary key makes retries unable to hide a missing second.
@@ -698,12 +746,13 @@ final class HistoryDatabase {
         // Fast-path insert with conflict bypass: 99.9% of incoming sync records are new timestamps.
         // Inserting directly with ON CONFLICT DO NOTHING avoids redundant SELECT queries and
         // expensive JSON deserialization for every non-conflicting row.
-        let tryInsert = try prepare("INSERT INTO history_sample (unix, payload) VALUES (?, ?) ON CONFLICT(unix) DO NOTHING")
-        defer { sqlite3_finalize(tryInsert) }
-        let lookup = try prepare("SELECT payload FROM history_sample WHERE unix = ?")
-        defer { sqlite3_finalize(lookup) }
-        let update = try prepare("UPDATE history_sample SET payload = ? WHERE unix = ?")
-        defer { sqlite3_finalize(update) }
+        guard !rows.isEmpty else { return CommitProgress() }
+        let tryInsert = try historyStatement(.insert)
+        defer { reset(tryInsert) }
+        let lookup = try historyStatement(.lookup)
+        defer { reset(lookup) }
+        let update = try historyStatement(.update)
+        defer { reset(update) }
         var progress = CommitProgress()
         for row in rows {
             let data = try autoreleasepool { try encoder.encode(row) }
@@ -714,6 +763,7 @@ final class HistoryDatabase {
             if sqlite3_changes(db) > 0 {
                 progress.changed += 1
                 progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
+                progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                 continue
             }
             // Conflict encountered: evaluate HistoricalRecordSelection preference
@@ -721,13 +771,23 @@ final class HistoryDatabase {
             sqlite3_bind_int64(lookup, 1, Int64(row.unix))
             let status = sqlite3_step(lookup)
             if status == SQLITE_ROW {
-                if let old = try? decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) {
+                // Exact replay is common after reconnect. Compare the existing
+                // blob directly and decode only when its selection could change.
+                if let stored = sqlite3_column_blob(lookup, 0),
+                   Int(sqlite3_column_bytes(lookup, 0)) == data.count,
+                   data.withUnsafeBytes({ bytes in
+                       bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
+                   }) {
+                    continue
+                }
+                if let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) }) {
                     if HistoricalRecordSelection.prefers(row, over: old) {
                         sqlite3_reset(update); sqlite3_clear_bindings(update)
                         bind(data, to: update, column: 1)
                         sqlite3_bind_int64(update, 2, Int64(row.unix))
                         guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
                         progress.changed += 1
+                        progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                     }
                 }
             } else if status != SQLITE_DONE {
@@ -1676,7 +1736,8 @@ final class HistoryDatabase {
         source: String,
         revision: Int,
         dirtyMinUnix: UInt32,
-        dirtyMaxUnix: UInt32
+        dirtyMaxUnix: UInt32,
+        shouldContinue: () -> Bool
     ) throws -> ContiguousRunLookup {
         let probeMin = dirtyMinUnix > 0 ? dirtyMinUnix - 1 : 0
         let probeMax = dirtyMaxUnix < UInt32.max ? dirtyMaxUnix + 1 : UInt32.max
@@ -1708,6 +1769,7 @@ final class HistoryDatabase {
         sqlite3_bind_int64(downStmt, 3, Int64(runStart))
         var steps = 0
         while true {
+            guard shouldContinue() else { throw CancellationError() }
             let status = sqlite3_step(downStmt)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
@@ -1730,6 +1792,7 @@ final class HistoryDatabase {
         sqlite3_bind_int64(upStmt, 3, Int64(runEnd))
         steps = 0
         while true {
+            guard shouldContinue() else { throw CancellationError() }
             let status = sqlite3_step(upStmt)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
@@ -1771,32 +1834,19 @@ final class HistoryDatabase {
         v26Resp: inout V26RespiratoryEvidence,
         v20Resp: inout V20OpticalRespiratoryEvidence,
         retainedV26: inout [V26RespiratoryEvidence.Candidate],
-        retainedV20: inout [V20OpticalRespiratoryEvidence.Candidate]
+        retainedV20: inout [V20OpticalRespiratoryEvidence.Candidate],
+        shouldContinue: () -> Bool
     ) throws {
-        var conflictSQL = "SELECT DISTINCT epoch FROM revision_evidence_conflict WHERE source = ? AND revision = ?"
-        if minEpoch != nil { conflictSQL += " AND epoch >= ?" }
-        if maxEpoch != nil { conflictSQL += " AND epoch <= ?" }
-        var conflictedEpochs = Set<UInt32>()
-        do {
-            let cSt = try prepare(conflictSQL)
-            defer { sqlite3_finalize(cSt) }
-            var cIdx: Int32 = 1
-            sqlite3_bind_text(cSt, cIdx, source, -1, transient); cIdx += 1
-            sqlite3_bind_int(cSt, cIdx, Int32(revision)); cIdx += 1
-            if let minEpoch { sqlite3_bind_int64(cSt, cIdx, Int64(minEpoch)); cIdx += 1 }
-            if let maxEpoch { sqlite3_bind_int64(cSt, cIdx, Int64(maxEpoch)); cIdx += 1 }
-            while true {
-                let cStatus = sqlite3_step(cSt)
-                if cStatus == SQLITE_DONE { break }
-                guard cStatus == SQLITE_ROW else { throw failure() }
-                conflictedEpochs.insert(UInt32(max(0, sqlite3_column_int64(cSt, 0))))
-            }
-        }
-
-        var sql = "SELECT payload FROM revision_evidence WHERE source = ? AND revision = ?"
-        if minEpoch != nil { sql += " AND epoch >= ?" }
-        if maxEpoch != nil { sql += " AND epoch <= ?" }
-        sql += " ORDER BY epoch ASC, subsec ASC, sequence ASC"
+        var sql = """
+            SELECT raw.payload, EXISTS (
+                SELECT 1 FROM revision_evidence_conflict AS conflict
+                WHERE conflict.source = raw.source AND conflict.revision = raw.revision
+                  AND conflict.epoch = raw.epoch
+            ) FROM revision_evidence AS raw WHERE raw.source = ? AND raw.revision = ?
+            """
+        if minEpoch != nil { sql += " AND raw.epoch >= ?" }
+        if maxEpoch != nil { sql += " AND raw.epoch <= ?" }
+        sql += " ORDER BY raw.epoch ASC, raw.subsec ASC, raw.sequence ASC"
 
         let st = try prepare(sql)
         defer { sqlite3_finalize(st) }
@@ -1838,6 +1888,7 @@ final class HistoryDatabase {
         }
 
         while true {
+            guard shouldContinue() else { throw CancellationError() }
             let status = sqlite3_step(st)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
@@ -1851,7 +1902,7 @@ final class HistoryDatabase {
                     flushCurrent()
                 }
                 curUnix = rec.header.unix; curV20Rec = rec; curBytes = bytes
-                if conflictedEpochs.contains(rec.header.unix) { curConflicted = true }
+                curConflicted = sqlite3_column_int(st, 1) != 0
             } else if revision == 26, let rec = Gen5V26Record.decode(bytes) {
                 if let pending = curUnix {
                     if rec.header.unix == pending {
@@ -1861,7 +1912,7 @@ final class HistoryDatabase {
                     flushCurrent()
                 }
                 curUnix = rec.header.unix; curV26Rec = rec; curBytes = bytes
-                if conflictedEpochs.contains(rec.header.unix) { curConflicted = true }
+                curConflicted = sqlite3_column_int(st, 1) != 0
             }
         }
         flushCurrent()
@@ -1872,7 +1923,8 @@ final class HistoryDatabase {
         rebuiltMaxEndV20: UInt32?,
         rebuiltMaxEndV26: UInt32?,
         v20Resp: inout V20OpticalRespiratoryEvidence,
-        v26Resp: inout V26RespiratoryEvidence
+        v26Resp: inout V26RespiratoryEvidence,
+        shouldContinue: () -> Bool
     ) throws {
         if let rebuiltMaxEndV20,
            let latest = try revisionEvidenceLatest(source: source, revision: 20),
@@ -1891,7 +1943,8 @@ final class HistoryDatabase {
                 v26Resp: &dummyV26,
                 v20Resp: &tailV20,
                 retainedV26: &dummyR26,
-                retainedV20: &dummyR20
+                retainedV20: &dummyR20,
+                shouldContinue: shouldContinue
             )
             v20Resp = tailV20
         }
@@ -1912,7 +1965,8 @@ final class HistoryDatabase {
                 v26Resp: &tailV26,
                 v20Resp: &dummyV20,
                 retainedV26: &dummyR26,
-                retainedV20: &dummyR20
+                retainedV20: &dummyR20,
+                shouldContinue: shouldContinue
             )
             v26Resp = tailV26
         }
@@ -1926,7 +1980,8 @@ final class HistoryDatabase {
         source: String,
         recipe: Int = HistoryDatabase.opticalRespiratoryBurstRecipe,
         maxPerRevision: Int = 2048,
-        dirtyRange: (minUnix: UInt32, maxUnix: UInt32)? = nil
+        dirtyRange: (minUnix: UInt32, maxUnix: UInt32)? = nil,
+        shouldContinue: () -> Bool = { true }
     ) throws -> (v26: V26RespiratoryEvidence, v20: V20OpticalRespiratoryEvidence) {
         guard !source.isEmpty else { return (V26RespiratoryEvidence(), V20OpticalRespiratoryEvidence()) }
         let cap = max(64, min(maxPerRevision, 4096))
@@ -1956,7 +2011,8 @@ final class HistoryDatabase {
             if let (dMin, dMax) = rangeToUse, recorded == recipe {
                 for rev in [20, 26] {
                     let bounds = try contiguousOpticalRunBounds(
-                        source: source, revision: rev, dirtyMinUnix: dMin, dirtyMaxUnix: dMax
+                        source: source, revision: rev, dirtyMinUnix: dMin, dirtyMaxUnix: dMax,
+                        shouldContinue: shouldContinue
                     )
                     switch bounds {
                     case .empty:
@@ -1983,7 +2039,8 @@ final class HistoryDatabase {
                             v26Resp: &v26Resp,
                             v20Resp: &v20Resp,
                             retainedV26: &retainedV26,
-                            retainedV20: &retainedV20
+                            retainedV20: &retainedV20,
+                            shouldContinue: shouldContinue
                         )
                     case .exceededBound:
                         let minEpoch = try boundedMinEpochForRevision(source: source, revision: rev)
@@ -2002,7 +2059,8 @@ final class HistoryDatabase {
                                 v26Resp: &v26Resp,
                                 v20Resp: &v20Resp,
                                 retainedV26: &retainedV26,
-                                retainedV20: &retainedV20
+                                retainedV20: &retainedV20,
+                                shouldContinue: shouldContinue
                             )
                         }
                     }
@@ -2026,11 +2084,13 @@ final class HistoryDatabase {
                         v26Resp: &v26Resp,
                         v20Resp: &v20Resp,
                         retainedV26: &retainedV26,
-                        retainedV20: &retainedV20
+                        retainedV20: &retainedV20,
+                        shouldContinue: shouldContinue
                     )
                 }
             }
 
+            guard shouldContinue() else { throw CancellationError() }
             _ = try upsertOpticalRespiratoryBursts(
                 source: source,
                 v26: retainedV26,
@@ -2045,7 +2105,8 @@ final class HistoryDatabase {
                 rebuiltMaxEndV20: partialEndV20,
                 rebuiltMaxEndV26: partialEndV26,
                 v20Resp: &v20Resp,
-                v26Resp: &v26Resp
+                v26Resp: &v26Resp,
+                shouldContinue: shouldContinue
             )
         }
         return (v26Resp, v20Resp)
@@ -2056,9 +2117,11 @@ final class HistoryDatabase {
     @discardableResult
     func ensureOpticalRespiratoryBurstsCurrent(
         source: String,
-        targetRecipe: Int = HistoryDatabase.opticalRespiratoryBurstRecipe
+        targetRecipe: Int = HistoryDatabase.opticalRespiratoryBurstRecipe,
+        shouldContinue: () -> Bool = { true }
     ) throws -> (didRebuildFromRaw: Bool, v26: V26RespiratoryEvidence, v20: V20OpticalRespiratoryEvidence)? {
         guard !source.isEmpty else { return nil }
+        guard shouldContinue() else { throw CancellationError() }
         let recorded = try opticalRespiratoryBurstRecipe(source: source)
         let dirty = try opticalRespiratoryBurstDirtyState(source: source)
         guard recorded != targetRecipe || dirty != nil else { return nil }
@@ -2072,7 +2135,8 @@ final class HistoryDatabase {
             let rebuilt = try rebuildOpticalRespiratoryBurstsFromRevisionEvidence(
                 source: source,
                 recipe: targetRecipe,
-                dirtyRange: dirtyRange
+                dirtyRange: dirtyRange,
+                shouldContinue: shouldContinue
             )
             return (true, rebuilt.v26, rebuilt.v20)
         }

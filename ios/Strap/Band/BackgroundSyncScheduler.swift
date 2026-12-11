@@ -107,7 +107,9 @@ final class BackgroundSyncScheduler {
         registrationAccepted = accepted
         lock.unlock()
         if !accepted {
-            BLEDiagnosticLog.shared.log("bgSyncRegister rejected identifier=\(Self.taskIdentifier)")
+            let configuredIdentifiers = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+            let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+            BLEDiagnosticLog.shared.log("bgSyncRegister rejected identifier=\(Self.taskIdentifier) permitted=\(configuredIdentifiers.contains(Self.taskIdentifier)) processing=\(modes.contains("processing"))")
         }
     }
 
@@ -139,6 +141,7 @@ final class BackgroundSyncScheduler {
             return
         }
 
+        guard isRegistrationAccepted == true else { return }
         BGTaskScheduler.shared.getPendingTaskRequests { [weak self] requests in
             guard let self else { return }
             if requests.contains(where: { $0.identifier == Self.taskIdentifier }) { return }
