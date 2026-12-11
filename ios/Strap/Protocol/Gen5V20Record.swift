@@ -49,6 +49,20 @@ struct Gen5V20Record: Equatable {
     let collectionConfiguration: UInt8
     let padding: UInt8
 
+    /// Zero configured emitter drive is a dark/ambient candidate, not
+    /// independent evidence of an illuminated PPG channel. Keep those raw
+    /// samples and their quality counters; require a driven clean slot for
+    /// the feature provider's clean 25 Hz channel claim.
+    var hasCleanDriven25HzChannel: Bool {
+        guard sampleRateHz == 25 else { return false }
+        return blocks.contains { block in
+            !block.isDarkBlock && [block.detectorA, block.detectorB].contains { detector in
+                detector.samples.count == 25 && detector.samples.allSatisfy { $0 != nil }
+                    && detector.saturatedSampleCount == 0 && !detector.isFlatline
+            }
+        }
+    }
+
     static func decode(_ bytes: [UInt8]) -> Gen5V20Record? {
         guard bytes.count == innerLength, bytes[0] == 0x2F, bytes[1] == version,
               let header = V18Decoder.header(of: bytes) else { return nil }
