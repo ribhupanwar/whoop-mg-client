@@ -104,6 +104,16 @@ enum HistorySyncPolicy {
             ? .notificationReadiness : nil
     }
 
+    /// Repeated no-progress sessions keep the existing short recovery
+    /// budget, but consecutive exhausted cycles back off rather than
+    /// continuously reconnecting every 90 seconds. Never infer that a
+    /// sleeping or unresponsive band has no stored records.
+    static func silentHistoryCooldown(consecutiveFailures: Int) -> TimeInterval {
+        let cycles = max(0, consecutiveFailures) / 3
+        let exponent = min(4, max(0, cycles - 1))
+        return min(periodicSeconds, foregroundSeconds * Double(1 << exponent))
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
