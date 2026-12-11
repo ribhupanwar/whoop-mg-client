@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tools.full_corpus_replay import WireCensus
 from tools.replay_production_archive import SCHEMA_SQL, run_replay, validate_revision_frame
+from whoop.revision_verification import CapturedFrame
 from whoop.records import R17_FIXED_LEN, V21_INNER_LEN
 
 
@@ -45,6 +47,32 @@ def _write_jsonl(path: Path, inners: list[bytes]) -> None:
 
 
 class ProductionReplayTests(unittest.TestCase):
+    def test_wire_census_counts_non_revision_types_and_crc_provenance(self):
+        census = WireCensus()
+        frames = [
+            CapturedFrame("history", bytes([0x2F, 28])),
+            CapturedFrame("raw", bytes([0x33, 22])),
+            CapturedFrame("raw", bytes([0x24, 19]), crc_verified=False),
+            CapturedFrame("raw", bytes([0x28, 18]), crc_validated=False, crc_verified=False),
+            CapturedFrame("raw", bytes([0x34, 28]), synthetic=True),
+            CapturedFrame("raw", b""),
+        ]
+        for frame in frames:
+            census.observe(frame)
+        result = census.to_dict()
+        self.assertEqual(result["frames"], len(frames))
+        self.assertEqual(sum(row["frames"] for row in result["packet_types"].values()), len(frames))
+        self.assertEqual(sum(result["classifications"].values()), len(frames))
+        self.assertEqual(result["packet_types"]["0x33"]["wire_crc_verified"], 1)
+        self.assertEqual(result["packet_types"]["0x34"]["wire_crc_verified"], 0)
+        self.assertEqual(result["packet_types"]["0x34"]["synthetic"], 1)
+        self.assertEqual(result["packet_types"]["0x24"]["asserted_only"], 1)
+        self.assertEqual(result["packet_types"]["0x28"]["crc_rejected"], 1)
+        self.assertEqual(result["packet_types"]["0x2B"]["frames"], 0)
+        self.assertEqual(list(result["revision_selectors"]), ["0x2F/R28"])
+        self.assertEqual(result["classifications"]["revision_28_unregistered"], 1)
+        self.assertEqual(result["classifications"]["empty_inner"], 1)
+
     def test_validate_revision_frame_live_control_and_unsupported_rejection(self):
         self.assertTrue(validate_revision_frame(_make_r17(pkt=0x2B, unix=1_769_000_000, sample_count=0))[0])
         self.assertTrue(validate_revision_frame(_make_r17(pkt=0x2B, unix=0, sample_count=3))[0])
