@@ -6991,13 +6991,10 @@ final class BandLink: NSObject, ObservableObject {
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
         let horizonSeconds = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
-        let maxAnchorUnix = max(
-            retainedHistoricalSamples.last?.unix ?? 0,
-            max(
-                summary?.sleepSessions.map(\.endUnix).max() ?? 0,
-                summary?.activities.map(\.endUnix).max() ?? 0
-            )
-        )
+        let sleepEndUnix = (summary?.sleepSessions ?? []).map { $0.endUnix }.max() ?? 0
+        let activityEndUnix = (summary?.activities ?? []).map { $0.endUnix }.max() ?? 0
+        let maxAnchorUnix = max(retainedHistoricalSamples.last?.unix ?? 0,
+                                max(sleepEndUnix, activityEndUnix))
         let windowEnd: Int64? = maxAnchorUnix > 0 ? Int64(maxAnchorUnix) + 1 : nil
         let windowStart: Int64? = windowEnd.map { max(0, $0 - horizonSeconds) }
         revisionHydrationInFlight = true
