@@ -5,10 +5,10 @@ archive can hold years of decoded 1 Hz rows while ``revision_evidence`` stays
 completely empty, because every non-V18 revision frame is decoded in memory and
 then discarded instead of being persisted.
 
-The auditor is deliberately aggregate-only: counts, digests and layout labels,
-never payload bytes or physiological values.
+The auditor reports counts and layout labels without payloads or identifiers.
 """
 
+import json
 import sqlite3
 import struct
 import tempfile
@@ -74,7 +74,50 @@ class EmptyRevisionEvidenceTests(unittest.TestCase):
             connection.commit()
             connection.close()
             report = audit(str(path))
-            self.assertEqual(report["historySampleLayouts"], {"type_0x7B_rev_34": 1})
+            self.assertEqual(report["historySampleLayouts"], {"json_v18_header": 1})
+
+    def test_audit_reports_only_aggregate_attribution_and_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.sqlite"
+            connection = make_archive(path)
+            connection.executescript("""
+                ALTER TABLE history_sync_checkpoint ADD COLUMN last_token TEXT;
+                ALTER TABLE history_sync_checkpoint ADD COLUMN newest_unix INTEGER;
+                CREATE TABLE capture_inventory (
+                    filename TEXT PRIMARY KEY, source TEXT, source_confidence TEXT,
+                    unattributed_records INTEGER NOT NULL);
+                INSERT INTO capture_inventory VALUES
+                    ('private-capture', 'private-peer', 'verified_registry', 0),
+                    ('private-no-source', NULL, 'unattributed', 7),
+                    ('private-missing-binding', NULL, 'verified_registry', 2);
+                INSERT INTO history_meta VALUES ('private-meta-key', 'private-meta-value');
+                INSERT INTO history_sync_checkpoint VALUES
+                    (1, 'private-peer', 6, 'private-token', 1795480000);
+                INSERT INTO live_rr_record VALUES ('private-rr-key', 1795480000, '{"rrIntervalsMS":[960]}');
+                """)
+            connection.executemany(
+                "INSERT INTO revision_evidence VALUES (?,?,?,?,?,?)",
+                [(source, 21, 1795480000, 0, 100, v21(0x2F, 1795480000, 100))
+                 for source in ("private-peer", "private-other-peer")],
+            )
+            connection.commit()
+            connection.close()
+
+            report = audit(str(path))
+            escaped_path = Path(tmp) / "private #band%archive.sqlite"
+            path.rename(escaped_path)
+            self.assertEqual(audit(str(escaped_path)), report)
+            serialized = json.dumps(report)
+            self.assertNotIn("private", serialized)
+            self.assertNotIn("1795480000", serialized)
+            self.assertNotIn("rrIntervalsMS", serialized)
+            self.assertEqual(report["revisionEvidence"]["sourceCount"], 2)
+            self.assertEqual(report["revisionEvidence"]["distinctByRevision"], {"21": 2})
+            self.assertEqual(report["revisionEvidence"]["duplicateRows"], {})
+            self.assertEqual(report["captureAttribution"],
+                             {"verifiedFiles": 1, "unattributedFiles": 2, "knownUnattributedRecords": 9})
+            self.assertEqual(report["liveRRRoutes"], {"json_object": 1})
+            self.assertEqual(report["syncCheckpoint"], {"unknown_records": 6})
 
 
 class RevisionEvidenceCountTests(unittest.TestCase):
