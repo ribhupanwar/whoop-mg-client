@@ -64,8 +64,19 @@ struct Gen5V20Record: Equatable {
     }
 
     static func decode(_ bytes: [UInt8]) -> Gen5V20Record? {
-        guard bytes.count == innerLength, bytes[0] == 0x2F, bytes[1] == version,
-              let header = V18Decoder.header(of: bytes) else { return nil }
+        decodeBody(bytes, packetType: 0x2F)
+    }
+
+    /// Reference-derived Type-43/R20 route, for independently CRC-verified
+    /// data notifications only. Explicit entry point: never admit live data
+    /// to the existing historical decoder, archive, or nightly consumers.
+    static func decodeLive(_ bytes: [UInt8]) -> Gen5V20Record? {
+        decodeBody(bytes, packetType: 0x2B)
+    }
+
+    private static func decodeBody(_ bytes: [UInt8], packetType: UInt8) -> Gen5V20Record? {
+        guard bytes.count == innerLength, bytes[0] == packetType,
+              bytes[1] == version else { return nil }
         func u16(_ index: Int) -> UInt16 {
             UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8
         }
@@ -73,6 +84,8 @@ struct Gen5V20Record: Equatable {
             UInt32(u16(index)) | UInt32(u16(index + 2)) << 16
         }
 
+        let header = BandRecordHeader(version: Int(bytes[1]), flags: Int(bytes[2]),
+            recordIndex: u32(3), unix: u32(7), subsecQ15: Int(u16(11)))
         var blocks: [Block] = []
         for index in 0..<numBlocks {
             let start = bodyStart + index * blockLength
@@ -101,7 +114,7 @@ struct Gen5V20Record: Equatable {
 }
 
 /// Counts frame observations within a drain, including any repeated records.
-struct Gen5V20DrainQuality: Equatable {
+struct Gen5V20DrainQuality: Equatable, Codable {
     private(set) var frames = 0
     private(set) var declaredSamples = 0
     private(set) var validSamples = 0
