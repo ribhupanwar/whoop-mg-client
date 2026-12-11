@@ -167,6 +167,10 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         XCTAssertEqual(entry.byteOffset, 0)
         XCTAssertFalse(entry.revisionComplete)
         XCTAssertTrue(entry.v18Complete)
+        let initialProgress = try database.ownerLegacyBackfillProgress(source: source)
+        XCTAssertEqual(initialProgress.registeredFiles, 1)
+        XCTAssertEqual(initialProgress.pendingFiles, 1)
+        XCTAssertEqual(initialProgress.insertedRecords, 0)
 
         let audit = try HistoricalCaptureRecovery.replayIntoAudited(
             directory: captures, database: database, sourceResolver: { _ in nil })
@@ -174,6 +178,12 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         XCTAssertEqual(audit.newlyInsertedRevisionRecords, 1)
         XCTAssertEqual(try database.revisionEvidenceCounts(source: source), [26: 1])
         XCTAssertEqual(try database.captureInventoryEntry(filename: filename)?.revisionComplete, true)
+        let finishedProgress = try database.ownerLegacyBackfillProgress(source: source)
+        XCTAssertEqual(finishedProgress.scannedFiles, 1)
+        XCTAssertEqual(finishedProgress.pendingFiles, 0)
+        XCTAssertEqual(finishedProgress.insertedRecords, 1)
+        XCTAssertEqual(finishedProgress.conflicts, 0)
+        XCTAssertEqual(try database.ownerLegacyBackfillProgress(source: "OTHER-BAND").insertedRecords, 0)
         XCTAssertEqual(try Data(contentsOf: file), content)
         XCTAssertEqual(try database.latestSyncCheckpoint(), checkpoint)
         XCTAssertEqual(try HistoricalCaptureRecovery.registerOwnerConfirmedLegacyCaptures(
@@ -181,6 +191,7 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         let repeated = try HistoricalCaptureRecovery.replayIntoAudited(
             directory: captures, database: database, sourceResolver: { _ in nil })
         XCTAssertEqual(repeated.newlyInsertedRevisionRecords, 0)
+        XCTAssertEqual(try database.ownerLegacyBackfillProgress(source: source), finishedProgress)
         XCTAssertEqual(try database.revisionEvidenceCounts(source: source), [26: 1])
     }
 
