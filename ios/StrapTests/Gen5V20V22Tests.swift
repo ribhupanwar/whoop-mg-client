@@ -303,6 +303,25 @@ extension Gen5V20V22Tests {
                              afePeripheral: 0, collectionConfiguration: 0, padding: 0)
     }
 
+    func testV20CleanDrivenChannelRejectsDarkOnlyWithoutDroppingSamples() {
+        let record = opticalFixture(0)
+        XCTAssertTrue(record.hasCleanDriven25HzChannel)
+        let blocks = record.blocks.map { block in
+            Gen5V20Record.Block(sourceA: block.sourceA, driveA: 0,
+                sourceB: block.sourceB, driveB: 0, detectorA: block.detectorA,
+                detectorB: block.detectorB, flags: block.flags)
+        }
+        let dark = Gen5V20Record(header: record.header, rawBody: record.rawBody,
+            sampleRateHz: record.sampleRateHz, blocks: blocks,
+            afePeripheral: record.afePeripheral,
+            collectionConfiguration: record.collectionConfiguration, padding: record.padding)
+        XCTAssertFalse(dark.hasCleanDriven25HzChannel)
+        var quality = Gen5V20DrainQuality()
+        quality.record(dark)
+        XCTAssertEqual(quality.darkActiveBlocks, 2)
+        XCTAssertEqual(quality.declaredSamples, 100)
+    }
+
     func testV20MultiBlockPulseConsensusAndReplay() throws {
         var engine = V20MultiChannelPulseEvidence()
         for i in UInt32(0)..<12 {
