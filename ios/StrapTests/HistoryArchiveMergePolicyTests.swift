@@ -39,10 +39,10 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         return try XCTUnwrap(outcome).get().changed
     }
 
-    private func hydrate(_ rows: [V18Sample]) throws -> [V18Sample] {
+    private func hydrate(_ rows: [V18Sample], incremental: Bool = false) throws -> [V18Sample] {
         let done = expectation(description: "hydrating merge")
         var outcome: Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>?
-        writer.mergeReportingProgress(rows) { outcome = $0; done.fulfill() }
+        writer.mergeReportingProgress(rows, incremental: incremental) { outcome = $0; done.fulfill() }
         wait(for: [done], timeout: 20)
         return try XCTUnwrap(outcome).get().samples
     }
@@ -71,6 +71,22 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         let additional = fixture(1_800_000_005)
         XCTAssertEqual(try hydrate([additional]), rows + [additional])
         XCTAssertEqual(writer.hydrationCount, 2, "New durable sample must invalidate the cache")
+    }
+
+    func testIncrementalHydrationReusesWindowAndIncludesOutOfOrderCommit() throws {
+        let start = 1_800_000_000
+        let first = fixture(start)
+        let second = fixture(start + 2)
+        let missing = fixture(start + 1)
+        XCTAssertEqual(try hydrate([first, second], incremental: true), [first, second])
+        XCTAssertEqual(writer.hydrationCount, 1)
+        XCTAssertEqual(try hydrate([], incremental: true), [first, second])
+        XCTAssertEqual(writer.hydrationCount, 1)
+        XCTAssertEqual(try persistOnly([missing]), 1)
+        XCTAssertEqual(try hydrate([], incremental: true), [first, missing, second])
+        XCTAssertEqual(writer.hydrationCount, 2)
+        XCTAssertEqual(try hydrate([], incremental: true), [first, missing, second])
+        XCTAssertEqual(writer.hydrationCount, 2)
     }
 
     /// Replays the call pattern of a foreground drain: many periodic checkpoints,

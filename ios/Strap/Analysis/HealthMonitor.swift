@@ -288,7 +288,8 @@ enum HealthMonitor {
                      analyzing: Bool = false,
                      calendar: Calendar = .current,
                      oxygenAssessment: OxygenPipelineAssessment? = nil,
-                     respiratoryAssessment: RespiratoryEvidenceSummary? = nil) -> HealthMonitorSnapshot {
+                     respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
+                     dailyVitals: DailyMetricPresentation? = nil) -> HealthMonitorSnapshot {
         let recordedCalendar = session.map {
             SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
         } ?? calendar
@@ -317,7 +318,14 @@ enum HealthMonitor {
             $0.state == "sleep" && $0.dateKey < (key ?? "") && !belongsToSession($0)
         }
         let readings = HealthVital.allCases.map { vital -> HealthReading in
-            let value = current.flatMap { measurement($0, vital: vital) }
+            let value: Double?
+            if let dailyVitals, vital == .hrv {
+                value = dailyVitals.hrv
+            } else if let dailyVitals, vital == .rhr {
+                value = dailyVitals.rhr
+            } else {
+                value = current.flatMap { measurement($0, vital: vital) }
+            }
             let qualified = prior.filter { measurement($0, vital: vital) != nil }
             let distinct = Dictionary(qualified.map { ($0.dateKey, $0) }, uniquingKeysWith: { earlier, later in
                 // A duplicate saved night must not depend on enumeration order.
@@ -368,12 +376,8 @@ enum HealthMonitor {
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {
         let value: Double?
         switch vital {
-        case .rhr:
-            guard (day.restingHRWindowSeconds ?? day.hrvWindowSeconds) >= 300 else { return nil }
-            value = day.restingHR
-        case .hrv:
-            guard day.hrvWindowSeconds >= 300 else { return nil }
-            value = day.lnRMSSD.map { exp($0) }
+        case .rhr: return DailyMetricPresentation.qualifiedRHR(day)
+        case .hrv: return DailyMetricPresentation.qualifiedHRV(day)
         case .respiration:
             guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
             value = day.respiratoryRate
@@ -383,11 +387,10 @@ enum HealthMonitor {
         }
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {
-        case .rhr: return (35...220).contains(value) ? value : nil
+        case .rhr, .hrv: return value
         case .respiration: return (8...25).contains(value) ? value : nil
         case .temperature: return (20...43).contains(value) ? value : nil
         case .oxygen: return (70...100).contains(value) ? value : nil
-        case .hrv: return value
         }
     }
 }

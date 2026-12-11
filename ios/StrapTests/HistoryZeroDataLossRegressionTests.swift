@@ -124,12 +124,34 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             emittedOpcodes.contains(BandCommand.historicalDataResult.rawValue),
             "Production BandLink must NEVER enqueue destructive 0x17 ACK for an unvalidated incomplete burst"
         )
-        XCTAssertTrue(
+        // This fixture has no connected CBPeripheral. Recovery on a real link
+        // must retire the previous transfer (confirmed non-trimming abort or
+        // reconnect) before issuing another 0x16, not blindly retry here.
+        XCTAssertFalse(
             emittedOpcodes.contains(BandCommand.sendHistoricalData.rawValue),
-            "Incomplete burst within retry budget must request bounded historical retry (0x16)"
+            "Incomplete burst must not enqueue a new 0x16 without a connected, recovered transfer"
+        )
+        XCTAssertFalse(
+            emittedOpcodes.contains(BandCommand.abortHistoricalTransmits.rawValue),
+            "Disconnected fixture must not enqueue an abort for a nonexistent peripheral"
         )
         XCTAssertTrue(band.hasIncompleteHistoryForContract)
         XCTAssertEqual(band.missingPacketCount, 10)
+
+        // Preserve the original retry-eligibility regression independently of
+        // transport readiness. HistoryProgressTests exercises the matching
+        // firmware response plus ATT-write confirmation required for abort.
+        var tracker = HistoryTransferIntegrityTracker(maxGapRetries: 2)
+        XCTAssertEqual(
+            tracker.noteHistoryEnd(
+                token: Array(historyEndInner[13..<21]),
+                declaredExpectedFrames: 10,
+                observedRawFrames: 0,
+                distinctTransportFrames: 0,
+                uniqueValidatedRecords: 0
+            ),
+            .persistOnlyIncomplete(deficit: 10, allowRetryRecovery: true)
+        )
     }
 
     // MARK: - 3. Failed SQLite Commit Never ACKs & Checkpoint Stale Sequence Protection
@@ -244,6 +266,19 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
     }
 
     // MARK: - 5. Bit-Exact Canonical Fingerprint, Cross-Version Sequences, Resolved Gaps & Token Retry
+
+    func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {
+        var tracker = HistoryRecordDedupTracker()
+        tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: 1000)
+        tracker.observeGlobalSequenceHeader(recordIndex: 4098, unix: 1001)
+        tracker.observeGlobalSequenceHeader(recordIndex: 8195, unix: 1002)
+        tracker.observeGlobalSequenceHeader(recordIndex: 12292, unix: 1003)
+        XCTAssertEqual(tracker.openSequenceGaps.count, 8192)
+        XCTAssertGreaterThan(tracker.sequenceGapCount, 0)
+        XCTAssertEqual(tracker.openGapSummary, "sequence gap budget exceeded")
+        tracker.beginNewPass()
+        XCTAssertEqual(tracker.sequenceGapCount, 0)
+    }
 
     func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
         // Precise Double fields (temp 33.400001 vs 33.400002, signalQualityLogVariance) must NOT collide!

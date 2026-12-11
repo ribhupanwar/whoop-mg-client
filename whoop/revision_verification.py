@@ -75,20 +75,30 @@ def _u32(payload: bytes, offset: int) -> int:
 def _raw_identity(inner: bytes) -> tuple[int, int, int, int, bytes] | None:
     """Return the exact identity used by ``revision_evidence``.
 
-    Tuple order is revision, epoch, subsecond, sequence, payload digest. Live
-    Type-43 packets also have the header fields, but production's bounded raw
-    revision archive accepts only Type-47 records.
+    Tuple order is revision, epoch, subsecond, sequence, payload digest.
+    Mirrors HistoryDatabase.validateRevisionFrame transport support (0x2B for
+    live R16/R17/V21 and 0x2F for historical revisions in ARCHIVE_REVISIONS).
     """
-    if len(inner) < 13 or inner[0] != 0x2F or inner[1] not in ARCHIVE_REVISIONS:
+    if len(inner) < 13 or inner[0] not in (0x2B, 0x2F) or inner[1] not in ARCHIVE_REVISIONS:
+        return None
+    if inner[0] == 0x2B and inner[1] not in (16, 17, 21):
         return None
     return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3), _digest(inner))
 
 
-def _header_identity(inner: bytes) -> tuple[int, int, int, int] | None:
-    """Return revision, epoch, subsecond and sequence for duplicate analysis."""
+def _header_identity(inner: bytes) -> tuple[int, int, int, int, int] | None:
+    """Return packet type, revision, epoch, subsecond and sequence.
+
+    The packet type is part of the identity because the same sensor record is
+    delivered on two different transports: live Type-43 (0x2B) and historical
+    Type-47 (0x2F). On retained WHOOP 5.0 data the two copies of a V21 buffer
+    are byte-identical apart from offset 0, so omitting the packet type reports
+    1,763 false ``conflicting_frame_identities`` findings for revision 21 and
+    hides genuine same-transport conflicts among the noise.
+    """
     if len(inner) < 13 or inner[0] not in (0x2B, 0x2F):
         return None
-    return (inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3))
+    return (inner[0], inner[1], _u32(inner, 7), _u16(inner, 11), _u32(inner, 3))
 
 
 @dataclass(frozen=True)
@@ -148,7 +158,7 @@ class RevisionChain:
     ordered_unix: list[int] = field(default_factory=list)
     observed_unix: set[int] = field(default_factory=set)
     _digests: set[bytes] = field(default_factory=set, repr=False)
-    _identities: dict[tuple[int, int, int, int], set[bytes]] = field(
+    _identities: dict[tuple[int, int, int, int, int], set[bytes]] = field(
         default_factory=lambda: defaultdict(set), repr=False
     )
     _timestamp_counts: Counter = field(default_factory=Counter, repr=False)
@@ -502,6 +512,8 @@ class CaptureReplay:
 
     @staticmethod
     def _hex(value: object) -> bytes | None:
+        if isinstance(value, bytes):
+            return value
         try:
             return bytes.fromhex(str(value))
         except (ValueError, TypeError):
@@ -517,53 +529,62 @@ class CaptureReplay:
             except json.JSONDecodeError:
                 self.corrupt_lines += 1
                 continue
-            if not isinstance(obj, dict):
-                continue
-            if "marker" in obj:
-                self.markers.append(obj)
-                if self.firmware is None and obj.get("firmware"):
-                    self.firmware = str(obj["firmware"])
-                continue
-            if "chunk" in obj:
-                raw = self._hex(obj.get("chunk"))
-                if raw is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                self._feed_transport(characteristic, raw, "chunk")
-                continue
-            if obj.get("event") == "notify" and "hex" in obj:
-                raw = self._hex(obj.get("hex"))
-                if raw is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                self._feed_transport(characteristic, raw, "event_notify")
-                continue
-            if isinstance(obj.get("frame"), dict):
-                frame = obj["frame"]
-                inner = self._hex(frame.get("inner"))
-                if inner is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(frame.get("uuid", "")))
-                self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True, crc_verified=False)
-                continue
-            if obj.get("event") == "frame" and "inner_hex" in obj:
-                inner = self._hex(obj.get("inner_hex"))
-                if inner is None:
-                    self.bad_hex_lines += 1
-                    continue
-                characteristic = short_characteristic_name(str(obj.get("uuid", "")))
-                self._feed_explicit(
-                    characteristic,
-                    inner,
-                    source="event_frame_crc" if obj.get("crc_ok") is True else "event_frame_crc_failed",
-                    crc_validated=obj.get("crc_ok") is True,
-                    crc_verified=False,
-                )
+            if isinstance(obj, dict):
+                self.ingest_record(obj)
+
+    def ingest_record(self, obj: dict) -> None:
+        if "marker" in obj:
+            self.markers.append(obj)
+            if self.firmware is None and obj.get("firmware"):
+                self.firmware = str(obj["firmware"])
+            return
+        if "chunk" in obj:
+            raw = self._hex(obj.get("chunk"))
+            if raw is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+            self._feed_transport(characteristic, raw, "chunk")
+            return
+        if obj.get("event") == "notify" and "hex" in obj:
+            raw = self._hex(obj.get("hex"))
+            if raw is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+            self._feed_transport(characteristic, raw, "event_notify")
+            return
+        if isinstance(obj.get("frame"), dict):
+            frame = obj["frame"]
+            inner = self._hex(frame.get("inner"))
+            if inner is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(frame.get("uuid", "")))
+            self._feed_explicit(characteristic, inner, source="jsonl_frame", crc_validated=True, crc_verified=False)
+            return
+        if obj.get("event") == "frame" and "inner_hex" in obj:
+            inner = self._hex(obj.get("inner_hex"))
+            if inner is None:
+                self.bad_hex_lines += 1
+                return
+            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
+            self._feed_explicit(
+                characteristic,
+                inner,
+                source="event_frame_crc" if obj.get("crc_ok") is True else "event_frame_crc_failed",
+                crc_validated=obj.get("crc_ok") is True,
+                crc_verified=False,
+            )
 
     def ingest_file(self, path: str | Path) -> None:
+        if Path(path).suffix.lower() == ".strapcap":
+            from tools.capture_reader import read_capture
+            for obj in read_capture(path):
+                if "chunk" in obj:
+                    self._mirror_pending.clear()
+                self.ingest_record(obj)
+            return
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             self.ingest_lines(handle)
 
@@ -908,18 +929,25 @@ def audit_archive(
                 ):
                     audit.invalid_revision_rows += 1
                     continue
-                digest = identity[4]
+                # Compare body digest excluding transport packet-type byte (payload[0])
+                # so dual-transport copies (0x2B + 0x2F) are recognized as equivalent
+                # while genuine payload divergences still count as identity conflicts.
+                body_digest = _digest(payload[1:])
                 local_key = (str(source),) + identity[:4]
-                if local_key in local_identities and local_identities[local_key] != digest:
+                if local_key in local_identities and local_identities[local_key] != body_digest:
                     audit.revision_identity_conflicts += 1
-                local_identities[local_key] = digest
+                local_identities[local_key] = body_digest
                 cross_key = identity[:4]
-                if cross_key in cross_source_identities and cross_source_identities[cross_key] != digest:
+                if cross_key in cross_source_identities and cross_source_identities[cross_key] != body_digest:
                     audit.cross_source_revision_conflicts += 1
-                cross_source_identities[cross_key] = digest
+                cross_source_identities[cross_key] = body_digest
                 if identity in wanted_raw:
                     audit.matched_revision_keys.add(identity)
                     audit.matched_revisions[revision] += 1
+        if "revision_evidence_conflict" in tables:
+            conflict_rows = connection.execute("SELECT COUNT(*) FROM revision_evidence_conflict").fetchone()
+            if conflict_rows:
+                audit.revision_identity_conflicts += int(conflict_rows[0])
     finally:
         connection.close()
     return audit

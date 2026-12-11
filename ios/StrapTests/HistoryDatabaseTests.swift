@@ -835,8 +835,11 @@ extension HistoryDatabaseTests {
         wait(for: [e4], timeout: 5.0)
 
         let oooDBMid = try HistoryDatabase(url: oooDBURL)
-        // Before coalesced rebuild completes: raw evidence is already durable (41 frames) and dirty bursts refuse publication.
-        XCTAssertEqual(try oooDBMid.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+        // Before coalesced rebuild completes: primary raw evidence stays deterministic (40 frames),
+        // the conflicting payload is isolated in revision_evidence_conflict (1 row -> 41 total raw frames),
+        // and dirty optical bursts refuse publication.
+        XCTAssertEqual(try oooDBMid.revisionEvidenceCounts(source: "BAND-OOO")[26], 40)
+        XCTAssertEqual(try oooDBMid.revisionEvidenceConflictCount(source: "BAND-OOO"), 1)
         XCTAssertThrowsError(try oooDBMid.opticalRespiratoryBursts(source: "BAND-OOO"))
 
         let flushExp = expectation(description: "coalesced rebuild flush")
@@ -850,7 +853,30 @@ extension HistoryDatabaseTests {
 
         let oooDB = try HistoryDatabase(url: oooDBURL)
         XCTAssertTrue(try oooDB.opticalRespiratoryBursts(source: "BAND-OOO").v26.isEmpty)
-        XCTAssertEqual(try oooDB.revisionEvidenceCounts(source: "BAND-OOO")[26], 41)
+        XCTAssertEqual(try oooDB.revisionEvidenceCounts(source: "BAND-OOO")[26], 40)
+        XCTAssertEqual(try oooDB.revisionEvidenceConflictCount(source: "BAND-OOO"), 1)
+    }
+
+    func testInterruptedOpticalRebuildLeavesRawRowsAndDirtyMarkerForRetry() throws {
+        let db = try HistoryDatabase(url: url)
+        let source = "interrupted-optical"
+        let frames = makeCleanV26RespiratoryFrames(startUnix: 1_800_100_000, count: 80)
+        _ = try db.commitRevisionEvidenceBatched(source: source, frames: frames)
+        let dirty = try XCTUnwrap(db.opticalRespiratoryBurstDirtyState(source: source))
+        var checks = 0
+        XCTAssertThrowsError(try db.ensureOpticalRespiratoryBurstsCurrent(source: source, shouldContinue: {
+            checks += 1
+            return checks <= 6
+        })) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: source)[26], frames.count)
+        XCTAssertEqual(try db.opticalRespiratoryBurstDirtyState(source: source), dirty)
+        XCTAssertThrowsError(try db.opticalRespiratoryBursts(source: source))
+
+        _ = try db.ensureOpticalRespiratoryBurstsCurrent(source: source)
+        XCTAssertNil(try db.opticalRespiratoryBurstDirtyState(source: source))
+        XCTAssertFalse(try db.opticalRespiratoryBursts(source: source).v26.isEmpty)
     }
 
     func testOpticalBurstRebuildRetainsMoreThan128BurstsUpTo2048Limit() throws {
