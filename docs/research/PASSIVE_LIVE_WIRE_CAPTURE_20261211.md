@@ -98,3 +98,56 @@ V20/V21/V26 frame occurrences without durable attribution and inserted zero
 new revisions. This is not a test of the newer PR #564 explicit registration
 mechanism. Do not add the occurrence count to the exact-payload or
 distinct-identity backlog. No live band readback was performed.
+
+## Generation boundary and retained decrypted-IPA findings — owner clarification
+
+**WHOOP 4.0 ONLY — NOT USABLE FOR WHOOP 5.0/MG decoding.** These
+documented legacy layouts are reference material, not missing Gen5 decoder
+implementations. Do not import their offsets, scales, framing, commands,
+or revision aliases into the Gen5 pipeline.
+
+| Legacy layout | Classification | Reason |
+|---|---|---|
+| Gen4 v5/v7/v9 historical HR/RR | WHOOP 4.0 ONLY — NOT USABLE FOR WHOOP 5.0/MG | Legacy envelope and record layout; not Gen5 R22 tag 9 |
+| Gen4 v12/v24 historical biometric | WHOOP 4.0 ONLY — NOT USABLE FOR WHOOP 5.0/MG | Legacy full-frame offset map; v12 shares reference v24 schema |
+| Gen4 v25, 84-byte historical motion/optical record | WHOOP 4.0 ONLY — NOT USABLE FOR WHOOP 5.0/MG | Legacy frame byte 5 is version, time at 11, signed gravity at 73/75/77; not a Gen5 R25 schema |
+| Gen4 Type 43 R10/R11 raw streaming | WHOOP 4.0 ONLY — NOT USABLE FOR WHOOP 5.0/MG | Legacy framing and producer control; distinct from the static app parser candidates below |
+
+Sources: [NOOP sensor protocol](https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_SENSORS.md),
+[NOOP legacy reverse engineering](https://github.com/ryanbr/noop/blob/main/docs/BLE_REVERSE_ENGINEERING.md),
+[WHOOP 4 protocol](https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_WHOOP4.md).
+
+### Retained owner-provided IPA evidence (not a fresh binary analysis)
+
+The earlier 5.83.0 ARM64 analysis is recorded in
+[ADAPTIVE_BYTE_EVIDENCE.md](ADAPTIVE_BYTE_EVIDENCE.md), Phase 5. Build 805928,
+executable SHA-256
+`c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e`.
+Earlier Rev10 evidence is in
+[STRAP_PROTOCOL_FAMILIES_AUDIT_20261128.md](STRAP_PROTOCOL_FAMILIES_AUDIT_20261128.md).
+PR #565 records additional 5.83.0 IMU/ECG metadata evidence in
+`docs/SENSOR_DECODING_5830_PHASE1.md`. These are retained findings, not
+assertions that a matching physical Gen5 frame has been captured.
+
+| Family | Recovered exact evidence | Gen5 qualification |
+|---|---|---|
+| R10 | Earlier 5.78 Ghidra legacy parser: 1,932-byte candidate inner, timestamp 7, subsecond 11, HR 17, signed 100-sample axes at 85/285/485 and 688/888/1088 | Legacy-to-Gen5 wrapper hypothesis; Swift candidate exists; physical frame and scaling unverified |
+| R11 | 5.83.0 descriptors 0x10a978c60 and 0x10a978c7c; parser 0x101945ee8, offset helper 0x1018611bc, channel parser 0x101947ec8. Body block starts 0/425/850/1275, 25-byte prefix, 50 i32 at +25 and +225, ambient metadata 1700 and 50 i32 at 1709; body length 1909 plus up to 3 zero padding bytes | Python body decoder exists; exact on-wire identity and body start not proven; no production dispatch by guessed revision |
+| R16/R17 | 5.83.0 descriptors 0x10ace6b98 and 0x10ace5a00; ECG status inner 13–23; existing raw/filtered ECG decoder | Earlier 80 R17 live frames had zero waveform samples; voltage/variability units and populated ECG acquisition pending |
+| R21 | 5.83.0 descriptor 0x10ace6998; peripheral 13, accel rate 14–15, count 16–17, range 18, flags 19; gyro rate 620–621, count 622–623, range 624, flags 625, signed bias 626–631 | Metadata corroborated with firmware 50.43.1.0 captures; range enum and bias/physical scaling not redefined |
+| R22 | 176-byte inner / 188-byte wire; emitted variant inner 13 and subversion 14. Known tags 1–6 and 9; v8 unresolved | Reference decoder exists; old successful enable/capture recalled by owner but exact original capture/count not recovered here. Latest archive contains no R22. Reuse older real evidence if located; configuration readback is not capture |
+| R9/R12/R19/R24/R25/R28 | 5.83.0 StrapSensorDataType at 0x10a976db0 names these categories; R24 label Processed Steps Data; R28 label Spectrum Information Packet; SIP upload string at 0x109e84190 | Names do not prove a body schema. Standalone R9 is not R22 tag 9; R24 alias in current registry is NOT on-wire equivalence. Preserve raw and do not relabel as V18 |
+| Type 51/52 | Earlier competing inner count positions 16/18 vs 20/22, sample starts 20 vs 24; executable instructions at 0x10192ede4 do not prove parser association. Python candidate uses 16/18 counts and sample start 20 | Research only; actual CRC-valid frame, parser cross-reference and scaling required |
+| Format-2 | 5.83.0 descriptor 0x10a976b44; parser 0x10189412c; helper 0x1019329dc. Header bytes 0/1, length 2–3, endpoints 4/5, CRC16 6–7, payload start 8, category 9, final CRC32 | Offline length/CRC candidate only; no verified live negotiation or ACK contract |
+
+Coordinate systems: Gen5 format-1 wire = inner + 8. R11 coordinates are
+**parser-body-relative**, not proven inner or wire positions. The R10
+legacy offset comparison used a four-byte legacy envelope and must not
+be silently shifted into a Gen5 decoder. A virtual address is not a packet
+offset. Distinguish command opcodes from packet-type selectors.
+
+The previously validated V18 raw relationships and step override convention
+remain as recorded above. Low 13 bits of 26–27, byte 32 and byte 97 retain
+their unknown semantic status. No WHOOP 4.0 layout is counted as remaining
+Gen5 production work. No physiological formulas, registry routing, firmware
+settings or source-identity acceptance were changed by this documentation.
