@@ -264,6 +264,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var rawIMUCaptureStatus: String?
     @Published private(set) var lastRawCapturePath: String?
     private var rawCaptureWriter: CaptureWriter?
+    private let passiveLiveWireCapture = PassiveLiveWireCapture()
     private var rawCaptureDeadline: DispatchWorkItem?
     private var rawPipelineSessionCounter = 1
     private var backgroundObserver: NSObjectProtocol?
@@ -4582,6 +4583,7 @@ final class BandLink: NSObject, ObservableObject {
             rawIMUCaptureStatus = "Cannot queue raw capture metadata. Research capture was not started."
             return false
         }
+        passiveLiveWireCapture.close()
         rawCaptureWriter = writer
         lastRawCapturePath = writer.url.path
         UserDefaults.standard.set(writer.url.path, forKey: Keys.rawCapturePath)
@@ -4711,6 +4713,17 @@ final class BandLink: NSObject, ObservableObject {
             group.enter()
             rawWriter.flushToDisk { _ in group.leave() }
         }
+        if passiveLiveWireCapture.hasOpenWriter {
+            group.enter()
+            let generation = connectionGeneration
+            passiveLiveWireCapture.flushToDisk { [weak self] saved in
+                if let self, !saved, self.connectionGeneration == generation {
+                    self.pendingPipelineDiagnostics.recordPassiveWireFlushFailure()
+                    self.publishPipelineDiagnostics(force: true)
+                }
+                group.leave()
+            }
+        }
         persistLiveRRArchive(force: true)
 
         #if canImport(UIKit)
@@ -4737,6 +4750,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func resetLink() {
+        passiveLiveWireCapture.close()
         linkGeneration = UUID()
         generationGate.advance()
         connectionGeneration = generationGate.generation
@@ -5783,6 +5797,7 @@ final class BandLink: NSObject, ObservableObject {
         pendingHistoryVersionCounts = [:]
         pendingNativeDeepTelemetry = NativeDeepTelemetry()
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
+        passiveLiveWireCapture.close()
         captureWriter?.close()
         captureWriter = CaptureWriter(directory: customCaptureDirectory, format: .compact)
         historyDecoder = HistoryNotificationDecoder()
@@ -6715,6 +6730,37 @@ final class BandLink: NSObject, ObservableObject {
         pipelineDiagnosticsPublishedAt = now
     }
 
+    /// Preserve otherwise unspooled inbound sensor notifications from the
+    /// confirmed physical peer. Keep these files in a separate diagnostic
+    /// subdirectory: ordinary history replay scans the top-level captures only,
+    /// so passive evidence cannot silently become trusted physiology or trim ACKs.
+    private func capturePassiveLiveNotification(_ value: Data, uuid: CBUUID) -> Bool {
+        guard captureWriter == nil, rawCaptureWriter == nil,
+              drainStartedAt == nil, hrBondConfirmed, pendingPairID == nil,
+              let peer = peripheral?.identifier.uuidString,
+              let source = activeRevisionDeviceID,
+              source.caseInsensitiveCompare(peer) == .orderedSame,
+              uuid == BandUUID.data || uuid == BandUUID.heartRateMeasurement else { return false }
+        let directory = capturesDirectoryURL.appendingPathComponent("passive-live", isDirectory: true)
+        let generation = connectionGeneration
+        let admission = passiveLiveWireCapture.record(
+            value, channel: uuid.uuidString.lowercased(), source: source, directory: directory,
+            onOpen: { [weak self] url in
+                guard let self else { return }
+                CaptureSourceRegistry.register(filename: url.lastPathComponent, source: source)
+                self.archiveWriter.registerCaptureSource(filename: url.lastPathComponent, source: source)
+            },
+            onFlushFailure: { [weak self] in
+                guard let self, self.connectionGeneration == generation else { return }
+                self.pendingPipelineDiagnostics.recordPassiveWireFlushFailure()
+                self.publishPipelineDiagnostics(force: true)
+            })
+        let admitted = admission == .admitted
+        pendingPipelineDiagnostics.recordPassiveWireAdmission(
+            byteCount: value.count, admitted: admitted, reason: admission.rawValue)
+        return admitted
+    }
+
     private func handleChunk(_ value: Data, uuid: CBUUID) {
         let charID = uuid.uuidString.lowercased()
         if drainStartedAt != nil, uuid == BandUUID.data { transferBytes += value.count }
@@ -6733,6 +6779,9 @@ final class BandLink: NSObject, ObservableObject {
             if !rawWriter.acceptsWrites {
                 stopBoundedRawIMUCapture(reason: "capture_storage_unavailable")
             }
+        }
+        if !wroteChunk, uuid == BandUUID.data {
+            wroteChunk = capturePassiveLiveNotification(value, uuid: uuid)
         }
         pendingPipelineDiagnostics.recordNotificationChunk(
             characteristicUUID: charID,
@@ -8744,6 +8793,13 @@ extension BandLink: CBPeripheralDelegate {
         lastPacketReceivedAt = Date()
         switch characteristic.uuid {
         case BandUUID.heartRateMeasurement:
+            if let value = characteristic.value, !value.isEmpty {
+                let admitted = capturePassiveLiveNotification(value, uuid: characteristic.uuid)
+                pendingPipelineDiagnostics.recordNotificationChunk(
+                    characteristicUUID: characteristic.uuid.uuidString, byteCount: value.count,
+                    wroteJSONL: admitted)
+                publishPipelineDiagnostics()
+            }
             handleHeartRate(characteristic)
         case BandUUID.firmwareRevision:
             if let version = decodeDISString(characteristic.value) {
