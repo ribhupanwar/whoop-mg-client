@@ -28,8 +28,8 @@ struct LatestNightDisplay {
         switch metric {
         case .recovery: raw = recoveryScore
         case .sleepPerformance: raw = sleepPerformance
-        case .hrv: raw = day?.lnRMSSD.map { exp($0) }
-        case .rhr: raw = day?.restingHR
+        case .hrv: raw = day.flatMap(DailyMetricPresentation.qualifiedHRV)
+        case .rhr: raw = day.flatMap(DailyMetricPresentation.qualifiedRHR)
         case .respiration: raw = day?.respiratoryRate
         default: return nil
         }
@@ -45,15 +45,17 @@ struct MetricDay: Identifiable {
     let date: Date
     let key: String
     let recorded: DayMetrics?
-    let recovery: Double?
+    var recovery: Double?
     let zones: [Double]?
     let calories: Double?
     let strength: Double?
     var vo2: Double? = nil
     var imported: WhoopImportedDay? = nil
     var latestNight: LatestNightDisplay? = nil
+    var dailyVitals: DailyMetricPresentation? = nil
     var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
+        if dailyVitals != nil && (metric == .hrv || metric == .rhr) { return false }
         if latestNight != nil && LatestNightDisplay.governs(metric) { return false }
         guard imported != nil else { return false }
         switch metric {
@@ -70,6 +72,10 @@ struct MetricDay: Identifiable {
     var id: String { key }
 
     func value(_ metric: DetailMetric) -> Double? {
+        if let dailyVitals {
+            if metric == .hrv { return dailyVitals.hrv }
+            if metric == .rhr { return dailyVitals.rhr }
+        }
         if let latestNight, LatestNightDisplay.governs(metric) {
             return latestNight.value(metric)
         }
