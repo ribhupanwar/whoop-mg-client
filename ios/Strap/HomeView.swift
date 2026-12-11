@@ -94,7 +94,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        Screen(canvas: .appDeepCanvas) {
+        Screen(canvas: .appHomeCanvas) {
             VStack(alignment: .leading, spacing: 0) {
                 if dayOffset != 0 {
                     Text("Recorded scores and activities · Health, Stress and Day in Review show latest available data")
@@ -190,7 +190,7 @@ struct HomeView: View {
                 // When expanded, let the unified screen canvas show through continuously without an abrupt bar.
                 if compactScores {
                     LinearGradient(
-                        colors: [.appCanvasTop, .appHomeHeaderBottom],
+                        colors: [.appHomeStickyTop, .appHomeHeaderBottom],
                         startPoint: .top, endPoint: .bottom
                     )
                     .ignoresSafeArea(edges: .top)
