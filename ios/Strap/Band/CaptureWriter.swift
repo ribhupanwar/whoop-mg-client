@@ -8,7 +8,7 @@ final class CaptureWriter {
 
     private let handle: FileHandle
     private let started = Date()
-    private let queue = DispatchQueue(label: "com.ribhupanwar.strap.capture")
+    private let queue = DispatchQueue(label: "com.ribhupanwar.strap.capture", autoreleaseFrequency: .workItem)
     private let stateLock = NSLock()
     private var isClosed = false
     private var writeFailed = false

@@ -6,7 +6,7 @@ final class HistoricalArchiveWriter {
     let databaseURL: URL
     private let legacyURL: URL
     private let captureDirectory: URL?
-    private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated, autoreleaseFrequency: .workItem)
     struct RevisionBatch: Equatable {
         let source: String
         let frames: [[UInt8]]
@@ -36,6 +36,7 @@ final class HistoricalArchiveWriter {
     private var extendedHydration: ExtendedHydration?
     private var pending: [Int: V18Sample] = [:]
     private var pendingRevisions: [String: [[UInt8]]] = [:]
+    private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
@@ -506,7 +507,9 @@ final class HistoricalArchiveWriter {
             pending[sample.unix] = sample
         }
         for batch in revisionBatches where !batch.source.isEmpty && !batch.frames.isEmpty {
-            pendingRevisions[batch.source, default: []].append(contentsOf: batch.frames)
+            for frame in batch.frames where pendingRevisionKeys[batch.source, default: []].insert(frame).inserted {
+                pendingRevisions[batch.source, default: []].append(frame)
+            }
         }
         let orderedRevisionBatches = pendingRevisions
             .keys.sorted()
@@ -538,6 +541,7 @@ final class HistoricalArchiveWriter {
             if progress.changed > 0 { extendedHydration = nil }
             pending.removeAll(keepingCapacity: true)
             pendingRevisions.removeAll(keepingCapacity: true)
+            pendingRevisionKeys.removeAll(keepingCapacity: true)
 
             // Maintain derived optical respiratory bursts after durable Phase 1 commit so raw durability
             // and BLE ACK progress never stall or lose state. Identical retransmissions insert zero new
