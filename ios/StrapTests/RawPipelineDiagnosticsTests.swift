@@ -18,6 +18,226 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         return bytes
     }
 
+    func testReferenceCounterSourceAndHoldBitRemainDiagnostic() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[28] = 0x60
+        inner[73] = 0xC0
+        inner[49] = 12
+        inner[53] = 99
+        inner[56] = 0x10
+        let active = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(active.hardwareStepCounterCandidate, 99)
+        XCTAssertEqual(active.softwareStepCounterCandidate, 12)
+        XCTAssertEqual(active.stepCounter, 12)
+        XCTAssertEqual(active.irSourceSelected, false)
+        XCTAssertEqual(active.alternateSourceHoldBit, true)
+        XCTAssertEqual(active.qualityBit6Raw, 1)
+        XCTAssertEqual(active.additionalStateRaw, 3)
+        inner[56] = 0
+        XCTAssertNil(V18Decoder.decode(inner)?.hardwareStepCounterCandidate)
+        inner[53] = 0
+        XCTAssertEqual(V18Decoder.decode(inner)?.hardwareStepCounterCandidate, 12)
+        XCTAssertNil(V18Decoder.decode(inner)?.softwareStepCounterCandidate)
+    }
+
+    func testV18AuxiliaryFieldsRoundTripAndLegacyMissing() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[24] = 7; inner[26] = 22; inner[27] = 33
+        inner[30] = 0x34; inner[31] = 0x12; inner[32] = 0xC1
+        inner[49] = 12; inner[53] = 0xFE; inner[54] = 0x12; inner[56] = 0x10
+        inner[97] = 3; inner[98] = 77; inner[99] = 99
+        inner[100] = 0x80; inner[101] = 0xF6
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        let extra = try XCTUnwrap(sample.auxiliaryDiagnostics)
+        XCTAssertEqual(extra.rawByte(at: 24), 7)
+        XCTAssertEqual(extra.rawByte(at: 26), 22)
+        XCTAssertEqual(extra.rawByte(at: 27), 33)
+        XCTAssertEqual(extra.packedRRRaw, 0x1234)
+        XCTAssertEqual(extra.cardiacStatusRaw, 0xC1)
+        XCTAssertEqual(extra.alternateStepCounterRaw, 0x12FE)
+        XCTAssertEqual(extra.stepOverrideCandidate, true)
+        XCTAssertEqual(extra.rawByte(at: 97), 3)
+        XCTAssertEqual(extra.photodiodeMeanBRaw, 77)
+        XCTAssertEqual(extra.photodiodeMeanARaw, 99)
+        XCTAssertEqual(sample.stepCounter, 12)
+        XCTAssertEqual(sample.psnrB, -128)
+        XCTAssertNil(sample.availablePSNRB)
+        XCTAssertEqual(sample.availablePSNRA, -10)
+        let encoded = try JSONEncoder().encode(sample)
+        XCTAssertEqual(try JSONDecoder().decode(V18Sample.self, from: encoded), sample)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "auxiliaryDiagnostics")
+        let old = try JSONDecoder().decode(V18Sample.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.auxiliaryDiagnostics)
+        XCTAssertEqual(old.heartRate, sample.heartRate)
+        inner[56] = 0xFF
+        XCTAssertNil(V18Decoder.decode(inner)?.auxiliaryDiagnostics?.stepOverrideCandidate)
+        XCTAssertNil(V18Decoder.decode(Array(inner.prefix(109)))?.auxiliaryDiagnostics)
+    }
+
+    func testV18RelationshipEvidenceCountsMatchesAndContradictionsWithoutGating() throws {
+        var evidence = RawByteEvidence()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[15] = 1
+        inner[16] = 0xE8; inner[17] = 0x03 // 1000 ms
+        inner[24] = 0x40; inner[28] = 0x40
+        inner[27] = 0x60; inner[73] = 0x30
+        inner[32] = 255
+        inner[74] = 98
+        inner[97] = 0
+        inner[100] = 33; inner[101] = 34
+        evidence.record(characteristic: "test", inner: inner)
+
+        // Deliberate contradictory states, invalid declared count, optical sentinel.
+        inner[24] = 0
+        inner[27] = 0
+        inner[15] = 5
+        inner[32] = 42
+        inner[97] = 1
+        inner[100] = 0x80; inner[101] = 0x80
+        // Even contradictory in-band candidates must be counted, not suppressed.
+        evidence.record(characteristic: "test", inner: inner)
+        XCTAssertEqual(V18Decoder.decode(inner)?.heartRate, 70)
+        XCTAssertEqual(V18Decoder.decode(inner)?.spo2CandidatePct, 98)
+
+        let layout = try XCTUnwrap(evidence.layouts["test|47|18|112"])
+        let result = try XCTUnwrap(layout.v18Relationships)
+        XCTAssertEqual(result.frames, 2)
+        XCTAssertEqual(result.bit24And28Bit6Matches, 1)
+        XCTAssertEqual(result.bit27And73StateGroupMatches, 1)
+        XCTAssertEqual(result.byte32Equals255.framesWithValidDeclaredRR, 1)
+        XCTAssertEqual(result.byte32Other.framesWithValidDeclaredRR, 0)
+        XCTAssertEqual(result.byte97EqualsZero.framesWithAnyPSNRUnavailable, 0)
+        XCTAssertEqual(result.byte97Nonzero.framesWithAnyPSNRUnavailable, 1)
+        XCTAssertEqual(result.byte97Nonzero.framesWithBothPSNRUnavailable, 1)
+        XCTAssertEqual(result.byte97Nonzero.framesWithInBandOxygenCandidate, 1)
+
+        var otherRevision = inner
+        otherRevision[1] = 22
+        evidence.record(characteristic: "test", inner: otherRevision)
+        evidence.record(characteristic: "test", inner: Array(inner.prefix(109)))
+        XCTAssertNil(evidence.layouts["test|47|22|112"]?.v18Relationships)
+        XCTAssertNil(evidence.layouts["test|47|18|109"]?.v18Relationships)
+
+        let encoded = try JSONEncoder().encode(layout)
+        XCTAssertEqual(try JSONDecoder().decode(RawByteEvidence.Layout.self, from: encoded), layout)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "v18Relationships")
+        let old = try JSONDecoder().decode(RawByteEvidence.Layout.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.v18Relationships)
+        XCTAssertEqual(old.framesSampled, 2)
+    }
+
+    func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
+        var diag = RawPipelineDiagnostics()
+        var v18 = makeHistInner(version: 18, length: 112)
+        for i in 1...128 {
+            v18[32] = UInt8(i)
+            diag.recordParsedInner(characteristicUUID: "data", inner: v18, wroteJSONL: true)
+        }
+        let evidence = try XCTUnwrap(diag.byteEvidence)
+        let layout = try XCTUnwrap(evidence.layouts["data|47|18|112"])
+        XCTAssertEqual(layout.framesSeen, 128)
+        XCTAssertEqual(layout.framesSampled, 18)
+        XCTAssertEqual(layout.observations[32].distinctValues, 18)
+        XCTAssertEqual(layout.observations[32].minimum, 1)
+        XCTAssertEqual(layout.observations[32].maximum, 128)
+        var imu = makeHistInner(version: 21, length: 1232)
+        imu[0] = 0x2B
+        imu[628] = 231
+        diag.recordParsedInner(characteristicUUID: "data", inner: imu, wroteJSONL: false)
+        let motion = try XCTUnwrap(diag.byteEvidence?.layouts["data|43|21|1232"])
+        let index = try XCTUnwrap(motion.offsets.firstIndex(of: 628))
+        XCTAssertEqual(motion.observations[index].maximum, 231)
+        XCTAssertEqual(diag.jsonlSkippedFrames, 1)
+        for version in 30..<100 {
+            diag.recordParsedInner(characteristicUUID: "data",
+                inner: [0x2F, UInt8(version), 0, 0], wroteJSONL: false)
+        }
+        XCTAssertEqual(diag.byteEvidence?.layouts.count, RawByteEvidence.maxLayouts)
+        XCTAssertEqual(diag.byteEvidence?.additionalLayoutFrames, 72 - RawByteEvidence.maxLayouts)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diag)), diag)
+    }
+
+    func testUnknownR22VariantsKeepIndependentByteEvidence() throws {
+        var diag = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 22, length: 176)
+        inner[13] = 8
+        inner[14] = 0
+        inner[50] = 19
+        diag.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[13] = 9
+        inner[50] = 240
+        diag.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[14] = 1
+        diag.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let evidence = try XCTUnwrap(diag.byteEvidence)
+        let v8 = try XCTUnwrap(evidence.layouts["data|47|22|176|variant=8.0"])
+        let v9 = try XCTUnwrap(evidence.layouts["data|47|22|176|variant=9.0"])
+        XCTAssertEqual(v8.framesSeen, 1)
+        XCTAssertEqual(v9.framesSeen, 1)
+        XCTAssertEqual(v8.observations[50].maximum, 19)
+        XCTAssertEqual(v9.observations[50].minimum, 240)
+        XCTAssertEqual(evidence.layouts["data|47|22|176|variant=9.1"]?.framesSeen, 1)
+        XCTAssertNil(evidence.layouts["data|47|22|176"])
+        diag.recordParsedInner(characteristicUUID: "data",
+            inner: Array(inner.prefix(172)), wroteJSONL: true)
+        XCTAssertEqual(diag.byteEvidence?.layouts["data|47|22|172"]?.framesSeen, 1)
+
+        let r28 = makeHistInner(version: 28, length: 64)
+        diag.recordParsedInner(characteristicUUID: "data", inner: r28, wroteJSONL: true)
+        let unknown = try XCTUnwrap(diag.byteEvidence?.layouts["data|47|28|64"])
+        XCTAssertEqual(unknown.framesSeen, 1)
+        XCTAssertEqual(unknown.offsets, Array(0..<64))
+        XCTAssertNil(unknown.v18Relationships)
+    }
+
+    func testEveryPacketFamilyCountedAndSensorPayloadFullySampled() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        let packets: [[UInt8]] = [
+            [0x28, 2] + Array(repeating: 0x65, count: 18),
+            [0x33] + Array(repeating: 0xA5, count: 23),
+            [0x34] + Array(repeating: 0x57, count: 27),
+            [0x24, 1, 0x91, 0x42],
+            [0x32, 1, 0x41, 0x42],
+            [0xFE, 1, 0x10, 0x20],
+            [0x2F, 20] + Array(repeating: 0xB3, count: 2126),
+        ]
+        for packet in packets {
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: packet, wroteJSONL: true)
+        }
+        let evidence = try XCTUnwrap(diagnostics.byteEvidence)
+        XCTAssertEqual(evidence.layouts.values.reduce(0) { $0 + $1.framesSeen }, packets.count)
+        for (key, length) in [("data|40|2|20", 20), ("data|51|-|24", 24),
+                              ("data|52|-|28", 28), ("data|47|20|2128", 2128)] {
+            let layout = try XCTUnwrap(evidence.layouts[key])
+            XCTAssertEqual(layout.offsets, Array(0..<length))
+            XCTAssertEqual(layout.observations.count, length)
+            XCTAssertEqual(layout.framesSampled, 1)
+        }
+        for key in ["data|36|-|4", "data|50|-|4", "data|254|-|4"] {
+            let layout = try XCTUnwrap(evidence.layouts[key])
+            XCTAssertEqual(layout.framesSeen, 1)
+            XCTAssertEqual(layout.framesSampled, 0)
+            XCTAssertTrue(layout.offsets.isEmpty)
+        }
+        // The global budget bounds memory, even with many large shapes.
+        for length in stride(from: 3000, through: 3064, by: 4) {
+            diagnostics.recordParsedInner(characteristicUUID: "data",
+                inner: [0x33] + Array(repeating: 0x5A, count: length - 1), wroteJSONL: false)
+        }
+        let bounded = try XCTUnwrap(diagnostics.byteEvidence)
+        XCTAssertLessThanOrEqual(bounded.layouts.values.reduce(0) { $0 + $1.offsets.count },
+                                 RawByteEvidence.maxTrackedOffsets)
+        XCTAssertEqual(bounded.layouts["data|51|-|3064"]?.framesSeen, 1)
+    }
+
     func testVerifiedWhoop5RawIMUCommandSequenceAndOpcodes() {
         XCTAssertEqual(BandCommand.startRawData.rawValue, 0x51)
         XCTAssertEqual(BandCommand.stopRawData.rawValue, 0x52)

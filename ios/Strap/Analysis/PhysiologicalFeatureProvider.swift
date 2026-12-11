@@ -1189,20 +1189,42 @@ enum PhysiologicalFeatureProvider {
             }
 
             var v20BurstMap: [UInt32: V20OpticalRespiratoryEvidence.Candidate] = [:]
+            var persistedV20Ends: Set<UInt32> = []
             for item in persistedV20Bursts {
                 if let cutoff, Int(item.endUnix) < cutoff { continue }
+                let windowConflict = (Int(item.endUnix) - 39...Int(item.endUnix)).contains {
+                    v20ByUnix[$0]?.hasConflictingFrames == true
+                }
+                if windowConflict { continue }
                 v20BurstMap[item.endUnix] = item
+                persistedV20Ends.insert(item.endUnix)
             }
             for item in v20Resp.acceptedBursts {
+                if !persistedV20Ends.contains(item.endUnix),
+                   persistedV20Ends.contains(where: { abs(Int($0) - Int(item.endUnix)) < 40 }) {
+                    // Bounded recentFrames replay began mid-run with a shifted 40 s phase;
+                    // preserve the canonical persisted burst instead of emitting overlapping duplicates.
+                    continue
+                }
                 v20BurstMap[item.endUnix] = item
             }
 
             var v26BurstMap: [UInt32: V26RespiratoryEvidence.Candidate] = [:]
+            var persistedV26Ends: Set<UInt32> = []
             for item in persistedV26Bursts {
                 if let cutoff, Int(item.endUnix) < cutoff { continue }
+                let windowConflict = (Int(item.endUnix) - 39...Int(item.endUnix)).contains {
+                    v26ByUnix[$0]?.hasConflictingFrames == true
+                }
+                if windowConflict { continue }
                 v26BurstMap[item.endUnix] = item
+                persistedV26Ends.insert(item.endUnix)
             }
             for item in v26Resp.acceptedBursts {
+                if !persistedV26Ends.contains(item.endUnix),
+                   persistedV26Ends.contains(where: { abs(Int($0) - Int(item.endUnix)) < 40 }) {
+                    continue
+                }
                 v26BurstMap[item.endUnix] = item
             }
 

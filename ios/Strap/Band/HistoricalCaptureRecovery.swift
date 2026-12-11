@@ -176,6 +176,7 @@ enum HistoricalCaptureRecovery {
         var lastCommittedUnix: Int?
         var internalGapCount = 0
         var internalGapSeconds = 0
+        var opticalSourcesToRebuild: Set<String> = []
 
         for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
             guard shouldContinue() else {
@@ -206,8 +207,7 @@ enum HistoricalCaptureRecovery {
             var reassemblers: [String: FrameReassembler] = [:]
             var batch: [V18Sample] = []
             var revisionBatch: [[UInt8]] = []
-            var v26Resp = V26RespiratoryEvidence()
-            var v20Resp = V20OpticalRespiratoryEvidence()
+            var sawOpticalRevisionFrames = false
             batch.reserveCapacity(limit)
             revisionBatch.reserveCapacity(256)
             func accept(_ frames: [[UInt8]]) throws {
@@ -230,15 +230,16 @@ enum HistoricalCaptureRecovery {
                     if HistoryDatabase.isPersistableRevisionFrame(bytes),
                        bytes.count > 1, bytes[1] != 18 {
                         if needRevisions, let src = resolvedSource {
-                            if let v26 = Gen5V26Record.decode(bytes) {
-                                v26Resp.ingest(v26)
-                            } else if let v20 = Gen5V20Record.decode(bytes) {
-                                v20Resp.ingest(v20)
+                            if bytes[1] == 20 || bytes[1] == 26 {
+                                sawOpticalRevisionFrames = true
                             }
                             revisionBatch.append(bytes)
                             if revisionBatch.count >= 256 {
-                                _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
+                                let changed = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
                                 totalRevisionsRecovered += revisionBatch.count
+                                if changed > 0 && sawOpticalRevisionFrames {
+                                    opticalSourcesToRebuild.insert(src)
+                                }
                                 revisionBatch.removeAll(keepingCapacity: true)
                             }
                         } else if resolvedSource == nil {
@@ -290,16 +291,11 @@ enum HistoricalCaptureRecovery {
                     totalSamplesRecovered += batch.count
                 }
                 if needRevisions, let src = resolvedSource, !revisionBatch.isEmpty {
-                    _ = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
+                    let changed = try database.commitRevisionEvidenceBatched(source: src, frames: revisionBatch)
                     totalRevisionsRecovered += revisionBatch.count
-                }
-                if needRevisions, let src = resolvedSource,
-                   (!v26Resp.acceptedBursts.isEmpty || !v20Resp.acceptedBursts.isEmpty) {
-                    _ = try database.commitOpticalRespiratoryBursts(
-                        source: src,
-                        v26: v26Resp.acceptedBursts,
-                        v20: v20Resp.acceptedBursts
-                    )
+                    if changed > 0 && sawOpticalRevisionFrames {
+                        opticalSourcesToRebuild.insert(src)
+                    }
                 }
             }
             if hadTruncatedTrailingLine {
@@ -318,6 +314,20 @@ enum HistoricalCaptureRecovery {
             } else {
                 partialFiles.append(file.lastPathComponent)
             }
+        }
+        for src in opticalSourcesToRebuild.sorted() {
+            guard shouldContinue() else {
+                return ReplayAudit(
+                    completed: false,
+                    recoveredSamples: totalSamplesRecovered,
+                    recoveredRevisionFrames: totalRevisionsRecovered,
+                    skippedUntaggedRevisionFiles: skippedUntaggedFiles,
+                    partialCaptureFiles: partialFiles,
+                    internalGapCount: internalGapCount,
+                    internalGapSeconds: internalGapSeconds
+                )
+            }
+            _ = try database.ensureOpticalRespiratoryBurstsCurrent(source: src)
         }
         return ReplayAudit(
             completed: true,

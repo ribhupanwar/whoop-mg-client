@@ -54,8 +54,60 @@ struct HealthReading {
     var monitorValueText: String? {
         value.map { String(format: monitorNumberFormat, $0) }
     }
+    /// Presentation of the qualified V18 research candidate only. This is
+    /// deliberately separate from monitorValueText and the measured value.
+    /// A percentage-like wire byte is not a calibrated saturation reading.
+    var oxygenCandidateDisplayText: String? {
+        guard vital == .oxygen, status == .candidate, value == nil, reference == nil,
+              let candidate = nightlyOxygenCandidate, candidate.isFinite,
+              (70...100).contains(candidate) else { return nil }
+        return String(format: "%.1f", candidate)
+    }
+
+    // Compare a band-derived temperature deviation only with its own
+    // qualified personal history. These presentation flags deliberately do
+    // not promote a sensor estimate into a clinically verified vital.
+    private var temperatureComparisonRange: ClosedRange<Double>? {
+        guard vital == .temperature, status == .candidate, baselineDays >= 7,
+              let nightly = nightlyTemperatureCandidate, nightly.isFinite,
+              (20...43).contains(nightly), let value, value.isFinite,
+              let reference, reference.lowerBound.isFinite,
+              reference.upperBound.isFinite else { return nil }
+        return reference
+    }
+
+    private func signedTemperatureText(_ number: Double) -> String {
+        String(format: "%+.1f", abs(number) < 0.05 ? 0.0 : number)
+    }
+
+    var temperatureDeltaDisplayText: String? {
+        guard temperatureComparisonRange != nil, let value else { return nil }
+        return signedTemperatureText(value)
+    }
+
+    var monitorTemperatureWithinRange: Bool {
+        guard let range = temperatureComparisonRange, let value else { return false }
+        return range.contains(value)
+    }
+
+    var monitorTemperatureOutsideRange: Bool {
+        temperatureComparisonRange != nil && !monitorTemperatureWithinRange
+    }
+
     var monitorStatusText: String {
-        if status == .candidate { return "Unverified estimate" }
+        if vital == .temperature, let range = temperatureComparisonRange, let value {
+            let low = signedTemperatureText(range.lowerBound)
+            let high = signedTemperatureText(range.upperBound)
+            if range.contains(value) { return "within \(low) to \(high)" }
+            // Keep full precision for classification. A rounded value equal
+            // to a boundary must not be paired with a contradictory inequality.
+            let shown = signedTemperatureText(value)
+            if value < range.lowerBound {
+                return shown == low ? "Below personal range" : "low < \(low)"
+            }
+            return shown == high ? "Above personal range" : "high > \(high)"
+        }
+        if status == .candidate { return vital == .oxygen || vital == .temperature ? "Band estimate" : "Unverified estimate" }
         guard let value, let reference else { return statusText }
         let format = monitorNumberFormat
         let low = String(format: format, reference.lowerBound)
@@ -165,11 +217,10 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             }
         }
 
-        // SPO-3: Value and confidence MUST originate from consistent evidence.
-        // Only expose a candidate percentage backed by qualified session high-signal seconds.
-        let consistentCandidatePct: Double? = (highSignal.acceptedSeconds >= 5 && highSignal.candidateMean != nil)
-            ? highSignal.candidateMean
-            : ((highSignal.acceptedSeconds >= 5) ? day?.oxygenCandidatePct : nil)
+        // Use the same V2 recipe as daily persistence. A partial set of
+        // seconds from separate, unqualified bursts cannot authorize a value
+        // or borrow a candidate from a previous analysis snapshot.
+        let consistentCandidatePct = highSignal.candidateMedian
 
         let provenance: CalibrationProvenance
         let confidence: FeatureConfidence
@@ -183,7 +234,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             provenance = .multipleEmitterConfigsUnverifiedWavelengths
             confidence = .low
             blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
-        } else if consistentCandidatePct != nil && highSignal.acceptedSeconds >= 5 {
+        } else if consistentCandidatePct != nil && highSignal.acceptedWindows > 0 {
             provenance = .hardwareDerivedCandidate
             confidence = .low
             blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
@@ -202,7 +253,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             archiveRevision: provider?.archiveRevision ?? 0,
             sleepSessionID: session?.lifecycleID,
             v18CandidatePct: consistentCandidatePct,
-            v18QualifiedSeconds: highSignal.acceptedSeconds,
+            v18QualifiedSeconds: highSignal.acceptedWindowSeconds,
             v20ActiveSeconds: v20Active,
             v20DistinctEmitterConfigs: maxEmitterConfigs,
             v20SaturatedOrFlatlineSeconds: v20ArtifactSeconds,
@@ -327,10 +378,8 @@ enum HealthMonitor {
             guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
             value = day.respiratoryRate
         case .temperature:
-            guard day.sleepDurationReliable == true, (day.skinTemperatureSeconds ?? 0) >= 300,
-                  day.skinTemperatureSource == NightTemperature.source else { return nil }
-            value = day.skinTemperatureC
-        case .oxygen: value = day.oxygenCandidatePct
+            value = day.qualifiedSkinTemperature
+        case .oxygen: value = day.qualifiedOxygenCandidate
         }
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {

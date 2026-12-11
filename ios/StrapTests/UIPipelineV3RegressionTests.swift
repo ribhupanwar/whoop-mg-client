@@ -44,7 +44,8 @@ final class UIPipelineV3RegressionTests: XCTestCase {
             strain: nil, steps: nil, sleepDurationReliable: true, respiratoryRate: 15,
             restingHRWindowSeconds: 300, respiratoryWindows: 3, skinTemperatureC: 34,
             skinTemperatureSeconds: 600, skinTemperatureSource: NightTemperature.source,
-            oxygenCandidatePct: 97)
+            oxygenCandidatePct: 97,
+            oxygenCandidateRecipe: OxygenHighSignalEvidence.recipe)
     }
 
     private func summary(with session: SleepSession) -> CaptureSummary {
@@ -276,6 +277,141 @@ final class UIPipelineV3RegressionTests: XCTestCase {
         XCTAssertEqual(replaced.oxygenCandidatePct, 95)
     }
 
+    func testTemperatureBackfillRepairsRecordedMissingAndInsufficientCoverage() {
+        let night = session(start: nightStart, hours: 8)
+        let fresh = day(for: night)
+        for count in [0, 94] {
+            var previous = fresh
+            previous.skinTemperatureC = nil
+            previous.skinTemperatureSeconds = count
+            previous.skinTemperatureSource = nil
+            let repaired = DailyAnalysis.mergeDay(previous: previous, fresh: fresh, replacesSleep: false)
+            XCTAssertEqual(repaired.skinTemperatureC, fresh.skinTemperatureC)
+            XCTAssertEqual(repaired.skinTemperatureSeconds, fresh.skinTemperatureSeconds)
+            XCTAssertEqual(repaired.skinTemperatureSource, NightTemperature.source)
+        }
+    }
+
+    func testTemperatureBackfillPrefersMoreEvidenceWithoutLosingValidPartialHistory() {
+        let night = session(start: nightStart, hours: 8)
+        let previous = day(for: night)
+        var fresh = previous
+        fresh.skinTemperatureC = 33.5
+        fresh.skinTemperatureSeconds = 900
+        let repaired = DailyAnalysis.mergeDay(previous: previous, fresh: fresh, replacesSleep: false)
+        XCTAssertEqual(repaired.skinTemperatureC, 33.5)
+        XCTAssertEqual(repaired.skinTemperatureSeconds, 900)
+        XCTAssertEqual(repaired.skinTemperatureSource, NightTemperature.source)
+
+        var partial = fresh
+        partial.skinTemperatureC = 35
+        partial.skinTemperatureSeconds = 500
+        for replacesSleep in [false, true] {
+            let kept = DailyAnalysis.mergeDay(previous: repaired, fresh: partial, replacesSleep: replacesSleep)
+            XCTAssertEqual(kept.skinTemperatureC, 33.5)
+            XCTAssertEqual(kept.skinTemperatureSeconds, 900)
+        }
+        partial.skinTemperatureC = nil
+        partial.skinTemperatureSeconds = 0
+        partial.skinTemperatureSource = nil
+        let kept = DailyAnalysis.mergeDay(previous: repaired, fresh: partial, replacesSleep: true)
+        XCTAssertEqual(kept.skinTemperatureC, 33.5)
+        XCTAssertEqual(kept.skinTemperatureSeconds, 900)
+        XCTAssertEqual(kept.skinTemperatureSource, NightTemperature.source)
+
+        // A complete authoritative replay is allowed to revise the value or
+        // remove it if none of the exact-night samples qualify.
+        let cleared = DailyAnalysis.mergeDay(previous: repaired, fresh: partial,
+            replacesSleep: true, temperatureCoverageIsComplete: true)
+        XCTAssertNil(cleared.skinTemperatureC)
+        XCTAssertEqual(cleared.skinTemperatureSeconds, 0)
+        XCTAssertNil(cleared.skinTemperatureSource)
+        var revised = repaired
+        revised.skinTemperatureC = 33.2
+        let authoritative = DailyAnalysis.mergeDay(previous: repaired, fresh: revised,
+            replacesSleep: false, temperatureCoverageIsComplete: true)
+        XCTAssertEqual(authoritative.skinTemperatureC, 33.2)
+    }
+
+    func testTemperatureBackfillNeverBorrowsFromAnotherNightOrInvalidSource() {
+        let night = session(start: nightStart, hours: 8)
+        let previous = day(for: night)
+        var fresh = previous
+        fresh.skinTemperatureC = 36
+        fresh.skinTemperatureSeconds = 2000
+        fresh.skinTemperatureSource = "unknown"
+        let kept = DailyAnalysis.mergeDay(previous: previous, fresh: fresh, replacesSleep: true)
+        XCTAssertEqual(kept.skinTemperatureC, previous.skinTemperatureC)
+        XCTAssertEqual(kept.skinTemperatureSource, NightTemperature.source)
+        var correction = day(for: session(start: nightStart + 30, hours: 8))
+        correction.skinTemperatureC = nil
+        correction.skinTemperatureSeconds = 0
+        correction.skinTemperatureSource = nil
+        let corrected = DailyAnalysis.mergeDay(previous: previous, fresh: correction, replacesSleep: true)
+        XCTAssertNil(corrected.skinTemperatureC)
+        XCTAssertNil(corrected.skinTemperatureSource)
+        XCTAssertEqual(corrected.skinTemperatureSeconds, 0)
+    }
+
+    func testOxygenUsesExactCorrectedNightBounds() {
+        let night = session(start: nightStart + 1, hours: 8, edited: true)
+        func sample(_ unix: Int, _ candidate: Int) -> V18Sample {
+            V18Sample(header: BandRecordHeader(version: 18, flags: 128,
+                recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
+                heartRate: 60, dynamicAccelG: 0.01, spo2CandidateRaw: candidate,
+                spo2CandidatePct: candidate, spo2CandidateKind: .pct, psnrA: 35)
+        }
+        // Two qualifying bursts with unequal lengths, including the exact
+        // inclusive endpoints. Median of 92 and 96 is 94, not the sample mean.
+        let first = [90, 90, 92, 94, 94].enumerated().map {
+            sample(night.startUnix + $0.offset, $0.element)
+        }
+        let last = (night.endUnix - 9..<night.endUnix).map { sample($0, 96) }
+        let inNight = first + last
+        let outside = [sample(night.startUnix - 1, 100), sample(night.endUnix, 100)]
+        let metrics = DailyAnalysis.metrics(from: outside + inNight, sex: .male,
+            maxHR: nil, calendar: .current, analyzedSleepSessions: [night])
+        let recorded = DailyAnalysis.recoveryDay(for: night, in: metrics, calendar: .current)
+        XCTAssertEqual(recorded?.sleepStartUnix, night.startUnix)
+        XCTAssertEqual(recorded?.sleepEndUnix, night.endUnix - 1)
+        XCTAssertEqual(recorded?.qualifiedOxygenCandidate, 94)
+        XCTAssertEqual(recorded?.oxygenCandidateRecipe, OxygenHighSignalEvidence.recipe)
+    }
+
+    func testOxygenPreservesOnlyQualifiedSameNightEvidenceAcrossPartialSync() {
+        let night = session(start: nightStart, hours: 8)
+        let previous = day(for: night)
+        var partial = previous
+        partial.oxygenCandidatePct = nil
+        partial.oxygenCandidateRecipe = nil
+        let kept = DailyAnalysis.mergeDay(previous: previous, fresh: partial, replacesSleep: true)
+        XCTAssertEqual(kept.qualifiedOxygenCandidate, 97)
+        XCTAssertEqual(DailyAnalysis.mergeDay(previous: kept, fresh: partial, replacesSleep: true), kept)
+
+        let complete = DailyAnalysis.mergeDay(previous: kept, fresh: partial, replacesSleep: true,
+                                              oxygenCoverageIsComplete: true)
+        XCTAssertNil(complete.oxygenCandidatePct)
+        XCTAssertNil(complete.oxygenCandidateRecipe)
+
+        var legacy = previous
+        legacy.oxygenCandidateRecipe = nil
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: legacy, fresh: partial,
+                                            replacesSleep: false).oxygenCandidatePct)
+        legacy.oxygenCandidateRecipe = "v18-byte74-low-motion-psnr-a-v1"
+        XCTAssertNil(legacy.qualifiedOxygenCandidate)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: legacy, fresh: partial,
+                                            replacesSleep: false).oxygenCandidatePct)
+        var recomputed = previous
+        recomputed.oxygenCandidatePct = 94
+        XCTAssertEqual(DailyAnalysis.mergeDay(previous: legacy, fresh: recomputed,
+                                              replacesSleep: false).qualifiedOxygenCandidate, 94)
+        let correction = day(for: session(start: nightStart + 1, hours: 8))
+        var unavailableCorrection = correction
+        unavailableCorrection.oxygenCandidatePct = nil
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: kept, fresh: unavailableCorrection,
+                                            replacesSleep: true).oxygenCandidatePct)
+    }
+
     func testLegacyGapsFillOnlyWhenSleepIdentityMatches() {
         let nightA = session(start: nightStart, hours: 8)
         let nightB = session(start: nightStart + 1800, hours: 7)
@@ -354,6 +490,34 @@ final class UIPipelineV3RegressionTests: XCTestCase {
         // A transient day for a different window is never attributed to this one.
         inputs.immediate.send(day(for: session(start: nightStart + 1800, hours: 7)))
         XCTAssertEqual(log.values.last?.availableCount, 0)
+    }
+
+    func testTemperatureBaselineAndCardRefreshAfterHistoricalBackfill() {
+        let night = session(start: nightStart, hours: 8)
+        let prior = (1...7).reversed().map { offset in
+            day(for: session(start: nightStart - offset * 86400, hours: 8))
+        }
+        var pending = prior
+        pending[0].skinTemperatureC = nil
+        pending[0].skinTemperatureSeconds = 0
+        pending[0].skinTemperatureSource = nil
+        var current = day(for: night)
+        current.skinTemperatureC = 33.625
+        let inputs = PipelineInputs(days: .init(pending + [current]),
+                                    summary: .init(summary(with: night)),
+                                    analyzing: .init(false), immediate: .init(nil))
+        let log = startPipeline(inputs)
+        XCTAssertEqual(log.values.last?[.temperature].baselineDays, 6)
+        XCTAssertNil(log.values.last?[.temperature].temperatureDeltaDisplayText)
+        XCTAssertEqual(log.values.last?[.temperature].nightlyTemperatureCandidate, 33.625)
+
+        pending[0] = DailyAnalysis.mergeDay(previous: pending[0],
+            fresh: prior[0], replacesSleep: false)
+        inputs.days.send(pending + [current])
+        XCTAssertEqual(log.values.last?[.temperature].baselineDays, 7)
+        XCTAssertEqual(log.values.last?[.temperature].temperatureDeltaDisplayText, "-0.4")
+        XCTAssertTrue(log.values.last?[.temperature].monitorTemperatureOutsideRange ?? false)
+        XCTAssertFalse(log.values.last?[.temperature].verifiedWithinRange ?? true)
     }
 
     // MARK: - 11. Automatic UI refresh after upgrade

@@ -771,6 +771,23 @@ final class HistoricalOpticalK21DecoderTests: XCTestCase {
 
 
 final class RemainingNativeRoutesTests: XCTestCase {
+    func testSensorIntegrityEventsAreFramedDiagnosticsOnly() throws {
+        let expected: [(UInt8, BandHardwareEvent, String)] = [
+            (0x24, .afeReset, "afe_reset"),
+            (0x28, .ch1SaturationDetected, "ch1_saturation"),
+            (0x29, .ch2SaturationDetected, "ch2_saturation"),
+            (0x2A, .accelerometerSaturationDetected, "accelerometer_saturation")
+        ]
+        for (id, event, diagnostic) in expected {
+            let packet = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, id, 0]))
+            XCTAssertEqual(packet.event, event)
+            XCTAssertEqual(packet.event?.sensorIntegrityDiagnostic, diagnostic)
+            XCTAssertEqual(packet.rawEventID, UInt16(id))
+            XCTAssertNil(BandHardwareEventPacket.decode([id, 0])?.event)
+            XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0, id, 1])?.event)
+        }
+    }
+
     func testOpaqueRoutesAreCountedWithoutInventingECGOrBiometrics() throws {
         var routes = RemainingNativeRoutes()
         routes.recordMemfaultChunk(bytes: 20)

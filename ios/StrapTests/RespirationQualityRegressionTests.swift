@@ -97,6 +97,12 @@ final class RespirationQualityRegressionTests: XCTestCase {
         XCTAssertEqual(emptySegments.map { $0.map { $0.rr } }, [[900, 920]],
                        "Empty RR within 3s gap tolerance should preserve segment continuity")
         
+        // Empty RR second at > 60 bpm must also break immediately so higher-HR RR-suppression
+        // voids never inflate consensus windows.
+        let highHREmpty = row(1, rr: [], hr: 75)
+        XCTAssertEqual(Respiration.beatSegments([row(0, rr: [800], hr: 75), highHREmpty, row(2, rr: [800], hr: 75)]).map { $0.map { $0.rr } },
+                       [[800], [800]])
+
         // Ten present-but-empty records are not a short physiological gap.
         let tenEmpty = [row(0, rr: [900])] + (1..<11).map { row($0, rr: []) } + [row(11, rr: [920])]
         XCTAssertEqual(Respiration.beatSegments(tenEmpty).map { $0.map { $0.rr } }, [[900], [920]])

@@ -18,7 +18,7 @@ import argparse, csv, json, sys
 import math, statistics
 RES=4.0; DETREND=8.0; MINPEAK=2.5; WINDOW=300.0; GAP=3.0
 MINBI=2.5; MAXBI=10.0; BAND=0.4; PMIN=8.0; PMAX=25.0; MINBEATS=30; MINCOV=0.80; AGREE=2.0
-MINRR,MAXRR=200,3000
+MINRR,MAXRR=200,3000; LOW_HR_EMPTY_BRIDGE_MAX_BPM=60
 
 class S:  # V18Sample subset
     def __init__(s,unix,rr,hr=60,motion=0.01,temp=None):
@@ -58,7 +58,7 @@ def segments_old(samples):  # code at 93b3f7d
     if cur: segs.append(cur)
     return segs
 
-def segments_new(samples):
+def segments_pr543_unconditional(samples):  # PR #543 pre-guard (unconditional empty-RR bridge)
     segs=[];cur=[];anchor=None;aspan=0.0
     def close():
         nonlocal cur,anchor,aspan
@@ -71,6 +71,27 @@ def segments_new(samples):
         rr=[x for x in s.rr if MINRR<=x<=MAXRR]
         if not rr:
             if s.rr: close()
+            continue
+        if anchor is not None:
+            if s.unix<=anchor or (s.unix-anchor)-aspan>GAP: close()
+        cur+=[(s.unix,x) for x in rr]
+        anchor=s.unix; aspan=sum(rr)/1000.0
+    if cur: segs.append(cur)
+    return segs
+
+def segments_new(samples):
+    segs=[];cur=[];anchor=None;aspan=0.0
+    def close():
+        nonlocal cur,anchor,aspan
+        if cur: segs.append(cur)
+        cur=[];anchor=None;aspan=0.0
+    for s in dedupe(samples):
+        m=s.motion
+        if not(s.wearing and m is not None and math.isfinite(m) and 0<=m<=0.10):
+            close();continue
+        rr=[x for x in s.rr if MINRR<=x<=MAXRR]
+        if not rr:
+            if s.rr or s.hr > LOW_HR_EMPTY_BRIDGE_MAX_BPM: close()
             continue
         if anchor is not None:
             if s.unix<=anchor or (s.unix-anchor)-aspan>GAP: close()
