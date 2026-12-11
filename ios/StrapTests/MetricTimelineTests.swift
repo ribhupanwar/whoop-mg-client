@@ -106,7 +106,11 @@ final class MetricTimelineTests: XCTestCase {
         let wake = Int(date(10).timeIntervalSince1970)
         let session = SleepSession(version: SleepSession.algorithmVersion,
             sourceStartUnix: wake - 27_000, startUnix: wake - 26_000, endUnix: wake,
-            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: true)
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: true,
+            timezoneIdentifier: calendar.timeZone.identifier)
+        // The fixture's wake calendar is New York, but CI may run in UTC.
+        // Classify using the recorded sleep timezone, not the runner timezone.
+        XCTAssertEqual(session.classification, .overnight)
         let today = JournalStore.dayKey(for: date(10), calendar: calendar)
         func row(start: Int, hrv: Double, rhr: Double, seconds: Int) -> DayMetrics {
             DayMetrics(dateKey: today, state: "sleep", restingHR: rhr, lnRMSSD: log(hrv),
