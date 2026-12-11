@@ -1655,6 +1655,8 @@ final class BandLink: NSObject, ObservableObject {
     private var historyRangeSequence: UInt8?
     private var historyRangePages: Int?
     private var historyAbortExchange: HistoryCommandExchange?
+    private var historyAckExchange: HistoryCommandExchange?
+    private var historyAckTransferGeneration: Int?
     private var historyAbortReason: String?
     private var historyAbortDeadline: DispatchWorkItem?
     private var historyRestartWork: DispatchWorkItem?
@@ -4869,6 +4871,8 @@ final class BandLink: NSObject, ObservableObject {
         historyRangeSequence = nil
         historyRangePages = nil
         historyAbortExchange = nil
+        historyAckExchange = nil
+        historyAckTransferGeneration = nil
         historyAbortReason = nil
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
@@ -5352,8 +5356,29 @@ final class BandLink: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: retry)
     }
 
+    private func completeHistoryAcknowledgementIfReady() {
+        guard historyAckTransferGeneration == historySyncGeneration,
+              historyAckExchange?.isConfirmed == true,
+              commandQueue.first?.opcode == BandCommand.historicalDataResult.rawValue else { return }
+        let committed = commandQueue.first?.onWrite
+        historyAckExchange = nil
+        historyAckTransferGeneration = nil
+        completeCommandSent()
+        committed?()
+    }
+
     private func noteHistoryCommandResponse(_ response: BandCommandResult) {
-        if response.commandOpcode == BandCommand.sendHistoricalData.rawValue,
+        if response.commandOpcode == BandCommand.historicalDataResult.rawValue,
+           historyAckTransferGeneration == historySyncGeneration,
+           historyAckExchange?.receive(sequence: response.originSequence, success: response.isSuccess) == true {
+            if response.isSuccess {
+                completeHistoryAcknowledgementIfReady()
+            } else if let peripheral {
+                historyPersistenceStalled = true
+                historySyncError = "The band rejected the history acknowledgement. Saved records are available for replay."
+                central.cancelPeripheralConnection(peripheral)
+            }
+        } else if response.commandOpcode == BandCommand.sendHistoricalData.rawValue,
            historyAbortReason == nil,
            historyRequestExchange?.receive(sequence: response.originSequence, success: response.isSuccess) == true {
             if response.isSuccess {
@@ -5572,6 +5597,10 @@ final class BandLink: NSObject, ObservableObject {
         if historyAbortReason != nil, next.opcode == BandCommand.abortHistoricalTransmits.rawValue {
             historyAbortExchange = HistoryCommandExchange(sequence: commandSeq)
         }
+        if next.opcode == BandCommand.historicalDataResult.rawValue {
+            historyAckExchange = HistoryCommandExchange(sequence: commandSeq)
+            historyAckTransferGeneration = historySyncGeneration
+        }
         commandSeq &+= 1
         let frame = Gen5Frame.build(inner)
         if next.expectResponse {
@@ -5596,7 +5625,8 @@ final class BandLink: NSObject, ObservableObject {
                     self.historyPersistenceStalled = true
                     self.hasIncompleteHistory = true
                     UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
-                    BLEDiagnosticLog.shared.log("history ACK write timed out; resetting connection cleanly")
+                    let phase = self.historyAckExchange?.written == true ? "firmware confirmation" : "ATT write"
+                    BLEDiagnosticLog.shared.log("history ACK \(phase) timed out; resetting connection cleanly")
                     self.liveHeartRate = nil
                     let message = "History confirmation timed out; saved data is safe. Reconnecting to verify sync."
                     self.lastMessage = message
@@ -8727,6 +8757,14 @@ extension BandLink: CBPeripheralDelegate {
         }
         guard characteristic == commandCharacteristic,
               commandInFlight, !commandWriteTimedOut else { return }
+        if error == nil, commandQueue.first?.opcode == BandCommand.historicalDataResult.rawValue {
+            // The owner trace confirms a separate firmware 0x17 result. Keep
+            // the ATT slot until both callbacks have been received.
+            guard historyAckTransferGeneration == historySyncGeneration else { return }
+            historyAckExchange?.noteWrite()
+            completeHistoryAcknowledgementIfReady()
+            return
+        }
         commandDeadline?.cancel()
         commandDeadline = nil
         if let error {

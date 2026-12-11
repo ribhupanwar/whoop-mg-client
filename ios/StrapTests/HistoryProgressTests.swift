@@ -45,6 +45,17 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertFalse(rejected.isConfirmed)
     }
 
+    func testHistoricalTrimAcknowledgementNeedsFirmwareSuccessAfterATTWrite() {
+        var exchange = HistoryCommandExchange(sequence: 27)
+        exchange.noteWrite()
+        XCTAssertFalse(exchange.isConfirmed)
+        XCTAssertFalse(exchange.receive(sequence: 26, success: true))
+        XCTAssertFalse(exchange.isConfirmed)
+        XCTAssertTrue(exchange.receive(sequence: 27, success: true))
+        XCTAssertTrue(exchange.isConfirmed)
+        XCTAssertFalse(exchange.receive(sequence: 27, success: true))
+    }
+
     func testProgressHasNoInventedFractionBeforeWorkAndReportsStalls() {
         let began = Date(timeIntervalSince1970: 1000)
         let preparing = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
