@@ -1300,6 +1300,115 @@ final class HistoryDatabase {
 
     // MARK: - Persistent capture inventory, verified source attribution, & byte-offset checkpoints
 
+    struct OwnerLegacyBackfillProgress: Equatable {
+        let registeredFiles: Int
+        let scannedFiles: Int
+        let insertedRecords: Int
+        let exactDuplicates: Int
+        let crossTransportDuplicates: Int
+        let conflicts: Int
+        let rejectedRecords: Int
+        let failedTransactions: Int
+
+        var pendingFiles: Int { max(0, registeredFiles - scannedFiles) }
+    }
+
+    /// Durable, source-scoped replay counters, not estimated archive coverage.
+    /// "Scanned" means replay completed, not that every raw frame was usable.
+    func ownerLegacyBackfillProgress(source: String) throws -> OwnerLegacyBackfillProgress {
+        let s = try prepare("""
+            SELECT COUNT(*), COALESCE(SUM(CASE WHEN revision_complete = 1 AND status = 'completed' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(newly_inserted_records), 0),
+                   COALESCE(SUM(exact_duplicates), 0),
+                   COALESCE(SUM(cross_transport_duplicates), 0),
+                   COALESCE(SUM(conflicting_payloads), 0),
+                   COALESCE(SUM(rejected_records), 0),
+                   COALESCE(SUM(failed_transactions), 0)
+            FROM capture_inventory
+            WHERE source = ? AND source_confidence = 'owner_confirmed_same_band'
+            """)
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_bind_text(s, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        func count(_ column: Int32) -> Int {
+            Int(clamping: max(0, sqlite3_column_int64(s, column)))
+        }
+        return OwnerLegacyBackfillProgress(
+            registeredFiles: count(0), scannedFiles: count(1), insertedRecords: count(2),
+            exactDuplicates: count(3), crossTransportDuplicates: count(4),
+            conflicts: count(5), rejectedRecords: count(6), failedTransactions: count(7))
+    }
+
+    /// A local owner attestation may repair missing capture identity, but never
+    /// override contradictory durable evidence or infer ownership from a timestamp.
+    func validateOwnerLegacyBackfillSource(_ source: String) throws {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              try latestSyncCheckpoint()?.deviceIdentifier == source else {
+            throw Failure(message: "A history checkpoint for the currently paired band is required.")
+        }
+        for table in ["revision_evidence", "revision_evidence_conflict", "capture_inventory"] {
+            let statement = try prepare("SELECT 1 FROM \(table) WHERE source IS NOT NULL AND source != ? LIMIT 1")
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_bind_text(statement, 1, source, -1, transient) == SQLITE_OK else { throw failure() }
+            let status = sqlite3_step(statement)
+            if status == SQLITE_ROW {
+                throw Failure(message: "More than one device source is present. Bulk legacy recovery is unsafe.")
+            }
+            guard status == SQLITE_DONE else { throw failure() }
+        }
+    }
+
+    /// Bind an explicit owner attestation to a closed capture's observed size and
+    /// modification time. Reset revision replay checkpoints atomically, without
+    /// touching V18 completion, BLE acknowledgement or trim state.
+    func registerOwnerConfirmedLegacySources(
+        captures: [(filename: String, size: Int64, modified: Double)], source: String
+    ) throws -> Int {
+        guard captures.count <= 8192, Set(captures.map { $0.filename }).count == captures.count,
+              captures.allSatisfy({ !$0.filename.isEmpty && $0.filename.utf8.count <= 255
+                  && !$0.filename.utf8.contains(0) && !$0.filename.contains("/")
+                  && !$0.filename.contains("\\") && $0.size > 0
+                  && $0.modified.isFinite && $0.modified > 0 }) else {
+            throw Failure(message: "Invalid legacy capture selection.")
+        }
+        return try transaction {
+            try validateOwnerLegacyBackfillSource(source)
+            let reset = try prepare("""
+                UPDATE capture_inventory SET revision_complete = 0, byte_offset = 0,
+                    v18_complete = CASE WHEN file_size = ? AND ABS(modified_unix - ?) <= 0.001
+                        THEN v18_complete ELSE 0 END,
+                    file_size = ?, modified_unix = ?, status = 'pending',
+                    attempted_records = 0, valid_records = 0, unattributed_records = 0,
+                    rejected_records = 0, newly_inserted_records = 0, exact_duplicates = 0,
+                    cross_transport_duplicates = 0, conflicting_payloads = 0,
+                    durably_persisted_records = 0, failed_transactions = 0, last_error = NULL
+                WHERE filename = ? AND source = ?
+                """)
+            defer { sqlite3_finalize(reset) }
+            var registered = 0
+            for capture in captures {
+                if let existing = try attributedSource(forCapture: capture.filename) {
+                    guard existing == source else { throw Failure(message: "Capture ownership changed.") }
+                    continue
+                }
+                try registerCaptureSource(filename: capture.filename, source: source,
+                                          confidence: "owner_confirmed_same_band")
+                guard sqlite3_bind_int64(reset, 1, capture.size) == SQLITE_OK,
+                      sqlite3_bind_double(reset, 2, capture.modified) == SQLITE_OK,
+                      sqlite3_bind_int64(reset, 3, capture.size) == SQLITE_OK,
+                      sqlite3_bind_double(reset, 4, capture.modified) == SQLITE_OK,
+                      sqlite3_bind_text(reset, 5, capture.filename, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(reset, 6, source, -1, transient) == SQLITE_OK,
+                      sqlite3_step(reset) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw failure() }
+                sqlite3_reset(reset)
+                sqlite3_clear_bindings(reset)
+                try setMetadata("raw-rev-replay-v1:" + capture.filename, value: "owner-confirmed-rescan")
+                registered += 1
+            }
+            return registered
+        }
+    }
+
     func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") throws {
         guard !filename.isEmpty, !source.isEmpty else { return }
         let nowUnix = Date().timeIntervalSince1970

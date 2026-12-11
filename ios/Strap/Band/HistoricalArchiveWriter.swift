@@ -224,6 +224,29 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    func ownerLegacyBackfillProgress(
+        source: String,
+        completion: @escaping (Result<HistoryDatabase.OwnerLegacyBackfillProgress, Error>) -> Void
+    ) {
+        queue.async(qos: .utility) {
+            let result = Result { try self.open().ownerLegacyBackfillProgress(source: source) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func registerOwnerConfirmedLegacyCaptures(
+        directory: URL, source: String, cutoff: Date,
+        completion: @escaping (Result<Int, Error>) -> Void
+    ) {
+        queue.async(qos: .utility) {
+            let result = Result {
+                try HistoricalCaptureRecovery.registerOwnerConfirmedLegacyCaptures(
+                    directory: directory, database: self.open(), source: source, cutoff: cutoff)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     /// Runs one bounded, serialized capture-recovery slice on the single SQLite writer
     /// queue to prevent dual-connection WAL contention with live BLE ingestion.
     func replayCapturesSlice(

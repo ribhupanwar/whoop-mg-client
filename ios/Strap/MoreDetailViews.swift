@@ -1058,6 +1058,11 @@ struct DiagnosticsSupportView: View {
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
+    @State private var confirmLegacyRecovery = false
+    @State private var registeringLegacyRecovery = false
+    @State private var legacyRecoveryStatus: String?
+    @State private var legacyBackfillProgress: HistoryDatabase.OwnerLegacyBackfillProgress?
+    @State private var refreshingLegacyProgress = false
 
     var body: some View {
         Screen {
@@ -1248,6 +1253,29 @@ struct DiagnosticsSupportView: View {
                         ShareLink("Share Activity Decision JSON", item: activityDecisionURL)
                     }
 
+                    Button("Recover Legacy Sensor Captures") {
+                        confirmLegacyRecovery = true
+                    }
+                    .disabled(registeringLegacyRecovery)
+                    Button("Refresh Legacy Recovery Progress") {
+                        refreshLegacyRecoveryProgress()
+                    }
+                    .disabled(refreshingLegacyProgress || registeringLegacyRecovery)
+                    if let progress = legacyBackfillProgress {
+                        infoRow("Legacy captures registered", value: String(progress.registeredFiles))
+                        infoRow("Legacy captures scanned", value: String(progress.scannedFiles))
+                        infoRow("Legacy captures pending", value: String(progress.pendingFiles))
+                        infoRow("New revision records inserted", value: String(progress.insertedRecords))
+                        infoRow("Exact / cross-transport duplicates", value: "\(progress.exactDuplicates) / \(progress.crossTransportDuplicates)")
+                        infoRow("Conflicts / rejected records", value: "\(progress.conflicts) / \(progress.rejectedRecords)")
+                        infoRow("Failed transactions", value: String(progress.failedTransactions))
+                    }
+                    if let legacyRecoveryStatus {
+                        Text(legacyRecoveryStatus)
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+
                     Button("Generate Raw Pipeline Diagnostics JSON") {
                         exportError = nil
                         pipelineDiagnosticsURL = nil
@@ -1292,6 +1320,42 @@ struct DiagnosticsSupportView: View {
         }
         .navigationTitle("Diagnostics & Support")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Confirm legacy capture ownership", isPresented: $confirmLegacyRecovery,
+                            titleVisibility: .visible) {
+            Button("Confirm same band and recover") {
+                registeringLegacyRecovery = true
+                legacyRecoveryStatus = "Checking local capture identity..."
+                store.band.recoverOwnerConfirmedLegacyCaptures { result in
+                    registeringLegacyRecovery = false
+                    switch result {
+                    case .success(let count):
+                        legacyRecoveryStatus = count > 0
+                            ? "\(count) closed captures registered. Replay is queued; registration is not a recovered-record count."
+                            : "No additional eligible legacy captures found."
+                        refreshLegacyRecoveryProgress()
+                    case .failure(let error):
+                        legacyRecoveryStatus = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Confirm only if every older local STRAP capture came from this same paired physical band, with no imported captures or other bands. Raw records will be validated and deduplicated by STRAP. If unsure, cancel.")
+        }
+    }
+
+    private func refreshLegacyRecoveryProgress() {
+        refreshingLegacyProgress = true
+        store.band.readOwnerLegacyBackfillProgress { result in
+            refreshingLegacyProgress = false
+            switch result {
+            case .success(let progress):
+                legacyBackfillProgress = progress
+            case .failure(let error):
+                legacyBackfillProgress = nil
+                legacyRecoveryStatus = error.localizedDescription
+            }
+        }
     }
 
     private func infoRow(_ label: String, value: String) -> some View {

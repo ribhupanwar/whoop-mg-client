@@ -32,6 +32,12 @@ enum CaptureSourceRegistry {
         try? database?.registerCaptureSource(filename: filename, source: source, confidence: confidence)
     }
 
+    static func snapshot(defaults: UserDefaults = .standard) -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return defaults.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
+    }
+
     static func source(
         for filename: String,
         defaults: UserDefaults = .standard,
@@ -52,6 +58,44 @@ enum CaptureSourceRegistry {
 /// Rebuild the usable archive from captures saved before trim ACKs.
 /// No missing samples or beats are synthesized. Replays choose one whole record.
 enum HistoricalCaptureRecovery {
+    /// Explicit owner action only. Select existing closed historical capture files
+    /// before the confirmation cutoff, never future captures or other raw exports.
+    /// This grants ownership provenance, not decoder validity or a BLE trim ACK.
+    static func registerOwnerConfirmedLegacyCaptures(
+        directory: URL, database: HistoryDatabase, source: String, cutoff: Date,
+        registry: [String: String] = CaptureSourceRegistry.snapshot()
+    ) throws -> Int {
+        try database.validateOwnerLegacyBackfillSource(source)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey,
+                                        .contentModificationDateKey, .fileSizeKey]
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        let inventory = Dictionary(uniqueKeysWithValues: try database.allCaptureInventoryEntries()
+            .map { ($0.filename, $0) })
+        var candidates: [(filename: String, size: Int64, modified: Double)] = []
+        for file in files {
+            let filename = file.lastPathComponent
+            // CaptureWriter's historical capture naming scheme. Other research
+            // exports or user-imported arbitrary names require separate review.
+            guard file.pathExtension == "jsonl", filename.hasPrefix("capture-"),
+                  let _ = UUID(uuidString: String(file.deletingPathExtension().lastPathComponent.suffix(36))),
+                  filename.count == 66 else { continue }
+            let values = try file.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true, values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate, modified <= cutoff,
+                  let size = values.fileSize, size > 0 else { continue }
+            let known = [registry[filename], inventory[filename]?.source].compactMap { $0 }
+            guard known.allSatisfy({ $0 == source }) else {
+                throw HistoryDatabase.Failure(message: "Existing capture identity contradicts the paired band.")
+            }
+            if known.isEmpty {
+                candidates.append((filename, Int64(size), modified.timeIntervalSince1970))
+            }
+        }
+        return try database.registerOwnerConfirmedLegacySources(
+            captures: candidates.sorted { $0.filename < $1.filename }, source: source)
+    }
+
     static func merged(_ samples: [V18Sample]) -> [Int: V18Sample] {
         var result: [Int: V18Sample] = [:]
         for sample in samples {
@@ -92,10 +136,19 @@ enum HistoricalCaptureRecovery {
         return bytes
     }
 
-    private static func decodedFrames(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [[UInt8]] {
+    private static func decodedFrames(in line: Data, reassemblers: inout [String: FrameReassembler],
+                                      requireWireCRCForRevisions: Bool = false) -> [[UInt8]] {
         guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
         if let frame = row["frame"] as? [String: Any], let hex = frame["inner"] as? String,
-           let bytes = decodeHex(hex) { return [bytes] }
+           let bytes = decodeHex(hex) {
+            // Owner-confirmed legacy revision replay accepts only independently
+            // reassembled wire frames, not asserted decoded mirrors.
+            if requireWireCRCForRevisions, bytes.count > 1,
+               (bytes[0] == 0x2F || bytes[0] == 0x2B), bytes[1] != 18 {
+                return []
+            }
+            return [bytes]
+        }
         guard let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
               let uuid = row["uuid"] as? String else { return [] }
         let reassembler = reassemblers[uuid] ?? FrameReassembler()
@@ -105,7 +158,8 @@ enum HistoricalCaptureRecovery {
 
     private static func nextFrames(in data: Data, offset: inout Int, compact: Bool,
                                    reassemblers: inout [String: FrameReassembler],
-                                   damaged: inout Bool, atEOF: Bool = false) -> [[UInt8]]? {
+                                   damaged: inout Bool, atEOF: Bool = false,
+                                   requireWireCRCForRevisions: Bool = false) -> [[UInt8]]? {
         if compact {
             switch CaptureRecord.read(data, at: &offset) {
             case .incomplete:
@@ -137,7 +191,8 @@ enum HistoricalCaptureRecovery {
         guard let end = data[offset..<data.endIndex].firstIndex(of: 0x0A) else { return nil }
         let line = data[offset..<end]
         offset = end + 1
-        return decodedFrames(in: line, reassemblers: &reassemblers)
+        return decodedFrames(in: line, reassemblers: &reassemblers,
+                             requireWireCRCForRevisions: requireWireCRCForRevisions)
     }
 
     /// The old replay returned only the latest 72 hours; enforce that same
@@ -366,7 +421,19 @@ enum HistoricalCaptureRecovery {
             let filename = file.lastPathComponent
             let fingerprint = signature(size: size, modified: modified)
             let existingEntry = inventoryByFile[filename]
-            let resolvedSource = sourceResolver(filename) ?? existingEntry?.source
+            let registrySource = sourceResolver(filename)
+            if let durable = existingEntry?.source, let registrySource, durable != registrySource {
+                // An inconsistent cache must never override durable attribution.
+                errors.append(filename + ": conflicting capture source; replay skipped")
+                continue
+            }
+            let resolvedSource = existingEntry?.source ?? registrySource
+            if let entry = existingEntry, entry.sourceConfidence == "owner_confirmed_same_band",
+               (entry.fileSize != Int64(size) || abs(entry.modifiedUnix - modified.timeIntervalSince1970) > 0.001) {
+                // Consent was for a closed file, not later appends/replacements.
+                errors.append(filename + ": confirmed legacy capture changed; replay skipped")
+                continue
+            }
 
             let entryMatchesUnchangedFile = existingEntry.map {
                 $0.fileSize == Int64(size) && abs($0.modifiedUnix - modified.timeIntervalSince1970) <= 0.001
@@ -483,6 +550,7 @@ enum HistoricalCaptureRecovery {
             let needRevisions = candidate.needRevisions
             let effectiveNeedRevisions = needRevisions || (resolvedSource != nil && candidate.existingEntry?.revisionComplete == false)
 
+            let ownerConfirmed = candidate.existingEntry?.sourceConfidence == "owner_confirmed_same_band"
             let compact = file.pathExtension == CaptureRecord.fileExtension
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
@@ -676,7 +744,8 @@ enum HistoricalCaptureRecovery {
                     var previous = start
                     while start < pending.endIndex, let frames = nextFrames(
                         in: pending, offset: &start, compact: compact,
-                        reassemblers: &reassemblers, damaged: &damagedRecord, atEOF: eofReached
+                        reassemblers: &reassemblers, damaged: &damagedRecord, atEOF: eofReached,
+                        requireWireCRCForRevisions: ownerConfirmed
                     ) {
                         lineOffsetBase += Int64(start - previous)
                         previous = start
@@ -739,14 +808,23 @@ enum HistoricalCaptureRecovery {
                 reassemblers.values.contains { $0.pending > 0 })
             if !compact {
                 autoreleasepool {
-                    let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers)
+                    let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers,
+                                                       requireWireCRCForRevisions: ownerConfirmed)
                     let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
                     hadTruncatedTrailingLine = !trimmedPending.isEmpty && trailingFrames.isEmpty
                     accept(trailingFrames)
                     promoteSafeCounters()
                 }
             }
-            if hadTruncatedTrailingLine { partialFiles.append(filename) }
+            // A valid final JSON mirror/marker need not produce a frame.
+            let ownerTrailingJSONInvalid: Bool = ownerConfirmed && !pending.allSatisfy {
+                $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A
+            } && (try? JSONSerialization.jsonObject(with: pending)) == nil
+            let ownerWireIncomplete = ownerConfirmed && (
+                ownerTrailingJSONInvalid || reassemblers.values.contains { $0.pending != 0 }
+            )
+            let replayIncomplete = ownerConfirmed ? ownerWireIncomplete : hadTruncatedTrailingLine
+            if replayIncomplete { partialFiles.append(filename) }
             if sawUntaggedNonV18Revision || currentEntry.unattributedRecords > 0 || pendingUnattributedSafe > 0 {
                 skippedUntaggedFiles.append(filename)
             }
@@ -758,7 +836,7 @@ enum HistoricalCaptureRecovery {
             let afterMod = after.contentModificationDate ?? candidate.modified
             let unchanged = signature(size: afterSize, modified: afterMod) == candidate.fingerprint
             let fileStable = unchanged && (!compact || !hadTruncatedTrailingLine)
-            if !unchanged && !hadTruncatedTrailingLine {
+            if !unchanged && !replayIncomplete {
                 partialFiles.append(filename)
             }
 
@@ -770,7 +848,7 @@ enum HistoricalCaptureRecovery {
                 revNowComplete = false
                 finalStatus = "partial"
             } else if resolvedSource != nil {
-                revNowComplete = fileFailedTx == 0
+                revNowComplete = fileFailedTx == 0 && !ownerWireIncomplete
                 finalStatus = revNowComplete ? "completed" : "partial"
             } else if totalUnattrInFile > 0 {
                 revNowComplete = false
@@ -785,12 +863,12 @@ enum HistoricalCaptureRecovery {
                 if needV18 {
                     completionMetaKeys.append((key: key, fingerprint: candidate.fingerprint))
                 }
-                if effectiveNeedRevisions, resolvedSource != nil, fileFailedTx == 0 {
+                if effectiveNeedRevisions, resolvedSource != nil, fileFailedTx == 0, !ownerWireIncomplete {
                     completionMetaKeys.append((key: revKey, fingerprint: candidate.fingerprint))
                 }
             }
 
-            let finalOffset = fileStable ? Int64(afterSize) : lastSafeOffset
+            let finalOffset = fileStable && !ownerWireIncomplete ? Int64(afterSize) : lastSafeOffset
             if !flushAtomicBatch(
                 safeOffset: finalOffset,
                 finalStatus: finalStatus,
