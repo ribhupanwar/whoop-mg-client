@@ -1653,12 +1653,13 @@ final class BandLink: NSObject, ObservableObject {
     private var historyRequestAcceptedAt: Date?
     private var historyRequestExchange: HistoryCommandExchange?
     private var historyRequestDispatchedAt: Date?
-    private var historyRangeSequence: UInt8?
+    private var historyRangePreflight: HistoryRangePreflight?
     private var historyRangePages: Int?
     private var historyAbortExchange: HistoryCommandExchange?
     private var historyAckExchange: HistoryCommandExchange?
     private var historyAckTransferGeneration: Int?
     private var historyAbortReason: String?
+    private var historyAbortRequiresFreshLink = false
     private var historyAbortDeadline: DispatchWorkItem?
     private var historyRestartWork: DispatchWorkItem?
     private var historyRepairAttempts = 0
@@ -4869,12 +4870,13 @@ final class BandLink: NSObject, ObservableObject {
         historyRequestAcceptedAt = nil
         historyRequestExchange = nil
         historyRequestDispatchedAt = nil
-        historyRangeSequence = nil
+        historyRangePreflight = nil
         historyRangePages = nil
         historyAbortExchange = nil
         historyAckExchange = nil
         historyAckTransferGeneration = nil
         historyAbortReason = nil
+        historyAbortRequiresFreshLink = false
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
         historyRestartWork?.cancel()
@@ -5261,11 +5263,24 @@ final class BandLink: NSObject, ObservableObject {
             })
         }) else { return }
 
-        historyRequestQueuedAt = now
         let generation = historySyncGeneration
         let connGen = connectionGeneration
-        BLEDiagnosticLog.shared.log("history startup notification readiness confirmed gen=\(generation); queue 0x22/0x16")
-        enqueue(BandCommand.getDataRange.rawValue)
+        if historyRangePreflight == nil {
+            historyRangePreflight = HistoryRangePreflight(queuedAt: now)
+            BLEDiagnosticLog.shared.log("history startup notification readiness confirmed gen=\(generation); queue range preflight 0x22")
+            enqueue(BandCommand.getDataRange.rawValue, onWrite: { [weak self] in
+                guard let self, self.drainStartedAt != nil, self.historyAbortReason == nil,
+                      self.historySyncGeneration == generation,
+                      self.connectionGeneration == connGen else { return }
+                self.historyRangePreflight?.noteWrite(at: Date())
+            })
+            return
+        }
+        // The drain timer polls this gate; preserve normal ATT command spacing.
+        // Do not send 0x16 merely because 0x22 entered the command queue.
+        guard let preflight = historyRangePreflight, preflight.maySendHistory(now: now) else { return }
+        historyRequestQueuedAt = now
+        BLEDiagnosticLog.shared.log("history startup range preflight gen=\(generation) response=\(preflight.receivedResponse) pages=\(historyRangePages.map(String.init) ?? "unknown"); queue 0x16")
         enqueue(BandCommand.sendHistoricalData.rawValue, onWrite: { [weak self] in
             guard let self, self.drainStartedAt != nil,
                   self.historySyncGeneration == generation,
@@ -5280,7 +5295,8 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Retire the old transfer before authorizing another request on this link.
     /// Keep capturing late bytes while abort is outstanding, with trim ACKs blocked.
-    private func recoverHistoryTransfer(reason: String, requiresAbort: Bool = true) {
+    private func recoverHistoryTransfer(reason: String, requiresAbort: Bool = true,
+                                        reconnectAfterAbort: Bool = false) {
         guard historyAbortReason == nil, let peripheral else { return }
         removeQueuedHistoryCommands()
         historyPersistenceStalled = true
@@ -5299,6 +5315,7 @@ final class BandLink: NSObject, ObservableObject {
         }
 
         historyAbortReason = reason
+        historyAbortRequiresFreshLink = reconnectAfterAbort
         let generation = historySyncGeneration
         let connection = connectionGeneration
         let timeout = DispatchWorkItem { [weak self, weak peripheral] in
@@ -5320,7 +5337,8 @@ final class BandLink: NSObject, ObservableObject {
     private func removeQueuedHistoryCommands() {
         let firstUnsent = commandInFlight ? 1 : 0
         guard firstUnsent < commandQueue.count else { return }
-        let historyOpcodes = [BandCommand.sendHistoricalData.rawValue, BandCommand.historicalDataResult.rawValue]
+        let historyOpcodes = [BandCommand.getDataRange.rawValue, BandCommand.sendHistoricalData.rawValue,
+                              BandCommand.historicalDataResult.rawValue]
         let retained = commandQueue[firstUnsent...].filter { !historyOpcodes.contains($0.opcode) }
         commandQueue.replaceSubrange(firstUnsent..., with: retained)
     }
@@ -5329,9 +5347,20 @@ final class BandLink: NSObject, ObservableObject {
         guard let reason = historyAbortReason, historyAbortExchange?.isConfirmed == true else { return }
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
+        let requiresFreshLink = historyAbortRequiresFreshLink
         historyAbortReason = nil
+        historyAbortRequiresFreshLink = false
         historyAbortExchange = nil
         reassemblers[BandUUID.data] = nil
+        if requiresFreshLink, let peripheral {
+            // A firmware ACK is not proof that its notification producer works.
+            // Retire the GATT session before retrying; the repair budget/cooldown
+            // survives resetLink. HELLO and CCCD discovery run on the saved band.
+            BLEDiagnosticLog.shared.log("history silent offload: confirmed non-trimming abort; reconnect before next request")
+            finishDrain(reason: reason, restoreConnectedState: false)
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         let connection = connectionGeneration
         let generation = historySyncGeneration
         scheduleHistoryRestart(connection: connection, generation: generation)
@@ -5595,7 +5624,8 @@ final class BandLink: NSObject, ObservableObject {
             historyRequestDispatchedAt = Date()
         }
         if drainStartedAt != nil, next.opcode == BandCommand.getDataRange.rawValue {
-            historyRangeSequence = commandSeq
+            historyRangePages = nil
+            historyRangePreflight?.noteDispatch(sequence: commandSeq)
         }
         if historyAbortReason != nil, next.opcode == BandCommand.abortHistoricalTransmits.rawValue {
             historyAbortExchange = HistoryCommandExchange(sequence: commandSeq)
@@ -5718,7 +5748,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRequestAcceptedAt = nil
         historyRequestExchange = nil
         historyRequestDispatchedAt = nil
-        historyRangeSequence = nil
+        historyRangePreflight = nil
         historyRangePages = nil
         // Reset per-pass dedup/integrity state while preserving boot epoch across passes
         // so firmware recordIndex resets or rollovers never drop valid new history.
@@ -5865,17 +5895,21 @@ final class BandLink: NSObject, ObservableObject {
         if historicalRecordFrames == 0, let timeout = HistorySyncPolicy.initialDrainTimeout(
             now: now, startedAt: started, queuedAt: historyRequestQueuedAt,
             writtenAt: historyRequestWrittenAt, firstFrameSeconds: Self.drainEmptySeconds,
-            acceptedAt: historyRequestAcceptedAt
+            acceptedAt: historyRequestAcceptedAt, rangePreflight: historyRangePreflight
         ) {
             switch timeout {
             case .notificationReadiness:
                 recoverHistoryTransfer(reason: "history notifications not ready", requiresAbort: false)
+            case .rangeWrite:
+                recoverHistoryTransfer(reason: "history range query write not confirmed", requiresAbort: false)
             case .commandWrite:
                 recoverHistoryTransfer(reason: "history request write not confirmed")
             case .firmwareResponse:
-                recoverHistoryTransfer(reason: "history request has no firmware response")
+                recoverHistoryTransfer(reason: "history request has no firmware response",
+                                       reconnectAfterAbort: timeout.reconnectAfterConfirmedAbort)
             case .firstFrame:
-                recoverHistoryTransfer(reason: "firmware accepted request but no history records arrived")
+                recoverHistoryTransfer(reason: "firmware accepted request but no history records arrived",
+                                       reconnectAfterAbort: timeout.reconnectAfterConfirmedAbort)
             }
         } else if historicalRecordFrames > 0 && pendingHistoryFlushes == 0 && idle >= Self.drainIdleSeconds {
             if historyPersistenceStalled || historyBurstAccounting.hasOpenBurst || drainAcks == 0 {
@@ -5950,7 +5984,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRequestAcceptedAt = nil
         historyRequestExchange = nil
         historyRequestDispatchedAt = nil
-        historyRangeSequence = nil
+        historyRangePreflight = nil
         historyRangePages = nil
         if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
         if let captureWriter, let historyDecoder {
@@ -7229,11 +7263,16 @@ final class BandLink: NSObject, ObservableObject {
                 "commandResponse cmd=\(cmdResult.commandName) seq=\(cmdResult.originSequence) result=\(cmdResult.resultCode)"
             )
             if cmdResult.commandOpcode == BandCommand.getDataRange.rawValue {
+                // Only the correlated response from this drain qualifies the
+                // preflight. Refusal/malformed body leaves backlog unknown.
+                var currentRangeResponse = false
+                if uuid == BandUUID.commandFrom, drainStartedAt != nil, historyAbortReason == nil {
+                    currentRangeResponse = historyRangePreflight?.receive(sequence: cmdResult.originSequence) == true
+                }
                 let body = Array(inner.dropFirst(5))
                 if cmdResult.isSuccess, let response = DataRangeResponse.decode(body) {
                     _ = dataRangeCrcGate.recordSuccess()
-                    if uuid == BandUUID.commandFrom, historyRangeSequence == cmdResult.originSequence {
-                        historyRangeSequence = nil
+                    if currentRangeResponse {
                         historyRangePages = Int(response.pagesBehind)
                     }
                     lastDataRangeResponse = response
