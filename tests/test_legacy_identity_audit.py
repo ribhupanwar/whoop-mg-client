@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from tools.audit_legacy_identity import audit, identity, match_payload, source_candidate
+from tools.audit_legacy_identity import ByteCensus, audit, identity, match_payload, source_candidate
 from tools.replay_production_archive import SCHEMA_SQL
 from whoop.framing import build_frame, GEN5_PROFILE
 
@@ -38,6 +38,26 @@ class LegacyIdentityTests(unittest.TestCase):
         self.assertEqual(source_candidate(None, anchors, True), ("ambiguous", None))
         self.assertEqual(source_candidate(None, {}, False), ("unattributed", None))
         self.assertEqual(source_candidate("A", anchors, False), ("durable_registry", None))
+
+    def test_complete_position_census_keeps_constant_and_varying_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            census = ByteCensus()
+            a = bytearray(112)
+            a[0:2] = bytes([0x2F, 18])
+            a[24] = 0x40
+            a[28] = 0x40
+            census.observe(bytes(a), 18)
+            a[24] = 0
+            a[97] = 7
+            census.observe(bytes(a), 18)
+            report = census.report(root)
+            layout = report["layouts"]["0x2F/R18/len112"]
+            self.assertEqual(layout["positions"], 112)
+            self.assertEqual(layout["varying_positions"], 2)
+            self.assertEqual(report["v18_unknown_value_counts"]["97"], {0: 1, 7: 1})
+            self.assertEqual(report["v18_relationship_counts"]["inner24_bit6_vs_inner28_bit6:equal"], 1)
+            self.assertFalse(report["semantics_inferred"])
 
     def test_real_crc_reassembly_and_private_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
