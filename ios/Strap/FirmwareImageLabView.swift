@@ -68,6 +68,7 @@ struct FirmwareImageLabView: View {
                             if !expectedChecksum.isEmpty {
                                 Hint(checksumDescription(image.compareSHA256(expectedChecksum)))
                             }
+                            Hint(containerDescription(image.container))
                             Hint("Publisher signature and hardware compatibility are unverified.")
                         }
                         .padding(.vertical, 12)
@@ -149,6 +150,14 @@ struct FirmwareImageLabView: View {
         case .invalid: return "Enter a SHA-256 digest with 64 hexadecimal characters."
         case .different: return "The file fingerprint differs from the expected digest."
         case .matching: return "The file fingerprint matches the expected digest."
+        }
+    }
+
+    private func containerDescription(_ result: FirmwareImageInspection.ContainerCheck) -> String {
+        switch result {
+        case .unrecognized: return "The documented Gen5 container layout was not recognized."
+        case .checksumMismatch: return "At least one Gen5 container CRC-32 check failed."
+        case .checksumsMatch(let imageType): return "Gen5 container type \(imageType). Header and payload CRC-32 match."
         }
     }
 

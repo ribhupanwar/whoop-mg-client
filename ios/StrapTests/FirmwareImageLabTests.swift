@@ -27,6 +27,31 @@ final class FirmwareImageLabTests: XCTestCase {
         XCTAssertEqual(image.compareSHA256("SHA-256: " + image.sha256), .invalid)
     }
 
+    func testKnownGen5ContainerRequiresBothCRCsAndExactLength() throws {
+        func fixture(type: UInt8, headerCRC: [UInt8]) -> Data {
+            var data = Data(count: 512)
+            // CRC values were generated independently with Python zlib.
+            data.replaceSubrange(0..<4, with: [0xC2, 0x41, 0x24, 0x35])
+            data[4] = 3
+            data[12] = type
+            data.replaceSubrange(504..<508, with: headerCRC)
+            data.append(contentsOf: "abc".utf8)
+            return data
+        }
+        var raw = fixture(type: 1, headerCRC: [0xC6, 0x0C, 0x6E, 0xB5])
+        let compressedEnvelope = fixture(type: 5, headerCRC: [0xF5, 0x7F, 0x67, 0xA2])
+        XCTAssertEqual(try FirmwareImageInspection(name: "sample", data: raw).container, .checksumsMatch(imageType: 1))
+        XCTAssertEqual(try FirmwareImageInspection(name: "sample", data: compressedEnvelope).container, .checksumsMatch(imageType: 5))
+        XCTAssertEqual(try FirmwareImageInspection(name: "sample", data: raw.dropLast()).container, .unrecognized)
+        raw[503] = 1
+        XCTAssertEqual(try FirmwareImageInspection(name: "sample", data: raw).container, .checksumMismatch)
+        raw[503] = 0
+        raw[512] = 0
+        XCTAssertEqual(try FirmwareImageInspection(name: "sample", data: raw).container, .checksumMismatch)
+        raw[12] = 99
+        XCTAssertEqual(try FirmwareImageInspection(name: "sample", data: raw).container, .unrecognized)
+    }
+
     func testSyntheticTransferAndUnknownCommitCannotRetry() throws {
         let image = try FirmwareImageInspection(name: "dummy", data: Data(count: 129))
         var run = FirmwareDryRun(image: image)

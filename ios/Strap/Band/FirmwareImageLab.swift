@@ -18,6 +18,14 @@ struct FirmwareImageInspection: Equatable, Sendable {
     let name: String
     let byteCount: Int
     let sha256: String
+    let container: ContainerCheck
+
+    enum ContainerCheck: Equatable, Sendable {
+        case unrecognized
+        case checksumMismatch
+        case checksumsMatch(imageType: UInt32)
+    }
+
     enum ChecksumMatch: Equatable {
         case invalid, different, matching
     }
@@ -42,6 +50,27 @@ struct FirmwareImageInspection: Equatable, Sendable {
         self.name = name
         byteCount = data.count
         sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        container = Self.inspectContainer(data)
+    }
+
+    /// Public NOOP container evidence is scoped to 50.42.1.0. The format has
+    /// no magic and the known selectors do not encode a trusted board target.
+    /// Only describe the envelope. Do not interpret or decompress its payload.
+    private static func inspectContainer(_ data: Data) -> ContainerCheck {
+        let headerBytes = 512
+        guard data.count > headerBytes else { return .unrecognized }
+        return data.withUnsafeBytes { bytes in
+            func u32(_ offset: Int) -> UInt32 {
+                UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+            let type = u32(12)
+            guard u32(4) == UInt32(data.count - headerBytes), type == 1 || type == 5 else {
+                return .unrecognized
+            }
+            guard BandChecksums.crc32(bytes[8..<504]) == u32(504),
+                  BandChecksums.crc32(bytes[headerBytes...]) == u32(0) else { return .checksumMismatch }
+            return .checksumsMatch(imageType: type)
+        }
     }
 
     /// Read at most the bound plus one byte even if provider metadata lies.
