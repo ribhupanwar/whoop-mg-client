@@ -721,6 +721,7 @@ final class HistoryDatabase {
 
     func restoreMissing(token: String, stream: (_ accept: ([V18Sample]) throws -> Void) throws -> Void,
                         liveRRStream: (_ accept: ([LiveRRRecord]) throws -> Void) throws -> Void = { _ in },
+                        revisionArchive: URL? = nil,
                         legacyLiveRRImported: Bool = false,
                         accompanyingWrites: () throws -> Void) throws {
         try transaction {
@@ -738,11 +739,125 @@ final class HistoryDatabase {
                 _ = try insert(missing)
             }
             try liveRRStream { _ = try insertLiveRR($0) }
+            if let revisionArchive {
+                try restoreRevisionEvidence(from: HistoryDatabase(url: revisionArchive, readOnly: true))
+            }
             if legacyLiveRRImported, try metadata("legacy_live_rr_preferences_imported") == nil {
                 try setMetadata("legacy_live_rr_preferences_imported", value: "1")
             }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
+        }
+    }
+
+    private func hasTable(_ name: String) throws -> Bool {
+        let statement = try prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, name, -1, transient) == SQLITE_OK else { throw failure() }
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw failure()
+        }
+    }
+
+    /// Backup rows were already stripped of wire framing. Verify their stored
+    /// identity against the inner bytes without asserting a new CRC result.
+    /// Obsolete or unclassified layouts remain in the retained restore archive.
+    private func backupRevisionFrame(_ statement: OpaquePointer) throws -> (source: String, frame: [UInt8])? {
+        let sourceLength = Int(sqlite3_column_bytes(statement, 0))
+        guard sqlite3_column_type(statement, 0) == SQLITE_TEXT,
+              (1...128).contains(sourceLength), let bytes = sqlite3_column_text(statement, 0),
+              let source = String(bytes: UnsafeBufferPointer(start: bytes, count: sourceLength), encoding: .utf8),
+              !source.utf8.contains(0),
+              (1...4).allSatisfy({ sqlite3_column_type(statement, Int32($0)) == SQLITE_INTEGER }),
+              sqlite3_column_type(statement, 5) == SQLITE_BLOB,
+              (13...4096).contains(sqlite3_column_bytes(statement, 5)) else { return nil }
+        let frame = [UInt8](try blob(statement, column: 5))
+        guard case .valid(let revision, _, let epoch, let subsec, let sequence, _) = Self.validateRevisionFrame(frame),
+              sqlite3_column_int64(statement, 1) == Int64(revision),
+              sqlite3_column_int64(statement, 2) == Int64(epoch),
+              sqlite3_column_int64(statement, 3) == Int64(subsec),
+              sqlite3_column_int64(statement, 4) == Int64(sequence) else { return nil }
+        return (source, frame)
+    }
+
+    private func restoreRevisionEvidence(from archive: HistoryDatabase) throws {
+        if try archive.hasTable("revision_evidence") {
+            let read = try archive.prepare("""
+                SELECT source, revision, epoch, subsec, sequence, payload
+                FROM revision_evidence ORDER BY source, revision, epoch, subsec, sequence, payload
+                """)
+            defer { sqlite3_finalize(read) }
+            var source = ""
+            var batch: [[UInt8]] = []
+            func flush() throws {
+                guard !batch.isEmpty else { return }
+                let outcome = try insertRevisionEvidenceValidated(source: source, frames: batch)
+                if outcome.opticalDirtyTouched, let first = outcome.opticalMinUnix, let last = outcome.opticalMaxUnix {
+                    try markOpticalRespiratoryBurstDirty(source: source, minUnix: first, maxUnix: last)
+                }
+                batch.removeAll(keepingCapacity: true)
+            }
+            while true {
+                let status = sqlite3_step(read)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw archive.failure() }
+                guard let row = try archive.backupRevisionFrame(read) else { continue }
+                if source != row.source || batch.count == 256 { try flush() }
+                source = row.source
+                batch.append(row.frame)
+            }
+            try flush()
+        }
+        if try archive.hasTable("revision_evidence_conflict") {
+            try restoreRevisionConflicts(from: archive)
+        }
+    }
+
+    private func restoreRevisionConflicts(from archive: HistoryDatabase) throws {
+        // Copy the conflict ledger directly so even an alternate with no
+        // surviving primary row cannot enter the metric path.
+        let read = try archive.prepare("""
+            SELECT source, revision, epoch, subsec, sequence, conflicting_payload,
+                   packet_type, first_payload_sha256, conflicting_payload_sha256, detected_unix
+            FROM revision_evidence_conflict
+            """)
+        defer { sqlite3_finalize(read) }
+        let insert = try prepare("""
+            INSERT OR IGNORE INTO revision_evidence_conflict(
+                source, revision, epoch, subsec, sequence, conflicting_payload,
+                packet_type, first_payload_sha256, conflicting_payload_sha256, detected_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """)
+        defer { sqlite3_finalize(insert) }
+        while true {
+            let status = sqlite3_step(read)
+            if status == SQLITE_DONE { return }
+            guard status == SQLITE_ROW else { throw archive.failure() }
+            guard let row = try archive.backupRevisionFrame(read),
+                  Int64(row.frame[0]) == sqlite3_column_int64(read, 6),
+                  sqlite3_column_bytes(read, 7) == 64, let first = sqlite3_column_text(read, 7),
+                  sqlite3_column_bytes(read, 8) == 64, let alternate = sqlite3_column_text(read, 8) else { continue }
+            let firstHash = String(cString: first)
+            let alternateHash = String(cString: alternate)
+            guard firstHash.utf8.count == 64, firstHash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  alternateHash == Self.sha256Hex(row.frame), alternateHash != firstHash else { continue }
+            sqlite3_reset(insert)
+            sqlite3_clear_bindings(insert)
+            guard sqlite3_bind_text(insert, 1, row.source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(insert, 8, firstHash, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(insert, 9, alternateHash, -1, transient) == SQLITE_OK else { throw failure() }
+            let integerColumns: [Int32] = [1, 2, 3, 4, 6, 9]
+            for column in integerColumns {
+                guard sqlite3_bind_int64(insert, column + 1, sqlite3_column_int64(read, column)) == SQLITE_OK else { throw failure() }
+            }
+            bind(Data(row.frame), to: insert, column: 6)
+            guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+            if sqlite3_changes(db) > 0, row.frame[1] == 20 || row.frame[1] == 26 {
+                let epoch = UInt32(sqlite3_column_int64(read, 2))
+                try markOpticalRespiratoryBurstDirty(source: row.source, minUnix: epoch, maxUnix: epoch)
+            }
         }
     }
 
