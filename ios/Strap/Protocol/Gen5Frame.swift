@@ -165,7 +165,7 @@ final class FrameReassembler {
         pendingStartedAt = nil
     }
 
-    func feed(_ chunk: [UInt8], now: Date = Date()) -> [[UInt8]] {
+    func feed<Bytes: Collection>(_ chunk: Bytes, now: Date = Date()) -> [[UInt8]] where Bytes.Element == UInt8 {
         // Recover from stalled truncated tail across a quiet gap so a malformed
         // partial header never blocks subsequent valid packets forever.
         let previouslyPending = pending

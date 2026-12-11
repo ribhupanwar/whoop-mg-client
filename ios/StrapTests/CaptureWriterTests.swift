@@ -37,6 +37,107 @@ final class CaptureWriterTests: XCTestCase {
         writer.close()
     }
 
+    func testCompactWireCaptureReplaysSplitFramesAndKeepsDurablePrefixAfterTornTail() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact))
+        func frame(at unix: UInt32) -> [UInt8] {
+            var inner = [UInt8](repeating: 0, count: 112)
+            inner[0] = 0x2f
+            inner[1] = 18
+            inner[2] = 128
+            for byte in 0..<4 {
+                let value = UInt8(truncatingIfNeeded: unix >> (byte * 8))
+                inner[3 + byte] = value
+                inner[7 + byte] = value
+            }
+            inner[14] = 66
+            return Gen5Frame.build(inner)
+        }
+        let time: UInt32 = 1_800_000_000
+        let first = frame(at: time)
+        writer.chunk(Data(first.prefix(11)), uuid: "history")
+        writer.chunk(Data(first.dropFirst(11)), uuid: "history")
+        let second = frame(at: time + 1)
+        writer.chunk(Data(second), uuid: "history")
+        let durable = expectation(description: "Compact file fsynced before ACK")
+        writer.flushToDisk { success in
+            XCTAssertTrue(success)
+            durable.fulfill()
+        }
+        wait(for: [durable], timeout: 10)
+        writer.close()
+
+        let bytes = try Data(contentsOf: writer.url)
+        XCTAssertEqual(Data(bytes.prefix(8)), CaptureRecord.fileHeader)
+        var torn = bytes
+        var third = Data()
+        try CaptureRecord.append(.chunk, channel: "history", seconds: 1,
+                                 payload: Data(frame(at: time + 2)), to: &third)
+        torn.append(contentsOf: third.dropLast(3))
+        let partial = directory.appendingPathComponent("interrupted.strapcap")
+        try torn.write(to: partial)
+
+        let database = try HistoryDatabase(url: directory.appendingPathComponent("history.sqlite"))
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: directory, database: database, sourceResolver: { _ in "fixture" })
+        XCTAssertEqual(audit.partialCaptureFiles, [partial.lastPathComponent])
+        XCTAssertEqual(try database.recentSamples().map(\.unix), [Int(time), Int(time + 1)])
+        let repeated = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: directory, database: database, sourceResolver: { _ in "fixture" })
+        XCTAssertTrue(repeated.completed)
+        XCTAssertEqual(try database.recentSamples().count, 2)
+    }
+
+    func testCompactWriteBudgetSignalsHighWaterAndSafelyRejectsOverflow() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, queueBudgetBytes: 4096, format: .compact))
+        writer.chunk(Data(repeating: 7, count: 3100), uuid: "history")
+        XCTAssertGreaterThanOrEqual(writer.pressure.peakBytes, 3072)
+        writer.chunk(Data(repeating: 8, count: 5000), uuid: "history")
+        XCTAssertTrue(writer.pressure.high)
+        XCTAssertFalse(writer.acceptsWrites)
+        writer.close()
+        let settled = expectation(description: "Rejected burst has no durable ACK")
+        writer.flushToDisk { success in
+            XCTAssertFalse(success)
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 10)
+        let bytes = try Data(contentsOf: writer.url)
+        var offset = CaptureRecord.fileHeader.count
+        guard case let .entry(record) = CaptureRecord.read(bytes, at: &offset) else {
+            return XCTFail("Accepted prefix was lost")
+        }
+        XCTAssertEqual(record.payload, Data(repeating: 7, count: 3100))
+        XCTAssertEqual(offset, bytes.endIndex)
+    }
+
+    func testHistoryDecoderRejectsOverBudgetNotificationAndPreservesSplitFrameOrder() {
+        let decoder = HistoryNotificationDecoder()
+        let now = Date()
+        XCTAssertFalse(decoder.submit(Data(repeating: 0, count: 2 * 1024 * 1024 + 1), at: now) { _ in
+            XCTFail("Unadmitted bytes entered the decoder")
+        })
+        let first = Gen5Frame.build([0x31, 0x02, 0x01, 0x00])
+        let second = Gen5Frame.build([0x31, 0x03, 0x02, 0x00])
+        let split = expectation(description: "Partial notification consumed")
+        let ready = expectation(description: "Both full frames decoded in order")
+        XCTAssertTrue(decoder.submit(Data(first.prefix(10)), at: now) { result in
+            XCTAssertTrue(result.frames.isEmpty)
+            XCTAssertEqual(result.dropped, 0)
+            split.fulfill()
+        })
+        XCTAssertTrue(decoder.submit(Data(first.dropFirst(10) + second), at: now) { result in
+            XCTAssertEqual(result.frames.map(\.bytes), [[0x31, 0x02, 0x01, 0x00], [0x31, 0x03, 0x02, 0x00]])
+            XCTAssertEqual(result.dropped, 0)
+            ready.fulfill()
+        })
+        wait(for: [split, ready], timeout: 10, enforceOrder: true)
+        XCTAssertFalse(decoder.hasPendingNotifications)
+    }
+
     func testCloseDrainsQueuedRecordsAndRefusesFurtherACK() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

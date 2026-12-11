@@ -82,6 +82,56 @@ CMD_STOP_RAW_DATA = int(getattr(Command, "STOP_RAW_DATA", 0x52))  # 0x52 (82)
 CMD_TOGGLE_IMU_MODE = int(getattr(Command, "TOGGLE_IMU_MODE", 0x6A))  # 0x6A (106)
 CMD_HELLO_GEN5 = int(Command.HELLO_GEN5)  # 0x91 (145)
 
+# Reference-derived, opt-in GET only. NOOP PROTOCOL_CONFIGURATION.md
+# describes the 50.42.1.0 named-key interface. Actual support on other
+# firmware is reported by readback, never presumed from this table.
+CMD_GET_FEATURE_FLAG = 0x80
+R22_READBACK_KEYS = (
+    "enable_r22_packets",
+    "enable_r22_v2_packets",
+    "enable_r22_v3_packets",
+    "enable_r22_v4_packets",
+    "enable_r22_v5_packets",
+    "enable_r22_v6_packets",
+    "enable_r22_v8_packets",
+    "enable_r22_v9_packets",
+    "disable_pip_r26_packets",
+)
+
+
+def build_r22_readback_body(key: str) -> bytes:
+    if key not in R22_READBACK_KEYS:
+        raise ValueError("unapproved readback key")
+    return b"\x01" + key.encode("ascii").ljust(32, b"\x00")
+
+
+def decode_r22_readback(ack: CommandAck | None, key: str, seq: int) -> dict:
+    """Report a named GET result, never an assertion of effective sensing."""
+    if key not in R22_READBACK_KEYS:
+        raise ValueError("unapproved readback key")
+    if ack is None:
+        return {"status": "timeout", "stored_policy": None}
+    if ack.opcode != CMD_GET_FEATURE_FLAG or ack.origin_seq != (seq & 0xFF):
+        return {"status": "uncorrelated", "stored_policy": None}
+    if not ack.is_success:
+        return {"status": "firmware_refused", "stored_policy": None, "result": ack.result}
+    # Payload excludes the five-byte command response header. The named GET
+    # reply is 65 bytes; format-1 word alignment permits two trailing zeros.
+    body = ack.payload
+    if len(body) not in (65, 67) or any(body[65:]) or body[0] != 1:
+        return {"status": "unqualified_shape", "stored_policy": None}
+    expected_key = key.encode("ascii").ljust(32, b"\x00")
+    if body[1:33] != expected_key:
+        return {"status": "key_mismatch", "stored_policy": None}
+    value = body[33:65]
+    if value[:1] not in (b"0", b"1", b"2") or any(value[1:]):
+        return {"status": "unqualified_value", "stored_policy": None}
+    return {
+        "status": "readback",
+        "stored_policy": int(value[:1]),
+        "zero_may_be_storage_fallback": value[:1] == b"0",
+    }
+
 VERIFIED_BRIDGE_COMMANDS = frozenset(
     {
         CMD_TOGGLE_REALTIME_HR,
@@ -207,7 +257,10 @@ def build_verified_command_frame(
     Refuses any opcode outside VERIFIED_BRIDGE_COMMANDS or inside
     DESTRUCTIVE_COMMANDS so no guessed or destructive command can be sent.
     """
-    if opcode in DESTRUCTIVE_COMMANDS or opcode not in VERIFIED_BRIDGE_COMMANDS:
+    if opcode == CMD_GET_FEATURE_FLAG:
+        if body not in tuple(build_r22_readback_body(key) for key in R22_READBACK_KEYS):
+            raise ValueError("refusing non-allowlisted feature read request")
+    elif opcode in DESTRUCTIVE_COMMANDS or opcode not in VERIFIED_BRIDGE_COMMANDS:
         raise ValueError(f"refusing unverified or destructive opcode 0x{opcode:02X}")
     seq_u8 = seq & 0xFF
     inner = build_command(opcode, body=body, seq=seq_u8)
@@ -1378,6 +1431,28 @@ class WhoopWindowsBridgeSession:
         await self._renew_standard_hr_after_hello()
         return ack
 
+    async def probe_r22_readback(self) -> dict:
+        """Explicitly requested reference-derived readback, no SET or mode changes."""
+        readings = {}
+        for key in R22_READBACK_KEYS:
+            seq = self._next_seq()
+            ack = await self.send_command_and_await_ack(
+                CMD_GET_FEATURE_FLAG, body=build_r22_readback_body(key),
+                seq=seq, await_ack=True,
+            )
+            readings[key] = decode_r22_readback(ack, key, seq)
+            # A timeout or nonmatching response may indicate an unsupported
+            # contract. Stop instead of probing the remaining keys blindly.
+            if readings[key]["status"] not in ("readback", "firmware_refused"):
+                break
+        report = {
+            "reference_firmware": "50.42.1.0",
+            "effective_emission_verified": False,
+            "readings": readings,
+        }
+        self.state.marker("r22_readback", **report)
+        return report
+
     async def probe_read_only_modes(self) -> None:
         """Issue verified read-only control-plane queries (GET_CLOCK 0x0B, GET_DATA_RANGE 0x22)."""
         print("\n=== Control Probe: GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) ===")
@@ -1569,6 +1644,7 @@ async def run_windows_bridge(
     out_path: str | Path = "whoop5_bridge_capture.jsonl",
     hello_only: bool = False,
     probe_modes: bool = False,
+    r22_readback_only: bool = False,
     history_peek_seconds: float = 0.0,
     verbose: bool = False,
     connect_timeout: float = 45.0,
@@ -1585,6 +1661,7 @@ async def run_windows_bridge(
     state = BridgeState(writer=writer)
     exit_code = 0
     last_exc: Exception | None = None
+    r22_report: dict | None = None
 
     try:
         for attempt in range(1, max(1, connect_attempts) + 1):
@@ -1620,6 +1697,8 @@ async def run_windows_bridge(
                             "\nAborting capture: CLIENT_HELLO was not positively acknowledged on fd4b0003."
                         )
                         exit_code = 1
+                    elif r22_readback_only:
+                        r22_report = await session.probe_r22_readback()
                     elif not hello_only:
                         if probe_modes:
                             await session.probe_read_only_modes()
@@ -1643,6 +1722,8 @@ async def run_windows_bridge(
     summary = state.summary_dict()
     summary["out_path"] = str(resolved_out)
     summary["exit_code"] = exit_code
+    if r22_report is not None:
+        summary["r22_readback"] = r22_report
     print("\n=== Bridge Summary ===")
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

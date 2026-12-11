@@ -28,12 +28,13 @@ final class HistoricalArchiveWriter {
     /// One copy-on-write buffer, shared with the returned analysis window.
     /// Owned by the serial archive queue; discarded on history changes,
     /// external SQLite writes, reopen or return to the steady window.
-    private struct ExtendedHydration {
+    private struct HydrationWindow {
         let seconds: Int
         let dataVersion: Int64
         let samples: [V18Sample]
     }
-    private var extendedHydration: ExtendedHydration?
+    private var hydratedWindow: HydrationWindow?
+    private var earliestHydrationChange: Int?
     private var pending: [Int: V18Sample] = [:]
     private var pendingRevisions: [String: [[UInt8]]] = [:]
     private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
@@ -106,7 +107,7 @@ final class HistoricalArchiveWriter {
     func mergeReportingProgress(_ incoming: [V18Sample],
                                 checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                 revisionBatches: [RevisionBatch] = [],
-                                windowSeconds: Int = 72 * 3600,
+                                windowSeconds: Int = 72 * 3600, incremental: Bool = false,
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
         queue.async {
             let result = Result {
@@ -115,24 +116,11 @@ final class HistoricalArchiveWriter {
                 let boundedWindow = min(max(0, windowSeconds),
                                         SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
                 let extended = boundedWindow > SleepUpgradeReconciliation.steadyHydrationWindowSeconds
-                if extended {
-                    let version = try db.hydrationDataVersion()
-                    if let cached = self.extendedHydration,
-                       cached.seconds == boundedWindow, cached.dataVersion == version {
-                        return (samples: cached.samples, progress: progress)
-                    }
-                    self.extendedHydration = nil
-                    let samples = try db.recentSamples(windowSeconds: boundedWindow)
-                    self.noteHydration()
-                    // An external commit during the SELECT may have advanced
-                    // the archive. Do not cache a potentially older snapshot.
-                    if try db.hydrationDataVersion() == version {
-                        self.extendedHydration = ExtendedHydration(
-                            seconds: boundedWindow, dataVersion: version, samples: samples)
-                    }
-                    return (samples: samples, progress: progress)
+                if extended || incremental {
+                    return (samples: try self.hydrateWindow(seconds: boundedWindow, database: db), progress: progress)
                 }
-                self.extendedHydration = nil
+                self.hydratedWindow = nil
+                self.earliestHydrationChange = nil
                 let samples = try db.recentSamples(windowSeconds: boundedWindow)
                 self.noteHydration()
                 return (samples: samples, progress: progress)
@@ -141,10 +129,52 @@ final class HistoricalArchiveWriter {
         }
     }
 
-    /// Release extended hydration after durable reconciliation, without
-    /// deleting any SQLite records or scheduling another historical read.
+    private func hydrateWindow(seconds: Int, database: HistoryDatabase) throws -> [V18Sample] {
+        let version = try database.hydrationDataVersion()
+        if let previous = hydratedWindow, previous.seconds == seconds, previous.dataVersion == version {
+            guard let dirtyFrom = earliestHydrationChange else { return previous.samples }
+            if let tail = try database.newestHistoryUnix() {
+                let (start, overflow) = tail.subtractingReportingOverflow(seconds)
+                let lower = overflow ? Int.min : start
+                let boundary = max(lower, dirtyFrom)
+                let prefix = DailyAnalysis.rows(in: previous.samples, from: lower, through: boundary)
+                    .prefix(while: { $0.unix < boundary })
+                let suffix = try database.samples(from: boundary, through: tail)
+                noteHydration()
+                if try database.hydrationDataVersion() == version {
+                    if prefix.isEmpty {
+                        hydratedWindow = HydrationWindow(seconds: seconds, dataVersion: version, samples: suffix)
+                        earliestHydrationChange = nil
+                        return suffix
+                    }
+                    var samples: [V18Sample] = []
+                    samples.reserveCapacity(prefix.count + suffix.count)
+                    samples.append(contentsOf: prefix)
+                    samples.append(contentsOf: suffix)
+                    hydratedWindow = HydrationWindow(seconds: seconds, dataVersion: version, samples: samples)
+                    earliestHydrationChange = nil
+                    return samples
+                }
+            }
+        }
+
+        hydratedWindow = nil
+        earliestHydrationChange = nil
+        let fullReadVersion = try database.hydrationDataVersion()
+        let samples = try database.recentSamples(windowSeconds: seconds)
+        noteHydration()
+        if try database.hydrationDataVersion() == fullReadVersion {
+            hydratedWindow = HydrationWindow(seconds: seconds, dataVersion: fullReadVersion, samples: samples)
+        }
+        return samples
+    }
+
+    /// Release cached decoded rows. SQLite retains every durable measurement.
     func discardExtendedHydration() {
-        queue.async { self.extendedHydration = nil }
+        queue.async {
+            self.hydratedWindow = nil
+            self.earliestHydrationChange = nil
+        }
     }
 
     /// Persist without loading the analysis window, especially in background.
@@ -217,7 +247,8 @@ final class HistoricalArchiveWriter {
                     shouldContinue: shouldContinue
                 )
                 if audit.recoveredSamples > 0 {
-                    self.extendedHydration = nil
+                    self.hydratedWindow = nil
+                    self.earliestHydrationChange = nil
                 }
                 if !audit.opticalDirtySources.isEmpty {
                     for src in audit.opticalDirtySources {
@@ -414,7 +445,8 @@ final class HistoricalArchiveWriter {
 
     private func open() throws -> HistoryDatabase {
         if let database { return database }
-        extendedHydration = nil
+        hydratedWindow = nil
+        earliestHydrationChange = nil
         do {
             let opened = try HistoryDatabase(url: databaseURL)
             try opened.migrateLegacyJSON(at: legacyURL)
@@ -528,7 +560,9 @@ final class HistoricalArchiveWriter {
             var wasDirtyOrStaleBySource: [String: Bool] = [:]
             var hadPriorV26BeforeCommit: [String: Bool] = [:]
             var hadPriorV20BeforeCommit: [String: Bool] = [:]
-            for batch in orderedRevisionBatches {
+            for batch in orderedRevisionBatches where allowsOpticalMaintenance && batch.frames.contains(where: {
+                $0.count > 1 && ($0[1] == 20 || $0[1] == 26)
+            }) {
                 let dirty = try opened.opticalRespiratoryBurstDirtyState(source: batch.source)
                 let recipe = try opened.opticalRespiratoryBurstRecipe(source: batch.source)
                 wasDirtyOrStaleBySource[batch.source] = (dirty != nil) || (recipe != HistoryDatabase.opticalRespiratoryBurstRecipe)
@@ -543,8 +577,11 @@ final class HistoricalArchiveWriter {
                 revisionBatches: orderedRevisionBatches
             )
             // PRAGMA data_version excludes commits on this connection.
-            // Invalidate on any actual insert or replacement of V18 rows.
-            if progress.changed > 0 { extendedHydration = nil }
+            // Track inserts and replacements, including out-of-order replay,
+            // so hydration can rebuild only the affected tail of its window.
+            if let changed = progress.earliestChangedUnix {
+                earliestHydrationChange = min(earliestHydrationChange ?? changed, changed)
+            }
             pending.removeAll(keepingCapacity: true)
             pendingRevisions.removeAll(keepingCapacity: true)
             pendingRevisionKeys.removeAll(keepingCapacity: true)

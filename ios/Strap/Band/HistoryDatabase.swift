@@ -8,6 +8,15 @@ final class HistoryDatabase {
     static let opticalRespiratoryBurstRecipe = 2
 
     private var db: OpaquePointer?
+    private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
+
+    private enum HistoryStatement: String {
+        case insert = "INSERT INTO history_sample (unix, payload) VALUES (?, ?) ON CONFLICT(unix) DO NOTHING"
+        case lookup = "SELECT payload FROM history_sample WHERE unix = ?"
+        case update = "UPDATE history_sample SET payload = ? WHERE unix = ?"
+        case tail = "SELECT MAX(unix) FROM history_sample"
+        case range = "SELECT payload FROM history_sample WHERE unix BETWEEN ? AND ? ORDER BY unix"
+    }
     var opticalBurstRebuildErrorForTesting: Error?
     private(set) var opticalBurstRebuildCount = 0
     private let encoder = JSONEncoder()
@@ -36,6 +45,10 @@ final class HistoryDatabase {
             sqlite3_busy_timeout(db, 5000)
             try execute("PRAGMA journal_mode=WAL")
             try execute("PRAGMA synchronous=FULL")
+            // Bound recycled WAL space. Active readers can pin pages until
+            // their snapshot ends, and FULL durability remains in force.
+            try execute("PRAGMA wal_autocheckpoint=1000")
+            try execute("PRAGMA journal_size_limit=8388608")
             // One durable schema commit, rather than a FULL fsync for every
             // table during the first morning sync or retry on a slow device.
             try transaction {
@@ -132,7 +145,27 @@ final class HistoryDatabase {
             }
         } catch { sqlite3_close(db); db = nil; throw error }
     }
-    deinit { sqlite3_close(db) }
+    deinit {
+        finalizeHistoryStatements()
+        sqlite3_close(db)
+    }
+
+    private func finalizeHistoryStatements() {
+        for statement in historyStatements.values { sqlite3_finalize(statement) }
+        historyStatements.removeAll()
+    }
+
+    private func historyStatement(_ query: HistoryStatement) throws -> OpaquePointer {
+        if let existing = historyStatements[query] { return existing }
+        let statement = try prepare(query.rawValue)
+        historyStatements[query] = statement
+        return statement
+    }
+
+    private func reset(_ statement: OpaquePointer) {
+        sqlite3_reset(statement)
+        sqlite3_clear_bindings(statement)
+    }
 
     /// Decoded rows and their chunk token either commit together or roll back.
     @discardableResult
@@ -143,6 +176,7 @@ final class HistoryDatabase {
     struct CommitProgress {
         var changed = 0
         var newestInserted: Int?
+        var earliestChangedUnix: Int?
         var transactionDurationSeconds: TimeInterval = 0
         var insertedOpticalSources: Set<String> = []
     }
@@ -330,6 +364,9 @@ final class HistoryDatabase {
                                  token: String?,
                                  checkpoint: SyncCheckpoint? = nil,
                                  revisionBatches: [(source: String, frames: [[UInt8]])] = []) throws -> CommitProgress {
+        guard !rows.isEmpty || token != nil || checkpoint != nil || revisionBatches.contains(where: { !$0.frames.isEmpty }) else {
+            return CommitProgress()
+        }
         func commitBatch() throws -> CommitProgress {
             let started = Date()
             var result = try transaction {
@@ -568,6 +605,7 @@ final class HistoryDatabase {
         guard let db else { return }
         let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         guard rc == SQLITE_OK else { throw failure() }
+        finalizeHistoryStatements()
         sqlite3_close(db)
         self.db = nil
     }
@@ -619,11 +657,20 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(max(0, windowSeconds)))
         return try readSamples(s)
     }
+    func newestHistoryUnix() throws -> Int? {
+        let statement = try historyStatement(.tail)
+        defer { reset(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        guard sqlite3_column_type(statement, 0) != SQLITE_NULL else { return nil }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
     func samples(from start: Int, through end: Int) throws -> [V18Sample] {
-        let s = try prepare("SELECT payload FROM history_sample WHERE unix BETWEEN ? AND ? ORDER BY unix")
-        defer { sqlite3_finalize(s) }
-        sqlite3_bind_int64(s, 1, Int64(start)); sqlite3_bind_int64(s, 2, Int64(end))
-        return try readSamples(s)
+        let statement = try historyStatement(.range)
+        defer { reset(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        return try readSamples(statement)
     }
     /// Require one committed history row for every second in the half-open night.
     /// The primary key makes retries unable to hide a missing second.
@@ -703,12 +750,13 @@ final class HistoryDatabase {
         // Fast-path insert with conflict bypass: 99.9% of incoming sync records are new timestamps.
         // Inserting directly with ON CONFLICT DO NOTHING avoids redundant SELECT queries and
         // expensive JSON deserialization for every non-conflicting row.
-        let tryInsert = try prepare("INSERT INTO history_sample (unix, payload) VALUES (?, ?) ON CONFLICT(unix) DO NOTHING")
-        defer { sqlite3_finalize(tryInsert) }
-        let lookup = try prepare("SELECT payload FROM history_sample WHERE unix = ?")
-        defer { sqlite3_finalize(lookup) }
-        let update = try prepare("UPDATE history_sample SET payload = ? WHERE unix = ?")
-        defer { sqlite3_finalize(update) }
+        guard !rows.isEmpty else { return CommitProgress() }
+        let tryInsert = try historyStatement(.insert)
+        defer { reset(tryInsert) }
+        let lookup = try historyStatement(.lookup)
+        defer { reset(lookup) }
+        let update = try historyStatement(.update)
+        defer { reset(update) }
         var progress = CommitProgress()
         for row in rows {
             let data = try autoreleasepool { try encoder.encode(row) }
@@ -719,6 +767,7 @@ final class HistoryDatabase {
             if sqlite3_changes(db) > 0 {
                 progress.changed += 1
                 progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
+                progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                 continue
             }
             // Conflict encountered: evaluate HistoricalRecordSelection preference
@@ -726,13 +775,23 @@ final class HistoryDatabase {
             sqlite3_bind_int64(lookup, 1, Int64(row.unix))
             let status = sqlite3_step(lookup)
             if status == SQLITE_ROW {
-                if let old = try? decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) {
+                // Exact replay is common after reconnect. Compare the existing
+                // blob directly and decode only when its selection could change.
+                if let stored = sqlite3_column_blob(lookup, 0),
+                   Int(sqlite3_column_bytes(lookup, 0)) == data.count,
+                   data.withUnsafeBytes({ bytes in
+                       bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
+                   }) {
+                    continue
+                }
+                if let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) }) {
                     if HistoricalRecordSelection.prefers(row, over: old) {
                         sqlite3_reset(update); sqlite3_clear_bindings(update)
                         bind(data, to: update, column: 1)
                         sqlite3_bind_int64(update, 2, Int64(row.unix))
                         guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
                         progress.changed += 1
+                        progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                     }
                 }
             } else if status != SQLITE_DONE {

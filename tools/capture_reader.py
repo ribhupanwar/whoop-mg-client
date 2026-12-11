@@ -8,13 +8,30 @@ in separate notifications or characteristics are distinct observations.
 
 import json
 from collections import Counter
+from pathlib import Path
 from typing import Dict, Iterator
 
+from whoop import compact_capture
 from whoop.framing import GEN5_PROFILE, FrameReassembler, parse_frame
 
 
 def read_capture(path: str) -> Iterator[Dict]:
-    """Yield JSON objects; skip malformed JSON and non-object rows."""
+    """Yield record dictionaries for either archive format."""
+    if Path(path).suffix.lower() == compact_capture.SUFFIX:
+        for kind, channel, ticks, payload in compact_capture.records(path):
+            meta = {"uuid": channel, "t": ticks / 10_000}
+            if kind == compact_capture.CHUNK:
+                yield {**meta, "chunk": payload}
+            elif kind == compact_capture.FRAME:
+                yield {"frame": {**meta, "inner": payload}}
+            elif kind == compact_capture.MARKER:
+                try:
+                    marker = json.loads(payload)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(marker, dict):
+                    yield marker
+        return
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             try:
@@ -26,6 +43,8 @@ def read_capture(path: str) -> Iterator[Dict]:
 
 
 def _bytes(value):
+    if isinstance(value, bytes):
+        return value
     if not isinstance(value, str):
         return None
     try:
@@ -63,7 +82,7 @@ def iter_inner_frames(path: str) -> Iterator[bytes]:
         if kind == "command_tx":
             continue
         chunk = obj.get("chunk")
-        if isinstance(chunk, str):
+        if isinstance(chunk, (str, bytes)):
             uuid = _uuid(obj)
             mirror_uuid = uuid
             mirror_time = obj.get("t")
