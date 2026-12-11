@@ -800,7 +800,7 @@ struct DashboardMetricIcon: View {
 // MARK: - Metric rows and tiles
 
 struct MetricRow: View {
-    private let valueFontSize: CGFloat = 20
+    private let valueFontSize: CGFloat = 21.5
     let icon: String
     let title: String
     let value: String
@@ -816,8 +816,8 @@ struct MetricRow: View {
         HStack(spacing: 6 * layoutScale) {
             DashboardMetricIcon(symbol: icon)
             Text(title.uppercased())
-                .font(StrapTypography.body(12 * layoutScale, weight: .bold))
-                .tracking(1.0 * layoutScale)
+                .font(StrapTypography.body(13 * layoutScale, weight: .bold))
+                .tracking(0.6)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
