@@ -245,6 +245,19 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
 
     // MARK: - 5. Bit-Exact Canonical Fingerprint, Cross-Version Sequences, Resolved Gaps & Token Retry
 
+    func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {
+        var tracker = HistoryRecordDedupTracker()
+        tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: 1000)
+        tracker.observeGlobalSequenceHeader(recordIndex: 4098, unix: 1001)
+        tracker.observeGlobalSequenceHeader(recordIndex: 8195, unix: 1002)
+        tracker.observeGlobalSequenceHeader(recordIndex: 12292, unix: 1003)
+        XCTAssertEqual(tracker.openSequenceGaps.count, 8192)
+        XCTAssertGreaterThan(tracker.sequenceGapCount, 0)
+        XCTAssertEqual(tracker.openGapSummary, "sequence gap budget exceeded")
+        tracker.beginNewPass()
+        XCTAssertEqual(tracker.sequenceGapCount, 0)
+    }
+
     func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
         // Precise Double fields (temp 33.400001 vs 33.400002, signalQualityLogVariance) must NOT collide!
         let a = sample(unix: base, index: 1, temp: 33.400001, signalVar: 0.123456789)

@@ -213,8 +213,10 @@ struct HistoryRecordDedupTracker: Equatable {
     private(set) var richerRetransmissionCount: Int = 0
     private(set) var recoveredGapCount: Int = 0
     private(set) var openSequenceGaps: Set<GapKey> = []
+    private var exceededSequenceGapBudget = false
+    private static let maximumTrackedGaps = 8192
 
-    var sequenceGapCount: Int { openSequenceGaps.count }
+    var sequenceGapCount: Int { openSequenceGaps.count + (exceededSequenceGapBudget ? 1 : 0) }
 
     private var slotsByTime: [TimeSlotKey: SlotQualitySignature] = [:]
     private var ringKeys: [TimeSlotKey?]
@@ -248,6 +250,7 @@ struct HistoryRecordDedupTracker: Equatable {
         richerRetransmissionCount = 0
         recoveredGapCount = 0
         openSequenceGaps.removeAll(keepingCapacity: false)
+        exceededSequenceGapBudget = false
         slotsByTime.removeAll(keepingCapacity: false)
         ringKeys = [TimeSlotKey?](repeating: nil, count: maxTrackedSlots)
         ringCursor = 0
@@ -278,7 +281,11 @@ struct HistoryRecordDedupTracker: Equatable {
 
             if prevHigh < UInt32.max && idx > prevHigh &+ 1 {
                 let delta = Int(idx - prevHigh - 1)
-                if delta <= 4_096 {
+                if delta > 4_096 || delta > Self.maximumTrackedGaps - openSequenceGaps.count {
+                    // Too much unverified sequence space to prove continuity. Keep raw
+                    // evidence and require a new pass before authorizing a trim.
+                    exceededSequenceGapBudget = true
+                } else {
                     var gapIndex = prevHigh &+ 1
                     while gapIndex < idx {
                         openSequenceGaps.insert(GapKey(epoch: currentEpoch, recordIndex: gapIndex))
@@ -341,6 +348,7 @@ struct HistoryRecordDedupTracker: Equatable {
     }
 
     var openGapSummary: String? {
+        if exceededSequenceGapBudget { return "sequence gap budget exceeded" }
         guard !openSequenceGaps.isEmpty else { return nil }
         let sorted = openSequenceGaps.sorted {
             if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }

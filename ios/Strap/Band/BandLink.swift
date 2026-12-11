@@ -6893,24 +6893,23 @@ final class BandLink: NSObject, ObservableObject {
             }
             // Observe the shared Gen5 sequence cursor BEFORE subtype returns so
             // interleaved v20/v21/v22/v26 packets do not create false sequence gaps.
-            if inner.count >= 13 {
+            let revisionIsVerified = inner.count >= 13 && inner[1] != 18 &&
+                Self.isPersistableRevisionFrame(inner)
+            if revisionIsVerified {
                 let globalIdx = UInt32(inner[3]) | (UInt32(inner[4]) << 8)
                     | (UInt32(inner[5]) << 16) | (UInt32(inner[6]) << 24)
                 let globalUnix = Int(UInt32(inner[7]) | (UInt32(inner[8]) << 8)
                     | (UInt32(inner[9]) << 16) | (UInt32(inner[10]) << 24))
-                if inner.count > 1 && inner[1] != 18 {
-                    let prevGaps = recordDedupTracker.sequenceGapCount
-                    recordDedupTracker.observeGlobalSequenceHeader(recordIndex: globalIdx, unix: globalUnix)
-                    if recordDedupTracker.sequenceGapCount != prevGaps {
-                        sequenceGapCount = recordDedupTracker.sequenceGapCount
-                        performanceMetrics.sequenceGapCount = sequenceGapCount
-                    }
-                    performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                let prevGaps = recordDedupTracker.sequenceGapCount
+                recordDedupTracker.observeGlobalSequenceHeader(recordIndex: globalIdx, unix: globalUnix)
+                if recordDedupTracker.sequenceGapCount != prevGaps {
+                    sequenceGapCount = recordDedupTracker.sequenceGapCount
+                    performanceMetrics.sequenceGapCount = sequenceGapCount
                 }
+                performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
             }
             // Waveform reconstruction and optical scoring use committed evidence.
-            if inner.count > 1, inner[1] == 20 || inner[1] == 26,
-               Self.isPersistableRevisionFrame(inner) {
+            if revisionIsVerified, inner[1] == 20 || inner[1] == 26 {
                 guard let revisionSource = activeRevisionDeviceID else {
                     historyPersistenceStalled = true
                     pendingPipelineDiagnostics.recordRejected("optical_source_unresolved")
@@ -6936,10 +6935,12 @@ final class BandLink: NSObject, ObservableObject {
                 pendingNativeRoutes.recordECG(ecg, at: Date())
                 publishNativeRoutes(force: true)
             }
-            if pendingNativeDeepTelemetry.ingest(inner) || historicalEcg != nil {
-                if Self.isPersistableRevisionFrame(inner), let revisionSource = activeRevisionDeviceID {
-                    queuePendingRevisionFrame(inner, source: revisionSource)
+            if revisionIsVerified, pendingNativeDeepTelemetry.ingest(inner) || historicalEcg != nil {
+                guard let revisionSource = activeRevisionDeviceID else {
+                    historyPersistenceStalled = true
+                    return
                 }
+                queuePendingRevisionFrame(inner, source: revisionSource)
                 burstUniqueValidatedCount += 1
                 if inner.count > 1 && historicalIMU == nil {
                     switch Int(inner[1]) {
@@ -6969,7 +6970,9 @@ final class BandLink: NSObject, ObservableObject {
             case .duplicate:
                 duplicatePacketCount = recordDedupTracker.duplicateCount
                 performanceMetrics.duplicatePacketCount = duplicatePacketCount
-                BLEDiagnosticLog.shared.log("duplicate history record unix=\(sample.unix) idx=\(sample.header.recordIndex) epoch=\(recordDedupTracker.currentEpoch)")
+                if duplicatePacketCount == 1 || duplicatePacketCount.isMultiple(of: 256) {
+                    BLEDiagnosticLog.shared.log("duplicate history records=\(duplicatePacketCount) gen=\(historySyncGeneration)")
+                }
                 return
             case .upgradeRicher:
                 richerRetransmissionCount = recordDedupTracker.richerRetransmissionCount
@@ -7084,7 +7087,13 @@ final class BandLink: NSObject, ObservableObject {
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
-                    persistHistoryChunk(token: token, writer: writer, allowHardwareAck: allowHardwareAck)
+                    let continuityVerified = recordDedupTracker.sequenceGapCount == 0 &&
+                        !transferIntegrityTracker.hasUnrecoverableMissing
+                    persistHistoryChunk(token: token, writer: writer,
+                                        allowHardwareAck: allowHardwareAck && continuityVerified)
+                    if !continuityVerified, peripheral != nil {
+                        recoverHistoryTransfer(reason: "unresolved historical sequence gap")
+                    }
                 }
             } else if inner[2] == 3, drainStartedAt != nil {
                 // Completion can be delivered before the queued ATT callback.
