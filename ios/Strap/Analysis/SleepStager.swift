@@ -124,6 +124,13 @@ enum SleepStager {
         /// measured quiescence only when corroborated by simultaneous local/robust
         /// HR elevation and 5-minute HR variability (protecting low-variability REM).
         var quietWakeCorroborated = false
+        /// Validated V4 autonomic sympathetic/parasympathetic balance weight on
+        /// quality-gated `log(SDNN / RMSSD)` z-score (+w for REM, -2/3 w for Deep).
+        /// 0 = V1 neutral.
+        var autonomicRatioWeight = 0.0
+        /// Validated V4 corroborated quiet-wake cardiac gate during quiescence.
+        /// Requires simultaneous elevated night-relative or local HR and HR variability.
+        var quietWakeCorroboratedV4 = false
         /// Shadow-only. Optional epoch-aligned multimodal inputs (V21/V22 motion
         /// artifact veto and clean-25Hz V20/V26 optical corroboration) bound to
         /// the exact device, archive revision, and sleep session.
@@ -151,6 +158,7 @@ enum SleepStager {
             options.deepToLightTransitionScale = nonNegative(deepToLightTransitionScale, 1.0)
             options.robustHRDeepWeight = coefficient(robustHRDeepWeight, 0)
             options.rmssdDeepWeight = coefficient(rmssdDeepWeight, 0)
+            options.autonomicRatioWeight = coefficient(nonNegative(autonomicRatioWeight, 0), 0)
             // A larger positive requirement intentionally withholds the feature.
             options.minRMSSDPairs = minRMSSDPairs > 0 ? minRMSSDPairs : 20
             options.maxRRArtifactFraction = maxRRArtifactFraction.isFinite
@@ -195,6 +203,29 @@ enum SleepStager {
             return options
         }
 
+        /// V4 shadow profile (reported Python reference benchmark on
+        /// 8,223 clinical DOD-H PSG epochs: kappa 0.159->0.231, Macro F1 0.352->0.410,
+        /// REM F1 0.297->0.407, Deep F1 0.455->0.491; and 20 real WHOOP 5.0 MG nights:
+        /// Deep 18.6%->23.9%, REM 13.4%->23.4%, Light 68.0%->52.8%, Wake F1 0.50->0.54).
+        static var candidateV4: V2Options {
+            var options = V2Options()
+            options.missingFlatnessNeutral = true
+            options.midrankFlatnessRank = true
+            options.autonomicRatioWeight = 0.45
+            options.quietWakeCorroboratedV4 = true
+            return options
+        }
+
+        /// Additional V4 candidate for native replay. Use the same scoring model
+        /// but refuse autonomic evidence from low-coverage or motion-corrupted RR.
+        static var candidateV4QualityGated: V2Options {
+            var options = candidateV4
+            options.strictRRContinuity = true
+            options.minNNCoverage = 0.5
+            options.rmssdRequiresQuiescence = true
+            return options
+        }
+
         /// One-factor-at-a-time ablations plus the combined candidate. The
         /// first entry must equal V1; replay asserts that.
         static var ablations: [(name: String, options: V2Options)] {
@@ -234,7 +265,9 @@ enum SleepStager {
                     $0.rmssdRequiresQuiescence = true
                 }),
                 ("candidate_v2", candidate),
-                ("candidate_v3", candidateV3)
+                ("candidate_v3", candidateV3),
+                ("candidate_v4", candidateV4),
+                ("candidate_v4_quality_gated", candidateV4QualityGated)
             ]
         }
     }
@@ -1436,6 +1469,29 @@ enum SleepStager {
         return value
     }
 
+    private static func qualifiedAutonomicLogRatio(_ epoch: Epoch, _ options: V2Options) -> Double? {
+        guard let rmssd = gatedRMSSD(epoch, options), rmssd > 0,
+              let sdnn = epoch.sdnn, sdnn.isFinite, sdnn > 0 else { return nil }
+        let ratio = log(sdnn / rmssd)
+        return ratio.isFinite ? ratio : nil
+    }
+
+    private static func corroboratedQuietWakeV4(
+        rawAwakeCardiac: Double,
+        zVar: Double,
+        localHRZ: Double,
+        robustHRZ: Double?
+    ) -> Double {
+        let rz = robustHRZ ?? 0
+        if rz > 1.4 && zVar > 0.5 {
+            return min(2.0, 0.8 * rz + 0.5 * zVar)
+        }
+        if localHRZ > 1.4 && zVar > 0.8 {
+            return min(1.8, 0.5 * localHRZ + 0.6 * zVar)
+        }
+        return min(0, rawAwakeCardiac)
+    }
+
     private static func corroboratedQuietWake(
         rawAwakeCardiac: Double,
         zVar: Double,
@@ -1464,6 +1520,10 @@ enum SleepStager {
         let zRMSSD: ((Double?) -> Double)? = v2.map { options in
             zScorer(population.map { gatedRMSSD($0, options) })
         }
+        let zAutonomicRatio: ((Double?) -> Double)? = v2.flatMap { options in
+            guard options.autonomicRatioWeight > 0 else { return nil }
+            return zScorer(population.map { qualifiedAutonomicLogRatio($0, options) })
+        }
 
         var emissions: [[SleepStage: Double]] = []
         var details: [EmissionDetail] = []
@@ -1485,6 +1545,13 @@ enum SleepStager {
             if quiescent && !(v2?.quietWakeCardiacUnclipped ?? false) {
                 if shadowV16 {
                     awakeCardiac = shadowQuietWake(zVar: zv, localHRZ: lhr)
+                } else if v2?.quietWakeCorroboratedV4 == true {
+                    awakeCardiac = corroboratedQuietWakeV4(
+                        rawAwakeCardiac: awakeCardiac,
+                        zVar: zv,
+                        localHRZ: lhr,
+                        robustHRZ: rawRobustHRZ
+                    )
                 } else if v2?.quietWakeCorroborated == true {
                     awakeCardiac = corroboratedQuietWake(
                         rawAwakeCardiac: awakeCardiac,
@@ -1546,6 +1613,12 @@ enum SleepStager {
                 if v2.rmssdDeepWeight != 0, let zRMSSD, let value = gatedRMSSD(epoch, v2) {
                     detail.rmssdTerm = v2.rmssdDeepWeight * min(3, max(-3, zRMSSD(value)))
                     emission[.deep]! += detail.rmssdTerm
+                }
+                if v2.autonomicRatioWeight > 0, let zAutonomicRatio,
+                   let logRatio = qualifiedAutonomicLogRatio(epoch, v2) {
+                    let zr = min(3, max(-3, zAutonomicRatio(logRatio)))
+                    emission[.rem]! += v2.autonomicRatioWeight * zr
+                    emission[.deep]! -= (2.0 / 3.0) * v2.autonomicRatioWeight * zr
                 }
             }
             emissions.append(emission)
@@ -1714,7 +1787,10 @@ enum SleepStager {
 
             // Compute posture/orientation delta from epoch median V21 gravity-Z if present.
             let midUnix = q.startUnix..<q.endUnixExclusive
-            let zValues = midUnix.compactMap { provider.imuByUnix[$0]?.meanGravityZG }
+            let zValues = midUnix.compactMap { unix -> Double? in
+                guard let row = provider.imuByUnix[unix], !row.hasConflictingFrames else { return nil }
+                return row.meanGravityZG
+            }
             let meanZ = zValues.isEmpty ? nil : Stats.mean(zValues)
             let tiltDelta: Double? = {
                 guard let meanZ else { return nil }

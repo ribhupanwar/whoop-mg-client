@@ -105,6 +105,10 @@ final class HistoryDatabase {
                 // quality/decoder upgrades invalidate stale candidates without wiping raw history.
                 try execute("CREATE TABLE IF NOT EXISTS optical_respiratory_burst (recipe INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL, revision INTEGER NOT NULL, end_unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(recipe, source, revision, end_unix)) WITHOUT ROWID")
                 try migrateOpticalRespiratoryBurstSchemaIfNeeded()
+                // Source-scoped per-second V21 high-frequency IMU motion/posture summaries persisted
+                // atomically alongside raw revision_evidence so full-night Sleep Staging, Activity,
+                // and SpO2 quality gates consume V21 across full 72h windows on relaunch.
+                try execute("CREATE TABLE IF NOT EXISTS imu_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -1062,8 +1066,151 @@ final class HistoryDatabase {
                 outcome.opticalMinUnix = outcome.opticalMinUnix.map { min($0, epoch) } ?? epoch
                 outcome.opticalMaxUnix = outcome.opticalMaxUnix.map { max($0, epoch) } ?? epoch
             }
+            if !isCrossTransportEquivalent && rowChanges > 0 && revision == 21,
+               let summary = PhysiologicalFeatureProvider.V21SecondSummary.from(frame: b) {
+                try upsertIMUSecondSummary(source: source, summary: summary)
+            }
         }
         return outcome
+    }
+
+    private func upsertIMUSecondSummary(source: String, summary: PhysiologicalFeatureProvider.V21SecondSummary) throws {
+        let lookup = try prepare("SELECT payload FROM imu_second_summary WHERE source = ? AND unix = ?")
+        defer { sqlite3_finalize(lookup) }
+        guard sqlite3_bind_text(lookup, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(lookup, 2, Int64(summary.unix)) == SQLITE_OK else { throw failure() }
+        var toStore = summary
+        let lookupStatus = sqlite3_step(lookup)
+        if lookupStatus == SQLITE_ROW {
+            let data = try blob(lookup, column: 0)
+            if let existing = try? decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: data) {
+                toStore = PhysiologicalFeatureProvider.V21SecondSummary.merge(existing, with: summary)
+                if toStore == existing { return }
+            } else {
+                // A corrupt derived cache must not block retention of new raw evidence.
+                // Preserve an explicitly unqualified replacement until verified replay.
+                toStore.hasConflictingFrames = true
+            }
+        } else if lookupStatus != SQLITE_DONE { throw failure() }
+        let encoded = try encoder.encode(toStore)
+        let st = try prepare("INSERT OR REPLACE INTO imu_second_summary (source, unix, payload) VALUES (?, ?, ?)")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, Int64(toStore.unix)) == SQLITE_OK else { throw failure() }
+        let bindStatus = encoded.withUnsafeBytes {
+            sqlite3_bind_blob(st, 3, $0.baseAddress, Int32(encoded.count), transient)
+        }
+        guard bindStatus == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+    }
+
+    /// Resume upgrade migration even if new packets already populated part of
+    /// the summary table. Commit a bounded newest-first cursor with its cache.
+    /// Newly arriving and late raw rows continue to be summarized on insertion.
+    private func advanceIMUSummaryBackfill(source: String, cutoff: Int64, latest: Int64) throws {
+        let key = "imu_summary_backfill_v2:" + source
+        let checkpoint = try metadata(key)
+        if checkpoint == "done" { return }
+        let upper = min(checkpoint.flatMap { Int64($0) } ?? latest, latest)
+        guard upper >= cutoff else {
+            try transaction { try setMetadata(key, value: "done") }
+            return
+        }
+        try transaction {
+            let st = try prepare("""
+                WITH selected_seconds AS (
+                    SELECT DISTINCT epoch FROM revision_evidence
+                    WHERE source = ? AND revision = 21 AND epoch BETWEEN ? AND ?
+                    ORDER BY epoch DESC LIMIT 1024
+                )
+                SELECT r.epoch, r.payload FROM selected_seconds s
+                JOIN revision_evidence r ON r.source = ? AND r.revision = 21 AND r.epoch = s.epoch
+                ORDER BY r.epoch DESC, r.subsec DESC, r.sequence DESC, r.payload
+                """)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, upper) == SQLITE_OK,
+                  sqlite3_bind_text(st, 4, source, -1, transient) == SQLITE_OK else { throw failure() }
+            var summaries: [Int: PhysiologicalFeatureProvider.V21SecondSummary] = [:]
+            var earliest: Int64?
+            var distinctSeconds = 0
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                if earliest != epoch { distinctSeconds += 1; earliest = epoch }
+                let bytes = [UInt8](try blob(st, column: 1))
+                if let summary = PhysiologicalFeatureProvider.V21SecondSummary.from(frame: bytes) {
+                    if let existing = summaries[summary.unix] {
+                        summaries[summary.unix] = PhysiologicalFeatureProvider.V21SecondSummary.merge(existing, with: summary)
+                    } else {
+                        summaries[summary.unix] = summary
+                    }
+                }
+            }
+            for item in summaries.values { try upsertIMUSecondSummary(source: source, summary: item) }
+            let next: String
+            if distinctSeconds == 1024, let earliest, earliest > cutoff {
+                next = String(earliest - 1)
+            } else {
+                next = "done"
+            }
+            try setMetadata(key, value: next)
+        }
+    }
+
+    func imuSummaryBackfillPending(source: String) throws -> Bool {
+        guard try revisionEvidenceLatest(source: source, revision: 21) != nil else { return false }
+        return try metadata("imu_summary_backfill_v2:" + source) != "done"
+    }
+
+    /// Bounded chronological source-scoped summaries. The migration always
+    /// covers the complete retained 72h window, independent of a caller's
+    /// narrower query. Quarantined seconds remain visible to diagnostics but
+    /// are not eligible for physiological consumers.
+    func imuSecondSummaries(
+        source: String,
+        maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
+        limit: Int = 259_200
+    ) throws -> [PhysiologicalFeatureProvider.V21SecondSummary] {
+        guard !source.isEmpty,
+              let latestRaw = try revisionEvidenceLatest(source: source, revision: 21),
+              latestRaw.isFinite, latestRaw >= 0, latestRaw < Double(UInt32.max) + 1 else { return [] }
+        let latest = Int64(latestRaw)
+        let retainedAge = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
+        let age = Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds)))
+        let cutoff = max(0, latest - age)
+        let cappedLimit = max(1, min(limit, 259_200))
+        if sqlite3_db_readonly(db, "main") == 0 {
+            try advanceIMUSummaryBackfill(source: source, cutoff: max(0, latest - retainedAge), latest: latest)
+        }
+        let st = try prepare("""
+            SELECT s.payload, EXISTS(
+                SELECT 1 FROM revision_evidence_conflict c
+                WHERE c.source = s.source AND c.revision = 21 AND c.epoch = s.unix
+            )
+            FROM imu_second_summary s
+            WHERE s.source = ? AND s.unix BETWEEN ? AND ?
+            ORDER BY s.unix DESC LIMIT ?
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
+        var rows: [PhysiologicalFeatureProvider.V21SecondSummary] = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            var decoded = try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+                from: blob(st, column: 0))
+            decoded.hasConflictingFrames = decoded.hasConflictingFrames || sqlite3_column_int(st, 1) != 0
+            rows.append(decoded)
+        }
+        rows.reverse()
+        return rows
     }
 
     private func insertRevisionEvidenceChunked(source: String, frames: [[UInt8]]) throws -> RevisionInsertOutcome {

@@ -369,6 +369,8 @@ final class BandLink: NSObject, ObservableObject {
     }
     private var retainedDeepFrames: [[UInt8]] = []
     private var retainedDeepFramesDeviceID: String?
+    private var retainedIMUSummaries: [PhysiologicalFeatureProvider.V21SecondSummary] = []
+    private var retainedIMUSummariesDeviceID: String?
     private var pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private var completedIMUClassifierEvidence = NativeIMUClassifierEvidence()
     private struct PendingRevisionEntry {
@@ -585,6 +587,8 @@ final class BandLink: NSObject, ObservableObject {
         activityMotionReport = nil
         retainedDeepFrames = []
         retainedDeepFramesDeviceID = nil
+        retainedIMUSummaries = []
+        retainedIMUSummariesDeviceID = nil
         syncAssessmentIdentity()
     }
     private var lastStatusPacket: WhoopStatusPacket?
@@ -2396,6 +2400,7 @@ final class BandLink: NSObject, ObservableObject {
         let isActivityDeleted = isDetectedActivityDeleted
         let daysSnapshot = days
         let sessionsSnapshot = summary?.sleepSessions ?? []
+        let summarySnapshotV3Reference = summary?.stressEngineV3?.reference
         let wakeConfirmation = summary?.confirmedWakeSessionID
         // User-confirmed wake is separate from sensor-confirmed wake. Retain the
         // confirmation across analysis passes without inventing sensor evidence.
@@ -2447,6 +2452,7 @@ final class BandLink: NSObject, ObservableObject {
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
                 }, reuseStressCalibration: true,
                 previousSleepSessions: sessionsSnapshot, sleepCalendar: calendar,
+                priorDays: daysSnapshot,
                 shouldContinue: { !cancellation.isCancelled }
             )
             guard !cancellation.isCancelled else { return }
@@ -2539,10 +2545,35 @@ final class BandLink: NSObject, ObservableObject {
             )
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
-            // V3 research uses the retained, corrected sleep sessions, not preliminary capture windows.
-            fresh.stressEngineV3 = StressEngineV3.build(samples: samples, sleep: sleepWindows,
-                workouts: fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) },
-                nowUnix: Int(Date().timeIntervalSince1970), calendar: calendar)
+            let priorV3Reference = summarySnapshotV3Reference
+            let nowUnix = Int(Date().timeIntervalSince1970)
+            let workoutSpans = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
+            // V3 research uses the retained, corrected sleep sessions plus a cached 14-day
+            // calibration reference so bounded 72h rolling windows still unlock V3 scoring.
+            var resolvedV3Ref = StressEngineV3.isValidCachedReference(priorV3Reference, nowUnix: nowUnix)
+                ? priorV3Reference : nil
+            if resolvedV3Ref == nil,
+               let firstSample = samples.first?.unix,
+               nowUnix - firstSample < 4 * StressEngineV3.horizon,
+               let roDB = try? HistoryDatabase(url: databaseURL, readOnly: true) {
+                let allSleepWindows = sleepWindows + allDays.compactMap { day -> (start: Int, end: Int)? in
+                    guard let s = day.sleepStartUnix, let e = day.sleepEndUnix, e >= s else { return nil }
+                    return (start: s, end: e)
+                }
+                resolvedV3Ref = StressEngineV3.buildBoundedCalibrationReference(
+                    nowUnix: nowUnix, sleep: allSleepWindows, workouts: workoutSpans,
+                    calendar: calendar
+                ) { dayStart, dayEnd in
+                    guard !cancellation.isCancelled else { return [] }
+                    return (try? roDB.samples(from: dayStart, through: dayEnd)) ?? []
+                }
+            }
+            fresh.stressEngineV3 = StressEngineV3.build(
+                samples: samples, sleep: sleepWindows,
+                workouts: workoutSpans,
+                nowUnix: nowUnix, calendar: calendar,
+                cachedReference: resolvedV3Ref
+            )
             guard !cancellation.isCancelled else { return }
             // Stress Engine V2 result is computed in CaptureAnalysis.make()
             // and persisted on fresh.stressEngineV2; no duplicate build here.
@@ -2571,24 +2602,24 @@ final class BandLink: NSObject, ObservableObject {
             let sleepBaseline = DailyAnalysis.baseline(
                 from: Array(allDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays))
             )
-            let recordedNights = SleepCoach.recordedNights(days: allDays, sessions: scoredSessions,
-                imported: importedNights, baselineHours: needSnapshot, corrections: corrections, calendar: calendar)
             func target(for session: SleepSession) -> SleepNeedBreakdown {
-                SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, priorNights: recordedNights,
-                    wakeDate: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: calendar)
+                SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: allDays,
+                    sessions: scoredSessions, imported: importedNights, corrections: corrections,
+                    session: session, calendar: calendar)
             }
             let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
                 let need = target(for: session)
                 return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
                     nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
-                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
+                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit, calendar: calendar)
             }
             let estimatedPerformance = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession)
                 .flatMap { session -> Double? in
                     guard report == nil, session.nearCompleteAsleepHours != nil else { return nil }
                     let need = target(for: session)
                     return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
-                        nights: nights, sleepBaseline: sleepBaseline, allowNearCompleteEstimate: true)?.performancePct
+                        nights: nights, sleepBaseline: sleepBaseline, allowNearCompleteEstimate: true,
+                        calendar: calendar)?.performancePct
                 }
             let diagnosticPeriods = fresh.sleepPeriods
             let restSamples = diagnosticPeriods.isEmpty ? samples : samples.filter { sample in
@@ -2623,7 +2654,7 @@ final class BandLink: NSObject, ObservableObject {
                 let need = target(for: session)
                 let datedReport = SleepReport.analyze(samples: samples, session: session,
                     needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
-                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit)
+                    nocturnalStressV2: fresh.stressEngineV2?.sleepSplit, calendar: calendar)
                 freshDays[index].sleepPerformancePct = datedReport?.performancePct
             }
             guard !cancellation.isCancelled else { return }
@@ -3497,14 +3528,14 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 let nights = Array(combinedDays.suffix(14)).compactMap(\.night)
                 let baseline = DailyAnalysis.baseline(from: Array(combinedDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays)))
-                let recorded = SleepCoach.recordedNights(days: combinedDays, sessions: eligible,
-                    imported: imported, baselineHours: needSnapshot, corrections: corrections, calendar: wakeCal)
-                let need = SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, priorNights: recorded,
-                    wakeDate: Date(timeIntervalSince1970: Double(session.endUnix - 1)), calendar: wakeCal)
+                let need = SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: combinedDays,
+                    sessions: eligible, imported: imported, corrections: corrections,
+                    session: session, calendar: wakeCal)
                 // Bounded scoring is transient until canonical history merges.
                 // Do not substitute an unrelated night's sleep-stress report.
                 let report = SleepReport.analyze(samples: nightRows, session: session, needHours: need.totalHours,
-                    nights: nights, sleepBaseline: baseline, sleepNeedBreakdown: need, allowNearCompleteEstimate: true)
+                    nights: nights, sleepBaseline: baseline, sleepNeedBreakdown: need,
+                    allowNearCompleteEstimate: true, calendar: wakeCal)
                 // Never feed an estimated near-complete sleep score into
                 // production DayMetrics or Recovery.
                 nightlyDay?.sleepPerformancePct = session.isComplete ? report?.performancePct : nil
@@ -4314,6 +4345,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func accumulateLiveStrain(bpm: Int, unix: Int) {
+        guard wristState == .onWrist, (35...220).contains(bpm) else { return }
         let currentDayKey = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(unix)))
 
         if currentDayKey != liveDayStrainKey {
@@ -7924,7 +7956,7 @@ final class BandLink: NSObject, ObservableObject {
                     switch result {
                     case .success(let snapshot):
                         let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
-                        self.revisionHydratedDeviceID = capturedDeviceID
+                        self.revisionHydratedDeviceID = snapshot.imuBackfillPending ? nil : capturedDeviceID
                         let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
                         if self.durableRevisionFrameCounts != mappedCounts {
                             self.durableRevisionFrameCounts = mappedCounts
@@ -7934,6 +7966,25 @@ final class BandLink: NSObject, ObservableObject {
                             authoritativeV20: snapshot.opticalV20Bursts,
                             minLiveEpochExclusive: capturedBurstEpoch
                         )
+                        let hadIMUSummaries = !self.retainedIMUSummaries.isEmpty
+                        self.retainedIMUSummaries = snapshot.imuSecondSummaries
+                        self.retainedIMUSummariesDeviceID = capturedDeviceID
+                        if snapshot.imuBackfillPending && self.historyForegroundActive {
+                            // Yield between bounded migration slices and preserve HyperSync's
+                            // cancellation, memory-pressure and transfer priority gates.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + Self.liveRevisionHydrationMinInterval) { [weak self] in
+                                guard let self, self.historyForegroundActive,
+                                      self.activeRevisionDeviceID == capturedDeviceID,
+                                      self.revisionHydrationGeneration == capturedGeneration,
+                                      !self.revisionHydrationInFlight,
+                                      !self.historyRecoveryRunning, !self.isAnalyzingHistory else { return }
+                                if self.allowsHistoryResearch && !self.historicalBackfillRunning {
+                                    self.hydrateRevisionEvidenceIfNeeded()
+                                } else {
+                                    self.revisionHydrationPending = true
+                                }
+                            }
+                        }
                         if !snapshot.recentFrames.isEmpty {
                             self.retainedDeepFrames = snapshot.recentFrames
                             self.retainedDeepFramesDeviceID = capturedDeviceID
@@ -7948,7 +7999,7 @@ final class BandLink: NSObject, ObservableObject {
                             }
                         }
                         self.syncRecoveryAuditState()
-                        if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || hadPublishedBursts {
+                        if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || !snapshot.imuSecondSummaries.isEmpty || hadIMUSummaries || hadPublishedBursts {
                             self.refreshRetainedDeepEvidenceReports(
                                 expectedDeviceID: capturedDeviceID,
                                 expectedGeneration: capturedGeneration,
@@ -7962,6 +8013,9 @@ final class BandLink: NSObject, ObservableObject {
                             self.revisionHydrationPending = true
                             return
                         }
+                        self.retainedIMUSummaries = []
+                        self.retainedIMUSummariesDeviceID = nil
+                        self.multimodalSleepReport = nil
                         self.reconcilePublishedOpticalBursts(
                             authoritativeV26: [],
                             authoritativeV20: [],
@@ -8031,6 +8085,7 @@ final class BandLink: NSObject, ObservableObject {
         let clockIsReliable = !isClockInvalidForContract && !fallbackDatingActive && !ingestQuarantined
         let rhythmCandidate = nativeDeepTelemetry.rhythm.candidate ?? liveIMURhythm.candidate
         let framesCopy = deepFrames
+        let imuSummariesCopy = retainedIMUSummariesDeviceID == expectedDeviceID ? retainedIMUSummaries : []
 
         analysisQueue.async(qos: .utility) { [weak self] in
             var delivered = false
@@ -8053,7 +8108,8 @@ final class BandLink: NSObject, ObservableObject {
                 deepFrames: framesCopy,
                 clockReliable: clockIsReliable,
                 persistedV20Bursts: v20OpticalBursts,
-                persistedV26Bursts: opticalBursts
+                persistedV26Bursts: opticalBursts,
+                persistedIMUSummaries: imuSummariesCopy
             )
             guard !cancellation.isCancelled else { return }
             let latestSleep = latestSleepSnapshot ?? sessions.last
