@@ -5,12 +5,12 @@ final class HistoryProgressTests: XCTestCase {
     func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
         let start = Date(timeIntervalSince1970: 1000)
         func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,
-                     written: TimeInterval? = nil) -> HistorySyncPolicy.InitialDrainTimeout? {
+                     written: TimeInterval? = nil, accepted: TimeInterval? = nil) -> HistorySyncPolicy.InitialDrainTimeout? {
             HistorySyncPolicy.initialDrainTimeout(
                 now: start.addingTimeInterval(elapsed), startedAt: start,
                 queuedAt: queued.map { start.addingTimeInterval($0) },
                 writtenAt: written.map { start.addingTimeInterval($0) },
-                firstFrameSeconds: 25)
+                firstFrameSeconds: 25, acceptedAt: accepted.map { start.addingTimeInterval($0) })
         }
         XCTAssertNil(timeout(24.9))
         XCTAssertEqual(timeout(25), .notificationReadiness)
@@ -25,9 +25,24 @@ final class HistoryProgressTests: XCTestCase {
         // first-frame window, even after a delayed queue/write.
         XCTAssertNil(timeout(79, queued: 24, written: 70))
         XCTAssertNil(timeout(94.9, queued: 24, written: 70))
-        XCTAssertEqual(timeout(95, queued: 24, written: 70), .firstFrame)
-        XCTAssertNil(timeout(24.9, queued: 0, written: 0))
-        XCTAssertEqual(timeout(25, queued: 0, written: 0), .firstFrame)
+        XCTAssertEqual(timeout(95, queued: 24, written: 70), .firmwareResponse)
+        XCTAssertNil(timeout(104.9, queued: 24, written: 70, accepted: 80))
+        XCTAssertEqual(timeout(105, queued: 24, written: 70, accepted: 80), .firstFrame)
+    }
+
+    func testRecoveryWaitsForMatchingAbortResponseAndATTWrite() {
+        var abort = HistoryCommandExchange(sequence: 42)
+        XCTAssertFalse(abort.receive(sequence: 41, success: true))
+        XCTAssertTrue(abort.receive(sequence: 42, success: true))
+        XCTAssertFalse(abort.isConfirmed)
+        XCTAssertFalse(abort.receive(sequence: 42, success: false))
+        abort.noteWrite()
+        XCTAssertTrue(abort.isConfirmed)
+
+        var rejected = HistoryCommandExchange(sequence: 43)
+        rejected.noteWrite()
+        XCTAssertTrue(rejected.receive(sequence: 43, success: false))
+        XCTAssertFalse(rejected.isConfirmed)
     }
 
     func testProgressHasNoInventedFractionBeforeWorkAndReportsStalls() {

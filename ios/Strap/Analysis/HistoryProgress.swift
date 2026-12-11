@@ -58,6 +58,7 @@ enum HistorySyncPolicy {
     enum InitialDrainTimeout: Equatable {
         case notificationReadiness
         case commandWrite
+        case firmwareResponse
         case firstFrame
     }
 
@@ -69,9 +70,12 @@ enum HistorySyncPolicy {
 
     static func initialDrainTimeout(now: Date, startedAt: Date,
                                     queuedAt: Date?, writtenAt: Date?,
-                                    firstFrameSeconds: TimeInterval) -> InitialDrainTimeout? {
+                                    firstFrameSeconds: TimeInterval, acceptedAt: Date? = nil) -> InitialDrainTimeout? {
         if let writtenAt {
-            return now.timeIntervalSince(writtenAt) >= firstFrameSeconds ? .firstFrame : nil
+            if let acceptedAt {
+                return now.timeIntervalSince(max(writtenAt, acceptedAt)) >= firstFrameSeconds ? .firstFrame : nil
+            }
+            return now.timeIntervalSince(writtenAt) >= firstFrameSeconds ? .firmwareResponse : nil
         }
         if let queuedAt {
             return now.timeIntervalSince(queuedAt) >= historyRequestWriteSeconds ? .commandWrite : nil
@@ -140,4 +144,23 @@ struct HistoryClockGate {
     }
 
     func permitsHistory(on peer: UUID) -> Bool { !invalidPeers.contains(peer) }
+}
+
+/// ATT completions and firmware responses can arrive in either order.
+struct HistoryCommandExchange {
+    enum Response: Equatable { case accepted, rejected }
+    let sequence: UInt8
+    private(set) var response: Response?
+    private(set) var written = false
+
+    var isConfirmed: Bool { written && response == .accepted }
+
+    mutating func noteWrite() { written = true }
+
+    @discardableResult
+    mutating func receive(sequence: UInt8, success: Bool) -> Bool {
+        guard self.sequence == sequence, response == nil else { return false }
+        response = success ? .accepted : .rejected
+        return true
+    }
 }

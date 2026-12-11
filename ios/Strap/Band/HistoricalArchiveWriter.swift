@@ -48,6 +48,24 @@ final class HistoricalArchiveWriter {
     private var streamingV26LastUnixBySource: [String: UInt32] = [:]
     private var streamingV20LastUnixBySource: [String: UInt32] = [:]
     private var pendingOpticalRebuildSources: Set<String> = []
+    private let opticalMaintenanceLock = NSLock()
+    private var opticalMaintenancePaused = false
+    private var allowsOpticalMaintenance: Bool {
+        opticalMaintenanceLock.lock()
+        defer { opticalMaintenanceLock.unlock() }
+        return !opticalMaintenancePaused
+    }
+
+    func setOpticalMaintenancePaused(_ paused: Bool) {
+        opticalMaintenanceLock.lock()
+        let changed = opticalMaintenancePaused != paused
+        opticalMaintenancePaused = paused
+        opticalMaintenanceLock.unlock()
+        if changed && !paused {
+            queue.async { self.scheduleCoalescedOpticalBurstRebuild() }
+        }
+    }
+
     private var scheduledOpticalRebuildWorkItem: DispatchWorkItem?
     private var lastOpticalRebuildErrorBySource: [String: Error] = [:]
 
@@ -254,7 +272,10 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 let db = try self.open()
-                if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(source: source) {
+                guard self.allowsOpticalMaintenance else { throw CancellationError() }
+                if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(
+                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                ) {
                     if ensured.didRebuildFromRaw {
                         self.streamingV26RespBySource[source] = ensured.v26
                         self.streamingV20RespBySource[source] = ensured.v20
@@ -275,7 +296,7 @@ final class HistoricalArchiveWriter {
                 )
             }
             if case .failure(let error) = result {
-                self.lastOpticalRebuildErrorBySource[source] = error
+                if !(error is CancellationError) { self.lastOpticalRebuildErrorBySource[source] = error }
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -321,7 +342,8 @@ final class HistoricalArchiveWriter {
     }
 
     private func scheduleCoalescedOpticalBurstRebuild() {
-        guard !pendingOpticalRebuildSources.isEmpty, scheduledOpticalRebuildWorkItem == nil else { return }
+        guard allowsOpticalMaintenance, !pendingOpticalRebuildSources.isEmpty,
+              scheduledOpticalRebuildWorkItem == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.scheduledOpticalRebuildWorkItem = nil
@@ -335,12 +357,14 @@ final class HistoricalArchiveWriter {
         scheduledOpticalRebuildWorkItem?.cancel()
         scheduledOpticalRebuildWorkItem = nil
         let sources = pendingOpticalRebuildSources.sorted()
-        guard !sources.isEmpty else { return }
+        guard allowsOpticalMaintenance, !sources.isEmpty else { return }
         let opened = try open()
         var firstError: Error?
         for source in sources {
             do {
-                if let ensured = try opened.ensureOpticalRespiratoryBurstsCurrent(source: source) {
+                if let ensured = try opened.ensureOpticalRespiratoryBurstsCurrent(
+                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                ) {
                     if ensured.didRebuildFromRaw {
                         streamingV26RespBySource[source] = ensured.v26
                         streamingV20RespBySource[source] = ensured.v20
@@ -350,6 +374,8 @@ final class HistoricalArchiveWriter {
                 }
                 pendingOpticalRebuildSources.remove(source)
                 lastOpticalRebuildErrorBySource.removeValue(forKey: source)
+            } catch is CancellationError {
+                return
             } catch {
                 BLEDiagnosticLog.shared.log("coalesced optical burst rebuild failed source=\(source) error=\(error.localizedDescription)")
                 lastOpticalRebuildErrorBySource[source] = error
