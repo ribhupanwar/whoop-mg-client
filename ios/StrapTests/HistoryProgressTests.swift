@@ -30,6 +30,25 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(105, queued: 24, written: 70, accepted: 80), .firstFrame)
     }
 
+    func testMatchingPendingRangeDoesNotSettleOrReleaseFallback() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: start)
+        range.noteDispatch(sequence: 7)
+        range.noteWrite(at: start)
+        XCTAssertFalse(range.notePending(sequence: 8))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(6)))
+        XCTAssertTrue(range.notePending(sequence: 7))
+        XCTAssertFalse(range.receivedResponse)
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(6)))
+        XCTAssertTrue(range.receive(sequence: 7))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(6)))
+        XCTAssertFalse(range.notePending(sequence: 7))
+        range.noteDispatch(sequence: 8)
+        range.noteWrite(at: start)
+        XCTAssertFalse(range.receivedPending)
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(6)))
+    }
+
     func testHistoryRangePreflightWaitsForMatchingResponseAndATTInEitherOrder() {
         let start = Date(timeIntervalSince1970: 1_000)
         var range = HistoryRangePreflight(queuedAt: start)

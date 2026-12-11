@@ -513,6 +513,9 @@ struct HistoryTransferIntegrityTracker: Equatable {
     private(set) var retryExhaustedBursts: Int = 0
     private(set) var incompleteReason: String?
 
+    // Aligned with BandLink's bounded outer recovery budget (1 initial pass + up to 2
+    // intra-session recoveries) to protect battery, thermal, and background task limits.
+    // WHOOP 5.83.0 static binary (0x101808214) uses 15 retries; STRAP keeps strict 0-missing ACK gating.
     init(maxGapRetries: Int = 3) {
         self.maxGapRetries = max(0, maxGapRetries)
     }

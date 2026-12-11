@@ -61,6 +61,11 @@ final class DataRangeResponseTests: XCTestCase {
         XCTAssertEqual(band.lastDataRangeResponse, original)
         XCTAssertEqual(band.lastClockDriftObservation, originalClock)
 
+        // Physical capture has a short PENDING then a full SUCCESS for the
+        // same origin. PENDING must not spend the one final-response slot.
+        band.feedHistoryCommandReplyForTesting([0x24, 0xC7, BandCommand.getDataRange.rawValue, 42, 0x02, 0, 0, 0])
+        XCTAssertEqual(band.lastDataRangeResponse, original)
+        XCTAssertEqual(band.lastClockDriftObservation, originalClock)
         band.feedHistoryCommandReplyForTesting(reply(42, write: 130))
         XCTAssertEqual(band.lastDataRangeResponse?.writePage, 130)
         let acceptedClock = band.lastClockDriftObservation

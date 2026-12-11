@@ -45,8 +45,14 @@ enum BandUUID {
 /// FORGET_BONDS (0x0F), FORCE_TRIM (0x19), and POWER_CYCLE_STRAP (0x20) are
 /// destructive/quarantined.
 /// REBOOT_STRAP (0x1D / 29) is the verified warm MCU reboot that preserves flash history.
+///
+/// WHOOP 4-only opcodes — NOT USABLE FOR WHOOP 5.0/MG (silently no-op or unsupported on Gen5):
+/// - `0x02` (`GET_MAX_PROTOCOL_VERSION`)
+/// - `0x07` (`REPORT_VERSION_INFO`)
+/// - `0x23` (`GET_HELLO_HARVARD`)
 enum BandCommand: UInt8 {
     case realtimeHROn = 0x03
+    case getClock = 0x0B
     case setGenericHRProfile = 0x0E
     case abortHistoricalTransmits = 0x14
     case sendHistoricalData = 0x16
@@ -59,6 +65,7 @@ enum BandCommand: UInt8 {
     case stopRawData = 0x52            // 82: volatile raw-producer disable (paired with 0x6A [1,0])
     case setIMUStream = 0x6A           // 106: TOGGLE_IMU_MODE (Gen5 selector: [0x01, 0x01/0x00])
     case clientHello = 0x91
+    case getClockGen5 = 0x93
 }
 
 /// Hardware event notification codes notified asynchronously on fd4b0004.

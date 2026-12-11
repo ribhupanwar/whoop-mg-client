@@ -186,6 +186,7 @@ struct HistoryRangePreflight {
     private(set) var sequence: UInt8?
     private(set) var writtenAt: Date?
     private(set) var receivedResponse = false
+    private(set) var receivedPending = false
 
     init(queuedAt: Date) { self.queuedAt = queuedAt }
 
@@ -193,11 +194,19 @@ struct HistoryRangePreflight {
         self.sequence = sequence
         writtenAt = nil
         receivedResponse = false
+        receivedPending = false
     }
 
     mutating func noteWrite(at now: Date) {
         guard sequence != nil, writtenAt == nil else { return }
         writtenAt = now
+    }
+
+    @discardableResult
+    mutating func notePending(sequence: UInt8) -> Bool {
+        guard self.sequence == sequence, !receivedResponse else { return false }
+        receivedPending = true
+        return true
     }
 
     @discardableResult
@@ -209,7 +218,11 @@ struct HistoryRangePreflight {
 
     func maySendHistory(now: Date) -> Bool {
         guard let writtenAt else { return false }
-        return receivedResponse || now.timeIntervalSince(writtenAt) >= Self.responseWaitSeconds
+        // Only fall back when no matching reply arrived. A matching PENDING
+        // confirms that the firmware is still servicing this range query.
+        // The outer notification-readiness deadline remains the hard bound.
+        return receivedResponse || (!receivedPending &&
+            now.timeIntervalSince(writtenAt) >= Self.responseWaitSeconds)
     }
 }
 

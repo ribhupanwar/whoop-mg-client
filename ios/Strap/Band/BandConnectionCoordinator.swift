@@ -117,6 +117,8 @@ enum BandCommandPriority: Int, Comparable {
         case BandCommand.clientHello.rawValue:
             return .handshake
         case BandCommand.getDataRange.rawValue,
+             BandCommand.getClock.rawValue,
+             BandCommand.getClockGen5.rawValue,
              BandCommand.sendHistoricalData.rawValue,
              BandCommand.startRawData.rawValue,
              BandCommand.stopRawData.rawValue,

@@ -615,6 +615,31 @@ final class BandLink: NSObject, ObservableObject {
     private var postConnectProbeToken: SensorConsumerLeaseToken?
     private var liveSessionLeaseToken: SensorConsumerLeaseToken?
     private var lastRealtimeHRCommandedState: Bool?
+    // Startup isolation is a bounded scheduling precaution, not a claim
+    // that foreground commands caused the firmware's silent offload.
+    private var preparingHistoryAfterHello = false
+    private var deferredStartupRealtimeHR = false
+    private var deferredPostConnectAlarm = false
+    private static let startupControlHoldSeconds: TimeInterval = 35
+
+    private var historyStartupControlsHeld: Bool {
+        if preparingHistoryAfterHello || clockPreflightPendingHistoryStart { return true }
+        guard let started = drainStartedAt, historicalRecordFrames == 0,
+              !historyCompletionReceived, historyAbortReason == nil else { return false }
+        return Date().timeIntervalSince(started) < Self.startupControlHoldSeconds
+    }
+
+    private func resumeDeferredHistoryStartupControls() {
+        guard !historyStartupControlsHeld, hrBondConfirmed,
+              simulatedCommandChannelForTesting || peripheral?.state == .connected else { return }
+        if deferredStartupRealtimeHR {
+            deferredStartupRealtimeHR = false
+            syncSensorStreamPlan(reason: "history_startup_released")
+        }
+        if deferredPostConnectAlarm {
+            syncWakeAlarm(force: true, automatic: true)
+        }
+    }
     private var simulatedCommandChannelForTesting = false
     private var hasDirtyLiveRRUserDefaults = false
     private(set) var liveRRArchiveWriteCountForTesting = 0
@@ -746,6 +771,16 @@ final class BandLink: NSObject, ObservableObject {
     private func reconcileRealtimeHeartRateStream(reason: String, plan: SensorStreamPlan? = nil) {
         let currentPlan = plan ?? currentSensorStreamPlan()
         let desired = currentPlan.enableRealtimeHRStream || isLiveSession || isBroadcastingHR
+        let critical = isLiveSession || isBroadcastingHR ||
+            currentPlan.activeConsumerKinds.contains(where: { $0.isCriticalUserSession })
+        // Do not start a new opportunistic producer while negotiating history.
+        // Explicit live sessions and turning a producer OFF remain immediate.
+        if desired, !critical, historyStartupControlsHeld,
+           lastRealtimeHRCommandedState != true {
+            deferredStartupRealtimeHR = true
+            return
+        }
+        deferredStartupRealtimeHR = false
         if desired {
             ensureHeartRateStream()
         }
@@ -1011,8 +1046,17 @@ final class BandLink: NSObject, ObservableObject {
     /// The band stores a timestamp, so its next alarm does not depend on an
     /// iOS timer firing in the background. Reconnect/open the app after waking
     /// to program the following day; the phone notification repeats daily.
-    func syncWakeAlarm(force: Bool = false) {
-        guard WakeAlarm.hasPreference else { return }
+    func syncWakeAlarm(force: Bool = false, automatic: Bool = false) {
+        guard WakeAlarm.hasPreference else {
+            deferredPostConnectAlarm = false
+            return
+        }
+        // Never delay a user-initiated alarm change. Only the reconnect refresh
+        // and automatic watchdog traffic wait for the short history startup.
+        if automatic, historyStartupControlsHeld {
+            deferredPostConnectAlarm = deferredPostConnectAlarm || force
+            return
+        }
         guard peripheral?.state == .connected, commandCharacteristic != nil, hrBondConfirmed else {
             bandAlarmMessage = WakeAlarm.isEnabled ? "Reconnect strap to arm the next wake alarm on your band." : "Alarm off. Reconnect to cancel any previously sent band alarm."
             return
@@ -1029,6 +1073,7 @@ final class BandLink: NSObject, ObservableObject {
         guard !on || next != nil else { bandAlarmMessage = "Could not calculate the next wake time."; return }
         let body = next.flatMap(BandHaptics.alarmBody) ?? BandHaptics.disableBody
         let opcode = on ? BandHaptics.alarmOpcode : BandHaptics.disableOpcode
+        deferredPostConnectAlarm = false
         alarmWritePending = true
         lastAlarmAttempt = Date()
         bandAlarmMessage = on ? "Sending the next wake alarm to your band…" : "Cancelling the band alarm…"
@@ -1662,6 +1707,15 @@ final class BandLink: NSObject, ObservableObject {
     private var historyAbortRequiresFreshLink = false
     private var historyAbortDeadline: DispatchWorkItem?
     private var historyRestartWork: DispatchWorkItem?
+    private var clockPreflightExchange: HistoryCommandExchange?
+    private var clockPreflightOpcode: UInt8?
+    private var clockPreflightConnectionGeneration: UInt64?
+    private var clockPreflightDeadline: DispatchWorkItem?
+    private var clockPreflightPendingHistoryStart = false
+    private var clockPreflightCompletedGeneration: UInt64?
+    private var clockPreflightResponse: Gen5ClockResponse?
+    private var clockPreflightContinuing = false
+    private(set) var clockPreflightLastOutcomeForTesting: String?
     private var historyRepairAttempts = 0
     private var historyRepairCooldownUntil: Date?
     // Survives ordinary reconnect and cooldown expiry, but not a new band,
@@ -1972,6 +2026,7 @@ final class BandLink: NSObject, ObservableObject {
         revisionHydrationCancellation?.cancel()
         historyAbortDeadline?.cancel()
         historyRestartWork?.cancel()
+        clockPreflightDeadline?.cancel()
         analysisCancellation?.cancel()
         recoveryCancellation?.cancel()
         captureWriter?.close()
@@ -4802,6 +4857,9 @@ final class BandLink: NSObject, ObservableObject {
         imuProducerActive = false
         rawIMUStartLastSentSeq = nil
         lastRealtimeHRCommandedState = nil
+        preparingHistoryAfterHello = false
+        deferredStartupRealtimeHR = false
+        deferredPostConnectAlarm = false
         if let token = postConnectProbeToken {
             postConnectProbeToken = nil
             _ = sensorLeaseRegistry.releaseLease(token)
@@ -4934,6 +4992,15 @@ final class BandLink: NSObject, ObservableObject {
         historyAbortDeadline = nil
         historyRestartWork?.cancel()
         historyRestartWork = nil
+        clockPreflightDeadline?.cancel()
+        clockPreflightDeadline = nil
+        clockPreflightExchange = nil
+        clockPreflightOpcode = nil
+        clockPreflightConnectionGeneration = nil
+        clockPreflightPendingHistoryStart = false
+        clockPreflightCompletedGeneration = nil
+        clockPreflightResponse = nil
+        clockPreflightContinuing = false
         lastFrameAt = nil
         peripheral = nil
         commandCharacteristic = nil
@@ -5113,6 +5180,7 @@ final class BandLink: NSObject, ObservableObject {
         lastDisconnectionReason = nil
         isRebooting = false
         rebootMessage = nil
+        preparingHistoryAfterHello = true
         postConnectProbeToken = acquireSensorLease(.postConnectHealthProbe, reason: "hello_ready", ttlSeconds: 15)
         if historyForegroundActive && foregroundLeaseToken == nil {
             foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "hello_foreground")
@@ -5125,8 +5193,149 @@ final class BandLink: NSObject, ObservableObject {
         } else {
             startDraining()
         }
-        syncWakeAlarm(force: true)
+        preparingHistoryAfterHello = false
+        syncWakeAlarm(force: true, automatic: true)
+        resumeDeferredHistoryStartupControls()
         refreshBattery()
+    }
+
+    /// One bounded, read-only clock preflight per authenticated connection.
+    /// All history entry points share the gate in startDraining. A timeout or
+    /// unsupported response permits the existing history clock policy to decide;
+    /// neither is evidence that the RTC is synchronized.
+    private func beginClockPreflightAndDrain(continuing: Bool, timeoutSeconds: TimeInterval = 2.5) {
+        guard hrBondConfirmed, let peripheral, peripheral.state == .connected,
+              !clockPreflightPendingHistoryStart else { return }
+        guard commandCharacteristic != nil else {
+            clockPreflightCompletedGeneration = connectionGeneration
+            clockPreflightLastOutcomeForTesting = "no_command_characteristic"
+            startDraining(continuing: continuing)
+            return
+        }
+        clockPreflightDeadline?.cancel()
+        clockPreflightExchange = nil
+        clockPreflightResponse = nil
+        clockPreflightOpcode = BandCommand.getClock.rawValue
+        clockPreflightConnectionGeneration = connectionGeneration
+        clockPreflightContinuing = continuing
+        clockPreflightPendingHistoryStart = true
+        clockPreflightLastOutcomeForTesting = nil
+        armClockPreflightDeadline(timeoutSeconds: timeoutSeconds)
+        let connGen = connectionGeneration
+        let generation = linkGeneration
+        enqueue(BandCommand.getClock.rawValue, body: [0x00], priority: .high) { [weak self] in
+            guard let self, self.clockPreflightPendingHistoryStart,
+                  self.clockPreflightConnectionGeneration == connGen,
+                  self.linkGeneration == generation else { return }
+            self.clockPreflightExchange?.noteWrite()
+            self.completeClockPreflightIfReady()
+        }
+    }
+
+    private func armClockPreflightDeadline(timeoutSeconds: TimeInterval) {
+        let connGen = connectionGeneration
+        let generation = linkGeneration
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.clockPreflightPendingHistoryStart,
+                  self.clockPreflightConnectionGeneration == connGen,
+                  self.linkGeneration == generation else { return }
+            self.completeClockPreflightAndStartDrain(outcome: "clock_preflight_timeout")
+        }
+        clockPreflightDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: deadline)
+    }
+
+    private func completeClockPreflightIfReady() {
+        guard clockPreflightPendingHistoryStart, let exchange = clockPreflightExchange,
+              exchange.written, let response = exchange.response else { return }
+        guard response == .accepted else {
+            completeClockPreflightAndStartDrain(outcome: "clock_preflight_unsupported_or_rejected")
+            return
+        }
+        guard let clock = clockPreflightResponse else {
+            completeClockPreflightAndStartDrain(outcome: "clock_preflight_invalid_payload")
+            return
+        }
+        // Publish only after both the correlated response and the actual ATT
+        // completion. A stale/early-only response must not change clock state.
+        let obs = clockDriftDetector.observe(
+            phoneUnix: Int(Date().timeIntervalSince1970),
+            strapUnix: Int(clock.strapUnix),
+            isOffloadActive: drainStartedAt != nil
+        )
+        lastClockDriftObservation = obs
+        if obs.isCrystalDriftPlausible {
+            dataRangeFallbackDater.noteRtcSynchronized()
+        } else {
+            _ = dataRangeFallbackDater.noteRtcFailure()
+            BLEDiagnosticLog.shared.log("GET_CLOCK anomalous drift=\(obs.driftSeconds)s")
+        }
+        fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
+        completeClockPreflightAndStartDrain(outcome: obs.isCrystalDriftPlausible
+            ? "clock_preflight_confirmed" : "clock_preflight_anomalous")
+    }
+
+    private func completeClockPreflightAndStartDrain(outcome: String) {
+        clockPreflightDeadline?.cancel()
+        clockPreflightDeadline = nil
+        // On a queue-time timeout, discard only the unsent preflight. Never
+        // retire an in-flight ATT slot; its existing timeout owns reconnect.
+        if let opcode = clockPreflightOpcode {
+            let firstUnsent = commandInFlight ? 1 : 0
+            if firstUnsent < commandQueue.count {
+                let retained = commandQueue[firstUnsent...].filter {
+                    $0.opcode != opcode || $0.generation != connectionGeneration
+                }
+                commandQueue.replaceSubrange(firstUnsent..., with: retained)
+            }
+        }
+        let continuing = clockPreflightContinuing
+        clockPreflightExchange = nil
+        clockPreflightResponse = nil
+        clockPreflightOpcode = nil
+        clockPreflightConnectionGeneration = nil
+        clockPreflightPendingHistoryStart = false
+        clockPreflightContinuing = false
+        clockPreflightCompletedGeneration = connectionGeneration
+        clockPreflightLastOutcomeForTesting = outcome
+        BLEDiagnosticLog.shared.log("GET_CLOCK preflight outcome=\(outcome) gen=\(connectionGeneration)")
+        guard hrBondConfirmed, peripheral?.state == .connected else { return }
+        if isSavingHistory {
+            if historyRestartWork == nil {
+                scheduleHistoryRestart(connection: connectionGeneration, generation: historySyncGeneration)
+            }
+        } else {
+            startDraining(continuing: continuing)
+        }
+    }
+
+    /// Deterministic response/write seam. No simulated peripheral is treated as
+    /// a successful real history transfer.
+    var isClockPreflightPendingForTesting: Bool { clockPreflightPendingHistoryStart }
+
+    @discardableResult
+    func beginClockPreflightForTesting(timeoutSeconds: TimeInterval = 2.5) -> UInt8 {
+        clockPreflightDeadline?.cancel()
+        let sequence = commandSeq
+        clockPreflightExchange = HistoryCommandExchange(sequence: sequence)
+        clockPreflightResponse = nil
+        clockPreflightOpcode = BandCommand.getClock.rawValue
+        clockPreflightConnectionGeneration = connectionGeneration
+        clockPreflightPendingHistoryStart = true
+        clockPreflightContinuing = false
+        clockPreflightLastOutcomeForTesting = nil
+        commandSeq &+= 1
+        armClockPreflightDeadline(timeoutSeconds: timeoutSeconds)
+        return sequence
+    }
+
+    func feedClockCommandResponseForTesting(_ inner: [UInt8], uuid: CBUUID = BandUUID.commandFrom) {
+        handleFrame(inner, uuid: uuid, captureNotificationTime: nil, rawNotificationTime: nil)
+    }
+
+    func completeClockPreflightWriteForTesting() {
+        clockPreflightExchange?.noteWrite()
+        completeClockPreflightIfReady()
     }
 
     /// Pull stored history again on an already-authenticated link. Used for a
@@ -5257,7 +5466,8 @@ final class BandLink: NSObject, ObservableObject {
 
     private func startDraining(continuing: Bool = false) {
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
-              historyRestartWork == nil, !isSavingHistory, let peripheral else { return }
+              historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
+              let peripheral else { return }
         if let cooldown = historyRepairCooldownUntil {
             let remaining = cooldown.timeIntervalSinceNow
             if remaining > 0 {
@@ -5269,6 +5479,10 @@ final class BandLink: NSObject, ObservableObject {
         }
         guard historyClock.permitsHistory(on: peripheral.identifier) else {
             historySyncError = "The band reported that its clock is out of sync. Waiting for a clock synchronization event."
+            return
+        }
+        if clockPreflightCompletedGeneration != connectionGeneration {
+            beginClockPreflightAndDrain(continuing: continuing)
             return
         }
         analysisCancellation?.cancel()
@@ -5354,6 +5568,14 @@ final class BandLink: NSObject, ObservableObject {
         })
     }
 
+    /// Retry budget limits new attempts, not cleanup of an outstanding request.
+    static func historyRecoveryDisposition(
+        attempts: Int, requiresAbort: Bool, hasRequest: Bool, reconnectAfterAbort: Bool
+    ) -> (exhausted: Bool, shouldAbort: Bool, reconnect: Bool) {
+        let exhausted = attempts >= 2
+        return (exhausted, requiresAbort && hasRequest, exhausted || reconnectAfterAbort)
+    }
+
     /// Retire the old transfer before authorizing another request on this link.
     /// Keep capturing late bytes while abort is outstanding, with trim ACKs blocked.
     private func recoverHistoryTransfer(reason: String, requiresAbort: Bool = true,
@@ -5365,26 +5587,32 @@ final class BandLink: NSObject, ObservableObject {
             historySilentOffloadFailures = min(1_000, historySilentOffloadFailures + 1)
         }
         BLEDiagnosticLog.shared.log("history recovery gen=\(historySyncGeneration) attempt=\(historyRepairAttempts) silentFailures=\(historySilentOffloadFailures) rangePages=\(historyRangePages.map(String.init) ?? "unknown") dataBytes=\(transferBytes) records=\(historicalRecordFrames) reason=\(reason)")
-        guard historyRepairAttempts < 2 else {
+        let disposition = Self.historyRecoveryDisposition(
+            attempts: historyRepairAttempts, requiresAbort: requiresAbort,
+            hasRequest: historyRequestExchange != nil, reconnectAfterAbort: reconnectAfterAbort
+        )
+        var finalReason = reason
+        if disposition.exhausted {
             let cooldown = HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: historySilentOffloadFailures)
             historyRepairCooldownUntil = Date().addingTimeInterval(cooldown)
-            let finalReason = historySilentOffloadFailures >= 3
+            finalReason = historySilentOffloadFailures >= 3
                 ? "\(reason); \(historySilentOffloadFailures) silent/unresponsive history attempts; automatic retry cooldown \(Int(cooldown))s"
                 : reason
-            BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s")
+            BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s; abortBeforeDisconnect=\(disposition.shouldAbort)")
+        } else {
+            historyRepairAttempts += 1
+        }
+        // Exhausting the retry budget prevents another immediate request; it
+        // must not skip cleanup of the already dispatched firmware transfer.
+        // Use the same bounded, non-trimming abort exchange as an ordinary repair.
+        guard disposition.shouldAbort else {
             finishDrain(reason: finalReason, restoreConnectedState: false)
             central.cancelPeripheralConnection(peripheral)
             return
         }
-        historyRepairAttempts += 1
-        guard requiresAbort, historyRequestExchange != nil else {
-            finishDrain(reason: reason, restoreConnectedState: false)
-            central.cancelPeripheralConnection(peripheral)
-            return
-        }
 
-        historyAbortReason = reason
-        historyAbortRequiresFreshLink = reconnectAfterAbort
+        historyAbortReason = finalReason
+        historyAbortRequiresFreshLink = disposition.reconnect
         let generation = historySyncGeneration
         let connection = connectionGeneration
         let timeout = DispatchWorkItem { [weak self, weak peripheral] in
@@ -5469,6 +5697,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func noteHistoryCommandResponse(_ response: BandCommandResult) {
+        // PENDING is provisional, not rejection and not firmware confirmation.
+        guard !response.isPending else { return }
         if response.commandOpcode == BandCommand.historicalDataResult.rawValue,
            historyAckTransferGeneration == historySyncGeneration,
            historyAckExchange?.receive(sequence: response.originSequence, success: response.isSuccess) == true {
@@ -5528,7 +5758,8 @@ final class BandLink: NSObject, ObservableObject {
         liveHRWatchdog?.invalidate()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             guard let self, self.isConnected else { return }
-            self.syncWakeAlarm()
+            self.resumeDeferredHistoryStartupControls()
+            self.syncWakeAlarm(automatic: true)
             let now = Date()
             self.publishBattery(at: now)
             self.publishNativeRoutes(at: now, force: true)
@@ -5696,6 +5927,11 @@ final class BandLink: NSObject, ObservableObject {
             historyRangePages = nil
             historyRangePreflight?.noteDispatch(sequence: commandSeq)
         }
+        if clockPreflightPendingHistoryStart,
+           clockPreflightConnectionGeneration == connectionGeneration,
+           next.opcode == clockPreflightOpcode {
+            clockPreflightExchange = HistoryCommandExchange(sequence: commandSeq)
+        }
         if historyAbortReason != nil, next.opcode == BandCommand.abortHistoricalTransmits.rawValue {
             historyAbortExchange = HistoryCommandExchange(sequence: commandSeq)
         }
@@ -5823,6 +6059,7 @@ final class BandLink: NSObject, ObservableObject {
         // so firmware recordIndex resets or rollovers never drop valid new history.
         recordDedupTracker.beginNewPass(deviceIdentifier: preferredBandID, preserveEpoch: true)
         durablePrefixTracker.reset()
+        // A new independently validated pass must not inherit stale token/ACK state.
         transferIntegrityTracker.reset()
         historyBurstAccounting = HistoryBurstFrameAccounting()
         historicalRecordFrames = 0
@@ -5910,6 +6147,7 @@ final class BandLink: NSObject, ObservableObject {
         let elapsed = now.timeIntervalSince(started)
         guard historyAbortReason == nil else { return }
         enqueueInitialHistoryRequestIfReady(now: now)
+        resumeDeferredHistoryStartupControls()
         if captureWriter?.acceptsWrites != true {
             recoverHistoryTransfer(reason: "raw capture storage unavailable or overloaded")
             return
@@ -6168,6 +6406,7 @@ final class BandLink: NSObject, ObservableObject {
                 status = .ready
             }
             syncSensorStreamPlan(reason: "drain_finish")
+            resumeDeferredHistoryStartupControls()
             armAutomaticSync()
         }
 
@@ -7075,6 +7314,9 @@ final class BandLink: NSObject, ObservableObject {
                 performanceMetrics.firstHistoryRecordLatencySeconds = Date().timeIntervalSince(dispatched)
             }
             historicalRecordFrames += 1
+            if historicalRecordFrames == 1 {
+                resumeDeferredHistoryStartupControls()
+            }
         }
         if countedHistoryFrame || type == BandPacket.historicalData || type == BandPacket.metadata {
             drainFrames += 1
@@ -7302,7 +7544,38 @@ final class BandLink: NSObject, ObservableObject {
         } else if let cmdResult = BandCommandResult.decode(inner) {
             pendingPipelineDiagnostics.recordDecoded("command_response")
             lastCommandResponse = cmdResult
-            if uuid == BandUUID.commandFrom { noteHistoryCommandResponse(cmdResult) }
+            // GET_DATA_RANGE can emit PENDING (0x02) then SUCCESS (0x01)
+            // with the same origin sequence. Do not consume the exchange,
+            // increment failure counters, or release the history request gate.
+            if cmdResult.isPending && [
+                BandCommand.getDataRange.rawValue,
+                BandCommand.sendHistoricalData.rawValue,
+                BandCommand.abortHistoricalTransmits.rawValue,
+                BandCommand.historicalDataResult.rawValue,
+                BandCommand.getClock.rawValue,
+                BandCommand.getClockGen5.rawValue
+            ].contains(cmdResult.commandOpcode) {
+                if uuid == BandUUID.commandFrom, hrBondConfirmed, drainStartedAt != nil,
+                   historyAbortReason == nil, cmdResult.commandOpcode == BandCommand.getDataRange.rawValue {
+                    _ = historyRangePreflight?.notePending(sequence: cmdResult.originSequence)
+                }
+                BLEDiagnosticLog.shared.log("history command pending cmd=\(cmdResult.commandName) seq=\(cmdResult.originSequence) gen=\(historySyncGeneration)")
+                return
+            }
+            if uuid == BandUUID.commandFrom {
+                noteHistoryCommandResponse(cmdResult)
+                if hrBondConfirmed,
+                   clockPreflightPendingHistoryStart,
+                   clockPreflightConnectionGeneration == connectionGeneration,
+                   let expectedOp = clockPreflightOpcode,
+                   cmdResult.commandOpcode == expectedOp,
+                   cmdResult.resultCode != 0x02, // pending is not a final response
+                   clockPreflightExchange?.receive(sequence: cmdResult.originSequence, success: cmdResult.isSuccess) == true {
+                    clockPreflightResponse = cmdResult.isSuccess
+                        ? Gen5ClockResponse.decodeFromCommandResponse(inner) : nil
+                    completeClockPreflightIfReady()
+                }
+            }
             if cmdResult.commandOpcode == BandCommand.setIMUStream.rawValue {
                 pendingPipelineDiagnostics.recordIMUCommandResult(success: cmdResult.isSuccess)
                 if cmdResult.isSuccess && rawIMUCaptureActive {
@@ -7919,6 +8192,12 @@ final class BandLink: NSObject, ObservableObject {
 
     func simulateDrainStartForTesting(reason: String = "drain_start") {
         syncSensorStreamPlan(reason: reason)
+    }
+
+    // Simulate the startup reservation, not a successful hardware transfer.
+    func setHistoryStartupControlHoldForTesting(_ held: Bool) {
+        preparingHistoryAfterHello = held
+        if !held { resumeDeferredHistoryStartupControls() }
     }
 
     func simulateStatusPacketForTesting(_ packet: WhoopStatusPacket) {
