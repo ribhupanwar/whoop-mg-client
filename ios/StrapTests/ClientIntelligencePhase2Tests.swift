@@ -171,6 +171,14 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
     // MARK: - 2. Phase 1 V21 (>240s Window) & V26 Relaunch Continuity in BandLink
 
     func testBandLinkRelaunchHydratesFull240sV21WindowAndRecomputesIMUAndRespirationDiagnostics() throws {
+        try assertRelaunchHydratesSensorConsumers(ownerConfirmedLegacyReplay: false)
+    }
+
+    func testOwnerConfirmedWireBackfillReachesBandLinkSensorConsumersAfterRelaunch() throws {
+        try assertRelaunchHydratesSensorConsumers(ownerConfirmedLegacyReplay: true)
+    }
+
+    private func assertRelaunchHydratesSensorConsumers(ownerConfirmedLegacyReplay: Bool) throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkV21V26Relaunch-\(UUID().uuidString)")
         let captures = dir.appendingPathComponent("captures", isDirectory: true)
         try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
@@ -229,7 +237,52 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
 
         let db = try HistoryDatabase(url: sqliteURL)
         _ = try db.commit(v18Samples, token: "seed-v18")
-        try db.commitRevisionEvidenceBatched(source: "BAND-RELAUNCH-IMU", frames: v21Frames + v26Frames)
+        let source = "BAND-RELAUNCH-IMU"
+        if ownerConfirmedLegacyReplay {
+            // Start with a legacy capture lacking a durable source registration.
+            // Use real wire framing, not asserted JSON frame mirrors. The test
+            // must go through the same native registration/replay as Diagnostics.
+            let v20Frames = (0..<40).map { offset in
+                makeV20Frame(unix: UInt32(baseUnix + offset), index: UInt32(900 + offset),
+                             secondOffset: offset)
+            }
+            let filename = "capture-20261201-010203-\(UUID().uuidString).jsonl"
+            let capture = captures.appendingPathComponent(filename)
+            var wireRows = Data()
+            for frame in v21Frames + v26Frames + v20Frames {
+                let wire = Gen5Frame.build(frame)
+                for start in stride(from: 0, to: wire.count, by: 180) {
+                    let end = min(start + 180, wire.count)
+                    let hex = wire[start..<end].map { String(format: "%02x", $0) }.joined()
+                    wireRows.append(try JSONSerialization.data(withJSONObject: [
+                        "uuid": BandUUID.data.uuidString, "chunk": hex
+                    ]))
+                    wireRows.append(0x0A)
+                }
+            }
+            try wireRows.write(to: capture)
+            try db.commitSyncCheckpoint(HistoryDatabase.SyncCheckpoint(
+                lastToken: nil, deviceIdentifier: source, durableRecords: 0,
+                recordEpoch: 0, lastRecordIndex: nil, newestUnix: nil, oldestUnix: nil,
+                missingPackets: 0, sequenceGaps: 0, updatedUnix: 1796000000))
+            XCTAssertTrue(try HistoricalCaptureRecovery.replayInto(
+                directory: captures, database: db, sourceResolver: { _ in nil }))
+            XCTAssertTrue(try db.revisionEvidenceCounts(source: source).isEmpty)
+            XCTAssertEqual(try HistoricalCaptureRecovery.registerOwnerConfirmedLegacyCaptures(
+                directory: captures, database: db, source: source,
+                cutoff: Date().addingTimeInterval(60), registry: [:]), 1)
+            let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+                directory: captures, database: db, sourceResolver: { _ in nil })
+            XCTAssertTrue(audit.completed)
+            XCTAssertEqual(audit.newlyInsertedRevisionRecords, 330)
+            XCTAssertEqual(try db.revisionEvidenceCounts(source: source), [20: 40, 21: 250, 26: 40])
+            XCTAssertEqual(try db.ownerLegacyBackfillProgress(source: source).insertedRecords, 330)
+            let repeated = try HistoricalCaptureRecovery.replayIntoAudited(
+                directory: captures, database: db, sourceResolver: { _ in nil })
+            XCTAssertEqual(repeated.newlyInsertedRevisionRecords, 0)
+        } else {
+            try db.commitRevisionEvidenceBatched(source: source, frames: v21Frames + v26Frames)
+        }
 
         let sleepSession = SleepSession(
             version: SleepSession.algorithmVersion,
@@ -256,6 +309,13 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             "Hydrating >= 240 V21 frames must restore complete 5-minute sleepAngleWindows after relaunch")
         XCTAssertEqual(band.nativeIMUClassifierReport?.sleepPairedSeconds, 250)
         XCTAssertEqual(band.opticalRRComparison?.opticalRPM ?? 0, 15.0, accuracy: 0.2)
+        if ownerConfirmedLegacyReplay {
+            XCTAssertEqual(band.durableRevisionFrameCounts[20], 40)
+            XCTAssertEqual(band.durableRevisionFrameCounts[26], 40)
+            XCTAssertTrue(waitUntil(timeout: 6.0) {
+                !band.completedV20OpticalBursts.isEmpty
+            }, "Recovered V20 must reach the native optical evidence pipeline")
+        }
     }
 
     // MARK: - 3. Phase 2 Production SQLite Corruption Quarantine & Capture Replay Recovery
