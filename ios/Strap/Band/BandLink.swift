@@ -5054,6 +5054,7 @@ final class BandLink: NSObject, ObservableObject {
             foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "hello_foreground")
         }
         syncSensorStreamPlan(reason: "hello_ready")
+        armAutomaticSync()
         BLEDiagnosticLog.shared.log(performanceMetrics.summaryLogLine)
         if isSavingHistory {
             scheduleHistoryRestart(connection: connectionGeneration, generation: historySyncGeneration)
@@ -5108,6 +5109,10 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func retryHistorySync() {
+        if historyRepairCooldownUntil != nil {
+            historyRestartWork?.cancel()
+            historyRestartWork = nil
+        }
         historyRepairCooldownUntil = nil
         if historyAbortReason == nil && historyRestartWork == nil { historyRepairAttempts = 0 }
         requestUrgentSync(reason: .explicitUserSync)
@@ -5186,7 +5191,11 @@ final class BandLink: NSObject, ObservableObject {
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
               historyRestartWork == nil, !isSavingHistory, let peripheral else { return }
         if let cooldown = historyRepairCooldownUntil {
-            guard Date() >= cooldown else { return }
+            let remaining = cooldown.timeIntervalSinceNow
+            if remaining > 0 {
+                scheduleHistoryRestart(connection: connectionGeneration, generation: historySyncGeneration, delay: remaining)
+                return
+            }
             historyRepairCooldownUntil = nil
             historyRepairAttempts = 0
         }
@@ -5322,7 +5331,9 @@ final class BandLink: NSObject, ObservableObject {
         finishDrain(reason: reason)
     }
 
-    private func scheduleHistoryRestart(connection: UInt64, generation: Int, waitsRemaining: Int = 12) {
+    private func scheduleHistoryRestart(
+        connection: UInt64, generation: Int, waitsRemaining: Int = 12, delay: TimeInterval? = nil
+    ) {
         let retry = DispatchWorkItem { [weak self] in
             guard let self, self.connectionGeneration == connection,
                   self.historySyncGeneration == generation else { return }
@@ -5337,7 +5348,8 @@ final class BandLink: NSObject, ObservableObject {
             self.startDraining(continuing: true)
         }
         historyRestartWork = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + Double(max(1, historyRepairAttempts)), execute: retry)
+        let interval = delay ?? Double(max(1, historyRepairAttempts))
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: retry)
     }
 
     private func noteHistoryCommandResponse(_ response: BandCommandResult) {
