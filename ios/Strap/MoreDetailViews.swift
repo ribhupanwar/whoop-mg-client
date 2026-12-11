@@ -1058,6 +1058,9 @@ struct DiagnosticsSupportView: View {
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
+    @State private var confirmLegacyRecovery = false
+    @State private var registeringLegacyRecovery = false
+    @State private var legacyRecoveryStatus: String?
 
     var body: some View {
         Screen {
@@ -1248,6 +1251,16 @@ struct DiagnosticsSupportView: View {
                         ShareLink("Share Activity Decision JSON", item: activityDecisionURL)
                     }
 
+                    Button("Recover Legacy Sensor Captures") {
+                        confirmLegacyRecovery = true
+                    }
+                    .disabled(registeringLegacyRecovery)
+                    if let legacyRecoveryStatus {
+                        Text(legacyRecoveryStatus)
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+
                     Button("Generate Raw Pipeline Diagnostics JSON") {
                         exportError = nil
                         pipelineDiagnosticsURL = nil
@@ -1292,6 +1305,27 @@ struct DiagnosticsSupportView: View {
         }
         .navigationTitle("Diagnostics & Support")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Confirm legacy capture ownership", isPresented: $confirmLegacyRecovery,
+                            titleVisibility: .visible) {
+            Button("Confirm same band and recover") {
+                registeringLegacyRecovery = true
+                legacyRecoveryStatus = "Checking local capture identity..."
+                store.band.recoverOwnerConfirmedLegacyCaptures { result in
+                    registeringLegacyRecovery = false
+                    switch result {
+                    case .success(let count):
+                        legacyRecoveryStatus = count > 0
+                            ? "\(count) closed captures registered. Replay is queued; registration is not a recovered-record count."
+                            : "No additional eligible legacy captures found."
+                    case .failure(let error):
+                        legacyRecoveryStatus = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Confirm only if every older local STRAP capture came from this same paired physical band, with no imported captures or other bands. Raw records will be validated and deduplicated by STRAP. If unsure, cancel.")
+        }
     }
 
     private func infoRow(_ label: String, value: String) -> some View {
