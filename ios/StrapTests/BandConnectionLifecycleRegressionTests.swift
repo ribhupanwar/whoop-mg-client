@@ -44,7 +44,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             discoveryGate.notePrimaryServiceDiscovered()
             discoveryGate.noteCommandWriteDiscovered()
             // Bond probe can trigger Just-Works pairing once commandTo exists, but standard
-            // authenticated HELLO waits until essential characteristics + commandFrom notify exist.
+            // authenticated HELLO waits for all discovered vendor notifications.
             XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: true))
             XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
@@ -54,11 +54,13 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
             discoveryGate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
-            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertFalse(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             discoveryGate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             discoveryGate.noteSubscriptionState(BandUUID.events, isNotifying: true)
+            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertTrue(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             let backoffDelay = ReconnectBackoffPolicy.delay(forAttempt: cycle)
@@ -67,6 +69,85 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertEqual(defaults.string(forKey: preferredKey), bandID.uuidString)
         }
         XCTAssertEqual(generationGate.generation, 101)
+    }
+
+    func testNormalHelloWaitsForEveryDiscoveredNotificationAndPreservesBondProbe() {
+        var gate = BandDiscoverySubscriptionGate()
+        gate.notePrimaryServiceDiscovered()
+        gate.noteCommandWriteDiscovered()
+        for uuid in [BandUUID.commandFrom, BandUUID.data, BandUUID.events, BandUUID.memfault] {
+            gate.noteNotifiableDiscovered(uuid, isNotifying: false)
+        }
+        // Pairing can still start when notifications are refused for lack of a bond.
+        XCTAssertTrue(gate.canBeginHello(bondProbe: true))
+        gate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
+        gate.noteSubscriptionState(BandUUID.events, isNotifying: true)
+        gate.noteSubscriptionState(BandUUID.memfault, isNotifying: true)
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertTrue(gate.canBeginHello(bondProbe: false))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: false)
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        XCTAssertTrue(gate.canBeginHello(bondProbe: true))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertTrue(gate.canBeginHello(bondProbe: false))
+        gate.reset()
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        XCTAssertFalse(gate.canBeginHello(bondProbe: true))
+    }
+
+    func testInitialRegistrationSerializesVendorRoutesAndWaitsForSettling() {
+        var plan = BandInitialNotificationRegistration()
+        let available = Set(BandInitialNotificationRegistration.order)
+        var active: Set<CBUUID> = []
+        let start = Date(timeIntervalSince1970: 100)
+        guard case .wait = plan.next(available: available, active: active, now: start) else {
+            return XCTFail("Expected a pre-registration delay")
+        }
+        let t = start.addingTimeInterval(0.61)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.commandFrom))
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .idle)
+        XCTAssertFalse(plan.complete(BandUUID.data, notifying: true))
+        for (i, uuid) in BandInitialNotificationRegistration.order.enumerated() {
+            if i > 0 {
+                XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(uuid))
+            }
+            XCTAssertTrue(plan.complete(uuid, notifying: true))
+            active.insert(uuid)
+        }
+        guard case .wait = plan.next(available: available, active: active, now: t) else {
+            return XCTFail("Expected a post-registration delay")
+        }
+        XCTAssertFalse(plan.ready)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t.addingTimeInterval(0.51)), .ready)
+        XCTAssertTrue(plan.ready)
+    }
+
+    func testInitialRegistrationContinuesAfterOptionalMemfaultRefusal() {
+        var plan = BandInitialNotificationRegistration()
+        let available = Set(BandInitialNotificationRegistration.order)
+        let start = Date(timeIntervalSince1970: 100)
+        var active: Set<CBUUID> = [BandUUID.commandFrom]
+        _ = plan.next(available: available, active: active, now: start)
+        let t = start.addingTimeInterval(0.61)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.memfault))
+        XCTAssertTrue(plan.complete(BandUUID.memfault, notifying: false))
+        XCTAssertTrue(plan.optionalMemfaultFailed)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.data))
+        XCTAssertTrue(plan.complete(BandUUID.data, notifying: true))
+        active.insert(BandUUID.data)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.events))
+        var gate = BandDiscoverySubscriptionGate()
+        gate.notePrimaryServiceDiscovered()
+        gate.noteCommandWriteDiscovered()
+        for uuid in BandInitialNotificationRegistration.order {
+            gate.noteNotifiableDiscovered(uuid, isNotifying: uuid != BandUUID.memfault)
+        }
+        XCTAssertFalse(gate.canBeginHello)
+        gate.noteOptionalMemfaultFailure()
+        XCTAssertTrue(gate.canBeginHello)
+        gate.reset()
+        XCTAssertFalse(gate.optionalMemfaultFailed)
     }
 
     // MARK: - 2. Bluetooth OFF/ON & Pairing Preservation

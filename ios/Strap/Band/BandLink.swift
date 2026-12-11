@@ -1161,6 +1161,9 @@ final class BandLink: NSObject, ObservableObject {
     private var generationGate = BandConnectionGenerationGate()
     private var restorationCoordinator = BandRestoredStateCoordinator()
     private var discoveryGate = BandDiscoverySubscriptionGate()
+    private var initialNotificationRegistration = BandInitialNotificationRegistration()
+    private var initialRegistrationWake: DispatchWorkItem?
+    private var rejectedDataCallbackLogged = false
     private var restoredConnectingDeadline: DispatchWorkItem?
     private var singleFlightConnectTargetID: UUID?
     private static let restoredConnectingTimeoutSeconds: TimeInterval = 15
@@ -4899,6 +4902,10 @@ final class BandLink: NSObject, ObservableObject {
         restoredConnectingDeadline?.cancel()
         restoredConnectingDeadline = nil
         discoveryGate.reset()
+        initialRegistrationWake?.cancel()
+        initialRegistrationWake = nil
+        initialNotificationRegistration = BandInitialNotificationRegistration()
+        rejectedDataCallbackLogged = false
         stopBoundedRawIMUCapture(reason: "link_reset")
         imuProducerActive = false
         rawIMUStartLastSentSeq = nil
@@ -5079,6 +5086,42 @@ final class BandLink: NSObject, ObservableObject {
 
     // MARK: - Handshake
 
+    /// Serialize initial vendor subscriptions before normal HELLO. Standard
+    /// HR/battery subscriptions retain their existing behavior. Restored CCCDs
+    /// are recognized without toggling them. Delayed work cannot cross links.
+    private func advanceInitialNotificationRegistration() {
+        guard !hrBondConfirmed, !handshakeStarted, !helloBondProbe,
+              discoveryGate.hasEssentialCharacteristics,
+              let peripheral, peripheral.state == .connected else { return }
+        let available = Set(notifyCharacteristics.map(\.uuid))
+        let active = Set(notifyCharacteristics.filter {
+            $0.isNotifying && subscribed.contains($0.uuid)
+        }.map(\.uuid))
+        switch initialNotificationRegistration.next(available: available, active: active, now: Date()) {
+        case .idle:
+            return
+        case .wait(let interval):
+            guard initialRegistrationWake == nil else { return }
+            let generation = connectionGeneration
+            let link = linkGeneration
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.connectionGeneration == generation,
+                      self.linkGeneration == link else { return }
+                self.initialRegistrationWake = nil
+                self.advanceInitialNotificationRegistration()
+            }
+            initialRegistrationWake = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.001, interval), execute: work)
+        case .subscribe(let uuid):
+            guard let characteristic = notifyCharacteristics.first(where: { $0.uuid == uuid }) else { return }
+            BLEDiagnosticLog.shared.log("initial vendor subscribe uuid=\(uuid.uuidString) gen=\(linkGeneration)")
+            peripheral.setNotifyValue(true, for: characteristic)
+        case .ready:
+            BLEDiagnosticLog.shared.log("initial vendor registration settled gen=\(linkGeneration)")
+            maybeBeginHandshake()
+        }
+    }
+
     private func maybeBeginHandshake(bondProbe: Bool = false) {
         guard !handshakeStarted, commandCharacteristic != nil,
               peripheral?.state == .connected else { return }
@@ -5086,7 +5129,8 @@ final class BandLink: NSObject, ObservableObject {
             guard !helloBondProbeAttempted else { return }
             helloBondProbeAttempted = true
         } else {
-            guard discoveryGate.canBeginHello(bondProbe: false),
+            guard initialNotificationRegistration.ready,
+                  discoveryGate.canBeginHello(bondProbe: false),
                   subscribed.contains(BandUUID.commandFrom) else { return }
         }
         helloBondProbe = bondProbe
@@ -5778,8 +5822,15 @@ final class BandLink: NSObject, ObservableObject {
 
     private func resubscribeNotifyCharacteristics() {
         guard let peripheral else { return }
-        for characteristic in notifyCharacteristics where !characteristic.isNotifying {
-            peripheral.setNotifyValue(true, for: characteristic)
+        if !hrBondConfirmed && (!handshakeStarted || helloBondProbe) {
+            // Initial registration is owned by the serialized planner, not
+            // a second concurrent batch of CCCD writes. A completed bond
+            // probe resumes the planner below in didWriteValueFor.
+            advanceInitialNotificationRegistration()
+        } else {
+            for characteristic in notifyCharacteristics where !characteristic.isNotifying {
+                peripheral.setNotifyValue(true, for: characteristic)
+            }
         }
         if let hrCharacteristic, !hrCharacteristic.isNotifying {
             peripheral.setNotifyValue(true, for: hrCharacteristic)
@@ -9161,8 +9212,6 @@ extension BandLink: CBPeripheralDelegate {
                     discoveryGate.noteNotifiableDiscovered(characteristic.uuid, isNotifying: characteristic.isNotifying)
                     if characteristic.isNotifying {
                         subscribed.insert(characteristic.uuid)
-                    } else {
-                        peripheral.setNotifyValue(true, for: characteristic)
                     }
                 }
             }
@@ -9172,6 +9221,8 @@ extension BandLink: CBPeripheralDelegate {
             deviceSetupPhase = .preparingNotifications
             transportLifecycle = .subscribingNotifications(remaining: discoveryGate.requiredNotifiableCountRemaining)
         }
+        advanceInitialNotificationRegistration()
+        if hrBondConfirmed { resubscribeNotifyCharacteristics() }
         maybeBeginHandshake()
         confirmHelloIfReady()
     }
@@ -9187,12 +9238,22 @@ extension BandLink: CBPeripheralDelegate {
             staleCallbackRejections = generationGate.staleCallbackRejections
             return
         }
+        let initialCallback = initialNotificationRegistration.complete(
+            characteristic.uuid, notifying: error == nil && characteristic.isNotifying)
+        if initialCallback, initialNotificationRegistration.optionalMemfaultFailed {
+            discoveryGate.noteOptionalMemfaultFailure()
+        }
         if let error {
             if characteristic.uuid == BandUUID.heartRateMeasurement {
                 hrResubscribePending = false
             }
             subscribed.remove(characteristic.uuid)
             discoveryGate.noteSubscriptionState(characteristic.uuid, isNotifying: false)
+            if initialCallback, characteristic.uuid == BandUUID.memfault {
+                BLEDiagnosticLog.shared.log("optional initial Memfault subscription unavailable; continue gen=\(linkGeneration)")
+                advanceInitialNotificationRegistration()
+                return
+            }
             if characteristic.uuid == BandUUID.commandFrom || characteristic.uuid == BandUUID.data {
                 BLEDiagnosticLog.shared.log("required subscription failed uuid=\(characteristic.uuid.uuidString)")
             }
@@ -9228,6 +9289,9 @@ extension BandLink: CBPeripheralDelegate {
                 if !hrBondConfirmed { hrSubscribedBeforeBond = true }
             }
         }
+        if !initialCallback || characteristic.isNotifying || characteristic.uuid == BandUUID.memfault {
+            advanceInitialNotificationRegistration()
+        }
         maybeBeginHandshake()
         confirmHelloIfReady()
         if characteristic.uuid == BandUUID.heartRateMeasurement {
@@ -9255,6 +9319,11 @@ extension BandLink: CBPeripheralDelegate {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        if characteristic.uuid == BandUUID.data, !rejectedDataCallbackLogged,
+           (peripheral !== self.peripheral || error != nil || peripheral.state != .connected) {
+            rejectedDataCallbackLogged = true
+            BLEDiagnosticLog.shared.log("rejected data callback stalePeer=\(peripheral !== self.peripheral) error=\(error?.localizedDescription ?? "none") state=\(peripheral.state.rawValue) bytes=\(characteristic.value?.count ?? 0) gen=\(linkGeneration)")
+        }
         guard peripheral === self.peripheral else {
             generationGate.rejectStalePeripheral()
             staleCallbackRejections = generationGate.staleCallbackRejections
@@ -9418,6 +9487,7 @@ extension BandLink: CBPeripheralDelegate {
                 helloExchange = nil
                 helloBondProbe = false
                 handshakeStarted = false
+                advanceInitialNotificationRegistration()
                 maybeBeginHandshake()
             } else {
                 helloExchange?.writeCompleted = true
