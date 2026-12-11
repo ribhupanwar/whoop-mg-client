@@ -2,12 +2,12 @@
 import struct
 import unittest
 
-from whoop.framing import build_frame
+from whoop.framing import GEN4_PROFILE, build_frame
 from whoop.research_byte_evidence import (
     dedicated_imu_span_candidate, format2_reply_prefix_candidate,
     v18_wire_evidence, v22_metadata_evidence,
     r11_body_evidence, format2_envelope_evidence, r22_variant_evidence,
-    sensor_wire_identity_evidence,
+    sensor_wire_identity_evidence, r10_wire_candidate,
 )
 from whoop.crc import crc16_modbus, crc32
 
@@ -20,6 +20,48 @@ def wire(layout, length):
 
 
 class TestByteEvidence(unittest.TestCase):
+    def test_r10_static_candidate_exact_axes_crc_and_family(self):
+        inner = bytearray(1932)
+        inner[:2] = b"\x28\x0a"
+        struct.pack_into("<IH", inner, 7, 1795480000, 32767)
+        inner[17] = 74
+        expected = []
+        for axis, offset in enumerate((85, 285, 485, 688, 888, 1088)):
+            samples = (-32768,) + tuple(axis * 100 + i for i in range(1, 99)) + (32767,)
+            struct.pack_into("<100h", inner, offset, *samples)
+            expected.append(samples)
+        inner[-1] = 0xD5
+        frame = build_frame(bytes(inner))
+        result = r10_wire_candidate(frame)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.raw_frame, frame)
+        self.assertEqual(result.raw_inner, bytes(inner))
+        self.assertEqual(result.timestamp_raw, 1795480000)
+        self.assertEqual(result.subsecond_raw, 32767)
+        self.assertEqual(result.heart_rate_raw, 74)
+        self.assertEqual(result.accelerometer_raw, tuple(expected[:3]))
+        self.assertEqual(result.gyroscope_raw, tuple(expected[3:]))
+        bad = bytearray(frame)
+        bad[100] ^= 1
+        self.assertIsNone(r10_wire_candidate(bytes(bad)))
+        self.assertIsNone(r10_wire_candidate(frame[:-1]))
+        self.assertIsNone(r10_wire_candidate(build_frame(bytes(inner[:-4]))))
+        self.assertIsNone(r10_wire_candidate(build_frame(bytes(inner) + bytes(4))))
+        self.assertIsNone(r10_wire_candidate(build_frame(bytes(inner), GEN4_PROFILE)))
+        inner[0] = 0x2B
+        self.assertEqual(r10_wire_candidate(build_frame(bytes(inner))).packet_type, 0x2B)
+        inner[0] = 0x2F
+        self.assertIsNone(r10_wire_candidate(build_frame(bytes(inner))))
+        inner[0], inner[1] = 0x28, 11
+        self.assertIsNone(r10_wire_candidate(build_frame(bytes(inner))))
+
+    def test_v18_unqualified_byte_accessors_are_raw(self):
+        inner = wire(18, 112)
+        inner[32], inner[97] = 255, 173
+        result = v18_wire_evidence(build_frame(bytes(inner)))
+        self.assertEqual(result.auxiliary_byte32_raw, 255)
+        self.assertEqual(result.optical_adjacent_byte97_raw, 173)
+
     def test_v18_keeps_raw_optical_fields_and_crc(self):
         inner = wire(18, 112)
         inner[28] = 0x30
