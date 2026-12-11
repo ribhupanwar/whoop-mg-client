@@ -5250,6 +5250,7 @@ final class BandLink: NSObject, ObservableObject {
     /// asking the band to begin an offload. The drain timer bounds this wait.
     private func enqueueInitialHistoryRequestIfReady(now: Date = Date()) {
         guard drainStartedAt != nil, historyRequestQueuedAt == nil,
+              captureWriter?.acceptsWrites == true,
               hrBondConfirmed, let peripheral, peripheral.state == .connected,
               commandCharacteristic != nil,
               historyClock.permitsHistory(on: peripheral.identifier) else { return }
@@ -6722,7 +6723,7 @@ final class BandLink: NSObject, ObservableObject {
         var rawNotificationTime: Double?
         if let writer = captureWriter, writer.acceptsWrites {
             captureNotificationTime = writer.chunk(value, uuid: charID)
-            wroteChunk = true
+            wroteChunk = writer.acceptsWrites
         }
         if let rawWriter = rawCaptureWriter {
             if rawWriter.acceptsWrites {
@@ -6765,7 +6766,7 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 self.publishPipelineDiagnostics()
             }
-            if !admitted || decoder.isUnderPressure || writer.pressure.high {
+            if !writer.acceptsWrites || !admitted || decoder.isUnderPressure || writer.pressure.high {
                 // Raw admission already ran. Stop while capacity remains and
                 // leave this burst on the band for replay.
                 recoverHistoryTransfer(reason: "capture or decode backlog reached its high-water mark")
