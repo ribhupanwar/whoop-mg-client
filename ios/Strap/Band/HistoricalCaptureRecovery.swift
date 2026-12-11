@@ -72,7 +72,7 @@ enum HistoricalCaptureRecovery {
             at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
         let inventory = Dictionary(uniqueKeysWithValues: try database.allCaptureInventoryEntries()
             .map { ($0.filename, $0) })
-        var candidates: [String] = []
+        var candidates: [(filename: String, size: Int64, modified: Double)] = []
         for file in files {
             let filename = file.lastPathComponent
             // CaptureWriter's historical capture naming scheme. Other research
@@ -88,9 +88,12 @@ enum HistoricalCaptureRecovery {
             guard known.allSatisfy({ $0 == source }) else {
                 throw HistoryDatabase.Failure(message: "Existing capture identity contradicts the paired band.")
             }
-            if known.isEmpty { candidates.append(filename) }
+            if known.isEmpty {
+                candidates.append((filename, Int64(size), modified.timeIntervalSince1970))
+            }
         }
-        return try database.registerOwnerConfirmedLegacySources(filenames: candidates.sorted(), source: source)
+        return try database.registerOwnerConfirmedLegacySources(
+            captures: candidates.sorted { $0.filename < $1.filename }, source: source)
     }
 
     static func merged(_ samples: [V18Sample]) -> [Int: V18Sample] {
@@ -133,10 +136,19 @@ enum HistoricalCaptureRecovery {
         return bytes
     }
 
-    private static func decodedFrames(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [[UInt8]] {
+    private static func decodedFrames(in line: Data, reassemblers: inout [String: FrameReassembler],
+                                      requireWireCRCForRevisions: Bool = false) -> [[UInt8]] {
         guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
         if let frame = row["frame"] as? [String: Any], let hex = frame["inner"] as? String,
-           let bytes = decodeHex(hex) { return [bytes] }
+           let bytes = decodeHex(hex) {
+            // Legacy owner-confirmed revision recovery uses independently
+            // reassembled wire chunks, not standalone decoded-frame assertions.
+            if requireWireCRCForRevisions, bytes.count > 1,
+               (bytes[0] == 0x2F || bytes[0] == 0x2B), bytes[1] != 18 {
+                return []
+            }
+            return [bytes]
+        }
         guard let hex = row["chunk"] as? String, let bytes = decodeHex(hex),
               let uuid = row["uuid"] as? String else { return [] }
         let reassembler = reassemblers[uuid] ?? FrameReassembler()
@@ -381,6 +393,12 @@ enum HistoricalCaptureRecovery {
                 continue
             }
             let resolvedSource = existingEntry?.source ?? registrySource
+            if let entry = existingEntry, entry.sourceConfidence == "owner_confirmed_same_band",
+               (entry.fileSize != Int64(size) || abs(entry.modifiedUnix - modified.timeIntervalSince1970) > 0.001) {
+                // Consent was for a closed file, not later appends/replacements.
+                errors.append(filename + ": confirmed legacy capture changed; replay skipped")
+                continue
+            }
 
             let entryMatchesUnchangedFile = existingEntry.map {
                 $0.fileSize == Int64(size) && abs($0.modifiedUnix - modified.timeIntervalSince1970) <= 0.001
@@ -496,6 +514,7 @@ enum HistoricalCaptureRecovery {
             let needV18 = candidate.needV18
             let needRevisions = candidate.needRevisions
             let effectiveNeedRevisions = needRevisions || (resolvedSource != nil && candidate.existingEntry?.revisionComplete == false)
+            let ownerConfirmed = candidate.existingEntry?.sourceConfidence == "owner_confirmed_same_band"
 
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
@@ -680,7 +699,8 @@ enum HistoricalCaptureRecovery {
                         let lineLength = pending.distance(from: start, to: index) + 1
                         lineOffsetBase += Int64(lineLength)
                         start = pending.index(after: index)
-                        accept(decodedFrames(in: line, reassemblers: &reassemblers))
+                        accept(decodedFrames(in: line, reassemblers: &reassemblers,
+                                             requireWireCRCForRevisions: ownerConfirmed))
 
                         let reassemblersClean = reassemblers.values.allSatisfy { $0.pending == 0 }
                         if reassemblersClean {
@@ -736,7 +756,8 @@ enum HistoricalCaptureRecovery {
 
             var hadTruncatedTrailingLine = false
             autoreleasepool {
-                let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers)
+                let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers,
+                                                   requireWireCRCForRevisions: ownerConfirmed)
                 let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
                 if !trimmedPending.isEmpty && trailingFrames.isEmpty {
                     hadTruncatedTrailingLine = true
