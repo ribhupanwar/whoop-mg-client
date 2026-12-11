@@ -112,6 +112,7 @@ enum PhysiologicalFeatureProvider {
         let meanGravityZG: Double?
         let accelSampleCount: Int
         let gyroSampleCount: Int
+        var hasConflictingFrames: Bool = false
     }
 
     struct V22SecondSummary: Equatable {
@@ -150,6 +151,7 @@ enum PhysiologicalFeatureProvider {
         let sampleCount: Int
         let variabilityRaw: UInt16?
         let heartKeyStressRaw: UInt8
+        var hasConflictingFrames: Bool = false
     }
 
     /// Scoped query return for a single sleep epoch (e.g. 30-second window).
@@ -1043,7 +1045,7 @@ enum PhysiologicalFeatureProvider {
                         let axis = imu.accelerationG[axisIndex]
                         return axis.reduce(0, +) / Double(axis.count)
                     }
-                    imuByUnix[unix] = V21SecondSummary(
+                    let candidate = V21SecondSummary(
                         unix: unix,
                         centeredAccelerationRMSG: accelRMS,
                         angularVelocityRMSDPS: gyroRMS,
@@ -1053,8 +1055,23 @@ enum PhysiologicalFeatureProvider {
                         meanGravityYG: axisMean(1),
                         meanGravityZG: axisMean(2),
                         accelSampleCount: imu.accelerationG.first?.count ?? 0,
-                        gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0
+                        gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0,
+                        hasConflictingFrames: false
                     )
+                    if let existing = imuByUnix[unix] {
+                        let same = (existing.accelSampleCount == candidate.accelSampleCount
+                            && existing.gyroSampleCount == candidate.gyroSampleCount
+                            && abs(existing.centeredAccelerationRMSG - candidate.centeredAccelerationRMSG) <= 1e-6
+                            && abs(existing.angularVelocityRMSDPS - candidate.angularVelocityRMSDPS) <= 1e-6)
+                        let conflicted = existing.hasConflictingFrames || !same
+                        let candidateScore = candidate.accelSampleCount + candidate.gyroSampleCount
+                        let existingScore = existing.accelSampleCount + existing.gyroSampleCount
+                        var winner = candidateScore > existingScore ? candidate : existing
+                        winner.hasConflictingFrames = conflicted
+                        imuByUnix[unix] = winner
+                    } else {
+                        imuByUnix[unix] = candidate
+                    }
                 } else if let v20 = Gen5V20Record.decode(frame) {
                     let unix = Int(v20.header.unix)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
@@ -1063,7 +1080,7 @@ enum PhysiologicalFeatureProvider {
                     let activeBlocks = v20.blocks.filter { !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty }
                     let configs = Set(activeBlocks.map { "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)" }).count
                     let clean25 = v20.sampleRateHz == 25 && (q.validSampleFraction ?? 0) >= 0.9 && q.saturatedSamples == 0 && q.flatlineSlots == 0
-                    var candidate = V20SecondSummary(
+                    let candidate = V20SecondSummary(
                         unix: unix,
                         sampleRateHz: v20.sampleRateHz,
                         activeBlockCount: activeBlocks.count,
@@ -1118,7 +1135,7 @@ enum PhysiologicalFeatureProvider {
                     let squares = v26.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
                     let rms = v26.opticalDeltas.isEmpty ? nil : sqrt(squares / Double(v26.opticalDeltas.count))
                     let dec = v26.reconstruction
-                    var candidate = V26SecondSummary(
+                    let candidate = V26SecondSummary(
                         unix: unix,
                         sampleRateHz: v26.header.ppgSampleRateHz,
                         pipStateCounter: v26.pipStateCounter,
@@ -1147,7 +1164,7 @@ enum PhysiologicalFeatureProvider {
                 } else if let rawECG = MGRawECGPacket.decodeVerifiedInner(frame) {
                     let unix = Int(rawECG.strapSeconds)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
-                    ecgByUnix[unix] = ECGSecondSummary(
+                    let candidate = ECGSecondSummary(
                         unix: unix,
                         revision: 16,
                         qualityCode: rawECG.status.qualityCode,
@@ -1156,12 +1173,25 @@ enum PhysiologicalFeatureProvider {
                         classifierCode: rawECG.status.classifierCode,
                         sampleCount: rawECG.samples.count,
                         variabilityRaw: rawECG.status.variabilityRaw,
-                        heartKeyStressRaw: rawECG.status.heartKeyStressRaw
+                        heartKeyStressRaw: rawECG.status.heartKeyStressRaw,
+                        hasConflictingFrames: false
                     )
+                    if let existing = ecgByUnix[unix] {
+                        let same = (existing.revision == candidate.revision
+                            && existing.qualityCode == candidate.qualityCode
+                            && existing.electrodePresent == candidate.electrodePresent
+                            && existing.sampleCount == candidate.sampleCount)
+                        let conflicted = existing.hasConflictingFrames || !same
+                        var winner = candidate.sampleCount > existing.sampleCount ? candidate : existing
+                        winner.hasConflictingFrames = conflicted
+                        ecgByUnix[unix] = winner
+                    } else {
+                        ecgByUnix[unix] = candidate
+                    }
                 } else if let filteredECG = MGEcgPacket.decodeVerifiedInner(frame), let status = filteredECG.status {
                     let unix = Int(filteredECG.strapSeconds)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
-                    ecgByUnix[unix] = ECGSecondSummary(
+                    let candidate = ECGSecondSummary(
                         unix: unix,
                         revision: 17,
                         qualityCode: status.qualityCode,
@@ -1170,8 +1200,21 @@ enum PhysiologicalFeatureProvider {
                         classifierCode: status.classifierCode,
                         sampleCount: filteredECG.samples.count,
                         variabilityRaw: status.variabilityRaw,
-                        heartKeyStressRaw: status.heartKeyStressRaw
+                        heartKeyStressRaw: status.heartKeyStressRaw,
+                        hasConflictingFrames: false
                     )
+                    if let existing = ecgByUnix[unix] {
+                        let same = (existing.revision == candidate.revision
+                            && existing.qualityCode == candidate.qualityCode
+                            && existing.electrodePresent == candidate.electrodePresent
+                            && existing.sampleCount == candidate.sampleCount)
+                        let conflicted = existing.hasConflictingFrames || !same
+                        var winner = (candidate.sampleCount > existing.sampleCount || existing.revision != 17) ? candidate : existing
+                        winner.hasConflictingFrames = conflicted
+                        ecgByUnix[unix] = winner
+                    } else {
+                        ecgByUnix[unix] = candidate
+                    }
                 }
             }
 

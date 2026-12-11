@@ -1,6 +1,9 @@
 import Combine
 import CoreBluetooth
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import WidgetKit
 
 enum BandStatus: Equatable {
@@ -319,6 +322,12 @@ final class BandLink: NSObject, ObservableObject {
 
     private var pendingNativeDeepTelemetry = NativeDeepTelemetry()
     private var pendingRevisionEntries: [PendingRevisionEntry] = []
+    private var liveRevisionFlushWork: DispatchWorkItem?
+    private var lastLiveRevisionHydrationAt: Date?
+    private var historicalBackfillPending = true
+    private var historicalBackfillRunning = false
+    private var historicalBackfillCancellation: HistoryAnalysisCancellation?
+    private var historicalBackfillWork: DispatchWorkItem?
     private var revisionHandoffSequence: UInt64 = 0
     private var revisionPersistenceFailed = false
     private var revisionHydrationGeneration = 0
@@ -327,6 +336,9 @@ final class BandLink: NSObject, ObservableObject {
     private var revisionHydratedDeviceID: String?
     private var opticalBurstLedger = OpticalBurstReconciliationLedger()
     private static let maxPendingRevisionEntries = 4096
+    private static let liveRevisionFlushInterval: TimeInterval = 5.0
+    private static let liveRevisionFlushThreshold = 64
+    private static let liveRevisionHydrationMinInterval: TimeInterval = 10.0
     private let customCaptureDirectory: URL?
     private let customArchiveURL: URL?
     @Published private(set) var durableRevisionFrameCounts: [Int: Int] = [:]
@@ -342,7 +354,15 @@ final class BandLink: NSObject, ObservableObject {
         if pendingRevisionEntries.count >= Self.maxPendingRevisionEntries {
             if drainStartedAt != nil {
                 stopHistoryAtCapacity("pending revision buffer budget")
+                pendingPipelineDiagnostics.recordRejected("revision_buffer_full")
+                return
             }
+            let unqueued = pendingRevisionEntries.filter { $0.handoffSequence == nil }.count
+            if unqueued > 0 {
+                flushLivePendingRevisionsNow(forceHydrate: false)
+            }
+            // Buffer is genuinely saturated (including in-flight entries); reject explicitly rather than silent drop.
+            pendingPipelineDiagnostics.recordRejected("revision_buffer_full")
             return
         }
         pendingRevisionEntries.append(PendingRevisionEntry(
@@ -351,6 +371,77 @@ final class BandLink: NSObject, ObservableObject {
             frame: frame,
             handoffSequence: nil
         ))
+        if drainStartedAt == nil {
+            let unqueued = pendingRevisionEntries.reduce(into: 0) { count, entry in
+                if entry.handoffSequence == nil { count += 1 }
+            }
+            scheduleLiveRevisionFlushIfNeeded(
+                delay: Self.liveRevisionFlushInterval,
+                immediate: unqueued >= Self.liveRevisionFlushThreshold
+            )
+        }
+    }
+
+    private func scheduleLiveRevisionFlushIfNeeded(
+        delay: TimeInterval = BandLink.liveRevisionFlushInterval,
+        immediate: Bool = false
+    ) {
+        guard drainStartedAt == nil else { return }
+        if immediate {
+            liveRevisionFlushWork?.cancel()
+            liveRevisionFlushWork = nil
+            flushLivePendingRevisionsNow(forceHydrate: false)
+            return
+        }
+        guard liveRevisionFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.liveRevisionFlushWork = nil
+            guard self.drainStartedAt == nil else { return }
+            self.flushLivePendingRevisionsNow(forceHydrate: false)
+        }
+        liveRevisionFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, delay), execute: work)
+    }
+
+    private func flushLivePendingRevisionsNow(forceHydrate: Bool = false, completion: (() -> Void)? = nil) {
+        liveRevisionFlushWork?.cancel()
+        liveRevisionFlushWork = nil
+        let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
+        guard revisionHandoff.hasBatches else {
+            completion?()
+            return
+        }
+        // Live 0x2B flushes serialize on archiveWriter.queue without mutating
+        // `isSavingHistory` so they never stall BLE stream watchdogs or sleep/recovery metrics.
+        archiveWriter.persistRecordsReportingProgress(
+            [],
+            revisionBatches: revisionHandoff.batches
+        ) { [weak self] result in
+            guard let self else {
+                completion?()
+                return
+            }
+            switch result {
+            case .success:
+                self.completeRevisionHandoff(revisionHandoff, succeeded: true)
+                self.hasUnsavedArchiveRecords = self.revisionPersistenceFailed
+                let now = Date()
+                let shouldHydrate = forceHydrate
+                    || (self.lastLiveRevisionHydrationAt.map {
+                        now.timeIntervalSince($0) >= Self.liveRevisionHydrationMinInterval
+                    } ?? true)
+                if shouldHydrate {
+                    self.lastLiveRevisionHydrationAt = now
+                    self.hydrateRevisionEvidenceSnapshot(force: true)
+                }
+            case .failure(let error):
+                self.completeRevisionHandoff(revisionHandoff, succeeded: false)
+                self.hasUnsavedArchiveRecords = true
+                self.historySyncError = "Live sensor revision persistence failed; buffered frames retained: " + error.localizedDescription
+            }
+            completion?()
+        }
     }
 
     private func snapshotPendingRevisionBatchesForArchiveEnqueue() -> RevisionHandoff {
@@ -1146,7 +1237,7 @@ final class BandLink: NSObject, ObservableObject {
                 try SleepStagingDiagnosticsExport.write(["provenance.txt": provenance], to: directory)
                 // Keep the new export plus two recent older exports. Cleanup is
                 // best effort and cannot turn a successful export into a failure.
-                try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
+                _ = try? SleepStagingExportCleanup.prune(root: directory.deletingLastPathComponent(),
                     keepCount: max(0, SleepStagingExportCleanup.defaultKeepCount - 1), keep: [directory])
                 return (names + ["provenance.txt"]).sorted().map { directory.appendingPathComponent($0) }
             } catch {
@@ -1688,10 +1779,18 @@ final class BandLink: NSObject, ObservableObject {
                         self.performanceMetrics.backgroundSyncExpirations += 1
                         self.pendingBackgroundSyncReadyTimeout?.cancel()
                         self.pendingBackgroundSyncReadyTimeout = nil
+                        if self.historyRecoveryRunning {
+                            self.historyRecoveryPending = true
+                            self.recoveryCancellation?.cancel()
+                        }
+                        self.cancelHistoricalBackfill()
                         if self.drainStartedAt != nil {
                             self.sendHistoricalAbortIfConnected()
                             self.finishDrain(reason: "background execution expired", restoreConnectedState: false)
                         } else {
+                            if !self.pendingRevisionEntries.isEmpty {
+                                self.flushLivePendingRevisionsNow(forceHydrate: false)
+                            }
                             self.backgroundSyncCompletion?(false)
                             self.backgroundSyncCompletion = nil
                         }
@@ -1780,10 +1879,14 @@ final class BandLink: NSObject, ObservableObject {
         pickerTimeout?.cancel()
         commandDeadline?.cancel()
         handshakeDeadline?.cancel()
+        liveRevisionFlushWork?.cancel()
+        historicalBackfillWork?.cancel()
+        historicalBackfillCancellation?.cancel()
     }
 
-    /// Raw chunks are saved before the strap's trim ACK. Recover them after
-    /// an app interruption or a decoder update, before relying on old summaries.
+    /// Lane 1 (foreground/current-day): recover only recent (<= 72h) raw captures
+    /// serialized on `archiveWriter.queue` so current-day Sleep/Recovery is never
+    /// blocked behind multi-week historical capture backlogs.
     private func recoverSavedCaptures() {
         guard historyForegroundActive, historyRecoveryPending, !historyRecoveryRunning,
               drainStartedAt == nil, !isAnalyzingHistory else { return }
@@ -1792,37 +1895,137 @@ final class BandLink: NSObject, ObservableObject {
         let cancellation = HistoryAnalysisCancellation()
         recoveryCancellation = cancellation
         let directory = capturesDirectoryURL
-        let databaseURL = archiveWriter.databaseURL
-        analysisQueue.async(qos: .utility) { [weak self] in
-            let result = Result {
-                let database = try HistoryDatabase(url: databaseURL)
-                return try HistoricalCaptureRecovery.replayInto(
-                    directory: directory, database: database,
-                    shouldContinue: { !cancellation.isCancelled })
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.historyRecoveryRunning = false
-                self.recoveryCancellation = nil
-                self.historyNeedsHydration = true
-                switch result {
-                case .success(let complete):
-                    self.historyRecoveryPending = self.historyRecoveryPending || !complete
+        archiveWriter.replayCapturesSlice(
+            directory: directory,
+            budget: .backgroundDefault,
+            scope: .recentOnly(maxAgeSeconds: 72 * 3600),
+            shouldContinue: { !cancellation.isCancelled }
+        ) { [weak self] result in
+            guard let self else { return }
+            self.historyRecoveryRunning = false
+            self.recoveryCancellation = nil
+            var recoveredV18 = false
+            var recoveredRevisions = false
+            var scheduledFollowUp = false
+            switch result {
+            case .success(let audit):
+                recoveredV18 = audit.recoveredSamples > 0
+                recoveredRevisions = audit.newlyInsertedRevisionRecords > 0
+                if recoveredV18 {
+                    self.historyNeedsHydration = true
+                }
+                if recoveredRevisions {
                     self.revisionHydratedDeviceID = nil
-                case .failure(let error):
-                    self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
-                    // Retry at the next foreground entry, not in a tight loop.
-                    self.historyRecoveryPending = true
                 }
-                guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
-                if self.historyRecoveryPending, cancellation.isCancelled {
-                    self.recoverSavedCaptures()
-                    return
+                let needsMoreRecent = !audit.completed || audit.failedTransactions > 0
+                self.historyRecoveryPending = self.historyRecoveryPending || needsMoreRecent
+                if !audit.partialCaptureFiles.isEmpty || audit.failedTransactions > 0 {
+                    self.hasIncompleteHistory = true
+                    UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+                    if audit.failedTransactions > 0 {
+                        self.incompleteHistoryReason = "Saved capture replay had failed SQLite transactions (\(audit.failedTransactions))"
+                    }
                 }
-                self.historyNeedsHydration = false
-                self.mergeHistoricalArchive([]) { [weak self] in
-                    self?.recalculateRetainedMetrics()
+                if self.historyRecoveryPending, !cancellation.isCancelled, audit.failedTransactions == 0,
+                   self.historyForegroundActive, self.drainStartedAt == nil {
+                    scheduledFollowUp = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.recoverSavedCaptures()
+                    }
                 }
+            case .failure(let error):
+                self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
+                // Retry at the next foreground entry, not in a tight loop.
+                self.historyRecoveryPending = true
+            }
+            guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
+            if self.historyRecoveryPending, cancellation.isCancelled {
+                self.recoverSavedCaptures()
+                return
+            }
+            if recoveredRevisions {
+                self.hydrateRevisionEvidenceIfNeeded()
+            }
+            if !scheduledFollowUp {
+                if self.historyNeedsHydration || recoveredV18 {
+                    self.historyNeedsHydration = false
+                    self.mergeHistoricalArchive([]) { [weak self] in
+                        self?.recalculateRetainedMetrics()
+                        self?.scheduleHistoricalBackfillIfIdle()
+                    }
+                } else {
+                    if self.metricsRefreshPending {
+                        self.recalculateRetainedMetrics()
+                    }
+                    self.scheduleHistoricalBackfillIfIdle()
+                }
+            }
+        }
+    }
+
+    private func cancelHistoricalBackfill() {
+        historicalBackfillWork?.cancel()
+        historicalBackfillWork = nil
+        if historicalBackfillRunning {
+            historicalBackfillPending = true
+            historicalBackfillCancellation?.cancel()
+        }
+    }
+
+    /// Lane 2 (isolated historical backfill > 72h): runs strictly when foregrounded
+    /// and completely idle (no BLE drain, no active archive merge, no sleep/recovery
+    /// analysis, no IPA upgrade settlement). Never blocks or retriggers current-day
+    /// Sleep/Recovery publication.
+    private func scheduleHistoricalBackfillIfIdle(delay: TimeInterval = 1.0) {
+        guard historyForegroundActive, historicalBackfillPending, !historicalBackfillRunning,
+              drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory,
+              !historyRecoveryRunning, !historyRecoveryPending, !upgradeReconciliationPending else {
+            return
+        }
+        guard historicalBackfillWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.historicalBackfillWork = nil
+            self.runHistoricalBackfillSlice()
+        }
+        historicalBackfillWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.25, delay), execute: work)
+    }
+
+    private func runHistoricalBackfillSlice() {
+        guard historyForegroundActive, historicalBackfillPending, !historicalBackfillRunning,
+              drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory,
+              !historyRecoveryRunning, !historyRecoveryPending, !upgradeReconciliationPending else {
+            return
+        }
+        historicalBackfillPending = false
+        historicalBackfillRunning = true
+        let cancellation = HistoryAnalysisCancellation()
+        historicalBackfillCancellation = cancellation
+        let directory = capturesDirectoryURL
+        archiveWriter.replayCapturesSlice(
+            directory: directory,
+            budget: .backgroundBacklogSlice,
+            scope: .olderBacklog(minAgeSeconds: 72 * 3600),
+            shouldContinue: { !cancellation.isCancelled }
+        ) { [weak self] result in
+            guard let self else { return }
+            self.historicalBackfillRunning = false
+            self.historicalBackfillCancellation = nil
+            switch result {
+            case .success(let audit):
+                let hasMore = !audit.completed && audit.failedTransactions == 0
+                self.historicalBackfillPending = self.historicalBackfillPending || hasMore || audit.failedTransactions > 0
+                if audit.newlyInsertedRevisionRecords > 0 {
+                    self.revisionHydratedDeviceID = nil
+                    self.hydrateRevisionEvidenceIfNeeded()
+                }
+                if hasMore, !cancellation.isCancelled {
+                    self.scheduleHistoricalBackfillIfIdle(delay: 1.0)
+                }
+            case .failure:
+                // Pause old backlog until next foreground activation; never disrupt live sync.
+                self.historicalBackfillPending = true
             }
         }
     }
@@ -1852,6 +2055,7 @@ final class BandLink: NSObject, ObservableObject {
         if drainStartedAt == nil {
             if historyRecoveryPending { recoverSavedCaptures() }
             else if historyNeedsHydration || metricsRefreshPending { recalculateRetainedMetrics() }
+            else { scheduleHistoricalBackfillIfIdle(delay: 1.5) }
         }
     }
 
@@ -4354,6 +4558,7 @@ final class BandLink: NSObject, ObservableObject {
             historyRecoveryPending = true
             recoveryCancellation?.cancel()
         }
+        cancelHistoricalBackfill()
         if isAnalyzingHistory {
             metricsRefreshPending = true
             analysisCancellation?.cancel()
@@ -4362,7 +4567,59 @@ final class BandLink: NSObject, ObservableObject {
             stopBoundedRawIMUCapture(reason: "app_backgrounded")
         }
         syncSensorStreamPlan(reason: "app_backgrounded")
+
+        let group = DispatchGroup()
+        #if canImport(UIKit)
+        final class BackgroundTaskLease: @unchecked Sendable {
+            private let lock = NSLock()
+            private var id: UIBackgroundTaskIdentifier = .invalid
+
+            func begin(name: String) {
+                let started = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                    self?.end()
+                }
+                lock.lock()
+                id = started
+                lock.unlock()
+            }
+
+            func end() {
+                lock.lock()
+                let current = id
+                id = .invalid
+                lock.unlock()
+                if current != .invalid {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.endBackgroundTask(current)
+                    }
+                }
+            }
+        }
+        let lease = BackgroundTaskLease()
+        lease.begin(name: "strap.background.flush")
+        #endif
+
+        if drainStartedAt == nil, !pendingRevisionEntries.isEmpty {
+            group.enter()
+            flushLivePendingRevisionsNow(forceHydrate: false) {
+                group.leave()
+            }
+        }
+        if let writer = captureWriter {
+            group.enter()
+            writer.flushToDisk { _ in group.leave() }
+        }
+        if let rawWriter = rawCaptureWriter {
+            group.enter()
+            rawWriter.flushToDisk { _ in group.leave() }
+        }
         persistLiveRRArchive(force: true)
+
+        #if canImport(UIKit)
+        group.notify(queue: .main) {
+            lease.end()
+        }
+        #endif
     }
 
     private func reconcileIMUProducer() {
@@ -4822,6 +5079,7 @@ final class BandLink: NSObject, ObservableObject {
             historyRecoveryPending = true
             recoveryCancellation?.cancel()
         }
+        cancelHistoricalBackfill()
         hasIncompleteHistory = true
         UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
         historyCompletionReceived = false
@@ -5284,8 +5542,13 @@ final class BandLink: NSObject, ObservableObject {
         if let path = lastCapturePath {
             UserDefaults.standard.set(path, forKey: Keys.capturePath)
             if let source = activeRevisionDeviceID {
+                let filename = URL(fileURLWithPath: path).lastPathComponent
                 CaptureSourceRegistry.register(
-                    filename: URL(fileURLWithPath: path).lastPathComponent,
+                    filename: filename,
+                    source: source
+                )
+                archiveWriter.registerCaptureSource(
+                    filename: filename,
                     source: source
                 )
             }
@@ -6267,6 +6530,11 @@ final class BandLink: NSObject, ObservableObject {
         if uuid == BandUUID.data, type == 0x2B, let motion = Gen5IMUBuffer.decode(inner) {
             pendingPipelineDiagnostics.recordDecoded("type43_imu", rawIMUUnix: Int(motion.unix))
             handledDataType = true
+            pendingIMUClassifierEvidence.ingest(motion)
+            _ = pendingNativeDeepTelemetry.ingest(inner)
+            if Self.isPersistableRevisionFrame(inner), let revisionSource = activeRevisionDeviceID {
+                queuePendingRevisionFrame(inner, source: revisionSource)
+            }
             if workoutIMURequested, wristState != .offWrist {
                 _ = ingestLiveWorkoutIMU(motion, at: Date())
             } else if liveWorkoutStepSession == nil || wristState == .offWrist {
@@ -6327,13 +6595,26 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
 
-        if uuid == BandUUID.data, type == 0x2B, MGEcgPacket.isMG(model: currentBandModel),
-           let packet = MGEcgPacket.decodeVerifiedInner(inner), !packet.samples.isEmpty {
-            passiveECG = packet
+        if uuid == BandUUID.data, type == 0x2B,
+           let packet = MGEcgPacket.decodeVerifiedInner(inner),
+           Self.isPersistableRevisionFrame(inner) {
+            _ = pendingNativeDeepTelemetry.ingest(inner)
             pendingPipelineDiagnostics.recordDecoded("type43_ecg")
             handledDataType = true
-            pendingNativeRoutes.recordECG(packet, at: Date())
-            publishNativeRoutes()
+            if !packet.samples.isEmpty {
+                passiveECG = packet
+                pendingNativeRoutes.recordECG(packet, at: Date())
+                publishNativeRoutes()
+            }
+            if let revisionSource = activeRevisionDeviceID {
+                queuePendingRevisionFrame(inner, source: revisionSource)
+                if drainStartedAt == nil {
+                    scheduleLiveRevisionFlushIfNeeded(
+                        delay: 0.5,
+                        immediate: pendingRevisionEntries.count >= Self.liveRevisionFlushThreshold
+                    )
+                }
+            }
         }
         if uuid == BandUUID.data, type == 0x2B, !handledDataType {
             pendingPipelineDiagnostics.recordRejected("type43_unrecognized")
@@ -7110,6 +7391,18 @@ final class BandLink: NSObject, ObservableObject {
         handleFrame(inner, uuid: BandUUID.events, captureNotificationTime: nil, rawNotificationTime: nil)
     }
 
+    func feedDataInnerForTesting(_ inner: [UInt8]) {
+        handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
+    }
+
+    func flushLivePendingRevisionsForTesting() {
+        flushLivePendingRevisionsNow(forceHydrate: true)
+    }
+
+    func runHistoricalBackfillSliceForTesting() {
+        runHistoricalBackfillSlice()
+    }
+
     private func recordBattery(_ percent: Double, source: BandBatteryEvidence.Source, at now: Date = Date()) {
         batteryEvidence.record(percent, source: source, at: now)
         publishBattery(at: now)
@@ -7795,6 +8088,9 @@ extension BandLink: CBCentralManagerDelegate {
             lastDisconnectionReason = .pairingInformationRemoved
         } else {
             lastDisconnectionReason = .peripheralDisconnected(code: nsError?.code, domain: nsError?.domain)
+        }
+        if drainStartedAt == nil, !pendingRevisionEntries.isEmpty {
+            flushLivePendingRevisionsNow()
         }
         resetLink()
         isLiveSession = false
