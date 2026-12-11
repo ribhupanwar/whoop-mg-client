@@ -622,7 +622,7 @@ final class BandLink: NSObject, ObservableObject {
     private var deferredPostConnectAlarm = false
     private static let startupControlHoldSeconds: TimeInterval = 35
     // Diagnostic build only. Both arms retain current capture and persistence.
-    private static let historyProbeMode = HistoryStartupProbe.current
+    private static let historyProbeMode = HistoryStartupProbe.baseline
     private var historyProbeAttempted = false
 
     private var historyStartupControlsHeld: Bool {
