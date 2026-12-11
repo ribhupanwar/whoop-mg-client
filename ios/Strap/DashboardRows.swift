@@ -114,7 +114,7 @@ struct DashboardRows: View {
                                            @ViewBuilder content: () -> Content) -> some View {
         let route: Route = dayOffset != 0 && (metric == .hrv || metric == .rhr)
             ? .metricHistoryDay(metric, dayOffset) : .metricHistory(metric)
-        NavigationLink(value: route, label: content)
+        return NavigationLink(value: route, label: content)
             .buttonStyle(.plain)
             .accessibilityIdentifier("dashboard.metric." + metric.rawValue)
     }
