@@ -277,3 +277,135 @@ final class CaptureWriter {
         return String(decoding: result, as: UTF8.self)
     }
 }
+
+
+/// Local-only diagnostic spool for notifications received outside history and
+/// explicitly armed research captures. The caller serializes access on the
+/// BandLink callback queue. No commands, decoding or history ACKs are issued.
+final class PassiveLiveWireCapture {
+    enum Admission: String, Equatable {
+        case admitted
+        case archiveQuota = "archive_quota"
+        case storageUnavailable = "storage_unavailable"
+        case invalidNotification = "invalid_notification"
+    }
+
+    private let archiveLimitBytes: Int
+    private var reservedBytes: Int?
+    private var blocked: Admission?
+    private var writer: CaptureWriter?
+    private var source: String?
+    private var lastFlush: TimeInterval = 0
+    private var flushPending = false
+
+    var hasOpenWriter: Bool { writer != nil }
+
+    // Do not evict evidence silently. On exhaustion stop admitting notifications
+    // and report the gap. The reservation includes compact-record framing and
+    // accepted but not yet flushed bytes, across segment changes in this process.
+    init(archiveLimitBytes: Int = 256 * 1024 * 1024) {
+        self.archiveLimitBytes = max(0, archiveLimitBytes)
+    }
+
+    func record(_ bytes: Data, channel: String, source: String, directory: URL,
+                onOpen: (URL) -> Void = { _ in },
+                onFlushFailure: @escaping () -> Void = {}) -> Admission {
+        guard !bytes.isEmpty, !channel.isEmpty, !source.isEmpty,
+              bytes.count <= CaptureRecord.maxPayloadBytes,
+              channel.utf8.count <= CaptureRecord.maxChannelBytes else {
+            return .invalidNotification
+        }
+        if self.source != source { close() }
+        if let blocked { return blocked }
+        if reservedBytes == nil {
+            do {
+                let manager = FileManager.default
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+                let files = try manager.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                var used = 0
+                for file in files {
+                    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    guard values.isSymbolicLink != true else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    guard values.isRegularFile == true else { continue }
+                    guard let size = values.fileSize, size >= 0 else { throw CocoaError(.fileReadUnknown) }
+                    used += min(size, archiveLimitBytes - used)
+                }
+                reservedBytes = used
+            } catch {
+                blocked = .storageUnavailable
+                return .storageUnavailable
+            }
+        }
+        // Compact format: 16-byte record header + 4-byte CRC, plus channel and
+        // payload. Reserve the file header once per segment.
+        let cost = bytes.count + channel.utf8.count + 20
+        let headerCost = writer == nil ? CaptureRecord.fileHeader.count : 0
+        guard let used = reservedBytes, cost + headerCost <= archiveLimitBytes - used else {
+            blocked = .archiveQuota
+            close()
+            return .archiveQuota
+        }
+        if writer == nil {
+            guard let opened = CaptureWriter(directory: directory, prefix: "live-wire",
+                                             queueBudgetBytes: 4 * 1024 * 1024, format: .compact) else {
+                blocked = .storageUnavailable
+                return .storageUnavailable
+            }
+            writer = opened
+            self.source = source
+            reservedBytes = used + headerCost
+            lastFlush = ProcessInfo.processInfo.systemUptime
+            onOpen(opened.url)
+        }
+        guard let writer, writer.acceptsWrites else {
+            blocked = .storageUnavailable
+            close()
+            return .storageUnavailable
+        }
+        // Keep a conservative reservation even if the asynchronous disk write fails.
+        reservedBytes = used + headerCost + cost
+        writer.chunk(bytes, uuid: channel)
+        guard writer.acceptsWrites else {
+            blocked = .storageUnavailable
+            close()
+            return .storageUnavailable
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !flushPending, now - lastFlush >= 15 {
+            flushPending = true
+            lastFlush = now
+            writer.flushToDisk { [weak self, weak writer] saved in
+                guard let self, let writer, self.writer === writer else { return }
+                self.flushPending = false
+                if !saved {
+                    self.blocked = .storageUnavailable
+                    self.close()
+                    onFlushFailure()
+                }
+            }
+        }
+        // Admission is not a claim of fsync durability.
+        return .admitted
+    }
+
+    func flushToDisk(completion: @escaping (Bool) -> Void) {
+        guard let writer else {
+            completion(true)
+            return
+        }
+        writer.flushToDisk(completion: completion)
+    }
+
+    func close() {
+        writer?.close()
+        writer = nil
+        source = nil
+        flushPending = false
+        lastFlush = 0
+    }
+
+    deinit { close() }
+}
