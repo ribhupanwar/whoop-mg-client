@@ -158,7 +158,9 @@ class RawPipelineAudit:
                 record = decode_r17(inner) if len(inner) == 228 and inner[226:228] == b"\x00\x00" else None
             if record is None:
                 return None, route + "_invalid"
-            return route + ("_waveform" if record.samples else "_empty"), None
+            codes = tuple(sample.code for sample in record.samples) if revision == 16 else record.samples
+            shape = "empty" if not codes else ("varying" if any(code != codes[0] for code in codes) else "flatline")
+            return route + "_" + shape, None
         if pkt == 0x2B:
             buf, reason = decode_v21_with_reason(inner)
             if buf is not None:
