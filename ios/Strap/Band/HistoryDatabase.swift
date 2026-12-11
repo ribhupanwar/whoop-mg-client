@@ -852,8 +852,10 @@ final class HistoryDatabase {
             for column in integerColumns {
                 guard sqlite3_bind_int64(insert, column + 1, sqlite3_column_int64(read, column)) == SQLITE_OK else { throw failure() }
             }
-            bind(Data(row.frame), to: insert, column: 6)
-            guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+            let payloadStatus = row.frame.withUnsafeBytes {
+                sqlite3_bind_blob(insert, 6, $0.baseAddress, Int32($0.count), transient)
+            }
+            guard payloadStatus == SQLITE_OK, sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
             if sqlite3_changes(db) > 0, row.frame[1] == 20 || row.frame[1] == 26 {
                 let epoch = UInt32(sqlite3_column_int64(read, 2))
                 try markOpticalRespiratoryBurstDirty(source: row.source, minUnix: epoch, maxUnix: epoch)
