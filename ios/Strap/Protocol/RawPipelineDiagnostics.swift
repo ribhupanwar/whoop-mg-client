@@ -267,6 +267,38 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var jsonlWrittenFrames = 0
     private(set) var jsonlSkippedFrames = 0
 
+    // Admission counters are not disk durability or decoder-success counters.
+    // Optional for compatibility with older exported diagnostics.
+    struct PassiveWireCoverage: Equatable, Codable {
+        var admittedChunks = 0
+        var admittedBytes = 0
+        var rejectedChunks = 0
+        var rejectedBytes = 0
+        var rejectedByReason: [String: Int] = [:]
+        var flushFailures = 0
+    }
+
+    private(set) var passiveWireCoverage: PassiveWireCoverage? = nil
+
+    mutating func recordPassiveWireAdmission(byteCount: Int, admitted: Bool, reason: String) {
+        var coverage = passiveWireCoverage ?? PassiveWireCoverage()
+        if admitted {
+            coverage.admittedChunks += 1
+            coverage.admittedBytes += max(0, byteCount)
+        } else {
+            coverage.rejectedChunks += 1
+            coverage.rejectedBytes += max(0, byteCount)
+            coverage.rejectedByReason[reason, default: 0] += 1
+        }
+        passiveWireCoverage = coverage
+    }
+
+    mutating func recordPassiveWireFlushFailure() {
+        var coverage = passiveWireCoverage ?? PassiveWireCoverage()
+        coverage.flushFailures += 1
+        passiveWireCoverage = coverage
+    }
+
     private(set) var decodedByRoute: [String: Int] = [:]
     private(set) var rejectedByRoute: [String: Int] = [:]
 
