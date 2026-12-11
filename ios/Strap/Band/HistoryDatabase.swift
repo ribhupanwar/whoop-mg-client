@@ -1258,39 +1258,51 @@ final class HistoryDatabase {
         }
     }
 
-    /// Register only the explicitly confirmed, already inventoried capture names.
-    /// Reset the revision replay checkpoint in the SAME transaction as attribution.
-    /// Do not touch the V18 completion flag, band ACK/trim frontier, or raw payloads.
-    func registerOwnerConfirmedLegacySources(filenames: [String], source: String) throws -> Int {
-        guard filenames.count <= 8192, Set(filenames).count == filenames.count,
-              filenames.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255 && !$0.utf8.contains(0)
-                  && !$0.contains("/") && !$0.contains("\\") }) else {
+    /// Bind an explicit owner attestation to a closed capture's observed size and
+    /// modification time. Reset revision replay checkpoints atomically, without
+    /// touching V18 completion, BLE acknowledgement or trim state.
+    func registerOwnerConfirmedLegacySources(
+        captures: [(filename: String, size: Int64, modified: Double)], source: String
+    ) throws -> Int {
+        guard captures.count <= 8192, Set(captures.map(\.filename)).count == captures.count,
+              captures.allSatisfy({ !$0.filename.isEmpty && $0.filename.utf8.count <= 255
+                  && !$0.filename.utf8.contains(0) && !$0.filename.contains("/")
+                  && !$0.filename.contains("\\") && $0.size > 0
+                  && $0.modified.isFinite && $0.modified > 0 }) else {
             throw Failure(message: "Invalid legacy capture selection.")
         }
         return try transaction {
             try validateOwnerLegacyBackfillSource(source)
             let reset = try prepare("""
                 UPDATE capture_inventory SET revision_complete = 0, byte_offset = 0,
-                    status = 'pending', unattributed_records = 0, rejected_records = 0,
-                    last_error = NULL
+                    v18_complete = CASE WHEN file_size = ? AND ABS(modified_unix - ?) <= 0.001
+                        THEN v18_complete ELSE 0 END,
+                    file_size = ?, modified_unix = ?, status = 'pending',
+                    attempted_records = 0, valid_records = 0, unattributed_records = 0,
+                    rejected_records = 0, newly_inserted_records = 0, exact_duplicates = 0,
+                    cross_transport_duplicates = 0, conflicting_payloads = 0,
+                    durably_persisted_records = 0, failed_transactions = 0, last_error = NULL
                 WHERE filename = ? AND source = ?
                 """)
             defer { sqlite3_finalize(reset) }
             var registered = 0
-            for filename in filenames {
-                if let existing = try attributedSource(forCapture: filename) {
+            for capture in captures {
+                if let existing = try attributedSource(forCapture: capture.filename) {
                     guard existing == source else { throw Failure(message: "Capture ownership changed.") }
                     continue
                 }
-                try registerCaptureSource(filename: filename, source: source,
+                try registerCaptureSource(filename: capture.filename, source: source,
                                           confidence: "owner_confirmed_same_band")
-                guard sqlite3_bind_text(reset, 1, filename, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_text(reset, 2, source, -1, transient) == SQLITE_OK,
-                      sqlite3_step(reset) == SQLITE_DONE else { throw failure() }
+                guard sqlite3_bind_int64(reset, 1, capture.size) == SQLITE_OK,
+                      sqlite3_bind_double(reset, 2, capture.modified) == SQLITE_OK,
+                      sqlite3_bind_int64(reset, 3, capture.size) == SQLITE_OK,
+                      sqlite3_bind_double(reset, 4, capture.modified) == SQLITE_OK,
+                      sqlite3_bind_text(reset, 5, capture.filename, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(reset, 6, source, -1, transient) == SQLITE_OK,
+                      sqlite3_step(reset) == SQLITE_DONE, sqlite3_changes(db) == 1 else { throw failure() }
                 sqlite3_reset(reset)
                 sqlite3_clear_bindings(reset)
-                // An old source-less completion marker must not suppress replay.
-                try setMetadata("raw-rev-replay-v1:" + filename, value: "owner-confirmed-rescan")
+                try setMetadata("raw-rev-replay-v1:" + capture.filename, value: "owner-confirmed-rescan")
                 registered += 1
             }
             return registered
