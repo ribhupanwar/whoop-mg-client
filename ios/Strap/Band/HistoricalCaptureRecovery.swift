@@ -765,7 +765,16 @@ enum HistoricalCaptureRecovery {
                 accept(trailingFrames)
                 promoteSafeCounters()
             }
-            if hadTruncatedTrailingLine {
+            // Owner-confirmed recovery is only complete when its retained
+            // wire data is exhausted. A valid final JSON mirror or marker is
+            // not a truncated record merely because it yielded no frames.
+            let ownerTrailingJSONInvalid: Bool = ownerConfirmed && !pending.allSatisfy {
+                $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A
+            } && (try? JSONSerialization.jsonObject(with: pending)) == nil
+            let ownerWireIncomplete = ownerConfirmed && (
+                ownerTrailingJSONInvalid || reassemblers.values.contains { $0.pending != 0 }
+            )
+            if ownerConfirmed ? ownerWireIncomplete : hadTruncatedTrailingLine {
                 partialFiles.append(filename)
             }
             if sawUntaggedNonV18Revision || currentEntry.unattributedRecords > 0 || pendingUnattributedSafe > 0 {
@@ -790,7 +799,7 @@ enum HistoricalCaptureRecovery {
                 revNowComplete = false
                 finalStatus = "partial"
             } else if resolvedSource != nil {
-                revNowComplete = fileFailedTx == 0
+                revNowComplete = fileFailedTx == 0 && !ownerWireIncomplete
                 finalStatus = revNowComplete ? "completed" : "partial"
             } else if totalUnattrInFile > 0 {
                 revNowComplete = false
@@ -805,12 +814,12 @@ enum HistoricalCaptureRecovery {
                 if needV18 {
                     completionMetaKeys.append((key: key, fingerprint: candidate.fingerprint))
                 }
-                if effectiveNeedRevisions, resolvedSource != nil, fileFailedTx == 0 {
+                if effectiveNeedRevisions, resolvedSource != nil, fileFailedTx == 0, !ownerWireIncomplete {
                     completionMetaKeys.append((key: revKey, fingerprint: candidate.fingerprint))
                 }
             }
 
-            let finalOffset = fileStable ? Int64(afterSize) : lastSafeOffset
+            let finalOffset = fileStable && !ownerWireIncomplete ? Int64(afterSize) : lastSafeOffset
             if !flushAtomicBatch(
                 safeOffset: finalOffset,
                 finalStatus: finalStatus,
