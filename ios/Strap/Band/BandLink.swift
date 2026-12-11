@@ -7373,8 +7373,7 @@ final class BandLink: NSObject, ObservableObject {
             if let packet = MGRawECGPacket.decodeVerifiedInner(inner),
                Self.isPersistableRevisionFrame(inner) {
                 _ = pendingNativeDeepTelemetry.ingest(inner)
-                pendingPipelineDiagnostics.recordDecoded(packet.samples.isEmpty
-                    ? "type43_r16_empty" : "type43_r16_waveform")
+                pendingPipelineDiagnostics.recordDecoded("type43_r16_" + packet.wireSignalShape.rawValue)
                 if let revisionSource = activeRevisionDeviceID {
                     queuePendingRevisionFrame(inner, source: revisionSource)
                     if drainStartedAt == nil {
@@ -7393,6 +7392,9 @@ final class BandLink: NSObject, ObservableObject {
            Self.isPersistableRevisionFrame(inner) {
             _ = pendingNativeDeepTelemetry.ingest(inner)
             pendingPipelineDiagnostics.recordDecoded("type43_ecg")
+            // Additional signal-shape evidence; preserve the existing route
+            // count and passive R17 record semantics.
+            pendingPipelineDiagnostics.recordDecoded("type43_r17_" + packet.wireSignalShape.rawValue)
             handledDataType = true
             if !packet.samples.isEmpty {
                 passiveECG = packet
