@@ -5901,16 +5901,21 @@ final class BandLink: NSObject, ObservableObject {
 
     private func pump() {
         guard !commandInFlight else { return }
-        while let head = commandQueue.first, head.generation != connectionGeneration {
-            commandQueue.removeFirst()
-            staleCallbackRejections = generationGate.staleCallbackRejections + 1
-            generationGate.rejectStalePeripheral()
-            head.onFailure?("Command belonged to an expired connection generation.")
-        }
-        // Enforce the no-trim invariant at the physical write boundary as well.
-        while let head = commandQueue.first, !HistoryStartupProbe.permitsWireOpcode(head.opcode) {
-            commandQueue.removeFirst()
-            BLEDiagnosticLog.shared.log("history startup probe blocked trim opcode=\(head.opcode)")
+        while let head = commandQueue.first {
+            if head.generation != connectionGeneration {
+                commandQueue.removeFirst()
+                staleCallbackRejections = generationGate.staleCallbackRejections + 1
+                generationGate.rejectStalePeripheral()
+                head.onFailure?("Command belonged to an expired connection generation.")
+            } else if peripheral?.state == .connected, commandCharacteristic != nil,
+                      !HistoryStartupProbe.permitsWireOpcode(head.opcode) {
+                // The probe blocks physical writes while replay tests can
+                // still complete their simulated ACK through the test seam.
+                commandQueue.removeFirst()
+                BLEDiagnosticLog.shared.log("history startup probe blocked trim opcode=\(head.opcode)")
+            } else {
+                break
+            }
         }
         guard let next = commandQueue.first, let peripheral, peripheral.state == .connected,
               let characteristic = commandCharacteristic else { return }
