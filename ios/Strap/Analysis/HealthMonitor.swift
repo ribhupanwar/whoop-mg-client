@@ -64,8 +64,50 @@ struct HealthReading {
         return String(format: "%.1f", candidate)
     }
 
+    // Compare a band-derived temperature deviation only with its own
+    // qualified personal history. These presentation flags deliberately do
+    // not promote a sensor estimate into a clinically verified vital.
+    private var temperatureComparisonRange: ClosedRange<Double>? {
+        guard vital == .temperature, status == .candidate, baselineDays >= 7,
+              let nightly = nightlyTemperatureCandidate, nightly.isFinite,
+              (20...43).contains(nightly), let value, value.isFinite,
+              let reference, reference.lowerBound.isFinite,
+              reference.upperBound.isFinite else { return nil }
+        return reference
+    }
+
+    private func signedTemperatureText(_ number: Double) -> String {
+        String(format: "%+.1f", abs(number) < 0.05 ? 0.0 : number)
+    }
+
+    var temperatureDeltaDisplayText: String? {
+        guard temperatureComparisonRange != nil, let value else { return nil }
+        return signedTemperatureText(value)
+    }
+
+    var monitorTemperatureWithinRange: Bool {
+        guard let range = temperatureComparisonRange, let value else { return false }
+        return range.contains(value)
+    }
+
+    var monitorTemperatureOutsideRange: Bool {
+        temperatureComparisonRange != nil && !monitorTemperatureWithinRange
+    }
+
     var monitorStatusText: String {
-        if status == .candidate { return vital == .oxygen ? "Band estimate" : "Unverified estimate" }
+        if vital == .temperature, let range = temperatureComparisonRange, let value {
+            let low = signedTemperatureText(range.lowerBound)
+            let high = signedTemperatureText(range.upperBound)
+            if range.contains(value) { return "within \(low) to \(high)" }
+            // Keep full precision for classification. A rounded value equal
+            // to a boundary must not be paired with a contradictory inequality.
+            let shown = signedTemperatureText(value)
+            if value < range.lowerBound {
+                return shown == low ? "Below personal range" : "low < \(low)"
+            }
+            return shown == high ? "Above personal range" : "high > \(high)"
+        }
+        if status == .candidate { return vital == .oxygen || vital == .temperature ? "Band estimate" : "Unverified estimate" }
         guard let value, let reference else { return statusText }
         let format = monitorNumberFormat
         let low = String(format: format, reference.lowerBound)
@@ -336,9 +378,7 @@ enum HealthMonitor {
             guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
             value = day.respiratoryRate
         case .temperature:
-            guard day.sleepDurationReliable == true, (day.skinTemperatureSeconds ?? 0) >= 300,
-                  day.skinTemperatureSource == NightTemperature.source else { return nil }
-            value = day.skinTemperatureC
+            value = day.qualifiedSkinTemperature
         case .oxygen: value = day.qualifiedOxygenCandidate
         }
         guard let value, value.isFinite, value > 0 else { return nil }
