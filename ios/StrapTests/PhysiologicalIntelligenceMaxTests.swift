@@ -143,6 +143,69 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(query.imuMovementIntensityG.value)
     }
 
+    func testV21GyroQualityDistinguishesWarmupRailsAndMeasuredZero() throws {
+        let base: UInt32 = 1_796_000_000
+        let clean = makeV21Frame(unix: base, seq: 1)
+        var warmup = makeV21Frame(unix: base + 1, seq: 2)
+        writeLE16(0, into: &warmup, offset: 622)
+        var rail = makeV21Frame(unix: base + 2, seq: 3)
+        writeLE16(UInt16(bitPattern: Int16.min), into: &rail, offset: 632)
+        writeLE16(UInt16(bitPattern: Int16.max), into: &rail, offset: 834)
+        let cleanRecord = try XCTUnwrap(Gen5IMUBuffer.decode(clean))
+        let warmupRecord = try XCTUnwrap(Gen5IMUBuffer.decode(warmup))
+        let railRecord = try XCTUnwrap(Gen5IMUBuffer.decode(rail))
+        XCTAssertEqual(cleanRecord.gyroRailSampleCount, 0)
+        XCTAssertNil(warmupRecord.gyroRailSampleCount)
+        XCTAssertEqual(railRecord.gyroRailSampleCount, 2)
+        XCTAssertEqual(railRecord.angularVelocityDPS[0][0], -2000)
+        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(cleanRecord))
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(railRecord))
+        let cleanMotion = NativeDeepTelemetry.Motion(cleanRecord)
+        let warmupMotion = NativeDeepTelemetry.Motion(warmupRecord)
+        let railMotion = NativeDeepTelemetry.Motion(railRecord)
+        XCTAssertEqual(cleanMotion.qualifiedAngularVelocityRMSDPS, 0)
+        XCTAssertNil(warmupMotion.qualifiedAngularVelocityRMSDPS)
+        XCTAssertNil(railMotion.qualifiedAngularVelocityRMSDPS)
+        XCTAssertEqual(railMotion.accelerationSamples, 100)
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "gyro-test", archiveRevision: 1, hydrationGeneration: 1,
+            samples: [], deepFrames: [clean, warmup, rail], clockReliable: true,
+            now: Date(timeIntervalSince1970: Double(base) + 3))
+        let q = provider.querySleepEpoch(expectedDeviceID: "gyro-test", sleepSessionID: "s",
+            epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertEqual(q.imuMovementIntensityG.coverageFraction, 1)
+        XCTAssertEqual(q.imuAngularVelocityDPS.value, 0)
+        XCTAssertEqual(q.imuAngularVelocityDPS.coverageFraction, 1.0 / 3.0, accuracy: 1e-9)
+        let missing = provider.querySleepEpoch(expectedDeviceID: "gyro-test", sleepSessionID: "s",
+            epochStartUnix: Int(base) + 1, epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertNil(missing.imuAngularVelocityDPS.value)
+        XCTAssertEqual(missing.imuAngularVelocityDPS.confidence, .unavailable)
+        let live = provider.queryLiveMeasurement(expectedDeviceID: "gyro-test",
+            nowUnix: Int(base) + 3, liveIMU: railMotion)
+        XCTAssertNil(live.liveAngularVelocityDPS.value)
+        XCTAssertEqual(live.liveAngularVelocityDPS.coverageFraction, 0)
+        XCTAssertNotNil(live.liveMotionIntensityG.value)
+    }
+
+    func testV21LegacySummaryRequiresRawRequalificationWithoutFalseConflict() throws {
+        let frame = makeV21Frame(unix: 1_796_000_000, seq: 1)
+        let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: frame))
+        var legacy = current
+        legacy.gyroRailSampleCount = nil
+        // Encode an old cache shape; the optional quality field remains absent.
+        let data = try JSONEncoder().encode(legacy)
+        let reopened = try JSONDecoder().decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: data)
+        XCTAssertNil(reopened.qualifiedAngularVelocityRMSDPS)
+        let upgraded = PhysiologicalFeatureProvider.V21SecondSummary.merge(reopened, with: current)
+        XCTAssertEqual(upgraded.gyroRailSampleCount, 0)
+        XCTAssertEqual(upgraded.qualifiedAngularVelocityRMSDPS, 0)
+        XCTAssertFalse(upgraded.hasConflictingFrames)
+        legacy.hasConflictingFrames = true
+        let conflicted = PhysiologicalFeatureProvider.V21SecondSummary.merge(legacy, with: current)
+        XCTAssertTrue(conflicted.hasConflictingFrames)
+        XCTAssertNil(conflicted.qualifiedAngularVelocityRMSDPS)
+    }
+
     // MARK: - Phase 4: Sleep Staging V4 Shadow Qualification & Conservation
 
     func testSleepStagerV4CandidatesPreserveCanonicalV1AndDurationConservation() {
