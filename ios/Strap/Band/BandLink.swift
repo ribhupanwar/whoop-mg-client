@@ -281,6 +281,7 @@ final class BandLink: NSObject, ObservableObject {
         archiveWriter.setOpticalMaintenancePaused(!allowsHistoryResearch)
         guard allowsHistoryResearch else {
             cancelDeepReport()
+            revisionHydrationCancellation?.cancel()
             return
         }
         if revisionHydrationPending {
@@ -394,6 +395,7 @@ final class BandLink: NSObject, ObservableObject {
     private var revisionPersistenceFailed = false
     private var revisionHydrationGeneration = 0
     private var revisionHydrationInFlight = false
+    private var revisionHydrationCancellation: HistoryAnalysisCancellation?
     private var revisionHydrationPending = false
     private var revisionHydratedDeviceID: String?
     private var opticalBurstLedger = OpticalBurstReconciliationLedger()
@@ -554,6 +556,8 @@ final class BandLink: NSObject, ObservableObject {
             revisionHydrationGeneration += 1
         }
         revisionHydrationInFlight = false
+        revisionHydrationCancellation?.cancel()
+        revisionHydrationCancellation = nil
         revisionHydrationPending = false
         revisionHydratedDeviceID = nil
         durableRevisionFrameCounts = [:]
@@ -1958,6 +1962,7 @@ final class BandLink: NSObject, ObservableObject {
         historicalBackfillCancellation?.cancel()
         memoryPressureRelief?.cancel()
         deepReportCancellation?.cancel()
+        revisionHydrationCancellation?.cancel()
         historyAbortDeadline?.cancel()
         historyRestartWork?.cancel()
         analysisCancellation?.cancel()
@@ -6903,6 +6908,19 @@ final class BandLink: NSObject, ObservableObject {
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
                 }
             }
+            // Waveform reconstruction and optical scoring use committed evidence.
+            if inner.count > 1, inner[1] == 20 || inner[1] == 26,
+               Self.isPersistableRevisionFrame(inner) {
+                guard let revisionSource = activeRevisionDeviceID else {
+                    historyPersistenceStalled = true
+                    pendingPipelineDiagnostics.recordRejected("optical_source_unresolved")
+                    return
+                }
+                queuePendingRevisionFrame(inner, source: revisionSource)
+                burstUniqueValidatedCount += 1
+                pendingPipelineDiagnostics.recordDecoded("v\(inner[1])")
+                return
+            }
             // OpenStrap: v26, v21, v20, and v22 are optical waveform, IMU, or
             // research telemetry records, NOT 1 Hz RR/HR biometric summaries.
             // Recognize them without inventing heartbeats or marking frames undecodable.
@@ -7310,92 +7328,103 @@ final class BandLink: NSObject, ObservableObject {
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
         revisionHydrationInFlight = true
+        let cancellation = HistoryAnalysisCancellation()
+        revisionHydrationCancellation = cancellation
         archiveWriter.revisionEvidenceWithOpticalBursts(
             source: capturedDeviceID,
             limitPerRevision: 300,
             burstLimit: 2048
         ) { [weak self] result in
             guard let self else { return }
-            guard self.revisionHydrationGeneration == capturedGeneration,
-                  self.activeRevisionDeviceID == capturedDeviceID else {
-                return
-            }
-            self.revisionHydrationInFlight = false
-            // A retry arriving during the failed read must not be lost. A
-            // successful snapshot already satisfies a coalesced request.
-            // defer also handles successful snapshots with no recent frames.
-            defer {
-                if self.revisionHydrationPending, self.allowsHistoryResearch {
-                    self.hydrateRevisionEvidenceSnapshot(force: true)
-                }
-            }
-            switch result {
-            case .success(let snapshot):
-                let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
-                self.revisionHydratedDeviceID = capturedDeviceID
-                let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
-                if self.durableRevisionFrameCounts != mappedCounts {
-                    self.durableRevisionFrameCounts = mappedCounts
-                }
-                self.reconcilePublishedOpticalBursts(
-                    authoritativeV26: snapshot.opticalV26Bursts,
-                    authoritativeV20: snapshot.opticalV20Bursts,
-                    minLiveEpochExclusive: capturedBurstEpoch
-                )
-                if !snapshot.recentFrames.isEmpty {
-                    self.retainedDeepFrames = snapshot.recentFrames
-                    self.retainedDeepFramesDeviceID = capturedDeviceID
-                    var rehydratedDeep = NativeDeepTelemetry()
-                    var rehydratedIMU = NativeIMUClassifierEvidence()
-                    var latestEcg: MGEcgPacket?
+            self.analysisQueue.async(qos: .utility) { [weak self] in
+                var deep = NativeDeepTelemetry()
+                var imu = NativeIMUClassifierEvidence()
+                var latestEcg: MGEcgPacket?
+                if case .success(let snapshot) = result {
                     for frame in snapshot.recentFrames {
-                        if let imu = Gen5IMUBuffer.decode(frame) {
-                            rehydratedIMU.ingest(imu)
-                        }
-                        if let ecg = MGEcgPacket.decodeVerifiedInner(frame), !ecg.samples.isEmpty {
-                            latestEcg = ecg
-                        }
-                        _ = rehydratedDeep.ingest(frame)
-                    }
-                    if force || !self.nativeDeepTelemetry.hasAnyRecords {
-                        if rehydratedDeep.hasAnyRecords {
-                            self.nativeDeepTelemetry = rehydratedDeep
-                        }
-                    }
-                    self.completedIMUClassifierEvidence.merge(rehydratedIMU)
-                    if let latestEcg, self.passiveECG == nil {
-                        self.passiveECG = latestEcg
+                        if cancellation.isCancelled { break }
+                        if let record = Gen5IMUBuffer.decode(frame) { imu.ingest(record) }
+                        if let ecg = MGEcgPacket.decodeVerifiedInner(frame), !ecg.samples.isEmpty { latestEcg = ecg }
+                        _ = deep.ingest(frame)
                     }
                 }
-                self.syncRecoveryAuditState()
-                if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || hadPublishedBursts {
-                    self.refreshRetainedDeepEvidenceReports(
-                        expectedDeviceID: capturedDeviceID,
-                        expectedGeneration: capturedGeneration,
-                        deepFrames: snapshot.recentFrames
-                    )
-                }
-                BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts) bursts=\(snapshot.opticalV26Bursts.count)/\(snapshot.opticalV20Bursts.count)")
-                if self.revisionHydrationPending, self.allowsHistoryResearch {
-                    self.hydrateRevisionEvidenceSnapshot(force: true)
-                }
-            case .failure(let error):
-                self.revisionHydratedDeviceID = nil
-                if error is CancellationError {
-                    self.revisionHydrationPending = true
-                    return
-                }
-                self.reconcilePublishedOpticalBursts(
-                    authoritativeV26: [],
-                    authoritativeV20: [],
-                    minLiveEpochExclusive: capturedBurstEpoch
-                )
-                self.respiratoryEvidenceSummary = nil
-                self.opticalRRComparison = nil
-                self.syncRecoveryAuditState()
-                BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
-                if self.revisionHydrationPending, self.allowsHistoryResearch {
-                    self.hydrateRevisionEvidenceSnapshot(force: true)
+                let telemetry = deep
+                let imuEvidence = imu
+                let ecg = latestEcg
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard self.revisionHydrationGeneration == capturedGeneration,
+                          self.activeRevisionDeviceID == capturedDeviceID else {
+                        return
+                    }
+                    self.revisionHydrationInFlight = false
+                    self.revisionHydrationCancellation = nil
+                    if cancellation.isCancelled || !self.allowsHistoryResearch {
+                        self.revisionHydrationPending = true
+                        if self.allowsHistoryResearch {
+                            self.hydrateRevisionEvidenceSnapshot(force: true)
+                        }
+                        return
+                    }
+                    // A retry arriving during the failed read must not be lost. A
+                    // successful snapshot already satisfies a coalesced request.
+                    // defer also handles successful snapshots with no recent frames.
+                    defer {
+                        if self.revisionHydrationPending, self.allowsHistoryResearch {
+                            self.hydrateRevisionEvidenceSnapshot(force: true)
+                        }
+                    }
+                    switch result {
+                    case .success(let snapshot):
+                        let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
+                        self.revisionHydratedDeviceID = capturedDeviceID
+                        let mappedCounts = Dictionary(uniqueKeysWithValues: snapshot.counts.map { (Int($0.key), $0.value) })
+                        if self.durableRevisionFrameCounts != mappedCounts {
+                            self.durableRevisionFrameCounts = mappedCounts
+                        }
+                        self.reconcilePublishedOpticalBursts(
+                            authoritativeV26: snapshot.opticalV26Bursts,
+                            authoritativeV20: snapshot.opticalV20Bursts,
+                            minLiveEpochExclusive: capturedBurstEpoch
+                        )
+                        if !snapshot.recentFrames.isEmpty {
+                            self.retainedDeepFrames = snapshot.recentFrames
+                            self.retainedDeepFramesDeviceID = capturedDeviceID
+                            if force || !self.nativeDeepTelemetry.hasAnyRecords {
+                                if telemetry.hasAnyRecords {
+                                    self.nativeDeepTelemetry = telemetry
+                                }
+                            }
+                            self.completedIMUClassifierEvidence.merge(imuEvidence)
+                            if let ecg, self.passiveECG == nil {
+                                self.passiveECG = ecg
+                            }
+                        }
+                        self.syncRecoveryAuditState()
+                        if !snapshot.recentFrames.isEmpty || !snapshot.opticalV26Bursts.isEmpty || !snapshot.opticalV20Bursts.isEmpty || hadPublishedBursts {
+                            self.refreshRetainedDeepEvidenceReports(
+                                expectedDeviceID: capturedDeviceID,
+                                expectedGeneration: capturedGeneration,
+                                deepFrames: snapshot.recentFrames
+                            )
+                        }
+                        BLEDiagnosticLog.shared.log("revisionEvidence hydrated source=\(capturedDeviceID) counts=\(mappedCounts) bursts=\(snapshot.opticalV26Bursts.count)/\(snapshot.opticalV20Bursts.count)")
+                    case .failure(let error):
+                        self.revisionHydratedDeviceID = nil
+                        if error is CancellationError {
+                            self.revisionHydrationPending = true
+                            return
+                        }
+                        self.reconcilePublishedOpticalBursts(
+                            authoritativeV26: [],
+                            authoritativeV20: [],
+                            minLiveEpochExclusive: capturedBurstEpoch
+                        )
+                        self.respiratoryEvidenceSummary = nil
+                        self.opticalRRComparison = nil
+                        self.syncRecoveryAuditState()
+                        BLEDiagnosticLog.shared.log("revisionEvidence hydrate failed: \(error.localizedDescription)")
+                    }
                 }
             }
         }

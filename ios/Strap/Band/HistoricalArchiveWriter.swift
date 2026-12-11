@@ -558,7 +558,7 @@ final class HistoricalArchiveWriter {
                     continue
                 }
 
-                if wasDirtyOrStale {
+                if wasDirtyOrStale || !allowsOpticalMaintenance {
                     streamingV26RespBySource[batch.source] = nil
                     streamingV20RespBySource[batch.source] = nil
                     pendingOpticalRebuildSources.insert(batch.source)
