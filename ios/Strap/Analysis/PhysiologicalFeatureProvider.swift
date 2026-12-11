@@ -113,6 +113,15 @@ enum PhysiologicalFeatureProvider {
         let accelSampleCount: Int
         let gyroSampleCount: Int
         var hasConflictingFrames: Bool = false
+        // Optional for decoding older persisted summaries. Only a raw replay
+        // may qualify a legacy row; absence must not become a clean zero.
+        var gyroRailSampleCount: Int? = nil
+
+        var qualifiedAngularVelocityRMSDPS: Double? {
+            guard !hasConflictingFrames, gyroSampleCount > 0,
+                  gyroRailSampleCount == 0, angularVelocityRMSDPS.isFinite else { return nil }
+            return angularVelocityRMSDPS
+        }
 
         static func from(frame: [UInt8]) -> V21SecondSummary? {
             guard let imu = Gen5IMUBuffer.decode(frame) else { return nil }
@@ -136,7 +145,8 @@ enum PhysiologicalFeatureProvider {
                 meanGravityZG: axisMean(2),
                 accelSampleCount: imu.accelerationG.first?.count ?? 0,
                 gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0,
-                hasConflictingFrames: false
+                hasConflictingFrames: false,
+                gyroRailSampleCount: imu.gyroRailSampleCount
             )
         }
 
@@ -145,12 +155,20 @@ enum PhysiologicalFeatureProvider {
             var right = candidate
             left.hasConflictingFrames = false
             right.hasConflictingFrames = false
+            // A legacy cache has no rail assessment. Matching raw-derived
+            // values can be requalified without inventing a payload conflict.
+            // When both assessments exist, a disagreement remains a conflict.
+            let qualityDisagrees = left.gyroRailSampleCount != nil && right.gyroRailSampleCount != nil
+                && left.gyroRailSampleCount != right.gyroRailSampleCount
+            left.gyroRailSampleCount = nil
+            right.gyroRailSampleCount = nil
             // Do not ignore changed posture merely because centered RMS is identical.
-            let same = left == right
+            let same = left == right && !qualityDisagrees
             let conflicted = existing.hasConflictingFrames || candidate.hasConflictingFrames || !same
             let candidateScore = candidate.accelSampleCount + candidate.gyroSampleCount
             let existingScore = existing.accelSampleCount + existing.gyroSampleCount
-            var winner = candidateScore > existingScore ? candidate : existing
+            let improvesQuality = same && existing.gyroRailSampleCount == nil && candidate.gyroRailSampleCount != nil
+            var winner = candidateScore > existingScore || improvesQuality ? candidate : existing
             winner.hasConflictingFrames = conflicted
             return winner
         }
@@ -412,7 +430,10 @@ enum PhysiologicalFeatureProvider {
             let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let imuCov = Double(imuRows.count) / Double(width)
             let imuIntensity = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.centeredAccelerationRMSG))
-            let imuGyro = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.angularVelocityRMSDPS))
+            let gyroRows = imuRows.filter { $0.qualifiedAngularVelocityRMSDPS != nil }
+            let gyroValues = gyroRows.compactMap(\.qualifiedAngularVelocityRMSDPS)
+            let gyroCov = Double(gyroRows.count) / Double(width)
+            let imuGyro = gyroValues.isEmpty ? nil : Stats.mean(gyroValues)
             let imuIntensityFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
@@ -430,16 +451,16 @@ enum PhysiologicalFeatureProvider {
             let imuGyroFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: imuRows.last?.unix,
+                observedAtUnix: gyroRows.last?.unix,
                 revision: .v21HighFreqIMU,
                 physicalUnit: "deg/s",
                 value: imuGyro,
-                signalQuality: imuCov,
-                coverageFraction: imuCov,
-                freshnessSeconds: 0,
-                artifactStatus: imuRows.isEmpty ? .missingData : .clean,
+                signalQuality: gyroCov,
+                coverageFraction: gyroCov,
+                freshnessSeconds: gyroRows.isEmpty ? nil : 0,
+                artifactStatus: gyroRows.isEmpty ? .missingData : .clean,
                 calibrationStatus: .validatedCandidate,
-                confidence: imuCov >= 0.6 ? .high : (imuRows.isEmpty ? .unavailable : .moderate)
+                confidence: gyroCov >= 0.6 ? .high : (gyroRows.isEmpty ? .unavailable : .moderate)
             )
 
             let v22AccelValues = range.compactMap { v22ByUnix[$0]?.accelCenteredRMSG }
@@ -740,7 +761,10 @@ enum PhysiologicalFeatureProvider {
             let meanHR = v18Rows.isEmpty ? nil : Stats.mean(v18Rows.map { Double($0.heartRate) })
             let imuCov = Double(imuRows.count) / width
             let meanAccel = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.centeredAccelerationRMSG))
-            let meanGyro = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.angularVelocityRMSDPS))
+            let gyroRows = imuRows.filter { $0.qualifiedAngularVelocityRMSDPS != nil }
+            let gyroValues = gyroRows.compactMap(\.qualifiedAngularVelocityRMSDPS)
+            let gyroCov = Double(gyroRows.count) / width
+            let meanGyro = gyroValues.isEmpty ? nil : Stats.mean(gyroValues)
             let v22Cov = Double(v22Accel.count) / width
             let meanV22 = v22Accel.isEmpty ? nil : Stats.mean(v22Accel)
 
@@ -771,12 +795,12 @@ enum PhysiologicalFeatureProvider {
                     confidence: imuCov >= 0.5 ? .high : (imuRows.isEmpty ? .unavailable : .moderate)
                 ),
                 imuAngularVelocityDPS: PhysiologicalFeature(
-                    deviceID: deviceID, archiveRevision: archiveRevision, observedAtUnix: imuRows.last?.unix,
+                    deviceID: deviceID, archiveRevision: archiveRevision, observedAtUnix: gyroRows.last?.unix,
                     revision: .v21HighFreqIMU, physicalUnit: "deg/s", value: meanGyro,
-                    signalQuality: imuCov, coverageFraction: imuCov, freshnessSeconds: 0,
-                    artifactStatus: imuRows.isEmpty ? .missingData : .clean,
+                    signalQuality: gyroCov, coverageFraction: gyroCov, freshnessSeconds: gyroRows.isEmpty ? nil : 0,
+                    artifactStatus: gyroRows.isEmpty ? .missingData : .clean,
                     calibrationStatus: .validatedCandidate,
-                    confidence: imuCov >= 0.5 ? .high : (imuRows.isEmpty ? .unavailable : .moderate)
+                    confidence: gyroCov >= 0.5 ? .high : (gyroRows.isEmpty ? .unavailable : .moderate)
                 ),
                 v22MovementG: PhysiologicalFeature(
                     deviceID: deviceID, archiveRevision: archiveRevision, observedAtUnix: range.reversed().first { v22ByUnix[$0]?.accelCenteredRMSG != nil },
@@ -829,19 +853,21 @@ enum PhysiologicalFeatureProvider {
                 calibrationStatus: .validatedCandidate,
                 confidence: liveFresh ? .high : .unavailable
             )
+            let liveGyro = liveFresh ? liveIMU?.qualifiedAngularVelocityRMSDPS : nil
+            let gyroAvailable = liveGyro != nil
             let gyroFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: liveIMUUnix,
+                observedAtUnix: gyroAvailable ? liveIMUUnix : nil,
                 revision: .type43LiveIMU,
                 physicalUnit: "deg/s",
-                value: liveFresh ? liveIMU?.angularVelocityRMSDPS : nil,
-                signalQuality: liveFresh ? 1.0 : nil,
-                coverageFraction: liveFresh ? 1.0 : 0.0,
+                value: liveGyro,
+                signalQuality: gyroAvailable ? 1.0 : nil,
+                coverageFraction: gyroAvailable ? 1.0 : 0.0,
                 freshnessSeconds: liveAge,
-                artifactStatus: liveIMU == nil ? .missingData : (liveFresh ? .clean : .clockUnreliable),
+                artifactStatus: !liveFresh && liveIMU != nil ? .clockUnreliable : (gyroAvailable ? .clean : .missingData),
                 calibrationStatus: .validatedCandidate,
-                confidence: liveFresh ? .high : .unavailable
+                confidence: gyroAvailable ? .high : .unavailable
             )
             let ecgUnix = ecgSummary.map { Int($0.unix) }
             let ecgAge = ecgUnix.map { nowUnix - $0 }
