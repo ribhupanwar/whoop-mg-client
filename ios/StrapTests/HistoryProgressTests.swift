@@ -81,6 +81,17 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(155, sent: 88, written: 110, accepted: 130), .firstFrame)
     }
 
+    func testSilentOffloadCooldownEscalatesAndRemainsBounded() {
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: -1), 90)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 0), 90)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 3), 90)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 6), 180)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 9), 360)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 12), 720)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 15), 900)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: Int.max), 900)
+    }
+
     func testSilentHistoryRequiresFreshLinkAfterConfirmedAbort() {
         XCTAssertTrue(HistorySyncPolicy.InitialDrainTimeout.firstFrame.reconnectAfterConfirmedAbort)
         XCTAssertTrue(HistorySyncPolicy.InitialDrainTimeout.firmwareResponse.reconnectAfterConfirmedAbort)
