@@ -63,10 +63,12 @@ class WaveformState(BridgeState):
             self.waveform_counts[f"r{rev}_invalid"] += 1
             return
         count = len(record.samples)
-        self.waveform_counts[f"r{rev}_waveform" if count else f"r{rev}_empty"] += 1
+        codes = tuple(sample.code for sample in record.samples) if rev == 16 else record.samples
+        shape = "empty" if not codes else ("varying" if any(code != codes[0] for code in codes) else "flatline")
+        self.waveform_counts[f"r{rev}_{shape}"] += 1
         self.sample_counts[f"r{rev}"] += count
         self._write({"type": "decoded", "kind": f"live_r{rev}",
-                     "sample_count": count, "t": t})
+                     "sample_count": count, "signal_shape": shape, "t": t})
 
 
 async def control(session, opcode, argument):
@@ -143,7 +145,9 @@ async def capture(args):
         writer.close()
         print(f"Saved: {path}")
     print(dict(state.waveform_counts), dict(state.sample_counts))
-    return 0 if started and cleanup_ok and state.waveform_counts["r16_waveform"] and state.waveform_counts["r17_waveform"] else 2
+    # Success here means both routes contained changing wire codes, not a
+    # medically valid ECG. Empty or flatline blocks are insufficient.
+    return 0 if started and cleanup_ok and state.waveform_counts["r16_varying"] and state.waveform_counts["r17_varying"] else 2
 
 
 def main():
