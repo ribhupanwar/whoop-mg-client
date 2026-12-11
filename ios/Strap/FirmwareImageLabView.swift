@@ -23,6 +23,27 @@ struct FirmwareImageLabView: View {
                     }
                     Hint("These values may be cached. No online update or compatibility check is performed.")
                 }
+                MoreSettingsCard("SYNC RECOVERY EVIDENCE") {
+                    if let incident = store.band.lastHistoryOffloadIncident {
+                        VStack(alignment: .leading, spacing: 10) {
+                            informationRow("Observed", value: incident.observedAt.formatted(date: .abbreviated, time: .shortened))
+                            informationRow("Firmware at failure", value: incident.firmware ?? "Unavailable")
+                            Text(incident.diagnosis)
+                                .font(StrapTypography.body(13, weight: .semibold))
+                                .foregroundStyle(Color.appWarn)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(incident.evidence)
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Hint("Last recorded incident for this paired device; not proof of a firmware defect. A subsequent successful sync does not erase this diagnostic receipt.")
+                        }
+                    } else {
+                        Hint("No retained history startup failure for this paired device.")
+                    }
+                    Hint("STRAP uses its existing bounded sync recovery before considering firmware. Installation remains disabled until trusted firmware, hardware compatibility and physical recovery tests are verified.")
+                }
                 MoreSettingsCard("LOCAL IMAGE INSPECTION") {
                     Hint("Experimental read-only laboratory. Incorrect firmware can permanently damage a device. This screen cannot write to the band.")
                     Button {
