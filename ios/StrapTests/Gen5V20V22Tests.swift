@@ -121,6 +121,45 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(quality.validSampleFraction, 1)
     }
 
+    func testLiveV20ExplicitRouteAndSeparateQualityEvidence() throws {
+        var wire = [UInt8](repeating: 0, count: 2128)
+        wire[0] = 0x2B
+        wire[1] = 20
+        wire[15] = 25
+        wire[18] = 25
+        wire[19] = 1
+        wire[20] = 100
+        for i in 0..<25 { wire[39 + 4 * i] = UInt8(i) }
+        let live = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertNil(Gen5V20Record.decode(wire))
+        XCTAssertEqual(live.blocks[0].detectorA.samples.count, 25)
+        XCTAssertTrue(live.hasCleanDriven25HzChannel)
+        var history = wire
+        history[0] = 0x2F
+        XCTAssertNil(Gen5V20Record.decodeLive(history))
+        XCTAssertEqual(Gen5V20Record.decode(history), live)
+        var tooMany = wire
+        tooMany[18] = 51
+        XCTAssertNil(Gen5V20Record.decodeLive(tooMany))
+        XCTAssertNil(Gen5V20Record.decodeLive(Array(wire.dropLast())))
+        var wrongRevision = wire
+        wrongRevision[1] = 21
+        XCTAssertNil(Gen5V20Record.decodeLive(wrongRevision))
+        var diagnostics = RawPipelineDiagnostics()
+        XCTAssertNil(diagnostics.liveOpticalEvidence)
+        diagnostics.recordLiveOptical(live)
+        XCTAssertEqual(diagnostics.decodedByRoute["type43_v20"], 1)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.quality.declaredSamples, 50)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.cleanDriven25HzFrames, 1)
+        XCTAssertNotEqual(diagnostics.diagnoseRawIMUPipeline(), .observed)
+        let encoded = try JSONEncoder().encode(diagnostics)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self, from: encoded), diagnostics)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "liveOpticalEvidence")
+        XCTAssertNil(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONSerialization.data(withJSONObject: legacy)).liveOpticalEvidence)
+    }
+
     func testGen5V20RejectsInvalidLengthOrVersion() {
         var bytes = [UInt8](repeating: 0, count: 2128)
         bytes[0] = 0x2F
