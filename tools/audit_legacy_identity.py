@@ -108,6 +108,67 @@ def source_candidate(registered: str | None, anchors: dict[str, set],
     return "unattributed", None
 
 
+class ByteCensus:
+    """All observed positions of bounded sensor layouts; never infer field units.
+
+    The private raw ledger/archive retains full payloads even for shapes that
+    exceed the histogram budget. Statistics are occurrence-based.
+    """
+
+    def __init__(self):
+        self.layouts = {}
+        self.offsets = 0
+        self.skipped = Counter()
+        self.v18_unknown = {str(i): Counter() for i in (24, 26, 27, 32, 97)}
+        self.v18_relations = Counter()
+
+    def observe(self, inner: bytes, revision: int | None):
+        key = f"0x{inner[0]:02X}/R{revision}/len{len(inner)}"
+        if key not in self.layouts:
+            if len(self.layouts) >= 128 or self.offsets + len(inner) > 65536:
+                self.skipped[key] += 1
+                return
+            self.layouts[key] = [0, [0] * len(inner)]
+            self.offsets += len(inner)
+        entry = self.layouts[key]
+        entry[0] += 1
+        mask = entry[1]
+        for i, value in enumerate(inner):
+            mask[i] |= 1 << value
+        if inner[0] == 0x2F and revision == 18 and len(inner) == 112:
+            for offset, counts in self.v18_unknown.items():
+                counts[inner[int(offset)]] += 1
+            equal = bool(inner[24] & 0x40) == bool(inner[28] & 0x40)
+            self.v18_relations[f"inner24_bit6_vs_inner28_bit6:{'equal' if equal else 'different'}"] += 1
+            equal = ((inner[27] >> 5) & 3) == ((inner[73] >> 4) & 3)
+            self.v18_relations[f"inner27_bits56_vs_inner73_bits45:{'equal' if equal else 'different'}"] += 1
+            rr = "rr_declared" if 1 <= inner[15] <= 4 else "rr_not_declared_or_invalid"
+            psnr = "both_psnr_sentinel" if inner[100] == 128 and inner[101] == 128 else "other_psnr"
+            for offset, group in ((32, inner[32] == 255), (97, inner[97] == 0)):
+                self.v18_relations[f"inner{offset}:{int(group)}:{rr}:{psnr}"] += 1
+
+    def report(self, output: Path) -> dict:
+        detailed = {}
+        summary = {}
+        for key, (count, masks) in sorted(self.layouts.items()):
+            details = [
+                {"offset": i, "min": (m & -m).bit_length() - 1, "max": m.bit_length() - 1,
+                 "distinct_values": m.bit_count(), "observed_value_mask_hex": f"{m:064x}"}
+                for i, m in enumerate(masks)
+            ]
+            detailed[key] = {"frames": count, "offsets": details}
+            summary[key] = {"frames": count, "positions": len(masks),
+                            "constant_positions": sum(m.bit_count() == 1 for m in masks),
+                            "varying_positions": sum(m.bit_count() > 1 for m in masks),
+                            "all_zero_positions": sum(m == 1 for m in masks)}
+        (output / "byte-evidence.json").write_text(
+            json.dumps(detailed, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+        return {"layouts": summary, "skipped_layout_occurrences": dict(self.skipped),
+                "v18_unknown_value_counts": {k: dict(v) for k, v in self.v18_unknown.items()},
+                "v18_relationship_counts": dict(self.v18_relations),
+                "semantics_inferred": False}
+
+
 def audit(archive: Path, capture_root: Path, output: Path) -> dict:
     archive = archive.resolve(strict=True)
     capture_root = capture_root.resolve(strict=True)
@@ -135,6 +196,7 @@ def audit(archive: Path, capture_root: Path, output: Path) -> dict:
         if "capture_inventory" in tables:
             registry = dict(db.execute("SELECT filename,source FROM capture_inventory WHERE source IS NOT NULL"))
         packets = Counter()
+        byte_census = ByteCensus()
         provenance = Counter()
         selectors = Counter()
         capture_status = Counter()
@@ -185,6 +247,7 @@ def audit(archive: Path, capture_root: Path, output: Path) -> dict:
                     # preserve unfamiliar packet types as opaque evidence too.
                     if packet in CONTROL_TYPES:
                         continue
+                    byte_census.observe(inner, rev)
                     # V18 already has a dedicated 1 Hz table. All V18 bytes
                     # remain in the original capture; this ledger covers the
                     # other sensor layouts, including unknown revisions.
@@ -257,6 +320,7 @@ def audit(archive: Path, capture_root: Path, output: Path) -> dict:
             "retained_unique_sensor_payloads": ledger.execute("SELECT COUNT(*) FROM payload").fetchone()[0],
             "retained_sensor_occurrences": ledger.execute("SELECT COUNT(*) FROM occurrence").fetchone()[0],
             "source_attribution_promoted": 0,
+            "byte_census": byte_census.report(output),
             "native_backfill_or_consumer_execution": False,
             "original_database_unchanged": sha256_file(archive) == before,
         }
