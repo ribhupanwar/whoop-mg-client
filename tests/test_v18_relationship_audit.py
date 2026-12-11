@@ -107,6 +107,30 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(result["totals"]["v18_occurrences"], 1)
             self.assertGreater(result["totals"]["bad_wire_frames"], 0)
 
+    def test_status_words_and_byte97_counterexamples_are_not_collapsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a = bytearray(v18())
+            a[67:73] = bytes.fromhex("400b010c060c")
+            a[97] = 5
+            a[100:102] = b"\x01\x02"
+            b = bytearray(a)
+            b[68] |= 0x20
+            b[100:102] = b"\x80\x80"
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(raw(build_frame(a)), raw(build_frame(b))))
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["status_word_channel_012_matches"], 2)
+            self.assertEqual(c["status2_bits2_3_nonzero"], 2)
+            self.assertEqual(c["status_first_two_only_upper_nibble_nonzero"], 1)
+            self.assertEqual(c["status_upper_pattern_000"], 1)
+            self.assertEqual(c["status_upper_pattern_100"], 1)
+            self.assertEqual(c["b97_nonzero_neither_psnr_80"], 1)
+            self.assertEqual(c["b97_nonzero_both_psnr_80"], 1)
+            self.assertEqual(result["target_byte_histograms"]["71"], {6: 2})
+
     def test_zero_only_agreement_is_not_active_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"
