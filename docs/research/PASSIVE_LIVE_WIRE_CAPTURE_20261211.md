@@ -151,3 +151,26 @@ remain as recorded above. Low 13 bits of 26–27, byte 32 and byte 97 retain
 their unknown semantic status. No WHOOP 4.0 layout is counted as remaining
 Gen5 production work. No physiological formulas, registry routing, firmware
 settings or source-identity acceptance were changed by this documentation.
+
+## Follow-up decoder/registry alignment
+
+- `r10_wire_candidate` now mirrors the retained 1,932-byte Swift static shape
+  hypothesis, with exact Gen5 envelope/CRC checks, 100 signed raw codes per axis
+  at 85/285/485 and 688/888/1088, timestamp 7, subsecond 11, HR 17, and full raw
+  frame retention. This is research-only. Legacy WHOOP 4 framing, wrong lengths,
+  corrupted frames, historical type and revision collisions must not qualify.
+- R11's 1,909-byte parser-body helper is now reflected in registry evidence;
+  wire/body starting position and Gen5 routing remain unqualified.
+- Nested R22 v9 lookup now returns only decoded v9/sub0 queued optical evidence,
+  not an opaque wrapper or a different tag/subversion.
+- R24 is no longer presented as a V18 layout alias in the diagnostic registry.
+  R28 is explicitly registered as an IPA-identified category without a decoder.
+  R24 remains in the existing structured archive allowlist for compatibility;
+  no native storage, ACK, routing, or physiological formula change is made.
+- V18 offsets 32 and 97 are separately exposed as raw bytes in the Python
+  evidence helper. Their exact meanings and the low 13 bits of the 26–27 word
+  remain unresolved. No quality or scoring thresholds added.
+
+Synthetic regression cases cover the positive and negative shape checks and
+registry boundaries. These are not physical verification. STRAP-PC remote
+connection was unavailable (300-second heartbeat timeout) during this pass.
