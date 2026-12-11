@@ -26,8 +26,8 @@ final class HistoricalArchiveWriter {
 
     private var database: HistoryDatabase?
     /// One copy-on-write buffer, shared with the returned analysis window.
-    /// Owned by the serial archive queue; discarded on history changes,
-    /// external SQLite writes, reopen or return to the steady window.
+    /// Owned by the serial archive queue; invalidated on external SQLite writes,
+    /// reopen or explicit release. Local changes track the earliest dirty second.
     private struct HydrationWindow {
         let seconds: Int
         let dataVersion: Int64
@@ -116,24 +116,22 @@ final class HistoricalArchiveWriter {
                 let boundedWindow = min(max(0, windowSeconds),
                                         SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
                 let extended = boundedWindow > SleepUpgradeReconciliation.steadyHydrationWindowSeconds
-                if extended || incremental {
-                    return (samples: try self.hydrateWindow(seconds: boundedWindow, database: db), progress: progress)
-                }
-                self.hydratedWindow = nil
-                self.earliestHydrationChange = nil
-                let samples = try db.recentSamples(windowSeconds: boundedWindow)
-                self.noteHydration()
+                // Reuse an unchanged steady or extended snapshot. Incremental
+                // suffix reads remain restricted to the existing opt-in/upgrade paths.
+                let samples = try self.hydrateWindow(seconds: boundedWindow, database: db,
+                                                     allowIncremental: extended || incremental)
                 return (samples: samples, progress: progress)
             }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    private func hydrateWindow(seconds: Int, database: HistoryDatabase) throws -> [V18Sample] {
+    private func hydrateWindow(seconds: Int, database: HistoryDatabase,
+                               allowIncremental: Bool) throws -> [V18Sample] {
         let version = try database.hydrationDataVersion()
         if let previous = hydratedWindow, previous.seconds == seconds, previous.dataVersion == version {
             guard let dirtyFrom = earliestHydrationChange else { return previous.samples }
-            if let tail = try database.newestHistoryUnix() {
+            if allowIncremental, let tail = try database.newestHistoryUnix() {
                 let (start, overflow) = tail.subtractingReportingOverflow(seconds)
                 let lower = overflow ? Int.min : start
                 let boundary = max(lower, dirtyFrom)

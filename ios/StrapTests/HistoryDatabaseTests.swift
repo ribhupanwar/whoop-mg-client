@@ -385,6 +385,81 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertNil(try database.cached([Int].self, key: "test", fingerprint: "input-b"))
     }
 
+    func testUnchangedCacheAndReplayMetadataDoNotIssueSQLUpdates() throws {
+        let database = try HistoryDatabase(url: url)
+        let payload = [1, 2, 3]
+        try database.cache(payload, key: "stable", fingerprint: "input-a")
+        try database.markRawReplayComplete(key: "replay", fingerprint: "file-a")
+
+        var probe: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &probe), SQLITE_OK)
+        defer { sqlite3_close(probe) }
+        // Audit actual UPDATE execution, not file-size guesses: SQLite WAL
+        // can recycle pages, so a constant file size is not proof of no write.
+        XCTAssertEqual(sqlite3_exec(probe, """
+            CREATE TABLE write_audit (kind TEXT NOT NULL);
+            CREATE TRIGGER audit_cache AFTER UPDATE ON analysis_checkpoint
+                BEGIN INSERT INTO write_audit VALUES ('cache'); END;
+            CREATE TRIGGER audit_meta AFTER UPDATE ON history_meta
+                BEGIN INSERT INTO write_audit VALUES ('meta'); END;
+            """, nil, nil, nil), SQLITE_OK)
+
+        func updateCount() throws -> Int {
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(probe, "SELECT COUNT(*) FROM write_audit",
+                                             -1, &statement, nil), SQLITE_OK)
+            defer { sqlite3_finalize(statement) }
+            XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+            return Int(sqlite3_column_int64(statement, 0))
+        }
+        for _ in 0..<20 {
+            try database.cache(payload, key: "stable", fingerprint: "input-a")
+            try database.markRawReplayComplete(key: "replay", fingerprint: "file-a")
+        }
+        XCTAssertEqual(try updateCount(), 0)
+        try database.cache([4, 5, 6], key: "stable", fingerprint: "input-a")
+        try database.cache([4, 5, 6], key: "stable", fingerprint: "input-b")
+        try database.markRawReplayComplete(key: "replay", fingerprint: "file-b")
+        XCTAssertEqual(try updateCount(), 3)
+        XCTAssertNil(try database.cached([Int].self, key: "stable", fingerprint: "input-a"))
+        XCTAssertEqual(try database.cached([Int].self, key: "stable", fingerprint: "input-b"), [4, 5, 6])
+        XCTAssertEqual(try database.metadata("replay"), "file-b")
+        let reopened = try HistoryDatabase(url: url)
+        XCTAssertEqual(try reopened.cached([Int].self, key: "stable", fingerprint: "input-b"), [4, 5, 6])
+        XCTAssertEqual(try reopened.metadata("replay"), "file-b")
+    }
+
+    func testSteadyHistoryHydrationReusesOnlyUnchangedDurableSnapshot() throws {
+        let writer = HistoricalArchiveWriter(url: url.deletingPathExtension().appendingPathExtension("json"))
+        let external = try HistoryDatabase(url: writer.databaseURL)
+        let original = historySample(1000)
+        try external.commit([original])
+        func hydrate(_ incoming: [V18Sample] = []) throws -> [V18Sample] {
+            let done = expectation(description: "hydrate steady history")
+            var outcome: Result<[V18Sample], Error>?
+            writer.mergeReportingProgress(incoming) {
+                outcome = $0.map { $0.samples }
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+            return try XCTUnwrap(outcome).get()
+        }
+        XCTAssertEqual(try hydrate(), [original])
+        XCTAssertEqual(writer.hydrationCount, 1)
+        XCTAssertEqual(try hydrate([original]), [original])
+        XCTAssertEqual(writer.hydrationCount, 1)
+        let richer = historySample(1000, rr: [900, 910])
+        XCTAssertEqual(try hydrate([richer]), [richer])
+        XCTAssertEqual(writer.hydrationCount, 2, "Same-timestamp row upgrades invalidate the cache")
+        try external.commit([historySample(1001)])
+        XCTAssertEqual(try hydrate(), [richer, historySample(1001)])
+        XCTAssertEqual(writer.hydrationCount, 3, "External replay invalidates the cache")
+        XCTAssertEqual(try hydrate(), [richer, historySample(1001)])
+        XCTAssertEqual(writer.hydrationCount, 3)
+        let reopened = try HistoryDatabase(url: writer.databaseURL)
+        XCTAssertEqual(try reopened.recentSamples(), [richer, historySample(1001)])
+    }
+
     func testNightEndingTodayIncludesPreviousDaysPacketsInDailyFingerprint() throws {
         let midnight = (1_800_000_000 / 86400) * 86400
         let rows = ((midnight - 300)..<(midnight + 300)).map { historySample($0) }

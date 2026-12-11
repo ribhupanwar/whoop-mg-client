@@ -62,12 +62,15 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         XCTAssertEqual(try stored.recentSamples(), rows)
     }
 
-    func testHydratingMergeCountsOncePerCall() throws {
+    func testHydratingMergeReusesUnchangedWindowAndInvalidatesOnWrite() throws {
         let rows = (0..<5).map { fixture(1_800_000_000 + $0) }
         XCTAssertEqual(try hydrate(rows), rows)
         XCTAssertEqual(writer.hydrationCount, 1)
         XCTAssertEqual(try hydrate([]), rows)
-        XCTAssertEqual(writer.hydrationCount, 2)
+        XCTAssertEqual(writer.hydrationCount, 1, "Unchanged window must reuse the cached hydration")
+        let additional = fixture(1_800_000_005)
+        XCTAssertEqual(try hydrate([additional]), rows + [additional])
+        XCTAssertEqual(writer.hydrationCount, 2, "New durable sample must invalidate the cache")
     }
 
     func testIncrementalHydrationReusesWindowAndIncludesOutOfOrderCommit() throws {

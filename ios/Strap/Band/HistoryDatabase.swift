@@ -703,7 +703,7 @@ final class HistoryDatabase {
     }
     func cache<T: Encodable>(_ result: T, key: String, fingerprint: String) throws {
         let data = try encoder.encode(result)
-        let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result")
+        let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result WHERE analysis_checkpoint.fingerprint IS NOT excluded.fingerprint OR analysis_checkpoint.result IS NOT excluded.result")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
         bind(data, to: s, column: 3)
@@ -807,7 +807,8 @@ final class HistoryDatabase {
     }
     @discardableResult
     func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
-        try transaction { try insertLiveRR(rows) }
+        guard !rows.isEmpty else { return 0 }
+        return try transaction { try insertLiveRR(rows) }
     }
     func liveRRCount() throws -> Int {
         let statement = try prepare("SELECT COUNT(*) FROM live_rr_record")
@@ -2287,7 +2288,7 @@ final class HistoryDatabase {
     }
 
     private func setMetadata(_ key: String, value: String) throws {
-        let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE history_meta.value IS NOT excluded.value")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, value, -1, transient)
         guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }
