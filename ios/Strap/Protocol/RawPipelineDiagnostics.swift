@@ -360,6 +360,22 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var decodedByRoute: [String: Int] = [:]
     private(set) var rejectedByRoute: [String: Int] = [:]
 
+    // Connection-local observations only; optional preserves legacy exports.
+    // Do not merge live optical samples into historical respiratory bursts.
+    struct LiveOpticalEvidence: Equatable, Codable {
+        var quality = Gen5V20DrainQuality()
+        var cleanDriven25HzFrames = 0
+    }
+    private(set) var liveOpticalEvidence: LiveOpticalEvidence? = nil
+
+    mutating func recordLiveOptical(_ record: Gen5V20Record) {
+        var evidence = liveOpticalEvidence ?? LiveOpticalEvidence()
+        evidence.quality.record(record)
+        if record.hasCleanDriven25HzChannel { evidence.cleanDriven25HzFrames += 1 }
+        liveOpticalEvidence = evidence
+        recordDecoded("type43_v20")
+    }
+
     private(set) var rawIMUStartRequested = false
     private(set) var rawIMUStartAcknowledged = false
     private(set) var rawIMUStartFailed = false
