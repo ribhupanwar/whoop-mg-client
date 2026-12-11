@@ -7273,6 +7273,17 @@ final class BandLink: NSObject, ObservableObject {
             if type == 0x2B || type == 0x33 || type == 0x34 { publishNativeRoutes() }
         }
         var handledDataType = false
+        // Reference-derived live optical route. The raw capture above has
+        // already received this frame; this is bounded aggregate evidence.
+        // Do not queue it for historical ACKs, archive hydration or scoring.
+        if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 20 {
+            if let optical = Gen5V20Record.decodeLive(inner) {
+                pendingPipelineDiagnostics.recordLiveOptical(optical)
+            } else {
+                pendingPipelineDiagnostics.recordRejected("type43_v20_invalid")
+            }
+            handledDataType = true
+        }
         // Observe the exact R10 candidate passively. Do not divert existing
         // Type-40 processing on the strength of an unverified layout.
         if uuid == BandUUID.data, let rawR10 = Gen5R10RawCandidate.decodeVerifiedInner(inner) {
