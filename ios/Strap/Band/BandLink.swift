@@ -891,6 +891,18 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var isSavingHistory = false
     @Published private(set) var historyProgress: HistoryProgress?
     @Published private(set) var historySyncError: String?
+    @Published private var storedHistoryOffloadIncident: HistoryOffloadIncident?
+
+    var lastHistoryOffloadIncident: HistoryOffloadIncident? {
+        guard let incident = storedHistoryOffloadIncident, incident.belongs(to: preferredBandID) else { return nil }
+        return incident
+    }
+
+    var canRetryHistoryRecovery: Bool {
+        connectionPresentation == .ready && drainStartedAt == nil && historyAbortReason == nil
+            && !isSavingHistory && !isAnalyzingHistory && !clockPreflightPendingHistoryStart
+            && (historyRestartWork == nil || historyRepairCooldownUntil != nil)
+    }
     @Published private(set) var packetGapCount = 0
     @Published private(set) var duplicatePacketCount = 0
     @Published private(set) var missingPacketCount = 0
@@ -929,6 +941,8 @@ final class BandLink: NSObject, ObservableObject {
     private var transferStartedAt: Date?
     private var transferResourcesAtStart: HistoryProcessResources?
     private var transferBytes = 0
+    private var historyBytesAfterAcceptance = 0
+    private var historyRejectedDataCallbacks = 0
     @Published private(set) var historyTransferBytesPerSecond: Double = 0
     @Published private(set) var historyDurableRecords = 0
     private var lastCheckpointAt = Date.distantPast
@@ -984,6 +998,7 @@ final class BandLink: NSObject, ObservableObject {
         static let metricsSnapshot = "strap.band.metrics.snapshot.v1"
         static let reconciledBuildStamp = "strap.band.reconciled_build_stamp.v1"
         static let incompleteHistory = "strap.history.incomplete.v1"
+        static let historyOffloadIncident = "strap.history.offload.incident.v1"
         static let summary = "strap.capture.summary.v1"
         static let sleepAnalysis = "strap.sleep.analysis.v1"
         static let capturePath = "strap.capture.path.v1"
@@ -1856,6 +1871,12 @@ final class BandLink: NSObject, ObservableObject {
         rawIMUCaptureFeatureEnabled = UserDefaults.standard.bool(forKey: Keys.rawIMUCaptureFeatureEnabled)
         lastHistorySyncAt = UserDefaults.standard.object(forKey: "strap.history.lastComplete.v1") as? Date
         preferredBandID = UserDefaults.standard.string(forKey: Keys.preferredBandID)
+        if customCaptureDirectory == nil, customArchiveURL == nil,
+           let data = UserDefaults.standard.data(forKey: Keys.historyOffloadIncident),
+           let incident = try? JSONDecoder().decode(HistoryOffloadIncident.self, from: data),
+           incident.belongs(to: preferredBandID) {
+            storedHistoryOffloadIncident = incident
+        }
         if let id = preferredBandID {
             bondRecoveryPausedAt = UserDefaults.standard.object(forKey: Keys.bondRecoveryPausePrefix + id) as? Date
         }
@@ -4012,6 +4033,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Drop the saved choice without touching the current link; the next
     /// Connect picks whichever strap answers first.
     func forgetPreferredBand() {
+        clearHistoryOffloadIncident()
         preferredBandID = nil
         preferredBandName = nil
         firmwareRevision = nil
@@ -5209,6 +5231,7 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
             UserDefaults.standard.set(modelNumber, forKey: Keys.cachedModel)
             if previousPreferred != preferredBandID {
+                clearHistoryOffloadIncident()
                 historyRepairAttempts = 0
                 historyRepairCooldownUntil = nil
                 historySilentOffloadFailures = 0
@@ -5656,6 +5679,35 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("history startup SEND_HISTORICAL_DATA ATT write completed gen=\(generation)")
             self.finishCompletedDrainIfReady()
         })
+    }
+
+    /// Persist one bounded diagnostic receipt before abort/reconnect resets the
+    /// transfer state. No command or firmware write is issued here.
+    private func recordHistoryOffloadIncident(_ stage: HistoryOffloadIncident.Stage) {
+        guard let peer = peripheral?.identifier.uuidString, peer == preferredBandID,
+              pendingPairID == nil else { return }
+        let incident = HistoryOffloadIncident(
+            peerID: peer, observedAt: Date(), firmware: firmwareRevision, stage: stage,
+            requestWritten: historyRequestWrittenAt != nil,
+            requestAccepted: historyRequestAcceptedAt != nil,
+            reportedPages: historyRangePages, dataBytesDuringPass: transferBytes,
+            dataBytesAfterAcceptance: historyBytesAfterAcceptance,
+            rejectedDataCallbacks: historyRejectedDataCallbacks,
+            historicalFrames: historicalRecordFrames
+        )
+        storedHistoryOffloadIncident = incident
+        if customCaptureDirectory == nil, customArchiveURL == nil,
+           let encoded = try? JSONEncoder().encode(incident) {
+            UserDefaults.standard.set(encoded, forKey: Keys.historyOffloadIncident)
+        }
+        BLEDiagnosticLog.shared.log("history offload incident stage=\(stage.rawValue) \(incident.evidence)")
+    }
+
+    private func clearHistoryOffloadIncident() {
+        storedHistoryOffloadIncident = nil
+        if customCaptureDirectory == nil, customArchiveURL == nil {
+            UserDefaults.standard.removeObject(forKey: Keys.historyOffloadIncident)
+        }
     }
 
     /// Retry budget limits new attempts, not cleanup of an outstanding request.
@@ -6176,6 +6228,8 @@ final class BandLink: NSObject, ObservableObject {
         lastCheckpointCount = 0
         durableChunkPrefix = 0
         transferBytes = 0
+        historyBytesAfterAcceptance = 0
+        historyRejectedDataCallbacks = 0
         transferStartedAt = Date()
         transferResourcesAtStart = HistoryProcessResources.read()
         performanceMetrics.peakSampledProcessBytes = transferResourcesAtStart?.footprintBytes ?? 0
@@ -6304,15 +6358,20 @@ final class BandLink: NSObject, ObservableObject {
         ) {
             switch timeout {
             case .notificationReadiness:
+                recordHistoryOffloadIncident(.notificationReadiness)
                 recoverHistoryTransfer(reason: "history notifications not ready", requiresAbort: false)
             case .rangeWrite:
+                recordHistoryOffloadIncident(.rangeWrite)
                 recoverHistoryTransfer(reason: "history range query write not confirmed", requiresAbort: false)
             case .commandWrite:
+                recordHistoryOffloadIncident(.commandWrite)
                 recoverHistoryTransfer(reason: "history request write not confirmed")
             case .firmwareResponse:
+                recordHistoryOffloadIncident(.firmwareResponse)
                 recoverHistoryTransfer(reason: "history request has no firmware response",
                                        reconnectAfterAbort: timeout.reconnectAfterConfirmedAbort)
             case .firstFrame:
+                recordHistoryOffloadIncident(.firstFrame)
                 recoverHistoryTransfer(reason: "firmware accepted request but no history records arrived",
                                        reconnectAfterAbort: timeout.reconnectAfterConfirmedAbort)
             }
@@ -6336,6 +6395,7 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             if historicalRecordFrames == 0, let historyRangePages, historyRangePages > 0 {
+                recordHistoryOffloadIncident(.backlogWithoutRecords)
                 recoverHistoryTransfer(reason: "completion arrived without records despite reported backlog",
                                        reconnectAfterAbort: true)
                 return
@@ -7189,7 +7249,12 @@ final class BandLink: NSObject, ObservableObject {
 
     private func handleChunk(_ value: Data, uuid: CBUUID) {
         let charID = uuid.uuidString.lowercased()
-        if drainStartedAt != nil, uuid == BandUUID.data { transferBytes += value.count }
+        if drainStartedAt != nil, uuid == BandUUID.data {
+            transferBytes += value.count
+            if historyRequestAcceptedAt != nil {
+                historyBytesAfterAcceptance += value.count
+            }
+        }
         var wroteChunk = false
         var captureNotificationTime: Double?
         var rawNotificationTime: Double?
@@ -9319,6 +9384,10 @@ extension BandLink: CBPeripheralDelegate {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        if characteristic.uuid == BandUUID.data, peripheral === self.peripheral, drainStartedAt != nil,
+           error != nil || peripheral.state != .connected {
+            historyRejectedDataCallbacks += 1
+        }
         if characteristic.uuid == BandUUID.data, !rejectedDataCallbackLogged,
            (peripheral !== self.peripheral || error != nil || peripheral.state != .connected) {
             rejectedDataCallbackLogged = true
