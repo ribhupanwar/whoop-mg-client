@@ -6,7 +6,7 @@ final class HistoricalArchiveWriter {
     let databaseURL: URL
     private let legacyURL: URL
     private let captureDirectory: URL?
-    private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated, autoreleaseFrequency: .workItem)
     struct RevisionBatch: Equatable {
         let source: String
         let frames: [[UInt8]]
@@ -36,6 +36,7 @@ final class HistoricalArchiveWriter {
     private var extendedHydration: ExtendedHydration?
     private var pending: [Int: V18Sample] = [:]
     private var pendingRevisions: [String: [[UInt8]]] = [:]
+    private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
@@ -48,6 +49,24 @@ final class HistoricalArchiveWriter {
     private var streamingV26LastUnixBySource: [String: UInt32] = [:]
     private var streamingV20LastUnixBySource: [String: UInt32] = [:]
     private var pendingOpticalRebuildSources: Set<String> = []
+    private let opticalMaintenanceLock = NSLock()
+    private var opticalMaintenancePaused = false
+    private var allowsOpticalMaintenance: Bool {
+        opticalMaintenanceLock.lock()
+        defer { opticalMaintenanceLock.unlock() }
+        return !opticalMaintenancePaused
+    }
+
+    func setOpticalMaintenancePaused(_ paused: Bool) {
+        opticalMaintenanceLock.lock()
+        let changed = opticalMaintenancePaused != paused
+        opticalMaintenancePaused = paused
+        opticalMaintenanceLock.unlock()
+        if changed && !paused {
+            queue.async { self.scheduleCoalescedOpticalBurstRebuild() }
+        }
+    }
+
     private var scheduledOpticalRebuildWorkItem: DispatchWorkItem?
     private var lastOpticalRebuildErrorBySource: [String: Error] = [:]
 
@@ -256,7 +275,10 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 let db = try self.open()
-                if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(source: source) {
+                guard self.allowsOpticalMaintenance else { throw CancellationError() }
+                if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(
+                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                ) {
                     if ensured.didRebuildFromRaw {
                         self.streamingV26RespBySource[source] = ensured.v26
                         self.streamingV20RespBySource[source] = ensured.v20
@@ -281,7 +303,7 @@ final class HistoricalArchiveWriter {
                 )
             }
             if case .failure(let error) = result {
-                self.lastOpticalRebuildErrorBySource[source] = error
+                if !(error is CancellationError) { self.lastOpticalRebuildErrorBySource[source] = error }
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -327,7 +349,8 @@ final class HistoricalArchiveWriter {
     }
 
     private func scheduleCoalescedOpticalBurstRebuild() {
-        guard !pendingOpticalRebuildSources.isEmpty, scheduledOpticalRebuildWorkItem == nil else { return }
+        guard allowsOpticalMaintenance, !pendingOpticalRebuildSources.isEmpty,
+              scheduledOpticalRebuildWorkItem == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.scheduledOpticalRebuildWorkItem = nil
@@ -341,12 +364,14 @@ final class HistoricalArchiveWriter {
         scheduledOpticalRebuildWorkItem?.cancel()
         scheduledOpticalRebuildWorkItem = nil
         let sources = pendingOpticalRebuildSources.sorted()
-        guard !sources.isEmpty else { return }
+        guard allowsOpticalMaintenance, !sources.isEmpty else { return }
         let opened = try open()
         var firstError: Error?
         for source in sources {
             do {
-                if let ensured = try opened.ensureOpticalRespiratoryBurstsCurrent(source: source) {
+                if let ensured = try opened.ensureOpticalRespiratoryBurstsCurrent(
+                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                ) {
                     if ensured.didRebuildFromRaw {
                         streamingV26RespBySource[source] = ensured.v26
                         streamingV20RespBySource[source] = ensured.v20
@@ -356,6 +381,8 @@ final class HistoricalArchiveWriter {
                 }
                 pendingOpticalRebuildSources.remove(source)
                 lastOpticalRebuildErrorBySource.removeValue(forKey: source)
+            } catch is CancellationError {
+                return
             } catch {
                 BLEDiagnosticLog.shared.log("coalesced optical burst rebuild failed source=\(source) error=\(error.localizedDescription)")
                 lastOpticalRebuildErrorBySource[source] = error
@@ -486,7 +513,9 @@ final class HistoricalArchiveWriter {
             pending[sample.unix] = sample
         }
         for batch in revisionBatches where !batch.source.isEmpty && !batch.frames.isEmpty {
-            pendingRevisions[batch.source, default: []].append(contentsOf: batch.frames)
+            for frame in batch.frames where pendingRevisionKeys[batch.source, default: []].insert(frame).inserted {
+                pendingRevisions[batch.source, default: []].append(frame)
+            }
         }
         let orderedRevisionBatches = pendingRevisions
             .keys.sorted()
@@ -518,6 +547,7 @@ final class HistoricalArchiveWriter {
             if progress.changed > 0 { extendedHydration = nil }
             pending.removeAll(keepingCapacity: true)
             pendingRevisions.removeAll(keepingCapacity: true)
+            pendingRevisionKeys.removeAll(keepingCapacity: true)
 
             // Maintain derived optical respiratory bursts after durable Phase 1 commit so raw durability
             // and BLE ACK progress never stall or lose state. Identical retransmissions insert zero new
@@ -534,7 +564,7 @@ final class HistoricalArchiveWriter {
                     continue
                 }
 
-                if wasDirtyOrStale {
+                if wasDirtyOrStale || !allowsOpticalMaintenance {
                     streamingV26RespBySource[batch.source] = nil
                     streamingV20RespBySource[batch.source] = nil
                     pendingOpticalRebuildSources.insert(batch.source)

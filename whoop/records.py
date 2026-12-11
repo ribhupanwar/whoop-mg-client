@@ -181,6 +181,51 @@ class V18Sample:
     status_word: int | None = None
     status_word_1: int | None = None
     status_word_2: int | None = None
+    # Exact layout, not an interpretation of unknown values. Mirrors Swift.
+    auxiliary_diagnostic_bytes: tuple[int, ...] | None = None
+
+    def auxiliary_byte(self, offset: int) -> int | None:
+        offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+        if self.auxiliary_diagnostic_bytes is None or offset not in offsets:
+            return None
+        return self.auxiliary_diagnostic_bytes[offsets.index(offset)]
+
+    def _auxiliary_word(self, offset: int) -> int | None:
+        lo, hi = self.auxiliary_byte(offset), self.auxiliary_byte(offset + 1)
+        return None if lo is None or hi is None else lo | (hi << 8)
+
+    @property
+    def packed_rr_raw(self) -> int | None:
+        return self._auxiliary_word(30)
+
+    @property
+    def cardiac_status_raw(self) -> int | None:
+        return self.auxiliary_byte(32)
+
+    @property
+    def alternate_step_counter_raw(self) -> int | None:
+        return self._auxiliary_word(53)
+
+    @property
+    def step_override_candidate(self) -> bool | None:
+        raw = self.auxiliary_byte(56)
+        return {0: False, 0x10: True}.get(raw)
+
+    @property
+    def photodiode_mean_b_raw(self) -> int | None:
+        return self.auxiliary_byte(98)
+
+    @property
+    def photodiode_mean_a_raw(self) -> int | None:
+        return self.auxiliary_byte(99)
+
+    @property
+    def available_psnr_b(self) -> int | None:
+        return None if self.psnr_b == -128 else self.psnr_b
+
+    @property
+    def available_psnr_a(self) -> int | None:
+        return None if self.psnr_a == -128 else self.psnr_a
 
     @property
     def unix(self) -> int:
@@ -206,6 +251,32 @@ class V18Sample:
     def step_counter(self) -> int | None:
         """Alias for step_motion_counter to match Swift V18Sample property naming."""
         return self.step_motion_counter
+
+    @property
+    def alternate_source_hold_bit(self) -> bool | None:
+        return None if self.hr_quality_flags is None else bool(self.hr_quality_flags & 0x20)
+
+    @property
+    def quality_bit6_raw(self) -> int | None:
+        return None if self.hr_quality_flags is None else (self.hr_quality_flags >> 6) & 1
+
+    @property
+    def additional_state_raw(self) -> int | None:
+        return None if self.sleep_state_byte is None else (self.sleep_state_byte >> 6) & 3
+
+    @property
+    def hardware_step_counter_candidate(self) -> int | None:
+        override = self.step_override_candidate
+        alternate = self.alternate_step_counter_raw
+        if override is None or alternate is None:
+            return None
+        if override:
+            return alternate
+        return self.step_motion_counter if alternate == 0 else None
+
+    @property
+    def software_step_counter_candidate(self) -> int | None:
+        return self.step_motion_counter if self.step_override_candidate is True else None
 
     @property
     def optical_saturated(self) -> bool | None:
@@ -369,6 +440,9 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         status_word=_u16(inner, 67),
         status_word_1=_u16(inner, 69),
         status_word_2=_u16(inner, 71),
+        auxiliary_diagnostic_bytes=tuple(inner[i] for i in
+            (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99))
+            if len(inner) == 112 else None,
     )
 
 
@@ -717,6 +791,35 @@ class V22QueuedOptical:
     def is_retained_channel(self) -> bool:
         return self.channel != 0
 
+    # R22 v9/sub0 reference-defined raw bit groups, not physical units.
+    @property
+    def metadata_group_raw(self) -> int:
+        return self.packed_metadata & 3
+
+    @property
+    def metadata_bit2_raw(self) -> int:
+        return (self.packed_metadata >> 2) & 1
+
+    @property
+    def metadata_bit3_raw(self) -> int:
+        return (self.packed_metadata >> 3) & 1
+
+    @property
+    def metadata_bits4_to5_raw(self) -> int:
+        return (self.packed_metadata >> 4) & 3
+
+    @property
+    def metadata_bits6_to7_raw(self) -> int:
+        return (self.packed_metadata >> 6) & 3
+
+    @property
+    def metadata_bits8_to11_raw(self) -> int:
+        return (self.packed_metadata >> 8) & 15
+
+    @property
+    def metadata_upper_nibble_raw(self) -> int:
+        return (self.packed_metadata >> 12) & 15
+
 
 @dataclass
 class V22OpticalWindow:
@@ -751,6 +854,21 @@ class V22TaggedFields:
     acceleration_axes_g: list[list[float]]
 
 
+@dataclass(frozen=True)
+class V22QueuedWireFields:
+    prefix_word_raw: int
+    prefix_halfword_raw: int
+    numeric_field_raw: int
+    anchor_bits: int
+    deltas_raw: tuple[int, ...]
+    suffix_word_raw: int
+    packed_metadata_raw: int
+    flag_raw: int
+    reserved_byte_raw: int
+    channel_raw: int
+    opaque_tail: bytes
+
+
 @dataclass
 class V22ResearchRecord:
     header: RecordHeader
@@ -760,6 +878,22 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def queued_wire_fields(self) -> V22QueuedWireFields | None:
+        body = self.raw_body
+        if len(body) != 163 or body[:2] != b"\x09\x00" or body[120] > 5:
+            return None
+        return V22QueuedWireFields(
+            struct.unpack_from("<I", body, 2)[0],
+            struct.unpack_from("<H", body, 6)[0],
+            struct.unpack_from("<H", body, 8)[0],
+            struct.unpack_from("<I", body, 10)[0],
+            struct.unpack_from("<49h", body, 14),
+            struct.unpack_from("<I", body, 112)[0],
+            struct.unpack_from("<H", body, 116)[0],
+            body[118], body[119], body[120], body[121:163],
+        )
 
     @property
     def queued_optical(self) -> V22QueuedOptical | None:

@@ -17,6 +17,7 @@ struct BandCommandResult: Equatable, Codable {
         case 0x0B: return "GET_CLOCK"
         case 0x0E: return "BROADCAST_HR"
         case 0x13: return "BUZZ"
+        case 0x14: return "ABORT_HISTORICAL_TRANSMITS"
         case 0x16: return "SEND_HISTORICAL_DATA"
         case 0x17: return "HISTORICAL_DATA_ACK"
         case 0x1A: return "GET_BATTERY_LEVEL"

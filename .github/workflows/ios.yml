@@ -178,6 +178,9 @@ jobs:
                       "source revision": info.get("StrapBuildRevision") == revision,
                       "release version": bool(info.get("CFBundleShortVersionString") and info.get("CFBundleVersion")),
                       "Bluetooth background mode": "bluetooth-central" in info.get("UIBackgroundModes", []),
+                      "history background mode": "processing" in info.get("UIBackgroundModes", []),
+                      "history task identifier": "com.ribhupanwar.strap.history-sync" in
+                          info.get("BGTaskSchedulerPermittedIdentifiers", []),
                       "live activity support": info.get("NSSupportsLiveActivities") is True,
                       "steps widget": app + "PlugIns/StrapWorkoutWidget.appex/Info.plist" in names,
                       "Watch companion layout": (watch in names) == includes_watch,

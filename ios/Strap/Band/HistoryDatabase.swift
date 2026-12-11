@@ -1824,7 +1824,8 @@ final class HistoryDatabase {
         source: String,
         revision: Int,
         dirtyMinUnix: UInt32,
-        dirtyMaxUnix: UInt32
+        dirtyMaxUnix: UInt32,
+        shouldContinue: () -> Bool
     ) throws -> ContiguousRunLookup {
         let probeMin = dirtyMinUnix > 0 ? dirtyMinUnix - 1 : 0
         let probeMax = dirtyMaxUnix < UInt32.max ? dirtyMaxUnix + 1 : UInt32.max
@@ -1856,6 +1857,7 @@ final class HistoryDatabase {
         sqlite3_bind_int64(downStmt, 3, Int64(runStart))
         var steps = 0
         while true {
+            guard shouldContinue() else { throw CancellationError() }
             let status = sqlite3_step(downStmt)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
@@ -1878,6 +1880,7 @@ final class HistoryDatabase {
         sqlite3_bind_int64(upStmt, 3, Int64(runEnd))
         steps = 0
         while true {
+            guard shouldContinue() else { throw CancellationError() }
             let status = sqlite3_step(upStmt)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
@@ -1919,32 +1922,19 @@ final class HistoryDatabase {
         v26Resp: inout V26RespiratoryEvidence,
         v20Resp: inout V20OpticalRespiratoryEvidence,
         retainedV26: inout [V26RespiratoryEvidence.Candidate],
-        retainedV20: inout [V20OpticalRespiratoryEvidence.Candidate]
+        retainedV20: inout [V20OpticalRespiratoryEvidence.Candidate],
+        shouldContinue: () -> Bool
     ) throws {
-        var conflictSQL = "SELECT DISTINCT epoch FROM revision_evidence_conflict WHERE source = ? AND revision = ?"
-        if minEpoch != nil { conflictSQL += " AND epoch >= ?" }
-        if maxEpoch != nil { conflictSQL += " AND epoch <= ?" }
-        var conflictedEpochs = Set<UInt32>()
-        do {
-            let cSt = try prepare(conflictSQL)
-            defer { sqlite3_finalize(cSt) }
-            var cIdx: Int32 = 1
-            sqlite3_bind_text(cSt, cIdx, source, -1, transient); cIdx += 1
-            sqlite3_bind_int(cSt, cIdx, Int32(revision)); cIdx += 1
-            if let minEpoch { sqlite3_bind_int64(cSt, cIdx, Int64(minEpoch)); cIdx += 1 }
-            if let maxEpoch { sqlite3_bind_int64(cSt, cIdx, Int64(maxEpoch)); cIdx += 1 }
-            while true {
-                let cStatus = sqlite3_step(cSt)
-                if cStatus == SQLITE_DONE { break }
-                guard cStatus == SQLITE_ROW else { throw failure() }
-                conflictedEpochs.insert(UInt32(max(0, sqlite3_column_int64(cSt, 0))))
-            }
-        }
-
-        var sql = "SELECT payload FROM revision_evidence WHERE source = ? AND revision = ?"
-        if minEpoch != nil { sql += " AND epoch >= ?" }
-        if maxEpoch != nil { sql += " AND epoch <= ?" }
-        sql += " ORDER BY epoch ASC, subsec ASC, sequence ASC"
+        var sql = """
+            SELECT raw.payload, EXISTS (
+                SELECT 1 FROM revision_evidence_conflict AS conflict
+                WHERE conflict.source = raw.source AND conflict.revision = raw.revision
+                  AND conflict.epoch = raw.epoch
+            ) FROM revision_evidence AS raw WHERE raw.source = ? AND raw.revision = ?
+            """
+        if minEpoch != nil { sql += " AND raw.epoch >= ?" }
+        if maxEpoch != nil { sql += " AND raw.epoch <= ?" }
+        sql += " ORDER BY raw.epoch ASC, raw.subsec ASC, raw.sequence ASC"
 
         let st = try prepare(sql)
         defer { sqlite3_finalize(st) }
@@ -1986,6 +1976,7 @@ final class HistoryDatabase {
         }
 
         while true {
+            guard shouldContinue() else { throw CancellationError() }
             let status = sqlite3_step(st)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
@@ -1999,7 +1990,7 @@ final class HistoryDatabase {
                     flushCurrent()
                 }
                 curUnix = rec.header.unix; curV20Rec = rec; curBytes = bytes
-                if conflictedEpochs.contains(rec.header.unix) { curConflicted = true }
+                curConflicted = sqlite3_column_int(st, 1) != 0
             } else if revision == 26, let rec = Gen5V26Record.decode(bytes) {
                 if let pending = curUnix {
                     if rec.header.unix == pending {
@@ -2009,7 +2000,7 @@ final class HistoryDatabase {
                     flushCurrent()
                 }
                 curUnix = rec.header.unix; curV26Rec = rec; curBytes = bytes
-                if conflictedEpochs.contains(rec.header.unix) { curConflicted = true }
+                curConflicted = sqlite3_column_int(st, 1) != 0
             }
         }
         flushCurrent()
@@ -2020,7 +2011,8 @@ final class HistoryDatabase {
         rebuiltMaxEndV20: UInt32?,
         rebuiltMaxEndV26: UInt32?,
         v20Resp: inout V20OpticalRespiratoryEvidence,
-        v26Resp: inout V26RespiratoryEvidence
+        v26Resp: inout V26RespiratoryEvidence,
+        shouldContinue: () -> Bool
     ) throws {
         if let rebuiltMaxEndV20,
            let latest = try revisionEvidenceLatest(source: source, revision: 20),
@@ -2039,7 +2031,8 @@ final class HistoryDatabase {
                 v26Resp: &dummyV26,
                 v20Resp: &tailV20,
                 retainedV26: &dummyR26,
-                retainedV20: &dummyR20
+                retainedV20: &dummyR20,
+                shouldContinue: shouldContinue
             )
             v20Resp = tailV20
         }
@@ -2060,7 +2053,8 @@ final class HistoryDatabase {
                 v26Resp: &tailV26,
                 v20Resp: &dummyV20,
                 retainedV26: &dummyR26,
-                retainedV20: &dummyR20
+                retainedV20: &dummyR20,
+                shouldContinue: shouldContinue
             )
             v26Resp = tailV26
         }
@@ -2074,7 +2068,8 @@ final class HistoryDatabase {
         source: String,
         recipe: Int = HistoryDatabase.opticalRespiratoryBurstRecipe,
         maxPerRevision: Int = 2048,
-        dirtyRange: (minUnix: UInt32, maxUnix: UInt32)? = nil
+        dirtyRange: (minUnix: UInt32, maxUnix: UInt32)? = nil,
+        shouldContinue: () -> Bool = { true }
     ) throws -> (v26: V26RespiratoryEvidence, v20: V20OpticalRespiratoryEvidence) {
         guard !source.isEmpty else { return (V26RespiratoryEvidence(), V20OpticalRespiratoryEvidence()) }
         let cap = max(64, min(maxPerRevision, 4096))
@@ -2104,7 +2099,8 @@ final class HistoryDatabase {
             if let (dMin, dMax) = rangeToUse, recorded == recipe {
                 for rev in [20, 26] {
                     let bounds = try contiguousOpticalRunBounds(
-                        source: source, revision: rev, dirtyMinUnix: dMin, dirtyMaxUnix: dMax
+                        source: source, revision: rev, dirtyMinUnix: dMin, dirtyMaxUnix: dMax,
+                        shouldContinue: shouldContinue
                     )
                     switch bounds {
                     case .empty:
@@ -2131,7 +2127,8 @@ final class HistoryDatabase {
                             v26Resp: &v26Resp,
                             v20Resp: &v20Resp,
                             retainedV26: &retainedV26,
-                            retainedV20: &retainedV20
+                            retainedV20: &retainedV20,
+                            shouldContinue: shouldContinue
                         )
                     case .exceededBound:
                         let minEpoch = try boundedMinEpochForRevision(source: source, revision: rev)
@@ -2150,7 +2147,8 @@ final class HistoryDatabase {
                                 v26Resp: &v26Resp,
                                 v20Resp: &v20Resp,
                                 retainedV26: &retainedV26,
-                                retainedV20: &retainedV20
+                                retainedV20: &retainedV20,
+                                shouldContinue: shouldContinue
                             )
                         }
                     }
@@ -2174,11 +2172,13 @@ final class HistoryDatabase {
                         v26Resp: &v26Resp,
                         v20Resp: &v20Resp,
                         retainedV26: &retainedV26,
-                        retainedV20: &retainedV20
+                        retainedV20: &retainedV20,
+                        shouldContinue: shouldContinue
                     )
                 }
             }
 
+            guard shouldContinue() else { throw CancellationError() }
             _ = try upsertOpticalRespiratoryBursts(
                 source: source,
                 v26: retainedV26,
@@ -2193,7 +2193,8 @@ final class HistoryDatabase {
                 rebuiltMaxEndV20: partialEndV20,
                 rebuiltMaxEndV26: partialEndV26,
                 v20Resp: &v20Resp,
-                v26Resp: &v26Resp
+                v26Resp: &v26Resp,
+                shouldContinue: shouldContinue
             )
         }
         return (v26Resp, v20Resp)
@@ -2204,9 +2205,11 @@ final class HistoryDatabase {
     @discardableResult
     func ensureOpticalRespiratoryBurstsCurrent(
         source: String,
-        targetRecipe: Int = HistoryDatabase.opticalRespiratoryBurstRecipe
+        targetRecipe: Int = HistoryDatabase.opticalRespiratoryBurstRecipe,
+        shouldContinue: () -> Bool = { true }
     ) throws -> (didRebuildFromRaw: Bool, v26: V26RespiratoryEvidence, v20: V20OpticalRespiratoryEvidence)? {
         guard !source.isEmpty else { return nil }
+        guard shouldContinue() else { throw CancellationError() }
         let recorded = try opticalRespiratoryBurstRecipe(source: source)
         let dirty = try opticalRespiratoryBurstDirtyState(source: source)
         guard recorded != targetRecipe || dirty != nil else { return nil }
@@ -2220,7 +2223,8 @@ final class HistoryDatabase {
             let rebuilt = try rebuildOpticalRespiratoryBurstsFromRevisionEvidence(
                 source: source,
                 recipe: targetRecipe,
-                dirtyRange: dirtyRange
+                dirtyRange: dirtyRange,
+                shouldContinue: shouldContinue
             )
             return (true, rebuilt.v26, rebuilt.v20)
         }

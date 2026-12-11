@@ -64,6 +64,57 @@ class TestHeader(unittest.TestCase):
         self.assertIsNone(parse_header(b"\x2f\x12"))
 
 
+class TestV18AuxiliaryDiagnostics(unittest.TestCase):
+    def test_reference_counter_source_and_hold_bits(self):
+        frame = bytearray(REAL_V18)
+        frame[28], frame[73], frame[56] = 0x60, 0xC0, 0x10
+        struct.pack_into("<H", frame, 49, 12)
+        struct.pack_into("<H", frame, 53, 99)
+        sample = decode_v18(bytes(frame))
+        self.assertEqual(sample.hardware_step_counter_candidate, 99)
+        self.assertEqual(sample.software_step_counter_candidate, 12)
+        self.assertEqual(sample.step_motion_counter, 12)
+        self.assertFalse(sample.ir_source_selected)
+        self.assertTrue(sample.alternate_source_hold_bit)
+        self.assertEqual(sample.quality_bit6_raw, 1)
+        self.assertEqual(sample.additional_state_raw, 3)
+        frame[56] = 0
+        self.assertIsNone(decode_v18(bytes(frame)).hardware_step_counter_candidate)
+        struct.pack_into("<H", frame, 53, 0)
+        self.assertEqual(decode_v18(bytes(frame)).hardware_step_counter_candidate, 12)
+        self.assertIsNone(decode_v18(bytes(frame)).software_step_counter_candidate)
+
+    def test_raw_fields_and_sentinel_without_changing_metrics(self):
+        frame = bytearray(REAL_V18)
+        frame[24], frame[26], frame[27] = 7, 22, 33
+        frame[30:32] = b"\x34\x12"
+        frame[32] = 193
+        frame[53:55] = b"\xfe\x12"
+        frame[56] = 0x10
+        frame[97:102] = bytes((3, 77, 99, 128, 246))
+        old = decode_v18(REAL_V18)
+        value = decode_v18(bytes(frame))
+        self.assertEqual(value.auxiliary_byte(24), 7)
+        self.assertEqual(value.auxiliary_byte(26), 22)
+        self.assertEqual(value.auxiliary_byte(27), 33)
+        self.assertEqual(value.packed_rr_raw, 0x1234)
+        self.assertEqual(value.cardiac_status_raw, 193)
+        self.assertEqual(value.alternate_step_counter_raw, 0x12FE)
+        self.assertIs(value.step_override_candidate, True)
+        self.assertEqual(value.auxiliary_byte(97), 3)
+        self.assertEqual(value.photodiode_mean_b_raw, 77)
+        self.assertEqual(value.photodiode_mean_a_raw, 99)
+        self.assertEqual(value.psnr_b, -128)
+        self.assertIsNone(value.available_psnr_b)
+        self.assertEqual(value.available_psnr_a, -10)
+        self.assertEqual(value.heart_rate, old.heart_rate)
+        self.assertEqual(value.rr_intervals_ms, old.rr_intervals_ms)
+        self.assertEqual(value.step_motion_counter, old.step_motion_counter)
+        frame[56] = 255
+        self.assertIsNone(decode_v18(bytes(frame)).step_override_candidate)
+        self.assertIsNone(decode_v18(bytes(frame[:109])).auxiliary_diagnostic_bytes)
+
+
 class TestSpo2Candidate(unittest.TestCase):
     def test_in_band_values_are_candidates(self):
         for raw in (70, 95, 100):
@@ -699,6 +750,41 @@ class TestV20(unittest.TestCase):
 
 
 class TestV22(unittest.TestCase):
+    def test_queued_wire_fields_preserve_all_body_regions(self):
+        buf = bytearray(V22_INNER_LEN)
+        buf[0], buf[1], buf[13] = 47, 22, 9
+        struct.pack_into("<IHHIh", buf, 15, 0x12345678, 0xABCD, 0xBEEF, 0xFFFFFFFF, -32768)
+        struct.pack_into("<IHBBB", buf, 125, 0x01020304, 0x0C0A, 1, 0xA5, 5)
+        buf[134:176] = bytes(range(42))
+        record = decode_v22(bytes(buf))
+        wire = record.queued_wire_fields
+        self.assertEqual((wire.prefix_word_raw, wire.prefix_halfword_raw,
+                          wire.numeric_field_raw, wire.anchor_bits),
+                         (0x12345678, 0xABCD, 0xBEEF, 0xFFFFFFFF))
+        self.assertEqual(wire.deltas_raw, (-32768,) + (0,) * 48)
+        self.assertEqual((wire.suffix_word_raw, wire.packed_metadata_raw,
+                          wire.flag_raw, wire.reserved_byte_raw, wire.channel_raw),
+                         (0x01020304, 0x0C0A, 1, 0xA5, 5))
+        self.assertEqual(wire.opaque_tail, bytes(range(42)))
+        self.assertEqual(record.queued_optical.metadata_bit3_raw, 1)
+        buf[14] = 1
+        self.assertIsNone(decode_v22(bytes(buf)).queued_wire_fields)
+
+    def test_version9_packed_metadata_preserves_raw_and_ambiguous_availability(self):
+        buf = bytearray(V22_INNER_LEN)
+        buf[0], buf[1], buf[13], buf[133] = 0x2F, V22, 9, 5
+        struct.pack_into("<H", buf, 129, 0xABE6)
+        q = decode_v22(bytes(buf)).queued_optical
+        self.assertIsNotNone(q)
+        self.assertEqual(q.packed_metadata, 0xABE6)
+        self.assertEqual((q.metadata_group_raw, q.metadata_bit2_raw,
+            q.metadata_bits4_to5_raw, q.metadata_bits6_to7_raw,
+            q.metadata_bits8_to11_raw, q.metadata_upper_nibble_raw), (2, 1, 2, 3, 11, 10))
+        struct.pack_into("<H", buf, 129, 0x0C02)
+        self.assertIsNotNone(decode_v22(bytes(buf)).queued_optical)
+        buf[14] = 1
+        self.assertIsNone(decode_v22(bytes(buf)).queued_optical)
+
     def test_decode_v22_valid_telemetry(self):
         buf = bytearray(V22_INNER_LEN)
         buf[0] = 0x2F
