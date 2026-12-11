@@ -53,6 +53,7 @@ def audit(data):
     tx = {}
     hello = None
     send_ok = False
+    send_confirmed = False
     start_marker = end_marker = False
     source_fields = {}
     tracker = PendingAckTracker()
@@ -81,11 +82,16 @@ def audit(data):
             op, seq = row["opcode"], row["seq"]
             wire = bytes.fromhex(row["frame"])
             inner = parse_frame(wire, GEN5_PROFILE)
-            if inner is None or len(inner) < 3 or tuple(inner[:3]) != (0x23, seq, op):
+            if (inner is None or wire[4:6] != b"\x00\x01" or len(inner) < 3
+                    or tuple(inner[:3]) != (0x23, seq, op)):
                 raise ValueError("Command identity/CRC mismatch")
             if seq in tx:
                 raise ValueError("Ambiguous reused command sequence")
             tx[seq] = op
+            if op == 22:
+                if active is not None:
+                    raise ValueError("New history request inside open burst")
+                send_ok = False
             continue
         if kind != "chunk":
             continue  # asserted parsed mirrors never count as wire evidence
@@ -101,7 +107,8 @@ def audit(data):
         buf = buffers.setdefault(uuid, bytearray())
         buf.extend(raw)
         while len(buf) >= 8:
-            if buf[0] != 0xAA or buf[1] != 1 or not GEN5_PROFILE.header_valid(buf):
+            if (buf[0] != 0xAA or buf[1] != 1 or buf[4:6] != b"\x01\x00"
+                    or not GEN5_PROFILE.header_valid(buf)):
                 raise ValueError("Invalid Gen5 header; no resynchronization allowed")
             declared = int.from_bytes(buf[2:4], "little")
             if declared < 8 or declared % 4 or declared + 8 > 65535:
@@ -124,6 +131,11 @@ def audit(data):
                         hello = ack.hello_info
                     elif ack.opcode == 22:
                         send_ok = True
+                        send_confirmed = True
+                    elif ack.opcode == 20:
+                        if active is not None:
+                            raise ValueError("Aborted open history burst")
+                        send_ok = False
                 continue
             if uuid != GEN5.data.lower():
                 continue
@@ -138,7 +150,7 @@ def audit(data):
                 count = int.from_bytes(inner[9:13], "little")
                 token = inner[13:21].hex()
                 if active is None:
-                    if prior.get(token) != count:
+                    if not send_ok or prior.get(token) != count:
                         raise ValueError("Unscoped or inconsistent END marker")
                     end_repeats += 1
                     continue
@@ -171,7 +183,7 @@ def audit(data):
                 raise ValueError(f"Unclassified data route type {typ:#x}")
     if not start_marker or not end_marker or active is not None or any(buffers.values()):
         raise ValueError("Incomplete session, open burst or fragmented tail")
-    if not hello or not send_ok or not bursts:
+    if not hello or not send_confirmed or not bursts:
         raise ValueError("Missing correlated HELLO/SEND or complete burst")
     if hello["firmware_version"] != source_fields["firmware"]:
         raise ValueError("Firmware identity mismatch")
@@ -233,7 +245,14 @@ def bundle(input_path, output_dir):
             raise OSError("SQLite integrity check failed")
         if con.execute("PRAGMA foreign_key_check").fetchall():
             raise OSError("SQLite foreign-key integrity failed")
+        if con.execute("SELECT identity,input_sha256 FROM source").fetchall() != [
+                (json.dumps(result["source"], sort_keys=True), result["input_sha256"])]:
+            raise OSError("SQLite source readback mismatch")
         for burst in result["bursts"]:
+            if con.execute("SELECT declared,start_wire,end_wire FROM bursts WHERE token=?",
+                           (burst["token"],)).fetchall() != [
+                    (burst["declared"], burst["start"], burst["end"])]:
+                raise OSError("SQLite burst boundary readback mismatch")
             rows = con.execute("SELECT inner,wire,sha256 FROM frames WHERE token=? ORDER BY ordinal",
                                (burst["token"],)).fetchall()
             expected = [(i, w, sha(w)) for i, w in burst["frames"]]
