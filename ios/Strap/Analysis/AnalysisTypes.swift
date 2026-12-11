@@ -417,6 +417,17 @@ struct DayMetrics: Identifiable, Equatable, Codable {
 
     var id: String { dateKey }
 
+    /// The existing Health Monitor temperature gate, shared with same-night
+    /// persistence so a legacy zero/insufficient coverage count cannot block
+    /// a newly available reading. The nightly estimator is unchanged.
+    var qualifiedSkinTemperature: Double? {
+        guard sleepDurationReliable == true, (skinTemperatureSeconds ?? 0) >= 300,
+              skinTemperatureSource == NightTemperature.source,
+              let value = skinTemperatureC, value.isFinite,
+              (20...43).contains(value) else { return nil }
+        return value
+    }
+
     var qualifiedOxygenCandidate: Double? {
         guard oxygenCandidateRecipe == OxygenHighSignalEvidence.recipe,
               let start = sleepStartUnix, let end = sleepEndUnix, start <= end,

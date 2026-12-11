@@ -30,6 +30,195 @@ enum RawIMUCommandSequence {
     }
 }
 
+/// Bounded, passive byte evidence. Full raw capture remains the source of
+/// truth: this is a sampled runtime summary, not a census or a new decoder.
+/// Never add a database write or waveform copy to the BLE frame callback.
+struct RawByteEvidence: Equatable, Codable {
+    static let maxLayouts = 64
+    static let maxTrackedOffsets = 16_384
+    static let maximumFullLayoutLength = 4096
+    static let initialSamples = 16
+    static let sampleStride = 64
+
+    struct OffsetEvidence: Equatable, Codable {
+        var minimum = 255
+        var maximum = 0
+        var nonzero = 0
+        // Four bit masks represent the exact observed set of UInt8 values.
+        var seen0: UInt64 = 0
+        var seen1: UInt64 = 0
+        var seen2: UInt64 = 0
+        var seen3: UInt64 = 0
+
+        var distinctValues: Int {
+            seen0.nonzeroBitCount + seen1.nonzeroBitCount +
+            seen2.nonzeroBitCount + seen3.nonzeroBitCount
+        }
+
+        mutating func observe(_ byte: UInt8) {
+            let value = Int(byte)
+            minimum = min(minimum, value)
+            maximum = max(maximum, value)
+            if value != 0 { nonzero += 1 }
+            let bit: UInt64 = 1 << (value & 63)
+            switch value >> 6 {
+            case 0: seen0 |= bit
+            case 1: seen1 |= bit
+            case 2: seen2 |= bit
+            default: seen3 |= bit
+            }
+        }
+    }
+
+    /// Sampled, non-causal comparisons of exact R18 raw fields.
+    /// These are diagnostics only: no quality threshold or physiological unit is inferred.
+    struct V18RelationshipEvidence: Equatable, Codable {
+        struct Group: Equatable, Codable {
+            var frames = 0
+            var framesWithValidDeclaredRR = 0
+            var framesWithAnyPSNRUnavailable = 0
+            var framesWithBothPSNRUnavailable = 0
+            var framesWithInBandOxygenCandidate = 0
+
+            mutating func observe(validRR: Bool, unavailableA: Bool, unavailableB: Bool,
+                                  inBandOxygen: Bool) {
+                frames += 1
+                if validRR { framesWithValidDeclaredRR += 1 }
+                if unavailableA || unavailableB { framesWithAnyPSNRUnavailable += 1 }
+                if unavailableA && unavailableB { framesWithBothPSNRUnavailable += 1 }
+                if inBandOxygen { framesWithInBandOxygenCandidate += 1 }
+            }
+        }
+
+        var frames = 0
+        var bit24And28Bit6Matches = 0
+        var bit27And73StateGroupMatches = 0
+        var byte32Equals255 = Group()
+        var byte32Other = Group()
+        var byte97EqualsZero = Group()
+        var byte97Nonzero = Group()
+
+        mutating func observe(_ inner: [UInt8]) {
+            guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return }
+            frames += 1
+            if (inner[24] & 0x40) == (inner[28] & 0x40) { bit24And28Bit6Matches += 1 }
+            if ((inner[27] >> 5) & 3) == ((inner[73] >> 4) & 3) {
+                bit27And73StateGroupMatches += 1
+            }
+
+            // Inspect only declared RR slots (inner 16...23, NOT inner 24...31).
+            // Count the presence of any usable declared beat, not a quality score.
+            let count = Int(inner[15])
+            var validRR = false
+            if (1...4).contains(count) {
+                for index in 0..<count {
+                    let offset = 16 + index * 2
+                    let raw = UInt16(inner[offset]) | (UInt16(inner[offset + 1]) << 8)
+                    if (200...3000).contains(Int(Int16(bitPattern: raw))) {
+                        validRR = true
+                        break
+                    }
+                }
+            }
+            let unavailableA = inner[101] == 0x80
+            let unavailableB = inner[100] == 0x80
+            let inBandOxygen = (70...100).contains(Int(inner[74]))
+            if inner[32] == 255 {
+                byte32Equals255.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            } else {
+                byte32Other.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            }
+            if inner[97] == 0 {
+                byte97EqualsZero.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            } else {
+                byte97Nonzero.observe(validRR: validRR, unavailableA: unavailableA,
+                    unavailableB: unavailableB, inBandOxygen: inBandOxygen)
+            }
+        }
+    }
+
+    struct Layout: Equatable, Codable {
+        let offsets: [Int]
+        var observations: [OffsetEvidence]
+        var framesSeen = 0
+        var framesSampled = 0
+        // Optional so older exported layouts decode without these counters.
+        var v18Relationships: V18RelationshipEvidence? = nil
+
+        init(offsets: [Int]) {
+            self.offsets = offsets
+            observations = Array(repeating: OffsetEvidence(), count: offsets.count)
+        }
+
+        mutating func observe(_ inner: [UInt8]) {
+            framesSeen += 1
+            guard !offsets.isEmpty,
+                  framesSeen <= RawByteEvidence.initialSamples ||
+                  framesSeen % RawByteEvidence.sampleStride == 0 else { return }
+            framesSampled += 1
+            for index in offsets.indices {
+                observations[index].observe(inner[offsets[index]])
+            }
+            // Follow the existing sample cadence and layout budget. No raw copying,
+            // extra storage transaction, or cross-device/characteristic aggregation.
+            if inner.count == 112, inner[0] == 0x2F, inner[1] == 18 {
+                if v18Relationships == nil { v18Relationships = V18RelationshipEvidence() }
+                v18Relationships?.observe(inner)
+            }
+        }
+    }
+
+    private(set) var layouts: [String: Layout] = [:]
+    private(set) var additionalLayoutFrames = 0
+
+    static func offsets(for inner: [UInt8]) -> [Int] {
+        guard let type = inner.first else { return [] }
+        // Do not export raw control-plane or console byte distributions: they
+        // may contain device identifiers. Count every shape regardless.
+        guard [UInt8(0x28), 0x2B, 0x2F, 0x33, 0x34].contains(type) else { return [] }
+        let length = inner.count
+        if length <= maximumFullLayoutLength { return Array(0..<length) }
+        // Very large dedicated streams are still tracked as a layout. Exact
+        // per-position accounting is available in local archive replay.
+        return Array(0..<32) + Array((length - 16)..<length)
+    }
+
+    mutating func record(characteristic: String, inner: [UInt8]) {
+        guard let type = inner.first else { return }
+        // Only data families with a documented selector get a secondary-byte
+        // group. Do not split control/console by changing sequence numbers.
+        let hasSelector = type == 0x28 || type == 0x2B || type == 0x2F
+        let selector = hasSelector && inner.count >= 2 ? String(inner[1]) : "-"
+        // R22 has multiple emitted layouts of the same length. Preserve the
+        // actual raw version/subversion, never the requested configuration.
+        // Only the documented historical wrapper establishes these offsets.
+        let baseKey = "\(characteristic)|\(type)|\(selector)|\(inner.count)"
+        let key: String
+        if type == 0x2F, inner.count == 176, inner[1] == 22 {
+            key = baseKey + "|variant=\(inner[13]).\(inner[14])"
+        } else {
+            key = baseKey
+        }
+        if layouts[key] == nil {
+            guard layouts.count < Self.maxLayouts else {
+                additionalLayoutFrames += 1
+                return
+            }
+            let offsets = Self.offsets(for: inner)
+            let used = layouts.values.reduce(0) { $0 + $1.offsets.count }
+            // Count-only layout when the global memory bound is reached.
+            // Empty offsets explicitly mean no byte observations, not zeros.
+            let available = offsets.count <= max(0, Self.maxTrackedOffsets - used)
+                ? offsets : []
+            layouts[key] = Layout(offsets: available)
+        }
+        layouts[key]?.observe(inner)
+    }
+}
+
 /// Passive per-layer telemetry diagnostics tracking BLE notification -> reassembly/CRC ->
 /// parsed inner -> raw JSONL write -> decoder outcome without storing identifiers or secrets.
 struct RawPipelineDiagnostics: Equatable, Codable {
@@ -70,6 +259,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var parsedPacketTypeCounts: [String: Int] = [:]
     private(set) var parsedHistoricalVersionCounts: [Int: Int] = [:]
     private(set) var parsedPayloadLengthCounts: [Int: Int] = [:]
+
+    // Optional for backward compatibility with existing exported diagnostics.
+    private(set) var byteEvidence: RawByteEvidence? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -167,6 +359,8 @@ struct RawPipelineDiagnostics: Equatable, Codable {
             parsedHistoricalVersionCounts[histVersion, default: 0] += 1
         }
         parsedPayloadLengthCounts[inner.count, default: 0] += 1
+        if byteEvidence == nil { byteEvidence = RawByteEvidence() }
+        byteEvidence?.record(characteristic: charKey, inner: inner)
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {
