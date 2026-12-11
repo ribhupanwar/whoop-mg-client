@@ -96,10 +96,16 @@ def capture_attribution(connection: sqlite3.Connection) -> dict:
         SELECT source_confidence, COALESCE(LENGTH(TRIM(source)) > 0, 0), COUNT(*)
         FROM capture_inventory GROUP BY source_confidence, COALESCE(LENGTH(TRIM(source)) > 0, 0)
         """):
-        category = "verified" if confidence == "verified_registry" and verified_source else "unattributed"
+        if verified_source and confidence in ("verified_registry", "explicit_runtime"):
+            category = "verified"
+        elif verified_source and confidence == "owner_confirmed_same_band":
+            category = "owner_confirmed"
+        else:
+            category = "unattributed"
         aggregate[category] = aggregate.get(category, 0) + files
     return {
         "verifiedFiles": aggregate.get("verified", 0),
+        "ownerConfirmedFiles": aggregate.get("owner_confirmed", 0),
         "unattributedFiles": aggregate.get("unattributed", 0),
         "knownUnattributedRecords": connection.execute(
             "SELECT COALESCE(SUM(unattributed_records), 0) FROM capture_inventory"

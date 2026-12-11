@@ -88,6 +88,9 @@ class EmptyRevisionEvidenceTests(unittest.TestCase):
                     unattributed_records INTEGER NOT NULL);
                 INSERT INTO capture_inventory VALUES
                     ('private-capture', 'private-peer', 'verified_registry', 0),
+                    ('private-current-capture', 'private-peer', 'explicit_runtime', 0),
+                    ('private-owner-confirmed', 'private-peer', 'owner_confirmed_same_band', 0),
+                    ('private-guessed', 'private-peer', 'unverified_hint', 5),
                     ('private-no-source', NULL, 'unattributed', 7),
                     ('private-missing-binding', NULL, 'verified_registry', 2);
                 INSERT INTO history_meta VALUES ('private-meta-key', 'private-meta-value');
@@ -115,7 +118,8 @@ class EmptyRevisionEvidenceTests(unittest.TestCase):
             self.assertEqual(report["revisionEvidence"]["distinctByRevision"], {"21": 2})
             self.assertEqual(report["revisionEvidence"]["duplicateRows"], {})
             self.assertEqual(report["captureAttribution"],
-                             {"verifiedFiles": 1, "unattributedFiles": 2, "knownUnattributedRecords": 9})
+                             {"verifiedFiles": 2, "ownerConfirmedFiles": 1,
+                              "unattributedFiles": 3, "knownUnattributedRecords": 14})
             self.assertEqual(report["liveRRRoutes"], {"json_object": 1})
             self.assertEqual(report["syncCheckpoint"], {"unknown_records": 6})
 
