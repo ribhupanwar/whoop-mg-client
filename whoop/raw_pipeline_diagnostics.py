@@ -23,6 +23,7 @@ from .records import (
     V22,
     V26,
     decode_v18,
+    decode_live_v20,
     decode_v20,
     decode_v21,
     decode_v21_with_reason,
@@ -145,6 +146,8 @@ class RawPipelineAudit:
                 return ("type51_raw" if pkt == 0x33 else "type52_raw"), None
             return None, ("type51_invalid" if pkt == 0x33 else "type52_invalid")
         if pkt == 0x2B:
+            if len(inner) >= 2 and inner[1] == V20:
+                return ("type43_v20", None) if decode_live_v20(inner) is not None else (None, "type43_v20_invalid")
             buf, reason = decode_v21_with_reason(inner)
             if buf is not None:
                 return "type43_imu", None
