@@ -155,6 +155,65 @@ final class BatteryAndSensorLeaseRegressionTests: XCTestCase {
         XCTAssertFalse(band.activeSensorStreamPlan.enableRealtimeHRStream)
     }
 
+    func testHistoryStartupDefersDashboardProducerUntilRelease() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.setConnectedReadyForLeaseTesting(true)
+        band.clearCommandEmissionLogForTesting()
+        band.setHistoryStartupControlHoldForTesting(true)
+
+        let probe = band.acquireSensorLease(.postConnectHealthProbe, reason: "startup")
+        let dashboard = band.acquireSensorLease(.foregroundDashboard, reason: "startup_dashboard")
+        XCTAssertTrue(band.activeSensorStreamPlan.enableRealtimeHRStream)
+        XCTAssertTrue(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }.isEmpty, "Opportunistic producers must not interrupt the initial history exchange")
+
+        band.setHistoryStartupControlHoldForTesting(false)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }.count, 1)
+        band.setHistoryStartupControlHoldForTesting(false)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }.count, 1, "Releasing the reservation twice must not emit duplicate ON")
+        band.releaseSensorLease(probe)
+        band.releaseSensorLease(dashboard)
+    }
+
+    func testHistoryStartupDoesNotDelayCriticalWorkoutOrProducerStop() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.setConnectedReadyForLeaseTesting(true)
+        band.handleApplicationDidEnterBackground()
+        band.clearCommandEmissionLogForTesting()
+        band.setHistoryStartupControlHoldForTesting(true)
+
+        let workout = band.acquireSensorLease(.activeWorkout, reason: "user_session")
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }.count, 1)
+        band.releaseSensorLease(workout)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x00]
+        }.count, 1)
+        band.setHistoryStartupControlHoldForTesting(false)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue && $0.body == [0x01]
+        }.count, 1)
+    }
+
+    func testHistoryStartupReevaluatesExpiredOrReleasedDemand() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.setConnectedReadyForLeaseTesting(true)
+        band.clearCommandEmissionLogForTesting()
+        band.setHistoryStartupControlHoldForTesting(true)
+        let dashboard = band.acquireSensorLease(.foregroundDashboard, reason: "startup")
+        band.releaseSensorLease(dashboard)
+        band.setHistoryStartupControlHoldForTesting(false)
+        XCTAssertTrue(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.realtimeHROn.rawValue
+        }.isEmpty, "A released lease cannot start a producer later")
+    }
+
     func testPersistLiveRRArchiveSkipsRedundantWritesWhenClean() {
         let band = BandLink(restoreIdentifier: nil)
         XCTAssertEqual(band.liveRRArchiveWriteCountForTesting, 0)
