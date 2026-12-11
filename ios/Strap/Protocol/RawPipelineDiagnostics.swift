@@ -90,6 +90,62 @@ struct RawByteEvidence: Equatable, Codable {
             }
         }
 
+        /// Additional corpus-corroborated bit/byte relationships. Counters
+        /// keep their own denominator because older exports lack this section.
+        /// Never reject a packet or gate physiological scoring on these observations.
+        struct AdditionalRelationships: Equatable, Codable {
+            var frames = 0
+            var bit25And73Bit0Matches = 0
+            var bit25Bit3Set = 0
+            var bit25Bit3Without73Bit3 = 0
+            var baselineBothZero = 0
+            var baselineMixedZero = 0
+            var amplitudeBoth128 = 0
+            var amplitudeMixed128 = 0
+            var stepOverrideInactive = 0
+            var stepOverrideInactiveWithAlternate = 0
+            var stepOverrideActive = 0
+            var stepOverrideUnknown = 0
+            var sourceSelectionAndHold = 0
+            var sourceSelectionWithoutHold = 0
+            var holdWithoutSourceSelection = 0
+
+            mutating func observe(_ inner: [UInt8]) {
+                frames += 1
+                if (inner[25] & 1) == (inner[73] & 1) {
+                    bit25And73Bit0Matches += 1
+                }
+                if inner[25] & 8 != 0 {
+                    bit25Bit3Set += 1
+                    if inner[73] & 8 == 0 { bit25Bit3Without73Bit3 += 1 }
+                }
+                let baselineBZero = inner[98] == 0
+                let baselineAZero = inner[99] == 0
+                if baselineAZero && baselineBZero { baselineBothZero += 1 }
+                if baselineAZero != baselineBZero { baselineMixedZero += 1 }
+                let ampB128 = inner[100] == 128
+                let ampA128 = inner[101] == 128
+                if ampA128 && ampB128 { amplitudeBoth128 += 1 }
+                if ampA128 != ampB128 { amplitudeMixed128 += 1 }
+                switch inner[56] {
+                case 0:
+                    stepOverrideInactive += 1
+                    if inner[53] != 0 || inner[54] != 0 {
+                        stepOverrideInactiveWithAlternate += 1
+                    }
+                case 0x10: stepOverrideActive += 1
+                default: stepOverrideUnknown += 1
+                }
+                let selected = inner[28] & 0x10 != 0
+                let hold = inner[28] & 0x20 != 0
+                if selected && hold { sourceSelectionAndHold += 1 }
+                if selected && !hold { sourceSelectionWithoutHold += 1 }
+                if !selected && hold { holdWithoutSourceSelection += 1 }
+            }
+        }
+
+        // Optional to decode exports from before this evidence was added.
+        var additional: AdditionalRelationships? = nil
         var frames = 0
         var bit24And28Bit6Matches = 0
         var bit27And73StateGroupMatches = 0
@@ -101,6 +157,8 @@ struct RawByteEvidence: Equatable, Codable {
         mutating func observe(_ inner: [UInt8]) {
             guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return }
             frames += 1
+            if additional == nil { additional = AdditionalRelationships() }
+            additional?.observe(inner)
             if (inner[24] & 0x40) == (inner[28] & 0x40) { bit24And28Bit6Matches += 1 }
             if ((inner[27] >> 5) & 3) == ((inner[73] >> 4) & 3) {
                 bit27And73StateGroupMatches += 1
