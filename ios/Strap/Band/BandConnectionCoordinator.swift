@@ -202,12 +202,18 @@ struct BandDiscoverySubscriptionGate: Equatable {
     private(set) var hasCommandWriteCharacteristic = false
     private(set) var discoveredNotifiable: Set<CBUUID> = []
     private(set) var subscribedNotifiable: Set<CBUUID> = []
+    private(set) var optionalMemfaultFailed = false
 
     mutating func reset() {
         hasDiscoveredPrimaryService = false
         hasCommandWriteCharacteristic = false
         discoveredNotifiable.removeAll()
         subscribedNotifiable.removeAll()
+        optionalMemfaultFailed = false
+    }
+
+    mutating func noteOptionalMemfaultFailure() {
+        optionalMemfaultFailed = true
     }
 
     mutating func notePrimaryServiceDiscovered() {
@@ -247,7 +253,8 @@ struct BandDiscoverySubscriptionGate: Equatable {
     /// Every discovered WHOOP notifiable characteristic must finish `setNotifyValue(true)`
     /// before protocol readiness is claimed, and at least `commandFrom` + `data` must be active.
     var requiredNotifiableCountRemaining: Int {
-        let required: Set<CBUUID> = discoveredNotifiable.union([BandUUID.commandFrom, BandUUID.data])
+        var required: Set<CBUUID> = discoveredNotifiable.union([BandUUID.commandFrom, BandUUID.data])
+        if optionalMemfaultFailed { required.remove(BandUUID.memfault) }
         return required.subtracting(subscribedNotifiable).count
     }
 
@@ -268,6 +275,58 @@ struct BandDiscoverySubscriptionGate: Equatable {
 
     var isSubscriptionReadyForHelloConfirmation: Bool {
         hasEssentialCharacteristics && requiredNotifiableCountRemaining == 0
+    }
+}
+
+/// Initial Gen5 vendor CCCD registration. Exactly one outstanding request;
+/// never write a new registration until the previous callback settles. Match
+/// OpenStrap's captured 600 ms / 500 ms pre/post registration pacing. Optional
+/// Memfault refusal is not a prerequisite for the data or command routes.
+struct BandInitialNotificationRegistration {
+    enum Step: Equatable {
+        case idle
+        case wait(TimeInterval)
+        case subscribe(CBUUID)
+        case ready
+    }
+
+    static let order = [BandUUID.commandFrom, BandUUID.memfault, BandUUID.data, BandUUID.events]
+    private var earliestStart: Date?
+    private var readyAfter: Date?
+    private(set) var pending: CBUUID?
+    private(set) var optionalMemfaultFailed = false
+    private(set) var ready = false
+
+    mutating func next(available: Set<CBUUID>, active: Set<CBUUID>, now: Date) -> Step {
+        guard available.contains(BandUUID.commandFrom), available.contains(BandUUID.data),
+              pending == nil else { return .idle }
+        if earliestStart == nil { earliestStart = now.addingTimeInterval(0.6) }
+        if let earliestStart, earliestStart > now {
+            return .wait(earliestStart.timeIntervalSince(now))
+        }
+        if let uuid = Self.order.first(where: {
+            available.contains($0) && !active.contains($0)
+                && !($0 == BandUUID.memfault && optionalMemfaultFailed)
+        }) {
+            ready = false
+            readyAfter = nil
+            pending = uuid
+            return .subscribe(uuid)
+        }
+        if readyAfter == nil { readyAfter = now.addingTimeInterval(0.5) }
+        if let readyAfter, readyAfter > now {
+            return .wait(readyAfter.timeIntervalSince(now))
+        }
+        ready = true
+        return .ready
+    }
+
+    @discardableResult
+    mutating func complete(_ uuid: CBUUID, notifying: Bool) -> Bool {
+        guard pending == uuid else { return false }
+        pending = nil
+        if uuid == BandUUID.memfault, !notifying { optionalMemfaultFailed = true }
+        return true
     }
 }
 
