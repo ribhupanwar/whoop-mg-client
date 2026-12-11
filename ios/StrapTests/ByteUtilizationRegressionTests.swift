@@ -913,9 +913,9 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertEqual(provider.v26ByUnix.count, count)
 
         let activity = ActivitySession(
-            id: 1, kind: "walk", startUnix: baseUnix, endUnix: baseUnix + count,
-            durationMinutes: 7.0, avgHR: 62, maxHR: 65, strain: 1.0,
-            calories: 20, steps: 0, zoneSeconds: [0, 420, 0, 0, 0], hrv: .empty
+            startUnix: baseUnix, endUnix: baseUnix + count - 1,
+            kind: "walk", steps: 0, meanHR: 62, walkTicks: count, runTicks: 0,
+            maxHR: 65, strain: 1.0
         )
         let activityReport = try XCTUnwrap(ActivityMotionIntelligence.evaluate(
             provider: provider,
@@ -925,11 +925,10 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         ))
         XCTAssertEqual(activityReport.assessedActivities.first?.imuPairedSeconds, count)
 
-        let sleep = SleepSession(
-            startUnix: baseUnix, endUnix: baseUnix + count,
-            totalSeconds: count, stageMinutes: .zero,
-            hrv: .empty, restingHR: 62, respiratoryRate: nil,
-            skinTempC: 33.5, movementBouts: 0
+        let sleep = SleepSession.make(
+            samples: v18Samples,
+            period: SleepPeriod(startUnix: baseUnix, endUnix: baseUnix + count - 1,
+                                quietFraction: 1, meanHR: 62, wakeEvents: 0)
         )
         let resp = try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(
             provider: provider,
