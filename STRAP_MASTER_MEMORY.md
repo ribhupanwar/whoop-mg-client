@@ -145,3 +145,9 @@ The following entry preserves the earlier 43-capture/15-method checkpoint, subse
 - Added native evidence for the Tonight's Sleep and Dashboard sections. The optional owner-dispatched iOS job verifies all licensed fonts against the native registration paths in a disposable simulator with no artifact upload. Public and private builds retain separate font resources. No sensor or metric calculations were modified.
 
 - The owner confirmed public IPA embedding rights for both type families. Standard and private iPhone builds now stage the same exact eleven faces from pinned Git history. Native tests require active bundle registrations through CoreText and UIKit, and both IPA variants are checked for the licensed files.
+
+## 2026-12-11 · Master engineering V4 handoff
+
+- Baseline main `0f9cf028027843b8eb92d36e351636cc07adaad2`. The consolidated report records exact revisions, baseline and branch evidence, and outstanding acceptance checks. [Engineering report](STRAP_MASTER_ENGINEERING_REPORT.md)
+- Draft delivery covers transactional restore of source-attributed revision evidence and its conflict ledger, local firmware CRC and SHA-256 checks and interruption simulation, redacted archive accountability, and bounded recovery when completion has neither records nor verified range evidence. [#579](https://github.com/ribhupanwar/whoop-mg-client/pull/579) · [#580](https://github.com/ribhupanwar/whoop-mg-client/pull/580) · [#581](https://github.com/ribhupanwar/whoop-mg-client/pull/581) · [#582, stacked on #578](https://github.com/ribhupanwar/whoop-mg-client/pull/582)
+- Linux protocol, guard, visual-tool and focused Swift model results are in the report. Apple build and rendered screenshot verification remain tracked in Actions. Physical WHOOP 5.0/MG, paired physiological reference data and an authorized signed firmware channel are still required for device-level acceptance.
