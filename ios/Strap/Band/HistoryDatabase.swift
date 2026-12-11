@@ -1239,6 +1239,45 @@ final class HistoryDatabase {
 
     // MARK: - Persistent capture inventory, verified source attribution, & byte-offset checkpoints
 
+    struct OwnerLegacyBackfillProgress: Equatable {
+        let registeredFiles: Int
+        let scannedFiles: Int
+        let insertedRecords: Int
+        let exactDuplicates: Int
+        let crossTransportDuplicates: Int
+        let conflicts: Int
+        let rejectedRecords: Int
+        let failedTransactions: Int
+
+        var pendingFiles: Int { max(0, registeredFiles - scannedFiles) }
+    }
+
+    /// Durable, source-scoped replay counters, not estimated archive coverage.
+    /// "Scanned" means replay completed, not that every raw frame was usable.
+    func ownerLegacyBackfillProgress(source: String) throws -> OwnerLegacyBackfillProgress {
+        let s = try prepare("""
+            SELECT COUNT(*), COALESCE(SUM(CASE WHEN revision_complete = 1 AND status = 'completed' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(newly_inserted_records), 0),
+                   COALESCE(SUM(exact_duplicates), 0),
+                   COALESCE(SUM(cross_transport_duplicates), 0),
+                   COALESCE(SUM(conflicting_payloads), 0),
+                   COALESCE(SUM(rejected_records), 0),
+                   COALESCE(SUM(failed_transactions), 0)
+            FROM capture_inventory
+            WHERE source = ? AND source_confidence = 'owner_confirmed_same_band'
+            """)
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_bind_text(s, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        func count(_ column: Int32) -> Int {
+            Int(clamping: max(0, sqlite3_column_int64(s, column)))
+        }
+        return OwnerLegacyBackfillProgress(
+            registeredFiles: count(0), scannedFiles: count(1), insertedRecords: count(2),
+            exactDuplicates: count(3), crossTransportDuplicates: count(4),
+            conflicts: count(5), rejectedRecords: count(6), failedTransactions: count(7))
+    }
+
     /// A local owner attestation may repair missing capture identity, but never
     /// override contradictory durable evidence or infer ownership from a timestamp.
     func validateOwnerLegacyBackfillSource(_ source: String) throws {
