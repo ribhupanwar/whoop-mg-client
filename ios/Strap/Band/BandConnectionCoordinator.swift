@@ -256,13 +256,14 @@ struct BandDiscoverySubscriptionGate: Equatable {
     }
 
     /// Bond probes trigger the iOS Just-Works pairing prompt when characteristic
-    /// subscription rejects unauthenticated access. Normal authenticated handshakes
-    /// wait until essential service characteristics are discovered and `commandFrom`
-    /// notification subscription is confirmed active (without deadlocking on optional characteristics).
+    /// subscription rejects unauthenticated access. Keep this exception so first-time
+    /// pairing can proceed. For a normal HELLO, use the same notification readiness
+    /// gate as HELLO confirmation: do not open the authenticated session while the
+    /// data/events subscriptions (or another discovered vendor route) are pending.
     func canBeginHello(bondProbe: Bool) -> Bool {
         guard hasCommandWriteCharacteristic else { return false }
         if bondProbe { return true }
-        return hasEssentialCharacteristics && subscribedNotifiable.contains(BandUUID.commandFrom)
+        return isSubscriptionReadyForHelloConfirmation
     }
 
     var isSubscriptionReadyForHelloConfirmation: Bool {

@@ -44,7 +44,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             discoveryGate.notePrimaryServiceDiscovered()
             discoveryGate.noteCommandWriteDiscovered()
             // Bond probe can trigger Just-Works pairing once commandTo exists, but standard
-            // authenticated HELLO waits until essential characteristics + commandFrom notify exist.
+            // authenticated HELLO waits for all discovered vendor notifications.
             XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: true))
             XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
@@ -54,11 +54,13 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
             discoveryGate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
-            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertFalse(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             discoveryGate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             discoveryGate.noteSubscriptionState(BandUUID.events, isNotifying: true)
+            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertTrue(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             let backoffDelay = ReconnectBackoffPolicy.delay(forAttempt: cycle)
@@ -67,6 +69,31 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertEqual(defaults.string(forKey: preferredKey), bandID.uuidString)
         }
         XCTAssertEqual(generationGate.generation, 101)
+    }
+
+    func testNormalHelloWaitsForEveryDiscoveredNotificationAndPreservesBondProbe() {
+        var gate = BandDiscoverySubscriptionGate()
+        gate.notePrimaryServiceDiscovered()
+        gate.noteCommandWriteDiscovered()
+        for uuid in [BandUUID.commandFrom, BandUUID.data, BandUUID.events, BandUUID.memfault] {
+            gate.noteNotifiableDiscovered(uuid, isNotifying: false)
+        }
+        // Pairing can still start when notifications are refused for lack of a bond.
+        XCTAssertTrue(gate.canBeginHello(bondProbe: true))
+        gate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
+        gate.noteSubscriptionState(BandUUID.events, isNotifying: true)
+        gate.noteSubscriptionState(BandUUID.memfault, isNotifying: true)
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertTrue(gate.canBeginHello(bondProbe: false))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: false)
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        XCTAssertTrue(gate.canBeginHello(bondProbe: true))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertTrue(gate.canBeginHello(bondProbe: false))
+        gate.reset()
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        XCTAssertFalse(gate.canBeginHello(bondProbe: true))
     }
 
     // MARK: - 2. Bluetooth OFF/ON & Pairing Preservation
