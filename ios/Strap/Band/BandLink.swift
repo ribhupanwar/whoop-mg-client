@@ -6026,9 +6026,13 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
+            // The existing exact-night archive coverage proof is metric
+            // independent: reuse it without another database read.
+            let exactNightCoverage = daysWithCompleteOxygenCoverage.contains(day.dateKey)
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
-                oxygenCoverageIsComplete: daysWithCompleteOxygenCoverage.contains(day.dateKey))
+                oxygenCoverageIsComplete: exactNightCoverage,
+                temperatureCoverageIsComplete: exactNightCoverage)
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor
