@@ -138,6 +138,43 @@ def parse_header(inner: bytes) -> RecordHeader | None:
     return _header_fields(inner)
 
 
+@dataclass(frozen=True)
+class V18OpticalStatusWord:
+    raw: int
+
+    @property
+    def channel_index(self) -> int:
+        return self.raw & 3
+
+    @property
+    def auxiliary_bits_raw(self) -> int:
+        return (self.raw >> 2) & 3
+
+    @property
+    def agc_offset_index_raw(self) -> int:
+        return (self.raw >> 4) & 15
+
+    @property
+    def led_current_index_raw(self) -> int:
+        return (self.raw >> 8) & 15
+
+    @property
+    def saturation_bits_raw(self) -> int:
+        return (self.raw >> 12) & 15
+
+
+def _v18_optical_status_words(*words: int | None) -> tuple[V18OpticalStatusWord | None, ...]:
+    return tuple(V18OpticalStatusWord(w) if isinstance(w, int) and 0 <= w <= 0xffff else None
+                 for w in words)
+
+
+def _v18_optical_saturated(words: tuple[V18OpticalStatusWord | None, ...]) -> bool | None:
+    qualified = [w for index, w in enumerate(words) if w is not None and w.channel_index == index]
+    if any(w.saturation_bits_raw != 0 for w in qualified):
+        return True
+    return False if len(words) == 3 and len(qualified) == 3 else None
+
+
 @dataclass
 class V18Sample:
     header: RecordHeader
@@ -193,6 +230,30 @@ class V18Sample:
     def _auxiliary_word(self, offset: int) -> int | None:
         lo, hi = self.auxiliary_byte(offset), self.auxiliary_byte(offset + 1)
         return None if lo is None or hi is None else lo | (hi << 8)
+
+    @property
+    def packed_cardiac_state_word_raw(self) -> int | None:
+        return self._auxiliary_word(26)
+
+    @property
+    def mirrored_band_state_raw(self) -> int | None:
+        word = self.packed_cardiac_state_word_raw
+        return None if word is None else (word >> 13) & 3
+
+    @property
+    def unmapped_cardiac_word_low13_raw(self) -> int | None:
+        word = self.packed_cardiac_state_word_raw
+        return None if word is None else word & 0x1fff
+
+    @property
+    def cardiac_word_high_bit_raw(self) -> int | None:
+        word = self.packed_cardiac_state_word_raw
+        return None if word is None else (word >> 15) & 1
+
+    @property
+    def cardiac_byte24_bit6_raw(self) -> int | None:
+        value = self.auxiliary_byte(24)
+        return None if value is None else (value >> 6) & 1
 
     @property
     def packed_rr_raw(self) -> int | None:
@@ -279,11 +340,13 @@ class V18Sample:
         return self.step_motion_counter if self.step_override_candidate is True else None
 
     @property
+    def optical_status_words(self) -> tuple[V18OpticalStatusWord | None, ...]:
+        return _v18_optical_status_words(self.status_word, self.status_word_1, self.status_word_2)
+
+    @property
     def optical_saturated(self) -> bool | None:
-        """True when high nibble of inner[71:73] status_word_2 indicates optical saturation."""
-        if self.status_word_2 is None:
-            return None
-        return ((self.status_word_2 >> 12) & 0x0F) != 0
+        """Reference-described upper-nibble flag in any qualified channel word."""
+        return _v18_optical_saturated(self.optical_status_words)
 
     @property
     def strap_fit_state_raw(self) -> int | None:
