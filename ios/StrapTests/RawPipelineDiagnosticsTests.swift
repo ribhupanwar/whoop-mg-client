@@ -3,6 +3,25 @@ import XCTest
 @testable import Strap
 
 final class RawPipelineDiagnosticsTests: XCTestCase {
+    func testPassiveWireCoverageIsBackwardCompatibleAndSeparatesFailures() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        let legacy = try JSONEncoder().encode(diagnostics)
+        XCTAssertNil(try JSONDecoder().decode(RawPipelineDiagnostics.self, from: legacy).passiveWireCoverage)
+        diagnostics.recordPassiveWireAdmission(byteCount: 42, admitted: true, reason: "admitted")
+        diagnostics.recordPassiveWireAdmission(byteCount: 12, admitted: false, reason: "archive_quota")
+        diagnostics.recordPassiveWireFlushFailure()
+        let coverage = try XCTUnwrap(diagnostics.passiveWireCoverage)
+        XCTAssertEqual(coverage.admittedChunks, 1)
+        XCTAssertEqual(coverage.admittedBytes, 42)
+        XCTAssertEqual(coverage.rejectedChunks, 1)
+        XCTAssertEqual(coverage.rejectedBytes, 12)
+        XCTAssertEqual(coverage.rejectedByReason["archive_quota"], 1)
+        XCTAssertEqual(coverage.flushFailures, 1)
+        XCTAssertTrue(diagnostics.decodedByRoute.isEmpty)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+                                                 from: JSONEncoder().encode(diagnostics)), diagnostics)
+    }
+
     private func makeHistInner(version: UInt8, length: Int) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: length)
         bytes[0] = BandPacket.historicalData
