@@ -149,8 +149,8 @@ class RevisionRegistryTests(unittest.TestCase):
             self.assertIsNone(spec.decode)
 
     def test_archive_revision_set_matches_swift_databases(self):
-        # HistoryDatabase.commitRevisionEvidence binds exactly this set.
-        self.assertEqual(ARCHIVE_REVISIONS, frozenset({9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26}))
+        # HistoryDatabase.validateRevisionFrame / commitRevisionEvidence binds this verified set.
+        self.assertEqual(ARCHIVE_REVISIONS, frozenset({16, 17, 18, 20, 21, 22, 24, 26}))
 
     def test_implemented_revisions_have_callable_decoders(self):
         for rev in IMPLEMENTED_REVISIONS:
@@ -562,6 +562,59 @@ class ExactPersistenceTests(unittest.TestCase):
             con.close()
             audit = audit_archive(db)
             self.assertEqual(audit.cross_source_revision_conflicts, 1)
+
+
+class CrossTransportIdentityTests(unittest.TestCase):
+    """A sensor record reaches the client on two transports.
+
+    The band emits the same buffer as live Type-43 (packet type 0x2B) and as
+    historical Type-47 (0x2F). On the retained WHOOP 5.0 corpus (fw 50.43.1.0,
+    2,989 capture files, 22,555 V21 identities) 1,763 identities have both
+    copies and they differ in exactly one byte: offset 0, the packet type.
+
+    Treating those as conflicts reported 1,763 false
+    ``conflicting_frame_identities`` findings for revision 21 and would have
+    buried a genuine same-transport conflict. These tests pin both directions:
+    the cross-transport copy is not a conflict, a real payload change still is.
+    """
+
+    def test_live_and_historical_copy_of_one_buffer_is_not_a_conflict(self):
+        historical = _v21(unix=1796206912, pkt=0x2F, idx=2031758)
+        live = bytes([0x2B]) + historical[1:]
+        self.assertEqual(len(live), len(historical))
+        chains = verify_frames(
+            [
+                CapturedFrame("fd4b0005_data", historical),
+                CapturedFrame("fd4b0005_data", live),
+            ]
+        )
+        self.assertEqual(chains[21].frames_received, 2)
+        self.assertEqual(chains[21].conflicting_frames, 0)
+
+    def test_same_transport_payload_change_is_still_a_conflict(self):
+        original = _v21(unix=1796206913, pkt=0x2F, idx=2031759)
+        changed = bytearray(original)
+        changed[40] ^= 0xFF
+        chains = verify_frames(
+            [
+                CapturedFrame("fd4b0005_data", original),
+                CapturedFrame("fd4b0005_data", bytes(changed)),
+            ]
+        )
+        self.assertEqual(chains[21].conflicting_frames, 1)
+
+    def test_exact_cross_transport_duplicate_still_counts_once(self):
+        historical = _v21(unix=1796206914, pkt=0x2F, idx=2031760)
+        live = bytes([0x2B]) + historical[1:]
+        chains = verify_frames(
+            [
+                CapturedFrame("fd4b0005_data", historical),
+                CapturedFrame("fd4b0005_data", live),
+                CapturedFrame("fd4b0005_data", historical),
+            ]
+        )
+        self.assertEqual(chains[21].conflicting_frames, 0)
+        self.assertEqual(chains[21].duplicate_frames, 1)
 
 
 if __name__ == "__main__":
