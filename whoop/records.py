@@ -768,11 +768,18 @@ class V20OpticalBuffer:
 
 def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
     """Decode historical Type 47 revision 20 from a CRC-verified inner frame."""
-    if len(inner) != V20_INNER_LEN or inner[0] != 0x2F or inner[1] != V20:
+    return _decode_v20_body(inner, 0x2F)
+
+
+def decode_live_v20(inner: bytes) -> V20OpticalBuffer | None:
+    """Reference-derived Type 43 optical route, separate from history."""
+    return _decode_v20_body(inner, 0x2B)
+
+
+def _decode_v20_body(inner: bytes, packet_type: int) -> V20OpticalBuffer | None:
+    if len(inner) != V20_INNER_LEN or inner[0] != packet_type or inner[1] != V20:
         return None
-    header = parse_header(inner)
-    if header is None:
-        return None
+    header = _header_fields(inner)
 
     def detector(metadata: int, data: int, count: int) -> V20Detector:
         selector, adc_range, offset = struct.unpack_from("<BIh", inner, metadata)
