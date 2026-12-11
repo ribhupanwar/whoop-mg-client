@@ -57,18 +57,27 @@ extension Color {
     static let appDemoFlagBG = Color.adaptive(dark: 0x3D2F20, light: 0xFFF0D8)
     static let appButtonFill = appRaised
     static let appNavBarBG = appSurface
-    static let appCustomizeStart = Color(hex: 0xFF9E80)
-    static let appCustomizeEnd = Color(hex: 0x8E24AA)
+    // Dec 12 owner WHOOP screenshots (normalized 707 x 1536, sRGB pixel samples).
+    // Public guide defines semantic colors; these are presentation-only samples.
+    static let appCustomizeStart = Color(hex: 0xFA9A92)
+    static let appCustomizeEnd = Color(hex: 0xB437F6)
+    static let appDayReviewLeading = Color.adaptive(dark: 0x322D56, light: 0xE9E5F6)
+    static let appDayReviewMiddle = Color.adaptive(dark: 0x2C3A55, light: 0xE5EBF6)
+    static let appDayReviewTrailing = Color.adaptive(dark: 0x234754, light: 0xDFEEF3)
+    static let appDayReviewIcon = Color.adaptive(dark: 0xA6A6BD, light: 0x625884)
+    static let appDashboardSecondary = Color.adaptive(dark: 0x969C9E, light: 0x4B626B)
+    static let appDashboardUnfavourable = Color.adaptive(dark: 0xFFB43B, light: 0x80510C)
+    static let appHomeStickyTop = Color.adaptive(dark: 0x242F34, light: 0xDCEDEB)
     // Blends to the measured card grays, from #353D40 near the top
     // through #303539 and down to #282C2F.
     static let appCanvasCard = Color.adaptive(dark: 0xF8F8F8, light: 0xF2F6F7, darkOpacity: 0.103)
     static let appCanvasControl = Color.adaptive(dark: 0xFFFFFF, light: 0xDDE8EA, darkOpacity: 0.10)
-    static let appHomeHeaderBottom = Color.adaptive(dark: 0x232A30, light: 0xE8EDF0)
+    static let appHomeHeaderBottom = Color.adaptive(dark: 0x212B30, light: 0xE8EDF0)
     // Home-specific presentation colors. Keep the shared metric palette intact.
     static let appActivityTime = Color.adaptive(dark: 0xA2A7AA, light: 0x4B626B)
     static let appNavGlassTop = Color.adaptive(dark: 0x293741, light: 0xE2ECEE)
     static let appNavGlassBottom = Color.adaptive(dark: 0x1B252C, light: 0xF3F7F8)
-    static let appHomeBottomFade = Color.adaptive(dark: 0x020303, light: 0xF3F7F8)
+    static let appHomeBottomFade = Color.adaptive(dark: 0x030303, light: 0xF3F7F8)
 }
 
 enum AppLayout {
@@ -167,6 +176,21 @@ extension LinearGradient {
             .init(color: .appCanvasTop, location: 0),
             .init(color: .appCanvasMid, location: 0.36),
             .init(color: .appBG, location: 0.82)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    // Home-only canvas calibrated to the current screenshots. Keep Health and
+    // the global palette independent of scroll/navigation presentation.
+    static var appHomeCanvas: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: Color.adaptive(dark: 0x263036, light: 0xDCEDEB), location: 0),
+            .init(color: .appHomeStickyTop, location: 0.065),
+            .init(color: .appHomeHeaderBottom, location: 0.156),
+            .init(color: Color.adaptive(dark: 0x1F272B, light: 0xE9EEF1), location: 0.195),
+            .init(color: Color.adaptive(dark: 0x181E23, light: 0xEDF4F4), location: 0.39),
+            .init(color: Color.adaptive(dark: 0x13171A, light: 0xF1F6F6), location: 0.65),
+            .init(color: Color.adaptive(dark: 0x0E1313, light: 0xF3F7F8), location: 0.88),
+            .init(color: .appHomeBottomFade, location: 1)
         ], startPoint: .top, endPoint: .bottom)
     }
 
