@@ -513,9 +513,10 @@ struct HistoryTransferIntegrityTracker: Equatable {
     private(set) var retryExhaustedBursts: Int = 0
     private(set) var incompleteReason: String?
 
-    // WHOOP 5.83.0 HistoricalPullValidator (0x101808214: cmp x9, #0xf) allows up to 15 burst
-    // retry attempts; STRAP keeps strict 0-missing ACK gating on every attempt.
-    init(maxGapRetries: Int = 15) {
+    // Aligned with BandLink's bounded outer recovery budget (1 initial pass + up to 2
+    // intra-session recoveries) to protect battery, thermal, and background task limits.
+    // WHOOP 5.83.0 static binary (0x101808214) uses 15 retries; STRAP keeps strict 0-missing ACK gating.
+    init(maxGapRetries: Int = 3) {
         self.maxGapRetries = max(0, maxGapRetries)
     }
 

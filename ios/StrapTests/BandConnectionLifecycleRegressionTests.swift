@@ -348,8 +348,8 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(make(incomplete: true, incompleteReason: "Missing packets").semanticState, .incompleteHistory)
     }
 
-    func testGen5ClockResponseDecodesPhysical0x0BAnd0x93Payloads() throws {
-        // Real physical capture from dec05_history_peek.jsonl:
+    func testGen5ClockResponseDecodesPhysical0x0BAndSynthetic0x93Payloads() throws {
+        // Observed physical capture from dec05_history_peek.jsonl:
         // 24 17 0B 02 01 E7 D6 13 6B 8F 42 00 00 00 00 00 -> unix 1796462311, subsec 0x428F
         let bytes0B: [UInt8] = [
             0x24, 0x17, 0x0B, 0x02, 0x01,
@@ -359,8 +359,9 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(decoded0B.opcode, 0x0B)
         XCTAssertEqual(decoded0B.strapUnix, 1_796_462_311)
         XCTAssertEqual(decoded0B.subsecQ15, 0x428F)
+        XCTAssertEqual(decoded0B.evidenceSource, .physicalCapture0x0B)
 
-        // Gen5 0x93 response: [status=0x01][unix u32 LE]
+        // Synthetic / public-protocol 0x93 fixture: [status=0x01][unix u32 LE]
         let bytes93: [UInt8] = [
             0x24, 0x04, 0x93, 0x03, 0x01,
             0x01, 0xE7, 0xD6, 0x13, 0x6B
@@ -369,6 +370,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(decoded93.opcode, 0x93)
         XCTAssertEqual(decoded93.strapUnix, 1_796_462_311)
         XCTAssertNil(decoded93.subsecQ15)
+        XCTAssertEqual(decoded93.evidenceSource, .syntheticOrPublic0x93)
 
         // Reject failed resultCode or implausible unix
         var failed = bytes0B
@@ -379,12 +381,88 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(BandCommandPriority.default(for: BandCommand.getClockGen5.rawValue), .high)
     }
 
-    func testHistoryTransferIntegrityTracker15RetryParityWithholdsAckOnMissingPackets() {
+    func testBandLinkClockPreflightRequiresCommandFromOriginSeqAndATTWrite() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClockPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let band = BandLink(
+            restoreIdentifier: nil,
+            captureDirectory: dir.appendingPathComponent("captures", isDirectory: true),
+            archiveURL: dir.appendingPathComponent("history.json")
+        )
+        // Unauthenticated link must not accept unsolicited clock responses
+        let unsolicited: [UInt8] = [0x24, 0x10, 0x0B, 0x00, 0x01, 0xE7, 0xD6, 0x13, 0x6B, 0x8F, 0x42]
+        band.handleDataNotificationForTesting(unsolicited, uuid: BandUUID.commandFrom)
+        XCTAssertNil(band.lastClockDriftObservation)
+
+        band.setBondConfirmedForTesting(true)
+        band.beginClockPreflightForTesting(timeoutSeconds: 5.0)
+        XCTAssertTrue(band.isClockPreflightPendingForTesting)
+
+        // Wrong characteristic (data instead of commandFrom) must be rejected
+        band.handleDataNotificationForTesting(unsolicited, uuid: BandUUID.data)
+        XCTAssertTrue(band.isClockPreflightPendingForTesting)
+        XCTAssertNil(band.lastClockDriftObservation)
+
+        // Wrong originSequence must be rejected
+        let staleSeq: [UInt8] = [0x24, 0x11, 0x0B, 0x7F, 0x01, 0xE7, 0xD6, 0x13, 0x6B, 0x8F, 0x42]
+        band.handleDataNotificationForTesting(staleSeq, uuid: BandUUID.commandFrom)
+        XCTAssertTrue(band.isClockPreflightPendingForTesting)
+        XCTAssertNil(band.lastClockDriftObservation)
+
+        // Correlated response on commandFrom arrives before ATT write callback:
+        // observation is recorded, but preflight waits for ATT write completion.
+        band.handleDataNotificationForTesting(unsolicited, uuid: BandUUID.commandFrom)
+        XCTAssertEqual(band.lastClockDriftObservation?.strapUnix, 1_796_462_311)
+        XCTAssertTrue(band.isClockPreflightPendingForTesting)
+
+        // Duplicate response is ignored; ATT write completion finishes preflight cleanly.
+        band.handleDataNotificationForTesting(unsolicited, uuid: BandUUID.commandFrom)
+        band.completeClockPreflightWriteForTesting()
+        XCTAssertFalse(band.isClockPreflightPendingForTesting)
+        XCTAssertEqual(band.clockPreflightLastOutcomeForTesting, "clock_preflight_confirmed")
+    }
+
+    func testBandLinkClockPreflightUnsupportedAndTimeoutFallThroughSafely() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClockPreflightFallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let band = BandLink(
+            restoreIdentifier: nil,
+            captureDirectory: dir.appendingPathComponent("captures", isDirectory: true),
+            archiveURL: dir.appendingPathComponent("history.json")
+        )
+        band.setBondConfirmedForTesting(true)
+
+        // 1. Unsupported command (resultCode = 0x03) + ATT write completes safely
+        band.beginClockPreflightForTesting(timeoutSeconds: 5.0)
+        let unsupported: [UInt8] = [0x24, 0x10, 0x0B, 0x00, 0x03]
+        band.handleDataNotificationForTesting(unsupported, uuid: BandUUID.commandFrom)
+        band.completeClockPreflightWriteForTesting()
+        XCTAssertFalse(band.isClockPreflightPendingForTesting)
+        XCTAssertEqual(band.clockPreflightLastOutcomeForTesting, "clock_preflight_unsupported_or_rejected")
+
+        // 2. Bounded timeout falls through safely without stalling history offload
+        band.beginClockPreflightForTesting(timeoutSeconds: 0.05)
+        XCTAssertTrue(band.isClockPreflightPendingForTesting)
+        let deadline = Date().addingTimeInterval(1.0)
+        while band.isClockPreflightPendingForTesting && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(band.isClockPreflightPendingForTesting)
+        XCTAssertEqual(band.clockPreflightLastOutcomeForTesting, "clock_preflight_timeout")
+    }
+
+    func testHistoryTransferIntegrityTrackerBoundedRetryParityWithholdsAckOnMissingPackets() {
         var tracker = HistoryTransferIntegrityTracker()
-        XCTAssertEqual(tracker.maxGapRetries, 15)
+        XCTAssertEqual(tracker.maxGapRetries, 3)
 
         let token: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
-        for attempt in 1...15 {
+        for attempt in 1...3 {
             let decision = tracker.noteHistoryEnd(
                 token: token,
                 declaredExpectedFrames: 100,
@@ -396,7 +474,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertEqual(
                 decision,
                 .persistOnlyIncomplete(deficit: 7, allowRetryRecovery: true),
-                "Attempt \(attempt) must withhold ACK and allow bounded retry up to 15"
+                "Attempt \(attempt) must withhold ACK and allow bounded retry"
             )
         }
         let exhausted = tracker.noteHistoryEnd(

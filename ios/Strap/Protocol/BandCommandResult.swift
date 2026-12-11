@@ -51,12 +51,19 @@ struct BandCommandResult: Equatable, Codable {
 }
 
 /// Decoded Gen5 `GET_CLOCK` (`0x0B`) or `GET_CLOCK_GEN5` (`0x93`) command response.
-/// Verified against physical WHOOP 5.0/MG `dec05_history_peek.jsonl` (`0x0B`:
-/// `24 <seq> 0B <origin> 01 <unix u32 LE> <subsec u16 LE> ...`).
+/// Distinguishes physical `0x0B` capture evidence (`dec05_history_peek.jsonl`:
+/// `24 <seq> 0B <origin> 01 <unix u32 LE> <subsec u16 LE> ...`) from synthetic/public
+/// `0x93` fixtures.
 struct Gen5ClockResponse: Equatable {
+    enum EvidenceSource: String, Equatable {
+        case physicalCapture0x0B
+        case syntheticOrPublic0x93
+    }
+
     let opcode: UInt8
     let strapUnix: UInt32
     let subsecQ15: UInt16?
+    let evidenceSource: EvidenceSource
 
     static func decodeFromCommandResponse(_ inner: [UInt8]) -> Gen5ClockResponse? {
         guard inner.count >= 9,
@@ -76,13 +83,13 @@ struct Gen5ClockResponse: Equatable {
             let unix = u32(5)
             guard unix >= 1_700_000_000 else { return nil }
             let subsec = inner.count >= 11 ? u16(9) : nil
-            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec)
+            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec, evidenceSource: .physicalCapture0x0B)
         }
         if op == 0x93, inner.count >= 10, inner[5] == 0x01 {
             let unix = u32(6)
             guard unix >= 1_700_000_000 else { return nil }
             let subsec = inner.count >= 12 ? u16(10) : nil
-            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec)
+            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec, evidenceSource: .syntheticOrPublic0x93)
         }
         return nil
     }

@@ -1661,6 +1661,12 @@ final class BandLink: NSObject, ObservableObject {
     private var historyAbortReason: String?
     private var historyAbortDeadline: DispatchWorkItem?
     private var historyRestartWork: DispatchWorkItem?
+    private var clockPreflightExchange: HistoryCommandExchange?
+    private var clockPreflightOpcode: UInt8?
+    private var clockPreflightConnectionGeneration: UInt64?
+    private var clockPreflightDeadline: DispatchWorkItem?
+    private var clockPreflightPendingHistoryStart = false
+    private(set) var clockPreflightLastOutcomeForTesting: String?
     private var historyRepairAttempts = 0
     private var historyRepairCooldownUntil: Date?
     private var historyCompletionReceived = false
@@ -4929,6 +4935,12 @@ final class BandLink: NSObject, ObservableObject {
         historyAbortDeadline = nil
         historyRestartWork?.cancel()
         historyRestartWork = nil
+        clockPreflightDeadline?.cancel()
+        clockPreflightDeadline = nil
+        clockPreflightExchange = nil
+        clockPreflightOpcode = nil
+        clockPreflightConnectionGeneration = nil
+        clockPreflightPendingHistoryStart = false
         lastFrameAt = nil
         peripheral = nil
         commandCharacteristic = nil
@@ -5115,18 +5127,105 @@ final class BandLink: NSObject, ObservableObject {
         if isSavingHistory {
             scheduleHistoryRestart(connection: connectionGeneration, generation: historySyncGeneration)
         } else {
-            startDraining()
+            beginClockPreflightAndDrain()
         }
         syncWakeAlarm(force: true)
-        refreshClock()
         refreshBattery()
     }
 
-    /// Read-only Gen5 `GET_CLOCK (0x0B)` check during readiness to validate RTC
-    /// alignment via `ClockDriftDetector` without mutating band state.
-    func refreshClock() {
-        guard peripheral?.state == .connected, commandCharacteristic != nil else { return }
-        enqueue(BandCommand.getClock.rawValue, body: [0x00], priority: .high)
+    /// Bounded readiness preflight: issues read-only `GET_CLOCK (0x0B)` after `CLIENT_HELLO`
+    /// and before `startDraining()` (`GET_DATA_RANGE` / `SEND_HISTORICAL_DATA`). Requires
+    /// verified ATT write completion AND a correlated `commandFrom` response, or safely
+    /// falls through on unsupported command / bounded timeout.
+    func beginClockPreflightAndDrain(timeoutSeconds: TimeInterval = 2.5) {
+        guard hrBondConfirmed, let peripheral else { return }
+        guard peripheral.state == .connected, commandCharacteristic != nil else {
+            clockPreflightLastOutcomeForTesting = "no_command_characteristic"
+            startDraining()
+            return
+        }
+        guard !clockPreflightPendingHistoryStart else { return }
+        clockPreflightDeadline?.cancel()
+        clockPreflightDeadline = nil
+        clockPreflightExchange = nil
+        clockPreflightOpcode = BandCommand.getClock.rawValue
+        clockPreflightConnectionGeneration = connectionGeneration
+        clockPreflightPendingHistoryStart = true
+        transportLifecycle = .calibratingClock(driftSeconds: lastClockDriftObservation?.driftSeconds)
+
+        let connGen = connectionGeneration
+        let generation = linkGeneration
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.clockPreflightPendingHistoryStart,
+                  self.clockPreflightConnectionGeneration == connGen,
+                  self.linkGeneration == generation else { return }
+            self.completeClockPreflightAndStartDrain(outcome: "clock_preflight_timeout")
+        }
+        clockPreflightDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: deadline)
+
+        enqueue(BandCommand.getClock.rawValue, body: [0x00], priority: .high) { [weak self] in
+            guard let self,
+                  self.clockPreflightPendingHistoryStart,
+                  self.clockPreflightConnectionGeneration == connGen,
+                  self.linkGeneration == generation else { return }
+            self.clockPreflightExchange?.noteWrite()
+            self.completeClockPreflightIfReady()
+        }
+    }
+
+    private func completeClockPreflightIfReady() {
+        guard clockPreflightPendingHistoryStart,
+              let exchange = clockPreflightExchange,
+              exchange.written,
+              exchange.response != nil else { return }
+        let outcome = exchange.response == .accepted ? "clock_preflight_confirmed" : "clock_preflight_unsupported_or_rejected"
+        completeClockPreflightAndStartDrain(outcome: outcome)
+    }
+
+    private func completeClockPreflightAndStartDrain(outcome: String) {
+        clockPreflightDeadline?.cancel()
+        clockPreflightDeadline = nil
+        clockPreflightExchange = nil
+        clockPreflightOpcode = nil
+        clockPreflightConnectionGeneration = nil
+        clockPreflightPendingHistoryStart = false
+        clockPreflightLastOutcomeForTesting = outcome
+        if hrBondConfirmed, !isSavingHistory {
+            transportLifecycle = .ready
+            startDraining()
+        }
+    }
+
+    /// Expose preflight state for deterministic lifecycle testing.
+    var isClockPreflightPendingForTesting: Bool { clockPreflightPendingHistoryStart }
+
+    func beginClockPreflightForTesting(timeoutSeconds: TimeInterval = 2.5) {
+        clockPreflightDeadline?.cancel()
+        clockPreflightDeadline = nil
+        clockPreflightExchange = HistoryCommandExchange(sequence: commandSeq)
+        clockPreflightOpcode = BandCommand.getClock.rawValue
+        clockPreflightConnectionGeneration = connectionGeneration
+        clockPreflightPendingHistoryStart = true
+        clockPreflightLastOutcomeForTesting = nil
+        commandSeq &+= 1
+        let connGen = connectionGeneration
+        let generation = linkGeneration
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.clockPreflightPendingHistoryStart,
+                  self.clockPreflightConnectionGeneration == connGen,
+                  self.linkGeneration == generation else { return }
+            self.completeClockPreflightAndStartDrain(outcome: "clock_preflight_timeout")
+        }
+        clockPreflightDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: deadline)
+    }
+
+    func completeClockPreflightWriteForTesting() {
+        clockPreflightExchange?.noteWrite()
+        completeClockPreflightIfReady()
     }
 
     /// Pull stored history again on an already-authenticated link. Used for a
@@ -5283,7 +5382,7 @@ final class BandLink: NSObject, ObservableObject {
             isStrapStuck = false
         }
         resubscribeNotifyCharacteristics()
-        startCaptureFile()
+        startCaptureFile(preserveIntegrityAccounting: continuing)
         lastSyncAttempt = Date()
         historySyncError = nil
         // Only enable realtime vendor/GATT HR when an active foreground/workout/stress
@@ -5655,6 +5754,12 @@ final class BandLink: NSObject, ObservableObject {
         if drainStartedAt != nil, next.opcode == BandCommand.getDataRange.rawValue {
             historyRangeSequence = commandSeq
         }
+        if clockPreflightPendingHistoryStart,
+           clockPreflightConnectionGeneration == connectionGeneration,
+           (next.opcode == BandCommand.getClock.rawValue || next.opcode == BandCommand.getClockGen5.rawValue) {
+            clockPreflightExchange = HistoryCommandExchange(sequence: commandSeq)
+            clockPreflightOpcode = next.opcode
+        }
         if historyAbortReason != nil, next.opcode == BandCommand.abortHistoricalTransmits.rawValue {
             historyAbortExchange = HistoryCommandExchange(sequence: commandSeq)
         }
@@ -5766,7 +5871,7 @@ final class BandLink: NSObject, ObservableObject {
 
     // MARK: - Drain lifecycle
 
-    private func startCaptureFile() {
+    private func startCaptureFile(preserveIntegrityAccounting: Bool = false) {
         historySyncGeneration += 1
         historyRequestQueuedAt = nil
         historyRequestWrittenAt = nil
@@ -5782,7 +5887,9 @@ final class BandLink: NSObject, ObservableObject {
         // so firmware recordIndex resets or rollovers never drop valid new history.
         recordDedupTracker.beginNewPass(deviceIdentifier: preferredBandID, preserveEpoch: true)
         durablePrefixTracker.reset()
-        transferIntegrityTracker.reset()
+        if !preserveIntegrityAccounting {
+            transferIntegrityTracker.reset()
+        }
         historyBurstAccounting = HistoryBurstFrameAccounting()
         historicalRecordFrames = 0
         burstUniqueValidatedCount = 0
@@ -7256,21 +7363,33 @@ final class BandLink: NSObject, ObservableObject {
         } else if let cmdResult = BandCommandResult.decode(inner) {
             pendingPipelineDiagnostics.recordDecoded("command_response")
             lastCommandResponse = cmdResult
-            if uuid == BandUUID.commandFrom { noteHistoryCommandResponse(cmdResult) }
-            if let clockResp = Gen5ClockResponse.decodeFromCommandResponse(inner) {
-                let obs = clockDriftDetector.observe(
-                    phoneUnix: Int(Date().timeIntervalSince1970),
-                    strapUnix: Int(clockResp.strapUnix),
-                    isOffloadActive: drainStartedAt != nil
-                )
-                lastClockDriftObservation = obs
-                if obs.isCrystalDriftPlausible {
-                    dataRangeFallbackDater.noteRtcSynchronized()
-                } else {
-                    _ = dataRangeFallbackDater.noteRtcFailure()
-                    BLEDiagnosticLog.shared.log("GET_CLOCK anomalous drift=\(obs.driftSeconds)s")
+            if uuid == BandUUID.commandFrom {
+                noteHistoryCommandResponse(cmdResult)
+                if hrBondConfirmed,
+                   clockPreflightPendingHistoryStart,
+                   clockPreflightConnectionGeneration == connectionGeneration,
+                   let expectedOp = clockPreflightOpcode,
+                   cmdResult.commandOpcode == expectedOp,
+                   clockPreflightExchange?.receive(sequence: cmdResult.originSequence, success: cmdResult.isSuccess) == true {
+                    if cmdResult.isSuccess, let clockResp = Gen5ClockResponse.decodeFromCommandResponse(inner) {
+                        let obs = clockDriftDetector.observe(
+                            phoneUnix: Int(Date().timeIntervalSince1970),
+                            strapUnix: Int(clockResp.strapUnix),
+                            isOffloadActive: drainStartedAt != nil
+                        )
+                        lastClockDriftObservation = obs
+                        if obs.isCrystalDriftPlausible {
+                            dataRangeFallbackDater.noteRtcSynchronized()
+                        } else {
+                            _ = dataRangeFallbackDater.noteRtcFailure()
+                            BLEDiagnosticLog.shared.log("GET_CLOCK anomalous drift=\(obs.driftSeconds)s")
+                        }
+                        fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
+                    } else if !cmdResult.isSuccess {
+                        BLEDiagnosticLog.shared.log("GET_CLOCK unsupported or failed status=0x\(String(format: "%02X", cmdResult.resultCode)); continuing to drain")
+                    }
+                    completeClockPreflightIfReady()
                 }
-                fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
             }
             if cmdResult.commandOpcode == BandCommand.setIMUStream.rawValue {
                 pendingPipelineDiagnostics.recordIMUCommandResult(success: cmdResult.isSuccess)
