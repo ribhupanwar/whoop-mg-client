@@ -294,7 +294,7 @@ struct OxygenWindowEvidence: Equatable {
 struct OxygenHighSignalEvidence: Equatable, Encodable {
     // V2 publishes the median of quality-gated burst medians. The V1
     // per-second mean remains available for diagnostics, never as a fallback.
-    static let recipe = "v18-byte74-low-motion-psnr-a-burst-median-v2"
+    static let recipe = "v18-byte74-low-motion-psnr-a-burst-median-status-v3"
     let candidateMean: Double?
     let candidateMedian: Double?
     let acceptedSeconds: Int
@@ -312,6 +312,7 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
                     old.spo2CandidatePct != row.spo2CandidatePct ||
                     old.spo2CandidateKind != row.spo2CandidateKind ||
                     old.psnrA != row.psnrA || old.dynamicAccelG != row.dynamicAccelG ||
+                    old.opticalSaturated != row.opticalSaturated ||
                     old.wearing != row.wearing {
                     conflicts.insert(row.unix)
                 }
@@ -347,7 +348,11 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
                   let value = row.spo2CandidatePct, (70...100).contains(value),
                   raw == value else { continue }
             eligible += 1
-            guard let psnr = row.psnrA, psnr >= 35,
+            // A positive reference-derived saturation flag disqualifies this
+            // research candidate. Missing legacy status is not labelled clean
+            // and retains the pre-existing PSNR/motion qualification policy.
+            guard row.opticalSaturated != true,
+                  let psnr = row.psnrA, psnr >= 35,
                   let motion = row.dynamicAccelG, motion.isFinite, (0...0.02).contains(motion)
             else { continue }
             accepted.append(Double(value))
