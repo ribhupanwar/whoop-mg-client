@@ -82,8 +82,20 @@ class R22State(BridgeState):
         self.fresh_cutoff = None
 
     def _handle_inner(self, uuid_lower, char_key, inner, t):
-        # The inherited route preserves every original frame and chunk.
-        super()._handle_inner(uuid_lower, char_key, inner, t)
+        # Stored Type-48 events delivered by history replay are not live
+        # wear/charging state. Preserve their evidence, but do not let an old
+        # wrist-off (or wrist-on) override the current HELLO/live event state.
+        historical_event = (uuid_lower == GEN5.data.lower() and
+                            bool(inner) and inner[0] == 48)
+        previous = (self.wrist_on, self.charging)
+        try:
+            super()._handle_inner(uuid_lower, char_key, inner, t)
+        finally:
+            if historical_event:
+                self.wrist_on, self.charging = previous
+        if historical_event:
+            self.marker("r22_history_event_preserved", phase=self.phase,
+                        current_wrist_on=self.wrist_on, current_charging=self.charging)
         if uuid_lower != GEN5.data.lower() or len(inner) < 13 or inner[0] != 47:
             return
         revision = inner[1]
