@@ -32,6 +32,12 @@ enum CaptureSourceRegistry {
         try? database?.registerCaptureSource(filename: filename, source: source, confidence: confidence)
     }
 
+    static func snapshot(defaults: UserDefaults = .standard) -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return defaults.dictionary(forKey: defaultsKey) as? [String: String] ?? [:]
+    }
+
     static func source(
         for filename: String,
         defaults: UserDefaults = .standard,
@@ -52,6 +58,41 @@ enum CaptureSourceRegistry {
 /// Rebuild the usable archive from raw JSONL already saved before trim ACKs.
 /// No missing samples or beats are synthesized. Replays choose one whole record.
 enum HistoricalCaptureRecovery {
+    /// Explicit owner action only. Select existing closed historical capture files
+    /// before the confirmation cutoff, never future captures or other raw exports.
+    /// This grants ownership provenance, not decoder validity or a BLE trim ACK.
+    static func registerOwnerConfirmedLegacyCaptures(
+        directory: URL, database: HistoryDatabase, source: String, cutoff: Date,
+        registry: [String: String] = CaptureSourceRegistry.snapshot()
+    ) throws -> Int {
+        try database.validateOwnerLegacyBackfillSource(source)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey,
+                                        .contentModificationDateKey, .fileSizeKey]
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        let inventory = Dictionary(uniqueKeysWithValues: try database.allCaptureInventoryEntries()
+            .map { ($0.filename, $0) })
+        var candidates: [String] = []
+        for file in files {
+            let filename = file.lastPathComponent
+            // CaptureWriter's historical capture naming scheme. Other research
+            // exports or user-imported arbitrary names require separate review.
+            guard file.pathExtension == "jsonl", filename.hasPrefix("capture-"),
+                  let _ = UUID(uuidString: String(file.deletingPathExtension().lastPathComponent.suffix(36))),
+                  filename.count == 66 else { continue }
+            let values = try file.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true, values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate, modified <= cutoff,
+                  let size = values.fileSize, size > 0 else { continue }
+            let known = [registry[filename], inventory[filename]?.source].compactMap { $0 }
+            guard known.allSatisfy({ $0 == source }) else {
+                throw HistoryDatabase.Failure(message: "Existing capture identity contradicts the paired band.")
+            }
+            if known.isEmpty { candidates.append(filename) }
+        }
+        return try database.registerOwnerConfirmedLegacySources(filenames: candidates.sorted(), source: source)
+    }
+
     static func merged(_ samples: [V18Sample]) -> [Int: V18Sample] {
         var result: [Int: V18Sample] = [:]
         for sample in samples {
@@ -333,7 +374,13 @@ enum HistoricalCaptureRecovery {
             let filename = file.lastPathComponent
             let fingerprint = signature(size: size, modified: modified)
             let existingEntry = inventoryByFile[filename]
-            let resolvedSource = sourceResolver(filename) ?? existingEntry?.source
+            let registrySource = sourceResolver(filename)
+            if let durable = existingEntry?.source, let registrySource, durable != registrySource {
+                // An inconsistent cache must never override durable attribution.
+                errors.append(filename + ": conflicting capture source; replay skipped")
+                continue
+            }
+            let resolvedSource = existingEntry?.source ?? registrySource
 
             let entryMatchesUnchangedFile = existingEntry.map {
                 $0.fileSize == Int64(size) && abs($0.modifiedUnix - modified.timeIntervalSince1970) <= 0.001
