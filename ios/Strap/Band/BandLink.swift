@@ -1883,6 +1883,40 @@ final class BandLink: NSObject, ObservableObject {
     /// Lane 1 (foreground/current-day): recover only recent (<= 72h) raw captures
     /// serialized on `archiveWriter.queue` so current-day Sleep/Recovery is never
     /// blocked behind multi-week historical capture backlogs.
+    /// Explicit local owner action, not an automatic inference of historical ownership.
+    /// Capture registration is serialized with the archive writer; ordinary bounded
+    /// replay performs all actual frame validation, deduplication and persistence.
+    func recoverOwnerConfirmedLegacyCaptures(completion: @escaping (Result<Int, Error>) -> Void) {
+        guard historyForegroundActive, let source = preferredBandID,
+              pendingPairID == nil, !source.isEmpty,
+              !historyRecoveryRunning, !historicalBackfillRunning,
+              drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory,
+              !upgradeReconciliationPending, captureWriter == nil, rawCaptureWriter == nil else {
+            completion(.failure(HistoryDatabase.Failure(message:
+                "Finish sync and analysis before recovering legacy captures.")))
+            return
+        }
+        cancelHistoricalBackfill()
+        // Exclude recently created or recently closed captures. Future captures
+        // must acquire their own runtime source registration.
+        let cutoff = Date().addingTimeInterval(-300)
+        archiveWriter.registerOwnerConfirmedLegacyCaptures(
+            directory: capturesDirectoryURL, source: source, cutoff: cutoff
+        ) { [weak self] result in
+            guard let self else { return }
+            if case .success(let count) = result, count > 0 {
+                self.historyRecoveryPending = true
+                self.historicalBackfillPending = true
+                self.revisionHydratedDeviceID = nil
+                if self.historyForegroundActive, self.drainStartedAt == nil,
+                   self.preferredBandID == source {
+                    self.recoverSavedCaptures()
+                }
+            }
+            completion(result)
+        }
+    }
+
     private func recoverSavedCaptures() {
         guard historyForegroundActive, historyRecoveryPending, !historyRecoveryRunning,
               drainStartedAt == nil, !isAnalyzingHistory else { return }
