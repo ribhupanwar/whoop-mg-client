@@ -204,6 +204,53 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(record.tag, 0xFE)
     }
 
+    func testR22Version9PackedMetadataExtractsRawFieldsWithoutAvailabilityGuess() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F; bytes[1] = 22; bytes[13] = 9
+        bytes[129] = 0xE6; bytes[130] = 0xAB // body offset 116, little endian
+        bytes[133] = 5 // numeric channel; physical mapping unknown
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let q = try XCTUnwrap(record.queuedOptical)
+        XCTAssertEqual(q.packedMetadata, 0xABE6)
+        XCTAssertEqual(q.metadataGroupRaw, 2)
+        XCTAssertEqual(q.metadataBit2Raw, 1)
+        XCTAssertEqual(q.metadataBits4To5Raw, 2)
+        XCTAssertEqual(q.metadataBits6To7Raw, 3)
+        XCTAssertEqual(q.metadataBits8To11Raw, 11)
+        XCTAssertEqual(q.metadataUpperNibbleRaw, 10)
+        // The apparent unavailable pattern may also be emitted by valid metadata.
+        bytes[129] = 2; bytes[130] = 0x0C
+        XCTAssertNotNil(Gen5V22Record.decode(bytes)?.queuedOptical)
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.queuedOptical)
+    }
+
+    func testV22QueuedWireFieldsRetainEveryBodyRegion() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47; bytes[1] = 22; bytes[13] = 9
+        bytes.replaceSubrange(15..<23, with: [0x78, 0x56, 0x34, 0x12, 0xCD, 0xAB, 0xEF, 0xBE])
+        bytes.replaceSubrange(23..<29, with: [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x80])
+        bytes.replaceSubrange(125..<134, with: [4, 3, 2, 1, 0x0A, 0x0C, 1, 0xA5, 5])
+        bytes.replaceSubrange(134..<176, with: (0..<42).map { UInt8($0) })
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let wire = try XCTUnwrap(record.queuedWireFields)
+        XCTAssertEqual(wire.prefixWordRaw, 0x12345678)
+        XCTAssertEqual(wire.prefixHalfwordRaw, 0xABCD)
+        XCTAssertEqual(wire.numericFieldRaw, 0xBEEF)
+        XCTAssertEqual(wire.anchorBits, UInt32.max)
+        XCTAssertEqual(wire.deltasRaw.count, 49)
+        XCTAssertEqual(wire.deltasRaw.first, Int16.min)
+        XCTAssertEqual(wire.suffixWordRaw, 0x01020304)
+        XCTAssertEqual(wire.packedMetadataRaw, 0x0C0A)
+        XCTAssertEqual(wire.flagRaw, 1)
+        XCTAssertEqual(wire.reservedByteRaw, 0xA5)
+        XCTAssertEqual(wire.channelRaw, 5)
+        XCTAssertEqual(wire.opaqueTail, (0..<42).map { UInt8($0) })
+        XCTAssertEqual(record.queuedOptical?.metadataBit3Raw, 1)
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.queuedWireFields)
+    }
+
     func testGen5V22RejectsInvalidLengthOrVersion() {
         var bytes = [UInt8](repeating: 0, count: 176)
         bytes[0] = 0x2F
