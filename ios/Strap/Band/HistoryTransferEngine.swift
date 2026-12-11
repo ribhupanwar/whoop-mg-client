@@ -513,7 +513,9 @@ struct HistoryTransferIntegrityTracker: Equatable {
     private(set) var retryExhaustedBursts: Int = 0
     private(set) var incompleteReason: String?
 
-    init(maxGapRetries: Int = 3) {
+    // WHOOP 5.83.0 HistoricalPullValidator (0x101808214: cmp x9, #0xf) allows up to 15 burst
+    // retry attempts; STRAP keeps strict 0-missing ACK gating on every attempt.
+    init(maxGapRetries: Int = 15) {
         self.maxGapRetries = max(0, maxGapRetries)
     }
 

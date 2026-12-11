@@ -50,6 +50,44 @@ struct BandCommandResult: Equatable, Codable {
     }
 }
 
+/// Decoded Gen5 `GET_CLOCK` (`0x0B`) or `GET_CLOCK_GEN5` (`0x93`) command response.
+/// Verified against physical WHOOP 5.0/MG `dec05_history_peek.jsonl` (`0x0B`:
+/// `24 <seq> 0B <origin> 01 <unix u32 LE> <subsec u16 LE> ...`).
+struct Gen5ClockResponse: Equatable {
+    let opcode: UInt8
+    let strapUnix: UInt32
+    let subsecQ15: UInt16?
+
+    static func decodeFromCommandResponse(_ inner: [UInt8]) -> Gen5ClockResponse? {
+        guard inner.count >= 9,
+              inner[0] == 0x24 || inner[0] == 0x26,
+              inner[4] == 0x01 else { return nil }
+        func u16(_ off: Int) -> UInt16 {
+            UInt16(inner[off]) | (UInt16(inner[off + 1]) << 8)
+        }
+        func u32(_ off: Int) -> UInt32 {
+            UInt32(inner[off])
+                | (UInt32(inner[off + 1]) << 8)
+                | (UInt32(inner[off + 2]) << 16)
+                | (UInt32(inner[off + 3]) << 24)
+        }
+        let op = inner[2]
+        if op == 0x0B {
+            let unix = u32(5)
+            guard unix >= 1_700_000_000 else { return nil }
+            let subsec = inner.count >= 11 ? u16(9) : nil
+            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec)
+        }
+        if op == 0x93, inner.count >= 10, inner[5] == 0x01 {
+            let unix = u32(6)
+            guard unix >= 1_700_000_000 else { return nil }
+            let subsec = inner.count >= 12 ? u16(10) : nil
+            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec)
+        }
+        return nil
+    }
+}
+
 /// Decoded 104-byte revision-1 body of a successful Gen5 `CLIENT_HELLO (0x91)` response.
 /// Body starts at `inner[5]` (after the 5-byte `0x24/0x26` command-response header).
 struct Gen5HelloInfo: Equatable {

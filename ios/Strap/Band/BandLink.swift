@@ -5118,7 +5118,15 @@ final class BandLink: NSObject, ObservableObject {
             startDraining()
         }
         syncWakeAlarm(force: true)
+        refreshClock()
         refreshBattery()
+    }
+
+    /// Read-only Gen5 `GET_CLOCK (0x0B)` check during readiness to validate RTC
+    /// alignment via `ClockDriftDetector` without mutating band state.
+    func refreshClock() {
+        guard peripheral?.state == .connected, commandCharacteristic != nil else { return }
+        enqueue(BandCommand.getClock.rawValue, body: [0x00], priority: .high)
     }
 
     /// Pull stored history again on an already-authenticated link. Used for a
@@ -7249,6 +7257,21 @@ final class BandLink: NSObject, ObservableObject {
             pendingPipelineDiagnostics.recordDecoded("command_response")
             lastCommandResponse = cmdResult
             if uuid == BandUUID.commandFrom { noteHistoryCommandResponse(cmdResult) }
+            if let clockResp = Gen5ClockResponse.decodeFromCommandResponse(inner) {
+                let obs = clockDriftDetector.observe(
+                    phoneUnix: Int(Date().timeIntervalSince1970),
+                    strapUnix: Int(clockResp.strapUnix),
+                    isOffloadActive: drainStartedAt != nil
+                )
+                lastClockDriftObservation = obs
+                if obs.isCrystalDriftPlausible {
+                    dataRangeFallbackDater.noteRtcSynchronized()
+                } else {
+                    _ = dataRangeFallbackDater.noteRtcFailure()
+                    BLEDiagnosticLog.shared.log("GET_CLOCK anomalous drift=\(obs.driftSeconds)s")
+                }
+                fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
+            }
             if cmdResult.commandOpcode == BandCommand.setIMUStream.rawValue {
                 pendingPipelineDiagnostics.recordIMUCommandResult(success: cmdResult.isSuccess)
                 if cmdResult.isSuccess && rawIMUCaptureActive {
