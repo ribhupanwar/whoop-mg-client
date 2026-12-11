@@ -129,8 +129,8 @@ struct HomeView: View {
                 }
                 monitorDuo
                 myDayOutlook
-                activitiesCard
                 if dayOffset == 0 { tonightCard }
+                activitiesCard
                 journalCard
                 planCard
                 dashboardSection
@@ -556,8 +556,8 @@ struct HomeView: View {
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
             }
             Text("STRAP")
-                .font(StrapTypography.body(18, weight: .medium))
-                .tracking(3.2)
+                .font(StrapTypography.body(16 * homeFontScale, weight: .medium))
+                .tracking(2.2 * homeFontScale)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, HomeRefreshConstants.titleToRingsGap)
@@ -919,25 +919,28 @@ struct HomeView: View {
             .padding(.horizontal, 3)
             Button(action: openInsights) {
                 HStack(spacing: 10) {
-                    Image(systemName: "sun.max")
-                        .font(.system(size: 19 * homeFontScale))
-                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
+                    Image(systemName: "moon")
+                        .font(.system(size: 18 * homeFontScale, weight: .regular))
+                        .foregroundStyle(Color.appDayReviewIcon)
                     Text(dailyOutlookTitle)
-                        .font(StrapTypography.body(15 * homeFontScale, weight: .medium))
+                        .font(StrapTypography.body(14 * homeFontScale, weight: .semibold))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
+                        .foregroundStyle(Color.appAccent)
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 18)
-                .frame(minHeight: 48 * homeFontScale)
+                .padding(.leading, 12 * homeFontScale)
+                .padding(.trailing, 18 * homeFontScale)
+                .frame(minHeight: max(44, 48 * homeFontScale))
                 .background(
-                    LinearGradient(colors: [Color.adaptive(dark: 0x807765, light: 0xF2E5D8), Color.adaptive(dark: 0x324855, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(stops: [
+                        .init(color: .appDayReviewLeading, location: 0),
+                        .init(color: .appDayReviewMiddle, location: 0.5),
+                        .init(color: .appDayReviewTrailing, location: 1)
+                    ], startPoint: .leading, endPoint: .trailing)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 )
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("home.dailyOutlook")
@@ -948,9 +951,9 @@ struct HomeView: View {
     private var dailyOutlookTitle: String {
         if dayOffset != 0 { return "View latest day in review" }
         guard let first = profileName.split(whereSeparator: \.isWhitespace).first else {
-            return "Daily Outlook"
+            return "Day In Review"
         }
-        return "\(first)'s Daily Outlook"
+        return "\(first)'s Day In Review"
     }
 
     private var homeSleepPresentation: HomeSleepPresentation {
@@ -1012,7 +1015,7 @@ struct HomeView: View {
     private var activitiesCard: some View {
         Panel(fill: .appCanvasCard) {
             HStack {
-                Text(dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES")
+                Text("ACTIVITIES")
                     .font(StrapTypography.body(11.5 * homeFontScale, weight: .bold))
                     .tracking(1.15)
                     .foregroundStyle(Color.appFG)
@@ -1498,7 +1501,7 @@ struct HomeView: View {
         Panel(fill: .appCanvasCard) {
             HStack {
                 Text("MY JOURNAL")
-                    .font(StrapTypography.body(11, weight: .medium))
+                    .font(StrapTypography.body(11.5 * homeFontScale, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(Color.appFG)
                 Spacer()
@@ -1569,14 +1572,14 @@ struct HomeView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text("CUSTOMIZE")
-                            .font(StrapTypography.body(11, weight: .bold))
-                            .tracking(0.7)
+                            .font(StrapTypography.body(10.5 * homeFontScale, weight: .bold))
+                            .tracking(1.0 * homeFontScale)
                         Image(systemName: "pencil")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 13 * homeFontScale, weight: .medium))
                     }
-                    .foregroundStyle(Color.appFG)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9 * homeFontScale)
+                    .padding(.vertical, 5 * homeFontScale)
                     .background(
                         RoundedRectangle(cornerRadius: 5).fill(
                             LinearGradient(colors: [Color.appCustomizeStart, Color.appCustomizeEnd],
@@ -1633,14 +1636,21 @@ struct HomeView: View {
 
     private var planCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("My Plan").font(StrapTypography.body(24, weight: .bold))
+            Text("My Plan").font(StrapTypography.body(21 * homeFontScale, weight: .semibold))
             Button(action: openPlan) {
                 Panel(fill: .appCanvasCard) {
                     HStack(spacing: 18) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Build Your Best Self").font(StrapTypography.body(18, weight: .bold))
-                            Text("Set goals, track progress, and build a consistent routine.").font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                            Label("EXPLORE PLANS", systemImage: "arrow.right").font(StrapTypography.body(10, weight: .bold)).foregroundStyle(Color.appAccent)
+                            Text("Build Your Best Self").font(StrapTypography.body(14 * homeFontScale, weight: .semibold))
+                            Text("Set goals, track progress, and turn small actions into long-term wins.")
+                                .font(StrapTypography.body(12 * homeFontScale, weight: .medium))
+                                .foregroundStyle(Color.appMuted)
+                            HStack(spacing: 8) {
+                                Text("EXPLORE PLANS").tracking(0.8)
+                                Image(systemName: "arrow.right").font(.system(size: 13 * homeFontScale, weight: .medium))
+                            }
+                            .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
+                            .foregroundStyle(Color.appAccent)
                         }
                         PlanOrbitView().frame(width: 90, height: 96)
                     }.foregroundStyle(Color.appFG)
