@@ -4,6 +4,7 @@ struct DeviceSettingsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: Tab = .status
     private enum Tab { case status, advanced }
 
@@ -15,6 +16,7 @@ struct DeviceSettingsView: View {
     @State private var showSafetySheet = false
     @State private var showRebootConfirmation = false
     @State private var showClearCacheConfirmation = false
+    @State private var showDeviceInfo = false
 
     var body: some View {
         Screen {
@@ -32,6 +34,39 @@ struct DeviceSettingsView: View {
         }
         .navigationTitle("DEVICE SETTINGS")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(Color.appFG)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Close device settings")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showDeviceInfo = true } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 23))
+                        .foregroundStyle(Color.appFG)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Device information")
+            }
+        }
+        .sheet(isPresented: $showDeviceInfo) {
+            NavigationStack {
+                Screen { advancedHardwareSection }
+                    .navigationTitle("DEVICE INFORMATION")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showDeviceInfo = false }
+                        }
+                    }
+            }
+        }
         .sheet(isPresented: $showPairingSheet) {
             PairDeviceView()
                 .environmentObject(store)
@@ -83,7 +118,7 @@ struct DeviceSettingsView: View {
                     .tracking(1.1)
                     .foregroundStyle(connection.tint)
                     .accessibilityIdentifier("deviceSettings.connectionStatus")
-                Text(deviceName.uppercased())
+                Text(deviceDisplayName.uppercased())
                     .font(StrapTypography.body(15, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(Color.appFG)
@@ -261,6 +296,21 @@ struct DeviceSettingsView: View {
     private var deviceName: String {
         if band.isConnected { return band.bandName ?? band.modelNumber ?? "Your band" }
         return band.preferredBandName ?? "Your band"
+    }
+
+    // Restrict model labels to explicit DIS identifiers observed in Gen5 captures.
+    // Otherwise retain the actual device name, including unknown models.
+    private var deviceDisplayName: String {
+        guard band.isConnected else { return deviceName }
+        let hardware = band.hardwareRevision?.uppercased() ?? ""
+        let model = band.modelNumber?.uppercased() ?? ""
+        if hardware == "WS50_R00" || model == "WHOOP MG" || model == "MG" {
+            return "WHOOP MG"
+        }
+        if hardware == "WG50_R45" || model == "WHOOP 5.0" || model == "5.0" {
+            return "WHOOP 5.0"
+        }
+        return deviceName
     }
 
     private var connectionFailed: Bool {
@@ -456,7 +506,7 @@ struct DeviceSettingsView: View {
             .buttonStyle(.plain)
             .disabled(!band.isConnected || band.isRebooting)
             deviceAction("ERASE DEVICE DATA", icon: "trash",
-                         subtitle: "Irreversible on-band erase is quarantined. No data will be erased.")
+                         subtitle: "Irreversible on-band erase is quarantined (FORCE_TRIM 0x19). No data will be erased.")
                 .opacity(0.65)
                 .accessibilityIdentifier("deviceSettings.eraseQuarantined")
 
@@ -500,7 +550,7 @@ struct DeviceSettingsView: View {
         Screen {
             Panel {
                 VStack(alignment: .leading, spacing: 12) {
-                    infoRow(label: "DEVICE", value: deviceName)
+                    infoRow(label: "DEVICE", value: deviceDisplayName)
                     infoRow(label: "CURRENT FIRMWARE", value: band.firmwareRevision ?? "Unavailable")
                     infoRow(label: "HARDWARE REVISION", value: band.hardwareRevision ?? "Unavailable")
                     Divider().overlay(Color.appLine)
@@ -601,10 +651,6 @@ struct DeviceSettingsView: View {
             }
             .buttonStyle(MoreSettingsPressStyle())
 
-            Divider().overlay(Color.appLine)
-            MoreSettingsDetailRow(title: "ON-BAND FLASH ERASE", icon: "lock.shield",
-                subtitle: "Destructive hardware flash wipe (FORCE_TRIM 0x19) is quarantined. Restricted to factory calibration harnesses.",
-                titleColor: .appMuted, accessory: .restricted("QUARANTINED"))
         }
     }
 
