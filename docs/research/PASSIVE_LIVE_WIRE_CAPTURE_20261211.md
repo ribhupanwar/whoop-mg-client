@@ -174,3 +174,51 @@ settings or source-identity acceptance were changed by this documentation.
 Synthetic regression cases cover the positive and negative shape checks and
 registry boundaries. These are not physical verification. STRAP-PC remote
 connection was unavailable (300-second heartbeat timeout) during this pass.
+
+
+## Follow-up after STRAP-PC connectivity restored
+
+The V1.2.0 tunnel is connected again. Its approved diagnostic ZIP windows
+can be read; it still cannot run Ghidra, live BLE, arbitrary binary extraction
+or an arbitrary Python command. Existing larger corpus figures above are
+retained evidence, not a new full-corpus replay.
+
+Independent spot check of the first 16,000 bytes of each of six capture
+JSONL files (November 17, November 24, December 1, 8, 10 and 11) in the
+December 11 diagnostic ZIP: 96,000 log bytes examined; 172 complete
+format-1 frames from the data characteristic after both CRCs, including
+28 exact 112-byte V18 records, 128 console-log frames, eight hardware
+events, six metadata frames and two live Type-40 frames. No rejected
+bytes or conflicting V18 identities in these limited windows. Frame
+mirrors excluded by using original notification chunks only. All 28
+V18 records agree on the previously observed byte 27/73 state-bit
+relationship and byte 24/28 bit-6 relationship; the 26/27, 32 and 97
+values still vary. These small prefix windows do not establish missing
+firmware streams, physical units or semantics of those bytes.
+
+Implementation corrections:
+- `WireCensus` now separates registered but unsupported sensor categories
+  from unregistered selectors and decoder-capable transports. Tests cover
+  R24, R28 and an actually unregistered selector; registration is not
+  decoding or persistence evidence.
+- `hydrate_v18_payload` restores the existing Swift JSONEncoder base64
+  `auxiliaryDiagnostics` vector (exactly twelve bytes at inner offsets
+  24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99). The previous Python
+  hydration dropped this field despite native encoding support. Missing,
+  malformed or future-sized vectors remain unavailable; audit counters
+  distinguish present/absent/invalid. Other valid V18 fields still hydrate.
+  No historic row is manufactured or rewritten.
+- `tools/v18_corpus_bytes.py` now inventories all 112 inner offsets, with
+  explicit +8 wire coordinates, recursive JSONL/strapcap inputs,
+  duplicate-path suppression and separate CRC provenance. Assertion-only
+  inner rows cannot establish byte distributions. Empty cohorts report
+  unobserved, not zero or constant. This is an occurrence census, not
+  deduplication of all physical records across exports.
+- Synthetic regression fixtures cover malformed base64, incorrect lengths,
+  legacy absent evidence, CRC provenance, fragmented notifications and
+  overlapping capture roots. CI results for the new head remain required.
+
+No physiological algorithm or native ACK policy changed in this follow-up.
+The exact 26/27 low-13, 32, 97 meanings, optical calibration and unobserved
+revision layouts remain open; read-only static analysis and qualified
+hardware capture are required to establish more than raw evidence.
