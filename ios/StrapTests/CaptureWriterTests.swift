@@ -7,7 +7,8 @@ final class CaptureWriterTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let channel = "data"
-        let first = Gen5Frame.build([0x2F, 28, 0x80] + Array(0..<64).map(UInt8.init))
+        let inner: [UInt8] = [0x2F, 28, 0x80, 0x00] + (0..<64).map { UInt8($0) }
+        let first = Gen5Frame.build(inner)
         let head = Data(first.prefix(12))
         let tail = Data(first.dropFirst(12))
         let charge = CaptureRecord.fileHeader.count + first.count + 2 * (channel.utf8.count + 20)
@@ -40,7 +41,7 @@ final class CaptureWriterTests: XCTestCase {
         XCTAssertEqual(offset, data.endIndex)
         let reassembler = FrameReassembler()
         XCTAssertTrue(reassembler.feed(a.payload).isEmpty)
-        XCTAssertEqual(reassembler.feed(b.payload), [[0x2F, 28, 0x80] + Array(0..<64).map(UInt8.init)])
+        XCTAssertEqual(reassembler.feed(b.payload), [inner])
         XCTAssertEqual(spool.record(Data([1]), channel: channel, source: "BAND-A", directory: dir), .archiveQuota)
         XCTAssertFalse(spool.hasOpenWriter)
         // Across app restarts, actual on-disk bytes count towards the cap.
