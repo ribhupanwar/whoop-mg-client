@@ -145,11 +145,18 @@ struct NativeDeepTelemetry: Equatable {
         let gyroSamples: Int
         let centeredAccelerationRMSG: Double
         let angularVelocityRMSDPS: Double
+        let gyroRailSampleCount: Int?
+        var qualifiedAngularVelocityRMSDPS: Double? {
+            guard gyroSamples > 0, gyroRailSampleCount == 0,
+                  angularVelocityRMSDPS.isFinite else { return nil }
+            return angularVelocityRMSDPS
+        }
         let features: Gen5IMUBuffer.BlockFeatures?
         let rawMetadata: Gen5IMUBuffer.RawMetadata?
 
         init(_ record: Gen5IMUBuffer) {
-            features = record.blockFeatures
+            gyroRailSampleCount = record.gyroRailSampleCount
+            features = record.gyroRailSampleCount == 0 ? record.blockFeatures : nil
             rawMetadata = record.rawMetadata
             version = record.version
             unix = record.unix
