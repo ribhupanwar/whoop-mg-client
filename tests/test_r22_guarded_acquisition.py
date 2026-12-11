@@ -1,0 +1,143 @@
+"""Constructed policy and cleanup tests; never connect to BLE."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from tools import capture_missing_r22 as m
+
+
+class R22PolicyTests(unittest.TestCase):
+    def test_master_body_exact_named_interface(self):
+        for value in (1, 2):
+            b = m.set_master_body(value)
+            self.assertEqual(len(b), 65)
+            self.assertEqual(b[0], 1)
+            self.assertEqual(b[1:33], b"enable_r22_packets".ljust(32, b"\0"))
+            self.assertEqual(b[33:65], str(value).encode().ljust(32, b"\0"))
+        for bad in (-1, 0, 3, 255, "1", None):
+            with self.assertRaises(ValueError):
+                m.set_master_body(bad)
+
+    def test_recovery_journal_is_exclusive_and_exact(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pending.json"
+            m.create_pending(p)
+            m.check_pending(p)
+            self.assertEqual(json.loads(p.read_text()), m.JOURNAL)
+            with self.assertRaises(FileExistsError):
+                m.create_pending(p)
+            p.write_text(json.dumps({**m.JOURNAL, "original": 0}))
+            with self.assertRaises(RuntimeError):
+                m.check_pending(p)
+
+    def test_recent_history_guard(self):
+        self.assertTrue(m.baseline_recent({"latest_record_unix": 999}, 1000, False))
+        self.assertFalse(m.baseline_recent({"latest_record_unix": 800}, 1000, False))
+        self.assertFalse(m.baseline_recent({"latest_record_unix": 1011}, 1000, False))
+        self.assertFalse(m.baseline_recent({"latest_record_unix": None}, 1000, False))
+        self.assertTrue(m.baseline_recent({}, 1000, True))
+
+    def test_exact_model_hardware_firmware_and_serial(self):
+        session = fake_session()
+        m.attest(session)
+        for key, bad in (("model", "5.0"), ("firmware_revision", "other"),
+                         ("hardware_revision", "other")):
+            info = dict(session.dis_info)
+            session.dis_info[key] = bad
+            with self.assertRaises(RuntimeError):
+                m.attest(session)
+            session.dis_info = info
+        session.state.hello_info["serial_redacted"] = "******9325"
+        with self.assertRaises(RuntimeError):
+            m.attest(session)
+
+
+def fake_session():
+    state = SimpleNamespace(
+        wrist_on=True, charging=False,
+        hello_info={"ts_seconds": 1797014040, "battery_pct": 38.0,
+                    "serial_redacted": "******7175", "firmware_version": "50.44.1.0"},
+        data_range_info=None, marker=Mock())
+    return SimpleNamespace(
+        dis_info={"model": "MG", "firmware_revision": "50.44.1.0", "hardware_revision": "WS50_r00"},
+        state=state, client=SimpleNamespace(is_connected=True),
+        probe_r22_readback=AsyncMock(return_value={"readings": {
+            k: {"status": "readback", "stored_policy": v} for k, v in m.EXPECTED.items()}}),
+        send_command_and_await_ack=AsyncMock(return_value=SimpleNamespace(is_success=True)))
+
+
+class R22CleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_keeps_pending_if_readbacks_disagree(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pending.json"
+            m.create_pending(p)
+            session = fake_session()
+            with patch.object(m, "set_master", new=AsyncMock(return_value=True)), \
+                    patch.object(m, "get_master", new=AsyncMock(side_effect=[2, 1])), \
+                    patch.object(m.asyncio, "sleep", new=AsyncMock()):
+                self.assertFalse(await m.restore(session, p))
+            self.assertTrue(p.exists())
+
+    async def test_restore_removes_pending_only_after_ack_and_two_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pending.json"
+            m.create_pending(p)
+            session = fake_session()
+            set_command = AsyncMock(return_value=True)
+            get_command = AsyncMock(side_effect=[2, 2])
+            with patch.object(m, "set_master", new=set_command), \
+                    patch.object(m, "get_master", new=get_command), \
+                    patch.object(m.asyncio, "sleep", new=AsyncMock()):
+                self.assertTrue(await m.restore(session, p))
+            set_command.assert_awaited_once_with(session, 2)
+            self.assertEqual(get_command.await_count, 2)
+            self.assertFalse(p.exists())
+
+    async def test_failed_enable_still_restores_original(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pending.json"
+            session = fake_session()
+            baseline = {"latest_record_unix": session.state.hello_info["ts_seconds"],
+                        "r22_shapes": {}, "r22_valid_records": 0}
+            set_command = AsyncMock(side_effect=[False, True])
+            with patch.object(m, "peek", new=AsyncMock(return_value=baseline)), \
+                    patch.object(m, "set_master", new=set_command), \
+                    patch.object(m, "get_master", new=AsyncMock(side_effect=[2, 2])), \
+                    patch.object(m.asyncio, "sleep", new=AsyncMock()):
+                with self.assertRaisesRegex(RuntimeError, "SET 1"):
+                    await m.run_experiment(session, p, 90)
+            self.assertEqual([c.args[1] for c in set_command.await_args_list], [1, 2])
+            self.assertFalse(p.exists())
+
+    async def test_stale_baseline_never_changes_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pending.json"
+            session = fake_session()
+            stale = {"latest_record_unix": 1, "r22_shapes": {}, "r22_valid_records": 0}
+            set_command = AsyncMock()
+            with patch.object(m, "peek", new=AsyncMock(return_value=stale)), \
+                    patch.object(m, "set_master", new=set_command):
+                with self.assertRaisesRegex(RuntimeError, "Sync normally first"):
+                    await m.run_experiment(session, p, 90)
+            set_command.assert_not_awaited()
+            self.assertFalse(p.exists())
+
+    async def test_changed_original_policy_never_changes_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pending.json"
+            session = fake_session()
+            report = await session.probe_r22_readback()
+            report["readings"][m.MASTER]["stored_policy"] = 1
+            set_command = AsyncMock()
+            with patch.object(m, "set_master", new=set_command):
+                with self.assertRaisesRegex(RuntimeError, "differs"):
+                    await m.run_experiment(session, p, 90)
+            set_command.assert_not_awaited()
+            self.assertFalse(p.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
