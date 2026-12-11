@@ -22,7 +22,7 @@ enum StrapBackup {
         guard !path.isEmpty, !path.contains("\\"), !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
               path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return false }
         return ["persisted-records.plist", "history.sqlite", "strap-history-v18.json", "Strap/gps-runs-v2.json"].contains(path)
-            || (path.hasPrefix("captures/") && ["bin", "json", "raw", "jsonl"].contains((path as NSString).pathExtension.lowercased()))
+            || (path.hasPrefix("captures/") && ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains((path as NSString).pathExtension.lowercased()))
             || (path.hasPrefix("sleep-recovery/") && path.hasSuffix(".json"))
     }
     /// Directory entries must be rooted in a supported backup namespace.
@@ -36,7 +36,7 @@ enum StrapBackup {
         let name = parts.joined(separator: "/")
         // Do not allow a directory to impersonate a supported capture file.
         if name.hasPrefix("captures/"), let leaf = parts.last,
-           ["bin", "json", "raw", "jsonl"].contains((String(leaf) as NSString).pathExtension.lowercased()) {
+           ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains((String(leaf) as NSString).pathExtension.lowercased()) {
             return false
         }
         return name == "captures" || name.hasPrefix("captures/")

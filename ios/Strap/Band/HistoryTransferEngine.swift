@@ -417,7 +417,7 @@ struct HistoryBurstFrameAccounting {
     private var candidateCount = 0
     private var archivedTypeCounts: [UInt8: Int] = [:]
     private var unclassifiedTypeCounts: [UInt8: Int] = [:]
-    private var identities: Set<Data> = []
+    private var identities: Set<SHA256.Digest> = []
 
     mutating func begin() {
         // A nested START must not erase an unsealed payload, including
@@ -453,7 +453,7 @@ struct HistoryBurstFrameAccounting {
         case .archived:
             archivedTypeCounts[type, default: 0] += 1
             // Exact duplicates cannot substitute for a missing distinct packet.
-            identities.insert(Data(SHA256.hash(data: Data(inner))))
+            identities.insert(SHA256.hash(data: Data(inner)))
             return true
         case .unclassified:
             unclassifiedTypeCounts[type, default: 0] += 1

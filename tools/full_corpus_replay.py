@@ -45,10 +45,11 @@ def discover(roots: list[str], *, recursive: bool, limit: int | None) -> list[Pa
         if path.is_file():
             files.append(path)
             continue
-        pattern = "**/*.jsonl" if recursive else "*.jsonl"
-        for candidate in sorted(path.glob(pattern)):
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                files.append(candidate)
+        for suffix in ("*.jsonl", "*.strapcap"):
+            pattern = "**/" + suffix if recursive else suffix
+            for candidate in path.glob(pattern):
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    files.append(candidate)
     files.sort()
     if limit is not None:
         files = files[:limit]

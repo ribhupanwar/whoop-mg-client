@@ -1145,6 +1145,7 @@ final class BandLink: NSObject, ObservableObject {
     private var commandSeq: UInt8 = 1
 
     private var captureWriter: CaptureWriter?
+    private var historyDecoder: HistoryNotificationDecoder?
     private var pendingHistoryFlushes = 0
     private var historyPersistenceStalled = false
     private var lastChunkCount = 0
@@ -1567,7 +1568,7 @@ final class BandLink: NSObject, ObservableObject {
         archiveWriter.mergeReportingProgress(
             incoming,
             revisionBatches: revisionHandoff.batches,
-            windowSeconds: hydrationWindow
+            windowSeconds: hydrationWindow, incremental: true
         ) { [weak self] result in
             guard let self else { return }
             self.pendingArchiveWrites -= 1
@@ -4905,6 +4906,7 @@ final class BandLink: NSObject, ObservableObject {
         commandSeq = 1
         captureWriter?.close()
         captureWriter = nil
+        historyDecoder = nil
     }
 
     // MARK: - Handshake
@@ -5781,7 +5783,8 @@ final class BandLink: NSObject, ObservableObject {
         pendingNativeDeepTelemetry = NativeDeepTelemetry()
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
         captureWriter?.close()
-        captureWriter = CaptureWriter(directory: customCaptureDirectory)
+        captureWriter = CaptureWriter(directory: customCaptureDirectory, format: .compact)
+        historyDecoder = HistoryNotificationDecoder()
         lastCapturePath = captureWriter?.url.path
         if let path = lastCapturePath {
             UserDefaults.standard.set(path, forKey: Keys.capturePath)
@@ -5857,6 +5860,7 @@ final class BandLink: NSObject, ObservableObject {
             lastCheckpointAt = now
             mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration) {}
         }
+        if historyDecoder?.hasPendingNotifications == true { return }
         if historicalRecordFrames == 0, let timeout = HistorySyncPolicy.initialDrainTimeout(
             now: now, startedAt: started, queuedAt: historyRequestQueuedAt,
             writtenAt: historyRequestWrittenAt, firstFrameSeconds: Self.drainEmptySeconds,
@@ -5948,8 +5952,12 @@ final class BandLink: NSObject, ObservableObject {
         historyRangeSequence = nil
         historyRangePages = nil
         if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
+        if let captureWriter, let historyDecoder {
+            BLEDiagnosticLog.shared.log("history pipeline peakCaptureBytes=\(captureWriter.pressure.peakBytes) peakDecodeBytes=\(historyDecoder.peakPendingBytes)")
+        }
         captureWriter?.close()
         captureWriter = nil
+        historyDecoder = nil
 
         // Ordering belongs to the archive worker. Release the completed drain
         // buffer instead of holding a second raw-history copy until the next sync.
@@ -6214,6 +6222,12 @@ final class BandLink: NSObject, ObservableObject {
         lastChunkCount = chunkEnd
         let checkpointToken: String? = allowHardwareAck ? tokenHex : nil
         checkpointSequence &+= 1
+        var oldest: Int?
+        var newest: Int?
+        for sample in incoming {
+            oldest = min(oldest ?? sample.unix, sample.unix)
+            newest = max(newest ?? sample.unix, sample.unix)
+        }
         let syncCheckpoint = HistoryDatabase.SyncCheckpoint(
             lastToken: checkpointToken,
             checkpointSequence: checkpointSequence,
@@ -6224,9 +6238,9 @@ final class BandLink: NSObject, ObservableObject {
             acknowledgedRecords: performanceMetrics.acknowledgedRecords,
             recordEpoch: recordDedupTracker.currentEpoch,
             lastRecordIndex: recordDedupTracker.highestRecordIndexInEpoch,
-            newestUnix: incoming.map(\.unix).max(),
-            oldestUnix: incoming.map(\.unix).min(),
-            contiguousDurableUnix: incoming.map(\.unix).max(),
+            newestUnix: newest,
+            oldestUnix: oldest,
+            contiguousDurableUnix: newest,
             missingPackets: missingPacketCount,
             recoveredRecords: performanceMetrics.recoveredPacketCount,
             sequenceGaps: sequenceGapCount,
@@ -6733,35 +6747,43 @@ final class BandLink: NSObject, ObservableObject {
             publishPipelineDiagnostics()
             return
         }
-        let reassembler: FrameReassembler
-        if let existing = reassemblers[uuid] {
-            reassembler = existing
-        } else {
-            let created = FrameReassembler()
-            reassemblers[uuid] = created
-            reassembler = created
+        if uuid == BandUUID.data, let decoder = historyDecoder, let writer = captureWriter {
+            let generation = historySyncGeneration
+            let link = connectionGeneration
+            let time = rawNotificationTime
+            let researchWriter = rawCaptureWriter
+            let admitted = decoder.submit(value, at: Date()) { [weak self, weak decoder, weak writer, weak researchWriter] result in
+                guard let self, let decoder, let writer, self.historyDecoder === decoder,
+                      self.captureWriter === writer, self.historySyncGeneration == generation,
+                      self.connectionGeneration == link else { return }
+                self.recordReassembly(result, channel: uuid, characteristicID: charID)
+                let researchTime = researchWriter != nil && self.rawCaptureWriter === researchWriter ? time : nil
+                for frame in result.frames {
+                    guard self.historyDecoder === decoder else { break }
+                    self.handleFrame(frame.bytes, uuid: uuid, captureNotificationTime: nil,
+                                     rawNotificationTime: researchTime, decodedHistory: frame)
+                }
+                self.publishPipelineDiagnostics()
+            }
+            if !admitted || decoder.isUnderPressure || writer.pressure.high {
+                // Raw admission already ran. Stop while capacity remains and
+                // leave this burst on the band for replay.
+                recoverHistoryTransfer(reason: "capture or decode backlog reached its high-water mark")
+            }
+            return
         }
+
+        let reassembler = reassemblers[uuid] ?? FrameReassembler()
+        reassemblers[uuid] = reassembler
         let previousDropped = reassembler.droppedBytes
         let previousBad = reassembler.badFrames
-        let frames = reassembler.feed([UInt8](value))
-        pendingPipelineDiagnostics.recordReassemblyResult(
-            characteristicUUID: charID,
-            framesProduced: frames.count,
-            droppedBytesDelta: reassembler.droppedBytes - previousDropped,
-            badFramesDelta: reassembler.badFrames - previousBad
-        )
-        if uuid == BandUUID.data, drainStartedAt != nil, reassembler.droppedBytes > previousDropped {
-            // An undecodable byte range may contain part of an offload chunk.
-            // Preserve the capture and withhold the trim ACK for replay.
-            burstCorruptBytes = true
-            corruptFrameCount += (reassembler.badFrames - previousBad)
-            unknownRecordCount += reassembler.diagnostics.unsupportedFormatHeaders
-            historyPersistenceStalled = true
-            historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
-            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
-            ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
-            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
-        }
+        let previousUnsupported = reassembler.unsupportedFormatHeaders
+        let frames = reassembler.feed(value)
+        recordReassembly(HistoryNotificationDecoder.Result(
+            frames: [], dropped: reassembler.droppedBytes - previousDropped,
+            bad: reassembler.badFrames - previousBad,
+            unsupportedHeaders: reassembler.unsupportedFormatHeaders - previousUnsupported
+        ), channel: uuid, characteristicID: charID, frameCount: frames.count)
         for inner in frames {
             handleFrame(inner, uuid: uuid, captureNotificationTime: captureNotificationTime,
                         rawNotificationTime: rawNotificationTime)
@@ -6769,16 +6791,42 @@ final class BandLink: NSObject, ObservableObject {
         publishPipelineDiagnostics()
     }
 
+    private func recordReassembly(_ result: HistoryNotificationDecoder.Result, channel: CBUUID,
+                                  characteristicID: String, frameCount: Int? = nil) {
+        pendingPipelineDiagnostics.recordReassemblyResult(
+            characteristicUUID: characteristicID,
+            framesProduced: frameCount ?? result.frames.count,
+            droppedBytesDelta: result.dropped,
+            badFramesDelta: result.bad
+        )
+        if channel == BandUUID.data, drainStartedAt != nil, result.dropped > 0 {
+            // The raw archive retains corrupt bytes. No affected burst can trim.
+            burstCorruptBytes = true
+            corruptFrameCount += result.bad
+            unknownRecordCount += result.unsupportedHeaders
+            historyPersistenceStalled = true
+            historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
+            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
+            ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
+            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
+        }
+    }
+
     private func handleFrame(_ inner: [UInt8], uuid: CBUUID,
-                             captureNotificationTime: Double?, rawNotificationTime: Double?) {
+                             captureNotificationTime: Double?, rawNotificationTime: Double?,
+                             decodedHistory: HistoryNotificationDecoder.Frame? = nil) {
         let charID = uuid.uuidString.lowercased()
         var wroteFrame = false
         // Each writer has its own elapsed clock; retain its originating chunk time.
         if let writer = captureWriter, writer.acceptsWrites {
-            writer.frame(inner, uuid: charID, notificationTime: captureNotificationTime)
-            wroteFrame = true
+            // This decoder starts at the spool boundary, so its frames are
+            // already reproducible from archived data notifications.
+            if decodedHistory == nil {
+                writer.frame(inner, uuid: charID, notificationTime: captureNotificationTime)
+            }
+            wroteFrame = writer.acceptsWrites
         }
-        if let rawWriter = rawCaptureWriter {
+        if let rawWriter = rawCaptureWriter, decodedHistory == nil || rawNotificationTime != nil {
             if rawWriter.acceptsWrites {
                 rawWriter.frame(inner, uuid: charID, notificationTime: rawNotificationTime)
                 wroteFrame = wroteFrame || rawWriter.acceptsWrites
@@ -7000,7 +7048,7 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 return
             }
-            guard let sample = V18Decoder.decode(inner) else {
+            guard let sample = decodedHistory == nil ? V18Decoder.decode(inner) : decodedHistory?.sample else {
                 pendingHistoryUndecodableFrames += 1
                 unknownRecordCount += 1
                 ingestQuarantineLedger.recordUndecodedFrame(reason: .invalidVersion)
