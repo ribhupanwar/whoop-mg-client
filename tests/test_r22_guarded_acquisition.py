@@ -40,6 +40,22 @@ class R22PolicyTests(unittest.TestCase):
         self.assertFalse(m.baseline_recent({"latest_record_unix": None}, 1000, False))
         self.assertTrue(m.baseline_recent({}, 1000, True))
 
+    def test_historical_wrist_event_preserved_but_not_current_state(self):
+        # Exact Type-48 shape observed in the owner capture:
+        # historical WRIST_OFF preceded the successful current HELLO.
+        state = m.R22State()
+        state.wrist_on = True
+        state.charging = False
+        state.phase = "baseline"
+        event = bytes.fromhex("30f40a00b8461c6b51180000")
+        state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", event, 28.1626)
+        self.assertTrue(state.wrist_on)
+        self.assertFalse(state.charging)
+        self.assertEqual(state.parsed_packet_types["0x30"], 1)
+        # A notification on the live events channel remains authoritative.
+        state._handle_inner(m.GEN5.events.lower(), "fd4b0004_evt", event, 29.0)
+        self.assertFalse(state.wrist_on)
+
     def test_exact_model_hardware_firmware_and_serial(self):
         session = fake_session()
         m.attest(session)
