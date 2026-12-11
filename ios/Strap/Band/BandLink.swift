@@ -1886,6 +1886,22 @@ final class BandLink: NSObject, ObservableObject {
     /// Explicit local owner action, not an automatic inference of historical ownership.
     /// Capture registration is serialized with the archive writer; ordinary bounded
     /// replay performs all actual frame validation, deduplication and persistence.
+    func readOwnerLegacyBackfillProgress(
+        completion: @escaping (Result<HistoryDatabase.OwnerLegacyBackfillProgress, Error>) -> Void
+    ) {
+        guard let source = preferredBandID, !source.isEmpty, pendingPairID == nil else {
+            completion(.failure(HistoryDatabase.Failure(message: "No confirmed paired band.")))
+            return
+        }
+        archiveWriter.ownerLegacyBackfillProgress(source: source) { [weak self] result in
+            guard let self, self.preferredBandID == source, self.pendingPairID == nil else {
+                completion(.failure(HistoryDatabase.Failure(message: "Paired band changed. Refresh recovery progress.")))
+                return
+            }
+            completion(result)
+        }
+    }
+
     func recoverOwnerConfirmedLegacyCaptures(completion: @escaping (Result<Int, Error>) -> Void) {
         guard historyForegroundActive, let source = preferredBandID,
               pendingPairID == nil, !source.isEmpty,
