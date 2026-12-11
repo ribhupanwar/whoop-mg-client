@@ -1,0 +1,124 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+from tools.v18_relationship_audit import audit_archive
+from whoop import compact_capture
+from whoop.framing import build_frame
+
+CHANNEL = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+
+
+def v18(active=False, mismatch=False):
+    inner = bytearray(112)
+    inner[:2] = b"\x2f\x12"
+    inner[15:18] = b"\x01\x00\x04"
+    inner[32] = 255
+    if active:
+        inner[24] = 64
+        inner[28] = 0 if mismatch else 64
+        inner[27] = 64
+        inner[73] = 0 if mismatch else 32
+        inner[97] = 5
+        inner[100:102] = b"\x80\x80"
+    return bytes(inner)
+
+
+def raw(payload):
+    return {"uuid": CHANNEL, "chunk": payload.hex()}
+
+
+def jsonl(*rows):
+    return "\n".join(json.dumps(row) for row in rows) + "\n"
+
+
+class V18DirectZipTests(unittest.TestCase):
+    def test_fragmentation_mirror_and_assertion_only_are_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a, b = v18(True), v18(True, True)
+            wire = build_frame(a)
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    {"marker": "start", "firmware": "50.43.1.0"},
+                    raw(wire[:37]), raw(wire[37:]),
+                    {"frame": {"uuid": CHANNEL, "inner": a.hex()}},
+                    {"event": "frame", "uuid": CHANNEL, "crc_ok": True,
+                     "inner_hex": b.hex()},
+                    raw(build_frame(b)),
+                ))
+                z.writestr("captures/empty.jsonl", "")
+                z.writestr("history.sqlite", b"not a capture")
+            result = audit_archive(path)
+            c = result["totals"]
+            self.assertTrue(result["complete"])
+            self.assertEqual(c["capture_members"], 2)
+            self.assertEqual(c["members_read"], 1)
+            self.assertEqual(c["wire_crc_verified"], 2)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 2)
+            self.assertEqual(c["v18_occurrences"], 2)
+            self.assertEqual(c["b24_b28_bit6_active_trials"], 2)
+            self.assertEqual(c["b24_b28_bit6_active_matches"], 1)
+            self.assertEqual(c["b27_b73_state_active_matches"], 1)
+            self.assertEqual(c["b97_nonzero_both_psnr_80"], 2)
+            self.assertEqual(result["target_byte_histograms"]["97"], {5: 2})
+            self.assertEqual(result["firmware_marker_cohorts"]["marker:50.43.1.0"]["v18_occurrences"], 2)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_compact_member_and_mixed_firmware_are_not_extracted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            inner = v18()
+            wire = build_frame(inner)
+            blob = compact_capture.MAGIC
+            blob += compact_capture.encode_record(compact_capture.MARKER, "", 0,
+                b'{"firmware":"50.43.1.0"}')
+            blob += compact_capture.encode_record(compact_capture.MARKER, "", 1,
+                b'{"firmware":"50.44.1.0"}')
+            blob += compact_capture.encode_record(compact_capture.CHUNK, CHANNEL, 2, wire[:31])
+            blob += compact_capture.encode_record(compact_capture.CHUNK, CHANNEL, 3, wire[31:])
+            blob += compact_capture.encode_record(compact_capture.FRAME, CHANNEL, 4, inner)
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/passive.strapcap", blob)
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            self.assertEqual(result["totals"]["v18_occurrences"], 1)
+            self.assertEqual(result["totals"]["explicit_frame_rows_ignored"], 1)
+            self.assertEqual(result["firmware_marker_cohorts"]["mixed_markers"]["v18_occurrences"], 1)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+    def test_bad_crc_and_torn_compact_member_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            inner = v18()
+            wire = build_frame(inner)
+            broken = wire[:-1] + bytes([wire[-1] ^ 1])
+            blob = compact_capture.MAGIC + compact_capture.encode_record(
+                compact_capture.CHUNK, CHANNEL, 0, wire)
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/bad.jsonl", jsonl(raw(broken)))
+                z.writestr("captures/torn.strapcap", blob + b"SC")
+                z.writestr("captures/clean.jsonl", jsonl(raw(wire)))
+            result = audit_archive(path)
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["totals"]["read_errors"], 1)
+            self.assertEqual(result["totals"]["v18_occurrences"], 1)
+            self.assertGreater(result["totals"]["bad_wire_frames"], 0)
+
+    def test_zero_only_agreement_is_not_active_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(raw(build_frame(v18()))))
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["b24_b28_bit6_matches"], 1)
+            self.assertEqual(c["b24_b28_bit6_active_trials"], 0)
+            self.assertEqual(c["b27_b73_state_active_trials"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
