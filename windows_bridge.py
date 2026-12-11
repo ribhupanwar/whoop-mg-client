@@ -58,6 +58,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run DIS read + CLIENT_HELLO (0x91) ACK verification only, then exit",
     )
     parser.add_argument(
+        "--r22-readback-only",
+        action="store_true",
+        help="Opt-in read-only R22/R26 named feature queries; no raw collection or history drain",
+    )
+    parser.add_argument(
         "--probe-modes",
         action="store_true",
         help="Send read-only GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) control queries",
@@ -69,7 +74,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional non-destructive SEND_HISTORICAL_DATA (22) peek seconds followed by ABORT (20)",
     )
     parser.add_argument("--verbose", action="store_true", help="Log every command/ACK line")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.r22_readback_only and (args.hello_only or args.probe_modes or args.history_peek_seconds != 0):
+        parser.error("--r22-readback-only cannot be combined with other probe modes")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_path=args.out,
                 hello_only=args.hello_only,
                 probe_modes=args.probe_modes,
+                r22_readback_only=args.r22_readback_only,
                 history_peek_seconds=args.history_peek_seconds,
                 verbose=args.verbose,
             )
