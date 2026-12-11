@@ -1,4 +1,5 @@
 """Synthetic regression fixtures only; no private captures in the repository."""
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -42,7 +43,7 @@ class LegacyIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             archive = root / "history.sqlite"
-            with sqlite3.connect(archive) as db:
+            with closing(sqlite3.connect(archive)) as db, db:
                 db.executescript(SCHEMA_SQL)
                 p = v26()
                 db.execute("INSERT INTO revision_evidence VALUES(?,?,?,?,?,?)", ("A", *identity(p), p))
@@ -72,7 +73,7 @@ class LegacyIdentityTests(unittest.TestCase):
             self.assertEqual(report["source_attribution_promoted"], 0)
             self.assertEqual(report["identity_coverage"]["26"]["identities_without_archive_match"], 1)
             self.assertEqual(before, archive.read_bytes())
-            with sqlite3.connect(out / "raw-evidence.sqlite") as ledger:
+            with closing(sqlite3.connect(out / "raw-evidence.sqlite")) as ledger:
                 self.assertEqual({r[0] for r in ledger.execute("SELECT raw FROM payload")}, set(packets))
             with self.assertRaises(ValueError):
                 audit(archive, caps, out)
