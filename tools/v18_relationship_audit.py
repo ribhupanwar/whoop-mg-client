@@ -1,0 +1,234 @@
+"""Read-only V18 relationship audit of retained diagnostic ZIPs.
+
+Reads capture members directly, never extracts them or writes to SQLite.
+Only raw-wire, independently CRC-validated Format-1 frames contribute.
+Statistics describe received occurrences, not unique measurements. Compare
+archives separately; firmware labels are explicit capture markers only.
+No physiological units, validity rule, or scoring behavior is inferred.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import io
+import json
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from whoop import compact_capture
+from whoop.framing import FrameReassembler, GEN5_PROFILE
+
+OFFSETS = (24, 26, 27, 32, 53, 54, 56, 97, 98, 99)
+MAX_ROUTES = 32
+MAX_CHUNK_BYTES = 1_048_576
+
+
+def relationship_counts(inner: bytes, counts: Counter) -> None:
+    """Accumulate only structural relationships on exact V18 payloads."""
+    if len(inner) != 112 or inner[:2] != b"\x2f\x12":
+        return
+    counts["v18_occurrences"] += 1
+    for name, a, b in (
+        ("b24_b28_bit6", (inner[24] >> 6) & 1, (inner[28] >> 6) & 1),
+        ("b27_b73_state", (inner[27] >> 5) & 3, (inner[73] >> 4) & 3),
+    ):
+        counts[name + "_trials"] += 1
+        counts[name + "_matches"] += int(a == b)
+        counts[name + "_active_trials"] += int(bool(a or b))
+        counts[name + "_active_matches"] += int(bool(a or b) and a == b)
+    declared = inner[15]
+    # This is a raw structural observation, not a physiological RR validity test.
+    rr = 1 <= declared <= 4 and any(
+        int.from_bytes(inner[16 + 2 * i:18 + 2 * i], "little") > 0
+        for i in range(declared)
+    )
+    group = "b32_255" if inner[32] == 255 else "b32_other"
+    counts[group + "_trials"] += 1
+    counts[group + "_positive_declared_rr"] += int(rr)
+    group = "b97_zero" if inner[97] == 0 else "b97_nonzero"
+    counts[group + "_trials"] += 1
+    counts[group + "_any_psnr_80"] += int(128 in inner[100:102])
+    counts[group + "_both_psnr_80"] += int(inner[100:102] == b"\x80\x80")
+    counts[group + "_b74_in_70_100"] += int(70 <= inner[74] <= 100)
+    state = inner[56]
+    group = "step_override_" + ("00" if state == 0 else "10" if state == 16 else "other")
+    counts[group + "_trials"] += 1
+    counts[group + "_alternate_nonzero"] += int(inner[53:55] != b"\x00\x00")
+    counts[group + "_counters_equal"] += int(inner[49:51] == inner[53:55])
+
+
+class MemberAudit:
+    def __init__(self):
+        self.counts = Counter()
+        self.histograms = {offset: Counter() for offset in OFFSETS}
+        self.reassemblers = {}
+        self.firmware = set()
+
+    def marker(self, obj):
+        value = obj.get("firmware")
+        if isinstance(value, str) and re.fullmatch(r"\d{1,3}(?:\.\d{1,6}){2,3}", value):
+            self.firmware.add(value)
+
+    @property
+    def cohort(self):
+        if len(self.firmware) == 1:
+            return "marker:" + next(iter(self.firmware))
+        return "mixed_markers" if self.firmware else "unlabelled"
+
+    def chunk(self, channel, payload):
+        self.counts["raw_chunks"] += 1
+        if not isinstance(channel, str) or not channel or len(channel) > 128:
+            self.counts["missing_or_invalid_route"] += 1
+            return
+        route = channel.lower()
+        if (route.startswith(("fd4b0007", "00002a37", "00002a19"))
+                or route in ("2a37", "2a19", "2a37_hr", "2a19_battery")):
+            self.counts["non_protocol_chunks"] += 1
+            return
+        if not isinstance(payload, bytes) or len(payload) > MAX_CHUNK_BYTES:
+            self.counts["bad_chunk"] += 1
+            self.reassemblers.pop(route, None)
+            return
+        if route not in self.reassemblers:
+            if len(self.reassemblers) >= MAX_ROUTES:
+                self.counts["route_limit_rejections"] += 1
+                return
+            self.reassemblers[route] = FrameReassembler(GEN5_PROFILE)
+        for inner in self.reassemblers[route].feed(payload):
+            self.counts["wire_crc_verified"] += 1
+            if len(inner) == 112 and inner[:2] == b"\x2f\x12":
+                relationship_counts(inner, self.counts)
+                for offset in OFFSETS:
+                    self.histograms[offset][inner[offset]] += 1
+
+    def json_record(self, obj):
+        if not isinstance(obj, dict):
+            self.counts["corrupt_lines"] += 1
+            return
+        if "marker" in obj or obj.get("type") == "marker":
+            self.marker(obj)
+            return
+        if obj.get("type") == "command_tx":
+            return
+        if "chunk" in obj or obj.get("event") == "notify":
+            value = obj.get("chunk") if "chunk" in obj else obj.get("hex")
+            route = obj.get("uuid") or obj.get("char")
+            try:
+                if not isinstance(value, str) or len(value) > 2 * MAX_CHUNK_BYTES:
+                    raise ValueError("invalid raw hex")
+                payload = bytes.fromhex(value)
+            except ValueError:
+                self.counts["bad_chunk"] += 1
+                if isinstance(route, str):
+                    self.reassemblers.pop(route.lower(), None)
+                return
+            self.chunk(route, payload)
+        elif "frame" in obj or obj.get("event") == "frame":
+            # These may be mirrors or assertion-only records, never wire proof.
+            self.counts["explicit_frame_rows_ignored"] += 1
+
+    def finish(self):
+        self.counts["bad_wire_frames"] += sum(r.bad_frames for r in self.reassemblers.values())
+        self.counts["dropped_wire_bytes"] += sum(r.dropped_bytes for r in self.reassemblers.values())
+        self.counts["partial_wire_bytes"] += sum(r.pending for r in self.reassemblers.values())
+
+
+def read_member(stream, suffix):
+    audit = MemberAudit()
+    if suffix == ".strapcap":
+        for kind, channel, _, payload in compact_capture.records_from_stream(stream, strict=True):
+            if kind == compact_capture.CHUNK:
+                audit.chunk(channel, payload)
+            elif kind == compact_capture.FRAME:
+                audit.counts["explicit_frame_rows_ignored"] += 1
+            elif kind == compact_capture.MARKER:
+                try:
+                    obj = json.loads(payload)
+                    if isinstance(obj, dict):
+                        audit.marker(obj)
+                    else:
+                        audit.counts["corrupt_lines"] += 1
+                except (ValueError, UnicodeError):
+                    audit.counts["corrupt_lines"] += 1
+    else:
+        # No temporary output files. The ZIP member's CRC is checked on EOF.
+        with io.TextIOWrapper(stream, encoding="utf-8", errors="strict") as lines:
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    audit.counts["corrupt_lines"] += 1
+                    continue
+                audit.json_record(obj)
+    audit.finish()
+    return audit
+
+
+INCOMPLETE_KEYS = (
+    "read_errors", "corrupt_lines", "bad_chunk", "missing_or_invalid_route",
+    "route_limit_rejections", "bad_wire_frames", "dropped_wire_bytes",
+    "partial_wire_bytes",
+)
+
+
+def audit_archive(path):
+    totals = Counter()
+    cohorts = {}
+    histograms = {offset: Counter() for offset in OFFSETS}
+    with zipfile.ZipFile(path, "r") as archive:
+        for info in archive.infolist():
+            suffix = Path(info.filename).suffix.lower()
+            if info.is_dir() or suffix not in (".jsonl", ".strapcap"):
+                continue
+            totals["capture_members"] += 1
+            if not info.file_size:
+                totals["empty_members"] += 1
+                continue
+            try:
+                with archive.open(info, "r") as stream:
+                    result = read_member(stream, suffix)
+            except (OSError, ValueError, UnicodeError, RuntimeError, zipfile.BadZipFile):
+                # Do not merge partial results from an unreadable member.
+                totals["read_errors"] += 1
+                continue
+            totals["members_read"] += 1
+            totals.update(result.counts)
+            cohort = cohorts.setdefault(result.cohort, Counter())
+            cohort["members_read"] += 1
+            cohort.update(result.counts)
+            for offset in OFFSETS:
+                histograms[offset].update(result.histograms[offset])
+    return {
+        "scope": "ZIP JSONL and compact members; verified wire occurrences only",
+        "totals": dict(totals),
+        "firmware_marker_cohorts": {key: dict(value) for key, value in sorted(cohorts.items())},
+        "target_byte_histograms": {str(k): dict(v) for k, v in histograms.items()},
+        "complete": not any(totals[k] for k in INCOMPLETE_KEYS),
+        "has_v18_evidence": totals["v18_occurrences"] > 0,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archives", nargs="+", type=Path)
+    args = parser.parse_args(argv)
+    results = []
+    for path in dict.fromkeys(p.resolve() for p in args.archives):
+        try:
+            report = audit_archive(path)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            report = {"complete": False, "has_v18_evidence": False, "error": type(exc).__name__}
+        results.append({"archive": path.name, **report})
+    print(json.dumps(results, indent=2, sort_keys=True))
+    return 0 if all(r["complete"] and r["has_v18_evidence"] for r in results) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
