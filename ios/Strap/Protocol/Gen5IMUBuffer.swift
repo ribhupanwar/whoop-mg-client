@@ -57,6 +57,22 @@ struct Gen5IMUBuffer: Equatable {
         }
     }
 
+    /// Count declared gyro vectors containing either signed-Int16 rail.
+    /// Both values are exact in the decoder's existing binary-rational scale.
+    /// Nil means absent, malformed or nonfinite data, never measured zero.
+    /// A rail may be clipping or a warm-up sentinel; do not infer its cause.
+    var gyroRailSampleCount: Int? {
+        let axes = angularVelocityDPS
+        guard axes.count == 3, let count = axes.first?.count,
+              (1...100).contains(count),
+              axes.allSatisfy({ $0.count == count && $0.allSatisfy { $0.isFinite } }) else { return nil }
+        let negativeRail = -2000.0
+        let positiveRail = Double(Int16.max) * (2000.0 / 32768.0)
+        return (0..<count).filter { i in
+            axes.contains { axis in axis[i] == negativeRail || axis[i] == positiveRail }
+        }.count
+    }
+
     struct BlockFeatures: Equatable {
         let magnitudeVariationG: Double
         let adjacentMagnitudeChangeRMSG: Double?
@@ -269,6 +285,7 @@ struct NativeIMUClassifierEvidence: Equatable {
                   record.accelerationG.allSatisfy({ $0.count == 100 }),
                   record.angularVelocityDPS.count == 3,
                   record.angularVelocityDPS.allSatisfy({ $0.count == 100 }),
+                  record.gyroRailSampleCount == 0,
                   let features = record.blockFeatures else { return nil }
             unix = Int(record.unix)
             recordIndex = record.recordIndex
