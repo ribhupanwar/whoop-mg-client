@@ -54,6 +54,32 @@ struct HistoryProgress: Equatable {
 enum HistorySyncPolicy {
     static let periodicSeconds: TimeInterval = 15 * 60
     static let foregroundSeconds: TimeInterval = 90
+
+    enum InitialDrainTimeout: Equatable {
+        case notificationReadiness
+        case commandWrite
+        case firstFrame
+    }
+
+    // Independent bounded budgets for readiness and queuing. The existing
+    // first-frame deadline is still measured in full after the actual ATT
+    // write callback, not when the request was placed in the command queue.
+    static let historyNotificationReadinessSeconds: TimeInterval = 25
+    static let historyRequestWriteSeconds: TimeInterval = 60
+
+    static func initialDrainTimeout(now: Date, startedAt: Date,
+                                    queuedAt: Date?, writtenAt: Date?,
+                                    firstFrameSeconds: TimeInterval) -> InitialDrainTimeout? {
+        if let writtenAt {
+            return now.timeIntervalSince(writtenAt) >= firstFrameSeconds ? .firstFrame : nil
+        }
+        if let queuedAt {
+            return now.timeIntervalSince(queuedAt) >= historyRequestWriteSeconds ? .commandWrite : nil
+        }
+        return now.timeIntervalSince(startedAt) >= historyNotificationReadinessSeconds
+            ? .notificationReadiness : nil
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,

@@ -2,6 +2,34 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
+        let start = Date(timeIntervalSince1970: 1000)
+        func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,
+                     written: TimeInterval? = nil) -> HistorySyncPolicy.InitialDrainTimeout? {
+            HistorySyncPolicy.initialDrainTimeout(
+                now: start.addingTimeInterval(elapsed), startedAt: start,
+                queuedAt: queued.map { start.addingTimeInterval($0) },
+                writtenAt: written.map { start.addingTimeInterval($0) },
+                firstFrameSeconds: 25)
+        }
+        XCTAssertNil(timeout(24.9))
+        XCTAssertEqual(timeout(25), .notificationReadiness)
+
+        // A subscription confirmed at 24s is allowed to queue the request.
+        // The old drain-start deadline would falsely report no history here.
+        XCTAssertNil(timeout(25, queued: 24))
+        XCTAssertNil(timeout(83.9, queued: 24))
+        XCTAssertEqual(timeout(84, queued: 24), .commandWrite)
+
+        // The actual ATT completion is the start of the full 25-second
+        // first-frame window, even after a delayed queue/write.
+        XCTAssertNil(timeout(79, queued: 24, written: 70))
+        XCTAssertNil(timeout(94.9, queued: 24, written: 70))
+        XCTAssertEqual(timeout(95, queued: 24, written: 70), .firstFrame)
+        XCTAssertNil(timeout(24.9, queued: 0, written: 0))
+        XCTAssertEqual(timeout(25, queued: 0, written: 0), .firstFrame)
+    }
+
     func testProgressHasNoInventedFractionBeforeWorkAndReportsStalls() {
         let began = Date(timeIntervalSince1970: 1000)
         let preparing = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,

@@ -1490,6 +1490,10 @@ final class BandLink: NSObject, ObservableObject {
     private var historyBurstAccounting = HistoryBurstFrameAccounting()
     private var drainAcks = 0
     private var drainStartedAt: Date?
+    // A history drain can be armed while subscriptions or ATT writes are pending.
+    // Neither phase is evidence that SEND_HISTORICAL_DATA reached the band.
+    private var historyRequestQueuedAt: Date?
+    private var historyRequestWrittenAt: Date?
     private var historyCompletionReceived = false
     private var hasIncompleteHistory = UserDefaults.standard.bool(forKey: Keys.incompleteHistory)
     private var lastFrameAt: Date?
@@ -4505,6 +4509,8 @@ final class BandLink: NSObject, ObservableObject {
         hrProfileEnabled = false
         hrEnableQueued = false
         drainStartedAt = nil
+        historyRequestQueuedAt = nil
+        historyRequestWrittenAt = nil
         lastFrameAt = nil
         peripheral = nil
         commandCharacteristic = nil
@@ -4832,18 +4838,66 @@ final class BandLink: NSObject, ObservableObject {
         // Only enable realtime vendor/GATT HR when an active foreground/workout/stress
         // consumer holds a lease (WHOOP RealtimeStreamServices separation). Background
         // historical drains run without turning on continuous live optical streams.
-        syncSensorStreamPlan(reason: "drain_start")
-        enqueue(BandCommand.getDataRange.rawValue)
-        enqueue(BandCommand.sendHistoricalData.rawValue)
         status = .draining
         drainStartedAt = Date()
-        lastFrameAt = Date()
+        lastFrameAt = drainStartedAt
+        syncSensorStreamPlan(reason: "drain_start")
+        enqueueInitialHistoryRequestIfReady()
         drainTimer?.invalidate()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             self?.tickDrain()
         }
         drainTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// A retry may start while the existing link is re-subscribing. Wait for
+    /// the same command/data notification readiness required by HELLO before
+    /// asking the band to begin an offload. The drain timer bounds this wait.
+    private func enqueueInitialHistoryRequestIfReady(now: Date = Date()) {
+        guard drainStartedAt != nil, historyRequestQueuedAt == nil,
+              hrBondConfirmed, let peripheral, peripheral.state == .connected,
+              commandCharacteristic != nil,
+              historyClock.permitsHistory(on: peripheral.identifier) else { return }
+        let required = [BandUUID.commandFrom, BandUUID.data]
+        guard required.allSatisfy({ uuid in
+            subscribed.contains(uuid) && notifyCharacteristics.contains(where: {
+                $0.uuid == uuid && $0.isNotifying
+            })
+        }) else { return }
+
+        historyRequestQueuedAt = now
+        let generation = historySyncGeneration
+        let connGen = connectionGeneration
+        BLEDiagnosticLog.shared.log("history startup notification readiness confirmed gen=\(generation); queue 0x22/0x16")
+        enqueue(BandCommand.getDataRange.rawValue)
+        enqueue(BandCommand.sendHistoricalData.rawValue, onWrite: { [weak self] in
+            guard let self, self.drainStartedAt != nil,
+                  self.historySyncGeneration == generation,
+                  self.connectionGeneration == connGen,
+                  self.historyRequestWrittenAt == nil else { return }
+            self.historyRequestWrittenAt = Date()
+            BLEDiagnosticLog.shared.log("history startup SEND_HISTORICAL_DATA ATT write completed gen=\(generation)")
+        })
+    }
+
+    /// Never leave an unsent startup request behind to open a new transfer
+    /// after its capture writer has closed. Preserve element zero if an ATT
+    /// write is in flight; use the existing non-trimming abort for a possibly
+    /// dispatched request. No HISTORY_END ACK is synthesized here.
+    private func stopEmptyHistoryStartup(reason: String) {
+        let firstUnsent = commandInFlight ? 1 : 0
+        if firstUnsent < commandQueue.count {
+            let keep = commandQueue[firstUnsent...].filter {
+                $0.opcode != BandCommand.sendHistoricalData.rawValue
+            }
+            commandQueue.replaceSubrange(firstUnsent..., with: keep)
+        }
+        if historyRequestQueuedAt != nil {
+            sendHistoricalAbortIfConnected()
+        }
+        BLEDiagnosticLog.shared.log("history startup stopped: \(reason) gen=\(historySyncGeneration)")
+        finishDrain(reason: reason)
     }
 
     private func resubscribeNotifyCharacteristics() {
@@ -5162,6 +5216,8 @@ final class BandLink: NSObject, ObservableObject {
 
     private func startCaptureFile() {
         historySyncGeneration += 1
+        historyRequestQueuedAt = nil
+        historyRequestWrittenAt = nil
         // Clear any pending historicalDataResult ACKs from previous drain generation.
         // These must not be sent on a new connection as they would acknowledge stale chunks.
         commandQueue.removeAll { $0.opcode == BandCommand.historicalDataResult.rawValue }
@@ -5241,6 +5297,7 @@ final class BandLink: NSObject, ObservableObject {
         let now = Date()
         let idle = now.timeIntervalSince(lastFrameAt ?? started)
         let elapsed = now.timeIntervalSince(started)
+        enqueueInitialHistoryRequestIfReady(now: now)
         if captureWriter?.acceptsWrites != true, !historyPersistenceStalled {
             historyPersistenceStalled = true
             historySyncError = "Raw capture storage unavailable or overloaded. Unacknowledged history stays on the band for retry."
@@ -5293,8 +5350,19 @@ final class BandLink: NSObject, ObservableObject {
         }
         if drainFrames > 0 && pendingHistoryFlushes == 0 && idle >= Self.drainIdleSeconds {
             finishDrain(reason: "idle timeout after \(Int(idle))s")
-        } else if drainFrames == 0 && elapsed >= Self.drainEmptySeconds {
-            finishDrain(reason: "no history frames after \(Int(elapsed))s")
+        } else if drainFrames == 0, let timeout = HistorySyncPolicy.initialDrainTimeout(
+            now: now, startedAt: started, queuedAt: historyRequestQueuedAt,
+            writtenAt: historyRequestWrittenAt, firstFrameSeconds: Self.drainEmptySeconds
+        ) {
+            switch timeout {
+            case .notificationReadiness:
+                stopEmptyHistoryStartup(reason: "history notifications not ready")
+            case .commandWrite:
+                stopEmptyHistoryStartup(reason: "history request write not confirmed")
+            case .firstFrame:
+                let wait = now.timeIntervalSince(historyRequestWrittenAt ?? started)
+                stopEmptyHistoryStartup(reason: "no history frames after \(Int(wait))s")
+            }
         } else if elapsed >= Self.drainMaxSeconds {
             finishDrain(reason: "maximum sync duration")
         }
@@ -5334,6 +5402,8 @@ final class BandLink: NSObject, ObservableObject {
         drainTimer?.invalidate()
         drainTimer = nil
         drainStartedAt = nil
+        historyRequestQueuedAt = nil
+        historyRequestWrittenAt = nil
         if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
         captureWriter?.close()
         captureWriter = nil
