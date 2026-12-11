@@ -780,7 +780,7 @@ final class HistoryDatabase {
                    }) {
                     continue
                 }
-                if let old = try? autoreleasepool({ try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) }) {
+                if let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) }) {
                     if HistoricalRecordSelection.prefers(row, over: old) {
                         sqlite3_reset(update); sqlite3_clear_bindings(update)
                         bind(data, to: update, column: 1)
