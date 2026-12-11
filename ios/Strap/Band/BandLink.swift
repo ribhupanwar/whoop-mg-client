@@ -6394,10 +6394,15 @@ final class BandLink: NSObject, ObservableObject {
                 recoverHistoryTransfer(reason: "completion arrived with incomplete history")
                 return
             }
-            if historicalRecordFrames == 0, let historyRangePages, historyRangePages > 0 {
-                recordHistoryOffloadIncident(.backlogWithoutRecords)
-                recoverHistoryTransfer(reason: "completion arrived without records despite reported backlog",
-                                       reconnectAfterAbort: true)
+            if let incident = HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: historicalRecordFrames, reportedPages: historyRangePages,
+                recoveringSilentOffload: historySilentOffloadFailures > 0
+            ) {
+                recordHistoryOffloadIncident(incident)
+                let reason = incident == .backlogWithoutRecords
+                    ? "completion arrived without records despite reported backlog"
+                    : "recovery completed without records or a confirmed history range"
+                recoverHistoryTransfer(reason: reason, reconnectAfterAbort: true)
                 return
             }
         }
@@ -6758,6 +6763,7 @@ final class BandLink: NSObject, ObservableObject {
             guard saved else {
                 self.pendingHistoryFlushes -= 1
                 self.historyPersistenceStalled = true
+                self.recordHistoryOffloadIncident(.persistence)
                 self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(token, reason: "Raw capture write failed before ACK")
                 self.historySyncError = "Raw history could not be saved. Band history has not been acknowledged. Retry sync."
                 self.finishCompletedDrainIfReady()
@@ -6882,6 +6888,7 @@ final class BandLink: NSObject, ObservableObject {
             self.pendingHistoryFlushes -= 1
             self.historyPersistenceStalled = true
             self.hasUnsavedArchiveRecords = true
+            self.recordHistoryOffloadIncident(.persistence)
             self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(token, reason: error.localizedDescription)
             self.historySyncError = "History database save failed: \(error.localizedDescription). Band history is preserved for retry."
             self.finishCompletedDrainIfReady()
