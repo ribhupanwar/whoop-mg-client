@@ -1,5 +1,6 @@
 """Constructed offline history fixtures; no Bluetooth or trim."""
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -97,7 +98,9 @@ class PCBackupTests(unittest.TestCase):
             self.assertTrue(result["backup_verified"])
             self.assertFalse(result["trim_authorized"])
             self.assertFalse(result["native_import_verified"])
-            with sqlite3.connect(dest/"research-history.sqlite") as db:
+            # sqlite3 connection context managers commit/rollback, not close.
+            # Windows cannot remove the temporary DB while its handle is open.
+            with closing(sqlite3.connect(dest/"research-history.sqlite")) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM frames").fetchone(), (3,))
             from tools.capture_reader import iter_inner_frames
             replay = list(iter_inner_frames(str(dest/"verified-history.jsonl")))
