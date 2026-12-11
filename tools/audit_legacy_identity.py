@@ -2,7 +2,7 @@
 """Offline capture-to-archive reconciliation. Never assign an unproven device.
 
 The input is a standalone, locally extracted diagnostic SQLite snapshot and
-capture tree. Every independently CRC-verified non-V18 sensor frame is stored
+capture tree. Every independently CRC-verified non-V18 sensor or unfamiliar-type frame is stored
 byte-for-byte in a NEW private evidence ledger, including unsupported layouts.
 Exact archived payloads are compared using the full revision identity. Matching
 anchors nominate candidates; they do not authorize attribution of other frames.
@@ -25,6 +25,7 @@ from tools.replay_production_archive import validate_revision_frame
 from whoop.revision_verification import CaptureReplay, classify_frame
 
 SENSOR_TYPES = frozenset((0x28, 0x2B, 0x2F, 0x33, 0x34))
+CONTROL_TYPES = frozenset((0x23, 0x24, 0x25, 0x26, 0x30, 0x31, 0x32, 0x36, 0x38))
 SCHEMA = """
 CREATE TABLE payload (
   digest TEXT PRIMARY KEY, packet_type INTEGER NOT NULL, selector INTEGER,
@@ -180,7 +181,9 @@ def audit(archive: Path, capture_root: Path, output: Path) -> dict:
                     rev, spec, reason = classify_frame(inner)
                     if rev is not None:
                         selectors[f"0x{packet:02X}/R{rev}"] += 1
-                    if packet not in SENSOR_TYPES:
+                    # Known control/event families remain in the raw archive;
+                    # preserve unfamiliar packet types as opaque evidence too.
+                    if packet in CONTROL_TYPES:
                         continue
                     # V18 already has a dedicated 1 Hz table. All V18 bytes
                     # remain in the original capture; this ledger covers the
@@ -248,8 +251,9 @@ def audit(archive: Path, capture_root: Path, output: Path) -> dict:
             "crc_provenance": dict(provenance), "revision_selectors": dict(selectors),
             "capture_identity_status": dict(capture_status),
             "frame_match_status": dict(match_counts),
+            "revision_validation_rejections": dict(rejection),
             "unique_payloads_by_revision": rows, "identity_coverage": identity_rows,
-            "unqualified_sensor_shapes": dict(unknown_shapes),
+            "unqualified_or_nonrevision_shapes": dict(unknown_shapes),
             "retained_unique_sensor_payloads": ledger.execute("SELECT COUNT(*) FROM payload").fetchone()[0],
             "retained_sensor_occurrences": ledger.execute("SELECT COUNT(*) FROM occurrence").fetchone()[0],
             "source_attribution_promoted": 0,
