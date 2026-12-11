@@ -39,6 +39,35 @@ class TestByteEvidence(unittest.TestCase):
         bad[108] ^= 1
         self.assertIsNone(v18_wire_evidence(bytes(bad)))
 
+    def test_v18_corroborated_fields_preserve_contradictions(self):
+        inner = wire(18, 112)
+        inner[24] = 0x40
+        inner[25] = 0x09
+        inner[26:28] = b"\xab\xd2"
+        inner[73] = 0x29
+        inner[100:102] = b"\x80\x80"
+        result = v18_wire_evidence(build_frame(bytes(inner)))
+        self.assertEqual(result.packed_cardiac_state_word_raw, 0xD2AB)
+        self.assertEqual(result.mirrored_band_state_raw, 2)
+        self.assertEqual(result.unmapped_cardiac_word_low13_raw, 0x12AB)
+        self.assertEqual(result.cardiac_word_high_bit_raw, 1)
+        self.assertEqual(result.cardiac_byte24_bit6_raw, 1)
+        self.assertEqual(result.cardiac_contact_bit_copy_raw, 1)
+        self.assertEqual(result.band_contact_bit_raw, 1)
+        self.assertTrue(result.cardiac_contact_bit_matches_band)
+        self.assertTrue(result.cardiac_state_bits_match_band)
+        self.assertTrue(result.paired_optical_baseline_zero)
+        self.assertTrue(result.paired_optical_sentinel128)
+        inner[73] = 0
+        inner[98] = 1
+        inner[101] = 20
+        result = v18_wire_evidence(build_frame(bytes(inner)))
+        self.assertFalse(result.cardiac_contact_bit_matches_band)
+        self.assertFalse(result.cardiac_state_bits_match_band)
+        self.assertFalse(result.paired_optical_baseline_zero)
+        self.assertFalse(result.paired_optical_sentinel128)
+        self.assertEqual(result.packed_cardiac_state_word_raw, 0xD2AB)
+
     def test_v18_nonfinite_preserved_as_bits(self):
         inner = wire(18, 112)
         struct.pack_into("<I", inner, 105, 0x7fc00000)
