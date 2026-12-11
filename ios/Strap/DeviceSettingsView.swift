@@ -560,6 +560,20 @@ struct DeviceSettingsView: View {
                         .foregroundStyle(Color.appMuted)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("deviceSettings.firmwareAvailability")
+                    if let releaseNotes = URL(string: "https://support.whoop.com/s/article/WHOOP-5-0-MG-Firmware-Release-Notes?language=en_US") {
+                        Link(destination: releaseNotes) {
+                        Label("VIEW OFFICIAL RELEASE NOTES", systemImage: "arrow.up.right.square")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                        .accessibilityIdentifier("deviceSettings.firmwareReleaseNotes")
+                    }
+                    Text("Public release notes do not establish whether your band is eligible for an update.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("STRAP does not install firmware or send bootloader commands.")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appWarn)
