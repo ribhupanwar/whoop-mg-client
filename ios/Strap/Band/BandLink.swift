@@ -615,6 +615,31 @@ final class BandLink: NSObject, ObservableObject {
     private var postConnectProbeToken: SensorConsumerLeaseToken?
     private var liveSessionLeaseToken: SensorConsumerLeaseToken?
     private var lastRealtimeHRCommandedState: Bool?
+    // Startup isolation is a bounded scheduling precaution, not a claim
+    // that foreground commands caused the firmware's silent offload.
+    private var preparingHistoryAfterHello = false
+    private var deferredStartupRealtimeHR = false
+    private var deferredPostConnectAlarm = false
+    private static let startupControlHoldSeconds: TimeInterval = 35
+
+    private var historyStartupControlsHeld: Bool {
+        if preparingHistoryAfterHello || clockPreflightPendingHistoryStart { return true }
+        guard let started = drainStartedAt, historicalRecordFrames == 0,
+              !historyCompletionReceived, historyAbortReason == nil else { return false }
+        return Date().timeIntervalSince(started) < Self.startupControlHoldSeconds
+    }
+
+    private func resumeDeferredHistoryStartupControls() {
+        guard !historyStartupControlsHeld, hrBondConfirmed,
+              simulatedCommandChannelForTesting || peripheral?.state == .connected else { return }
+        if deferredStartupRealtimeHR {
+            deferredStartupRealtimeHR = false
+            syncSensorStreamPlan(reason: "history_startup_released")
+        }
+        if deferredPostConnectAlarm {
+            syncWakeAlarm(force: true, automatic: true)
+        }
+    }
     private var simulatedCommandChannelForTesting = false
     private var hasDirtyLiveRRUserDefaults = false
     private(set) var liveRRArchiveWriteCountForTesting = 0
@@ -746,6 +771,16 @@ final class BandLink: NSObject, ObservableObject {
     private func reconcileRealtimeHeartRateStream(reason: String, plan: SensorStreamPlan? = nil) {
         let currentPlan = plan ?? currentSensorStreamPlan()
         let desired = currentPlan.enableRealtimeHRStream || isLiveSession || isBroadcastingHR
+        let critical = isLiveSession || isBroadcastingHR ||
+            currentPlan.activeConsumerKinds.contains(where: { $0.isCriticalUserSession })
+        // Do not start a new opportunistic producer while negotiating history.
+        // Explicit live sessions and turning a producer OFF remain immediate.
+        if desired, !critical, historyStartupControlsHeld,
+           lastRealtimeHRCommandedState != true {
+            deferredStartupRealtimeHR = true
+            return
+        }
+        deferredStartupRealtimeHR = false
         if desired {
             ensureHeartRateStream()
         }
@@ -1011,8 +1046,17 @@ final class BandLink: NSObject, ObservableObject {
     /// The band stores a timestamp, so its next alarm does not depend on an
     /// iOS timer firing in the background. Reconnect/open the app after waking
     /// to program the following day; the phone notification repeats daily.
-    func syncWakeAlarm(force: Bool = false) {
-        guard WakeAlarm.hasPreference else { return }
+    func syncWakeAlarm(force: Bool = false, automatic: Bool = false) {
+        guard WakeAlarm.hasPreference else {
+            deferredPostConnectAlarm = false
+            return
+        }
+        // Never delay a user-initiated alarm change. Only the reconnect refresh
+        // and automatic watchdog traffic wait for the short history startup.
+        if automatic, historyStartupControlsHeld {
+            deferredPostConnectAlarm = deferredPostConnectAlarm || force
+            return
+        }
         guard peripheral?.state == .connected, commandCharacteristic != nil, hrBondConfirmed else {
             bandAlarmMessage = WakeAlarm.isEnabled ? "Reconnect strap to arm the next wake alarm on your band." : "Alarm off. Reconnect to cancel any previously sent band alarm."
             return
@@ -1029,6 +1073,7 @@ final class BandLink: NSObject, ObservableObject {
         guard !on || next != nil else { bandAlarmMessage = "Could not calculate the next wake time."; return }
         let body = next.flatMap(BandHaptics.alarmBody) ?? BandHaptics.disableBody
         let opcode = on ? BandHaptics.alarmOpcode : BandHaptics.disableOpcode
+        deferredPostConnectAlarm = false
         alarmWritePending = true
         lastAlarmAttempt = Date()
         bandAlarmMessage = on ? "Sending the next wake alarm to your band…" : "Cancelling the band alarm…"
@@ -4812,6 +4857,9 @@ final class BandLink: NSObject, ObservableObject {
         imuProducerActive = false
         rawIMUStartLastSentSeq = nil
         lastRealtimeHRCommandedState = nil
+        preparingHistoryAfterHello = false
+        deferredStartupRealtimeHR = false
+        deferredPostConnectAlarm = false
         if let token = postConnectProbeToken {
             postConnectProbeToken = nil
             _ = sensorLeaseRegistry.releaseLease(token)
@@ -5132,6 +5180,7 @@ final class BandLink: NSObject, ObservableObject {
         lastDisconnectionReason = nil
         isRebooting = false
         rebootMessage = nil
+        preparingHistoryAfterHello = true
         postConnectProbeToken = acquireSensorLease(.postConnectHealthProbe, reason: "hello_ready", ttlSeconds: 15)
         if historyForegroundActive && foregroundLeaseToken == nil {
             foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "hello_foreground")
@@ -5144,7 +5193,9 @@ final class BandLink: NSObject, ObservableObject {
         } else {
             startDraining()
         }
-        syncWakeAlarm(force: true)
+        preparingHistoryAfterHello = false
+        syncWakeAlarm(force: true, automatic: true)
+        resumeDeferredHistoryStartupControls()
         refreshBattery()
     }
 
@@ -5693,7 +5744,8 @@ final class BandLink: NSObject, ObservableObject {
         liveHRWatchdog?.invalidate()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             guard let self, self.isConnected else { return }
-            self.syncWakeAlarm()
+            self.resumeDeferredHistoryStartupControls()
+            self.syncWakeAlarm(automatic: true)
             let now = Date()
             self.publishBattery(at: now)
             self.publishNativeRoutes(at: now, force: true)
@@ -6081,6 +6133,7 @@ final class BandLink: NSObject, ObservableObject {
         let elapsed = now.timeIntervalSince(started)
         guard historyAbortReason == nil else { return }
         enqueueInitialHistoryRequestIfReady(now: now)
+        resumeDeferredHistoryStartupControls()
         if captureWriter?.acceptsWrites != true {
             recoverHistoryTransfer(reason: "raw capture storage unavailable or overloaded")
             return
@@ -6339,6 +6392,7 @@ final class BandLink: NSObject, ObservableObject {
                 status = .ready
             }
             syncSensorStreamPlan(reason: "drain_finish")
+            resumeDeferredHistoryStartupControls()
             armAutomaticSync()
         }
 
@@ -7246,6 +7300,9 @@ final class BandLink: NSObject, ObservableObject {
                 performanceMetrics.firstHistoryRecordLatencySeconds = Date().timeIntervalSince(dispatched)
             }
             historicalRecordFrames += 1
+            if historicalRecordFrames == 1 {
+                resumeDeferredHistoryStartupControls()
+            }
         }
         if countedHistoryFrame || type == BandPacket.historicalData || type == BandPacket.metadata {
             drainFrames += 1
@@ -8121,6 +8178,12 @@ final class BandLink: NSObject, ObservableObject {
 
     func simulateDrainStartForTesting(reason: String = "drain_start") {
         syncSensorStreamPlan(reason: reason)
+    }
+
+    // Simulate the startup reservation, not a successful hardware transfer.
+    func setHistoryStartupControlHoldForTesting(_ held: Bool) {
+        preparingHistoryAfterHello = held
+        if !held { resumeDeferredHistoryStartupControls() }
     }
 
     func simulateStatusPacketForTesting(_ packet: WhoopStatusPacket) {
