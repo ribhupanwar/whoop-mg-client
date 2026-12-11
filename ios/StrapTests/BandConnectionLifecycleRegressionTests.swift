@@ -472,6 +472,44 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertNil(band.lastClockDriftObservation)
     }
 
+    func testExhaustedHistoryRecoveryStillAbortsDispatchedTransferBeforeDisconnect() {
+        for attempts in [2, 3, 9] {
+            let plan = BandLink.historyRecoveryDisposition(
+                attempts: attempts, requiresAbort: true, hasRequest: true, reconnectAfterAbort: false
+            )
+            XCTAssertTrue(plan.exhausted)
+            XCTAssertTrue(plan.shouldAbort)
+            XCTAssertTrue(plan.reconnect)
+        }
+    }
+
+    func testHistoryRecoveryDoesNotAbortWhenNoRequestWasDispatched() {
+        for attempts in [0, 1, 2] {
+            let plan = BandLink.historyRecoveryDisposition(
+                attempts: attempts, requiresAbort: true, hasRequest: false, reconnectAfterAbort: true
+            )
+            XCTAssertEqual(plan.exhausted, attempts >= 2)
+            XCTAssertFalse(plan.shouldAbort)
+        }
+        let readiness = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: false, hasRequest: true, reconnectAfterAbort: false
+        )
+        XCTAssertFalse(readiness.shouldAbort)
+    }
+
+    func testHistoryRecoveryPreservesOrdinarySameLinkAndFreshLinkRepair() {
+        for attempts in [0, 1] {
+            for freshLink in [false, true] {
+                let plan = BandLink.historyRecoveryDisposition(
+                    attempts: attempts, requiresAbort: true, hasRequest: true, reconnectAfterAbort: freshLink
+                )
+                XCTAssertFalse(plan.exhausted)
+                XCTAssertTrue(plan.shouldAbort)
+                XCTAssertEqual(plan.reconnect, freshLink)
+            }
+        }
+    }
+
     func testHistoryTransferIntegrityTrackerBoundedRetryParityWithholdsAckOnMissingPackets() {
         var tracker = HistoryTransferIntegrityTracker()
         XCTAssertEqual(tracker.maxGapRetries, 3)

@@ -5568,6 +5568,14 @@ final class BandLink: NSObject, ObservableObject {
         })
     }
 
+    /// Retry budget limits new attempts, not cleanup of an outstanding request.
+    static func historyRecoveryDisposition(
+        attempts: Int, requiresAbort: Bool, hasRequest: Bool, reconnectAfterAbort: Bool
+    ) -> (exhausted: Bool, shouldAbort: Bool, reconnect: Bool) {
+        let exhausted = attempts >= 2
+        return (exhausted, requiresAbort && hasRequest, exhausted || reconnectAfterAbort)
+    }
+
     /// Retire the old transfer before authorizing another request on this link.
     /// Keep capturing late bytes while abort is outstanding, with trim ACKs blocked.
     private func recoverHistoryTransfer(reason: String, requiresAbort: Bool = true,
@@ -5579,26 +5587,32 @@ final class BandLink: NSObject, ObservableObject {
             historySilentOffloadFailures = min(1_000, historySilentOffloadFailures + 1)
         }
         BLEDiagnosticLog.shared.log("history recovery gen=\(historySyncGeneration) attempt=\(historyRepairAttempts) silentFailures=\(historySilentOffloadFailures) rangePages=\(historyRangePages.map(String.init) ?? "unknown") dataBytes=\(transferBytes) records=\(historicalRecordFrames) reason=\(reason)")
-        guard historyRepairAttempts < 2 else {
+        let disposition = Self.historyRecoveryDisposition(
+            attempts: historyRepairAttempts, requiresAbort: requiresAbort,
+            hasRequest: historyRequestExchange != nil, reconnectAfterAbort: reconnectAfterAbort
+        )
+        var finalReason = reason
+        if disposition.exhausted {
             let cooldown = HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: historySilentOffloadFailures)
             historyRepairCooldownUntil = Date().addingTimeInterval(cooldown)
-            let finalReason = historySilentOffloadFailures >= 3
+            finalReason = historySilentOffloadFailures >= 3
                 ? "\(reason); \(historySilentOffloadFailures) silent/unresponsive history attempts; automatic retry cooldown \(Int(cooldown))s"
                 : reason
-            BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s")
+            BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s; abortBeforeDisconnect=\(disposition.shouldAbort)")
+        } else {
+            historyRepairAttempts += 1
+        }
+        // Exhausting the retry budget prevents another immediate request; it
+        // must not skip cleanup of the already dispatched firmware transfer.
+        // Use the same bounded, non-trimming abort exchange as an ordinary repair.
+        guard disposition.shouldAbort else {
             finishDrain(reason: finalReason, restoreConnectedState: false)
             central.cancelPeripheralConnection(peripheral)
             return
         }
-        historyRepairAttempts += 1
-        guard requiresAbort, historyRequestExchange != nil else {
-            finishDrain(reason: reason, restoreConnectedState: false)
-            central.cancelPeripheralConnection(peripheral)
-            return
-        }
 
-        historyAbortReason = reason
-        historyAbortRequiresFreshLink = reconnectAfterAbort
+        historyAbortReason = finalReason
+        historyAbortRequiresFreshLink = disposition.reconnect
         let generation = historySyncGeneration
         let connection = connectionGeneration
         let timeout = DispatchWorkItem { [weak self, weak peripheral] in
