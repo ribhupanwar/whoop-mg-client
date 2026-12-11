@@ -870,18 +870,8 @@ struct HealthView: View {
     private var summary: CaptureSummary? { store.band.summary }
     private var monitor: HealthMonitorSnapshot { store.healthMonitor }
 
-    // Use the same validated overnight HRV source as the Home dashboard.
-    // A daytime capture must not overwrite the night's recovery metric.
-    private var displayedNight: DayMetrics? { store.band.recoveryNight }
-
-    private var latestNightHRV: Double? {
-        guard let night = displayedNight, night.hrvWindowSeconds >= 300,
-              let lnRMSSD = night.lnRMSSD, lnRMSSD.isFinite else { return nil }
-        return exp(lnRMSSD)
-    }
-
-    private var displayedNightRHR: Double? { displayedNight?.restingHR }
-
+    private var latestNightHRV: Double? { monitor[.hrv].value }
+    private var displayedNightRHR: Double? { monitor[.rhr].value }
 
     private var freshLiveHR: Int? {
         LiveHeartRateState.fresh(store.band.liveHeartRate, receivedAt: store.band.lastLiveHRAt,
@@ -952,7 +942,7 @@ struct HealthView: View {
     // that the reading is clinically normal. No arrows without evidence.
     private var hrvFavourable: Bool {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = latestNightHRV.map({ log($0) }),
               current.isFinite else { return false }
         return current > baseline.lnRMSSDMean
@@ -960,7 +950,7 @@ struct HealthView: View {
 
     private var rhrFavourable: Bool {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = displayedNightRHR,
               current.isFinite else { return false }
         return current < baseline.rhrMean
@@ -968,7 +958,7 @@ struct HealthView: View {
 
     private var hrvTrendChip: String {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = latestNightHRV.map({ log($0) }),
               current.isFinite else { return baselineChip }
         let difference = (exp(current) / exp(baseline.lnRMSSDMean) - 1) * 100
@@ -981,7 +971,7 @@ struct HealthView: View {
 
     private var rhrTrendChip: String {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = displayedNightRHR,
               current.isFinite else { return baselineChip }
         let difference = current - baseline.rhrMean

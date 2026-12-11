@@ -102,6 +102,55 @@ final class MetricTimelineTests: XCTestCase {
         }
     }
 
+    func testDailyVitalsShareExactNightAcrossDashboardChartAndMonitor() throws {
+        let wake = Int(date(10).timeIntervalSince1970)
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: wake - 27_000, startUnix: wake - 26_000, endUnix: wake,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: true)
+        let today = JournalStore.dayKey(for: date(10), calendar: calendar)
+        func row(start: Int, hrv: Double, rhr: Double, seconds: Int) -> DayMetrics {
+            DayMetrics(dateKey: today, state: "sleep", restingHR: rhr, lnRMSSD: log(hrv),
+                hrvWindowSeconds: seconds, sleepHours: 7, sleepStartUnix: start,
+                sleepEndUnix: wake - 1, strain: nil, steps: nil, restingHRWindowSeconds: seconds)
+        }
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [session]
+        let stale = row(start: wake - 27_000, hrv: 42, rhr: 65, seconds: 300)
+        let exact = row(start: session.startUnix, hrv: 26, rhr: 76, seconds: 300)
+        let incomplete = row(start: session.startUnix, hrv: 26, rhr: 76, seconds: 299)
+        for (fresh, expected) in [(exact, true), (incomplete, false)] {
+            let publication = DailyMetricPublication.make(days: [day(9), stale], summary: summary,
+                immediateDay: fresh, reconciling: false, archiveRevision: 9, recovery: nil,
+                sleepPerformance: nil, now: date(10), calendar: calendar)
+            let snapshot = try XCTUnwrap(publication.byDate[today])
+            XCTAssertEqual(snapshot.sleepSessionID, session.lifecycleID)
+            XCTAssertEqual(snapshot.archiveRevision, 9)
+            XCTAssertEqual(snapshot.measuredAt, Date(timeIntervalSince1970: Double(wake - 1)))
+            XCTAssertEqual(snapshot.hrvStatus, expected ? .qualified : .unavailable)
+            XCTAssertEqual(snapshot.rhrStatus, expected ? .qualified : .unavailable)
+            XCTAssertEqual(snapshot.hrv?.rounded(), expected ? 26 : nil)
+            XCTAssertEqual(snapshot.rhr, expected ? 76 : nil)
+            let chart = try XCTUnwrap(publication.applying(to: timeline([day(9), stale])).last)
+            XCTAssertEqual(chart.value(.hrv), snapshot.hrv)
+            XCTAssertEqual(chart.value(.rhr), snapshot.rhr)
+            let monitor = HealthMonitor.make(days: [fresh], session: session, calendar: calendar, dailyVitals: snapshot)
+            XCTAssertEqual(monitor[.hrv].value, snapshot.hrv)
+            XCTAssertEqual(monitor[.rhr].value, snapshot.rhr)
+        }
+
+        let rolledOver = DailyMetricPublication.make(days: [exact], summary: summary, immediateDay: nil,
+            reconciling: false, archiveRevision: 9, recovery: nil, sleepPerformance: nil,
+            now: date(11), calendar: calendar)
+        XCTAssertNil(rolledOver.byDate[rolledOver.todayKey]?.hrv)
+        XCTAssertNil(rolledOver.byDate[rolledOver.todayKey]?.rhr)
+        XCTAssertEqual(rolledOver.byDate[today]?.rhr, 76)
+        let upgrading = DailyMetricPublication.make(days: [exact], summary: summary, immediateDay: nil,
+            reconciling: true, archiveRevision: 10, recovery: nil, sleepPerformance: nil,
+            now: date(10), calendar: calendar)
+        XCTAssertEqual(upgrading.byDate[today]?.hrvStatus, .pending)
+        XCTAssertNil(upgrading.byDate[today]?.hrv)
+    }
+
     func testDayWithoutStrengthActivityDoesNotInventZeroStrengthMinutes() {
         let points = timeline([day(10)])
         XCTAssertNil(points.last?.value(.strength),

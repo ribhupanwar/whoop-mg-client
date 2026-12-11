@@ -14,6 +14,8 @@ import UIKit
 struct DashboardRows: View {
     @EnvironmentObject private var store: AppStore
     var layoutScale: CGFloat = 1
+    var selectedDate = Date()
+    var dayOffset = 0
 
     private var demo: Bool { store.isPreview }
 
@@ -50,7 +52,7 @@ struct DashboardRows: View {
                 MetricRow(icon: "waveform.path.ecg", title: "Heart rate variability",
                           value: demo ? String(format: "%.0f", SampleData.hrvMS) : hrvText,
                           unit: nil,
-                          detail: demo ? "\(SampleData.hrvCompare)" : compactComparison(hrvDetail),
+                          detail: demo ? "\(SampleData.hrvCompare)" : hrvComparison,
                           detailColor: .appMuted,
                           trendUp: demo ? true : hrvTrendUp,
                           trendFavourable: demo ? true : hrvTrendUp,
@@ -60,7 +62,7 @@ struct DashboardRows: View {
             historyRow(.rhr) {
                 MetricRow(icon: "heart.pulse", title: "Resting heart rate",
                           value: demo ? String(format: "%.0f", SampleData.rhr) : rhrText,
-                          detail: demo ? "\(SampleData.rhrCompare)" : compactComparison(rhrDetail),
+                          detail: demo ? "\(SampleData.rhrCompare)" : rhrComparison,
                           detailColor: .appMuted,
                           trendUp: demo ? true : rhrTrendUp,
                           trendFavourable: demo ? false : rhrTrendUp.map { !$0 },
@@ -110,7 +112,9 @@ struct DashboardRows: View {
 
     private func historyRow<Content: View>(_ metric: DetailMetric,
                                            @ViewBuilder content: () -> Content) -> some View {
-        NavigationLink(value: Route.metricHistory(metric), label: content)
+        let route: Route = dayOffset != 0 && (metric == .hrv || metric == .rhr)
+            ? .metricHistoryDay(metric, dayOffset) : .metricHistory(metric)
+        NavigationLink(value: route, label: content)
             .buttonStyle(.plain)
             .accessibilityIdentifier("dashboard.metric." + metric.rawValue)
     }
@@ -119,54 +123,35 @@ struct DashboardRows: View {
 
     private var summary: CaptureSummary? { store.lastCapture }
 
-    private var latestNightHRV: Double? {
-        DailyAnalysis.latestNightHRV(from: store.band.days)
+    private var vitals: DailyMetricPresentation? {
+        store.dailyVitals(on: JournalStore.dayKey(for: selectedDate))
     }
 
-    private var hrvText: String {
-        ActivityFormat.whole(latestNightHRV) ?? "—"
+    private var comparison: (Baseline, days: Int)? { store.dailyComparison(on: selectedDate) }
+    private var hrvText: String { ActivityFormat.whole(vitals?.hrv) ?? "—" }
+    private var rhrText: String { ActivityFormat.whole(vitals?.rhr) ?? "—" }
+
+    private var hrvComparison: String? {
+        guard vitals?.hrv != nil, let baseline = comparison?.0 else { return nil }
+        let normal = exp(baseline.lnRMSSDMean)
+        return normal.isFinite && normal > 0 ? ActivityFormat.whole(normal) : nil
     }
 
-    private var hrvDetail: String {
-        guard latestNightHRV != nil else { return "needs a validated overnight RR window" }
-        if let baseline = store.band.baseline {
-            let norm = Int(exp(baseline.lnRMSSDMean).rounded())
-            return "\(norm)"
-        }
-        return "overnight reading"
-    }
-
-    /// Compact dashboard uses numerical comparisons only; long provenance stays in detail views.
-    private func compactComparison(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) else { return nil }
-        return trimmed
+    private var rhrComparison: String? {
+        guard vitals?.rhr != nil, let baseline = comparison?.0, baseline.rhrMean.isFinite else { return nil }
+        return ActivityFormat.whole(baseline.rhrMean)
     }
 
     private var hrvTrendUp: Bool? {
-        guard latestNightHRV != nil, store.hasRecoveryBaseline,
-              let value = latestNightHRV.map({ log($0) }),
-              let baseline = store.band.baseline,
-              value.isFinite, abs(value - baseline.lnRMSSDMean) >= 0.01 else { return nil }
-        return value > baseline.lnRMSSDMean
+        guard let value = vitals?.hrv, let comparison, comparison.days >= Recovery.minBaselineDays else { return nil }
+        let difference = log(value) - comparison.0.lnRMSSDMean
+        return difference.isFinite && abs(difference) >= 0.01 ? difference > 0 : nil
     }
 
     private var rhrTrendUp: Bool? {
-        guard store.hasRecoveryBaseline,
-              let value = store.measuredRestingHR,
-              let baseline = store.band.baseline,
-              value.isFinite, abs(value - baseline.rhrMean) >= 0.5 else { return nil }
-        return value > baseline.rhrMean
-    }
-
-    private var rhrText: String { ActivityFormat.whole(store.measuredRestingHR) ?? "—" }
-
-    private var rhrDetail: String {
-        guard store.measuredRestingHR != nil else { return "needs a capture" }
-        if let baseline = store.band.baseline {
-            return String(format: "%.0f", baseline.rhrMean)
-        }
-        return "resting window"
+        guard let value = vitals?.rhr, let comparison, comparison.days >= Recovery.minBaselineDays else { return nil }
+        let difference = value - comparison.0.rhrMean
+        return difference.isFinite && abs(difference) >= 0.5 ? difference > 0 : nil
     }
 
     private var todayRecordedSteps: Int? {

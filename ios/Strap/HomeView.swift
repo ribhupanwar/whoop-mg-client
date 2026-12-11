@@ -638,20 +638,20 @@ struct HomeView: View {
 
     private var sleepPercent: Int? {
         if dayOffset != 0 {
+            if !demo, store.latestNightDisplay?.dateKey == selectedDayKey {
+                return store.currentNightValue(.sleepPerformance, on: shiftedDate).map { Int($0.rounded()) }
+            }
             return selectedHistoricalSleepPending ? nil : selectedHistoricalScores?.sleepPercent
         }
-        let pending = store.band.isReconcilingSleepUpgrade
-            || store.band.summary?.latestSleepPublicationPending == true
-        guard let score = SleepUpgradeReconciliation.displaySleepPerformance(
-            report: store.band.lastSleepAnalysis?.performancePct,
-            estimated: store.band.estimatedSleepPerformance, pending: pending
-        ) else { return nil }
+        guard let score = store.currentNightValue(.sleepPerformance) else { return nil }
         return Int(score.rounded())
     }
 
     private var recoveryScore: Double? {
-        dayOffset == 0 ? store.band.recovery.score
-            : selectedHistoricalSleepPending ? nil : selectedHistoricalScores?.recovery
+        if dayOffset == 0 || (!demo && store.latestNightDisplay?.dateKey == selectedDayKey) {
+            return store.currentNightValue(.recovery, on: shiftedDate)
+        }
+        return selectedHistoricalSleepPending ? nil : selectedHistoricalScores?.recovery
     }
 
     private var strain: Double? {
@@ -729,7 +729,7 @@ struct HomeView: View {
     }
 
     private var insightTitle: String {
-        if let score = store.band.recovery.score {
+        if let score = store.currentNightValue(.recovery) {
             return "Recovery \(Int(score.rounded())) · \(store.band.recovery.band)"
         }
         if let summary = store.lastCapture {
@@ -1589,7 +1589,7 @@ struct HomeView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-            DashboardRows(layoutScale: homeFontScale)
+            DashboardRows(layoutScale: homeFontScale, selectedDate: shiftedDate, dayOffset: dayOffset)
         }
     }
 
