@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
 
-OFFSETS = (24, 26, 27, 32, 53, 54, 56, 97, 98, 99)
+OFFSETS = (24, 26, 27, 30, 31, 32, 53, 54, 56, 67, 68, 69, 70, 71, 72, 73, 74, 97, 98, 99, 100, 101)
 MAX_ROUTES = 32
 MAX_CHUNK_BYTES = 1_048_576
 
@@ -55,6 +55,23 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
     counts[group + "_any_psnr_80"] += int(128 in inner[100:102])
     counts[group + "_both_psnr_80"] += int(inner[100:102] == b"\x80\x80")
     counts[group + "_b74_in_70_100"] += int(70 <= inner[74] <= 100)
+    counts[group + "_neither_psnr_80"] += int(128 not in inner[100:102])
+    # Reference-described optical status words, not a new optical quality gate.
+    # Keep bits 2-3: real captures contain 0x0c06 in the third word.
+    words = [int.from_bytes(inner[i:i+2], "little") for i in (67, 69, 71)]
+    upper_bits = [bool(word & 0xf000) for word in words]
+    counts["status_word_trials"] += 1
+    counts["status_word_channel_012_matches"] += int(
+        [word & 3 for word in words] == [0, 1, 2]
+    )
+    for slot, word in enumerate(words):
+        counts[f"status{slot}_bits2_3_nonzero"] += int(bool(word & 0x000c))
+        counts[f"status{slot}_upper_nibble_nonzero"] += int(upper_bits[slot])
+    counts["status_any_upper_nibble_nonzero"] += int(any(upper_bits))
+    counts["status_first_two_only_upper_nibble_nonzero"] += int(
+        any(upper_bits[:2]) and not upper_bits[2]
+    )
+    counts["status_upper_pattern_" + "".join(str(int(bit)) for bit in upper_bits)] += 1
     state = inner[56]
     group = "step_override_" + ("00" if state == 0 else "10" if state == 16 else "other")
     counts[group + "_trials"] += 1
