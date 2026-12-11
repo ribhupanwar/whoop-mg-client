@@ -31,8 +31,64 @@ sys.path.insert(0, str(ROOT))
 
 from whoop.revision_verification import (  # noqa: E402
     CaptureReplay,
+    CapturedFrame,
+    classify_frame,
     decode_frames,
 )
+
+
+class WireCensus:
+    """Account for every retained frame without treating control bytes as revisions.
+
+    Counters describe frame occurrences after mirror suppression, not unique
+    physical observations. CRC assertions without raw-wire verification remain
+    separate. A revision selector is not proof of a supported layout.
+    """
+
+    _PROVENANCE = ("wire_crc_verified", "asserted_only", "crc_rejected", "synthetic")
+
+    def __init__(self) -> None:
+        self.packet_types: dict[str, Counter] = {
+            f"0x{packet:02X}": Counter() for packet in (0x28, 0x2B, 0x2F, 0x33, 0x34)
+        }
+        self.revision_selectors: dict[str, Counter] = {}
+        self.classifications: Counter = Counter()
+
+    def observe(self, frame: CapturedFrame) -> None:
+        if frame.synthetic:
+            provenance = "synthetic"
+        elif not frame.crc_validated:
+            provenance = "crc_rejected"
+        elif frame.crc_verified:
+            provenance = "wire_crc_verified"
+        else:
+            provenance = "asserted_only"
+        inner = frame.inner
+        packet = f"0x{inner[0]:02X}" if inner else "empty"
+        self.packet_types.setdefault(packet, Counter())[provenance] += 1
+        revision, _, rejection = classify_frame(inner)
+        self.classifications[rejection or "recognized_revision_transport"] += 1
+        if revision is not None:
+            key = f"{packet}/R{revision}"
+            self.revision_selectors.setdefault(key, Counter())[provenance] += 1
+
+    @classmethod
+    def _rows(cls, counts: dict[str, Counter]) -> dict:
+        return {
+            key: {
+                "frames": sum(counter.values()),
+                **{status: counter[status] for status in cls._PROVENANCE},
+            }
+            for key, counter in sorted(counts.items())
+        }
+
+    def to_dict(self) -> dict:
+        return {
+            "frames": sum(self.classifications.values()),
+            "packet_types": self._rows(self.packet_types),
+            "revision_selectors": self._rows(self.revision_selectors),
+            "classifications": dict(sorted(self.classifications.items())),
+        }
 
 
 def discover(roots: list[str], *, recursive: bool, limit: int | None) -> list[Path]:
@@ -74,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
 
     merged = {}
     totals = Counter()
+    wire_census = WireCensus()
     per_file_errors: list[dict] = []
     started = time.time()
     for index, path in enumerate(files, start=1):
@@ -83,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as error:
             per_file_errors.append({"file": path.name, "error": str(error)})
             continue
+        for frame in replay.frames:
+            wire_census.observe(frame)
         chains, _ = decode_frames(replay.frames)
         for revision, chain in chains.items():
             if revision in merged:
@@ -115,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         "elapsedSeconds": round(time.time() - started, 1),
         "totals": dict(totals),
         "revisions": rows,
+        "wire_accounting": wire_census.to_dict(),
         "errors": per_file_errors,
     }
     if args.out:
@@ -136,6 +196,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"frames={totals['frames']} mirrored={totals['mirrored']} "
           f"crc_rejected={totals['crc_rejected']} reassembler_bad={totals['bad_frames']} "
           f"dropped_bytes={totals['dropped_bytes']}")
+    print("\nPacket-type census (retained frame occurrences)")
+    for packet, row in report["wire_accounting"]["packet_types"].items():
+        print(f"  {packet}: total={row['frames']} wire_crc_verified={row['wire_crc_verified']} "
+              f"asserted_only={row['asserted_only']} rejected={row['crc_rejected']} "
+              f"synthetic={row['synthetic']}")
     return 0
 
 
