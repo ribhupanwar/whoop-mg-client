@@ -621,6 +621,9 @@ final class BandLink: NSObject, ObservableObject {
     private var deferredStartupRealtimeHR = false
     private var deferredPostConnectAlarm = false
     private static let startupControlHoldSeconds: TimeInterval = 35
+    // Diagnostic build only. Both arms retain current capture and persistence.
+    private static let historyProbeMode = HistoryStartupProbe.current
+    private var historyProbeAttempted = false
 
     private var historyStartupControlsHeld: Bool {
         if preparingHistoryAfterHello || clockPreflightPendingHistoryStart { return true }
@@ -5467,6 +5470,7 @@ final class BandLink: NSObject, ObservableObject {
     private func startDraining(continuing: Bool = false) {
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
               historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
+              !historyProbeAttempted,
               let peripheral else { return }
         if let cooldown = historyRepairCooldownUntil {
             let remaining = cooldown.timeIntervalSinceNow
@@ -5481,10 +5485,13 @@ final class BandLink: NSObject, ObservableObject {
             historySyncError = "The band reported that its clock is out of sync. Waiting for a clock synchronization event."
             return
         }
-        if clockPreflightCompletedGeneration != connectionGeneration {
+        if Self.historyProbeMode.requiresClockPreflight,
+           clockPreflightCompletedGeneration != connectionGeneration {
             beginClockPreflightAndDrain(continuing: continuing)
             return
         }
+        historyProbeAttempted = true
+        BLEDiagnosticLog.shared.log("history startup probe mode=\(Self.historyProbeMode.rawValue) trim=disabled connection=\(connectionGeneration)")
         analysisCancellation?.cancel()
         if historyRecoveryRunning {
             historyRecoveryPending = true
@@ -5549,11 +5556,12 @@ final class BandLink: NSObject, ObservableObject {
                       self.connectionGeneration == connGen else { return }
                 self.historyRangePreflight?.noteWrite(at: Date())
             })
-            return
         }
         // The drain timer polls this gate; preserve normal ATT command spacing.
-        // Do not send 0x16 merely because 0x22 entered the command queue.
-        guard let preflight = historyRangePreflight, preflight.maySendHistory(now: now) else { return }
+        // The baseline enqueues both writes together. The current path waits
+        // for the range exchange before putting 0x16 on the queue.
+        guard let preflight = historyRangePreflight,
+              Self.historyProbeMode.mayQueueHistory(after: preflight, now: now) else { return }
         historyRequestQueuedAt = now
         BLEDiagnosticLog.shared.log("history startup range preflight gen=\(generation) response=\(preflight.receivedResponse) pages=\(historyRangePages.map(String.init) ?? "unknown"); queue 0x16")
         enqueue(BandCommand.sendHistoricalData.rawValue, onWrite: { [weak self] in
@@ -5712,6 +5720,7 @@ final class BandLink: NSObject, ObservableObject {
         } else if response.commandOpcode == BandCommand.sendHistoricalData.rawValue,
            historyAbortReason == nil,
            historyRequestExchange?.receive(sequence: response.originSequence, success: response.isSuccess) == true {
+            BLEDiagnosticLog.shared.log("history startup probe RX opcode=\(response.commandOpcode) seq=\(response.originSequence) result=\(response.resultCode) connection=\(connectionGeneration)")
             if response.isSuccess {
                 historyRequestAcceptedAt = Date()
                 finishCompletedDrainIfReady()
@@ -5898,6 +5907,11 @@ final class BandLink: NSObject, ObservableObject {
             generationGate.rejectStalePeripheral()
             head.onFailure?("Command belonged to an expired connection generation.")
         }
+        // Enforce the no-trim invariant at the physical write boundary as well.
+        while let head = commandQueue.first, !HistoryStartupProbe.permitsWireOpcode(head.opcode) {
+            commandQueue.removeFirst()
+            BLEDiagnosticLog.shared.log("history startup probe blocked trim opcode=\(head.opcode)")
+        }
         guard let next = commandQueue.first, let peripheral, peripheral.state == .connected,
               let characteristic = commandCharacteristic else { return }
         if next.priority <= .normal {
@@ -5941,6 +5955,10 @@ final class BandLink: NSObject, ObservableObject {
         }
         commandSeq &+= 1
         let frame = Gen5Frame.build(inner)
+        if drainStartedAt != nil || clockPreflightPendingHistoryStart {
+            let dataNotifying = notifyCharacteristics.contains { $0.uuid == BandUUID.data && $0.isNotifying }
+            BLEDiagnosticLog.shared.log("history startup probe TX opcode=\(next.opcode) seq=\(inner[1]) bodyBytes=\(next.body.count) dataNotifying=\(dataNotifying) connection=\(connectionGeneration)")
+        }
         if next.expectResponse {
             let isHistoryAck = next.opcode == BandCommand.historicalDataResult.rawValue
             let timeout = DispatchWorkItem { [weak self] in
@@ -6242,6 +6260,8 @@ final class BandLink: NSObject, ObservableObject {
                                        reconnectAfterAbort: true)
                 return
             }
+            finishDrain(reason: "history startup probe ended with trim disabled")
+            return
         }
         finishDrain(reason: "explicit completion")
     }
@@ -6551,7 +6571,12 @@ final class BandLink: NSObject, ObservableObject {
         if let active { central.cancelPeripheralConnection(active) }
     }
 
-    private func persistHistoryChunk(token: [UInt8], writer: CaptureWriter, allowHardwareAck: Bool = true) {
+    private func persistHistoryChunk(token: [UInt8], writer: CaptureWriter, allowHardwareAck integrityAllowsAck: Bool = true) {
+        // Simulator/replay has no peripheral. For an attached band, persist
+        // through the existing no-token path so even the local trim checkpoint
+        // is never advanced during the comparison.
+        let isLiveProbe = peripheral != nil
+        let allowHardwareAck = !isLiveProbe && integrityAllowsAck
         let tokenHex = token.map { String(format: "%02x", $0) }.joined()
         BLEDiagnosticLog.shared.log("historyChunk start token=\(tokenHex) allowAck=\(allowHardwareAck) gen=\(linkGeneration)")
         guard !historyPersistenceStalled || !allowHardwareAck else { return }
@@ -6630,7 +6655,7 @@ final class BandLink: NSObject, ObservableObject {
                 // advancing `last_history_chunk` or sending a destructive hardware ACK.
                 self.archiveWriter.persistRecordsReportingProgress(
                     incoming,
-                    checkpoint: syncCheckpoint,
+                    checkpoint: isLiveProbe ? nil : syncCheckpoint,
                     revisionBatches: revisionHandoff.batches
                 ) { [weak self] result in
                     self?.handlePersistChunkResult(
@@ -6695,6 +6720,13 @@ final class BandLink: NSObject, ObservableObject {
                 // Critical invariant: incomplete or unvalidated bursts persist locally
                 // WITHOUT issuing destructive hardware trim ACK (0x17).
                 self.pendingHistoryFlushes -= 1
+                if self.peripheral != nil, self.historyAbortReason == nil,
+                   self.historicalRecordFrames > 0, self.pendingHistoryFlushes == 0 {
+                    BLEDiagnosticLog.shared.log("history startup probe SQLite committed durable=\(self.historyDurableRecords) changed=\(progress.changed) dataBytes=\(self.transferBytes)")
+                    self.recoverHistoryTransfer(reason: "history startup probe captured a durable burst",
+                                                reconnectAfterAbort: true)
+                    return
+                }
                 self.finishCompletedDrainIfReady()
                 return
             }
@@ -9154,6 +9186,9 @@ extension BandLink: CBPeripheralDelegate {
             generationGate.rejectStalePeripheral()
             staleCallbackRejections = generationGate.staleCallbackRejections
             return
+        }
+        if drainStartedAt != nil, characteristic.uuid == BandUUID.data, transferBytes == 0 {
+            BLEDiagnosticLog.shared.log("history startup probe first data callback bytes=\(characteristic.value?.count ?? 0) notifying=\(characteristic.isNotifying) error=\(error?.localizedDescription ?? "none") connection=\(connectionGeneration)")
         }
         guard error == nil, peripheral.state == .connected else { return }
         lastPacketReceivedAt = Date()

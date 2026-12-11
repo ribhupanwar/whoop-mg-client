@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, ui/dsta-dashboard-polish]
+    branches: [main, ui/dsta-dashboard-polish, codex/strap-p0-probe-current, codex/strap-p0-probe-baseline]
     paths:
       - "ios/**"
       - "whoop/health.py"

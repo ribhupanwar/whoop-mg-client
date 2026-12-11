@@ -226,6 +226,22 @@ struct HistoryRangePreflight {
     }
 }
 
+/// Startup policy for the temporary no-trim diagnostic builds.
+enum HistoryStartupProbe: String {
+    case current
+    case baseline
+
+    var requiresClockPreflight: Bool { self == .current }
+
+    func mayQueueHistory(after range: HistoryRangePreflight, now: Date) -> Bool {
+        self == .baseline || range.maySendHistory(now: now)
+    }
+
+    static func permitsWireOpcode(_ opcode: UInt8) -> Bool {
+        opcode != BandCommand.historicalDataResult.rawValue && opcode != BandCommand.forceTrim.rawValue
+    }
+}
+
 /// ATT completions and firmware responses can arrive in either order.
 struct HistoryCommandExchange {
     enum Response: Equatable { case accepted, rejected }

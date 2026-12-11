@@ -472,6 +472,30 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertNil(band.lastClockDriftObservation)
     }
 
+    func testHistoryStartupProbeVariesClockAndRangeGateOnly() {
+        let now = Date(timeIntervalSince1970: 10)
+        var range = HistoryRangePreflight(queuedAt: now)
+        range.noteDispatch(sequence: 3)
+        XCTAssertTrue(HistoryStartupProbe.current.requiresClockPreflight)
+        XCTAssertFalse(HistoryStartupProbe.baseline.requiresClockPreflight)
+        XCTAssertTrue(HistoryStartupProbe.baseline.mayQueueHistory(after: range, now: now))
+        XCTAssertFalse(HistoryStartupProbe.current.mayQueueHistory(after: range, now: now))
+
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.notePending(sequence: 3))
+        XCTAssertFalse(HistoryStartupProbe.current.mayQueueHistory(after: range, now: now))
+        XCTAssertTrue(range.receive(sequence: 3))
+        XCTAssertTrue(HistoryStartupProbe.current.mayQueueHistory(after: range, now: now))
+    }
+
+    func testHistoryStartupProbeAllowsOffloadAndAbortButDoesNotAllowTrim() {
+        XCTAssertTrue(HistoryStartupProbe.permitsWireOpcode(BandCommand.getDataRange.rawValue))
+        XCTAssertTrue(HistoryStartupProbe.permitsWireOpcode(BandCommand.sendHistoricalData.rawValue))
+        XCTAssertTrue(HistoryStartupProbe.permitsWireOpcode(BandCommand.abortHistoricalTransmits.rawValue))
+        XCTAssertFalse(HistoryStartupProbe.permitsWireOpcode(BandCommand.historicalDataResult.rawValue))
+        XCTAssertFalse(HistoryStartupProbe.permitsWireOpcode(BandCommand.forceTrim.rawValue))
+    }
+
     func testExhaustedHistoryRecoveryStillAbortsDispatchedTransferBeforeDisconnect() {
         for attempts in [2, 3, 9] {
             let plan = BandLink.historyRecoveryDisposition(
