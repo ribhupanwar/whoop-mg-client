@@ -101,23 +101,23 @@ struct HealthView: View {
         .padding(.bottom, 18)
     }
 
-    // Show a baseline-relative *candidate* only after seven qualifying prior
-    // nights. Raw v18 skin temperature is not clinically calibrated.
+    // Match the signed baseline-relative card once seven qualifying prior
+    // nights exist. Until then, explicitly distinguish the nightly estimate.
     private var skinTemperatureCard: some View {
         let reading = monitor[.temperature]
-        let hasDelta = reading.baselineDays >= 7 && reading.value != nil
-        let hasNightlyCandidate = !hasDelta && reading.nightlyTemperatureCandidate != nil
-        return healthMetric(hasNightlyCandidate ? "SKIN TEMP\n(NIGHTLY CANDIDATE)" : "SKIN TEMP\n(FROM BASELINE)",
-                            symbol: "thermometer", value: temperatureValue(reading), unit: "", reading: reading,
-                            status: hasDelta || hasNightlyCandidate ? "Unverified estimate" : nil,
+        let hasDelta = reading.temperatureDeltaDisplayText != nil
+        let hasNightlyEstimate = !hasDelta && temperatureValue(reading) != "—"
+        return healthMetric(hasNightlyEstimate ? "SKIN TEMP\n(NIGHTLY ESTIMATE)" : "SKIN TEMP\n(FROM BASELINE)",
+                            symbol: "thermometer", value: temperatureValue(reading), unit: "°C", reading: reading,
+                            status: hasNightlyEstimate ? "Baseline \(reading.baselineDays)/7" : nil,
                             valueIdentifier: "health.skinTemperature.delta")
     }
 
     private func temperatureValue(_ reading: HealthReading) -> String {
-        if reading.baselineDays >= 7, let value = reading.value {
-            return String(format: "%+.1f °C", value)
-        }
-        return reading.nightlyTemperatureCandidate.map { String(format: "%.1f °C", $0) } ?? "—"
+        if let delta = reading.temperatureDeltaDisplayText { return delta }
+        guard let nightly = reading.nightlyTemperatureCandidate, nightly.isFinite,
+              (20...43).contains(nightly) else { return "—" }
+        return String(format: "%.1f", nightly)
     }
 
     private var shareSummary: some View {
@@ -165,9 +165,9 @@ struct HealthView: View {
             switch vital {
             case .oxygen: value = "—"
             case .temperature:
-                let basis = reading.baselineDays >= 7 && reading.value != nil
-                    ? "from personal baseline; unverified estimate" : "nightly candidate; unverified estimate"
-                value = temperatureValue(reading) == "—" ? "—" : temperatureValue(reading) + " (\(basis))"
+                let basis = reading.temperatureDeltaDisplayText != nil
+                    ? "from personal baseline; band estimate" : "nightly band estimate"
+                value = temperatureValue(reading) == "—" ? "—" : temperatureValue(reading) + " °C (\(basis))"
             case .respiration, .rhr, .hrv:
                 let unit = vital == .respiration ? "rpm" : (vital == .rhr ? "bpm" : "ms")
                 value = reading.monitorValueText.map { $0 + " " + unit } ?? "—"
@@ -254,8 +254,9 @@ struct HealthView: View {
 
     private func metricStatus(_ reading: HealthReading, override: String? = nil) -> some View {
         let positive = reading.verifiedWithinRange || reading.monitorShowsPositiveDirection
+            || reading.monitorTemperatureWithinRange
         let tint = demo ? Color.appMuted : (positive ? Color.healthMonitorGood :
-            (reading.monitorShowsWarning ? Color.appWarn : Color.appMuted))
+            ((reading.monitorShowsWarning || reading.monitorTemperatureOutsideRange) ? Color.appWarn : Color.appMuted))
         return HStack(spacing: 5) {
             if !demo && positive {
                 Image(systemName: "checkmark")
@@ -308,7 +309,15 @@ struct HealthView: View {
                         }
                         Text("A validated oxygen percentage is unavailable. The band estimate is the median of qualifying V18 frame byte 82 burst medians after signal-quality checks. Its exact physiological meaning and accuracy are not independently validated; do not use it as a measured oxygen value. Additional nights do not establish calibration.")
                     case .temperature:
-                        Text("Unverified sensor estimate. A nightly candidate is an absolute reading; a baseline deviation requires seven qualifying prior nights. Neither is a clinically calibrated temperature.")
+                        if !demo, let nightly = reading.nightlyTemperatureCandidate {
+                            Text(String(format: "Nightly skin temperature: %.2f °C", nightly))
+                                .accessibilityIdentifier("health.skinTemperature.nightly")
+                        }
+                        if !demo, let delta = reading.temperatureDeltaDisplayText {
+                            Text("From personal baseline: \(delta) °C")
+                                .accessibilityIdentifier("health.skinTemperature.baselineDetail")
+                        }
+                        Text("Band-derived skin temperature from the selected sleep window. The signed deviation and range compare your own qualifying prior nights, not clinical temperature limits. At least seven prior nights are required for a baseline.")
                     case .rhr:
                         Text("Resting heart rate uses qualifying data from the selected sleep window. A personal range describes recorded history.")
                     case .hrv:

@@ -107,7 +107,9 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertEqual(report[.oxygen].monitorStatusText, "Band estimate")
         XCTAssertFalse(report[.oxygen].verifiedWithinRange)
         XCTAssertNil(report[.oxygen].value)
-        XCTAssertEqual(report[.temperature].monitorStatusText, "Unverified estimate")
+        XCTAssertEqual(report[.temperature].monitorStatusText, "within +0.0 to +0.0")
+        XCTAssertTrue(report[.temperature].monitorTemperatureWithinRange)
+        XCTAssertFalse(report[.temperature].verifiedWithinRange)
         let reverse = HealthMonitor.make(days: prior + [day(0, rhr: 76, hrv: 23)], session: session, calendar: calendar)
         XCTAssertTrue(reverse[.rhr].monitorShowsWarning)
         XCTAssertTrue(reverse[.hrv].monitorShowsWarning)
@@ -129,6 +131,48 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertEqual(missing[.temperature].nightlyTemperatureCandidate, 34.6)
         XCTAssertNil(missing[.temperature].value)
     }
+    func testSkinTemperatureCardShowsSignedDeviationAndPersonalRange() throws {
+        let prior = [33.5, 34.5, 34, 34, 34, 34, 34].enumerated().map {
+            day($0.offset - 7, temp: $0.element)
+        }
+        let within = HealthMonitor.make(days: prior + [day(0, temp: 33.625)],
+            session: session, calendar: calendar)[.temperature]
+        XCTAssertEqual(within.temperatureDeltaDisplayText, "-0.4")
+        XCTAssertEqual(within.monitorStatusText, "within -0.5 to +0.5")
+        XCTAssertTrue(within.monitorTemperatureWithinRange)
+        XCTAssertFalse(within.monitorTemperatureOutsideRange)
+        XCTAssertFalse(within.verifiedWithinRange)
+        XCTAssertEqual(within.status, .candidate)
+
+        let high = HealthMonitor.make(days: prior + [day(0, temp: 35)],
+            session: session, calendar: calendar)[.temperature]
+        XCTAssertEqual(high.temperatureDeltaDisplayText, "+1.0")
+        XCTAssertEqual(high.monitorStatusText, "high > +0.5")
+        XCTAssertTrue(high.monitorTemperatureOutsideRange)
+        XCTAssertFalse(high.monitorTemperatureWithinRange)
+
+        let roundedBoundary = HealthMonitor.make(days: prior + [day(0, temp: 34.51)],
+            session: session, calendar: calendar)[.temperature]
+        XCTAssertEqual(roundedBoundary.temperatureDeltaDisplayText, "+0.5")
+        XCTAssertEqual(roundedBoundary.monitorStatusText, "Above personal range")
+        XCTAssertTrue(roundedBoundary.monitorTemperatureOutsideRange)
+
+        let warming = HealthMonitor.make(days: Array(prior.dropFirst()) + [day(0)],
+            session: session, calendar: calendar)[.temperature]
+        XCTAssertNil(warming.temperatureDeltaDisplayText)
+        XCTAssertEqual(warming.nightlyTemperatureCandidate, 34)
+        XCTAssertFalse(warming.monitorTemperatureWithinRange)
+        XCTAssertFalse(warming.monitorTemperatureOutsideRange)
+        var invalid = day(0)
+        invalid.skinTemperatureSeconds = 0
+        let missing = HealthMonitor.make(days: prior + [invalid],
+            session: session, calendar: calendar)[.temperature]
+        XCTAssertNil(missing.temperatureDeltaDisplayText)
+        XCTAssertNil(missing.nightlyTemperatureCandidate)
+        XCTAssertFalse(missing.monitorTemperatureWithinRange)
+        XCTAssertFalse(missing.monitorTemperatureOutsideRange)
+    }
+
     func testPreviouslyCommittedVitalsRemainAvailableUntilBoundsChange() {
         let prior = (-7 ... -1).map { day($0) }
         let old = day(0)
