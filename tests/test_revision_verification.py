@@ -13,6 +13,7 @@ Coverage:
 Run: python -m unittest tests.test_revision_verification -v
 """
 
+import base64
 import json
 import sqlite3
 import struct
@@ -43,6 +44,7 @@ from whoop.revision_verification import (
     audit_archive,
     audit_revision_coverage,
     classify_frame,
+    hydrate_v18_payload,
     verify_capture,
     verify_frames,
 )
@@ -367,6 +369,50 @@ def _v18_payload(unix):
 
 
 class ArchiveAuditTests(unittest.TestCase):
+    def test_hydrate_swift_auxiliary_bytes_exactly(self):
+        unix = 1795480000
+        payload = json.loads(_v18_payload(unix))
+        offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+        raw = bytes((0, 1, 255, 128, 64, 37, 0x34, 0x12, 0x10, 0, 250, 129))
+        payload["auxiliaryDiagnostics"] = base64.b64encode(raw).decode("ascii")
+        sample = hydrate_v18_payload(payload, unix)
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.auxiliary_diagnostic_bytes, tuple(raw))
+        for offset, value in zip(offsets, raw):
+            self.assertEqual(sample.auxiliary_byte(offset), value)
+        self.assertEqual(sample.alternate_step_counter_raw, 0x1234)
+        self.assertIs(sample.step_override_candidate, True)
+        self.assertEqual(sample.heart_rate, 62)
+
+    def test_hydration_reports_auxiliary_evidence_without_rejecting_valid_row(self):
+        valid = base64.b64encode(bytes(range(12))).decode("ascii")
+        invalid = (
+            "!" * 16,
+            base64.b64encode(bytes(11)).decode("ascii"),
+            base64.b64encode(bytes(13)).decode("ascii"),
+            [0] * 12,
+            "A" * 1000,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "history.sqlite"
+            rows = []
+            for i, aux in enumerate((valid, None, *invalid)):
+                unix = 1795480000 + i
+                payload = json.loads(_v18_payload(unix))
+                if aux is not None:
+                    payload["auxiliaryDiagnostics"] = aux
+                sample = hydrate_v18_payload(payload, unix)
+                self.assertIsNotNone(sample)
+                self.assertEqual(sample.auxiliary_diagnostic_bytes, tuple(range(12)) if i == 0 else None)
+                rows.append((unix, json.dumps(payload).encode()))
+            _make_archive(db, rows)
+            audit = audit_archive(db)
+            self.assertEqual(audit.hydrated_v18, len(rows))
+            self.assertEqual(audit.v18_auxiliary_present, 1)
+            self.assertEqual(audit.v18_auxiliary_absent, 1)
+            self.assertEqual(audit.v18_auxiliary_invalid, len(invalid))
+            self.assertEqual(audit.invalid_payload_rows, 0)
+
     def test_clean_archive_hydrates_v18(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "history.sqlite"
