@@ -194,6 +194,24 @@ class RawPipelineDiagnosticsTests(unittest.TestCase):
             struct.pack_into("<H", v21_like, 622, 1)
             self.assertEqual(decode_v21_with_reason(bytes(v21_like)), (None, f"v21_wrong_packet_type_0x{pkt_type:02X}"))
 
+    def test_live_v20_explicit_route_does_not_count_as_history_or_imu(self):
+        from whoop.records import decode_live_v20, decode_v20
+        historical = _make_v20_inner()
+        live = bytes([0x2B]) + historical[1:]
+        self.assertIsNone(decode_v20(live))
+        self.assertIsNone(decode_live_v20(historical))
+        self.assertEqual(decode_live_v20(live), decode_v20(historical))
+        self.assertIsNone(decode_live_v20(live[:-1]))
+        malformed = bytearray(live)
+        malformed[18] = 51
+        self.assertIsNone(decode_live_v20(bytes(malformed)))
+        audit = audit_capture_lines(_jsonl_pair(DATA_UUID, live))
+        self.assertEqual(audit.decoded_by_route["type43_v20"], 1)
+        self.assertEqual(audit.parsed_historical_versions, {})
+        self.assertNotEqual(audit.missing_stage(), "observed")
+        invalid = audit_capture_lines(_jsonl_pair(DATA_UUID, bytes(malformed)))
+        self.assertEqual(invalid.rejected_by_route["type43_v20_invalid"], 1)
+
     def test_passive_audit_counts_all_layers_and_versions_18_20_21_22_26_and_51_52(self):
         lines = [json.dumps({"t": 0.0, "marker": "raw_imu_start", "firmware": "50.40.1.0"})]
         for inner in (
