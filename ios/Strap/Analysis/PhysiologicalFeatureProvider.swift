@@ -924,8 +924,9 @@ enum PhysiologicalFeatureProvider {
             let range = startUnix..<endUnixExclusive
             let v18Rows = range.compactMap { v18ByUnix[$0] }
             let temps = v18Rows.filter(\.wearing).compactMap(\.skinTempC).filter { (20...43).contains($0) }
-            let spo2 = v18Rows.filter { $0.wearing && $0.spo2CandidateKind == .pct }
-                .compactMap(\.spo2CandidatePct).map(Double.init)
+            let spo2 = v18Rows.filter {
+                $0.wearing && $0.spo2CandidateKind == .pct && $0.opticalSaturated != true
+            }.compactMap(\.spo2CandidatePct).map(Double.init)
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v20Qual = v20Rows.compactMap(\.validFraction)
             let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
@@ -1106,7 +1107,9 @@ enum PhysiologicalFeatureProvider {
                     q.record(v20)
                     let activeBlocks = v20.blocks.filter { !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty }
                     let configs = Set(activeBlocks.map { "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)" }).count
-                    let clean25 = v20.sampleRateHz == 25 && (q.validSampleFraction ?? 0) >= 0.9 && q.saturatedSamples == 0 && q.flatlineSlots == 0
+                    let clean25 = v20.hasCleanDriven25HzChannel
+                        && (q.validSampleFraction ?? 0) >= 0.9
+                        && q.saturatedSamples == 0 && q.flatlineSlots == 0
                     let candidate = V20SecondSummary(
                         unix: unix,
                         sampleRateHz: v20.sampleRateHz,
