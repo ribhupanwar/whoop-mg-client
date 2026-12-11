@@ -10,6 +10,7 @@ struct BandCommandResult: Equatable, Codable {
     let receivedAt: Date
 
     var isSuccess: Bool { resultCode == 0x01 }
+    var isPending: Bool { resultCode == 0x02 }
 
     var commandName: String {
         switch commandOpcode {

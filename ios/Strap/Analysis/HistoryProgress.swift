@@ -57,9 +57,16 @@ enum HistorySyncPolicy {
 
     enum InitialDrainTimeout: Equatable {
         case notificationReadiness
+        case rangeWrite
         case commandWrite
         case firmwareResponse
         case firstFrame
+
+        /// A silent or unresponsive offload must not retry on the same
+        /// potentially stalled notification stream after abort succeeds.
+        var reconnectAfterConfirmedAbort: Bool {
+            self == .firstFrame || self == .firmwareResponse
+        }
     }
 
     // Independent bounded budgets for readiness and queuing. The existing
@@ -70,7 +77,8 @@ enum HistorySyncPolicy {
 
     static func initialDrainTimeout(now: Date, startedAt: Date,
                                     queuedAt: Date?, writtenAt: Date?,
-                                    firstFrameSeconds: TimeInterval, acceptedAt: Date? = nil) -> InitialDrainTimeout? {
+                                    firstFrameSeconds: TimeInterval, acceptedAt: Date? = nil,
+                                    rangePreflight: HistoryRangePreflight? = nil) -> InitialDrainTimeout? {
         if let writtenAt {
             if let acceptedAt {
                 return now.timeIntervalSince(max(writtenAt, acceptedAt)) >= firstFrameSeconds ? .firstFrame : nil
@@ -80,8 +88,30 @@ enum HistorySyncPolicy {
         if let queuedAt {
             return now.timeIntervalSince(queuedAt) >= historyRequestWriteSeconds ? .commandWrite : nil
         }
+        if let rangePreflight {
+            // A delayed range query must not consume the independent budget
+            // for SEND_HISTORICAL_DATA.
+            if let rangeWritten = rangePreflight.writtenAt {
+                // Fallback becomes eligible after five seconds. If the
+                // notification route vanished, bound that readiness wait too.
+                return now.timeIntervalSince(rangeWritten) >= historyNotificationReadinessSeconds
+                    ? .notificationReadiness : nil
+            }
+            return now.timeIntervalSince(rangePreflight.queuedAt) >= historyRequestWriteSeconds
+                ? .rangeWrite : nil
+        }
         return now.timeIntervalSince(startedAt) >= historyNotificationReadinessSeconds
             ? .notificationReadiness : nil
+    }
+
+    /// Repeated no-progress sessions keep the existing short recovery
+    /// budget, but consecutive exhausted cycles back off rather than
+    /// continuously reconnecting every 90 seconds. Never infer that a
+    /// sleeping or unresponsive band has no stored records.
+    static func silentHistoryCooldown(consecutiveFailures: Int) -> TimeInterval {
+        let cycles = max(0, consecutiveFailures) / 3
+        let exponent = min(4, max(0, cycles - 1))
+        return min(periodicSeconds, foregroundSeconds * Double(1 << exponent))
     }
 
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
@@ -144,6 +174,56 @@ struct HistoryClockGate {
     }
 
     func permitsHistory(on peer: UUID) -> Bool { !invalidPeers.contains(peer) }
+}
+
+/// Generation-scoped read-only GET_DATA_RANGE preflight. Wait for the actual
+/// ATT write and correlated response, in either order. A missing/unsupported
+/// response is not evidence of an empty archive: allow one bounded fallback
+/// after the write, leaving the range unknown.
+struct HistoryRangePreflight {
+    static let responseWaitSeconds: TimeInterval = 5
+    let queuedAt: Date
+    private(set) var sequence: UInt8?
+    private(set) var writtenAt: Date?
+    private(set) var receivedResponse = false
+    private(set) var receivedPending = false
+
+    init(queuedAt: Date) { self.queuedAt = queuedAt }
+
+    mutating func noteDispatch(sequence: UInt8) {
+        self.sequence = sequence
+        writtenAt = nil
+        receivedResponse = false
+        receivedPending = false
+    }
+
+    mutating func noteWrite(at now: Date) {
+        guard sequence != nil, writtenAt == nil else { return }
+        writtenAt = now
+    }
+
+    @discardableResult
+    mutating func notePending(sequence: UInt8) -> Bool {
+        guard self.sequence == sequence, !receivedResponse else { return false }
+        receivedPending = true
+        return true
+    }
+
+    @discardableResult
+    mutating func receive(sequence: UInt8) -> Bool {
+        guard self.sequence == sequence, !receivedResponse else { return false }
+        receivedResponse = true
+        return true
+    }
+
+    func maySendHistory(now: Date) -> Bool {
+        guard let writtenAt else { return false }
+        // Only fall back when no matching reply arrived. A matching PENDING
+        // confirms that the firmware is still servicing this range query.
+        // The outer notification-readiness deadline remains the hard bound.
+        return receivedResponse || (!receivedPending &&
+            now.timeIntervalSince(writtenAt) >= Self.responseWaitSeconds)
+    }
 }
 
 /// ATT completions and firmware responses can arrive in either order.

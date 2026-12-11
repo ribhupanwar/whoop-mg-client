@@ -63,3 +63,21 @@
 - Do not mutate clock/fallback state for an early-only response, a pending response, a duplicate, a malformed success, or a stale origin sequence. An anomalous drift observation is not a confirmed clock synchronization. No SET_CLOCK command added.
 - Reverted cross-pass preservation of the entire integrity tracker: it mixes old token lifecycles and corruption counters with new transfer evidence. Keep the established outer repair budget and validate every new pass independently. No vendor 15-retry behavior is claimed.
 - Tests exercise response-before-write, write-before-response, wrong route/opcode/sequence, unauthenticated response, pending status, invalid success, duplicate and late response after timeout. These are deterministic handler tests, not a physical end-to-end BLE validation. Native CI and the combined #567/#568 merge result must be checked before claiming release readiness.
+
+
+## Integration with #567 — provisional responses
+The December 11 diagnostic archive's retained November 17 capture contains a
+CRC-valid commandFrom GET_DATA_RANGE reply with result 0x02 (PENDING), origin
+sequence 0x04, followed by a matching result 0x01 (SUCCESS) with the range body.
+The #567 one-shot range response gate previously consumed the provisional
+reply and rejected the actual final result. The same issue existed for
+history request/abort/ACK exchanges, which treated any non-success as final
+rejection. This integration preserves #567's fresh-link recovery, range
+preflight, backoff, zero-record/backlog and durability checks, and adds the
+#568 clock gate on top of that implementation. PENDING leaves the final
+response slot available and does not release the five-second no-response
+fallback; the existing hard readiness deadline bounds a stuck pending query.
+Tests exercise the actual range handler and matching/wrong-sequence pending
+state. The retained capture proves the protocol distinction, not that this
+is the sole cause of the owner's December 11 silent offload. Native CI and
+a fresh physical trace remain required.
