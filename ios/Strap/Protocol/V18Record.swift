@@ -19,6 +19,23 @@ enum Spo2CandidateKind: String, Codable {
     case diagnostic
 }
 
+/// Reference-derived packed optical channel status. Preserve every raw bit;
+/// the current indices and saturation nibble are not calibrated measurements.
+struct V18OpticalStatusWord: Equatable {
+    let raw: UInt16
+
+    init?(_ value: Int?) {
+        guard let value, let word = UInt16(exactly: value) else { return nil }
+        raw = word
+    }
+
+    var channelIndex: Int { Int(raw & 3) }
+    var auxiliaryBitsRaw: Int { Int((raw >> 2) & 3) }
+    var agcOffsetIndexRaw: Int { Int((raw >> 4) & 15) }
+    var ledCurrentIndexRaw: Int { Int((raw >> 8) & 15) }
+    var saturationBitsRaw: Int { Int((raw >> 12) & 15) }
+}
+
 /// Fixed-layout auxiliary evidence, not new physiological measurements.
 /// The compact byte vector is persisted with newly decoded V18 samples.
 /// These offsets are inner-relative, excluding the eight-byte wire header.
@@ -289,9 +306,20 @@ struct V18Sample: Equatable, Codable {
         return stepCounter
     }
 
+    var opticalStatusWords: [V18OpticalStatusWord?] {
+        [statusWord, statusWord1, statusWord2].map { V18OpticalStatusWord($0) }
+    }
+
+    /// Reference-described saturation bits may appear in any channel word.
+    /// A positive qualified word is sufficient; a negative requires all three.
+    /// Missing or unexpected channel identities must not manufacture clean data.
     var opticalSaturated: Bool? {
-        guard let word2 = statusWord2 else { return nil }
-        return ((word2 >> 12) & 0x0F) != 0
+        let qualified = opticalStatusWords.enumerated().compactMap { index, word -> V18OpticalStatusWord? in
+            guard let word, word.channelIndex == index else { return nil }
+            return word
+        }
+        if qualified.contains(where: { $0.saturationBitsRaw != 0 }) { return true }
+        return qualified.count == 3 ? false : nil
     }
     var strapFitStateRaw: Int? {
         guard let byte = sleepStateByte else { return nil }
