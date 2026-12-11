@@ -1264,7 +1264,7 @@ final class HistoryDatabase {
     func registerOwnerConfirmedLegacySources(
         captures: [(filename: String, size: Int64, modified: Double)], source: String
     ) throws -> Int {
-        guard captures.count <= 8192, Set(captures.map(\.filename)).count == captures.count,
+        guard captures.count <= 8192, Set(captures.map { $0.filename }).count == captures.count,
               captures.allSatisfy({ !$0.filename.isEmpty && $0.filename.utf8.count <= 255
                   && !$0.filename.utf8.contains(0) && !$0.filename.contains("/")
                   && !$0.filename.contains("\\") && $0.size > 0
