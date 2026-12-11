@@ -66,8 +66,17 @@ class WireCensus:
         inner = frame.inner
         packet = f"0x{inner[0]:02X}" if inner else "empty"
         self.packet_types.setdefault(packet, Counter())[provenance] += 1
-        revision, _, rejection = classify_frame(inner)
-        self.classifications[rejection or "recognized_revision_transport"] += 1
+        revision, spec, rejection = classify_frame(inner)
+        if rejection is not None:
+            classification = rejection
+        elif spec is not None and spec.decode is None:
+            # A vendor category can be registered without a verified decoder.
+            # Keep this distinct from both unregistered selectors and decodable
+            # revision transports; registration alone is not decoding success.
+            classification = f"revision_{revision}_registered_{spec.support}"
+        else:
+            classification = "recognized_revision_transport"
+        self.classifications[classification] += 1
         if revision is not None:
             key = f"{packet}/R{revision}"
             self.revision_selectors.setdefault(key, Counter())[provenance] += 1
