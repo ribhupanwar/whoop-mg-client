@@ -1237,6 +1237,99 @@ final class HistoryDatabase {
         return rows.map(\.bytes)
     }
 
+    /// O(1)-per-revision B-tree lookup of the newest persisted epoch for `source`.
+    func latestRevisionEpoch(source: String, revisions: [UInt8]) throws -> Int64? {
+        guard !source.isEmpty, !revisions.isEmpty else { return nil }
+        let st = try prepare("SELECT epoch FROM revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC LIMIT 1")
+        defer { sqlite3_finalize(st) }
+        var newest: Int64?
+        for rev in revisions {
+            sqlite3_reset(st)
+            sqlite3_clear_bindings(st)
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int(st, 2, Int32(rev)) == SQLITE_OK else { throw failure() }
+            let status = sqlite3_step(st)
+            if status == SQLITE_ROW {
+                let epoch = sqlite3_column_int64(st, 0)
+                if newest.map({ epoch > $0 }) ?? true { newest = epoch }
+            } else if status != SQLITE_DONE {
+                throw failure()
+            }
+        }
+        return newest
+    }
+
+    /// Bounded exact-window query over `revision_evidence` using the `(source, revision, epoch, subsec, sequence)`
+    /// primary key B-tree. Deduplicates cross-transport copies (`0x2B` vs `0x2F`, preferring `0x2F`)
+    /// and returns chronological frames without the 300/512-frame tail truncation.
+    func revisionFramesInWindow(source: String,
+                                revisions: [UInt8],
+                                startUnix: Int64,
+                                endUnixExclusive: Int64,
+                                maxFramesPerRevision: Int = 36_000) throws -> [[UInt8]] {
+        guard !source.isEmpty, !revisions.isEmpty, endUnixExclusive > startUnix else { return [] }
+        let limit = max(1, min(maxFramesPerRevision, 86_400))
+        let fetchLimit = limit * 2
+        struct RowKey: Hashable {
+            let revision: UInt8
+            let epoch: Int64
+            let subsec: Int
+            let seq: Int64
+        }
+        var rows: [(epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = []
+        let sql = """
+            SELECT epoch, subsec, sequence, payload
+            FROM revision_evidence
+            WHERE source = ? AND revision = ? AND epoch >= ? AND epoch < ?
+            ORDER BY epoch ASC, subsec ASC, sequence ASC
+            LIMIT ?
+            """
+        let st = try prepare(sql)
+        defer { sqlite3_finalize(st) }
+        for rev in revisions {
+            sqlite3_reset(st)
+            sqlite3_clear_bindings(st)
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int(st, 2, Int32(rev)) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, startUnix) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 4, endUnixExclusive) == SQLITE_OK,
+                  sqlite3_bind_int(st, 5, Int32(fetchLimit)) == SQLITE_OK else { throw failure() }
+            var dedupedByKey: [RowKey: (epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = [:]
+            var keyOrder: [RowKey] = []
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                let subsec = Int(sqlite3_column_int(st, 1))
+                let seq = sqlite3_column_int64(st, 2)
+                let data = try blob(st, column: 3)
+                let bytes = [UInt8](data)
+                let key = RowKey(revision: rev, epoch: epoch, subsec: subsec, seq: seq)
+                if let existing = dedupedByKey[key] {
+                    if existing.bytes.first != 0x2F && bytes.first == 0x2F {
+                        dedupedByKey[key] = (epoch, subsec, seq, bytes)
+                    }
+                } else {
+                    if keyOrder.count >= limit { break }
+                    keyOrder.append(key)
+                    dedupedByKey[key] = (epoch, subsec, seq, bytes)
+                }
+            }
+            for key in keyOrder {
+                if let item = dedupedByKey[key] {
+                    rows.append(item)
+                }
+            }
+        }
+        rows.sort {
+            if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
+            if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
+            return $0.seq < $1.seq
+        }
+        return rows.map(\.bytes)
+    }
+
     // MARK: - Persistent capture inventory, verified source attribution, & byte-offset checkpoints
 
     func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") throws {

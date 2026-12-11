@@ -763,4 +763,180 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertEqual(try db.metadata("raw-rev-replay-v1:meta-atomic.jsonl"), "100:2000")
         XCTAssertEqual(try db.captureInventoryEntry(filename: "meta-atomic.jsonl")?.status, "completed")
     }
+
+    // 18. V21 verified RawMetadata accessors match WHOOP 5.83.0 RawDataPacketRev21 and signed Int16 bias
+    func test18V21VerifiedMetadataAccessorsFromRealCapturePrefix() throws {
+        var v21 = makeV21Frame(packetType: 0x2F, unix: 1_770_500_000, seq: 77)
+        // Real WHOOP 5.0 (50.43.1.0) prefix bytes with signed Int16 gyro bias (-4, 2, 0)
+        let accelPrefix: [UInt8] = [0x04, 0x64, 0x00, 0x63, 0x00, 0x03, 0x00]
+        let gyroPrefix: [UInt8] = [0x64, 0x00, 0x63, 0x00, 0x05, 0x02, 0xFC, 0xFF, 0x02, 0x00, 0x00, 0x00]
+        v21.replaceSubrange(13..<20, with: accelPrefix)
+        v21.replaceSubrange(620..<632, with: gyroPrefix)
+
+        let decoded = try XCTUnwrap(Gen5IMUBuffer.decode(v21))
+        let meta = try XCTUnwrap(decoded.rawMetadata)
+        XCTAssertEqual(meta.accelPrefix, accelPrefix)
+        XCTAssertEqual(meta.gyroPrefix, gyroPrefix)
+        XCTAssertEqual(meta.imuPeripheral, 0x04)
+        XCTAssertEqual(meta.accelODRHz, 100)
+        XCTAssertEqual(meta.accelRangeRaw, 0x03)
+        XCTAssertEqual(meta.accelFlagsRaw, 0x00)
+        XCTAssertEqual(meta.gyroODRHz, 100)
+        XCTAssertEqual(meta.gyroRangeRaw, 0x05)
+        XCTAssertEqual(meta.gyroFlagsRaw, 0x02)
+        XCTAssertEqual(meta.gyroBiasRaw?.x, -4)
+        XCTAssertEqual(meta.gyroBiasRaw?.y, 2)
+        XCTAssertEqual(meta.gyroBiasRaw?.z, 0)
+        XCTAssertEqual(decoded.accelerationG[0].count, 99)
+        XCTAssertEqual(decoded.angularVelocityDPS[0].count, 99)
+    }
+
+    // 19. Bounded exact-window queries return >300 frames chronologically and deduplicate cross-transport copies
+    func test19BoundedExactWindowHydrationExceeds300FrameCapAndDeduplicates() throws {
+        let dir = try makeDir("WindowHydration")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        let baseUnix = 1_770_600_000
+        var v21Frames: [[UInt8]] = []
+        for i in 0..<420 {
+            let u = UInt32(baseUnix + i)
+            let seq = UInt32(1000 + i)
+            if i % 10 == 0 {
+                // Cross-transport pair at identical (unix, seq); 0x2F must win
+                v21Frames.append(makeV21Frame(packetType: 0x2B, unix: u, seq: seq))
+            }
+            v21Frames.append(makeV21Frame(packetType: 0x2F, unix: u, seq: seq))
+        }
+        let v26Frames = makeV26Frames(startUnix: baseUnix, count: 420)
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-WIN", frames: v21Frames + v26Frames)
+
+        XCTAssertEqual(try db.latestRevisionEpoch(source: "BAND-WIN", revisions: [21, 26]), Int64(baseUnix + 419))
+
+        let windowedV21 = try db.revisionFramesInWindow(
+            source: "BAND-WIN",
+            revisions: [21],
+            startUnix: Int64(baseUnix),
+            endUnixExclusive: Int64(baseUnix + 420),
+            maxFramesPerRevision: 36_000
+        )
+        XCTAssertEqual(windowedV21.count, 420)
+        XCTAssertEqual(windowedV21.first?.first, 0x2F)
+        XCTAssertTrue(windowedV21.allSatisfy { $0.first == 0x2F })
+
+        let subWindow = try db.revisionFramesInWindow(
+            source: "BAND-WIN",
+            revisions: [21],
+            startUnix: Int64(baseUnix + 50),
+            endUnixExclusive: Int64(baseUnix + 100),
+            maxFramesPerRevision: 36_000
+        )
+        XCTAssertEqual(subWindow.count, 50)
+
+        let writer = HistoricalArchiveWriter(url: archiveURL)
+        let exp = expectation(description: "windowed snapshot")
+        var snapshot: HistoricalArchiveWriter.RevisionEvidenceSnapshotResult?
+        writer.revisionEvidenceWithOpticalBursts(
+            source: "BAND-WIN",
+            revisions: [21, 26],
+            limitPerRevision: 36_000,
+            windowStartUnix: Int64(baseUnix),
+            windowEndUnixExclusive: Int64(baseUnix + 420),
+            burstLimit: 2048
+        ) { res in
+            if case .success(let value) = res { snapshot = value }
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5)
+        XCTAssertEqual(snapshot?.recentFrames.count, 840)
+        XCTAssertGreaterThanOrEqual(snapshot?.opticalV26Bursts.count ?? 0, 1)
+    }
+
+    // 20. End-to-end >300-frame hydration feeds V21 activity and V26 respiratory consumers
+    func test20EndToEndHydrationBeyond300FramesFeedsPhysiologicalConsumers() throws {
+        let dir = try makeDir("E2EConsumers")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        let baseUnix = 1_770_700_000
+        let count = 420
+        var v18Samples: [V18Sample] = []
+        var v21Frames: [[UInt8]] = []
+        let oxygen = V18Decoder.spo2Candidate(raw: nil)
+        for i in 0..<count {
+            let u = baseUnix + i
+            v18Samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(i + 1), unix: UInt32(u), subsecQ15: 0),
+                heartRate: 62, rrIntervalsMS: [960], dynamicAccelG: 0.01,
+                gravityXG: 0, gravityYG: 0, gravityZG: 1,
+                stepCounter: 0, stepCadence: nil, activityClass: 0,
+                skinTempC: 33.5, tempAux1C: nil, tempAux2C: nil,
+                sleepStateByte: nil, sleepState: 2, cardiacFlags: nil, hrQualityFlags: 5,
+                spo2CandidateRaw: nil, spo2CandidatePct: oxygen.pct, spo2CandidateKind: oxygen.kind,
+                signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
+            ))
+            v21Frames.append(makeV21Frame(packetType: 0x2F, unix: UInt32(u), seq: UInt32(500 + i)))
+        }
+        let v26Frames = makeV26Frames(startUnix: baseUnix, count: count)
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-E2E", frames: v21Frames + v26Frames)
+
+        let writer = HistoricalArchiveWriter(url: archiveURL)
+        let exp = expectation(description: "e2e windowed hydration")
+        var snapshot: HistoricalArchiveWriter.RevisionEvidenceSnapshotResult?
+        writer.revisionEvidenceWithOpticalBursts(
+            source: "BAND-E2E",
+            revisions: [16, 17, 20, 21, 22, 26],
+            limitPerRevision: 36_000,
+            windowStartUnix: Int64(baseUnix),
+            windowEndUnixExclusive: Int64(baseUnix + count),
+            burstLimit: 2048
+        ) { res in
+            if case .success(let value) = res { snapshot = value }
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5)
+        let hydrated = try XCTUnwrap(snapshot)
+
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-E2E",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            samples: v18Samples,
+            deepFrames: hydrated.recentFrames,
+            clockReliable: true,
+            persistedV20Bursts: hydrated.opticalV20Bursts,
+            persistedV26Bursts: hydrated.opticalV26Bursts
+        )
+        XCTAssertEqual(provider.imuByUnix.count, count)
+        XCTAssertEqual(provider.v26ByUnix.count, count)
+
+        let activity = ActivitySession(
+            id: 1, kind: "walk", startUnix: baseUnix, endUnix: baseUnix + count,
+            durationMinutes: 7.0, avgHR: 62, maxHR: 65, strain: 1.0,
+            calories: 20, steps: 0, zoneSeconds: [0, 420, 0, 0, 0], hrv: .empty
+        )
+        let activityReport = try XCTUnwrap(ActivityMotionIntelligence.evaluate(
+            provider: provider,
+            deviceID: "BAND-E2E",
+            activities: [activity],
+            sleepSessions: []
+        ))
+        XCTAssertEqual(activityReport.assessedActivities.first?.imuPairedSeconds, count)
+
+        let sleep = SleepSession(
+            startUnix: baseUnix, endUnix: baseUnix + count,
+            totalSeconds: count, stageMinutes: .zero,
+            hrv: .empty, restingHR: 62, respiratoryRate: nil,
+            skinTempC: 33.5, movementBouts: 0
+        )
+        let resp = try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(
+            provider: provider,
+            deviceID: "BAND-E2E",
+            samples: v18Samples,
+            session: sleep
+        ))
+        XCTAssertGreaterThanOrEqual(resp.v26ValidBursts, 1)
+    }
 }

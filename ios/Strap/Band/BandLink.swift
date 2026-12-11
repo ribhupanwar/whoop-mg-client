@@ -6990,10 +6990,22 @@ final class BandLink: NSObject, ObservableObject {
         let capturedGeneration = revisionHydrationGeneration
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
+        let horizonSeconds = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
+        let maxAnchorUnix = max(
+            retainedHistoricalSamples.last?.unix ?? 0,
+            max(
+                summary?.sleepSessions.map(\.endUnix).max() ?? 0,
+                summary?.activities.map(\.endUnix).max() ?? 0
+            )
+        )
+        let windowEnd: Int64? = maxAnchorUnix > 0 ? Int64(maxAnchorUnix) + 1 : nil
+        let windowStart: Int64? = windowEnd.map { max(0, $0 - horizonSeconds) }
         revisionHydrationInFlight = true
         archiveWriter.revisionEvidenceWithOpticalBursts(
             source: capturedDeviceID,
-            limitPerRevision: 300,
+            limitPerRevision: 36_000,
+            windowStartUnix: windowStart,
+            windowEndUnixExclusive: windowEnd,
             burstLimit: 2048
         ) { [weak self] result in
             guard let self else { return }
