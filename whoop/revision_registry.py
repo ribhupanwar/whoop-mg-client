@@ -30,7 +30,7 @@ Support vocabulary
 ``research_only``
     Decoded behind the research namespace; outputs are not scored.
 ``passive_only``
-    Swift stores the bytes passively; there is no Python decoder.
+    Passive raw/candidate evidence only; no routable qualified decoder.
 ``alias``
     Resolves to another revision's decoder; the numeric value is not a layout.
 ``unsupported``
@@ -91,7 +91,9 @@ def _r22_v9(inner: bytes):
     record = records.decode_v22(inner)
     if record is None:
         return None
-    return record.queued_optical or record
+    # An opaque R22 wrapper (including v8 and nonzero subversions) is not
+    # a successfully decoded v9/sub0 nested record.
+    return record.queued_optical
 
 
 REGISTRY: dict[int, RevisionSpec] = {
@@ -123,20 +125,25 @@ REGISTRY: dict[int, RevisionSpec] = {
         availability=("heart_rate", "motion"),
         notes=(
             "Ghidra layout exists and Swift Gen5R10RawCandidate stores it passively. "
-            "No Python decoder; 0 real Rev10 frames in retained captures."
+            "Python r10_wire_candidate now mirrors the static Swift shape for offline research. "
+            "No qualified routing or physical Rev10 frame in retained captures."
         ),
     ),
     11: RevisionSpec(
         revision=11,
-        label="Revision 11 (undocumented)",
+        label="R11 static optical parser body (wire identity unqualified)",
         family="gen5-historical",
         transport_packet_types=(0x2F,),
         expected_inner_length=None,
         decode=None,
-        evidence="unsupported",
+        evidence="reference_derived",
         support="unsupported",
         availability=(),
-        notes="No layout, no decoder, no retained frame. Never guess offsets.",
+        notes=(
+            "5.83.0 IPA static parser-body evidence: 1909 bytes plus 0-3 zero padding bytes. "
+            "r11_body_evidence decodes a caller-qualified body, not a top-level Gen5 frame. "
+            "Do not infer a BLE body start or reuse WHOOP 4 framing."
+        ),
     ),
     12: RevisionSpec(
         revision=12,
@@ -235,22 +242,22 @@ REGISTRY: dict[int, RevisionSpec] = {
         evidence="reference_derived",
         support="research_only",
         availability=("optical", "motion"),
-        notes="Tags 1..6 from OpenStrap captures; 0 retained V22 frames here.",
+        notes="Reference tags 1..6 and v9/sub0; v8 and unknown subversions remain opaque. No retained physical V22 in the audited corpus.",
     ),
     24: RevisionSpec(
         revision=24,
-        label="R24 vendor alias of the V18 1 Hz summary",
+        label="R24 Processed Steps Data (vendor category; wire layout unqualified)",
         family="gen5-historical",
         transport_packet_types=(0x2F,),
-        expected_inner_length=records.V18_INNER_LEN,
+        expected_inner_length=None,
         decode=None,
-        evidence="vendor_alias",
-        support="alias",
-        availability=("heart_rate", "rr"),
-        alias_of=18,
+        evidence="reference_derived",
+        support="unsupported",
+        availability=(),
         notes=(
-            "Vendor naming alias only; historical Gen5 summaries are tagged 18. "
-            "No alias byte-rewriting is permitted without a genuine R24 packet."
+            "5.83.0 IPA names Processed Steps Data (R24). A vendor label is not "
+            "proof of V18 layout equivalence. No verified Gen5 R24 body. "
+            "WHOOP 4 R24 layout is not usable for WHOOP 5.0/MG."
         ),
     ),
     25: RevisionSpec(
@@ -277,11 +284,26 @@ REGISTRY: dict[int, RevisionSpec] = {
         availability=("optical",),
         notes="Delta-coded optical evidence; pulse/respiration estimators are research-only.",
     ),
+    28: RevisionSpec(
+        revision=28,
+        label="R28 Spectrum Information Packet (vendor category)",
+        family="gen5-historical",
+        transport_packet_types=(0x2F,),
+        expected_inner_length=None,
+        decode=None,
+        evidence="reference_derived",
+        support="unsupported",
+        availability=(),
+        notes=(
+            "5.83.0 IPA sensor category and SIP upload request are identified. "
+            "No established Gen5 body offsets, length, physical units or captured frame."
+        ),
+    ),
 }
 
-# The verified revision set the archive is willing to persist as raw evidence.
-# Mirrors HistoryDatabase.validateRevisionFrame / commitRevisionEvidence in Swift.
-# Unsupported or undocumented revisions (9, 10, 11, 12, 19, 25) are excluded until verified.
+# Existing structured archive allowlist mirrors the native persistence policy.
+# Inclusion (notably R24) does NOT establish a qualified decoder or body schema.
+# Do not change archive routing here; unsupported wire bytes remain evidence.
 ARCHIVE_REVISIONS: frozenset[int] = frozenset(
     {16, 17, 18, 20, 21, 22, 24, 26}
 )

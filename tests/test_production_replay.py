@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 from tools.full_corpus_replay import WireCensus
+from tools.v18_corpus_bytes import census as v18_byte_census
+from whoop.framing import build_frame
 from tools.replay_production_archive import SCHEMA_SQL, run_replay, validate_revision_frame
 from whoop.revision_verification import CapturedFrame
 from whoop.records import R17_FIXED_LEN, V21_INNER_LEN
@@ -47,10 +49,50 @@ def _write_jsonl(path: Path, inners: list[bytes]) -> None:
 
 
 class ProductionReplayTests(unittest.TestCase):
+    def test_v18_byte_census_requires_verified_wire_and_accounts_for_every_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "captures"
+            nested.mkdir()
+            path = nested / "sample.jsonl"
+            inner = bytes([0x2F, 18] + list(range(2, 112)))
+            asserted = bytearray(inner)
+            asserted[97] = 255
+            wire = build_frame(inner)
+            uuid = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+            records = [
+                {"uuid": uuid, "chunk": wire[:37].hex()},
+                {"uuid": uuid, "chunk": wire[37:].hex()},
+                {"frame": {"uuid": uuid, "inner": inner.hex()}},
+                {"frame": {"uuid": uuid, "inner": bytes(asserted).hex()}},
+                {"event": "frame", "uuid": uuid, "inner_hex": bytes(asserted).hex(), "crc_ok": False},
+            ]
+            path.write_text("\n".join(json.dumps(row) for row in records), encoding="utf-8")
+            # Overlapping roots must not count the same capture twice.
+            counts, provenance = v18_byte_census([root, nested, path])
+            self.assertEqual(provenance["files_read"], 1)
+            self.assertEqual(provenance["wire_crc_verified"], 1)
+            self.assertEqual(provenance["mirrors_suppressed"], 1)
+            self.assertEqual(provenance["asserted_only"], 1)
+            self.assertEqual(provenance["crc_rejected"], 1)
+            self.assertEqual(len(counts), 112)
+            for offset, counter in counts.items():
+                self.assertEqual(dict(counter), {inner[offset]: 1})
+            self.assertEqual(counts[97][255], 0)
+
+    def test_v18_byte_census_empty_inputs_never_claim_constant_or_zero_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            counts, provenance = v18_byte_census([tmp])
+            self.assertEqual(provenance["wire_crc_verified"], 0)
+            self.assertEqual(len(counts), 112)
+            self.assertTrue(all(not counter for counter in counts.values()))
+
     def test_wire_census_counts_non_revision_types_and_crc_provenance(self):
         census = WireCensus()
         frames = [
             CapturedFrame("history", bytes([0x2F, 28])),
+            CapturedFrame("history", bytes([0x2F, 24])),
+            CapturedFrame("history", bytes([0x2F, 250])),
             CapturedFrame("raw", bytes([0x33, 22])),
             CapturedFrame("raw", bytes([0x24, 19]), crc_verified=False),
             CapturedFrame("raw", bytes([0x28, 18]), crc_validated=False, crc_verified=False),
@@ -69,8 +111,10 @@ class ProductionReplayTests(unittest.TestCase):
         self.assertEqual(result["packet_types"]["0x24"]["asserted_only"], 1)
         self.assertEqual(result["packet_types"]["0x28"]["crc_rejected"], 1)
         self.assertEqual(result["packet_types"]["0x2B"]["frames"], 0)
-        self.assertEqual(list(result["revision_selectors"]), ["0x2F/R28"])
-        self.assertEqual(result["classifications"]["revision_28_unregistered"], 1)
+        self.assertEqual(list(result["revision_selectors"]), ["0x2F/R24", "0x2F/R250", "0x2F/R28"])
+        self.assertEqual(result["classifications"]["revision_28_registered_unsupported"], 1)
+        self.assertEqual(result["classifications"]["revision_24_registered_unsupported"], 1)
+        self.assertEqual(result["classifications"]["revision_250_unregistered"], 1)
         self.assertEqual(result["classifications"]["empty_inner"], 1)
 
     def test_validate_revision_frame_live_control_and_unsupported_rejection(self):
@@ -84,7 +128,7 @@ class ProductionReplayTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("control", reason)
 
-        for unsupported in (9, 10, 11, 12, 19, 25):
+        for unsupported in (9, 10, 11, 12, 19, 25, 28):
             bad = bytearray(64)
             bad[0] = 0x2F
             bad[1] = unsupported
