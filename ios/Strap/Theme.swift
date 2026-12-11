@@ -198,7 +198,7 @@ extension LinearGradient {
         LinearGradient(stops: [
             .init(color: Color.adaptive(dark: 0x293137, light: 0xDCEDEB), location: 0),
             .init(color: Color.adaptive(dark: 0x252D33, light: 0xE4EBEE), location: 0.105),
-            .init(color: .appHomeHeaderBottom, location: 0.156),
+            .init(color: Color.adaptive(dark: 0x232A30, light: 0xE8EDF0), location: 0.156),
             .init(color: Color.adaptive(dark: 0x21282D, light: 0xE9EEF1), location: 0.195),
             .init(color: Color.adaptive(dark: 0x1C2227, light: 0xEBF1F2), location: 0.3125),
             .init(color: Color.adaptive(dark: 0x171C20, light: 0xEDF4F4), location: 0.43),
