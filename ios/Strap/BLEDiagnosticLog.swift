@@ -3,7 +3,11 @@ import Foundation
 final class BLEDiagnosticLog {
     static let shared = BLEDiagnosticLog()
 
-    private let queue = DispatchQueue(label: "ble.diag", qos: .utility)
+    private let queue = DispatchQueue(label: "ble.diag", qos: .utility, autoreleaseFrequency: .workItem)
+    private let backlogLock = NSLock()
+    private var pendingLines = 0
+    private var omittedLines = 0
+    private static let maximumPendingLines = 2048
     private let maxBytes: Int
     private let url: URL
     private let backupURL: URL
@@ -16,7 +20,8 @@ final class BLEDiagnosticLog {
     }()
 
     private convenience init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let manager = FileManager.default
+        let docs = manager.urls(for: .documentDirectory, in: .userDomainMask).first ?? manager.temporaryDirectory
         self.init(url: docs.appendingPathComponent("ble-diagnostics.log"), maxBytes: 1_000_000)
     }
 
@@ -35,11 +40,29 @@ final class BLEDiagnosticLog {
     }
 
     func log(_ message: String) {
+        backlogLock.lock()
+        guard pendingLines < Self.maximumPendingLines else {
+            omittedLines = min(omittedLines, Int.max - 1) + 1
+            backlogLock.unlock()
+            return
+        }
+        pendingLines += 1
+        let omitted = omittedLines
+        omittedLines = 0
+        backlogLock.unlock()
+
         let timestamp = Date()
         queue.async { [self] in
-            let line = "\(self.formatter.string(from: timestamp)) \(message)\n"
-            guard let data = line.data(using: .utf8) else { return }
-            self.appendLocked(data)
+            defer {
+                backlogLock.lock()
+                pendingLines -= 1
+                backlogLock.unlock()
+            }
+            let time = formatter.string(from: timestamp)
+            if omitted > 0 {
+                appendLocked(Data("\(time) diagnostic log backlog omitted \(omitted) lines\n".utf8))
+            }
+            appendLocked(Data("\(time) \(message)\n".utf8))
         }
     }
 

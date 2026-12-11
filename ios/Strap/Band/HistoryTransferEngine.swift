@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Exact, bit-level canonical record digest with explicit optional presence tags.
@@ -212,8 +213,10 @@ struct HistoryRecordDedupTracker: Equatable {
     private(set) var richerRetransmissionCount: Int = 0
     private(set) var recoveredGapCount: Int = 0
     private(set) var openSequenceGaps: Set<GapKey> = []
+    private var exceededSequenceGapBudget = false
+    private static let maximumTrackedGaps = 8192
 
-    var sequenceGapCount: Int { openSequenceGaps.count }
+    var sequenceGapCount: Int { openSequenceGaps.count + (exceededSequenceGapBudget ? 1 : 0) }
 
     private var slotsByTime: [TimeSlotKey: SlotQualitySignature] = [:]
     private var ringKeys: [TimeSlotKey?]
@@ -247,6 +250,7 @@ struct HistoryRecordDedupTracker: Equatable {
         richerRetransmissionCount = 0
         recoveredGapCount = 0
         openSequenceGaps.removeAll(keepingCapacity: false)
+        exceededSequenceGapBudget = false
         slotsByTime.removeAll(keepingCapacity: false)
         ringKeys = [TimeSlotKey?](repeating: nil, count: maxTrackedSlots)
         ringCursor = 0
@@ -277,7 +281,11 @@ struct HistoryRecordDedupTracker: Equatable {
 
             if prevHigh < UInt32.max && idx > prevHigh &+ 1 {
                 let delta = Int(idx - prevHigh - 1)
-                if delta <= 4_096 {
+                if delta > 4_096 || delta > Self.maximumTrackedGaps - openSequenceGaps.count {
+                    // Too much unverified sequence space to prove continuity. Keep raw
+                    // evidence and require a new pass before authorizing a trim.
+                    exceededSequenceGapBudget = true
+                } else {
                     var gapIndex = prevHigh &+ 1
                     while gapIndex < idx {
                         openSequenceGaps.insert(GapKey(epoch: currentEpoch, recordIndex: gapIndex))
@@ -340,6 +348,7 @@ struct HistoryRecordDedupTracker: Equatable {
     }
 
     var openGapSummary: String? {
+        if exceededSequenceGapBudget { return "sequence gap budget exceeded" }
         guard !openSequenceGaps.isEmpty else { return nil }
         let sorted = openSequenceGaps.sorted {
             if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
@@ -408,7 +417,7 @@ struct HistoryBurstFrameAccounting {
     private var candidateCount = 0
     private var archivedTypeCounts: [UInt8: Int] = [:]
     private var unclassifiedTypeCounts: [UInt8: Int] = [:]
-    private var identities: Set<Data> = []
+    private var identities: Set<SHA256.Digest> = []
 
     mutating func begin() {
         // A nested START must not erase an unsealed payload, including
@@ -444,7 +453,7 @@ struct HistoryBurstFrameAccounting {
         case .archived:
             archivedTypeCounts[type, default: 0] += 1
             // Exact duplicates cannot substitute for a missing distinct packet.
-            identities.insert(Data(SHA256.hash(data: Data(inner))))
+            identities.insert(SHA256.hash(data: Data(inner)))
             return true
         case .unclassified:
             unclassifiedTypeCounts[type, default: 0] += 1
@@ -656,6 +665,29 @@ struct HistoryTransferIntegrityTracker: Equatable {
     }
 }
 
+/// Process-wide samples taken at drain boundaries and at the existing 1 Hz tick.
+struct HistoryProcessResources {
+    let footprintBytes: UInt64
+    let cpuSeconds: TimeInterval
+
+    static func read() -> Self? {
+        var info = task_vm_info_data_t()
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) { buffer in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), buffer, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return nil }
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return nil }
+        let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
+        let system = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
+        return Self(footprintBytes: info.phys_footprint, cpuSeconds: user + system)
+    }
+}
+
 /// Lightweight telemetry structure for measuring real-world iPhone connection,
 /// restoration, background sync, and historical durability in the field.
 struct ConnectionPerformanceMetrics: Equatable {
@@ -685,6 +717,10 @@ struct ConnectionPerformanceMetrics: Equatable {
     var databaseBytes: Int64 = 0
     var walBytes: Int64 = 0
     var peakHistoryBufferRecords: Int = 0
+    var peakSampledProcessBytes: UInt64 = 0
+    var historyProcessCPUSeconds: TimeInterval?
+    var firstHistoryRecordLatencySeconds: TimeInterval?
+    var historyAckLatencySeconds: TimeInterval?
 
     var summaryLogLine: String {
         let cold = coldStartConnectLatencySeconds.map { String(format: "%.2fs", $0) } ?? "nil"
@@ -693,6 +729,10 @@ struct ConnectionPerformanceMetrics: Equatable {
         let rateRps = String(format: "%.1frec/s", historyThroughputRecordsPerSecond)
         let dbKB = databaseBytes / 1024
         let walKB = walBytes / 1024
-        return "perf cold=\(cold) ready=\(auth) recv=\(receivedRecords) durable=\(durableRecords) acked=\(acknowledgedRecords) miss=\(missingPacketCount) recov=\(recoveredPacketCount) gaps=\(sequenceGapCount) dup=\(duplicatePacketCount) upgraded=\(richerRetransmissionCount) peakBuf=\(peakHistoryBufferRecords) db=\(dbKB)KB/\(walKB)KB rate=\(rateBps)/\(rateRps) btRecov=\(btInterruptionRecoveryCount) restore=\(restorationResumeCount) bg=\(backgroundSyncSuccesses)/\(backgroundSyncAttempts) exp=\(backgroundSyncExpirations)"
+        let sqliteMS = String(format: "%.1f", sqliteTransactionDurationSeconds * 1000)
+        let cpu = historyProcessCPUSeconds.map { String(format: "%.2fs", $0) } ?? "nil"
+        let first = firstHistoryRecordLatencySeconds.map { String(format: "%.2fs", $0) } ?? "nil"
+        let ack = historyAckLatencySeconds.map { String(format: "%.3fs", $0) } ?? "nil"
+        return "perf cold=\(cold) ready=\(auth) recv=\(receivedRecords) durable=\(durableRecords) acked=\(acknowledgedRecords) miss=\(missingPacketCount) recov=\(recoveredPacketCount) gaps=\(sequenceGapCount) dup=\(duplicatePacketCount) upgraded=\(richerRetransmissionCount) peakBuf=\(peakHistoryBufferRecords) peakSampledKB=\(peakSampledProcessBytes / 1024) cpu=\(cpu) first=\(first) ack=\(ack) sqliteMs=\(sqliteMS) db=\(dbKB)KB/\(walKB)KB rate=\(rateBps)/\(rateRps) btRecov=\(btInterruptionRecoveryCount) restore=\(restorationResumeCount) bg=\(backgroundSyncSuccesses)/\(backgroundSyncAttempts) exp=\(backgroundSyncExpirations)"
     }
 }

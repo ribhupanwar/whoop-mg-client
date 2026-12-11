@@ -55,7 +55,7 @@ enum CaptureSourceRegistry {
     }
 }
 
-/// Rebuild the usable archive from raw JSONL already saved before trim ACKs.
+/// Rebuild the usable archive from captures saved before trim ACKs.
 /// No missing samples or beats are synthesized. Replays choose one whole record.
 enum HistoricalCaptureRecovery {
     /// Explicit owner action only. Select existing closed historical capture files
@@ -141,8 +141,8 @@ enum HistoricalCaptureRecovery {
         guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
         if let frame = row["frame"] as? [String: Any], let hex = frame["inner"] as? String,
            let bytes = decodeHex(hex) {
-            // Legacy owner-confirmed revision recovery uses independently
-            // reassembled wire chunks, not standalone decoded-frame assertions.
+            // Owner-confirmed legacy revision replay accepts only independently
+            // reassembled wire frames, not asserted decoded mirrors.
             if requireWireCRCForRevisions, bytes.count > 1,
                (bytes[0] == 0x2F || bytes[0] == 0x2B), bytes[1] != 18 {
                 return []
@@ -156,8 +156,43 @@ enum HistoricalCaptureRecovery {
         return reassembler.feed(bytes)
     }
 
-    private static func samples(in line: Data, reassemblers: inout [String: FrameReassembler]) -> [V18Sample] {
-        decodedFrames(in: line, reassemblers: &reassemblers).compactMap { V18Decoder.decode($0) }
+    private static func nextFrames(in data: Data, offset: inout Int, compact: Bool,
+                                   reassemblers: inout [String: FrameReassembler],
+                                   damaged: inout Bool, atEOF: Bool = false,
+                                   requireWireCRCForRevisions: Bool = false) -> [[UInt8]]? {
+        if compact {
+            switch CaptureRecord.read(data, at: &offset) {
+            case .incomplete:
+                guard atEOF else { return nil }
+                // An incomplete final record can also be a corrupted length
+                // ahead of later intact records. Scan the bounded suffix.
+                damaged = true
+                offset += 1
+                reassemblers.removeAll()
+                return []
+            case .invalid:
+                damaged = true
+                reassemblers.removeAll()
+                return []
+            case .entry(let record):
+                switch record.kind {
+                case .frame: return [[UInt8](record.payload)]
+                case .marker: return []
+                case .chunk:
+                    if record.channel == "2a37" || record.channel.hasPrefix("00002a37")
+                        || record.channel.hasPrefix("fd4b0007") { return [] }
+                    let worker = reassemblers[record.channel] ?? FrameReassembler()
+                    reassemblers[record.channel] = worker
+                    let time = Date(timeIntervalSinceReferenceDate: Double(record.elapsedTicks) / 10_000)
+                    return worker.feed(record.payload, now: time)
+                }
+            }
+        }
+        guard let end = data[offset..<data.endIndex].firstIndex(of: 0x0A) else { return nil }
+        let line = data[offset..<end]
+        offset = end + 1
+        return decodedFrames(in: line, reassemblers: &reassemblers,
+                             requireWireCRCForRevisions: requireWireCRCForRevisions)
     }
 
     /// The old replay returned only the latest 72 hours; enforce that same
@@ -377,7 +412,7 @@ enum HistoricalCaptureRecovery {
         let recentCutoff = now.addingTimeInterval(-3 * 86400)
         var candidates: [CandidateFile] = []
 
-        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where CaptureRecord.supports(file) {
             let values = try file.resourceValues(forKeys: keys)
             guard values.isRegularFile == true,
                   let modified = values.contentModificationDate,
@@ -514,12 +549,23 @@ enum HistoricalCaptureRecovery {
             let needV18 = candidate.needV18
             let needRevisions = candidate.needRevisions
             let effectiveNeedRevisions = needRevisions || (resolvedSource != nil && candidate.existingEntry?.revisionComplete == false)
-            let ownerConfirmed = candidate.existingEntry?.sourceConfidence == "owner_confirmed_same_band"
 
+            let ownerConfirmed = candidate.existingEntry?.sourceConfidence == "owner_confirmed_same_band"
+            let compact = file.pathExtension == CaptureRecord.fileExtension
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
-            if candidate.resumeOffset > 0 {
-                try handle.seek(toOffset: UInt64(candidate.resumeOffset))
+            var readOffset = candidate.resumeOffset
+            if compact {
+                let header = try handle.read(upToCount: CaptureRecord.fileHeader.count)
+                guard header == CaptureRecord.fileHeader else {
+                    partialFiles.append(filename)
+                    filesProcessed += 1
+                    continue
+                }
+                readOffset = max(readOffset, Int64(CaptureRecord.fileHeader.count))
+            }
+            if readOffset > 0 {
+                try handle.seek(toOffset: UInt64(readOffset))
             }
 
             var currentEntry = candidate.existingEntry ?? HistoryDatabase.CaptureInventoryEntry(
@@ -567,7 +613,7 @@ enum HistoricalCaptureRecovery {
             var pendingRejectedInFlight = 0
             var pendingUnattributedInFlight = 0
             var bytesReadInFile = candidate.resumeOffset
-            var lastSafeOffset = candidate.resumeOffset
+            var lastSafeOffset = readOffset
             var fileFailedTx = 0
 
             batch.reserveCapacity(limit)
@@ -676,7 +722,8 @@ enum HistoricalCaptureRecovery {
                 }
             }
 
-            var lineOffsetBase = candidate.resumeOffset
+            var lineOffsetBase = readOffset
+            var damagedRecord = false
             var eofReached = false
             var budgetOrCancelStop = false
 
@@ -686,7 +733,7 @@ enum HistoricalCaptureRecovery {
                 }
                 if block.isEmpty {
                     eofReached = true
-                    break
+                    if !compact || pending.isEmpty { break }
                 }
                 bytesReadInFile += Int64(block.count)
                 bytesProcessed += Int64(block.count)
@@ -694,22 +741,25 @@ enum HistoricalCaptureRecovery {
                 autoreleasepool {
                     pending.append(block)
                     var start = pending.startIndex
-                    for index in pending.indices where pending[index] == 0x0A {
-                        let line = Data(pending[start..<index])
-                        let lineLength = pending.distance(from: start, to: index) + 1
-                        lineOffsetBase += Int64(lineLength)
-                        start = pending.index(after: index)
-                        accept(decodedFrames(in: line, reassemblers: &reassemblers,
-                                             requireWireCRCForRevisions: ownerConfirmed))
+                    var previous = start
+                    while start < pending.endIndex, let frames = nextFrames(
+                        in: pending, offset: &start, compact: compact,
+                        reassemblers: &reassemblers, damaged: &damagedRecord, atEOF: eofReached,
+                        requireWireCRCForRevisions: ownerConfirmed
+                    ) {
+                        lineOffsetBase += Int64(start - previous)
+                        previous = start
+                        accept(frames)
 
                         let reassemblersClean = reassemblers.values.allSatisfy { $0.pending == 0 }
-                        if reassemblersClean {
+                        let safeToResume = reassemblersClean && !damagedRecord
+                        if safeToResume {
                             lastSafeOffset = lineOffsetBase
                             promoteSafeCounters()
                         }
 
                         if batch.count >= limit || revisionBatch.count >= 256 {
-                            let checkpointOffset = reassemblersClean ? lineOffsetBase : lastSafeOffset
+                            let checkpointOffset = safeToResume ? lineOffsetBase : lastSafeOffset
                             if !flushAtomicBatch(safeOffset: checkpointOffset, finalStatus: "in_progress", v18Done: nil, revDone: nil) {
                                 abortedInBlock = true
                                 break
@@ -719,7 +769,7 @@ enum HistoricalCaptureRecovery {
                         if !shouldContinue()
                             || (bytesProcessed >= budget.maxBytesPerPass && reassemblersClean)
                             || (Date().timeIntervalSince(passStart) >= budget.maxWallTimeSeconds && reassemblersClean) {
-                            let checkpointOffset = reassemblersClean ? lineOffsetBase : lastSafeOffset
+                            let checkpointOffset = safeToResume ? lineOffsetBase : lastSafeOffset
                             _ = flushAtomicBatch(safeOffset: checkpointOffset, finalStatus: "in_progress", v18Done: nil, revDone: nil)
                             budgetOrCancelStop = true
                             abortedInBlock = true
@@ -727,13 +777,13 @@ enum HistoricalCaptureRecovery {
                         }
                     }
                     if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
-                    if pending.count > 1024 * 1024 {
+                    if !compact && pending.count > 1024 * 1024 {
                         // Keep byte offset synchronized even when discarding an oversized malformed line.
                         lineOffsetBase += Int64(pending.count)
                         pending.removeAll(keepingCapacity: false)
                     }
                 }
-                if abortedInBlock { break }
+                if abortedInBlock || eofReached { break }
             }
 
             if fileFailedTx > 0 {
@@ -742,11 +792,11 @@ enum HistoricalCaptureRecovery {
             if !shouldContinue() || budgetOrCancelStop || !eofReached {
                 if !batch.isEmpty || !revisionBatch.isEmpty || pendingRejectedSafe > 0 || pendingUnattributedSafe > 0 {
                     let reassemblersClean = reassemblers.values.allSatisfy { $0.pending == 0 }
-                    if reassemblersClean {
+                    if reassemblersClean && !damagedRecord {
                         lastSafeOffset = lineOffsetBase
                         promoteSafeCounters()
                     }
-                    let checkpointOffset = reassemblersClean ? lineOffsetBase : lastSafeOffset
+                    let checkpointOffset = reassemblersClean && !damagedRecord ? lineOffsetBase : lastSafeOffset
                     if !flushAtomicBatch(safeOffset: checkpointOffset, finalStatus: "in_progress", v18Done: nil, revDone: nil) {
                         return makeAudit(completed: false, remaining: remainingFiles)
                     }
@@ -754,29 +804,27 @@ enum HistoricalCaptureRecovery {
                 return makeAudit(completed: false, remaining: remainingFiles)
             }
 
-            var hadTruncatedTrailingLine = false
-            autoreleasepool {
-                let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers,
-                                                   requireWireCRCForRevisions: ownerConfirmed)
-                let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
-                if !trimmedPending.isEmpty && trailingFrames.isEmpty {
-                    hadTruncatedTrailingLine = true
+            var hadTruncatedTrailingLine = compact && (!pending.isEmpty || damagedRecord ||
+                reassemblers.values.contains { $0.pending > 0 })
+            if !compact {
+                autoreleasepool {
+                    let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers,
+                                                       requireWireCRCForRevisions: ownerConfirmed)
+                    let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
+                    hadTruncatedTrailingLine = !trimmedPending.isEmpty && trailingFrames.isEmpty
+                    accept(trailingFrames)
+                    promoteSafeCounters()
                 }
-                accept(trailingFrames)
-                promoteSafeCounters()
             }
-            // Owner-confirmed recovery is only complete when its retained
-            // wire data is exhausted. A valid final JSON mirror or marker is
-            // not a truncated record merely because it yielded no frames.
+            // A valid final JSON mirror/marker need not produce a frame.
             let ownerTrailingJSONInvalid: Bool = ownerConfirmed && !pending.allSatisfy {
                 $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A
             } && (try? JSONSerialization.jsonObject(with: pending)) == nil
             let ownerWireIncomplete = ownerConfirmed && (
                 ownerTrailingJSONInvalid || reassemblers.values.contains { $0.pending != 0 }
             )
-            if ownerConfirmed ? ownerWireIncomplete : hadTruncatedTrailingLine {
-                partialFiles.append(filename)
-            }
+            let replayIncomplete = ownerConfirmed ? ownerWireIncomplete : hadTruncatedTrailingLine
+            if replayIncomplete { partialFiles.append(filename) }
             if sawUntaggedNonV18Revision || currentEntry.unattributedRecords > 0 || pendingUnattributedSafe > 0 {
                 skippedUntaggedFiles.append(filename)
             }
@@ -786,8 +834,9 @@ enum HistoricalCaptureRecovery {
             let after = try fresh.resourceValues(forKeys: keys)
             let afterSize = after.fileSize ?? Int(candidate.fileSize)
             let afterMod = after.contentModificationDate ?? candidate.modified
-            let fileStable = signature(size: afterSize, modified: afterMod) == candidate.fingerprint
-            if !fileStable {
+            let unchanged = signature(size: afterSize, modified: afterMod) == candidate.fingerprint
+            let fileStable = unchanged && (!compact || !hadTruncatedTrailingLine)
+            if !unchanged && !replayIncomplete {
                 partialFiles.append(filename)
             }
 
@@ -850,7 +899,7 @@ enum HistoricalCaptureRecovery {
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         )) ?? []
         var window = ReplayWindow()
-        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "jsonl" {
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where CaptureRecord.supports(file) {
             if let maxAgeSeconds,
                let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                modified < now.addingTimeInterval(-maxAgeSeconds) {
@@ -858,27 +907,37 @@ enum HistoricalCaptureRecovery {
             }
             guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
             defer { try? handle.close() }
+            let compact = file.pathExtension == CaptureRecord.fileExtension
+            if compact {
+                guard (try? handle.read(upToCount: CaptureRecord.fileHeader.count)) == CaptureRecord.fileHeader else {
+                    continue
+                }
+            }
             var pending = Data()
+            var damaged = false
             var reassemblers: [String: FrameReassembler] = [:]
             while let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
                 pending.append(chunk)
-                // Scan each buffer once and compact only once, rather than
-                // shifting the unread suffix for every JSONL record.
                 var start = pending.startIndex
-                for index in pending.indices where pending[index] == 0x0A {
-                    let line = Data(pending[start..<index])
-                    start = pending.index(after: index)
-                    for sample in samples(in: line, reassemblers: &reassemblers) {
-                        window.insert(sample)
-                    }
+                while start < pending.endIndex, let frames = nextFrames(
+                    in: pending, offset: &start, compact: compact, reassemblers: &reassemblers, damaged: &damaged
+                ) {
+                    for sample in frames.compactMap({ V18Decoder.decode($0) }) { window.insert(sample) }
                 }
                 if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
-                // A truncated/malformed giant row must not grow memory forever.
-                if pending.count > 1024 * 1024 { pending.removeAll() }
+                if !compact && pending.count > 1024 * 1024 { pending.removeAll() }
             }
-            // A crash can truncate the final line; only complete frame rows survive.
-            for sample in samples(in: pending, reassemblers: &reassemblers) {
-                window.insert(sample)
+            if compact {
+                var start = pending.startIndex
+                while start < pending.endIndex, let frames = nextFrames(
+                    in: pending, offset: &start, compact: true, reassemblers: &reassemblers, damaged: &damaged, atEOF: true
+                ) {
+                    for sample in frames.compactMap({ V18Decoder.decode($0) }) { window.insert(sample) }
+                }
+            } else {
+                for sample in decodedFrames(in: pending, reassemblers: &reassemblers).compactMap({ V18Decoder.decode($0) }) {
+                    window.insert(sample)
+                }
             }
         }
         return window.result

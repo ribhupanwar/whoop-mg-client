@@ -54,6 +54,36 @@ struct HistoryProgress: Equatable {
 enum HistorySyncPolicy {
     static let periodicSeconds: TimeInterval = 15 * 60
     static let foregroundSeconds: TimeInterval = 90
+
+    enum InitialDrainTimeout: Equatable {
+        case notificationReadiness
+        case commandWrite
+        case firmwareResponse
+        case firstFrame
+    }
+
+    // Independent bounded budgets for readiness and queuing. The existing
+    // first-frame deadline is still measured in full after the actual ATT
+    // write callback, not when the request was placed in the command queue.
+    static let historyNotificationReadinessSeconds: TimeInterval = 25
+    static let historyRequestWriteSeconds: TimeInterval = 60
+
+    static func initialDrainTimeout(now: Date, startedAt: Date,
+                                    queuedAt: Date?, writtenAt: Date?,
+                                    firstFrameSeconds: TimeInterval, acceptedAt: Date? = nil) -> InitialDrainTimeout? {
+        if let writtenAt {
+            if let acceptedAt {
+                return now.timeIntervalSince(max(writtenAt, acceptedAt)) >= firstFrameSeconds ? .firstFrame : nil
+            }
+            return now.timeIntervalSince(writtenAt) >= firstFrameSeconds ? .firmwareResponse : nil
+        }
+        if let queuedAt {
+            return now.timeIntervalSince(queuedAt) >= historyRequestWriteSeconds ? .commandWrite : nil
+        }
+        return now.timeIntervalSince(startedAt) >= historyNotificationReadinessSeconds
+            ? .notificationReadiness : nil
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
@@ -114,4 +144,23 @@ struct HistoryClockGate {
     }
 
     func permitsHistory(on peer: UUID) -> Bool { !invalidPeers.contains(peer) }
+}
+
+/// ATT completions and firmware responses can arrive in either order.
+struct HistoryCommandExchange {
+    enum Response: Equatable { case accepted, rejected }
+    let sequence: UInt8
+    private(set) var response: Response?
+    private(set) var written = false
+
+    var isConfirmed: Bool { written && response == .accepted }
+
+    mutating func noteWrite() { written = true }
+
+    @discardableResult
+    mutating func receive(sequence: UInt8, success: Bool) -> Bool {
+        guard self.sequence == sequence, response == nil else { return false }
+        response = success ? .accepted : .rejected
+        return true
+    }
 }

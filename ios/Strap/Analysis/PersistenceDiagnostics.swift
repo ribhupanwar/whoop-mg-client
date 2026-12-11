@@ -154,7 +154,7 @@ enum PersistenceDiagnostics {
             for case let url as URL in entries {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
-                      ["bin", "json", "raw", "jsonl"].contains(url.pathExtension.lowercased()) else { continue }
+                      ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) else { continue }
                 let relative = "captures/" + String(url.path.dropFirst(captures.path.count + 1))
                 let target = folder.appendingPathComponent(relative)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)

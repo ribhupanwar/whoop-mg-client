@@ -277,7 +277,8 @@ def run_replay(
         files: list[Path] = []
         for root in capture_roots:
             if root.is_dir():
-                files.extend(sorted(p for p in root.rglob("*.jsonl") if p.is_file() and p.stat().st_size > 0))
+                files.extend(sorted(p for suffix in ("*.jsonl", "*.strapcap") for p in root.rglob(suffix)
+                                    if p.is_file() and p.stat().st_size > 0))
             elif root.is_file() and root.stat().st_size > 0:
                 files.append(root)
         seen_paths: set[Path] = set()
@@ -307,7 +308,6 @@ def run_replay(
         consumed_by_rev: Counter[int] = Counter()
         files_skipped_restart = 0
 
-        existing_v18_unix = set(row[0] for row in conn.execute("SELECT unix FROM history_sample"))
         additional_v18_epochs: set[int] = set()
         now_ts = int(time.time())
         r17_with_samples = 0
@@ -358,7 +358,7 @@ def run_replay(
                     unique_identities[rev].add((rev, epoch, subsec, seq))
                     if rev == 18:
                         eligible_by_rev[18] += 1
-                        if epoch in existing_v18_unix:
+                        if conn.execute("SELECT 1 FROM history_sample WHERE unix=?", (epoch,)).fetchone():
                             exact_dup_by_rev[18] += 1
                             consumed_by_rev[18] += 1
                         else:
@@ -462,17 +462,17 @@ def run_replay(
                 files_skipped_restart += 1
 
         if attributed_source:
-            seen_hydrated_identities: dict[int, set[tuple[int, int, int]]] = defaultdict(set)
+            last_hydrated_identity: dict[int, tuple[int, int, int]] = {}
             v20q = V20DrainQuality()
             for rev, epoch, subsec, seq, payload in conn.execute(
-                "SELECT revision, epoch, subsec, sequence, payload FROM revision_evidence WHERE source=? ORDER BY epoch, subsec, sequence",
+                "SELECT revision, epoch, subsec, sequence, payload FROM revision_evidence WHERE source=? ORDER BY revision, epoch, subsec, sequence",
                 (attributed_source,),
             ):
                 payload_b = bytes(payload)
                 key = (epoch, subsec, seq)
-                if key in seen_hydrated_identities[rev]:
+                if key == last_hydrated_identity.get(rev):
                     continue
-                seen_hydrated_identities[rev].add(key)
+                last_hydrated_identity[rev] = key
                 hydrated_by_rev[rev] += 1
                 if rev == 20:
                     rec = decode_v20(payload_b)
