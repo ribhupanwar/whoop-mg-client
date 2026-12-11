@@ -51,6 +51,8 @@ class ProductionReplayTests(unittest.TestCase):
         census = WireCensus()
         frames = [
             CapturedFrame("history", bytes([0x2F, 28])),
+            CapturedFrame("history", bytes([0x2F, 24])),
+            CapturedFrame("history", bytes([0x2F, 250])),
             CapturedFrame("raw", bytes([0x33, 22])),
             CapturedFrame("raw", bytes([0x24, 19]), crc_verified=False),
             CapturedFrame("raw", bytes([0x28, 18]), crc_validated=False, crc_verified=False),
@@ -69,8 +71,10 @@ class ProductionReplayTests(unittest.TestCase):
         self.assertEqual(result["packet_types"]["0x24"]["asserted_only"], 1)
         self.assertEqual(result["packet_types"]["0x28"]["crc_rejected"], 1)
         self.assertEqual(result["packet_types"]["0x2B"]["frames"], 0)
-        self.assertEqual(list(result["revision_selectors"]), ["0x2F/R28"])
-        self.assertEqual(result["classifications"]["revision_28_unregistered"], 1)
+        self.assertEqual(list(result["revision_selectors"]), ["0x2F/R24", "0x2F/R250", "0x2F/R28"])
+        self.assertEqual(result["classifications"]["revision_28_registered_unsupported"], 1)
+        self.assertEqual(result["classifications"]["revision_24_registered_unsupported"], 1)
+        self.assertEqual(result["classifications"]["revision_250_unregistered"], 1)
         self.assertEqual(result["classifications"]["empty_inner"], 1)
 
     def test_validate_revision_frame_live_control_and_unsupported_rejection(self):
@@ -84,7 +88,7 @@ class ProductionReplayTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("control", reason)
 
-        for unsupported in (9, 10, 11, 12, 19, 25):
+        for unsupported in (9, 10, 11, 12, 19, 25, 28):
             bad = bytearray(64)
             bad[0] = 0x2F
             bad[1] = unsupported
