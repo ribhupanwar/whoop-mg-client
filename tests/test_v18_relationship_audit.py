@@ -177,6 +177,46 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["b24_b28_bit6_active_trials"], 0)
             self.assertEqual(c["b27_b73_state_active_trials"], 0)
 
+    def test_offset_bit_summaries_and_extended_cardiac_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a = bytearray(v18())
+            a[96] = 0x01
+            a[25] = 0x01
+            a[73] = 0x01
+            a[27] = 0x10  # word bit 12 set
+            b = bytearray(v18())
+            b[96] = 0x01
+            b[25] = 0x00
+            b[73] = 0x01  # deliberate mismatch on b25_b73_bit0
+            b[27] = 0x80  # word bit 15 set
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(
+                    "captures/a.jsonl",
+                    jsonl(raw(build_frame(a)), raw(build_frame(b))),
+                )
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["b25_b73_bit0_active_trials"], 2)
+            self.assertEqual(c["b25_b73_bit0_active_matches"], 1)
+            self.assertEqual(c["b27_bit4_set"], 1)
+            self.assertEqual(c["b27_bit7_set"], 1)
+
+            s = result["offset_bit_summaries"]
+            self.assertEqual(s["13"]["classification"], "constant_zero")
+            self.assertEqual(s["13"]["varying_bits"], 0)
+            self.assertEqual(s["96"]["classification"], "constant_nonzero")
+            self.assertEqual(s["96"]["or_mask"], 0x01)
+            self.assertEqual(s["96"]["and_mask"], 0x01)
+            self.assertEqual(s["96"]["bit_counts"][0], 2)
+            self.assertEqual(s["27"]["classification"], "variable")
+            self.assertEqual(s["27"]["or_mask"], 0x90)
+            self.assertEqual(s["27"]["and_mask"], 0x00)
+            self.assertEqual(s["27"]["varying_bits"], 0x90)
+            self.assertEqual(s["27"]["bit_counts"][4], 1)
+            self.assertEqual(s["27"]["bit_counts"][7], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

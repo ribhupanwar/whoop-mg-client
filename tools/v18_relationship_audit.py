@@ -36,12 +36,15 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
     counts["v18_occurrences"] += 1
     for name, a, b in (
         ("b24_b28_bit6", (inner[24] >> 6) & 1, (inner[28] >> 6) & 1),
+        ("b25_b73_bit0", inner[25] & 1, inner[73] & 1),
         ("b27_b73_state", (inner[27] >> 5) & 3, (inner[73] >> 4) & 3),
     ):
         counts[name + "_trials"] += 1
         counts[name + "_matches"] += int(a == b)
         counts[name + "_active_trials"] += int(bool(a or b))
         counts[name + "_active_matches"] += int(bool(a or b) and a == b)
+    counts["b27_bit4_set"] += int(bool((inner[27] >> 4) & 1))
+    counts["b27_bit7_set"] += int(bool((inner[27] >> 7) & 1))
     declared = inner[15]
     # This is a raw structural observation, not a physiological RR validity test.
     rr = 1 <= declared <= 4 and any(
@@ -204,6 +207,53 @@ INCOMPLETE_KEYS = (
 )
 
 
+def summarize_offset_histograms(histograms):
+    """Compute per-offset bit masks, bit frequencies, and constancy class.
+
+    Classifies each offset strictly by observed wire distribution without
+    assigning physiological or protocol semantics to opaque bytes.
+    """
+    summaries = {}
+    for offset, counts in histograms.items():
+        if not counts:
+            summaries[str(offset)] = {
+                "classification": "empty",
+                "distinct_count": 0,
+                "min": None,
+                "max": None,
+                "or_mask": 0,
+                "and_mask": 0,
+                "varying_bits": 0,
+                "bit_counts": [0] * 8,
+            }
+            continue
+        or_mask = 0
+        and_mask = 0xFF
+        bit_counts = [0] * 8
+        for value, freq in counts.items():
+            or_mask |= value
+            and_mask &= value
+            for bit in range(8):
+                if (value >> bit) & 1:
+                    bit_counts[bit] += freq
+        if len(counts) == 1:
+            only_val = next(iter(counts))
+            classification = "constant_zero" if only_val == 0 else "constant_nonzero"
+        else:
+            classification = "variable"
+        summaries[str(offset)] = {
+            "classification": classification,
+            "distinct_count": len(counts),
+            "min": min(counts),
+            "max": max(counts),
+            "or_mask": or_mask,
+            "and_mask": and_mask,
+            "varying_bits": or_mask ^ and_mask,
+            "bit_counts": bit_counts,
+        }
+    return summaries
+
+
 def audit_archive(path):
     totals = Counter()
     cohorts = {}
@@ -236,6 +286,7 @@ def audit_archive(path):
         "totals": dict(totals),
         "firmware_marker_cohorts": {key: dict(value) for key, value in sorted(cohorts.items())},
         "target_byte_histograms": {str(k): dict(v) for k, v in histograms.items()},
+        "offset_bit_summaries": summarize_offset_histograms(histograms),
         "complete": not any(totals[k] for k in INCOMPLETE_KEYS),
         "has_v18_evidence": totals["v18_occurrences"] > 0,
     }
