@@ -265,6 +265,7 @@ final class HistoricalArchiveWriter {
                     budget: budget,
                     scope: scope,
                     rebuildOpticalBeforeReturn: false,
+                    adaptiveBatching: budget.maxWallTimeSeconds >= 0.75,
                     shouldContinue: shouldContinue
                 )
                 if audit.recoveredSamples > 0 {

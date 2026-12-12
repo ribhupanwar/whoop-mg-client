@@ -863,11 +863,27 @@ final class HistoryDatabase {
         }
     }
 
+    /// Ascending keys reduce interior B-tree writes. Keep the input ordering
+    /// of equal seconds because record selection is intentionally unchanged.
+    static func ascendingByUnix(_ rows: [V18Sample]) -> [V18Sample] {
+        var previous = Int.min
+        for row in rows {
+            if row.unix < previous {
+                return rows.enumerated()
+                    .sorted { ($0.element.unix, $0.offset) < ($1.element.unix, $1.offset) }
+                    .map { $0.element }
+            }
+            previous = row.unix
+        }
+        return rows
+    }
+
     private func insert(_ rows: [V18Sample]) throws -> CommitProgress {
         // Fast-path insert with conflict bypass: 99.9% of incoming sync records are new timestamps.
         // Inserting directly with ON CONFLICT DO NOTHING avoids redundant SELECT queries and
         // expensive JSON deserialization for every non-conflicting row.
         guard !rows.isEmpty else { return CommitProgress() }
+        let rows = Self.ascendingByUnix(rows)
         let tryInsert = try historyStatement(.insert)
         defer { reset(tryInsert) }
         let lookup = try historyStatement(.lookup)
