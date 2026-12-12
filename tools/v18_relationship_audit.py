@@ -23,7 +23,8 @@ sys.path.insert(0, str(ROOT))
 from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
 
-OFFSETS = (24, 26, 27, 30, 31, 32, 53, 54, 56, 67, 68, 69, 70, 71, 72, 73, 74, 97, 98, 99, 100, 101)
+# Full fixed-layout census; unlabelled bytes remain opaque.
+OFFSETS = tuple(range(112))
 MAX_ROUTES = 32
 MAX_CHUNK_BYTES = 1_048_576
 

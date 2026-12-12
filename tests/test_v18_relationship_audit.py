@@ -150,6 +150,21 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["partial_wire_bytes"], 37)
             self.assertEqual(c["v18_occurrences"], 1)
 
+    def test_every_inner_offset_is_counted_without_assigning_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            inner = bytearray(v18())
+            for offset in (13, 52, 57, 75, 96, 102, 109, 111):
+                inner[offset] = offset
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(raw(build_frame(inner))))
+            report = audit_archive(path)
+            self.assertTrue(report["complete"])
+            hist = report["target_byte_histograms"]
+            self.assertEqual(set(hist), {str(i) for i in range(112)})
+            for i, value in enumerate(inner):
+                self.assertEqual(hist[str(i)], {value: 1})
+
     def test_zero_only_agreement_is_not_active_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"
