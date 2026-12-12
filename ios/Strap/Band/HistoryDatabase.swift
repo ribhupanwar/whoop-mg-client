@@ -8,7 +8,8 @@ final class HistoryDatabase {
     // Recipe 4 also isolates V26 acquisition counter/state boundaries.
     // Recipe 3 excluded zero-drive V20 slots. Rebuild only derived evidence
     // from retained raw revisions; never reuse stale optical candidates.
-    static let opticalRespiratoryBurstRecipe = 4
+    // Recipe 5 also separates raw V20 AFE/collection/routing changes.
+    static let opticalRespiratoryBurstRecipe = 5
 
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
