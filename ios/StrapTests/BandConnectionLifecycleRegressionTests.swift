@@ -658,13 +658,13 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
 
     func testBootAndFlashInitEventsDecodeWithoutChangingIncompleteHistoryOnIdleLink() throws {
         let band = BandLink(restoreIdentifier: nil)
-        let incompleteBefore = band.hasIncompleteHistory
+        let incompleteBefore = band.hasIncompleteHistoryForContract
         let events: [(UInt8, BandHardwareEvent)] = [(0x0F, .boot), (0x1C, .flashInitComplete)]
         for (opcode, event) in events {
             let packet = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0x01, opcode, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
             XCTAssertEqual(packet.event, event)
             band.handleHardwareEventPacket(packet, innerType: BandPacket.hardwareEvent)
         }
-        XCTAssertEqual(band.hasIncompleteHistory, incompleteBefore)
+        XCTAssertEqual(band.hasIncompleteHistoryForContract, incompleteBefore)
     }
 }
