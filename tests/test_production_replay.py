@@ -1,5 +1,6 @@
 """Regression tests for tools.replay_production_archive and strict frame gating."""
 
+from contextlib import closing
 import json
 import sqlite3
 import struct
@@ -175,12 +176,12 @@ class ProductionReplayTests(unittest.TestCase):
                              {"wire_crc_verified": 2, "asserted_only": 1, "crc_rejected": 1})
             self.assertEqual(rev["newly_persisted"], 1)
             self.assertEqual(rev["unattributed"], 1)
-            with sqlite3.connect(str(copy)) as db:
+            with closing(sqlite3.connect(str(copy))) as db:
                 self.assertEqual(db.execute("SELECT sequence FROM revision_evidence").fetchall(), [(10,)])
                 self.assertEqual(db.execute(
                     "SELECT source_confidence FROM capture_inventory WHERE filename='verified.jsonl'"
                 ).fetchone()[0], "explicit_runtime")
-            with sqlite3.connect(str(archive)) as db:
+            with closing(sqlite3.connect(str(archive))) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM revision_evidence").fetchone()[0], 0)
 
     def test_v18_epoch_presence_is_not_exact_payload_match_or_restore(self):
@@ -211,7 +212,7 @@ class ProductionReplayTests(unittest.TestCase):
             })
             self.assertEqual(report["per_revision"]["18"]["exact_duplicates"], 0)
             self.assertEqual(report["after"]["history_sample"], 1)
-            with sqlite3.connect(str(copy)) as db:
+            with closing(sqlite3.connect(str(copy))) as db:
                 self.assertEqual(db.execute("SELECT v18_complete FROM capture_inventory").fetchone()[0], 0)
 
     def test_ambiguous_basename_cannot_inherit_flat_source_registration(self):
@@ -236,7 +237,7 @@ class ProductionReplayTests(unittest.TestCase):
             self.assertEqual(report["source_resolution_files"], {"ambiguous_basename": 2})
             self.assertEqual(report["per_revision"]["21"]["unattributed"], 2)
             self.assertEqual(report["after"]["revision_evidence"], {})
-            with sqlite3.connect(str(copy)) as db:
+            with closing(sqlite3.connect(str(copy))) as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM capture_inventory").fetchone()[0], 3)
 
     def test_cross_transport_vs_same_transport_conflict_and_isolation(self):
