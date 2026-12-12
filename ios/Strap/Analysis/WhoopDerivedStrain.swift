@@ -193,15 +193,21 @@ enum WhoopDerivedStrain {
     }
 
     /// Reconcile batch strain with the live accumulator without summing
-    /// potentially overlapping history. A different day owns no live carryover.
-    /// The lookup inversion is a display-score approximation, not a new
-    /// physiological calculation.
-    static func reconcileLive(batch: Double, liveDateKey: String, todayKey: String,
-                              raw liveRaw: Double, score liveScore: Double?) -> (raw: Double, score: Double)? {
+    /// potentially overlapping history. A different day owns no live carryover,
+    /// and an authoritative full-day canonical recomputation may adjust live
+    /// state downward if repaired sleep/archive bounds lowered today's batch.
+    static func reconcileLive(
+        batch: Double,
+        liveDateKey: String,
+        todayKey: String,
+        raw liveRaw: Double,
+        score liveScore: Double?,
+        authoritativeBatch: Bool = false
+    ) -> (raw: Double, score: Double)? {
         guard batch.isFinite, (0...21).contains(batch),
               let batchRaw = raw(forScore: batch) else { return nil }
         var mergedRaw = batchRaw
-        if liveDateKey == todayKey {
+        if liveDateKey == todayKey && !authoritativeBatch {
             if liveRaw.isFinite, liveRaw >= 0 {
                 mergedRaw = max(mergedRaw, liveRaw)
             }

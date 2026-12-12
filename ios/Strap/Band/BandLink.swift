@@ -2495,7 +2495,7 @@ final class BandLink: NSObject, ObservableObject {
             rebuilt.sleepStaging = rebuilt.latestSleepSession?.staging
             var fresh = rebuilt
             let excludedSleepIDs = fresh.unscoredSleepSessionIDs
-            let scoredSessions = (fresh.sleepSessions ?? []).filter { !excludedSleepIDs.contains($0.lifecycleID) }
+            var scoredSessions = (fresh.sleepSessions ?? []).filter { !excludedSleepIDs.contains($0.lifecycleID) }
             var reusedDays = 0
             let daysBegan = Date()
             var freshDays = DailyAnalysis.metrics(
@@ -2514,11 +2514,6 @@ final class BandLink: NSObject, ObservableObject {
                 }
             )
             guard !cancellation.isCancelled else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.metricsRequest == request else { return }
-                self.historyProgress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
-                                                      startedAt: began, lastStepAt: Date())
-            }
             // isEdited is a legacy presentation flag, not proof of an explicit
             // user correction. Only a persisted SleepCorrectionStore entry
             // may prevent a later complete-history recalculation replacing a
@@ -2526,20 +2521,119 @@ final class BandLink: NSObject, ObservableObject {
             func hasSavedCorrection(_ session: SleepSession) -> Bool {
                 SleepCorrectionStore.times(for: session.sourcePeriod, overrides: corrections) != nil
             }
+            let previousEditedDays = Set(sessionsSnapshot.filter { hasSavedCorrection($0) }.compactMap { session in
+                JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: .current)
+            })
+            // Share a single read-only SQLite handle across historical sleep repair,
+            // canonical strain reconciliation, and StressEngineV3 calibration.
+            let roDB = try? HistoryDatabase(url: databaseURL, readOnly: true)
+            let activeCompleteKeys = Set(freshDays.filter {
+                $0.sleepDurationReliable == true && $0.sleepHours >= 2.5
+            }.map(\.dateKey))
+            let sleepRepairResult = DailyAnalysis.reconcileHistoricalBrokenSleep(
+                daysSnapshot,
+                excludingDateKeys: activeCompleteKeys,
+                sleepCorrections: corrections,
+                sex: sexSnapshot,
+                maxHR: maxSnapshot,
+                calendar: calendar,
+                analysisCache: cache
+            ) { queryStart, queryEnd in
+                guard !cancellation.isCancelled, let roDB else { return [] }
+                return (try? roDB.samples(from: queryStart, through: queryEnd)) ?? []
+            }
+            let repairedOlderDays = sleepRepairResult.days
+            let repairedOlderSleepKeys = Set(repairedOlderDays.map(\.dateKey))
+            if !repairedOlderDays.isEmpty {
+                var freshByKey = Dictionary(freshDays.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
+                for repairedDay in repairedOlderDays {
+                    if let existing = freshByKey[repairedDay.dateKey],
+                       let existingSteps = existing.steps,
+                       existingSteps > (repairedDay.steps ?? 0) {
+                        freshByKey[repairedDay.dateKey] = DayMetrics(
+                            dateKey: repairedDay.dateKey, state: repairedDay.state,
+                            restingHR: repairedDay.restingHR, lnRMSSD: repairedDay.lnRMSSD,
+                            hrvWindowSeconds: repairedDay.hrvWindowSeconds, sleepHours: repairedDay.sleepHours,
+                            sleepStartUnix: repairedDay.sleepStartUnix, sleepEndUnix: repairedDay.sleepEndUnix,
+                            strain: repairedDay.strain, steps: existingSteps,
+                            sleepDurationReliable: repairedDay.sleepDurationReliable,
+                            respiratoryRate: repairedDay.respiratoryRate, sleepPerformancePct: repairedDay.sleepPerformancePct,
+                            zoneSeconds: repairedDay.zoneSeconds, awakeLnRMSSD: repairedDay.awakeLnRMSSD,
+                            awakeRestingHR: repairedDay.awakeRestingHR, restingHRWindowSeconds: repairedDay.restingHRWindowSeconds,
+                            respiratoryWindows: repairedDay.respiratoryWindows, respiratoryReason: repairedDay.respiratoryReason,
+                            skinTemperatureC: repairedDay.skinTemperatureC, skinTemperatureSeconds: repairedDay.skinTemperatureSeconds,
+                            skinTemperatureSource: repairedDay.skinTemperatureSource,
+                            oxygenCandidatePct: repairedDay.oxygenCandidatePct,
+                            oxygenCandidateRecipe: repairedDay.oxygenCandidateRecipe,
+                            zoneCoverageStartUnix: repairedDay.zoneCoverageStartUnix,
+                            zoneCoverageEndUnix: repairedDay.zoneCoverageEndUnix
+                        )
+                    } else {
+                        freshByKey[repairedDay.dateKey] = repairedDay
+                    }
+                }
+                freshDays = freshByKey.values.sorted { $0.dateKey < $1.dateKey }
+            }
+            if !sleepRepairResult.sessions.isEmpty {
+                var mergedSessions = fresh.sleepSessions ?? []
+                for repairedSession in sleepRepairResult.sessions {
+                    let repairedDayKey = JournalStore.dayKey(
+                        for: Date(timeIntervalSince1970: TimeInterval(repairedSession.endUnix - 1)),
+                        calendar: SleepReliabilityV5.wakeDayCalendar(for: repairedSession)
+                    )
+                    guard !previousEditedDays.contains(repairedDayKey) else { continue }
+                    mergedSessions.removeAll { existing in
+                        guard !existing.isEdited && !hasSavedCorrection(existing) else { return false }
+                        let sameWakeDay = JournalStore.dayKey(
+                            for: Date(timeIntervalSince1970: TimeInterval(existing.endUnix - 1)),
+                            calendar: SleepReliabilityV5.wakeDayCalendar(for: existing)
+                        ) == repairedDayKey
+                        let overlaps = max(existing.startUnix, repairedSession.startUnix) < min(existing.endUnix, repairedSession.endUnix)
+                        return (sameWakeDay && existing.classification == .overnight) || overlaps
+                    }
+                    if !mergedSessions.contains(where: { max($0.startUnix, repairedSession.startUnix) < min($0.endUnix, repairedSession.endUnix) }) {
+                        mergedSessions.append(repairedSession)
+                    }
+                }
+                mergedSessions.sort { $0.endUnix < $1.endUnix }
+                fresh.sleepSessions = mergedSessions
+                fresh.sleepStaging = fresh.latestSleepSession?.staging
+                scoredSessions = mergedSessions.filter { !excludedSleepIDs.contains($0.lifecycleID) }
+            }
+            guard !cancellation.isCancelled else { return }
+            let strainResult = DailyAnalysis.reconcileCanonicalStrain(
+                freshDays,
+                against: daysSnapshot,
+                sleepSessions: fresh.sleepSessions ?? [],
+                maxHR: maxSnapshot,
+                repairedSleepKeys: repairedOlderSleepKeys,
+                calendar: calendar,
+                analysisCache: cache
+            ) { dayStart, dayEnd in
+                guard !cancellation.isCancelled, let roDB else { return [] }
+                return (try? roDB.samples(from: dayStart, through: dayEnd)) ?? []
+            }
+            freshDays = strainResult.days
+            let authoritativeStrainKeys = strainResult.authoritativeKeys
+            guard !cancellation.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.metricsRequest == request else { return }
+                self.historyProgress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                                                      startedAt: began, lastStepAt: Date())
+            }
             let editedDays = Set(freshDays.filter { day in
                 fresh.sleepSessions?.contains {
                     hasSavedCorrection($0) && $0.startUnix == day.sleepStartUnix
                         && $0.endUnix - 1 == day.sleepEndUnix
                 } ?? false
             }.map(\.dateKey))
-            let previousEditedDays = Set(sessionsSnapshot.filter { hasSavedCorrection($0) }.compactMap { session in
-                JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1)), calendar: .current)
-            })
             var byDay: [String: DayMetrics] = [:]
             for day in daysSnapshot { byDay[day.dateKey] = day }
             for day in freshDays {
                 let previousIsEdited = previousEditedDays.contains(day.dateKey)
+                if repairedOlderSleepKeys.contains(day.dateKey) && previousIsEdited { continue }
                 if let previous = byDay[day.dateKey], previous.sleepStartUnix != nil,
+                   !repairedOlderSleepKeys.contains(day.dateKey),
                    !DailyAnalysis.replacesSleep(previous: previous, fresh: day,
                                                 coverageStart: fresh.firstUnix, coverageEnd: fresh.lastUnix,
                                                 isEdited: editedDays.contains(day.dateKey),
@@ -2585,7 +2679,7 @@ final class BandLink: NSObject, ObservableObject {
             if resolvedV3Ref == nil,
                let firstSample = samples.first?.unix,
                nowUnix - firstSample < 4 * StressEngineV3.horizon,
-               let roDB = try? HistoryDatabase(url: databaseURL, readOnly: true) {
+               let roDB {
                 let allSleepWindows = sleepWindows + allDays.compactMap { day -> (start: Int, end: Int)? in
                     guard let s = day.sleepStartUnix, let e = day.sleepEndUnix, e >= s else { return nil }
                     return (start: s, end: e)
@@ -2666,7 +2760,13 @@ final class BandLink: NSObject, ObservableObject {
                 guard let session = fresh.sleepSessions?.first(where: {
                     $0.startUnix == day.sleepStartUnix && $0.endUnix - 1 == day.sleepEndUnix
                 }) else { continue }
-                let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+                let reportSamples: [V18Sample]
+                if repairedOlderSleepKeys.contains(day.dateKey), let roDB {
+                    reportSamples = (try? roDB.samples(from: session.startUnix - 3600, through: session.endUnix)) ?? samples
+                } else {
+                    reportSamples = samples
+                }
+                let segment = reportSamples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
                 if session.isComplete, let night = day.night, let oxygenArchive {
                     let analyzedSeconds = Set(segment.map(\.unix)).count
                     if (try? oxygenArchive.hasCompleteOxygenCoverage(in: night, analyzedSeconds: analyzedSeconds)) == true {
@@ -2678,10 +2778,14 @@ final class BandLink: NSObject, ObservableObject {
                     freshDays.first(where: { $0.dateKey == existing.dateKey }) ?? existing
                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
                 let need = target(for: session)
-                let datedReport = SleepReport.analyze(samples: samples, session: session,
+                let datedReport = SleepReport.analyze(samples: reportSamples, session: session,
                     needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
                     nocturnalStressV2: fresh.stressEngineV2?.sleepSplit, calendar: calendar)
-                freshDays[index].sleepPerformancePct = datedReport?.performancePct
+                if let datedReport {
+                    freshDays[index].sleepPerformancePct = datedReport.performancePct
+                } else if !repairedOlderSleepKeys.contains(day.dateKey) {
+                    freshDays[index].sleepPerformancePct = nil
+                }
             }
             guard !cancellation.isCancelled else { return }
             let scoredDays = freshDays
@@ -2784,6 +2888,8 @@ final class BandLink: NSObject, ObservableObject {
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
                            editedDays: editedDays, upgradeReconcile: upgradeReconcile,
+                           repairedHistoricalSleepDays: repairedOlderSleepKeys,
+                           canonicalStrainDays: authoritativeStrainKeys,
                            daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
                 // Newly reconciled calibration can unlock the existing connection-local RR window.
@@ -3814,7 +3920,7 @@ final class BandLink: NSObject, ObservableObject {
                     skinTemperatureSeconds: old.skinTemperatureSeconds,
                     skinTemperatureSource: old.skinTemperatureSource,
                     oxygenCandidatePct: old.qualifiedOxygenCandidate,
-                    oxygenCandidateRecipe: old.qualifiedOxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
+                    oxygenCandidateRecipe: old.qualifiedOxygenCandidate == nil ? nil : old.oxygenCandidateRecipe,
                     zoneCoverageStartUnix: old.zoneCoverageStartUnix,
                     zoneCoverageEndUnix: old.zoneCoverageEndUnix
                 )
@@ -7146,6 +7252,8 @@ final class BandLink: NSObject, ObservableObject {
         _ fresh: [DayMetrics], coverageStart: Int? = nil, coverageEnd: Int? = nil,
         editedDays: Set<String> = [],
         upgradeReconcile: Bool = false,
+        repairedHistoricalSleepDays: Set<String> = [],
+        canonicalStrainDays: Set<String> = [],
         daysWithCompleteOxygenCoverage: Set<String>
     ) {
         guard !fresh.isEmpty else { return }
@@ -7168,7 +7276,10 @@ final class BandLink: NSObject, ObservableObject {
             }
             let isPrevEdited = previousEditedDays.contains(day.dateKey)
                 || (previous.sleepStartUnix.map { overrides[String($0)] != nil } ?? false)
-            let replacesSleep = DailyAnalysis.replacesSleep(
+            // Historical auto-repair must never bypass the final saved-edit guard.
+            if repairedHistoricalSleepDays.contains(day.dateKey) && isPrevEdited { continue }
+            let replacesSleep = repairedHistoricalSleepDays.contains(day.dateKey)
+                || DailyAnalysis.replacesSleep(
                 previous: previous, fresh: day, coverageStart: coverageStart, coverageEnd: coverageEnd,
                 isEdited: editedDays.contains(day.dateKey),
                 previousIsEdited: isPrevEdited,
@@ -7181,7 +7292,8 @@ final class BandLink: NSObject, ObservableObject {
                 replacesSleep: replacesSleep,
                 oxygenCoverageIsComplete: exactNightCoverage,
                 temperatureCoverageIsComplete: exactNightCoverage,
-                respiratoryCoverageIsComplete: exactNightCoverage)
+                respiratoryCoverageIsComplete: exactNightCoverage,
+                canonicalStrainIsAuthoritative: canonicalStrainDays.contains(day.dateKey))
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor
@@ -7192,7 +7304,8 @@ final class BandLink: NSObject, ObservableObject {
         let live = batch.flatMap {
             WhoopDerivedStrain.reconcileLive(
                 batch: $0, liveDateKey: liveDayStrainKey, todayKey: today,
-                raw: liveDayRawStrain, score: liveDayStrain)
+                raw: liveDayRawStrain, score: liveDayStrain,
+                authoritativeBatch: canonicalStrainDays.contains(today))
         }
         if liveDayStrainKey != today {
             // A sync can cross midnight before the first live HR sample.

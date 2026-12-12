@@ -65,4 +65,13 @@ final class LiveStrainReconcileTests: XCTestCase {
         XCTAssertEqual(result.raw, high, accuracy: 1e-12)
         XCTAssertEqual(result.score, 12, accuracy: 1e-9)
     }
+    func testAuthoritativeCanonicalCorrectionUpdatesLiveStrainDownward() throws {
+        let highRaw = try XCTUnwrap(WhoopDerivedStrain.raw(forScore: 14))
+        let correctedRaw = try XCTUnwrap(WhoopDerivedStrain.raw(forScore: 8))
+        let aligned = try XCTUnwrap(WhoopDerivedStrain.reconcileLive(
+            batch: 8, liveDateKey: today, todayKey: today,
+            raw: highRaw, score: 14, authoritativeBatch: true))
+        XCTAssertEqual(aligned.raw, correctedRaw, accuracy: 1e-12)
+        XCTAssertEqual(aligned.score, 8, accuracy: 1e-9)
+    }
 }

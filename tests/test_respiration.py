@@ -141,6 +141,29 @@ class TestRespRateFromRR(unittest.TestCase):
         self.assertAlmostEqual(result.breaths_per_min, 18.0, delta=0.6)
         self.assertGreaterEqual(result.windows, 3)
 
+    def test_corroborated_multi_window_consensus_recovers_long_sleep_with_flat_periods(self):
+        # 16 coherent 5-min windows (4800s) + 20 flat 5-min windows (6000s) = 16/36 (44.4%)
+        # with time-domain corroboration -> accepted under corroborated multi-window consensus.
+        coherent = rsa_series(0, 4800, 19)
+        flat_ok = [sample(t, [1000]) for t in range(4860, 10860)]
+        ok = resp_rate_from_rr(coherent + flat_ok)
+        self.assertIsNotNone(ok.breaths_per_min)
+        self.assertAlmostEqual(ok.breaths_per_min, 19.0, delta=0.6)
+        self.assertGreaterEqual(ok.windows, 15)
+
+        # Negative control 1: < 40% attempted (16/42 = 38.1%) must still be rejected.
+        flat_too_long = [sample(t, [1000]) for t in range(4860, 12660)]
+        below_40 = resp_rate_from_rr(coherent + flat_too_long)
+        self.assertIsNone(below_40.breaths_per_min)
+        self.assertIn("Insufficient RSA consensus", below_40.reason)
+
+        # Negative control 2: < 15 agreeing windows (10/24 = 41.7%) must still be rejected.
+        short_coherent = rsa_series(0, 3000, 19)
+        short_flat = [sample(t, [1000]) for t in range(3060, 7260)]
+        below_15 = resp_rate_from_rr(short_coherent + short_flat)
+        self.assertIsNone(below_15.breaths_per_min)
+        self.assertIn("Insufficient RSA consensus", below_15.reason)
+
 
 if __name__ == "__main__":
     unittest.main()
