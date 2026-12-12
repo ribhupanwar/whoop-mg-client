@@ -1,7 +1,7 @@
 # WHOOP 5.83.0 BLE Protocol & Client Pipeline Gap Analysis
 
 **Date:** 2026-12-12  
-**Baseline Branch:** `feat/whoop-583-ble-az-parity` (HEAD `7de69e18`, building on merged PRs `#567`, `#568`, `#590`, and prior BLE forensics in [`docs/WHOOP_5830_BLE_AZ_PARITY_MATRIX.md`](file:///c:/Users/ribhu/whoop-mg-client/docs/WHOOP_5830_BLE_AZ_PARITY_MATRIX.md))  
+**Baseline Branch:** `feat/whoop-583-ble-az-parity` (HEAD `7de69e18`, building on merged PRs `#567`, `#568`, `#590`, and prior BLE forensics in [`docs/WHOOP_5830_BLE_AZ_PARITY_MATRIX.md`](../WHOOP_5830_BLE_AZ_PARITY_MATRIX.md))  
 **Primary Binary:** Decrypted WHOOP `5.83.0` IPA (`CFBundleVersion = 805928`, `AArch64` Mach-O, 218,610,240 bytes)  
 **Cross-References:** Ghidra 12.2 (`WHOOP_5.83.0.rep`, 210,741 functions), retained physical captures (`dec05_history_peek.jsonl`, `whoop5_*.jsonl`), and public references (`NOOP`, `OpenStrap`, `TROOP`, `wearable5.0`, `whoop5-protocol`, `whoop-ble-swift`, `whoop-rs`).
 
@@ -47,9 +47,15 @@
 
 1. **Background Execution Budget Guard (`BackgroundHistoryBudgetPolicy`):**
    - Prevents starting a doomed history drain in the background without a `BGProcessingTask` when `backgroundTimeRemaining < 15s`.
-   - Aborts an active non-`BGProcessingTask` drain cleanly with `ABORT_HISTORICAL_TRANSMITS (0x14)` when `backgroundTimeRemaining <= 5s` or when the app enters background during an active drain.
+   - Aborts an active non-`BGProcessingTask` drain cleanly with `ABORT_HISTORICAL_TRANSMITS (0x14)` when `backgroundTimeRemaining <= 5s` when the actual remaining budget is low; an ordinary foreground-to-background transition does not terminate an otherwise valid drain.
 2. **Hardware Event Lifecycle Reactions (`boot 0x0F`, `flashInitComplete 0x1C`):**
    - `boot (0x0F)`: Resets volatile `imuProducerActive` state and records `hardware_boot` diagnostic.
    - `flashInitComplete (0x1C)`: Records `flash_init_complete` diagnostic and triggers `refreshAutomaticHistoryIfDue()` if history recovery/incomplete sync is pending on a ready link.
 3. **Authenticated Rapid-Disconnect Storm Throttle (`ReconnectBackoffPolicy`):**
    - Applies bounded exponential backoff (`[1, 2, 4, 8, 16, 30]s`) when `wasAuthenticated && fastFailure` (rapidly dropping authenticated link) instead of returning `0s` and storming CoreBluetooth.
+
+## Conflict reconciliation against main 6a120a2d
+
+- Preserve main's serialized initial vendor notification registration. Restored cached subscriptions are cycled OFF then ON in the existing planner slot; the OFF callback never settles that slot. Fresh connections keep their normal registration sequence. No parallel CCCD writes introduced.
+- Apply the budget guard at the common drain entry and active-drain tick only. Removed the accidental abort blocks from unrelated memory, research, analysis and drain setup paths. Low budget uses the existing correlated non-trimming recovery instead of immediately closing the capture. It cannot guarantee iOS grants enough time to receive an abort response.
+- Reconnect policy and observed boot/flash-init diagnostics are covered by targeted tests. All modifications are unverified on physical devices until native CI and controlled device validation pass. No physiological algorithm or firmware writes changed.

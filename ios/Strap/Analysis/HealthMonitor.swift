@@ -57,11 +57,21 @@ struct HealthReading {
     /// Presentation of the qualified V18 research candidate only. This is
     /// deliberately separate from monitorValueText and the measured value.
     /// A percentage-like wire byte is not a calibrated saturation reading.
-    var oxygenCandidateDisplayText: String? {
+    private var oxygenCandidateForDisplay: Double? {
         guard vital == .oxygen, status == .candidate, value == nil, reference == nil,
               let candidate = nightlyOxygenCandidate, candidate.isFinite,
               (70...100).contains(candidate) else { return nil }
-        return String(format: "%.1f", candidate)
+        return candidate
+    }
+
+    var oxygenCandidateDisplayText: String? {
+        oxygenCandidateForDisplay.map { String(format: "%.1f", $0) }
+    }
+
+    /// Round only the prominent card value, directly from the saved estimate.
+    /// Keep fractional precision for diagnostic details and historical evidence.
+    var roundedOxygenCandidateDisplayText: String? {
+        oxygenCandidateForDisplay.map { String(Int($0.rounded())) }
     }
 
     // Compare a band-derived temperature deviation only with its own

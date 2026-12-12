@@ -55,6 +55,14 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
         return lo | (hi << 8)
     }
 
+    /// The complete 26–27 word is retained. Its bits 13–14 mirror the
+    /// band-state group in byte 73 on the replayed 50.43.1.0 corpus.
+    /// Neither the low 13 bits nor bit 15 has a qualified physiological unit.
+    var packedCardiacStateWordRaw: Int? { word(at: 26) }
+    var mirroredBandStateRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 13) & 3 } }
+    var unmappedCardiacWordLow13Raw: Int? { packedCardiacStateWordRaw.map { $0 & 0x1FFF } }
+    var cardiacWordHighBitRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 15) & 1 } }
+    var cardiacByte24Bit6Raw: Int? { rawByte(at: 24).map { ($0 >> 6) & 1 } }
     var packedRRRaw: Int? { word(at: 30) }
     var cardiacStatusRaw: Int? { rawByte(at: 32) }
     var alternateStepCounterRaw: Int? { word(at: 53) }
@@ -106,6 +114,29 @@ struct V18Sample: Equatable, Codable {
     /// Unsigned diagnostic bytes at inner offsets 100/101 (frame offsets 108/109).
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
+
+    /// Raw diagnostic relationships only. Preserve independent fields even
+    /// when a future firmware record contradicts the observed convention.
+    var cardiacContactBitCopyRaw: Int? { cardiacFlags.map { $0 & 1 } }
+    var bandContactBitRaw: Int? { sleepStateByte.map { $0 & 1 } }
+    var cardiacContactBitMatchesBand: Bool? {
+        guard let a = cardiacContactBitCopyRaw, let b = bandContactBitRaw else { return nil }
+        return a == b
+    }
+    var cardiacStateBitsMatchBand: Bool? {
+        guard let a = auxiliaryDiagnostics?.mirroredBandStateRaw,
+              let b = sleepStateByte.map({ ($0 >> 4) & 3 }) else { return nil }
+        return a == b
+    }
+    var pairedOpticalBaselineZero: Bool? {
+        guard let a = auxiliaryDiagnostics?.photodiodeMeanARaw,
+              let b = auxiliaryDiagnostics?.photodiodeMeanBRaw else { return nil }
+        return a == 0 && b == 0
+    }
+    var pairedOpticalSentinel128: Bool? {
+        guard let a = opticalRawA, let b = opticalRawB else { return nil }
+        return a == 128 && b == 128
+    }
 
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.

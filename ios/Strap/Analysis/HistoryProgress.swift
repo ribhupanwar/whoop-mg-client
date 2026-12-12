@@ -244,3 +244,58 @@ struct HistoryCommandExchange {
         return true
     }
 }
+
+
+/// A local, peer-scoped record of a failed history startup. A successful
+/// command reply is not evidence of a functioning historical data stream.
+/// Counters describe this pass only; they never assert a firmware defect.
+struct HistoryOffloadIncident: Codable, Equatable {
+    enum Stage: String, Codable {
+        case notificationReadiness, rangeWrite, commandWrite, firmwareResponse
+        case firstFrame, backlogWithoutRecords
+    }
+
+    let peerID: String
+    let observedAt: Date
+    let firmware: String?
+    let stage: Stage
+    let requestWritten: Bool
+    let requestAccepted: Bool
+    let reportedPages: Int?
+    let dataBytesDuringPass: Int
+    let dataBytesAfterAcceptance: Int
+    let rejectedDataCallbacks: Int
+    let historicalFrames: Int
+
+    func belongs(to peerID: String?) -> Bool {
+        peerID == self.peerID
+    }
+
+    var diagnosis: String {
+        switch stage {
+        case .notificationReadiness:
+            return "History notification subscription was not ready."
+        case .rangeWrite:
+            return "The history range query write was not confirmed."
+        case .commandWrite:
+            return "The history request write was not confirmed."
+        case .firmwareResponse:
+            return "No final firmware response to the history request was observed."
+        case .backlogWithoutRecords:
+            return "The band reported stored pages but completed without history records."
+        case .firstFrame:
+            if dataBytesDuringPass > 0 {
+                return "Data-channel bytes arrived, but no history records were decoded."
+            }
+            if rejectedDataCallbacks > 0 {
+                return "The history request was accepted, but data callbacks were rejected."
+            }
+            return "The history request was accepted, but no nonempty data callbacks arrived."
+        }
+    }
+
+    var evidence: String {
+        let pages = reportedPages.map(String.init) ?? "unknown"
+        return "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
+    }
+}

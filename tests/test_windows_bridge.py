@@ -349,6 +349,49 @@ class TestDiagnosticsAndMemfault(unittest.TestCase):
         self.assertEqual(sum(summary["reassembly_dropped_bytes_by_char"].values()), 0)
         self.assertEqual(summary["hr_diagnosis"], "handshake_unacked")
 
+    def test_puffin_event_known_and_opaque_layouts_are_not_unknown_packets(self) -> None:
+        def event(sub_id: int, body: bytes) -> bytes:
+            return struct.pack("<BBHIHH", 0x36, 0, sub_id, 1796190050, 0, len(body)) + body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "puffin.jsonl"
+            writer = PrivateJsonlWriter(out)
+            state = BridgeState(writer=writer)
+            try:
+                charge = event(2, bytes([0, 0xC1, 0x01, 0]))
+                pack = bytearray(32)
+                pack[2:11] = b"TESTPACK1"
+                struct.pack_into("<H", pack, 30, 1000)
+                opaque = event(9, bytes([1, 2, 3, 4]))
+                unavailable = event(2, bytes([0, 0xE9, 0x03, 0]))
+                for inner in (charge, event(20, bytes(pack)), opaque, unavailable):
+                    frame = _build_inbound_gen5_frame(inner)
+                    for i in range(0, len(frame), 7):
+                        state.ingest_notification(GEN5.events, frame[i:i + 7])
+            finally:
+                writer.close()
+
+            rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+            decoded = [r for r in rows if r.get("kind") == "puffin_event"]
+            self.assertEqual([r["sub_event_id"] for r in decoded], [2, 20, 9, 2])
+            self.assertEqual([r["layout"] for r in decoded], ["battery", "battery", "opaque", "battery"])
+            self.assertEqual([r["battery_pct"] for r in decoded], [44.9, 100.0, None, None])
+            self.assertTrue(all("serial" not in r and "bt_address" not in r for r in decoded))
+            self.assertEqual(state.summary_dict()["rejected_frames_by_reason"], {})
+            self.assertEqual(state.summary_dict()["parsed_packet_types"]["0x36"], 4)
+
+    def test_puffin_event_malformed_body_or_padding_is_rejected(self) -> None:
+        state = BridgeState()
+        # All outer frames have valid CRCs; their inner layouts are invalid.
+        for inner in (
+            bytes([0x36, 0, 2, 0]),
+            struct.pack("<BBHIHH", 0x36, 0, 2, 1796190050, 0, 8) + bytes(4),
+            struct.pack("<BBHIHH", 0x36, 0, 9, 1796190050, 0, 1) + bytes([1, 1, 0, 0]),
+            struct.pack("<BBHIHH", 0x36, 0, 9, 1796190050, 0, 0) + bytes(4),
+        ):
+            state.ingest_notification(GEN5.events, _build_inbound_gen5_frame(inner))
+        self.assertEqual(state.summary_dict()["rejected_frames_by_reason"], {"puffin_event_invalid": 4})
+
     def test_type51_and_zero_hr_and_wrist_off_diagnoses(self) -> None:
         # 1. Zero-HR Type-40 after valid CLIENT_HELLO ACK -> zero_hr_only
         state = BridgeState()

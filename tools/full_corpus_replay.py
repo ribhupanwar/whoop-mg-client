@@ -2,7 +2,7 @@
 """Replay the entire retained capture corpus through the verification harness.
 
 Phase 1 driver. It does not reimplement framing or decoding: it feeds every
-retained ``.jsonl`` capture (root-level and diagnostic-archive captures) into
+retained ``.jsonl`` and ``.strapcap`` capture (root-level and diagnostic-archive captures) into
 ``whoop.revision_verification.CaptureReplay`` and reports the per-revision
 stage chain. Mirror records are suppressed by the harness, so a bridge
 ``frame`` row that duplicates a ``chunk`` notification is not counted twice.
@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from whoop import compact_capture  # noqa: E402
 from whoop.revision_verification import (  # noqa: E402
     CaptureReplay,
     CapturedFrame,
@@ -66,8 +67,17 @@ class WireCensus:
         inner = frame.inner
         packet = f"0x{inner[0]:02X}" if inner else "empty"
         self.packet_types.setdefault(packet, Counter())[provenance] += 1
-        revision, _, rejection = classify_frame(inner)
-        self.classifications[rejection or "recognized_revision_transport"] += 1
+        revision, spec, rejection = classify_frame(inner)
+        if rejection is not None:
+            classification = rejection
+        elif spec is not None and spec.decode is None:
+            # A vendor category can be registered without a verified decoder.
+            # Keep this distinct from both unregistered selectors and decodable
+            # revision transports; registration alone is not decoding success.
+            classification = f"revision_{revision}_registered_{spec.support}"
+        else:
+            classification = "recognized_revision_transport"
+        self.classifications[classification] += 1
         if revision is not None:
             key = f"{packet}/R{revision}"
             self.revision_selectors.setdefault(key, Counter())[provenance] += 1
@@ -99,14 +109,17 @@ def discover(roots: list[str], *, recursive: bool, limit: int | None) -> list[Pa
             print(f"warning: capture root missing: {root}", file=sys.stderr)
             continue
         if path.is_file():
-            files.append(path)
+            if path.stat().st_size > 0:
+                files.append(path)
             continue
         for suffix in ("*.jsonl", "*.strapcap"):
             pattern = "**/" + suffix if recursive else suffix
             for candidate in path.glob(pattern):
                 if candidate.is_file() and candidate.stat().st_size > 0:
                     files.append(candidate)
-    files.sort()
+    # Overlapping directory roots or a file listed separately are not new
+    # observations. Keep one canonical path for each selected capture.
+    files = sorted({path.resolve() for path in files})
     if limit is not None:
         files = files[:limit]
     return files
@@ -119,8 +132,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None,
                         help="only read the first N capture files (smoke test)")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--expected-jsonl-count", type=int, default=None,
+                        help="expected selected nonempty JSONL captures from inventory")
+    parser.add_argument("--expected-compact-count", type=int, default=None,
+                        help="expected selected nonempty STRAPCAP captures from inventory")
     parser.add_argument("--progress-every", type=int, default=100)
     args = parser.parse_args(argv)
+    for expected in (args.expected_jsonl_count, args.expected_compact_count):
+        if expected is not None and expected < 0:
+            parser.error("expected capture counts must be nonnegative")
 
     roots = args.capture_root or [str(ROOT)]
     files = discover(roots, recursive=args.recursive, limit=args.limit)
@@ -128,6 +148,17 @@ def main(argv: list[str] | None = None) -> int:
         print("no capture files found", file=sys.stderr)
         return 2
     print(f"replaying {len(files)} capture files from {len(roots)} roots", flush=True)
+    selected = Counter(path.suffix.lower() for path in files)
+    replayed = Counter()
+    expectations = {suffix: expected for suffix, expected in (
+        (".jsonl", args.expected_jsonl_count),
+        (".strapcap", args.expected_compact_count),
+    ) if expected is not None}
+    mismatches = {suffix: {"expected": expected, "selected": selected[suffix]}
+                  for suffix, expected in expectations.items()
+                  if selected[suffix] != expected}
+    compact_integrity_failures = []
+    compact_integrity_checked = 0
 
     merged = {}
     totals = Counter()
@@ -136,11 +167,23 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
     for index, path in enumerate(files, start=1):
         replay = CaptureReplay()
+        suffix = path.suffix.lower()
+        if suffix == compact_capture.SUFFIX:
+            # Salvage remains useful, but an interrupted/corrupt local envelope
+            # is not evidence of complete capture coverage. Validate separately
+            # so the existing tolerant replay can retain intact observations.
+            try:
+                for _ in compact_capture.records(path, strict=True):
+                    pass
+                compact_integrity_checked += 1
+            except (OSError, ValueError) as error:
+                compact_integrity_failures.append({"file": path.name, "error": str(error)})
         try:
             replay.ingest_file(path)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             per_file_errors.append({"file": path.name, "error": str(error)})
             continue
+        replayed[suffix] += 1
         for frame in replay.frames:
             wire_census.observe(frame)
         chains, _ = decode_frames(replay.frames)
@@ -176,6 +219,18 @@ def main(argv: list[str] | None = None) -> int:
         "totals": dict(totals),
         "revisions": rows,
         "wire_accounting": wire_census.to_dict(),
+        "capture_coverage": {
+            "selected_by_format": dict(sorted(selected.items())),
+            "replayed_by_format": dict(sorted(replayed.items())),
+            "expected_by_format": expectations,
+            "expectation_mismatches": mismatches,
+            "limit_applied": args.limit is not None,
+            "compact_integrity_checked": compact_integrity_checked,
+            "compact_integrity_failures": compact_integrity_failures,
+            "selected_file_status": "partial" if per_file_errors or compact_integrity_failures else "replayed",
+            "inventory_status": ("mismatch" if mismatches else
+                                 "matched" if len(expectations) == 2 else "not_fully_checked"),
+        },
         "errors": per_file_errors,
     }
     if args.out:
@@ -202,6 +257,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {packet}: total={row['frames']} wire_crc_verified={row['wire_crc_verified']} "
               f"asserted_only={row['asserted_only']} rejected={row['crc_rejected']} "
               f"synthetic={row['synthetic']}")
+    # Report useful partial counts, but never return success for an explicitly
+    # mismatched inventory or a damaged capture container.
+    if mismatches or per_file_errors or compact_integrity_failures:
+        print("Capture coverage incomplete; see capture_coverage and errors in the report.", file=sys.stderr)
+        return 2
     return 0
 
 

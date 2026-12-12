@@ -49,6 +49,7 @@ from .constants import (
 from .data_range import DataRangeResponse, decode_data_range_response
 from .framing import GEN5_PROFILE, FrameReassembler, build_frame, pad_inner, parse_frame
 from .gatt import BATTERY_SERVICE, DEVICE_INFO_SERVICE, GEN5, HEART_RATE_SERVICE
+from .packets import decode_puffin_event
 from .records import (
     MAX_RR_MS,
     MIN_RR_MS,
@@ -1034,6 +1035,37 @@ class BridgeState:
                 self._record_rejection(char_key, type_hex, len(inner), "hist_v22_invalid", t)
             elif ver == V26 and decode_v26(inner) is None:
                 self._record_rejection(char_key, type_hex, len(inner), "hist_v26_invalid", t)
+            return
+
+        # Puffin battery-pack telemetry is a known packet family, not an
+        # unknown sensor revision. Preserve opaque sub-events without assigning
+        # a physiological meaning or changing the strap's battery state.
+        if pkt_type == PacketType.PUFFIN_EVENTS:
+            if len(inner) < 12:
+                self._record_rejection(char_key, type_hex, len(inner), "puffin_event_invalid", t)
+                return
+            body_len = struct.unpack_from("<H", inner, 10)[0]
+            body_end = 12 + body_len
+            if len(inner) != ((body_end + 3) & ~3) or any(inner[body_end:]):
+                self._record_rejection(char_key, type_hex, len(inner), "puffin_event_invalid", t)
+                return
+            event = decode_puffin_event(inner)
+            if event is None:
+                self._record_rejection(char_key, type_hex, len(inner), "puffin_event_invalid", t)
+                return
+            known_battery_layout = (
+                (event.sub_event_id == 2 and body_len == 4)
+                or (event.sub_event_id == 20 and body_len == 32)
+            )
+            self._write({
+                "type": "decoded",
+                "kind": "puffin_event",
+                "t": t,
+                "sub_event_id": event.sub_event_id,
+                "body_length": body_len,
+                "layout": "battery" if known_battery_layout else "opaque",
+                "battery_pct": event.battery_pct if known_battery_layout else None,
+            })
             return
 
         if pkt_type == PacketType.METADATA:

@@ -3,6 +3,25 @@ import XCTest
 @testable import Strap
 
 final class RawPipelineDiagnosticsTests: XCTestCase {
+    func testPassiveWireCoverageIsBackwardCompatibleAndSeparatesFailures() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        let legacy = try JSONEncoder().encode(diagnostics)
+        XCTAssertNil(try JSONDecoder().decode(RawPipelineDiagnostics.self, from: legacy).passiveWireCoverage)
+        diagnostics.recordPassiveWireAdmission(byteCount: 42, admitted: true, reason: "admitted")
+        diagnostics.recordPassiveWireAdmission(byteCount: 12, admitted: false, reason: "archive_quota")
+        diagnostics.recordPassiveWireFlushFailure()
+        let coverage = try XCTUnwrap(diagnostics.passiveWireCoverage)
+        XCTAssertEqual(coverage.admittedChunks, 1)
+        XCTAssertEqual(coverage.admittedBytes, 42)
+        XCTAssertEqual(coverage.rejectedChunks, 1)
+        XCTAssertEqual(coverage.rejectedBytes, 12)
+        XCTAssertEqual(coverage.rejectedByReason["archive_quota"], 1)
+        XCTAssertEqual(coverage.flushFailures, 1)
+        XCTAssertTrue(diagnostics.decodedByRoute.isEmpty)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+                                                 from: JSONEncoder().encode(diagnostics)), diagnostics)
+    }
+
     private func makeHistInner(version: UInt8, length: Int) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: length)
         bytes[0] = BandPacket.historicalData
@@ -76,6 +95,87 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         inner[56] = 0xFF
         XCTAssertNil(V18Decoder.decode(inner)?.auxiliaryDiagnostics?.stepOverrideCandidate)
         XCTAssertNil(V18Decoder.decode(Array(inner.prefix(109)))?.auxiliaryDiagnostics)
+    }
+
+    func testV18CorpusCorroboratedRelationshipsPreserveIndependentRawFields() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[25] = 0x09
+        inner[26] = 0xAB
+        inner[27] = 0xD2 // raw word 0xD2AB: state 2, high bit set
+        inner[73] = 0x29
+        inner[24] = 0x40
+        inner[28] = 0x30
+        inner[56] = 0x10
+        inner[53] = 9
+        inner[100] = 128
+        inner[101] = 128
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        let aux = try XCTUnwrap(sample.auxiliaryDiagnostics)
+        XCTAssertEqual(aux.packedCardiacStateWordRaw, 0xD2AB)
+        XCTAssertEqual(aux.mirroredBandStateRaw, 2)
+        XCTAssertEqual(aux.unmappedCardiacWordLow13Raw, 0x12AB)
+        XCTAssertEqual(aux.cardiacWordHighBitRaw, 1)
+        XCTAssertEqual(aux.cardiacByte24Bit6Raw, 1)
+        XCTAssertEqual(sample.cardiacContactBitCopyRaw, 1)
+        XCTAssertEqual(sample.bandContactBitRaw, 1)
+        XCTAssertEqual(sample.cardiacContactBitMatchesBand, true)
+        XCTAssertEqual(sample.cardiacStateBitsMatchBand, true)
+        XCTAssertEqual(sample.pairedOpticalBaselineZero, true)
+        XCTAssertEqual(sample.pairedOpticalSentinel128, true)
+        let encoded = try JSONEncoder().encode(sample)
+        XCTAssertEqual(try JSONDecoder().decode(V18Sample.self, from: encoded), sample)
+
+        var evidence = RawByteEvidence.V18RelationshipEvidence()
+        evidence.observe(inner)
+
+        // Contradictions are observable, not parser errors or state overrides.
+        inner[73] = 0
+        inner[56] = 0
+        inner[28] = 0x10
+        inner[98] = 1
+        inner[101] = 20
+        let contradictory = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(contradictory.heartRate, 70)
+        XCTAssertEqual(contradictory.sleepState, 0)
+        XCTAssertEqual(contradictory.cardiacStateBitsMatchBand, false)
+        XCTAssertEqual(contradictory.cardiacContactBitMatchesBand, false)
+        XCTAssertEqual(contradictory.pairedOpticalBaselineZero, false)
+        XCTAssertEqual(contradictory.pairedOpticalSentinel128, false)
+        XCTAssertNil(contradictory.hardwareStepCounterCandidate)
+        evidence.observe(inner)
+
+        inner[56] = 0xFF
+        inner[28] = 0x20
+        inner[25] = 0
+        evidence.observe(inner)
+        let result = try XCTUnwrap(evidence.additional)
+        XCTAssertEqual(result.frames, 3)
+        XCTAssertEqual(result.bit25And73Bit0Matches, 2)
+        XCTAssertEqual(result.bit25Bit3Set, 2)
+        XCTAssertEqual(result.bit25Bit3Without73Bit3, 1)
+        XCTAssertEqual(result.baselineBothZero, 1)
+        XCTAssertEqual(result.baselineMixedZero, 2)
+        XCTAssertEqual(result.amplitudeBoth128, 1)
+        XCTAssertEqual(result.amplitudeMixed128, 2)
+        XCTAssertEqual(result.stepOverrideActive, 1)
+        XCTAssertEqual(result.stepOverrideInactive, 1)
+        XCTAssertEqual(result.stepOverrideInactiveWithAlternate, 1)
+        XCTAssertEqual(result.stepOverrideUnknown, 1)
+        XCTAssertEqual(result.sourceSelectionAndHold, 1)
+        XCTAssertEqual(result.sourceSelectionWithoutHold, 1)
+        XCTAssertEqual(result.holdWithoutSourceSelection, 1)
+
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(evidence)) as? [String: Any])
+        legacy.removeValue(forKey: "additional")
+        var old = try JSONDecoder().decode(RawByteEvidence.V18RelationshipEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.additional)
+        XCTAssertEqual(old.frames, 3)
+        old.observe(inner)
+        XCTAssertEqual(old.frames, 4)
+        XCTAssertEqual(old.additional?.frames, 1) // independent denominator
     }
 
     func testV18RelationshipEvidenceCountsMatchesAndContradictionsWithoutGating() throws {

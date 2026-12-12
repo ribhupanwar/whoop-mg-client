@@ -39,6 +39,62 @@ class V18WireEvidence:
     unknown_float_bits: int
     unknown_finite_float: float | None
 
+    # The raw_frame has already passed the exact 124-byte wire and CRC checks.
+    # These are independent observations, not substitutes for decoder values.
+    @property
+    def packed_cardiac_state_word_raw(self) -> int:
+        return _u16(self.raw_frame, 8 + 26)
+
+    @property
+    def mirrored_band_state_raw(self) -> int:
+        return (self.packed_cardiac_state_word_raw >> 13) & 3
+
+    @property
+    def unmapped_cardiac_word_low13_raw(self) -> int:
+        return self.packed_cardiac_state_word_raw & 0x1FFF
+
+    @property
+    def cardiac_word_high_bit_raw(self) -> int:
+        return (self.packed_cardiac_state_word_raw >> 15) & 1
+
+    @property
+    def cardiac_byte24_bit6_raw(self) -> int:
+        return (self.raw_frame[8 + 24] >> 6) & 1
+
+    @property
+    def cardiac_contact_bit_copy_raw(self) -> int:
+        return self.cardiac_flags_raw & 1
+
+    @property
+    def band_contact_bit_raw(self) -> int:
+        return self.raw_frame[8 + 73] & 1
+
+    @property
+    def cardiac_contact_bit_matches_band(self) -> bool:
+        return self.cardiac_contact_bit_copy_raw == self.band_contact_bit_raw
+
+    @property
+    def cardiac_state_bits_match_band(self) -> bool:
+        return self.mirrored_band_state_raw == ((self.raw_frame[8 + 73] >> 4) & 3)
+
+    @property
+    def paired_optical_baseline_zero(self) -> bool:
+        return self.optical_baseline_bytes == b"\x00\x00"
+
+    @property
+    def paired_optical_sentinel128(self) -> bool:
+        return self.optical_invalid_channels == (True, True)
+
+    @property
+    def auxiliary_byte32_raw(self) -> int:
+        """Unqualified byte with a corpus RR-availability association."""
+        return self.raw_frame[8 + 32]
+
+    @property
+    def optical_adjacent_byte97_raw(self) -> int:
+        """Unqualified optical-adjacent byte; not a quality threshold."""
+        return self.raw_frame[8 + 97]
+
     @property
     def source_selection_bit(self) -> bool:
         return bool(self.hr_quality_raw & 0x10)
@@ -58,6 +114,41 @@ def v18_wire_evidence(frame: bytes) -> V18WireEvidence | None:
         frame[106:108], _u16(frame, 106), frame[108:110],
         (frame[108] == 128, frame[109] == 128),
         _u32(frame, 113), f if math.isfinite(f) else None,
+    )
+
+
+# Retained legacy-app static evidence, matched to the existing Swift
+# Gen5R10RawCandidate shape hypothesis. No matching physical Gen5 frame
+# is established. Do not infer timing, scaling, or active sample counts.
+@dataclass(frozen=True)
+class R10WireCandidate:
+    raw_frame: bytes
+    raw_inner: bytes
+    packet_type: int
+    timestamp_raw: int
+    subsecond_raw: int
+    heart_rate_raw: int
+    accelerometer_raw: tuple[tuple[int, ...], ...]
+    gyroscope_raw: tuple[tuple[int, ...], ...]
+
+
+def r10_wire_candidate(frame: bytes) -> R10WireCandidate | None:
+    """Research-only exact-size, CRC-checked candidate, not a Gen4 decoder.
+
+    All offsets are inner-relative to the existing 1932-byte candidate.
+    Keep the complete original frame including all unmapped bytes. Do not
+    treat a matching envelope as independent verification of field meaning.
+    """
+    inner = parse_frame(frame)
+    if inner is None or len(inner) != 1932:
+        return None
+    if inner[0] not in (0x28, 0x2B) or inner[1] != 10:
+        return None
+    return R10WireCandidate(
+        bytes(frame), bytes(inner), inner[0], _u32(inner, 7),
+        _u16(inner, 11), inner[17],
+        tuple(struct.unpack_from("<100h", inner, p) for p in (85, 285, 485)),
+        tuple(struct.unpack_from("<100h", inner, p) for p in (688, 888, 1088)),
     )
 
 

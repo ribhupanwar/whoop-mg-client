@@ -8,11 +8,12 @@ Coverage:
 4. Duplicate and timestamp-discontinuity detection.
 5. Source-contamination detection across live + legacy beat seconds.
 6. Archive persistence/hydration audit against a synthesized SQLite archive.
-7. Vendor alias (Rev24) resolution and cross-revision non-collision.
+7. Vendor category identity and cross-revision non-collision.
 
 Run: python -m unittest tests.test_revision_verification -v
 """
 
+import base64
 import json
 import sqlite3
 import struct
@@ -43,6 +44,7 @@ from whoop.revision_verification import (
     audit_archive,
     audit_revision_coverage,
     classify_frame,
+    hydrate_v18_payload,
     verify_capture,
     verify_frames,
 )
@@ -50,7 +52,7 @@ from whoop.revision_verification import (
 DATA_UUID = "fd4b0005-cce1-4033-93ce-002d5875f58a"
 
 REQUIRED_REVISIONS = {
-    9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26
+    9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 28
 }
 
 
@@ -143,7 +145,7 @@ class RevisionRegistryTests(unittest.TestCase):
         self.assertEqual(SUPPORTED_SCORED, frozenset({18}))
 
     def test_unsupported_revisions_have_no_decoder(self):
-        for rev in (11, 12, 19, 25):
+        for rev in (11, 12, 19, 24, 25, 28):
             spec = spec_for(rev)
             self.assertEqual(spec.support, "unsupported")
             self.assertIsNone(spec.decode)
@@ -156,14 +158,35 @@ class RevisionRegistryTests(unittest.TestCase):
         for rev in IMPLEMENTED_REVISIONS:
             self.assertTrue(callable(REGISTRY[rev].decode))
 
-    def test_vendor_alias_rev24_resolves_to_v18_layout(self):
+    def test_vendor_category_r24_does_not_resolve_to_v18_layout(self):
         spec = spec_for(24)
-        self.assertEqual(spec.evidence, "vendor_alias")
-        self.assertEqual(spec.alias_of, 18)
-        self.assertEqual(resolve(24).revision, 18)
-        # Naming aliases never rewrite an unobserved on-wire revision.
+        self.assertEqual(spec.evidence, "reference_derived")
+        self.assertIsNone(spec.alias_of)
+        self.assertEqual(resolve(24).revision, 24)
+        self.assertIsNone(spec.expected_inner_length)
         self.assertIsNone(spec.decode)
         self.assertFalse(spec.is_implemented)
+
+    def test_static_body_and_spectrum_category_do_not_authorize_dispatch(self):
+        for rev in (11, 28):
+            spec = spec_for(rev)
+            self.assertEqual(spec.evidence, "reference_derived")
+            self.assertIsNone(spec.expected_inner_length)
+            self.assertIsNone(spec.decode)
+            self.assertFalse(spec.is_implemented)
+
+    def test_r22_nested_v9_never_falls_back_to_opaque_wrapper(self):
+        decode = spec_for(9).decode
+        inner = _header(22) + bytearray(176 - 13)
+        inner[13] = 9
+        self.assertIsNotNone(decode(bytes(inner)))
+        for tag, subversion in ((1, 0), (8, 0), (9, 1), (255, 0)):
+            inner[13:15] = bytes((tag, subversion))
+            self.assertIsNone(decode(bytes(inner)))
+        inner[13:15] = bytes((9, 0))
+        inner[133] = 6
+        self.assertIsNone(decode(bytes(inner)))
+        self.assertFalse(spec_for(9).is_implemented)
 
 
 class FrameClassificationTests(unittest.TestCase):
@@ -346,6 +369,50 @@ def _v18_payload(unix):
 
 
 class ArchiveAuditTests(unittest.TestCase):
+    def test_hydrate_swift_auxiliary_bytes_exactly(self):
+        unix = 1795480000
+        payload = json.loads(_v18_payload(unix))
+        offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+        raw = bytes((0, 1, 255, 128, 64, 37, 0x34, 0x12, 0x10, 0, 250, 129))
+        payload["auxiliaryDiagnostics"] = base64.b64encode(raw).decode("ascii")
+        sample = hydrate_v18_payload(payload, unix)
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.auxiliary_diagnostic_bytes, tuple(raw))
+        for offset, value in zip(offsets, raw):
+            self.assertEqual(sample.auxiliary_byte(offset), value)
+        self.assertEqual(sample.alternate_step_counter_raw, 0x1234)
+        self.assertIs(sample.step_override_candidate, True)
+        self.assertEqual(sample.heart_rate, 62)
+
+    def test_hydration_reports_auxiliary_evidence_without_rejecting_valid_row(self):
+        valid = base64.b64encode(bytes(range(12))).decode("ascii")
+        invalid = (
+            "!" * 16,
+            base64.b64encode(bytes(11)).decode("ascii"),
+            base64.b64encode(bytes(13)).decode("ascii"),
+            [0] * 12,
+            "A" * 1000,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "history.sqlite"
+            rows = []
+            for i, aux in enumerate((valid, None, *invalid)):
+                unix = 1795480000 + i
+                payload = json.loads(_v18_payload(unix))
+                if aux is not None:
+                    payload["auxiliaryDiagnostics"] = aux
+                sample = hydrate_v18_payload(payload, unix)
+                self.assertIsNotNone(sample)
+                self.assertEqual(sample.auxiliary_diagnostic_bytes, tuple(range(12)) if i == 0 else None)
+                rows.append((unix, json.dumps(payload).encode()))
+            _make_archive(db, rows)
+            audit = audit_archive(db)
+            self.assertEqual(audit.hydrated_v18, len(rows))
+            self.assertEqual(audit.v18_auxiliary_present, 1)
+            self.assertEqual(audit.v18_auxiliary_absent, 1)
+            self.assertEqual(audit.v18_auxiliary_invalid, len(invalid))
+            self.assertEqual(audit.invalid_payload_rows, 0)
+
     def test_clean_archive_hydrates_v18(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "history.sqlite"

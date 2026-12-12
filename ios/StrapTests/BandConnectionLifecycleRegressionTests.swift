@@ -44,7 +44,7 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             discoveryGate.notePrimaryServiceDiscovered()
             discoveryGate.noteCommandWriteDiscovered()
             // Bond probe can trigger Just-Works pairing once commandTo exists, but standard
-            // authenticated HELLO waits until essential characteristics + commandFrom notify exist.
+            // authenticated HELLO waits for all discovered vendor notifications.
             XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: true))
             XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
@@ -54,11 +54,13 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
 
             discoveryGate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
-            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertFalse(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             discoveryGate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+            XCTAssertFalse(discoveryGate.canBeginHello(bondProbe: false))
             discoveryGate.noteSubscriptionState(BandUUID.events, isNotifying: true)
+            XCTAssertTrue(discoveryGate.canBeginHello(bondProbe: false))
             XCTAssertTrue(discoveryGate.isSubscriptionReadyForHelloConfirmation)
 
             let backoffDelay = ReconnectBackoffPolicy.delay(forAttempt: cycle)
@@ -67,6 +69,85 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
             XCTAssertEqual(defaults.string(forKey: preferredKey), bandID.uuidString)
         }
         XCTAssertEqual(generationGate.generation, 101)
+    }
+
+    func testNormalHelloWaitsForEveryDiscoveredNotificationAndPreservesBondProbe() {
+        var gate = BandDiscoverySubscriptionGate()
+        gate.notePrimaryServiceDiscovered()
+        gate.noteCommandWriteDiscovered()
+        for uuid in [BandUUID.commandFrom, BandUUID.data, BandUUID.events, BandUUID.memfault] {
+            gate.noteNotifiableDiscovered(uuid, isNotifying: false)
+        }
+        // Pairing can still start when notifications are refused for lack of a bond.
+        XCTAssertTrue(gate.canBeginHello(bondProbe: true))
+        gate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
+        gate.noteSubscriptionState(BandUUID.events, isNotifying: true)
+        gate.noteSubscriptionState(BandUUID.memfault, isNotifying: true)
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertTrue(gate.canBeginHello(bondProbe: false))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: false)
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        XCTAssertTrue(gate.canBeginHello(bondProbe: true))
+        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
+        XCTAssertTrue(gate.canBeginHello(bondProbe: false))
+        gate.reset()
+        XCTAssertFalse(gate.canBeginHello(bondProbe: false))
+        XCTAssertFalse(gate.canBeginHello(bondProbe: true))
+    }
+
+    func testInitialRegistrationSerializesVendorRoutesAndWaitsForSettling() {
+        var plan = BandInitialNotificationRegistration()
+        let available = Set(BandInitialNotificationRegistration.order)
+        var active: Set<CBUUID> = []
+        let start = Date(timeIntervalSince1970: 100)
+        guard case .wait = plan.next(available: available, active: active, now: start) else {
+            return XCTFail("Expected a pre-registration delay")
+        }
+        let t = start.addingTimeInterval(0.61)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.commandFrom))
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .idle)
+        XCTAssertFalse(plan.complete(BandUUID.data, notifying: true))
+        for (i, uuid) in BandInitialNotificationRegistration.order.enumerated() {
+            if i > 0 {
+                XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(uuid))
+            }
+            XCTAssertTrue(plan.complete(uuid, notifying: true))
+            active.insert(uuid)
+        }
+        guard case .wait = plan.next(available: available, active: active, now: t) else {
+            return XCTFail("Expected a post-registration delay")
+        }
+        XCTAssertFalse(plan.ready)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t.addingTimeInterval(0.51)), .ready)
+        XCTAssertTrue(plan.ready)
+    }
+
+    func testInitialRegistrationContinuesAfterOptionalMemfaultRefusal() {
+        var plan = BandInitialNotificationRegistration()
+        let available = Set(BandInitialNotificationRegistration.order)
+        let start = Date(timeIntervalSince1970: 100)
+        var active: Set<CBUUID> = [BandUUID.commandFrom]
+        _ = plan.next(available: available, active: active, now: start)
+        let t = start.addingTimeInterval(0.61)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.memfault))
+        XCTAssertTrue(plan.complete(BandUUID.memfault, notifying: false))
+        XCTAssertTrue(plan.optionalMemfaultFailed)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.data))
+        XCTAssertTrue(plan.complete(BandUUID.data, notifying: true))
+        active.insert(BandUUID.data)
+        XCTAssertEqual(plan.next(available: available, active: active, now: t), .subscribe(BandUUID.events))
+        var gate = BandDiscoverySubscriptionGate()
+        gate.notePrimaryServiceDiscovered()
+        gate.noteCommandWriteDiscovered()
+        for uuid in BandInitialNotificationRegistration.order {
+            gate.noteNotifiableDiscovered(uuid, isNotifying: uuid != BandUUID.memfault)
+        }
+        XCTAssertFalse(gate.canBeginHello)
+        gate.noteOptionalMemfaultFailure()
+        XCTAssertTrue(gate.canBeginHello)
+        gate.reset()
+        XCTAssertFalse(gate.optionalMemfaultFailed)
     }
 
     // MARK: - 2. Bluetooth OFF/ON & Pairing Preservation
@@ -542,93 +623,48 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertTrue(tracker.hasUnrecoverableMissing)
     }
 
-    func testRestoredSessionCyclesStaleNotifyingCCCDBeforeConfirmingSubscription() {
+    func testRestoredCCCDCycleDoesNotAdvanceInitialRegistrationUntilOn() {
         var rearm = RestoredCCCDRearmTracker()
-        var gate = BandDiscoverySubscriptionGate()
-        gate.notePrimaryServiceDiscovered()
-        gate.noteCommandWriteDiscovered()
-
-        // Fresh connection: already-notifying characteristic is accepted, non-notifying requests enable.
-        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.data, isNotifying: false), .enableNotify)
-        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.commandFrom, isNotifying: true), .alreadyActive)
-
-        // Restored session (willRestoreState): CoreBluetooth reports isNotifying == true even when
-        // FD4B0005 / FD4B0003 delivery is stale. Must force off->on cycle before readiness.
+        var planner = BandInitialNotificationRegistration()
         rearm.markRestoredSessionNeedsRearm()
-        for uuid in [BandUUID.commandFrom, BandUUID.data] {
-            XCTAssertEqual(rearm.actionOnDiscovery(uuid: uuid, isNotifying: true), .cycleOffThenOn)
-            gate.noteNotifiableDiscovered(uuid, isNotifying: false)
-        }
-        XCTAssertFalse(gate.isSubscriptionReadyForHelloConfirmation)
-
-        // Off callback triggers re-enable exactly once per characteristic.
-        XCTAssertTrue(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.data, isNotifying: false))
-        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.data, isNotifying: false))
+        let available: Set<CBUUID> = [BandUUID.commandFrom, BandUUID.data]
+        let start = Date(timeIntervalSince1970: 100)
+        _ = planner.next(available: available, active: [], now: start)
+        XCTAssertEqual(planner.next(available: available, active: [], now: start.addingTimeInterval(1)), .subscribe(BandUUID.commandFrom))
+        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.commandFrom, isNotifying: true), .cycleOffThenOn)
         XCTAssertTrue(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: false))
-
-        // On callbacks confirm real active delivery and unblock readiness.
-        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.data, isNotifying: true))
-        gate.noteSubscriptionState(BandUUID.data, isNotifying: true)
-        XCTAssertFalse(gate.isSubscriptionReadyForHelloConfirmation)
-
-        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: true))
-        gate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
-        XCTAssertTrue(gate.isSubscriptionReadyForHelloConfirmation)
+        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: false))
+        XCTAssertEqual(planner.pending, BandUUID.commandFrom)
+        XCTAssertEqual(planner.next(available: available, active: [], now: start.addingTimeInterval(2)), .idle)
+        XCTAssertTrue(planner.complete(BandUUID.commandFrom, notifying: true))
+        XCTAssertEqual(planner.next(available: available, active: [BandUUID.commandFrom], now: start.addingTimeInterval(3)), .subscribe(BandUUID.data))
+        rearm.reset()
+        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.data, isNotifying: true), .alreadyActive)
     }
 
-    func testBackgroundHistoryBudgetPolicyGuardsLowRemainingTimeOutsideBGTask() {
-        // Foreground and active BGProcessingTask are always permitted to start and never aborted by short backgroundTimeRemaining.
-        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
-            isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 2.0
-        ))
-        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
-            isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 2.0
-        ))
-        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
-            isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 1.0
-        ))
-        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
-            isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 1.0
-        ))
-
-        // Unlimited / greatestFiniteMagnitude backgroundTimeRemaining is permitted.
-        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
-            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .greatestFiniteMagnitude
-        ))
-        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
-            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .greatestFiniteMagnitude
-        ))
-
-        // Short non-BGProcessingTask background wakeups defer start below 15s and abort active drain at/below 5s.
-        XCTAssertFalse(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
-            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 14.9
-        ))
-        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
-            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 15.0
-        ))
-        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
-            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5.1
-        ))
-        XCTAssertTrue(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
-            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5.0
-        ))
+    func testBackgroundHistoryBudgetPolicyBoundaries() {
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 0))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 0))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 15))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 14.9))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .nan))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .infinity))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 0))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 0))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5.1))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .nan))
     }
 
-    func testHardwareBootAndFlashInitEventsUpdateDiagnosticsSafely() throws {
+    func testBootAndFlashInitEventsDecodeWithoutChangingIncompleteHistoryOnIdleLink() throws {
         let band = BandLink(restoreIdentifier: nil)
-        let bootPacket = try XCTUnwrap(BandHardwareEventPacket.decode([
-            0x30, 0x01, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-        ]))
-        XCTAssertEqual(bootPacket.event, .boot)
-        band.handleHardwareEventPacket(bootPacket, innerType: 0x30)
-
-        let flashPacket = try XCTUnwrap(BandHardwareEventPacket.decode([
-            0x30, 0x02, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-        ]))
-        XCTAssertEqual(flashPacket.event, .flashInitComplete)
-        band.handleHardwareEventPacket(flashPacket, innerType: 0x30)
-
-        XCTAssertNil(band.liveHeartRate)
-        XCTAssertFalse(band.hasIncompleteHistory)
+        let incompleteBefore = band.hasIncompleteHistory
+        let events: [(UInt8, BandHardwareEvent)] = [(0x0F, .boot), (0x1C, .flashInitComplete)]
+        for (opcode, event) in events {
+            let packet = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0x01, opcode, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            XCTAssertEqual(packet.event, event)
+            band.handleHardwareEventPacket(packet, innerType: BandPacket.hardwareEvent)
+        }
+        XCTAssertEqual(band.hasIncompleteHistory, incompleteBefore)
     }
 }

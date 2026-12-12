@@ -22,6 +22,8 @@ struct SleepSession: Codable, Equatable {
     // v16: reject wake-dominated earlier fragments and protect corroborated onset on replay.
     // v17: onset protection is independent of modest wake contractions.
     // v18: repair unsplit wake-heavy preludes independently of the saved sleep cache.
+    // V4 remains a native-replay candidate until independently qualified.
+    // Do not invalidate a confirmed night for an unqualified staging change.
     static let algorithmVersion = 18
     let version: Int
     let sourceStartUnix: Int

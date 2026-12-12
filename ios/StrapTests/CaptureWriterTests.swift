@@ -3,6 +3,76 @@ import XCTest
 @testable import Strap
 
 final class CaptureWriterTests: XCTestCase {
+    func testPassiveWireSpoolPreservesUnknownAndSplitNotificationsWithExactQuota() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let channel = "data"
+        let inner: [UInt8] = [0x2F, 28, 0x80, 0x00] + (0..<64).map { UInt8($0) }
+        let first = Gen5Frame.build(inner)
+        let head = Data(first.prefix(12))
+        let tail = Data(first.dropFirst(12))
+        let charge = CaptureRecord.fileHeader.count + first.count + 2 * (channel.utf8.count + 20)
+        let spool = PassiveLiveWireCapture(archiveLimitBytes: charge)
+        var paths: [URL] = []
+        XCTAssertEqual(spool.record(head, channel: channel, source: "BAND-A", directory: dir,
+                                    onOpen: { paths.append($0) }), .admitted)
+        XCTAssertEqual(spool.record(tail, channel: channel, source: "BAND-A", directory: dir,
+                                    onOpen: { paths.append($0) }), .admitted)
+        XCTAssertEqual(paths.count, 1)
+        let path = try XCTUnwrap(paths.first)
+        let durable = expectation(description: "Passive wire bytes fsynced")
+        spool.flushToDisk { success in
+            XCTAssertTrue(success)
+            durable.fulfill()
+        }
+        wait(for: [durable], timeout: 10)
+        let data = try Data(contentsOf: path)
+        XCTAssertEqual(data.count, charge)
+        var offset = CaptureRecord.fileHeader.count
+        guard case let .entry(a) = CaptureRecord.read(data, at: &offset),
+              case let .entry(b) = CaptureRecord.read(data, at: &offset) else {
+            return XCTFail("Missing compact wire records")
+        }
+        XCTAssertEqual(a.kind, .chunk)
+        XCTAssertEqual(b.kind, .chunk)
+        XCTAssertEqual(a.channel, channel)
+        XCTAssertEqual(a.payload, head)
+        XCTAssertEqual(b.payload, tail)
+        XCTAssertEqual(offset, data.endIndex)
+        let reassembler = FrameReassembler()
+        XCTAssertTrue(reassembler.feed(a.payload).isEmpty)
+        XCTAssertEqual(reassembler.feed(b.payload), [inner])
+        XCTAssertEqual(spool.record(Data([1]), channel: channel, source: "BAND-A", directory: dir), .archiveQuota)
+        XCTAssertFalse(spool.hasOpenWriter)
+        // Across app restarts, actual on-disk bytes count towards the cap.
+        let reopened = PassiveLiveWireCapture(archiveLimitBytes: charge)
+        XCTAssertEqual(reopened.record(Data([2]), channel: channel, source: "BAND-A", directory: dir), .archiveQuota)
+        XCTAssertEqual(try Data(contentsOf: path), data)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 1)
+    }
+
+    func testPassiveWireSpoolSeparatesSourcesAndReservesQueuedBytesAcrossSegments() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chunk = Data([1, 2, 3])
+        let cost = CaptureRecord.fileHeader.count + chunk.count + 20 + 4
+        let spool = PassiveLiveWireCapture(archiveLimitBytes: 2 * cost)
+        var files: [URL] = []
+        XCTAssertEqual(spool.record(chunk, channel: "data", source: "A", directory: dir,
+                                    onOpen: { files.append($0) }), .admitted)
+        XCTAssertEqual(spool.record(chunk, channel: "data", source: "B", directory: dir,
+                                    onOpen: { files.append($0) }), .admitted)
+        XCTAssertEqual(Set(files).count, 2)
+        let durable = expectation(description: "Second source flushed")
+        spool.flushToDisk { ok in
+            XCTAssertTrue(ok)
+            durable.fulfill()
+        }
+        wait(for: [durable], timeout: 10)
+        XCTAssertEqual(spool.record(chunk, channel: "data", source: "B", directory: dir), .archiveQuota)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2)
+    }
+
     func testBulkCaptureIsDurableBeforeFlushCompletion() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

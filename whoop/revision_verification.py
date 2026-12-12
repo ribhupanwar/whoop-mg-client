@@ -13,6 +13,8 @@ availability flags, not raw physiological measurements or device identifiers.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -707,6 +709,24 @@ def _v18_identity(obj: object, row_unix: int) -> tuple[int, int] | None:
     return record_index, unix
 
 
+def _hydrate_v18_auxiliary(raw: object) -> tuple[int, ...] | None:
+    """Restore the exact 12-byte Swift V18AuxiliaryDiagnostics Data encoding.
+
+    JSONEncoder stores Data as base64. Older archives may omit the field.
+    Malformed or future layouts must stay unavailable, not become zero-filled
+    or guessed sensor values. This diagnostic field never gates hydration of
+    the rest of an otherwise valid V18 sample.
+    """
+    # Twelve bytes have exactly sixteen base64 characters, with no padding.
+    if not isinstance(raw, str) or len(raw) != 16:
+        return None
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    return tuple(data) if len(data) == 12 else None
+
+
 def hydrate_v18_payload(obj: object, row_unix: int) -> V18Sample | None:
     """Hydrate the Swift ``V18Sample`` JSON shape into the Python production type."""
     identity = _v18_identity(obj, row_unix)
@@ -757,6 +777,7 @@ def hydrate_v18_payload(obj: object, row_unix: int) -> V18Sample | None:
         status_word=_required_int(obj, "statusWord"),
         status_word_1=_required_int(obj, "statusWord1"),
         status_word_2=_required_int(obj, "statusWord2"),
+        auxiliary_diagnostic_bytes=_hydrate_v18_auxiliary(obj.get("auxiliaryDiagnostics")),
     )
 
 
@@ -774,6 +795,9 @@ class PersistedAudit:
     payload_unix_mismatches: int = 0
     invalid_payload_rows: int = 0
     hydrated_v18: int = 0
+    v18_auxiliary_present: int = 0
+    v18_auxiliary_absent: int = 0
+    v18_auxiliary_invalid: int = 0
     sources: Counter = field(default_factory=Counter)
     source_contamination: int = 0
     live_rr_sources: Counter = field(default_factory=Counter)
@@ -800,6 +824,9 @@ class PersistedAudit:
             "payload_unix_mismatches": self.payload_unix_mismatches,
             "invalid_payload_rows": self.invalid_payload_rows,
             "hydrated_v18": self.hydrated_v18,
+            "v18_auxiliary_present": self.v18_auxiliary_present,
+            "v18_auxiliary_absent": self.v18_auxiliary_absent,
+            "v18_auxiliary_invalid": self.v18_auxiliary_invalid,
             "sources": dict(self.sources),
             "source_contamination": self.source_contamination,
             "live_rr_sources": dict(self.live_rr_sources),
@@ -880,6 +907,12 @@ def audit_archive(
                             audit.payload_unix_mismatches += 1
                 else:
                     audit.hydrated_v18 += 1
+                    if sample.auxiliary_diagnostic_bytes is not None:
+                        audit.v18_auxiliary_present += 1
+                    elif obj.get("auxiliaryDiagnostics") is None:
+                        audit.v18_auxiliary_absent += 1
+                    else:
+                        audit.v18_auxiliary_invalid += 1
                     audit.revision_tagged_rows[18] += 1
                     key = (sample.header.record_index, sample.unix)
                     if key in wanted_v18:
@@ -1167,6 +1200,7 @@ def render_markdown(report: dict) -> str:
                 "",
                 "## Production archive audit",
                 f"- V18 rows / valid hydrated rows: `{persisted['sample_rows']} / {persisted['hydrated_v18']}`",
+                f"- V18 auxiliary bytes present / absent / invalid: `{persisted['v18_auxiliary_present']} / {persisted['v18_auxiliary_absent']} / {persisted['v18_auxiliary_invalid']}`",
                 f"- Invalid payloads / row-time mismatches: `{persisted['invalid_payload_rows']} / {persisted['payload_unix_mismatches']}`",
                 f"- Gap seconds (not packet-loss proof): `{persisted['noncontiguous_gaps']}`",
                 f"- Raw revision evidence: `{json.dumps(persisted['revision_evidence_by_revision'], sort_keys=True)}`",
