@@ -2570,6 +2570,7 @@ final class BandLink: NSObject, ObservableObject {
             for day in daysSnapshot { byDay[day.dateKey] = day }
             for day in freshDays {
                 let previousIsEdited = previousEditedDays.contains(day.dateKey)
+                if repairedOlderSleepKeys.contains(day.dateKey) && previousIsEdited { continue }
                 if let previous = byDay[day.dateKey], previous.sleepStartUnix != nil,
                    !repairedOlderSleepKeys.contains(day.dateKey),
                    !DailyAnalysis.replacesSleep(previous: previous, fresh: day,
@@ -3847,7 +3848,7 @@ final class BandLink: NSObject, ObservableObject {
                     skinTemperatureSeconds: old.skinTemperatureSeconds,
                     skinTemperatureSource: old.skinTemperatureSource,
                     oxygenCandidatePct: old.qualifiedOxygenCandidate,
-                    oxygenCandidateRecipe: old.qualifiedOxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
+                    oxygenCandidateRecipe: old.qualifiedOxygenCandidate == nil ? nil : old.oxygenCandidateRecipe,
                     zoneCoverageStartUnix: old.zoneCoverageStartUnix,
                     zoneCoverageEndUnix: old.zoneCoverageEndUnix
                 )
@@ -7202,6 +7203,8 @@ final class BandLink: NSObject, ObservableObject {
             }
             let isPrevEdited = previousEditedDays.contains(day.dateKey)
                 || (previous.sleepStartUnix.map { overrides[String($0)] != nil } ?? false)
+            // Historical auto-repair must never bypass the final saved-edit guard.
+            if repairedHistoricalSleepDays.contains(day.dateKey) && isPrevEdited { continue }
             let replacesSleep = repairedHistoricalSleepDays.contains(day.dateKey)
                 || DailyAnalysis.replacesSleep(
                 previous: previous, fresh: day, coverageStart: coverageStart, coverageEnd: coverageEnd,

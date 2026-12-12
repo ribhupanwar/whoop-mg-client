@@ -856,6 +856,7 @@ enum DailyAnalysis {
         // fresh night is at least 3h and at least 2x longer.
         if freshReliable && freshCovered {
             let previousBroken = !previousReliableFull
+                && (previousCovered || fresh.sleepHours >= previous.sleepHours)
             let previousTruncatedFragment = previous.sleepHours < 2.5
                 && fresh.sleepHours >= max(3.0, previous.sleepHours * 2.0)
             if previousBroken || previousTruncatedFragment {
@@ -866,7 +867,7 @@ enum DailyAnalysis {
         // Guard against replacing a reliable >= 3h overnight sleep with a short
         // < 2.5h evening/morning fragment unless the archive provably covered
         // the entire previous sleep window (preventing rolling-window truncation).
-        if previousReliableFull && previous.sleepHours >= 3.0 && fresh.sleepHours < 2.5 {
+        if previous.sleepHours >= 3.0 && fresh.sleepHours < 2.5 {
             return previousCovered
         }
 
@@ -984,11 +985,13 @@ enum DailyAnalysis {
         let formatter = dayKeyFormatter(calendar: calendar)
         var repaired: [DayMetrics] = []
         for previous in previousDays where !activeKeys.contains(previous.dateKey) {
+            // Ordinary awake and chart-only imported rows are not broken nights.
+            guard previous.state == "sleep" || previous.sleepStartUnix != nil else { continue }
             let isBroken = previous.sleepDurationReliable != true || previous.sleepHours <= 0
             let isTruncated = previous.state == "sleep" && previous.sleepHours < 2.5
             guard isBroken || isTruncated else { continue }
             if let start = previous.sleepStartUnix,
-               SleepCorrectionStore.times(for: SleepPeriod(startUnix: start, endUnix: previous.sleepEndUnix ?? start, quietFraction: 0, meanHR: nil), overrides: sleepCorrections) != nil {
+               SleepCorrectionStore.times(for: SleepPeriod(startUnix: start, endUnix: previous.sleepEndUnix ?? start, quietFraction: 0, meanHR: 0, wakeEvents: 0), overrides: sleepCorrections) != nil {
                 continue
             }
             guard let dayDate = formatter.date(from: previous.dateKey),
@@ -1001,7 +1004,13 @@ enum DailyAnalysis {
             let sessions = SleepSession.makeAll(samples: contextSamples, periods: detected, overrides: sleepCorrections, calendar: calendar)
             let days = metrics(from: contextSamples, sex: sex, maxHR: maxHR, calendar: calendar,
                                sleepCorrections: sleepCorrections, analyzedSleepSessions: sessions)
-            guard let fresh = days.first(where: { $0.dateKey == previous.dateKey }) else { continue }
+            guard let fresh = days.first(where: { $0.dateKey == previous.dateKey }),
+                  fresh.sleepDurationReliable == true,
+                  fresh.sleepHours >= max(3.0, previous.sleepHours < 2.5 ? 2.0 * previous.sleepHours : previous.sleepHours),
+                  sessions.contains(where: {
+                      $0.isComplete && !$0.isEdited && $0.classification == .overnight
+                          && $0.startUnix == fresh.sleepStartUnix && $0.endUnix - 1 == fresh.sleepEndUnix
+                  }) else { continue }
             let firstUnix = contextSamples.first?.unix
             let lastUnix = contextSamples.last?.unix
             if replacesSleep(previous: previous, fresh: fresh, coverageStart: firstUnix, coverageEnd: lastUnix) {

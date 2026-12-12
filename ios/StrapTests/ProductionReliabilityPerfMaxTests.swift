@@ -24,7 +24,7 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
             hrQualityFlags: nil,
             spo2CandidateRaw: nil,
             spo2CandidatePct: nil,
-            spo2CandidateKind: .none,
+            spo2CandidateKind: .absent,
             signalQualityLogVariance: nil,
             psnrB: nil,
             psnrA: nil
@@ -57,6 +57,16 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
                                           oxygenCoverageIsComplete: false)
         XCTAssertEqual(merged.oxygenCandidatePct, 95.0)
         XCTAssertEqual(merged.oxygenCandidateRecipe, OxygenHighSignalEvidence.recipeV2)
+
+        // The status-aware recipe identifier must match #591 exactly.
+        XCTAssertEqual(OxygenHighSignalEvidence.recipeV3,
+                       "v18-byte74-low-motion-psnr-a-burst-median-status-v3")
+        var rowV3 = rowV2
+        rowV3.oxygenCandidateRecipe = OxygenHighSignalEvidence.recipeV3
+        XCTAssertEqual(rowV3.qualifiedOxygenCandidate, 95.0)
+        let refreshed = DailyAnalysis.mergeDay(previous: rowV2, fresh: rowV3,
+                                              replacesSleep: true, oxygenCoverageIsComplete: true)
+        XCTAssertEqual(refreshed.oxygenCandidateRecipe, OxygenHighSignalEvidence.recipeV3)
 
         // Unqualified/unknown recipe is stripped.
         var bad = rowV2
