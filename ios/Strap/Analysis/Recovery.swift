@@ -294,7 +294,12 @@ struct OxygenWindowEvidence: Equatable {
 struct OxygenHighSignalEvidence: Equatable, Encodable {
     // V2 publishes the median of quality-gated burst medians. The V1
     // per-second mean remains available for diagnostics, never as a fallback.
-    static let recipe = "v18-byte74-low-motion-psnr-a-burst-median-v2"
+    static let recipeV2 = "v18-byte74-low-motion-psnr-a-burst-median-v2"
+    static let recipeV3 = "v18-byte74-low-motion-psnr-a-burst-median-v3"
+    static let recipe = recipeV2
+    /// All historically qualified recipes accepted for display/migration.
+    /// Original provenance on persisted rows is always preserved intact.
+    static let qualifiedRecipes: Set<String> = [recipeV2, recipeV3]
     let candidateMean: Double?
     let candidateMedian: Double?
     let acceptedSeconds: Int

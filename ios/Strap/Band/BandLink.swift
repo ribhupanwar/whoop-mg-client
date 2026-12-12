@@ -2514,6 +2514,37 @@ final class BandLink: NSObject, ObservableObject {
                 }
             )
             guard !cancellation.isCancelled else { return }
+            // Share a single read-only SQLite handle across historical sleep repair,
+            // canonical strain reconciliation, and StressEngineV3 calibration.
+            let roDB = try? HistoryDatabase(url: databaseURL, readOnly: true)
+            let activeKeys = Set(freshDays.map(\.dateKey))
+            let repairedOlderDays = DailyAnalysis.reconcilingHistoricalBrokenSleep(
+                daysSnapshot,
+                excludingDateKeys: activeKeys,
+                sleepCorrections: corrections,
+                sex: sexSnapshot,
+                maxHR: maxSnapshot,
+                calendar: calendar
+            ) { queryStart, queryEnd in
+                guard !cancellation.isCancelled, let roDB else { return [] }
+                return (try? roDB.samples(from: queryStart, through: queryEnd)) ?? []
+            }
+            let repairedOlderSleepKeys = Set(repairedOlderDays.map(\.dateKey))
+            if !repairedOlderDays.isEmpty {
+                freshDays.append(contentsOf: repairedOlderDays)
+            }
+            guard !cancellation.isCancelled else { return }
+            freshDays = DailyAnalysis.reconcilingCanonicalStrain(
+                freshDays,
+                against: daysSnapshot,
+                sleepSessions: fresh.sleepSessions ?? [],
+                maxHR: maxSnapshot,
+                calendar: calendar
+            ) { dayStart, dayEnd in
+                guard !cancellation.isCancelled, let roDB else { return [] }
+                return (try? roDB.samples(from: dayStart, through: dayEnd)) ?? []
+            }
+            guard !cancellation.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request else { return }
                 self.historyProgress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
@@ -2540,6 +2571,7 @@ final class BandLink: NSObject, ObservableObject {
             for day in freshDays {
                 let previousIsEdited = previousEditedDays.contains(day.dateKey)
                 if let previous = byDay[day.dateKey], previous.sleepStartUnix != nil,
+                   !repairedOlderSleepKeys.contains(day.dateKey),
                    !DailyAnalysis.replacesSleep(previous: previous, fresh: day,
                                                 coverageStart: fresh.firstUnix, coverageEnd: fresh.lastUnix,
                                                 isEdited: editedDays.contains(day.dateKey),
@@ -2585,7 +2617,7 @@ final class BandLink: NSObject, ObservableObject {
             if resolvedV3Ref == nil,
                let firstSample = samples.first?.unix,
                nowUnix - firstSample < 4 * StressEngineV3.horizon,
-               let roDB = try? HistoryDatabase(url: databaseURL, readOnly: true) {
+               let roDB {
                 let allSleepWindows = sleepWindows + allDays.compactMap { day -> (start: Int, end: Int)? in
                     guard let s = day.sleepStartUnix, let e = day.sleepEndUnix, e >= s else { return nil }
                     return (start: s, end: e)
@@ -2784,6 +2816,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.historicalRestQualityReason = restReason
                 self.merge(scoredDays, coverageStart: finalFresh.firstUnix, coverageEnd: finalFresh.lastUnix,
                            editedDays: editedDays, upgradeReconcile: upgradeReconcile,
+                           repairedHistoricalSleepDays: repairedOlderSleepKeys,
                            daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
                 // Newly reconciled calibration can unlock the existing connection-local RR window.
@@ -7146,6 +7179,7 @@ final class BandLink: NSObject, ObservableObject {
         _ fresh: [DayMetrics], coverageStart: Int? = nil, coverageEnd: Int? = nil,
         editedDays: Set<String> = [],
         upgradeReconcile: Bool = false,
+        repairedHistoricalSleepDays: Set<String> = [],
         daysWithCompleteOxygenCoverage: Set<String>
     ) {
         guard !fresh.isEmpty else { return }
@@ -7168,7 +7202,8 @@ final class BandLink: NSObject, ObservableObject {
             }
             let isPrevEdited = previousEditedDays.contains(day.dateKey)
                 || (previous.sleepStartUnix.map { overrides[String($0)] != nil } ?? false)
-            let replacesSleep = DailyAnalysis.replacesSleep(
+            let replacesSleep = repairedHistoricalSleepDays.contains(day.dateKey)
+                || DailyAnalysis.replacesSleep(
                 previous: previous, fresh: day, coverageStart: coverageStart, coverageEnd: coverageEnd,
                 isEdited: editedDays.contains(day.dateKey),
                 previousIsEdited: isPrevEdited,
