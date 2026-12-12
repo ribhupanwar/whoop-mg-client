@@ -182,7 +182,7 @@ enum RunningVO2Evaluator {
             meanHR: hr.meanHR,
             restingHR: restingHR,
             maxHR: maxHR,
-            durationSeconds: run.movingSeconds,
+            durationSeconds: Double(run.movingSeconds),
             grade: netGrade
         ) else {
             return RunningVO2Evaluation(observation: nil, rejectionReason: .outOfPhysiologicalRange)
