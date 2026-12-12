@@ -20,6 +20,15 @@ class R17EmptySignalTests(unittest.TestCase):
         packet = parse_r17(build_r17_inner(samples=[0] * 30))
         self.assertEqual(r17_ecg_quality(packet)["reason"], "flatline_ecg_samples")
 
+    def test_nonzero_constant_or_single_sample_is_not_usable(self):
+        for samples in ([123]*30, [-123]*30, [123]):
+            with self.subTest(samples=samples):
+                packet = parse_r17(build_r17_inner(samples=samples))
+                result = r17_ecg_quality(packet)
+                self.assertEqual(result["reason"], "flatline_ecg_samples")
+                self.assertFalse(result["has_usable_waveform_candidate"])
+                self.assertEqual(packet.samples, tuple(samples))
+
     def test_nonzero_samples_only_candidate(self):
         packet = parse_r17(build_r17_inner(samples=[1, 2, 3, 4]))
         result = r17_ecg_quality(packet)

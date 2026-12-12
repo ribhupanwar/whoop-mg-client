@@ -510,6 +510,12 @@ struct HealthView: View {
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             let pipeline = store.band.rawPipelineDiagnostics
+            if let optical = pipeline.liveOpticalEvidence {
+                let quality = optical.quality
+                Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)
@@ -619,7 +625,10 @@ struct HealthView: View {
                 Text("IMU v\(motion.version) · \(motion.accelerationSamples) accel / \(motion.gyroSamples) gyro samples · \(Date(timeIntervalSince1970: Double(motion.unix)).formatted())")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
-                Text(String(format: "Centered acceleration RMS %.3f g · gyro RMS %.1f °/s", motion.centeredAccelerationRMSG, motion.angularVelocityRMSDPS))
+                let gyroText = motion.qualifiedAngularVelocityRMSDPS.map { String(format: "%.1f °/s", $0) }
+                    ?? (motion.gyroRailSampleCount.map { $0 > 0 } == true ? "unqualified (rail samples)" : "unavailable")
+                let accelText = motion.qualifiedCenteredAccelerationRMSG.map { String(format: "%.3f g", $0) } ?? "unavailable"
+                Text("Centered acceleration RMS " + accelText + " · gyro RMS " + gyroText)
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let metadata = motion.rawMetadata {

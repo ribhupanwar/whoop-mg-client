@@ -128,6 +128,10 @@ class V26PulseEvidence:
                 record.unix != previous.unix + 1
                 or record.header.record_index != (previous.header.record_index + 1) & 0xFFFFFFFF
                 or record.header.subsec_q15 != previous.header.subsec_q15
+                # A raw burst/state transition breaks optical continuity,
+                # even when record indices and timestamps are consecutive.
+                or record.burst_seq != previous.burst_seq
+                or record.channel_state != previous.channel_state
             ):
                 self._waveform = []
                 self.candidate = None

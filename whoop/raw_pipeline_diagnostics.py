@@ -22,7 +22,10 @@ from .records import (
     V21,
     V22,
     V26,
+    decode_r16,
+    decode_r17,
     decode_v18,
+    decode_live_v20,
     decode_v20,
     decode_v21,
     decode_v21_with_reason,
@@ -144,7 +147,24 @@ class RawPipelineAudit:
             if rec is not None:
                 return ("type51_raw" if pkt == 0x33 else "type52_raw"), None
             return None, ("type51_invalid" if pkt == 0x33 else "type52_invalid")
+        if pkt in (0x2B, 0x2F) and len(inner) >= 2 and inner[1] in (16, 17):
+            revision = inner[1]
+            live = pkt == 0x2B
+            route = ("type43_r" if live else "hist_r") + str(revision)
+            # Match the native strict, fixed-layout decoder contract rather
+            # than accepting variable-length forensic buffers as valid wire data.
+            if revision == 16:
+                record = decode_r16(inner) if len(inner) == 1572 and inner[1571] == 0 else None
+            else:
+                record = decode_r17(inner) if len(inner) == 228 and inner[226:228] == b"\x00\x00" else None
+            if record is None:
+                return None, route + "_invalid"
+            codes = tuple(sample.code for sample in record.samples) if revision == 16 else record.samples
+            shape = "empty" if not codes else ("varying" if any(code != codes[0] for code in codes) else "flatline")
+            return route + "_" + shape, None
         if pkt == 0x2B:
+            if len(inner) >= 2 and inner[1] == V20:
+                return ("type43_v20", None) if decode_live_v20(inner) is not None else (None, "type43_v20_invalid")
             buf, reason = decode_v21_with_reason(inner)
             if buf is not None:
                 return "type43_imu", None

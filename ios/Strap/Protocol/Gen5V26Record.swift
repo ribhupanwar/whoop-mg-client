@@ -35,6 +35,14 @@ struct Gen5V26Record: Equatable {
         self.alignedTailByte = alignedTailByte
     }
 
+    /// Raw acquisition identity only. The burst word is not a per-record
+    /// sequence or wavelength. A changed word (including wrap) or changed
+    /// channel state must not be stitched into the same optical window.
+    func sharesOpticalAcquisition(with previous: Self) -> Bool {
+        pipStateCounter == previous.pipStateCounter &&
+            channelStateWord == previous.channelStateWord
+    }
+
     struct Reconstruction: Equatable {
         let codes: [Int64]
         let firstAmbiguousIndex: Int?
@@ -123,7 +131,8 @@ struct V26PulseEvidence: Equatable {
         if let last = previous {
             if UInt64(record.header.unix) != UInt64(last.header.unix) + 1 ||
                 record.header.recordIndex != (last.header.recordIndex &+ 1) ||
-                record.header.subsecQ15 != last.header.subsecQ15 {
+                record.header.subsecQ15 != last.header.subsecQ15 ||
+                !record.sharesOpticalAcquisition(with: last) {
                 waveform.removeAll(); candidate = nil
             }
         }
@@ -251,7 +260,7 @@ struct V26RespiratoryEvidence: Equatable {
                 if activeBuffer { resetCounters.subsecondMismatchResets += 1 }
                 hadDiscontinuity = true
             }
-            if record.channelStateWord != previous.channelStateWord {
+            if !record.sharesOpticalAcquisition(with: previous) {
                 if activeBuffer { resetCounters.channelOrConfigChangeResets += 1 }
                 hadDiscontinuity = true
             }

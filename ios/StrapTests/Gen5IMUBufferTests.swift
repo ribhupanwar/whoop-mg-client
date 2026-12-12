@@ -12,10 +12,12 @@ final class Gen5IMUBufferTests: XCTestCase {
         bytes[635] = 0x7F // unused stale sample must not appear
         return bytes
     }
-    func testDeclaredCountsSignedAxesAndIndependentVersionShape() throws {
+    func testDeclaredCountsSignedAxesAndVerifiedRevision() throws {
         for type in [UInt8(0x2F), 0x2B] {
-            let decoded = try XCTUnwrap(Gen5IMUBuffer.decode(fixture(type: type, version: 18)))
-            XCTAssertEqual(decoded.version, 18)
+            XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(fixture(type: type, version: 18)).reason,
+                           "v21_wrong_revision_18")
+            let decoded = try XCTUnwrap(Gen5IMUBuffer.decode(fixture(type: type)))
+            XCTAssertEqual(decoded.version, 21)
             XCTAssertEqual(decoded.recordIndex, 42); XCTAssertEqual(decoded.unix, 99)
             XCTAssertEqual(decoded.accelerationG[0], [1, -1])
             XCTAssertEqual(decoded.accelerationG[1], [0, 0])
@@ -192,6 +194,8 @@ final class Gen5IMUBufferTests: XCTestCase {
 
         bytes[0] = 0x2B
         XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(Array(bytes.dropLast())).reason, "v21_bad_length_1231")
+        XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_wrong_revision_0")
+        bytes[1] = 21
         XCTAssertEqual(Gen5IMUBuffer.decodeWithReason(bytes).reason, "v21_both_counts_zero")
 
         bytes[16] = 101; bytes[622] = 1

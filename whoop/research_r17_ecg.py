@@ -175,7 +175,9 @@ def r17_ecg_quality(packet: R17Packet) -> dict:
         reason = "invalid_ecg_status"
     elif packet.status.unreadable_raw:
         reason = "unreadable_ecg_status"
-    elif not any(packet.samples):
+    elif all(value == packet.samples[0] for value in packet.samples):
+        # A nonzero constant ADC level is also flatline; one sample
+        # cannot establish variation. Preserve every declared sample.
         reason = "flatline_ecg_samples"
     else:
         reason = "signal_present_unvalidated"
@@ -235,14 +237,27 @@ class VariabilityCandidate:
     note: str = "unresolved unit; not a validated WHOOP HRV value"
 
 
-def variability_candidate(packet: R17Packet) -> VariabilityCandidate:
+def variability_candidate(
+    packet: R17Packet, *, window: int = CANDIDATE_WINDOW,
+    scale: float = CANDIDATE_SCALE,
+) -> VariabilityCandidate:
+    """Match the native research comparator, not a physiological HRV formula."""
     raw = packet.status.variability_raw
-    window = packet.samples[-CANDIDATE_WINDOW:]
-    rsd = rms_successive_difference(window)
-    if raw is None or len(window) != CANDIDATE_WINDOW or rsd is None:
-        return VariabilityCandidate(raw, len(window), None, False)
-    candidate = CANDIDATE_SCALE * rsd
-    return VariabilityCandidate(raw, len(window), candidate, round(candidate) == raw)
+    if window < 2 or not math.isfinite(scale) or scale <= 0:
+        return VariabilityCandidate(raw, 0, None, False)
+    tail = packet.samples[-window:]
+    rsd = rms_successive_difference(tail)
+    if raw is None or len(tail) != window or rsd is None:
+        return VariabilityCandidate(raw, len(tail), None, False)
+    candidate = scale * rsd
+    # Swift rounds to nearest, ties away from zero. Python round() is
+    # ties-to-even. Candidate is nonnegative; avoid adding 0.5 before floor
+    # because that can round an adjacent representable value to the tie.
+    if not math.isfinite(candidate):
+        return VariabilityCandidate(raw, len(tail), None, False)
+    whole = math.floor(candidate)
+    rounded = whole + int(candidate - whole >= 0.5)
+    return VariabilityCandidate(raw, len(tail), candidate, rounded == raw)
 
 
 def build_r17_inner(
