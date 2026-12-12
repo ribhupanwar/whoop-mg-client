@@ -565,9 +565,9 @@ enum DailyAnalysis {
             mark("awake HRV; starting awake RHR")
             let awakeResting = Hrv.restingHeartRate(awakeDaySamples, windowS: 300)
             mark("awake RHR")
-            // Prefer verified overnight RHR when a complete reliable sleep exists;
-            // fall back to quiet-awake resting HR when no reliable sleep is present.
-            let strainResting = (sleepReliable ? resting : nil) ?? awakeResting
+            // Prefer verified overnight RHR when available; fall back to
+            // quiet-awake resting HR when no overnight RHR is present.
+            let strainResting = resting ?? awakeResting
             var strain: Double?
             var zoneSeconds: [Int]?
             let zoneSamples = awakeDaySamples.filter { $0.wearing && (35...220).contains($0.heartRate) }
@@ -700,6 +700,8 @@ enum DailyAnalysis {
         }
         // Protect full-day Strain and HR zones against rolling 72h window edge tails
         // (e.g. a 50-minute bedtime tail must never overwrite a 16-hour day's strain to 0.0).
+        let previousHasCoverageWindow = previous.zoneCoverageStartUnix != nil
+            && (previous.zoneCoverageEndUnix ?? Int.min) > (previous.zoneCoverageStartUnix ?? Int.max)
         let freshPreservesDaytimeCoverage: Bool = {
             guard let previousStart = previous.zoneCoverageStartUnix,
                   let previousEnd = previous.zoneCoverageEndUnix, previousEnd > previousStart else {
@@ -718,8 +720,22 @@ enum DailyAnalysis {
             }
             return true
         }()
+        let validPreviousStrain = previous.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
         let validFreshStrain = fresh.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
-        let mergedStrain = (freshPreservesDaytimeCoverage ? validFreshStrain : nil) ?? previous.strain ?? validFreshStrain
+        let mergedStrain: Double?
+        if previousHasCoverageWindow && freshPreservesDaytimeCoverage {
+            // Authoritative full-day superset recomputation may update daily strain.
+            mergedStrain = validFreshStrain ?? validPreviousStrain
+        } else {
+            // Legacy row without coverage bounds or partial sync / edge tail:
+            // enforce cumulative strain monotonicity so a truncated sync never erases strain.
+            switch (validPreviousStrain, validFreshStrain) {
+            case let (old?, new?): mergedStrain = max(old, new)
+            case let (old?, nil): mergedStrain = old
+            case let (nil, new?): mergedStrain = new
+            case (nil, nil): mergedStrain = nil
+            }
+        }
         let useFreshZones = fresh.zoneSeconds != nil && (freshPreservesDaytimeCoverage || previous.zoneSeconds == nil)
         var merged = DayMetrics(
                 dateKey: fresh.dateKey,
