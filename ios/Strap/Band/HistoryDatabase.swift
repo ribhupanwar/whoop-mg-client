@@ -580,7 +580,7 @@ final class HistoryDatabase {
             if let additionalRecovery {
                 try additionalRecovery(staged)
             }
-            restoredRowCount = max(recoveredRows.count, (try? staged.samples(from: 0, through: Int.max).count) ?? recoveredRows.count)
+            restoredRowCount = max(recoveredRows.count, (try? staged.historySampleCount()) ?? recoveredRows.count)
             try staged.checkpointTruncateAndClose()
         }
         // Only promote verified replacement once integrity passes cleanly.
@@ -863,11 +863,27 @@ final class HistoryDatabase {
         }
     }
 
+    /// Ascending keys reduce interior B-tree writes. Keep the input ordering
+    /// of equal seconds because record selection is intentionally unchanged.
+    static func ascendingByUnix(_ rows: [V18Sample]) -> [V18Sample] {
+        var previous = Int.min
+        for row in rows {
+            if row.unix < previous {
+                return rows.enumerated()
+                    .sorted { ($0.element.unix, $0.offset) < ($1.element.unix, $1.offset) }
+                    .map { $0.element }
+            }
+            previous = row.unix
+        }
+        return rows
+    }
+
     private func insert(_ rows: [V18Sample]) throws -> CommitProgress {
         // Fast-path insert with conflict bypass: 99.9% of incoming sync records are new timestamps.
         // Inserting directly with ON CONFLICT DO NOTHING avoids redundant SELECT queries and
         // expensive JSON deserialization for every non-conflicting row.
         guard !rows.isEmpty else { return CommitProgress() }
+        let rows = Self.ascendingByUnix(rows)
         let tryInsert = try historyStatement(.insert)
         defer { reset(tryInsert) }
         let lookup = try historyStatement(.lookup)
@@ -901,15 +917,17 @@ final class HistoryDatabase {
                    }) {
                     continue
                 }
-                if let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) }) {
-                    if HistoricalRecordSelection.prefers(row, over: old) {
-                        sqlite3_reset(update); sqlite3_clear_bindings(update)
-                        bind(data, to: update, column: 1)
-                        sqlite3_bind_int64(update, 2, Int64(row.unix))
-                        guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
-                        progress.changed += 1
-                        progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
-                    }
+                let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) })
+                // A stored row that cannot be decoded holds no usable history, so the
+                // valid incoming row replaces it. Skipping it would let the commit
+                // succeed and the band be acknowledged for a second that is not stored.
+                if old.map({ HistoricalRecordSelection.prefers(row, over: $0) }) ?? true {
+                    sqlite3_reset(update); sqlite3_clear_bindings(update)
+                    bind(data, to: update, column: 1)
+                    sqlite3_bind_int64(update, 2, Int64(row.unix))
+                    guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
+                    progress.changed += 1
+                    progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                 }
             } else if status != SQLITE_DONE {
                 throw failure()
@@ -930,6 +948,13 @@ final class HistoryDatabase {
     func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
         guard !rows.isEmpty else { return 0 }
         return try transaction { try insertLiveRR(rows) }
+    }
+    /// Row count without decoding or materializing any payload.
+    func historySampleCount() throws -> Int {
+        let statement = try prepare("SELECT COUNT(*) FROM history_sample")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        return Int(sqlite3_column_int64(statement, 0))
     }
     func liveRRCount() throws -> Int {
         let statement = try prepare("SELECT COUNT(*) FROM live_rr_record")

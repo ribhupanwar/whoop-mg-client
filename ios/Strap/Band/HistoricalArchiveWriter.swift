@@ -265,6 +265,7 @@ final class HistoricalArchiveWriter {
                     budget: budget,
                     scope: scope,
                     rebuildOpticalBeforeReturn: false,
+                    adaptiveBatching: budget.maxWallTimeSeconds >= 0.75,
                     shouldContinue: shouldContinue
                 )
                 if audit.recoveredSamples > 0 {
@@ -492,12 +493,23 @@ final class HistoricalArchiveWriter {
         if let database { return database }
         hydratedWindow = nil
         earliestHydrationChange = nil
+        // An interrupted rebuild or promotion must finish before any normal
+        // write, even if the file on disk happens to open.
+        if HistoryCorruptionRecovery.isPending(databaseURL) {
+            return try recoverAndReopen(cause: nil)
+        }
         do {
             let opened = try HistoryDatabase(url: databaseURL)
             try opened.migrateLegacyJSON(at: legacyURL)
             database = opened
             return opened
         } catch {
+            return try recoverAndReopen(cause: error)
+        }
+    }
+
+    private func recoverAndReopen(cause: Error?) throws -> HistoryDatabase {
+        do {
             let captures = captureDirectory
                 ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
                     .appendingPathComponent("captures", isDirectory: true)
@@ -514,8 +526,13 @@ final class HistoricalArchiveWriter {
                 internalGapSeconds: 0
             )
             var restoredLiveRR = 0
-            let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
+            var salvage = HistoryCorruptionRecovery.Salvage()
+            // Preserves the database and WAL pair, salvages readable rows and
+            // promotes atomically. Every phase is resumable; any failure throws
+            // and leaves the original for the next attempt.
+            let outcome = try HistoryCorruptionRecovery.recover(
                 databaseURL: databaseURL,
+                report: { salvage = $0 },
                 additionalRecovery: { staged in
                     if let captures {
                         captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: staged)
@@ -531,7 +548,11 @@ final class HistoricalArchiveWriter {
                 }
             )
             var quarantinedWasPopulatedEmptyRecovery = false
+            var recoveredDatabaseRequiresCompletenessReview = false
             if case .recovered(let quarantinedURL, let restoredRows) = outcome {
+                // The salvage path does not yet restore every evidence/metadata table.
+                // Retaining a quarantine copy is not proof of complete active history.
+                recoveredDatabaseRequiresCompletenessReview = true
                 let qSize = (try? FileManager.default.attributesOfItem(atPath: quarantinedURL.path)[.size] as? NSNumber)?.intValue ?? 0
                 if qSize > 16_384 && restoredRows == 0 && restoredLiveRR == 0 && captureAudit.recoveredRevisionFrames == 0 {
                     quarantinedWasPopulatedEmptyRecovery = true
@@ -541,6 +562,8 @@ final class HistoricalArchiveWriter {
                 || !captureAudit.skippedUntaggedRevisionFiles.isEmpty
                 || !captureAudit.partialCaptureFiles.isEmpty
                 || quarantinedWasPopulatedEmptyRecovery
+                || recoveredDatabaseRequiresCompletenessReview
+                || !salvage.complete
             let incompleteReason: String? = {
                 var reasons: [String] = []
                 if !captureAudit.completed { reasons.append("replay interrupted") }
@@ -552,6 +575,12 @@ final class HistoricalArchiveWriter {
                 }
                 if quarantinedWasPopulatedEmptyRecovery {
                     reasons.append("corrupt populated database quarantined with zero local capture rows restored")
+                }
+                if !salvage.complete {
+                    reasons.append("salvage unreadable rows (\(salvage.unreadableRows)), sources (\(salvage.unreadableSources))")
+                }
+                if recoveredDatabaseRequiresCompletenessReview {
+                    reasons.append("quarantined evidence retained; complete history and evidence restoration unverified")
                 }
                 return reasons.isEmpty ? nil : reasons.joined(separator: "; ")
             }()
@@ -577,7 +606,11 @@ final class HistoricalArchiveWriter {
                 database = reopened
                 return reopened
             case .transientLockPreserved, .healthy:
-                throw error
+                if let cause { throw cause }
+                let reopened = try HistoryDatabase(url: databaseURL)
+                try reopened.migrateLegacyJSON(at: legacyURL)
+                database = reopened
+                return reopened
             }
         }
     }
