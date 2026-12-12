@@ -77,7 +77,12 @@ public class StrapFirmwareMethodIndex5830 extends GhidraScript {
             if (found.isEmpty()) out.append("descriptor_not_resolved\n");
             for (Address desc : found) {
                 monitor.checkCancelled();
-                inspectDescriptor(desc);
+                try {
+                    inspectDescriptor(desc);
+                } catch (Exception ex) {
+                    monitor.checkCancelled();
+                    out.append("descriptor_parse_incomplete=").append(desc).append('\n');
+                }
             }
         }
         out.append("\nNOTE: no method found is not proof of absence; final, generic, ")
@@ -227,6 +232,10 @@ public class StrapFirmwareMethodIndex5830 extends GhidraScript {
     private void expand(Function fn, int depth) throws Exception {
         if (depth >= MAX_CALL_DEPTH || expanded.size() >= MAX_EXPANDED ||
             !expanded.add(fn.getEntryPoint())) return;
+        if (fn.getBody().getNumAddresses() > 100000) {
+            out.append("  call_scan_skipped_large function=").append(fn.getEntryPoint()).append('\n');
+            return;
+        }
         int n = 0;
         // Function manager uses existing analyzed references; no execution.
         // Only local executable function addresses are exported, no names or literals.
