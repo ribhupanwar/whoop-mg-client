@@ -28,12 +28,13 @@ final class MoreSettingsLayoutTests: XCTestCase {
         let firmwarePage = app.navigationBars["FIRMWARE CHECK"]
         XCTAssertTrue(firmwarePage.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["CURRENT FIRMWARE"].exists)
-        XCTAssertTrue(app.staticTexts["LATEST AVAILABLE"].exists)
+        XCTAssertTrue(app.staticTexts["LATEST PUBLIC RELEASE"].exists)
+        XCTAssertTrue(app.buttons["deviceSettings.checkPublicFirmwareRelease"].exists)
         XCTAssertTrue(app.staticTexts["Not checked"].exists)
         XCTAssertTrue(app.staticTexts["deviceSettings.firmwareAvailability"].exists)
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "INSTALL FIRMWARE")).firstMatch.exists)
         let check = XCTAttachment(screenshot: app.screenshot())
-        check.name = "Firmware check — current version and explicitly unavailable official lookup"
+        check.name = "Firmware check — optional public lookup, never device eligibility"
         check.lifetime = .keepAlways
         add(check)
         firmwarePage.buttons.firstMatch.tap()
