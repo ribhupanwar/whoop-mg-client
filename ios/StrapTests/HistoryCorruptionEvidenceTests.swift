@@ -163,4 +163,21 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
         XCTAssertFalse(HistoryCorruptionRecovery.isPending(databaseURL))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
     }
+
+    // MARK: - Corrupted-row handling
+
+    func testValidIncomingRowReplacesAnUndecodableStoredRow() throws {
+        try seed(3, at: databaseURL)
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let damage = "UPDATE history_sample SET payload = x'00' WHERE unix = \(base + 1)"
+        XCTAssertEqual(sqlite3_exec(handle, damage, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(handle)
+
+        let database = try HistoryDatabase(url: databaseURL)
+        // The valid row must be stored, not skipped while the commit reports success.
+        XCTAssertEqual(try database.commit([sample(1)]), 1)
+        XCTAssertEqual(try database.samples(from: base, through: base + 10).count, 3)
+        XCTAssertEqual(try database.historySampleCount(), 3)
+    }
 }

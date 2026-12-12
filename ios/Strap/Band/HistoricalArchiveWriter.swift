@@ -492,12 +492,23 @@ final class HistoricalArchiveWriter {
         if let database { return database }
         hydratedWindow = nil
         earliestHydrationChange = nil
+        // An interrupted rebuild or promotion must finish before any normal
+        // write, even if the file on disk happens to open.
+        if HistoryCorruptionRecovery.isPending(databaseURL) {
+            return try recoverAndReopen(cause: nil)
+        }
         do {
             let opened = try HistoryDatabase(url: databaseURL)
             try opened.migrateLegacyJSON(at: legacyURL)
             database = opened
             return opened
         } catch {
+            return try recoverAndReopen(cause: error)
+        }
+    }
+
+    private func recoverAndReopen(cause: Error?) throws -> HistoryDatabase {
+        do {
             let captures = captureDirectory
                 ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
                     .appendingPathComponent("captures", isDirectory: true)
@@ -514,10 +525,10 @@ final class HistoricalArchiveWriter {
                 internalGapSeconds: 0
             )
             var restoredLiveRR = 0
-            // Recovery removes -wal, so keep it with the database first. A
-            // failure here throws and leaves the original for the next attempt.
-            try HistoryCorruptionEvidence.preserveIfCorrupt(databaseURL: databaseURL)
-            let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
+            // Preserves the database and WAL pair, salvages readable rows and
+            // promotes atomically. Every phase is resumable; any failure throws
+            // and leaves the original for the next attempt.
+            let outcome = try HistoryCorruptionRecovery.recover(
                 databaseURL: databaseURL,
                 additionalRecovery: { staged in
                     if let captures {
@@ -580,7 +591,11 @@ final class HistoricalArchiveWriter {
                 database = reopened
                 return reopened
             case .transientLockPreserved, .healthy:
-                throw error
+                if let cause { throw cause }
+                let reopened = try HistoryDatabase(url: databaseURL)
+                try reopened.migrateLegacyJSON(at: legacyURL)
+                database = reopened
+                return reopened
             }
         }
     }
