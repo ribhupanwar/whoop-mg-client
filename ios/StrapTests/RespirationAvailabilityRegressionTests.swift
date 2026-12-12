@@ -85,6 +85,40 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         XCTAssertNil(result.reason)
     }
 
+    func testDailyCheckpointPublishesCanonicalRespiratoryGroup() throws {
+        let night = session()
+        let rows = (0..<900).map { sample($0, modulated: true) }
+        let expected = Respiration.estimate(rows)
+        XCTAssertNotNil(expected.breathsPerMinute)
+        let days = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 180,
+            analyzedSleepSessions: [night])
+        let recorded = try XCTUnwrap(DailyAnalysis.recoveryDay(for: night, in: days))
+        XCTAssertEqual(recorded.respiratoryRate, expected.breathsPerMinute)
+        XCTAssertEqual(recorded.respiratoryWindows, expected.windows)
+        XCTAssertEqual(recorded.respiratoryReason, expected.reason)
+        XCTAssertEqual(HealthMonitor.make(days: days, session: night)[.respiration].value,
+                       expected.breathsPerMinute)
+        let restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(recorded))
+        XCTAssertEqual(restored.respiratoryRate, expected.breathsPerMinute)
+        XCTAssertEqual(restored.respiratoryWindows, expected.windows)
+    }
+
+    func testQualifiedSameNightRespirationReplacesRejectedPartialResult() throws {
+        let night = session()
+        let rejected = try day(night, reason: "Insufficient RSA consensus", windows: 0)
+        let qualified = try day(night, rpm: 18.6, windows: 3)
+        let recovered = DailyAnalysis.mergeDay(previous: rejected, fresh: qualified, replacesSleep: false)
+        XCTAssertEqual(recovered.respiratoryRate, 18.6)
+        XCTAssertEqual(recovered.respiratoryWindows, 3)
+        XCTAssertNil(recovered.respiratoryReason)
+        let other = try day(night, rpm: 18.6, windows: 3, offset: 60)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: rejected, fresh: other,
+                                            replacesSleep: false).respiratoryRate)
+        let bad = try day(night, rpm: 18.6, windows: 0)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: rejected, fresh: bad,
+                                            replacesSleep: false).respiratoryRate)
+    }
+
     func testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne() throws {
         let night = session()
         let legacy = try day(night, windows: nil)

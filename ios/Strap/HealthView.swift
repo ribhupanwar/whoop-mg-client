@@ -85,13 +85,15 @@ struct HealthView: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
             healthMetric("RESPIRATORY RATE", symbol: StrapIcon.Metric.respiration, value: demo ? "18.4" : monitor[.respiration].monitorValueText ?? "—",
                          unit: "rpm", reading: monitor[.respiration])
-            // Keep measured SpO2 unavailable. Show only the qualified candidate
-            // in the existing status area, without a percentage unit or range color.
+            // Use the same large metric typography for the qualified band estimate,
+            // without making it a measured percentage or a verified range reading.
             let oxygen = monitor[.oxygen]
+            let oxygenEstimate = demo ? nil : oxygen.oxygenCandidateDisplayText
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
-                         value: "—",
+                         value: oxygenEstimate ?? "—",
                          unit: "", reading: oxygen,
-                         status: demo ? nil : oxygen.oxygenCandidateDisplayText.map { "Band estimate \($0)" })
+                         status: oxygenEstimate.map { _ in "Band estimate · unverified" },
+                         valueIdentifier: oxygenEstimate == nil ? nil : "health.oxygen.estimatedValue")
             healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
             healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
@@ -244,7 +246,8 @@ struct HealthView: View {
         // `contain` creates a group, so its role/action must be explicit.
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(metricName(reading.vital))
+        .accessibilityLabel(reading.vital == .oxygen && !demo && reading.oxygenCandidateDisplayText != nil
+                            ? "Blood oxygen, unverified band estimate" : metricName(reading.vital))
         .accessibilityAction {
             selectedMetric = HealthMetricSelection(vital: reading.vital)
         }
