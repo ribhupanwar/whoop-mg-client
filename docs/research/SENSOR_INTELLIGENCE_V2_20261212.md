@@ -128,3 +128,26 @@ quality/coverage denominators, before/after held-out replay, native tests,
 algorithm freeze and an explicit versioned promotion. Current draft
 only improves optical evidence eligibility and diagnostics. No clinical
 accuracy, battery or throughput improvement is claimed.
+
+## Acquisition configuration identity follow-up
+
+The current NOOP PROTOCOL_SENSORS.md associates bit 0 of the fourth R20
+block's leading marker with alternate routing. All 90 previously verified
+live R20 frames on 50.44.1.0 had zero block flags, AFE 4, collection 0.
+Thus this is reference-backed metadata handling, not a locally observed
+fallback transition or a verified physical channel mapping.
+
+The existing R20 decoder already preserves AFE ID, collection configuration
+and full per-block flags. Both research pulse and respiratory candidate
+builders now include those raw fields in per-slot acquisition identity,
+alongside emitter selectors/drives, detector selector, range and offset.
+A changed slot cannot rejoin an in-flight window even if its samples are
+numerically continuous. Other unchanged slots remain eligible under the
+existing agreement rules. Stable nonzero flags do not by themselves reject
+a block. The fourth-block bit accessor remains explicitly raw. The derived
+respiratory cache recipe advances from 4 to 5. Constructed negative and
+positive fixtures cover AFE, collection, known marker-bit and unknown
+flag-bit changes. No new producer settings, wavelength mapping, physiological
+formula or hardware calibration. Native CI and paired replay are required.
+
+Reference: https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_SENSORS.md
