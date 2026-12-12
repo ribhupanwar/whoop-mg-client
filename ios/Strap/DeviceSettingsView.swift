@@ -548,25 +548,127 @@ struct DeviceSettingsView: View {
 
     private var firmwareCheckView: some View {
         Screen {
-            Panel {
-                VStack(alignment: .leading, spacing: 12) {
-                    infoRow(label: "DEVICE", value: deviceDisplayName)
-                    infoRow(label: "CURRENT FIRMWARE", value: band.firmwareRevision ?? "Unavailable")
-                    infoRow(label: "HARDWARE REVISION", value: band.hardwareRevision ?? "Unavailable")
-                    Divider().overlay(Color.appLine)
-                    FirmwarePublicReleaseCheck(observedVersion: band.firmwareRevision)
-                    Divider().overlay(Color.appLine)
-                    infoRow(label: "PACKAGE DOWNLOAD", value: "Authorized source required")
-                    infoRow(label: "BAND INSTALLATION", value: "Disabled — hardware validation required")
-                    Text("STRAP does not install firmware or send bootloader commands.")
-                        .font(StrapTypography.body(12))
-                        .foregroundStyle(Color.appWarn)
-                        .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 16) {
+                Panel {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("FIRMWARE UPDATE", systemImage: "cpu")
+                            .font(StrapTypography.metric(18, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                            .accessibilityAddTraits(.isHeader)
+                        infoRow(label: "DEVICE", value: deviceDisplayName)
+                        infoRow(label: "CURRENT FIRMWARE", value: band.firmwareRevision ?? "Unavailable")
+                        infoRow(label: "HARDWARE REVISION", value: band.hardwareRevision ?? "Unavailable")
+                        Divider().overlay(Color.appLine)
+                        FirmwarePublicReleaseCheck(observedVersion: band.firmwareRevision)
+                    }
+                }
+
+                BandBatteryReading(band: band) { reading in
+                    MoreSettingsCard("UPDATE READINESS") {
+                        infoRow(label: "CONNECTION", value: connection.isReady ? "Ready" : "Not ready")
+                        infoRow(label: "BATTERY", value: reading.percent.map {
+                            reading.isCurrent ? "\($0)%" : "\($0)% · last reported"
+                        } ?? "Unavailable")
+                        infoRow(label: "LAST COMPLETED SYNC", value: band.lastHistorySyncAt.map {
+                            $0.formatted(date: .abbreviated, time: .shortened)
+                        } ?? "No completed sync")
+                        if connection.isReady, reading.isCurrent, let percent = reading.percent {
+                            infoRow(label: "OFFICIAL BATTERY GUIDANCE", value: percent < 20
+                                ? "Charge before updating"
+                                : percent < 50 ? "Initial minimum met · charge for retry" : "Initial and retry minimums met")
+                        } else {
+                            infoRow(label: "OFFICIAL BATTERY GUIDANCE", value: "Fresh connected reading required")
+                        }
+                        Text("WHOOP specifies at least 20% charge for the first attempt and 50% before a failed-update retry. Keep the band close and sync first. This is informational, not permission to install.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                MoreSettingsCard("OFFICIAL APP UPDATE") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Until STRAP has an authorized firmware provider and validated installer, use the official app if you choose to update.")
+                            .font(StrapTypography.body(13))
+                            .foregroundStyle(Color.appFG)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Update the WHOOP app first if needed. In its Device Settings, open Advanced, then Firmware Check and follow any device-specific offer.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Keep the phone within 10 feet (3 m). A restart may briefly interrupt Bluetooth. Firmware changes can affect third-party syncing; a public release listing is not a reason to update a working band.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("firmwareUpdate.officialHandoff")
+                    }
+                }
+
+                MoreSettingsCard("UPDATE PROCESS") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        firmwareStage("1", title: "PACKAGE DOWNLOAD", detail: "Authorized source required")
+                        firmwareStage("2", title: "PACKAGE VERIFICATION", detail: "Trusted signature and hardware compatibility required")
+                        firmwareStage("3", title: "BAND INSTALLATION", detail: "Disabled — hardware validation required")
+                        firmwareStage("4", title: "RESTART AND RESYNC", detail: "Not started — no firmware sent")
+                        Divider().overlay(Color.appLine)
+                        Text("No update is running. STRAP does not install firmware or send bootloader commands.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("firmwareUpdate.installationUnavailable")
+                        NavigationLink {
+                            FirmwareUpdateWorkflowPreview()
+                        } label: {
+                            MoreSettingsDetailRow(title: "PREVIEW UPDATE FLOW", icon: "play.rectangle",
+                                subtitle: "Explore progress, interruption and restart screens without touching the band.",
+                                accessory: .navigation)
+                        }
+                        .buttonStyle(MoreSettingsPressStyle())
+                        .accessibilityIdentifier("firmwareUpdate.preview")
+                        NavigationLink {
+                            FirmwareImageLabView()
+                        } label: {
+                            MoreSettingsDetailRow(title: "LOCAL FIRMWARE LAB", icon: "doc.text.magnifyingglass",
+                                subtitle: "Inspect a local image without installing it.", accessory: .navigation)
+                        }
+                        .buttonStyle(MoreSettingsPressStyle())
+                        .accessibilityIdentifier("firmwareUpdate.localLab")
+                        if let instructions = URL(string: "https://support.whoop.com/s/article/WHOOP-3-0-and-4-0-How-to-Update-Your-Product-s-Firmware") {
+                            Link(destination: instructions) {
+                                Label("OFFICIAL UPDATE INSTRUCTIONS", systemImage: "arrow.up.right.square")
+                                    .font(StrapTypography.body(12, weight: .bold))
+                                    .foregroundStyle(Color.appAccent)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            }
+                        }
+                    }
                 }
             }
         }
         .navigationTitle("FIRMWARE CHECK")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func firmwareStage(_ number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(number)
+                .font(StrapTypography.metric(12, weight: .bold))
+                .foregroundStyle(Color.appMuted)
+                .frame(width: 30, height: 30)
+                .background(Color.appRaised, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(StrapTypography.body(12, weight: .bold))
+                    .foregroundStyle(Color.appFG)
+                Text(detail)
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var advancedHardwareSection: some View {
@@ -966,5 +1068,130 @@ private struct ResearchBridgeDiagnosticsView: View {
                 result = "Probe failed. Check TLS trust, collector support and token."
             }
         }
+    }
+}
+
+
+/// Navigation-only UI walkthrough; no BandLink, network, package or BLE access.
+/// Each step is explicitly hypothetical and advances only on a user tap.
+private struct FirmwareUpdateWorkflowPreview: View {
+    private enum Phase: Int, CaseIterable {
+        case prepare, download, verify, transfer, restart, complete, interrupted, unknown
+        var title: String {
+            switch self {
+            case .prepare: return "PREPARE UPDATE"
+            case .download: return "DOWNLOADING FIRMWARE"
+            case .verify: return "VERIFYING PACKAGE"
+            case .transfer: return "UPDATING DEVICE"
+            case .restart: return "RESTARTING AND RECONNECTING"
+            case .complete: return "UPDATE COMPLETE"
+            case .interrupted: return "UPDATE INTERRUPTED"
+            case .unknown: return "INSTALLATION OUTCOME UNKNOWN"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .prepare: return "checklist"
+            case .download: return "arrow.down.circle"
+            case .verify: return "checkmark.shield"
+            case .transfer: return "cpu"
+            case .restart: return "arrow.triangle.2.circlepath"
+            case .complete: return "checkmark.circle"
+            case .interrupted, .unknown: return "exclamationmark.triangle"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .prepare: return "A real update requires a fresh device identity, adequate battery, durable history and an authorized compatible package."
+            case .download: return "A real update downloads only the authenticated package for the exact device model and hardware."
+            case .verify: return "A real update verifies trusted signatures, package integrity, compatibility and target version before writing."
+            case .transfer: return "A real update reports only acknowledged transfer progress. Keep the phone and band close."
+            case .restart: return "A real update must reconnect to the same device and confirm the installed version and new durable history."
+            case .complete: return "Example of the success screen only. No firmware was installed and no device checks were performed."
+            case .interrupted: return "A real interruption requires assessing the last confirmed state before any recovery. Do not blindly retry."
+            case .unknown: return "If installation acceptance is uncertain, reconnect and establish the actual installed state. Never repeat a commit automatically."
+            }
+        }
+        var isTerminal: Bool { self == .complete || self == .interrupted || self == .unknown }
+    }
+
+    @State private var phase: Phase = .prepare
+
+    var body: some View {
+        Screen {
+            VStack(spacing: 16) {
+                MoreSettingsCard("PREVIEW ONLY") {
+                    Text("Interactive layout walkthrough. No download, device command, reboot or firmware installation occurs.")
+                        .font(StrapTypography.body(13, weight: .semibold))
+                        .foregroundStyle(Color.appWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("firmwarePreview.disclaimer")
+                }
+                Panel {
+                    VStack(spacing: 18) {
+                        Image(systemName: phase.icon)
+                            .font(.system(size: 48, weight: .light))
+                            .foregroundStyle(Color.appAccent)
+                            .accessibilityHidden(true)
+                        Text("SIMULATED SCREEN")
+                            .font(StrapTypography.body(11, weight: .bold))
+                            .foregroundStyle(Color.appMuted)
+                        Text(phase.title)
+                            .font(StrapTypography.metric(22, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                            .multilineTextAlignment(.center)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("firmwarePreview.phase")
+                        if !phase.isTerminal {
+                            ProgressView(value: Double(phase.rawValue + 1), total: 6)
+                                .tint(Color.appAccent)
+                                .accessibilityLabel("Preview steps, not transfer progress")
+                            Text("Preview step \(phase.rawValue + 1) of 6")
+                                .font(StrapTypography.body(12))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                        Text(phase.detail)
+                            .font(StrapTypography.body(13))
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                }
+                if !phase.isTerminal {
+                    previewButton("NEXT PREVIEW STEP", identifier: "firmwarePreview.next") {
+                        if let next = Phase(rawValue: phase.rawValue + 1) { phase = next }
+                    }
+                    if phase == .download || phase == .transfer {
+                        previewButton("PREVIEW INTERRUPTION", identifier: "firmwarePreview.interruption") {
+                            phase = .interrupted
+                        }
+                    }
+                    if phase == .transfer || phase == .restart {
+                        previewButton("PREVIEW UNKNOWN OUTCOME", identifier: "firmwarePreview.unknown") {
+                            phase = .unknown
+                        }
+                    }
+                }
+                previewButton("RESTART PREVIEW", identifier: "firmwarePreview.reset") {
+                    phase = .prepare
+                }
+            }
+        }
+        .navigationTitle("UPDATE PREVIEW")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func previewButton(_ title: String, identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(StrapTypography.body(12, weight: .bold))
+                .foregroundStyle(Color.appFG)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 }
