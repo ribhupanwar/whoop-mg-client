@@ -117,6 +117,13 @@ enum PhysiologicalFeatureProvider {
         // may qualify a legacy row; absence must not become a clean zero.
         var gyroRailSampleCount: Int? = nil
 
+        var qualifiedCenteredAccelerationRMSG: Double? {
+            guard !hasConflictingFrames, accelSampleCount > 1,
+                  centeredAccelerationRMSG.isFinite,
+                  centeredAccelerationRMSG >= 0 else { return nil }
+            return centeredAccelerationRMSG
+        }
+
         var qualifiedAngularVelocityRMSDPS: Double? {
             guard !hasConflictingFrames, gyroSampleCount > 0,
                   gyroRailSampleCount == 0, angularVelocityRMSDPS.isFinite else { return nil }
@@ -427,10 +434,10 @@ enum PhysiologicalFeatureProvider {
                 confidence: rrValues.count >= 12 ? .high : (rrValues.isEmpty ? .unavailable : .low)
             )
 
-            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedCenteredAccelerationRMSG != nil }
             let imuCov = Double(imuRows.count) / Double(width)
             let imuIntensity = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.centeredAccelerationRMSG))
-            let gyroRows = imuRows.filter { $0.qualifiedAngularVelocityRMSDPS != nil }
+            let gyroRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedAngularVelocityRMSDPS != nil }
             let gyroValues = gyroRows.compactMap(\.qualifiedAngularVelocityRMSDPS)
             let gyroCov = Double(gyroRows.count) / Double(width)
             let imuGyro = gyroValues.isEmpty ? nil : Stats.mean(gyroValues)
@@ -557,7 +564,7 @@ enum PhysiologicalFeatureProvider {
             }()
             let respCoverage = Double(overlapSeconds.count) / Double(width)
             let motionMeasuredInEpoch = range.contains { unix in
-                imuByUnix[unix].map { !$0.hasConflictingFrames } == true || v22ByUnix[unix]?.accelCenteredRMSG != nil || v18ByUnix[unix]?.dynamicAccelG != nil
+                imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG != nil || v22ByUnix[unix]?.accelCenteredRMSG != nil || v18ByUnix[unix]?.dynamicAccelG != nil
             }
             let highMotionInEpoch = (imuIntensity ?? 0) > 0.08
                 || (v22AccelValues.isEmpty ? false : Stats.mean(v22AccelValues) > 0.08)
@@ -660,7 +667,7 @@ enum PhysiologicalFeatureProvider {
             let total = Double(end - start)
             let range = start..<end
             let v18Count = range.filter { v18ByUnix[$0] != nil }.count
-            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedCenteredAccelerationRMSG != nil }
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v22Count = range.filter { v22ByUnix[$0] != nil }.count
             let v26ValidCount = range.filter { v26ByUnix[$0]?.isClean25Hz == true }.count
@@ -754,21 +761,21 @@ enum PhysiologicalFeatureProvider {
             let range = session.startUnix...session.endUnix
             let width = Double(max(1, session.endUnix - session.startUnix + 1))
             let v18Rows = range.compactMap { v18ByUnix[$0] }.filter { $0.wearing && (35...220).contains($0.heartRate) }
-            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedCenteredAccelerationRMSG != nil }
             let v22Accel = range.compactMap { v22ByUnix[$0]?.accelCenteredRMSG }
 
             let hrCov = Double(v18Rows.count) / width
             let meanHR = v18Rows.isEmpty ? nil : Stats.mean(v18Rows.map { Double($0.heartRate) })
             let imuCov = Double(imuRows.count) / width
             let meanAccel = imuRows.isEmpty ? nil : Stats.mean(imuRows.map(\.centeredAccelerationRMSG))
-            let gyroRows = imuRows.filter { $0.qualifiedAngularVelocityRMSDPS != nil }
+            let gyroRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedAngularVelocityRMSDPS != nil }
             let gyroValues = gyroRows.compactMap(\.qualifiedAngularVelocityRMSDPS)
             let gyroCov = Double(gyroRows.count) / width
             let meanGyro = gyroValues.isEmpty ? nil : Stats.mean(gyroValues)
             let v22Cov = Double(v22Accel.count) / width
             let meanV22 = v22Accel.isEmpty ? nil : Stats.mean(v22Accel)
 
-            let paired = range.filter { v18ByUnix[$0] != nil && imuByUnix[$0].map { !$0.hasConflictingFrames } == true }.count
+            let paired = range.filter { v18ByUnix[$0] != nil && imuByUnix[$0]?.qualifiedCenteredAccelerationRMSG != nil }.count
             let highMotionCount = imuRows.filter { $0.centeredAccelerationRMSG >= 0.08 }.count
             let artifactFrac = imuRows.isEmpty ? nil : Double(highMotionCount) / Double(imuRows.count)
 
@@ -839,19 +846,21 @@ enum PhysiologicalFeatureProvider {
             let liveIMUUnix = liveIMU.map { Int($0.unix) }
             let liveAge = liveIMUUnix.map { nowUnix - $0 }
             let liveFresh = liveAge.map { $0 >= 0 && $0 <= maxFreshnessSeconds } ?? false
+            let liveAccel = liveFresh ? liveIMU?.qualifiedCenteredAccelerationRMSG : nil
+            let accelAvailable = liveAccel != nil
             let motionFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: liveIMUUnix,
+                observedAtUnix: accelAvailable ? liveIMUUnix : nil,
                 revision: .type43LiveIMU,
                 physicalUnit: "g",
-                value: liveFresh ? liveIMU?.centeredAccelerationRMSG : nil,
-                signalQuality: liveFresh ? 1.0 : nil,
-                coverageFraction: liveFresh ? 1.0 : 0.0,
+                value: liveAccel,
+                signalQuality: accelAvailable ? 1.0 : nil,
+                coverageFraction: accelAvailable ? 1.0 : 0.0,
                 freshnessSeconds: liveAge,
-                artifactStatus: liveIMU == nil ? .missingData : (liveFresh ? .clean : .clockUnreliable),
+                artifactStatus: !liveFresh && liveIMU != nil ? .clockUnreliable : (accelAvailable ? .clean : .missingData),
                 calibrationStatus: .validatedCandidate,
-                confidence: liveFresh ? .high : .unavailable
+                confidence: accelAvailable ? .high : .unavailable
             )
             let liveGyro = liveFresh ? liveIMU?.qualifiedAngularVelocityRMSDPS : nil
             let gyroAvailable = liveGyro != nil
@@ -954,7 +963,7 @@ enum PhysiologicalFeatureProvider {
                 .compactMap(\.spo2CandidatePct).map(Double.init)
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v20Qual = v20Rows.compactMap(\.validFraction)
-            let imuRows = range.compactMap { imuByUnix[$0] }.filter { !$0.hasConflictingFrames }
+            let imuRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedCenteredAccelerationRMSG != nil }
             let ecgCount = range.filter { ecgByUnix[$0] != nil }.count
 
             return DailyWindowFeatureQuery(
