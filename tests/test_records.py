@@ -520,12 +520,12 @@ class TestV21(unittest.TestCase):
         self.assertEqual(buffer.gyro_count, 2)
         self.assertAlmostEqual(buffer.duration_s, 0.05, places=6)
 
-    def test_identified_by_shape_not_by_version(self):
+    def test_revision18_with_v21_shape_is_not_motion(self):
+        # Shape alone cannot establish a new record layout.
         other = bytearray(imu_inner())
-        other[1] = 18  # a v21 buffer is not trusted to label itself correctly
-        buffer = decode_v21(bytes(other))
-        self.assertIsNotNone(buffer)
-        self.assertEqual(buffer.header.version, 18)
+        other[1] = 18
+        self.assertEqual(decode_v21_with_reason(bytes(other)),
+                         (None, "v21_wrong_revision_18"))
 
     def test_realtime_raw_type_is_accepted(self):
         buffer = decode_v21(imu_inner(packet_type=0x2B))
