@@ -131,6 +131,25 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["b97_nonzero_both_psnr_80"], 1)
             self.assertEqual(result["target_byte_histograms"]["71"], {6: 2})
 
+    def test_route_reset_preserves_prior_wire_errors_and_partial_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            wire = build_frame(v18())
+            broken = wire[:-1] + bytes([wire[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    raw(broken), raw(wire[:37]),
+                    {"uuid": CHANNEL, "chunk": "invalid"},
+                    raw(wire),
+                ))
+            result = audit_archive(path)
+            c = result["totals"]
+            self.assertFalse(result["complete"])
+            self.assertEqual(c["bad_chunk"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+            self.assertEqual(c["partial_wire_bytes"], 37)
+            self.assertEqual(c["v18_occurrences"], 1)
+
     def test_zero_only_agreement_is_not_active_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"

@@ -97,6 +97,14 @@ class MemberAudit:
             return "marker:" + next(iter(self.firmware))
         return "mixed_markers" if self.firmware else "unlabelled"
 
+    def discard_route(self, route):
+        # Preserve evidence of errors and incomplete bytes before resetting.
+        previous = self.reassemblers.pop(route, None)
+        if previous is not None:
+            self.counts["bad_wire_frames"] += previous.bad_frames
+            self.counts["dropped_wire_bytes"] += previous.dropped_bytes
+            self.counts["partial_wire_bytes"] += previous.pending
+
     def chunk(self, channel, payload):
         self.counts["raw_chunks"] += 1
         if not isinstance(channel, str) or not channel or len(channel) > 128:
@@ -109,7 +117,7 @@ class MemberAudit:
             return
         if not isinstance(payload, bytes) or len(payload) > MAX_CHUNK_BYTES:
             self.counts["bad_chunk"] += 1
-            self.reassemblers.pop(route, None)
+            self.discard_route(route)
             return
         if route not in self.reassemblers:
             if len(self.reassemblers) >= MAX_ROUTES:
@@ -142,7 +150,7 @@ class MemberAudit:
             except ValueError:
                 self.counts["bad_chunk"] += 1
                 if isinstance(route, str):
-                    self.reassemblers.pop(route.lower(), None)
+                    self.discard_route(route.lower())
                 return
             self.chunk(route, payload)
         elif "frame" in obj or obj.get("event") == "frame":
