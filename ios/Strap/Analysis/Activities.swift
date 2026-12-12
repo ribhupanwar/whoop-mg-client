@@ -490,9 +490,9 @@ enum ActivityMotionIntelligence {
         var imuSleepQuiescent = 0
         for sleep in sleepSessions where sleep.endUnix > sleep.startUnix {
             for unix in sleep.startUnix..<sleep.endUnix {
-                if let imu = provider.imuByUnix[unix] {
+                if let acceleration = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG {
                     imuSleepTotal += 1
-                    if imu.centeredAccelerationRMSG <= 0.025 {
+                    if acceleration <= 0.025 {
                         imuSleepQuiescent += 1
                     }
                 }
