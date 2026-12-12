@@ -187,6 +187,48 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNotNil(live.liveMotionIntensityG.value)
     }
 
+    func testV21RevisionIdentityAndMissingAccelerationDoNotInventStillness() throws {
+        let base: UInt32 = 1_796_000_000
+        let full = makeV21Frame(unix: base, seq: 1)
+        for route: UInt8 in [0x2B, 0x2F] {
+            var candidate = full
+            candidate[0] = route
+            XCTAssertNotNil(Gen5IMUBuffer.decode(candidate))
+            for revision: UInt8 in [0, 20, 22, 24, 28, 255] {
+                candidate[1] = revision
+                let outcome = Gen5IMUBuffer.decodeWithReason(candidate)
+                XCTAssertNil(outcome.record)
+                XCTAssertEqual(outcome.reason, "v21_wrong_revision_\(revision)")
+            }
+        }
+        var gyroOnly = makeV21Frame(unix: base + 1, seq: 2)
+        writeLE16(0, into: &gyroOnly, offset: 16)
+        var oneAccel = makeV21Frame(unix: base + 2, seq: 3)
+        writeLE16(1, into: &oneAccel, offset: 16)
+        let raw = try XCTUnwrap(Gen5IMUBuffer.decode(gyroOnly))
+        let live = NativeDeepTelemetry.Motion(raw)
+        XCTAssertNil(live.qualifiedCenteredAccelerationRMSG)
+        XCTAssertEqual(live.qualifiedAngularVelocityRMSDPS, 0)
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "imu-independent", archiveRevision: 1, hydrationGeneration: 1,
+            samples: [], deepFrames: [full, gyroOnly, oneAccel], clockReliable: true,
+            now: Date(timeIntervalSince1970: Double(base) + 3))
+        let query = provider.querySleepEpoch(expectedDeviceID: "imu-independent",
+            sleepSessionID: "s", epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertEqual(query.imuMovementIntensityG.value, 0)
+        XCTAssertEqual(query.imuMovementIntensityG.coverageFraction, 1.0 / 3.0, accuracy: 1e-9)
+        XCTAssertEqual(query.imuAngularVelocityDPS.coverageFraction, 1)
+        let missing = provider.querySleepEpoch(expectedDeviceID: "imu-independent",
+            sleepSessionID: "s", epochStartUnix: Int(base) + 1, epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertNil(missing.imuMovementIntensityG.value)
+        XCTAssertEqual(missing.imuMovementIntensityG.coverageFraction, 0)
+        let liveQuery = provider.queryLiveMeasurement(expectedDeviceID: "imu-independent",
+            nowUnix: Int(base) + 2, liveIMU: live)
+        XCTAssertNil(liveQuery.liveMotionIntensityG.value)
+        XCTAssertEqual(liveQuery.liveMotionIntensityG.coverageFraction, 0)
+        XCTAssertEqual(liveQuery.liveAngularVelocityDPS.value, 0)
+    }
+
     func testV21LegacySummaryRequiresRawRequalificationWithoutFalseConflict() throws {
         let frame = makeV21Frame(unix: 1_796_000_000, seq: 1)
         let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: frame))
