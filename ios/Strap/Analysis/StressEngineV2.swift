@@ -312,6 +312,31 @@ enum StressEngineV2 {
             && r.lnRMSSDMedian.isFinite && r.lnRMSSDMAD.isFinite && r.lnRMSSDMAD >= 0
     }
 
+    /// Recover current-model normalization from genuine completed-day quiet-awake
+    /// aggregates when history offload or upgrade reconciliation is still pending.
+    /// The existing daily-reference builder applies the same date and value gates
+    /// as the bounded history path. Never feed a model-1 reference to model-2 scoring.
+    static func referenceForLive(summaryReference: QuietAwakeReference?,
+                                 summaryModelVersion: Int?, priorDays: [DayMetrics],
+                                 nowUnix: Int, calendar: Calendar = .current,
+                                 reuseCalibration: Bool = true) -> QuietAwakeReference? {
+        if summaryModelVersion == modelVersion, let summaryReference,
+           validReference(summaryReference, nowUnix: nowUnix) {
+            return summaryReference
+        }
+        if reuseCalibration, let saved = loadCalibration()?.reference,
+           validReference(saved, nowUnix: nowUnix) {
+            return saved
+        }
+        // Conflicting duplicate dates cannot add calibration observations.
+        let uniqueDays = Dictionary(grouping: priorDays, by: \.dateKey).values
+            .compactMap { rows -> DayMetrics? in rows.count == 1 ? rows.first : nil }
+        guard let rebuilt = buildReference(from: [], priorDays: uniqueDays, existing: nil,
+                                           nowUnix: nowUnix, calendar: calendar),
+              validReference(rebuilt, nowUnix: nowUnix) else { return nil }
+        return rebuilt
+    }
+
     /// A provisional live HRV-based activation estimate, not a full V2
     /// historical minute. Motion is unverified; never claim high confidence.
     /// Do not bridge receipt gaps, combine transports, or score a known workout.

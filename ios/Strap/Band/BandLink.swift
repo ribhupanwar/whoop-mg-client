@@ -2476,7 +2476,7 @@ final class BandLink: NSObject, ObservableObject {
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
                 }, reuseStressCalibration: true,
                 previousSleepSessions: sessionsSnapshot, sleepCalendar: calendar,
-                priorDays: daysSnapshot,
+                priorDays: daysSnapshot, deferStressV2: true,
                 shouldContinue: { !cancellation.isCancelled }
             )
             guard !cancellation.isCancelled else { return }
@@ -2571,6 +2571,12 @@ final class BandLink: NSObject, ObservableObject {
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
             let priorV3Reference = summarySnapshotV3Reference
             let nowUnix = Int(Date().timeIntervalSince1970)
+            // Build V2 once with reconciled calibration days and canonical sleep exclusions.
+            guard !cancellation.isCancelled else { return }
+            fresh.stressEngineV2 = StressEngineV2.build(
+                samples: samples, sleepWindows: sleepWindows,
+                workoutWindows: sleepWindows + workoutWindows, priorDays: allDays,
+                nowUnix: nowUnix, calendar: calendar, reuseCalibration: true)
             let workoutSpans = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
             // V3 research uses the retained, corrected sleep sessions plus a cached 14-day
             // calibration reference so bounded 72h rolling windows still unlock V3 scoring.
@@ -2599,8 +2605,7 @@ final class BandLink: NSObject, ObservableObject {
                 cachedReference: resolvedV3Ref
             )
             guard !cancellation.isCancelled else { return }
-            // Stress Engine V2 result is computed in CaptureAnalysis.make()
-            // and persisted on fresh.stressEngineV2; no duplicate build here.
+            // V2 was built once above with reconciled days; persist that same result.
             // Durable stress persistence: store the freshly scored minutes so the
             // live and historical continuity path can replay them without a full
             // recompute. Idempotent per (modelVersion, unix); a model-version bump
@@ -2668,10 +2673,7 @@ final class BandLink: NSObject, ObservableObject {
                         daysWithCompleteOxygenCoverage.insert(day.dateKey)
                     }
                 }
-                let respiration = Respiration.estimate(segment)
-                freshDays[index].respiratoryRate = respiration.breathsPerMinute
-                freshDays[index].respiratoryWindows = respiration.windows
-                freshDays[index].respiratoryReason = respiration.reason
+                // The exact-night respiratory group is already checkpointed by DailyAnalysis.metrics.
                 let datedNights = Array(allDays.map { existing in
                     freshDays.first(where: { $0.dateKey == existing.dateKey }) ?? existing
                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
@@ -2784,6 +2786,11 @@ final class BandLink: NSObject, ObservableObject {
                            editedDays: editedDays, upgradeReconcile: upgradeReconcile,
                            daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
+                // Newly reconciled calibration can unlock the existing connection-local RR window.
+                if self.liveStressConnected {
+                    self.lastLiveStressAttemptUnix = nil
+                    self.refreshLiveStressIfNeeded(unix: Int(Date().timeIntervalSince1970))
+                }
                 if !finalFresh.latestSleepPublicationPending {
                     self.lastMorningEvaluatedTailUnix = max(self.lastMorningEvaluatedTailUnix ?? Int.min, resultTail)
                 }
@@ -3532,12 +3539,7 @@ final class BandLink: NSObject, ObservableObject {
                     ? DailyAnalysis.recoveryDay(for: session, in: DailyAnalysis.metrics(from: nightRows,
                         sex: sexSnapshot, maxHR: maxSnapshot, calendar: wakeCal, analyzedSleepSessions: [session]), calendar: wakeCal)
                     : nil
-                if nightlyDay != nil {
-                    let respiration = Respiration.estimate(nightRows)
-                    nightlyDay?.respiratoryRate = respiration.breathsPerMinute
-                    nightlyDay?.respiratoryWindows = respiration.windows
-                    nightlyDay?.respiratoryReason = respiration.reason
-                }
+                // Bounded and full analysis share the exact-night respiratory calculation.
                 // A stale row for this day must not supply another window's
                 // nightly HRV, consistency, or sleep duration.
                 var combinedDays = priorDays.filter {
@@ -4294,7 +4296,12 @@ final class BandLink: NSObject, ObservableObject {
         guard liveStressConnected else { return }
         if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
         lastLiveStressAttemptUnix = unix
-        liveStressEstimate = summary?.stressEngineV2?.reference.flatMap {
+        let currentStress = summary?.stressEngineV2
+        let reference = StressEngineV2.referenceForLive(
+            summaryReference: currentStress?.reference,
+            summaryModelVersion: currentStress?.diagnostics.modelVersion,
+            priorDays: days, nowUnix: unix)
+        liveStressEstimate = reference.flatMap {
             StressEngineV2.estimateLive(windows: liveRRSourceWindows,
                 reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)
         }
@@ -7173,7 +7180,8 @@ final class BandLink: NSObject, ObservableObject {
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
                 oxygenCoverageIsComplete: exactNightCoverage,
-                temperatureCoverageIsComplete: exactNightCoverage)
+                temperatureCoverageIsComplete: exactNightCoverage,
+                respiratoryCoverageIsComplete: exactNightCoverage)
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor

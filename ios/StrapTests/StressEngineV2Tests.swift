@@ -114,6 +114,26 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(result.reference?.calibrationDays, 14)
     }
 
+    func testReconciledPriorDaysUnlockStressWithoutASecondEarlyScoringPass() {
+        let start = 1_700_049_600
+        let rows = quietMinute(unix: start)
+        let now = start + 59
+        let early = CaptureSummary.make(samples: rows, sex: .male, maxHR: 180,
+            deferStressV2: true)
+        XCTAssertNil(early.stressEngineV2)
+        XCTAssertNil(StressEngineV2.build(samples: rows, nowUnix: now, calendar: utc).reference)
+        let days = (1...3).map { offset in
+            let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(start - offset * 86400)),
+                                          calendar: utc)
+            return DayMetrics(dateKey: key, state: "awake", restingHR: nil, lnRMSSD: nil,
+                hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+                strain: nil, steps: nil, awakeLnRMSSD: log(40), awakeRestingHR: 65)
+        }
+        let result = StressEngineV2.build(samples: rows, priorDays: days, nowUnix: now, calendar: utc)
+        XCTAssertEqual(result.reference?.calibrationDays, 3)
+        XCTAssertNotNil(result.live)
+    }
+
     // MARK: - HR-only fallback
 
     func testHROnlyFallbackWhenRRMissing() {
