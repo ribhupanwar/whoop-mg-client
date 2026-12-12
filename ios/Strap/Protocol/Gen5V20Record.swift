@@ -53,14 +53,34 @@ struct Gen5V20Record: Equatable {
     /// independent evidence of an illuminated PPG channel. Keep those raw
     /// samples and their quality counters; require a driven clean slot for
     /// the feature provider's clean 25 Hz channel claim.
-    var hasCleanDriven25HzChannel: Bool {
-        guard sampleRateHz == 25 else { return false }
-        return blocks.contains { block in
-            !block.isDarkBlock && [block.detectorA, block.detectorB].contains { detector in
+    struct Clean25HzCoverage: Equatable {
+        var drivenSlots = 0
+        var drivenBlocks = 0
+        var darkSlots = 0
+    }
+
+    /// Structural signal-quality evidence only, not an assertion of
+    /// wavelength identity, independent physiological agreement, or SpO2.
+    var clean25HzCoverage: Clean25HzCoverage {
+        var coverage = Clean25HzCoverage()
+        guard sampleRateHz == 25 else { return coverage }
+        for block in blocks {
+            let count = [block.detectorA, block.detectorB].filter { detector in
                 detector.samples.count == 25 && detector.samples.allSatisfy { $0 != nil }
                     && detector.saturatedSampleCount == 0 && !detector.isFlatline
+            }.count
+            if block.isDarkBlock {
+                coverage.darkSlots += count
+            } else {
+                coverage.drivenSlots += count
+                if count > 0 { coverage.drivenBlocks += 1 }
             }
         }
+        return coverage
+    }
+
+    var hasCleanDriven25HzChannel: Bool {
+        clean25HzCoverage.drivenSlots > 0
     }
 
     static func decode(_ bytes: [UInt8]) -> Gen5V20Record? {
