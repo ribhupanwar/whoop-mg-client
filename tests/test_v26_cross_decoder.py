@@ -1,7 +1,7 @@
 """Deterministic cross-decoder tests for the WHOOP 5 v26 optical waveform.
 
-Grounds the 24-vs-25 sample question in identical raw frames and adds the
-shuffled-record negative control requested by STRAP Phase 3 P0.3.
+Compares the canonical full wire and its exact inner payload, including CRC,
+metadata and reconstructed sample parity. Synthetic continuity is separate.
 """
 
 import unittest
@@ -9,35 +9,42 @@ import unittest
 from whoop.records import V26_SAMPLE_COUNT, decode_v26
 from whoop.research_v26_cross_decoder import (
     build_inner_v26,
-    build_noop_wire,
     continuity_ratio,
     cross_decode,
     encode_records,
     synthetic_ppg_seconds,
     _autocorr_peak_bpm,
 )
-from whoop.research_noop_v26 import parse_noop_v26_frame
+from whoop.framing import build_frame
+from whoop.research_noop_v26 import parse_v26_wire
 from tests.test_records import REAL_V26
 
 
 class CrossDecoderEquivalenceTests(unittest.TestCase):
-    def test_real_capture_25_vs_24_is_the_anchor(self):
-        strap = decode_v26(REAL_V26)
-        self.assertIsNotNone(strap)
-        self.assertEqual(len(strap.samples), V26_SAMPLE_COUNT)  # 25
-
-        # Re-encode the same 24 deltas into the NOOP wire layout.
-        deltas = [strap.samples[i + 1] - strap.samples[i] for i in range(V26_SAMPLE_COUNT - 1)]
-        wire = build_noop_wire(deltas, unix=strap.header.unix, channel=13, counter=7)
-        noop = parse_noop_v26_frame(wire, crc_validated=True)
-        self.assertIsNotNone(noop)
-        self.assertEqual(len(noop.samples_raw), 24)  # 24, no anchor
-
+    def test_real_capture_inner_and_reframed_wire_have_same_25_samples(self):
+        # The retained fixture contains an inner payload. Reframing it is
+        # a constructed CRC wrapper, not a second independent capture.
+        wire = build_frame(REAL_V26)
+        parsed = parse_v26_wire(wire)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed.deltas), 24)
+        self.assertEqual(len(parsed.samples), 25)
         result = cross_decode(REAL_V26, wire)
         self.assertIsNotNone(result)
-        self.assertTrue(result.deltas_match)
-        self.assertTrue(result.reconstruction_matches_noop_plus_anchor)
-        self.assertEqual(result.strap_sample_count, result.noop_sample_count + 1)
+        self.assertTrue(result.raw_deltas_match)
+        self.assertTrue(result.reconstruction_matches)
+        self.assertTrue(result.metadata_matches)
+        self.assertTrue(result.ambiguity_matches)
+        self.assertEqual(result.strap_sample_count, V26_SAMPLE_COUNT)
+        self.assertEqual(result.strap_sample_count, result.wire_sample_count)
+
+    def test_different_payload_and_invalid_crc_do_not_establish_parity(self):
+        changed = bytearray(REAL_V26)
+        changed[13] ^= 1
+        self.assertIsNone(cross_decode(REAL_V26, build_frame(bytes(changed))))
+        broken = bytearray(build_frame(REAL_V26))
+        broken[-1] ^= 1
+        self.assertIsNone(cross_decode(REAL_V26, bytes(broken)))
 
     def test_round_trip_inner_builder_matches_real_anchor_and_deltas(self):
         strap = decode_v26(REAL_V26)
