@@ -104,8 +104,17 @@ struct NativeECGStatus: Equatable {
     let additionalHRRaw: UInt8
     let hrvRelatedRaw: UInt16
     let reserved: UInt8
-    /// WHOOP 5.81.0 HeartKey field, native byte only. Units and unavailable
-    /// values are unverified; never substitute this for continuous Stress.
+    // Independent state bits; names describe the reference protocol, not a
+    // clinical rhythm verdict. Preserve unexpected high bits.
+    var enteredStateOneBitRaw: Bool { (stateBits & 0x01) != 0 }
+    var stateOneBitRaw: Bool { (stateBits & 0x02) != 0 }
+    var oneToTwoTransitionBitRaw: Bool { (stateBits & 0x04) != 0 }
+    var presenceBitRaw: Bool { (stateBits & 0x08) != 0 }
+    var stateReservedBitsRaw: UInt8 { stateBits & 0xF0 }
+
+    /// Legacy alias only. Current reference firmware emits a zero placeholder
+    /// here (inner 23); all 44 paired R16/R17 observations on 50.44.1.0 did
+    /// likewise. Preserve nonzero codes without interpreting them as stress.
     var heartKeyStressRaw: UInt8 { reserved }
     var heartKeyHRVRaw: UInt16 { hrvRelatedRaw }
     /// OpenStrap Labrador R17 reserves 0xFFFF for unavailable variability.
@@ -134,6 +143,12 @@ struct MGRawECGPacket: Equatable {
     struct Sample: Equatable {
         let code: Int32
         let flagsAndReserved: UInt8
+
+        // The raw sample flag and slower lead-state flag are independent.
+        // Neither establishes electrical contact or clinical signal quality.
+        var sampleFlag6Raw: Bool { (flagsAndReserved & 0x40) != 0 }
+        var leadStateFlag7Raw: Bool { (flagsAndReserved & 0x80) != 0 }
+        var reservedBitsRaw: UInt8 { flagsAndReserved & 0x3C }
     }
     let status: NativeECGStatus
     let samples: [Sample]
