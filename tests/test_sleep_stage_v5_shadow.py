@@ -147,6 +147,16 @@ class SleepStageV5ShadowTests(unittest.TestCase):
                     self.assertGreaterEqual(val, 0.0, msg=f"{src}->{tgt} negative")
                     self.assertLessEqual(val, 1.0, msg=f"{src}->{tgt} > 1")
 
+    def test_neutral_or_invalid_rem_scale_preserves_legacy_deep_budget(self):
+        for rem_scale in (1.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(rem_scale=rem_scale):
+                table = _transition_table(SleepStageShadowOptions(
+                    light_to_deep_scale=100.0, light_to_rem_scale=rem_scale))
+                self.assertAlmostEqual(table["light"]["deep"], 0.91)
+                self.assertAlmostEqual(table["light"]["rem"], 0.06)
+                self.assertAlmostEqual(table["light"]["light"], 0.0)
+                self.assertAlmostEqual(sum(table["light"].values()), 1.0)
+
     def test_shared_parity_fixture_v5_behavior_and_state3_active_vs_quiet_tail(self):
         samples = make_shared_parity_fixture()
         start = 1_795_000_020

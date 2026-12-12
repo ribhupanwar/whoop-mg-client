@@ -941,7 +941,19 @@ def _hr_window_std_swift(
 
 def _transition_table(options: SleepStageShadowOptions) -> dict[str, dict[str, float]]:
     table = {src: dict(row) for src, row in TRANSITION.items()}
-    if options.light_to_deep_scale != 1.0 or options.light_to_rem_scale != 1.0:
+    # Preserve the legacy Light-to-Deep-only budget when REM is neutral.
+    rem_scale = options.light_to_rem_scale
+    if not math.isfinite(rem_scale) or rem_scale < 0:
+        rem_scale = 1.0
+    if rem_scale == 1.0:
+        if (options.light_to_deep_scale != 1.0
+                and math.isfinite(options.light_to_deep_scale)
+                and options.light_to_deep_scale >= 0):
+            row = table["light"]
+            available = row["deep"] + row["light"]
+            row["deep"] = min(available, max(0.0, row["deep"] * options.light_to_deep_scale))
+            row["light"] = available - row["deep"]
+    else:
         row = table["light"]
         base_d = row["deep"]
         base_r = row["rem"]

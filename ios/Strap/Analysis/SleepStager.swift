@@ -1168,7 +1168,22 @@ enum SleepStager {
                                         lightToRemScale: Double = 1.0)
         -> [SleepStage: [SleepStage: Double]] {
         var table = transition
-        if (lightToDeepScale != 1.0 || lightToRemScale != 1.0), var row = table[.light] {
+        // A neutral (or invalid) REM modifier must leave the existing
+        // Light-to-Deep-only transition contract intact. In particular,
+        // saturating the Deep transition cannot consume REM probability.
+        let remScale = lightToRemScale.isFinite && lightToRemScale >= 0
+            ? lightToRemScale : 1.0
+        if remScale == 1.0 {
+            if lightToDeepScale != 1.0, lightToDeepScale.isFinite, lightToDeepScale >= 0,
+               var row = table[.light] {
+                let base = row[.deep] ?? 0
+                let available = base + (row[.light] ?? 0)
+                let next = min(available, max(0, base * lightToDeepScale))
+                row[.deep] = next
+                row[.light] = available - next
+                table[.light] = row
+            }
+        } else if var row = table[.light] {
             let baseDeep = row[.deep] ?? 0
             let baseRem = row[.rem] ?? 0
             let baseLight = row[.light] ?? 0
