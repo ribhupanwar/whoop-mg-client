@@ -65,3 +65,26 @@ Local execution (not remotely available through the present bridge):
 4. The existing diagnostics reader can then retrieve the report in bounded windows. Use the containing function entry points to inspect specific functions with the bridge's existing read-only decompiler. Review provenance and authorization before any production integration.
 
 The source was added and reviewed against documented Ghidra APIs; it has not been compiled or executed in Ghidra because the connected bridge exposes no script execution. No new live firmware source or installation success is claimed. No UI, BLE or algorithm changes in this follow-up. Do not interpret older firmware-specific community packet layouts as proof of compatibility with 50.44.1.0.
+
+### Owner-generated 5.83.0 address index
+
+The owner successfully ran StrapFirmwareIndex5830.java and supplied firmware-ghidra-index-5830.log. The reported program SHA-256 matches the pinned binary, and the scan reports 210,741 functions, symbols_complete=true and strings_complete=true. The interactor term was capped; the scan covers defined strings and symbols, not every encoded string or indirect runtime call.
+
+Executable function entries located by the index:
+- checkForFirmwareUpdate: 0x1000394d0.
+- FirmwareUpdatesInteractor matching symbol: 0x10049ac34.
+- gCurrentFirmwareFilename: 0x101c1c044.
+- gFirmwareUpdateStrapBatteryMin: 0x101c1c2cc.
+
+Representative metadata addresses (not executable entry points):
+- FirmwareUpdatesAPIService: 0x10bbe2c78.
+- FirmwareUpdatesRepository: 0x10bbe39b0.
+- FirmwareArchive: 0x10bbe2d30.
+- GenericFirmwareUpdateProcess: 0x10bbe2dc0.
+- HarvardFirmwareUpdateProcess: 0x10bbe3038.
+
+Defined string matches include startFirmwareImageTransfer at 0x109e6e1b0, transferFirmwareImage at 0x109e6e190, verifyFirmwareImage at 0x109e6e170, and processFirmwareImage at 0x109e02940 and 0x109e6e800. These are not demonstrated command payloads or callable functions.
+
+No defined symbol/string matches were reported for getFirmwareUpdateImage, reportFirmwareUpdateResult, WhoopZipArchive or firmware_updates_cache. This is not proof of absence from executable behavior. Older-version names must not be substituted as current implementations.
+
+Connected follow-up: direct decompilation at both newly located function entries, exact-name checkForFirmwareUpdate and its cross-reference query returned bridge execution errors. The pinned project remains reported ready and the prior analysis job complete. The owner may still have CodeBrowser open; a project lock is a hypothesis, not an established cause. Close only the local Ghidra project/CodeBrowser before repeating read-only headless queries. No new authorized provider, package download, firmware writer or physical update has been established. No firmware or algorithm code changed in this documentation update.
