@@ -656,17 +656,8 @@ struct HomeView: View {
 
     private var strain: Double? {
         if dayOffset != 0 { return selectedHistoricalScores?.strain }
-        // Keep the Home ring consistent with the daily Strain History bar while
-        // updating reactively in real time as live heart rate is streamed.
-        let today = JournalStore.dayKey(for: Date())
-        let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
-        if store.band.liveDayStrainDateKey == today, let live = store.band.liveDayStrain {
-            if let batch = batchStrain {
-                return max(batch, live)
-            }
-            return live
-        }
-        return batchStrain
+        // Same date-scoped local source as Strain detail, trends and widget.
+        return store.currentLocalStrain()
     }
 
     private func trioItem(label: String, text: String, progress: Double?, color: Color, ringSize: CGFloat) -> some View {
