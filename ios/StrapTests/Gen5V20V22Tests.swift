@@ -160,6 +160,69 @@ final class Gen5V20V22Tests: XCTestCase {
             from: JSONSerialization.data(withJSONObject: legacy)).liveOpticalEvidence)
     }
 
+    func testLiveV20CoverageSeparatesDrivenBlocksFromDarkControlAndLegacyTotals() throws {
+        var wire = [UInt8](repeating: 0, count: 2128)
+        wire[0] = 0x2B
+        wire[1] = 20
+        wire[15] = 25
+        // Synthetic layout matching the observed three populated groups.
+        // Raw personal ADC samples are not copied into fixtures.
+        for block in [0, 3, 4] {
+            let start = 17 + 422 * block
+            wire[start + 1] = 25
+            wire[start + 3] = block == 3 ? 0 : 100
+            for i in 0..<25 {
+                wire[start + 22 + i * 4] = UInt8(100 + i)
+                wire[start + 222 + i * 4] = UInt8(200 + i)
+            }
+        }
+        // One detector rails; its paired detector remains qualified.
+        wire.replaceSubrange(239..<243, with: [0xFF, 0xFF, 0x07, 0])
+        let driven = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertEqual(driven.clean25HzCoverage.drivenSlots, 3)
+        XCTAssertEqual(driven.clean25HzCoverage.drivenBlocks, 2)
+        XCTAssertEqual(driven.clean25HzCoverage.darkSlots, 2)
+        XCTAssertTrue(driven.hasCleanDriven25HzChannel)
+
+        var diagnostics = RawPipelineDiagnostics()
+        diagnostics.recordLiveOptical(driven)
+        wire[17 + 422 * 4 + 3] = 0
+        let oneBlock = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertEqual(oneBlock.clean25HzCoverage.drivenBlocks, 1)
+        diagnostics.recordLiveOptical(oneBlock)
+        wire[17 + 3] = 0
+        let darkOnly = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertFalse(darkOnly.hasCleanDriven25HzChannel)
+        XCTAssertEqual(darkOnly.clean25HzCoverage.darkSlots, 5)
+        diagnostics.recordLiveOptical(darkOnly)
+        wire[15] = 50
+        diagnostics.recordLiveOptical(try XCTUnwrap(Gen5V20Record.decodeLive(wire)))
+
+        let evidence = try XCTUnwrap(diagnostics.liveOpticalEvidence)
+        let coverage = try XCTUnwrap(evidence.slotCoverage)
+        XCTAssertEqual(coverage.observedFrames, 4)
+        XCTAssertEqual(coverage.frames25Hz, 3)
+        XCTAssertEqual(coverage.cleanDrivenSlots, 4)
+        XCTAssertEqual(coverage.cleanDarkSlots, 11)
+        XCTAssertEqual(coverage.framesWithTwoDrivenBlocks, 1)
+        XCTAssertEqual(evidence.cleanDriven25HzFrames, 2)
+        let encoded = try JSONEncoder().encode(diagnostics)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self, from: encoded), diagnostics)
+
+        var oldJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var oldOptical = try XCTUnwrap(oldJSON["liveOpticalEvidence"] as? [String: Any])
+        oldOptical.removeValue(forKey: "slotCoverage")
+        oldJSON["liveOpticalEvidence"] = oldOptical
+        var restored = try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONSerialization.data(withJSONObject: oldJSON))
+        XCTAssertNil(restored.liveOpticalEvidence?.slotCoverage)
+        restored.recordLiveOptical(driven)
+        XCTAssertEqual(restored.liveOpticalEvidence?.quality.frames, 5)
+        XCTAssertEqual(restored.liveOpticalEvidence?.cleanDriven25HzFrames, 3)
+        XCTAssertEqual(restored.liveOpticalEvidence?.slotCoverage?.observedFrames, 1)
+        XCTAssertEqual(restored.liveOpticalEvidence?.slotCoverage?.cleanDrivenSlots, 3)
+    }
+
     func testGen5V20RejectsInvalidLengthOrVersion() {
         var bytes = [UInt8](repeating: 0, count: 2128)
         bytes[0] = 0x2F
