@@ -618,7 +618,8 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
                 let gyroText = motion.qualifiedAngularVelocityRMSDPS.map { String(format: "%.1f °/s", $0) }
                     ?? (motion.gyroRailSampleCount.map { $0 > 0 } == true ? "unqualified (rail samples)" : "unavailable")
-                Text(String(format: "Centered acceleration RMS %.3f g", motion.centeredAccelerationRMSG) + " · gyro RMS " + gyroText)
+                let accelText = motion.qualifiedCenteredAccelerationRMSG.map { String(format: "%.3f g", $0) } ?? "unavailable"
+                Text("Centered acceleration RMS " + accelText + " · gyro RMS " + gyroText)
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let metadata = motion.rawMetadata {
