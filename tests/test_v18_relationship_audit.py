@@ -246,6 +246,39 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertIn(expected_cohort, report["firmware_marker_cohorts"])
             self.assertEqual(report["firmware_marker_cohorts"][expected_cohort]["v18_occurrences"], 1)
 
+    def test_spo2_classification_and_multirevision_wire_counters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a = bytearray(v18())
+            a[74] = 95  # pct
+            b = bytearray(v18())
+            b[74] = 0x80  # saturated
+            c_rec = bytearray(v18())
+            c_rec[74] = 0x20  # diagnostic
+            v26 = bytearray(76)
+            v26[0], v26[1] = 0x2F, 26
+            v20 = bytearray(2128)
+            v20[0], v20[1] = 0x2B, 20
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(
+                    "captures/multi.jsonl",
+                    jsonl(
+                        raw(build_frame(a)),
+                        raw(build_frame(b)),
+                        raw(build_frame(c_rec)),
+                        raw(build_frame(v26)),
+                        raw(build_frame(v20)),
+                    ),
+                )
+            report = audit_archive(path)
+            self.assertTrue(report["complete"])
+            t = report["totals"]
+            self.assertEqual(t["spo2_b74_pct"], 1)
+            self.assertEqual(t["spo2_b74_saturated"], 1)
+            self.assertEqual(t["spo2_b74_diagnostic"], 1)
+            self.assertEqual(t["v26_occurrences"], 1)
+            self.assertEqual(t["v20_occurrences"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

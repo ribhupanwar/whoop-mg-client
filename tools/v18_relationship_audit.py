@@ -78,6 +78,15 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
         counts[name + "_active_matches"] += int(bool(a or b) and a == b)
     counts["b27_bit4_set"] += int(bool((inner[27] >> 4) & 1))
     counts["b27_bit7_set"] += int(bool((inner[27] >> 7) & 1))
+    spo2_raw = inner[74]
+    if spo2_raw == 0:
+        counts["spo2_b74_absent"] += 1
+    elif 70 <= spo2_raw <= 100:
+        counts["spo2_b74_pct"] += 1
+    elif spo2_raw & 0x80:
+        counts["spo2_b74_saturated"] += 1
+    else:
+        counts["spo2_b74_diagnostic"] += 1
     declared = inner[15]
     # This is a raw structural observation, not a physiological RR validity test.
     rr = 1 <= declared <= 4 and any(
@@ -178,6 +187,16 @@ class MemberAudit:
                 relationship_counts(inner, self.counts)
                 for offset in OFFSETS:
                     self.histograms[offset][inner[offset]] += 1
+            elif len(inner) == 76 and inner[:2] == b"\x2f\x1a":
+                self.counts["v26_occurrences"] += 1
+            elif len(inner) == 2128 and inner[0] in (0x2F, 0x2B) and inner[1] == 20:
+                self.counts["v20_occurrences"] += 1
+            elif len(inner) == 1232 and inner[0] in (0x2F, 0x2B) and inner[1] == 21:
+                self.counts["v21_occurrences"] += 1
+            elif len(inner) == 176 and inner[:2] == b"\x2f\x16":
+                self.counts["v22_occurrences"] += 1
+            elif len(inner) >= 13 and inner[0] == 0x2B and inner[1] in (16, 17):
+                self.counts[f"r{inner[1]}_ecg_occurrences"] += 1
 
     def json_record(self, obj):
         if not isinstance(obj, dict):

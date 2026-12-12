@@ -47,8 +47,8 @@ From `live-optical-r20_20261211_232605.log` (90 physical `0x2B` Rev 20 frames = 
 
 ---
 
-## 3. Exact Controlled Physical Experiments Required
+## 3. Exact Controlled Physical Experiments Required (Safe Protocol Only)
 
-1. **Optical Wavelength Assignment (`ledASource` 1/2/3/4):** Record 30s R20 (`0x2B`) under dark cover, then expose the optical window sequentially to narrowband green (~525 nm), red (~660 nm), and IR (~940 nm) sources (or inspect illuminated LED color visually per active `ledASource` during `START_RAW_DATA` optical capture) to map `ledASource` codes `1, 2, 3, 4` to physical wavelengths without guessing.
-2. **SpO2 Ratio-of-Ratios Calibration:** Paired simultaneous R20 (`0x2B`, with both red & IR blocks active) + V18 (`inner[74]`) + FDA-cleared fingertip pulse oximeter across controlled breath-hold desaturation (e.g. 99% -> 90% SpO2).
-3. **V18 Active Cardiac Bitfields (`inner[26–27]` low 12b / bit 12 / bit 15, `inner[24]` bit 6–7, `inner[97]`):** Controlled 10-minute capture with timestamped transitions: (a) seated rest with reference ECG, (b) deliberate strap lift / ambient light saturation (to trigger `statusWord` slot 0/2 upper nibble and `inner[97]`), (c) brisk walking transition (to trigger `inner[56]` `0x00 <-> 0x10` step override), and (d) off-wrist -> on-wrist settle.
+1. **Optical Wavelength Assignment (`ledASource` 1/2/3/4):** Record 30s R20 (`0x2B`) under dark cover, then inspect illuminated LED color / narrowband response per active `ledASource` during `START_RAW_DATA` optical capture to map `ledASource` codes `1, 2, 3, 4` to physical wavelengths without guessing.
+2. **Simultaneous Resting SpO2 Reference Observation:** Paired simultaneous R20 (`0x2B`) + V18 (`inner[74]`) + FDA-cleared fingertip pulse oximeter during **normal resting breathing** and overnight sleep only. **Never deliberately induce oxygen desaturation.**
+3. **V18 Active Cardiac Bitfields (`inner[26–27]` low 12b / bit 12 / bit 15, `inner[24]` bit 6–7, `inner[97]`):** Controlled 10-minute capture with timestamped transitions: (a) normal resting breathing with simultaneous fingertip pulse oximeter / reference ECG, (b) safe off-wrist -> on-wrist transitions and ambient light exposure (to observe `statusWord` slot 0/2 upper nibble and `inner[97]`), and (c) ordinary walking transition (to observe `inner[56]` `0x00 <-> 0x10` step override).
