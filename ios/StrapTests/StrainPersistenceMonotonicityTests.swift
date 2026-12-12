@@ -41,6 +41,23 @@ final class StrainPersistenceMonotonicityTests: XCTestCase {
                        "A partial sync tail must never overwrite a legacy row's higher daily strain downward")
     }
 
+    func testCanonicalRecomputationDoesNotUseIncompleteSleepRHRWithoutAwakeReference() {
+        var previous = makeDay(strain: 7.2, zoneSeconds: [600, 0, 0, 0, 0],
+                               zoneStart: 1_796_700_000, zoneEnd: 1_796_700_600)
+        var fresh = makeDay(strain: nil)
+        previous.sleepDurationReliable = false
+        fresh.sleepDurationReliable = false
+        var queried = false
+        let result = DailyAnalysis.reconcilingCanonicalStrain(
+            [fresh], against: [previous], sleepSessions: [], maxHR: 185
+        ) { _, _ in
+            queried = true
+            return []
+        }
+        XCTAssertFalse(queried, "Unqualified anchors must stop canonical recomputation")
+        XCTAssertEqual(result, [fresh])
+    }
+
     func testPartialSyncWithHigherStrainAdvancesMonotonically() {
         let previous = makeDay(strain: 4.2, zoneSeconds: [3600, 600, 0, 0, 0], zoneStart: 1_796_695_000, zoneEnd: 1_796_710_000)
         // Fresh sync covers afternoon workout (higher strain 12.6, different start)

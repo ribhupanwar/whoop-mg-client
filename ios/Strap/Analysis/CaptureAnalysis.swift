@@ -480,8 +480,8 @@ enum DailyAnalysis {
                 var respirationRecipe: Int = 5
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
-                // 3: use verified overnight RHR fallback even when sleepDurationReliable is false
-                // and invalidate previously persisted 0.0/truncated strain checkpoints.
+                // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
+                // Preserve the established reliable-night / quiet-awake Strain anchor gate.
                 var strainRecipe: Int = 3
                 var temperaturePersistenceRecipe: Int = 1
                 let key: String
@@ -567,9 +567,9 @@ enum DailyAnalysis {
             mark("awake HRV; starting awake RHR")
             let awakeResting = Hrv.restingHeartRate(awakeDaySamples, windowS: 300)
             mark("awake RHR")
-            // Prefer verified overnight RHR when available; fall back to
-            // quiet-awake resting HR when no overnight RHR is present.
-            let strainResting = resting ?? awakeResting
+            // Incomplete sleep RHR may calibrate zones, but Strain requires
+            // reliable overnight RHR or an independently observed quiet-awake reference.
+            let strainResting = (sleepReliable ? resting : nil) ?? awakeResting
             var strain: Double?
             var zoneSeconds: [Int]?
             let zoneSamples = awakeDaySamples.filter { $0.wearing && (35...220).contains($0.heartRate) }
@@ -710,7 +710,12 @@ enum DailyAnalysis {
                   let interval = calendar.dateInterval(of: .day, for: dayDate) else {
                 return fresh
             }
-            let rhr = fresh.restingHR ?? previous.restingHR ?? fresh.awakeRestingHR ?? previous.awakeRestingHR
+            // Canonical archive recomputation must honor the same quality gate
+            // as DailyAnalysis.metrics, including on legacy/partial nights.
+            let rhr = (fresh.sleepDurationReliable == true ? fresh.restingHR : nil)
+                ?? fresh.awakeRestingHR
+                ?? (previous.sleepDurationReliable == true ? previous.restingHR : nil)
+                ?? previous.awakeRestingHR
             guard let rhr, rhr.isFinite, rhr > 0, maxHR > rhr else { return fresh }
             let dayStart = Int(interval.start.timeIntervalSince1970.rounded(.down))
             let dayEnd = Int(interval.end.timeIntervalSince1970.rounded(.up)) - 1
