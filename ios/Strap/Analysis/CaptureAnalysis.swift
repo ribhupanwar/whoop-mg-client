@@ -477,7 +477,8 @@ enum DailyAnalysis {
                 // 3: PR #543 last-valid-beat continuity; 4: restrict empty-RR bridging
                 // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
                 // 5: persist the exact-night estimator result in the daily checkpoint.
-                var respirationRecipe: Int = 5
+                // 6: PR #594 corroborated long-night RSA consensus; retry cached refusals.
+                var respirationRecipe: Int = 6
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 var strainRecipe: Int = 2
