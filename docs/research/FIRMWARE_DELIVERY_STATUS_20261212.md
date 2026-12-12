@@ -34,3 +34,18 @@ Fresh 5.83.0 Ghidra/IPA inspection could not run because the STRAP-PC tunnel is 
 4. Test on a dedicated spare device before enabling hardware installation. No automatic flashing, downgrade, erase or entitlement manipulation. Existing local simulator and draft #580 remain separate.
 
 Native tests and physical validation required. The STRAP-PC tunnel was offline during this change. No BLE, sync, physiological algorithm or firmware write changes.
+
+## Connected PC follow-up — WHOOP 5.83.0 build 805928
+
+STRAP-PC v1.3.0 and Ghidra 12.2 connected. Reused the read-only existing project (210,741 functions), main ARM64 binary SHA-256 `c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e`. This supersedes the earlier connectivity blocker, but does not establish OTA availability.
+
+Direct 5.83.0 evidence:
+- All 6,753 ZIP member names were paged through. `WhoopFirmwareUpdate_WhoopFirmwareUpdate.bundle/LocalizedStrings/en/WhoopFirmwareUpdateStrings.strings` (3,280 bytes) and `WhoopLocalNotifications_WhoopLocalNotifications.bundle/LocalizedStrings/en/WhoopFirmwareUpdateNotificationsStrings.strings` (1,104 bytes) exist under Payload/Whoop.app. Contents not read. Root members StartFirmwareLoad, LoadFirmwareData and ProcessFirmwareImage are each 20 bytes; their names and sizes alone establish neither firmware image nor executable command semantics.
+- Ghidra exact-name decompilation of `gFirmwareUpdateStrapBatteryMin`, entry `0x101c1c2cc`, returned `0x14` (20). This agrees with the published initial charge guidance. The official support guide separately recommends charging to at least 50% before retrying. The independent STRAP lab retains its more conservative threshold and no write capability.
+- Exact-name lookups for startFirmwareImageTransfer, processFirmwareImage, transferFirmwareImageChunk and verifyFirmwareImage did not resolve; these may be enum cases, inlined functions or stripped/mangled names rather than callable function symbols.
+
+Older repository evidence is useful solely as a search index, not as current address or transport proof: docs/research/whoop_5802/strings_5802.json records FirmwareUpdatesInteractor.swift, GenericFirmwareUpdateProcess.swift, Publisher+waitForDeviceToDisconnect.swift and Publisher+processFirmwareImage.swift. docs/research/phase17/ghidra_ui_strings.json records a firmware_updates_cache name and a transfer publisher source path. Relocate in 5.83.0 instead of reusing old addresses.
+
+The current bridge has inventory and exact function/address/xref access, but no general symbol/string enumeration or allowed IPA localization read. A local operator should export a bounded, read-only firmware-specific symbol/string index (addresses, enclosing function and non-secret metadata only) from the pinned project; use it to follow the availability, package validation and update lifecycle. Do not export credentials, signing keys, private account identifiers or unredacted signed URLs. No authorized package source was established, and no image was downloaded or flashed. Do not infer an entitlement or manufacture a package from an app resource.
+
+Official public guide: https://support.whoop.com/s/article/WHOOP-3-0-and-4-0-How-to-Update-Your-Product-s-Firmware . OpenStrap release notes https://github.com/OpenStrap/edge/releases describe a user-supplied-image installer, explicitly not providing or downloading images. That implementation does not resolve authorized delivery. Keep manufacturer trust, exact hardware compatibility, fresh session evidence, exclusive transport and physical spare-device acceptance as release gates. No changes to the known-working band.
