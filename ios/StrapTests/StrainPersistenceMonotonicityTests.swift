@@ -70,7 +70,7 @@ final class StrainPersistenceMonotonicityTests: XCTestCase {
                 stepCounter: nil, stepCadence: nil, activityClass: 0,
                 skinTempC: nil, tempAux1C: nil, tempAux2C: nil,
                 sleepStateByte: nil, sleepState: 0, cardiacFlags: nil, hrQualityFlags: nil,
-                spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .none,
+                spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
                 signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
             )
         }
