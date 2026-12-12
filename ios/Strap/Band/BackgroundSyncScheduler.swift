@@ -25,6 +25,34 @@ final class BackgroundSyncCompletionGate {
     }
 }
 
+/// Pure background execution budget guard matching WHOOP's `backgroundTimeRemaining`
+/// protection so non-`BGProcessingTask` background wakeups do not start or continue
+/// historical transfers that iOS will suspend mid-burst.
+enum BackgroundHistoryBudgetPolicy {
+    static let minimumStartTimeRemaining: TimeInterval = 15.0
+    static let abortTimeRemainingThreshold: TimeInterval = 5.0
+
+    static func canStartHistoryDrain(
+        isForeground: Bool,
+        hasActiveBGProcessingTask: Bool,
+        backgroundTimeRemaining: TimeInterval
+    ) -> Bool {
+        if isForeground || hasActiveBGProcessingTask { return true }
+        guard !backgroundTimeRemaining.isNaN, backgroundTimeRemaining.isFinite else { return true }
+        return backgroundTimeRemaining >= minimumStartTimeRemaining
+    }
+
+    static func shouldAbortActiveDrain(
+        isForeground: Bool,
+        hasActiveBGProcessingTask: Bool,
+        backgroundTimeRemaining: TimeInterval
+    ) -> Bool {
+        if isForeground || hasActiveBGProcessingTask { return false }
+        guard !backgroundTimeRemaining.isNaN, backgroundTimeRemaining.isFinite else { return false }
+        return backgroundTimeRemaining <= abortTimeRemainingThreshold
+    }
+}
+
 /// Opportunistic BGProcessingTask scheduler for background BLE history sync.
 /// iOS decides when to grant background execution; force-quit apps are not woken.
 final class BackgroundSyncScheduler {

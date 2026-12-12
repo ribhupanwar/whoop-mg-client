@@ -6,6 +6,9 @@ final class ReconnectBackoffPolicyTests: XCTestCase {
 
     func testFirstAuthenticatedDropAndFastFailurePolicy() {
         XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: false, attempt: 1), 0)
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: true, attempt: 1), 1)
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: true, attempt: 2), 2)
+        XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: true, attempt: 6), 30)
         XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: true, attempt: 1), 30)
         XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: false, fastFailure: false, attempt: 1), 0)
         XCTAssertFalse(ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: 599))

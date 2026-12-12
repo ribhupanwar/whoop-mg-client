@@ -575,4 +575,60 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         gate.noteSubscriptionState(BandUUID.commandFrom, isNotifying: true)
         XCTAssertTrue(gate.isSubscriptionReadyForHelloConfirmation)
     }
+
+    func testBackgroundHistoryBudgetPolicyGuardsLowRemainingTimeOutsideBGTask() {
+        // Foreground and active BGProcessingTask are always permitted to start and never aborted by short backgroundTimeRemaining.
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
+            isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 2.0
+        ))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
+            isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 2.0
+        ))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 1.0
+        ))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 1.0
+        ))
+
+        // Unlimited / greatestFiniteMagnitude backgroundTimeRemaining is permitted.
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
+            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .greatestFiniteMagnitude
+        ))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .greatestFiniteMagnitude
+        ))
+
+        // Short non-BGProcessingTask background wakeups defer start below 15s and abort active drain at/below 5s.
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
+            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 14.9
+        ))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
+            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 15.0
+        ))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5.1
+        ))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5.0
+        ))
+    }
+
+    func testHardwareBootAndFlashInitEventsUpdateDiagnosticsSafely() throws {
+        let band = BandLink(restoreIdentifier: nil)
+        let bootPacket = try XCTUnwrap(BandHardwareEventPacket.decode([
+            0x30, 0x01, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]))
+        XCTAssertEqual(bootPacket.event, .boot)
+        band.handleHardwareEventPacket(bootPacket, innerType: 0x30)
+
+        let flashPacket = try XCTUnwrap(BandHardwareEventPacket.decode([
+            0x30, 0x02, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]))
+        XCTAssertEqual(flashPacket.event, .flashInitComplete)
+        band.handleHardwareEventPacket(flashPacket, innerType: 0x30)
+
+        XCTAssertNil(band.liveHeartRate)
+        XCTAssertFalse(band.hasIncompleteHistory)
+    }
 }

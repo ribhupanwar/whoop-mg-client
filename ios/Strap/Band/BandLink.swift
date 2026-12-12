@@ -307,6 +307,11 @@ final class BandLink: NSObject, ObservableObject {
 
     private func handleHistoryMemoryPressure() {
         cancelHistoricalBackfill()
+        if drainStartedAt != nil, backgroundSyncCompletion == nil {
+            BLEDiagnosticLog.shared.log("app backgrounded during active drain; sending non-trimming abort")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "app entered background", restoreConnectedState: false)
+        }
         archiveWriter.discardExtendedHydration()
         if let first = retainedHistoricalSamples.first, let last = retainedHistoricalSamples.last,
            Double(last.unix) - Double(first.unix) > Double(SleepUpgradeReconciliation.steadyHydrationWindowSeconds) {
@@ -2063,6 +2068,11 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         cancelHistoricalBackfill()
+        if drainStartedAt != nil, backgroundSyncCompletion == nil {
+            BLEDiagnosticLog.shared.log("app backgrounded during active drain; sending non-trimming abort")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "app entered background", restoreConnectedState: false)
+        }
         // Exclude recently created or recently closed captures. Future captures
         // must acquire their own runtime source registration.
         let cutoff = Date().addingTimeInterval(-300)
@@ -2343,6 +2353,11 @@ final class BandLink: NSObject, ObservableObject {
         // Repeated settings, recovery and drain callbacks request one follow-up,
         // rather than queueing multiple full-night analyses behind stale work.
         cancelHistoricalBackfill()
+        if drainStartedAt != nil, backgroundSyncCompletion == nil {
+            BLEDiagnosticLog.shared.log("app backgrounded during active drain; sending non-trimming abort")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "app entered background", restoreConnectedState: false)
+        }
         cancelDeepReport()
         guard !isAnalyzingHistory else {
             metricsRefreshPending = true
@@ -3218,6 +3233,11 @@ final class BandLink: NSObject, ObservableObject {
             break
         }
         cancelHistoricalBackfill()
+        if drainStartedAt != nil, backgroundSyncCompletion == nil {
+            BLEDiagnosticLog.shared.log("app backgrounded during active drain; sending non-trimming abort")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "app entered background", restoreConnectedState: false)
+        }
         lastMorningPassAt = now
         morningPassRunning = true
         morningPassPending = false
@@ -4769,6 +4789,11 @@ final class BandLink: NSObject, ObservableObject {
             recoveryCancellation?.cancel()
         }
         cancelHistoricalBackfill()
+        if drainStartedAt != nil, backgroundSyncCompletion == nil {
+            BLEDiagnosticLog.shared.log("app backgrounded during active drain; sending non-trimming abort")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "app entered background", restoreConnectedState: false)
+        }
         if isAnalyzingHistory {
             metricsRefreshPending = true
             analysisCancellation?.cancel()
@@ -5358,6 +5383,20 @@ final class BandLink: NSObject, ObservableObject {
             lastMessage = historySyncError ?? "WHOOP handshake pending"
             return
         }
+        #if canImport(UIKit)
+        let bgRemaining = UIApplication.shared.backgroundTimeRemaining
+        if !BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
+            isForeground: historyForegroundActive,
+            hasActiveBGProcessingTask: backgroundSyncCompletion != nil,
+            backgroundTimeRemaining: bgRemaining
+        ) {
+            BLEDiagnosticLog.shared.log("history drain deferred: backgroundTimeRemaining=\(String(format: "%.1f", bgRemaining))s")
+            BackgroundSyncScheduler.shared.scheduleIfPermitted(
+                isPaired: preferredBandID != nil && !explicitlyDisconnected
+            )
+            return
+        }
+        #endif
         startDraining()
     }
 
@@ -5495,6 +5534,11 @@ final class BandLink: NSObject, ObservableObject {
             recoveryCancellation?.cancel()
         }
         cancelHistoricalBackfill()
+        if drainStartedAt != nil, backgroundSyncCompletion == nil {
+            BLEDiagnosticLog.shared.log("app backgrounded during active drain; sending non-trimming abort")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "app entered background", restoreConnectedState: false)
+        }
         hasIncompleteHistory = true
         UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
         historyCompletionReceived = false
@@ -6150,6 +6194,19 @@ final class BandLink: NSObject, ObservableObject {
         let idle = now.timeIntervalSince(lastFrameAt ?? started)
         let elapsed = now.timeIntervalSince(started)
         guard historyAbortReason == nil else { return }
+        #if canImport(UIKit)
+        let bgRemaining = UIApplication.shared.backgroundTimeRemaining
+        if BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: historyForegroundActive,
+            hasActiveBGProcessingTask: backgroundSyncCompletion != nil,
+            backgroundTimeRemaining: bgRemaining
+        ) {
+            BLEDiagnosticLog.shared.log("aborting active history drain: backgroundTimeRemaining=\(String(format: "%.1f", bgRemaining))s")
+            sendHistoricalAbortIfConnected()
+            finishDrain(reason: "background time remaining low", restoreConnectedState: false)
+            return
+        }
+        #endif
         enqueueInitialHistoryRequestIfReady(now: now)
         resumeDeferredHistoryStartupControls()
         if captureWriter?.acceptsWrites != true {
@@ -8479,6 +8536,17 @@ final class BandLink: NSObject, ObservableObject {
         case UInt16(BandHardwareEvent.doubleTap.rawValue):
             lastDoubleTapAt = Date()
             BLEDiagnosticLog.shared.log("doubleTap registered (hardware event 0x0E)")
+        case UInt16(BandHardwareEvent.boot.rawValue) where innerType == 0x30:
+            imuProducerActive = false
+            pendingPipelineDiagnostics.recordDecoded("hardware_boot")
+            BLEDiagnosticLog.shared.log("hwEvent boot observed (0x0F); volatile producer state cleared")
+        case UInt16(BandHardwareEvent.flashInitComplete.rawValue) where innerType == 0x30:
+            pendingPipelineDiagnostics.recordDecoded("flash_init_complete")
+            BLEDiagnosticLog.shared.log("hwEvent flashInitComplete observed (0x1C)")
+            if status.isReady, drainStartedAt == nil, !historyPersistenceStalled, !isSavingHistory,
+               hasIncompleteHistory || historyRecoveryPending {
+                refreshAutomaticHistoryIfDue()
+            }
         case UInt16(BandHardwareEvent.pairingMode.rawValue):
             // An observed protocol event, not a direct measurement of LED light.
             lastPairingModeEventAt = Date()

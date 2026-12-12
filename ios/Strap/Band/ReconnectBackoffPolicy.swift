@@ -27,6 +27,7 @@ public enum ReconnectBackoffPolicy {
     public static func reconnectDelay(wasAuthenticated: Bool, fastFailure: Bool,
                                       attempt: Int) -> TimeInterval {
         if fastFailure && !wasAuthenticated { return 30 }
+        if fastFailure && wasAuthenticated { return delay(forAttempt: attempt) }
         // A saved peripheral's long-lived pending request is the reconnect
         // mechanism, including after a non-fast failed connection.
         return 0
