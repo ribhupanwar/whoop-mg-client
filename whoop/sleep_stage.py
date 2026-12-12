@@ -33,7 +33,7 @@ as a clinical reading.
 from __future__ import annotations
 
 import statistics
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 import math
 from statistics import median
@@ -615,6 +615,370 @@ def stage_sleep(samples: list[V18Sample], period: SleepPeriod) -> SleepStaging:
 
     result = SleepStaging(segments=segments, epochs=hr_epochs, hr_coverage=coverage,
                           reason=coverage_reason)
+    for segment in segments:
+        minutes = segment.minutes
+        if segment.stage == "deep":
+            result.deep_min += minutes
+        elif segment.stage == "light":
+            result.light_min += minutes
+        elif segment.stage == "rem":
+            result.rem_min += minutes
+        elif segment.stage == "wake":
+            result.wake_min += minutes
+    return result
+
+
+@dataclass(frozen=True)
+class SleepStageShadowOptions:
+    """Opt-in shadow-mode sleep staging options mirroring Swift `SleepStager.V2Options`.
+
+    All defaults reproduce production V1 behavior. Non-default presets
+    (`candidate_v4_quality_gated`, `candidate_v5`) run strictly in shadow mode
+    until promoted through multi-night validation.
+    """
+
+    missing_flatness_neutral: bool = False
+    midrank_flatness_rank: bool = False
+    autonomic_ratio_weight: float = 0.0
+    quiet_wake_corroborated_v4: bool = False
+    state3_wake_override: bool = False
+    min_nn_coverage: float = 0.0
+    rmssd_requires_quiescence: bool = False
+    light_to_deep_scale: float = 1.0
+    deep_to_light_scale: float = 1.0
+    light_to_rem_scale: float = 1.0
+    rem_clock_prior_scale: float = 1.0
+
+    @classmethod
+    def candidate_v4_quality_gated(cls) -> "SleepStageShadowOptions":
+        return cls(
+            missing_flatness_neutral=True,
+            midrank_flatness_rank=True,
+            autonomic_ratio_weight=0.45,
+            quiet_wake_corroborated_v4=True,
+            state3_wake_override=True,
+            min_nn_coverage=0.5,
+            rmssd_requires_quiescence=True,
+        )
+
+    @classmethod
+    def candidate_v5(cls) -> "SleepStageShadowOptions":
+        """V5 shadow candidate: V4 quality-gated + REM/Deep consolidation."""
+        return cls(
+            missing_flatness_neutral=True,
+            midrank_flatness_rank=True,
+            autonomic_ratio_weight=0.45,
+            quiet_wake_corroborated_v4=True,
+            state3_wake_override=True,
+            min_nn_coverage=0.5,
+            rmssd_requires_quiescence=True,
+            light_to_rem_scale=0.5,
+            rem_clock_prior_scale=0.5,
+            deep_to_light_scale=0.75,
+        )
+
+
+def _transition_table(options: SleepStageShadowOptions) -> dict[str, dict[str, float]]:
+    table = {src: dict(row) for src, row in TRANSITION.items()}
+    if options.light_to_deep_scale != 1.0 or options.light_to_rem_scale != 1.0:
+        row = table["light"]
+        base_d = row["deep"]
+        base_r = row["rem"]
+        budget = base_d + base_r + row["light"]
+        nd = max(0.0, base_d * options.light_to_deep_scale) if math.isfinite(options.light_to_deep_scale) and options.light_to_deep_scale >= 0 else base_d
+        nr = max(0.0, base_r * options.light_to_rem_scale) if math.isfinite(options.light_to_rem_scale) and options.light_to_rem_scale >= 0 else base_r
+        outgoing = nd + nr
+        if outgoing > budget and outgoing > 0:
+            scale = budget / outgoing
+            row["deep"] = nd * scale
+            row["rem"] = nr * scale
+            row["light"] = 0.0
+        else:
+            row["deep"] = nd
+            row["rem"] = nr
+            row["light"] = budget - outgoing
+    if options.deep_to_light_scale != 1.0 and math.isfinite(options.deep_to_light_scale) and options.deep_to_light_scale >= 0:
+        row = table["deep"]
+        base_l = row["light"]
+        available = base_l + row["deep"]
+        nl = min(available, max(0.0, base_l * options.deep_to_light_scale))
+        row["light"] = nl
+        row["deep"] = available - nl
+    return table
+
+
+def _viterbi_with_table(emissions: list[dict[str, float]], table: dict[str, dict[str, float]]) -> list[str]:
+    if not emissions:
+        return []
+    log_transition = {
+        source: {target: math.log(max(value, 1e-9)) for target, value in row.items()}
+        for source, row in table.items()
+    }
+    scores = dict(emissions[0])
+    back: list[dict[str, str]] = []
+    for index in range(1, len(emissions)):
+        new_scores: dict[str, float] = {}
+        pointers: dict[str, str] = {}
+        for stage in STAGE_NAMES:
+            best_prev = STAGE_NAMES[0]
+            best = scores[best_prev] + log_transition[best_prev][stage]
+            for previous in STAGE_NAMES[1:]:
+                value = scores[previous] + log_transition[previous][stage]
+                if value > best:
+                    best = value
+                    best_prev = previous
+            new_scores[stage] = best + emissions[index][stage]
+            pointers[stage] = best_prev
+        scores = new_scores
+        back.append(pointers)
+    last = max(STAGE_NAMES, key=lambda st: scores[st])
+    path = [last]
+    for pointers in reversed(back):
+        last = pointers[last]
+        path.append(last)
+    path.reverse()
+    return path
+
+
+def stage_sleep_shadow(
+    samples: list[V18Sample],
+    period: SleepPeriod,
+    options: SleepStageShadowOptions | None = None,
+) -> SleepStaging:
+    """Shadow-mode four-stage sleep stager mirroring Swift `SleepStager.V2Options`.
+
+    When `options` is None or all defaults, delegates directly to production `stage_sleep`.
+    """
+    if options is None or options == SleepStageShadowOptions():
+        return stage_sleep(samples, period)
+
+    start = period.start_unix
+    end = period.end_unix + 1
+    if end <= start:
+        return SleepStaging(reason="empty sleep window")
+    if end - start < EPOCH_S:
+        return SleepStaging(reason=f"sleep window shorter than one {EPOCH_S} s epoch")
+
+    ordered = sorted(samples, key=lambda s: s.unix)
+    hr_sum: dict[int, float] = {}
+    hr_count: dict[int, int] = {}
+    gravity_sum: dict[int, list[float]] = {}
+    rr_by_sec: dict[int, list[float]] = {}
+    sec_dyn: dict[int, float] = {}
+    sec_state3: dict[int, bool] = {}
+
+    for sample in ordered:
+        second = sample.unix
+        if second < start - 420 or second >= end + 420:
+            continue
+        if 35 <= sample.heart_rate <= 220:
+            hr_sum[second] = hr_sum.get(second, 0.0) + sample.heart_rate
+            hr_count[second] = hr_count.get(second, 0) + 1
+        if sample.gravity_g is not None:
+            current = gravity_sum.get(second)
+            if current is None:
+                gravity_sum[second] = [sample.gravity_g[0], sample.gravity_g[1], sample.gravity_g[2], 1.0]
+            else:
+                current[0] += sample.gravity_g[0]
+                current[1] += sample.gravity_g[1]
+                current[2] += sample.gravity_g[2]
+                current[3] += 1.0
+        if sample.dynamic_accel_g is not None and math.isfinite(sample.dynamic_accel_g):
+            sec_dyn[second] = max(sec_dyn.get(second, 0.0), sample.dynamic_accel_g)
+        if sample.sleep_state == 3:
+            sec_state3[second] = True
+        for rr in sample.rr_intervals_ms:
+            if RR_MIN_MS <= rr <= RR_MAX_MS:
+                rr_by_sec.setdefault(second, []).append(float(rr))
+
+    sec_hr = {second: total / hr_count[second] for second, total in hr_sum.items()}
+    sec_gravity = {
+        second: (values[0] / values[3], values[1] / values[3], values[2] / values[3])
+        for second, values in gravity_sum.items()
+    }
+
+    feats = _features(start, end, sec_hr, sec_gravity, rr_by_sec)
+    in_win_hr = sum(1 for k in sec_hr if start <= k < end)
+    hr_epochs = sum(1 for f in feats if f.hr is not None)
+    coverage = in_win_hr / (end - start)
+    coverage_reason = (
+        f"heart rate covers {coverage * 100:.0f}% of the sleep window; "
+        f"full-night scoring needs at least {MIN_HR_COVERAGE * 100:.0f}%"
+    ) if coverage < MIN_HR_COVERAGE else None
+    if coverage_reason is not None and hr_epochs < 120:
+        return SleepStaging(epochs=hr_epochs, hr_coverage=coverage, reason=coverage_reason)
+
+    ep_rmssd: list[float | None] = []
+    ep_sdnn: list[float | None] = []
+    ep_nn_cov: list[float | None] = []
+    ep_dyn_frac: list[float | None] = []
+    ep_state3: list[bool] = []
+    for f in feats:
+        e_end = f.end or (f.start + EPOCH_S)
+        dyn_vals = [sec_dyn[t] for t in range(f.start, e_end) if t in sec_dyn]
+        ep_dyn_frac.append(sum(1 for v in dyn_vals if v > 0.08) / len(dyn_vals) if dyn_vals else None)
+        s3_cnt = sum(1 for t in range(f.start, e_end) if sec_state3.get(t, False))
+        ep_state3.append(s3_cnt >= (e_end - f.start) / 2)
+
+        w_lo, w_hi = f.start - 75, e_end + 75
+        beats: list[float] = []
+        raw_pairs: list[float] = []
+        for t in range(w_lo, w_hi):
+            for rr in rr_by_sec.get(t, ()):
+                if beats:
+                    diff = abs(rr - beats[-1])
+                    if diff <= 250.0:
+                        raw_pairs.append(rr - beats[-1])
+                beats.append(rr)
+        if len(beats) >= 20 and len(raw_pairs) >= 20:
+            rmssd = math.sqrt(sum(d * d for d in raw_pairs) / len(raw_pairs))
+            mean_rr = sum(beats) / len(beats)
+            sdnn = math.sqrt(sum((b - mean_rr) ** 2 for b in beats) / len(beats))
+            expected_beats = (f.hr / 60.0) * (w_hi - w_lo) if f.hr else 0.0
+            nn_cov = (len(beats) / expected_beats) if expected_beats > 0 else 0.0
+            ep_rmssd.append(rmssd)
+            ep_sdnn.append(sdnn)
+            ep_nn_cov.append(nn_cov)
+        else:
+            ep_rmssd.append(None)
+            ep_sdnn.append(None)
+            ep_nn_cov.append(None)
+
+    pop_idx = [i for i, f in enumerate(feats) if f.hr is not None]
+    if not pop_idx:
+        return SleepStaging(epochs=0, hr_coverage=coverage, reason="staging produced no labels")
+
+    pop_hrs = [feats[i].hr for i in pop_idx if feats[i].hr is not None]
+    hr_med = statistics.median(pop_hrs)
+    hr_mad = statistics.median([abs(x - hr_med) for x in pop_hrs])
+    hr_scale = max(1.0, 1.4826 * hr_mad)
+
+    local_hr = _local_hr_zscores(feats)
+    z_var = _zfun([feats[i].hr_var for i in pop_idx])
+    z_move = _zfun([feats[i].move_frac for i in pop_idx])
+    z_resp = _zfun([feats[i].resp_reg for i in pop_idx])
+    flat_sorted = sorted(feats[i].hr_flat11 for i in pop_idx if feats[i].hr_flat11 is not None)
+
+    def pct_rank(val: float | None) -> float:
+        if val is None or not flat_sorted:
+            return 0.5
+        if options.midrank_flatness_rank:
+            lo = bisect_left(flat_sorted, val)
+            hi = bisect_right(flat_sorted, val)
+            return (lo + 0.5 * (hi - lo)) / len(flat_sorted)
+        return bisect_right(flat_sorted, val) / len(flat_sorted)
+
+    def is_quiescent(i: int) -> bool:
+        return _motion_quiescent(feats[i]) and (ep_dyn_frac[i] is None or ep_dyn_frac[i] < 0.15)
+
+    def log_ratio(i: int) -> float | None:
+        rm, sd = ep_rmssd[i], ep_sdnn[i]
+        if rm is None or sd is None or rm <= 0 or sd <= 0:
+            return None
+        if options.min_nn_coverage > 0 and (ep_nn_cov[i] or 0.0) < options.min_nn_coverage:
+            return None
+        if options.rmssd_requires_quiescence and not is_quiescent(i):
+            return None
+        return math.log(sd / rm)
+
+    z_auto = _zfun([log_ratio(i) for i in pop_idx]) if options.autonomic_ratio_weight > 0 else (lambda _: 0.0)
+    table = _transition_table(options)
+
+    emissions: list[dict[str, float]] = []
+    for i, f in enumerate(feats):
+        lhr = local_hr[i]
+        zv = z_var(f.hr_var)
+        rz = ((f.hr - hr_med) / hr_scale) if f.hr is not None else 0.0
+        gate = 0.0 if (f.hr_flat11 is None and options.missing_flatness_neutral) else (
+            DEEP_GATE_SLOPE * max(0.0, pct_rank(f.hr_flat11) - DEEP_GATE_THRESHOLD)
+        )
+        awake_c = 0.8 * zv + 0.4 * lhr
+        if is_quiescent(i):
+            if options.quiet_wake_corroborated_v4:
+                if rz > 1.4 and zv > 0.5:
+                    awake_c = min(2.0, 0.8 * rz + 0.5 * zv)
+                elif lhr > 1.4 and zv > 0.8:
+                    awake_c = min(1.8, 0.5 * lhr + 0.6 * zv)
+                else:
+                    awake_c = min(0.0, awake_c)
+            else:
+                awake_c = min(0.0, awake_c)
+        em = {
+            "deep": -1.1 * zv - 0.5 * z_move(f.move_frac) - gate + BASE_LOG_PRIOR["deep"],
+            "rem": 0.6 * zv - 0.6 * z_move(f.move_frac) + 0.4 * lhr + BASE_LOG_PRIOR["rem"],
+            "light": BASE_LOG_PRIOR["light"],
+            "awake": 1.0 * z_move(f.move_frac) + awake_c + BASE_LOG_PRIOR["awake"],
+        }
+        prior = _cycle_prior(f.clock, math.inf)
+        prior["rem"] *= options.rem_clock_prior_scale
+        for st in STAGE_NAMES:
+            em[st] += prior[st]
+        if f.jerk_max > f.jerk_scale * JERK_FLOOR_GATE_MULT:
+            em["awake"] += MOTION_GATE_BOOST
+        if ep_dyn_frac[i] is not None and ep_dyn_frac[i] >= 0.25:
+            em["awake"] += MOTION_GATE_BOOST * 3.0
+        if f.resp_reg is not None:
+            val = z_resp(f.resp_reg)
+            em["deep"] += RESP_WEIGHT * val
+            em["rem"] -= RESP_WEIGHT * val
+        if options.autonomic_ratio_weight > 0:
+            lr = log_ratio(i)
+            if lr is not None:
+                zr = max(-3.0, min(3.0, z_auto(lr)))
+                em["rem"] += options.autonomic_ratio_weight * zr
+                em["deep"] -= (2.0 / 3.0) * options.autonomic_ratio_weight * zr
+        emissions.append(em)
+
+    # Split into contiguous valid-HR runs matching _labels_for_valid_runs
+    runs: list[list[int]] = []
+    for i in pop_idx:
+        if not runs or i != runs[-1][-1] + 1 or feats[runs[-1][-1]].end != feats[i].start:
+            runs.append([])
+        runs[-1].append(i)
+
+    run_feats = [[feats[i] for i in run] for run in runs]
+    run_ems = [[emissions[i] for i in run] for run in runs]
+    prov = [_viterbi_with_table(rows, table) for rows in run_ems]
+    origin: float | None = None
+    if runs:
+        onset = _sustained_sleep_onset(prov[0])
+        if len(runs) == 1:
+            origin = run_feats[0][onset if onset is not None else 0].minutes
+        elif onset is not None and onset > 0 and "awake" in prov[0][:onset]:
+            origin = run_feats[0][onset].minutes
+
+    labels: list[str | None] = [None] * len(feats)
+    for indices, r_feats, r_ems in zip(runs, run_feats, run_ems):
+        em2 = []
+        for f, row in zip(r_feats, r_ems):
+            r = dict(row)
+            since = f.minutes - origin if origin is not None else math.inf
+            r["rem"] -= _rem_latency_guard(since)
+            r["deep"] -= _deep_latency_guard(since)
+            em2.append(r)
+        r_labels = _viterbi_with_table(em2, table)
+        for idx, f, lab in zip(indices, r_feats, r_labels):
+            if origin is not None and f.minutes < origin:
+                labels[idx] = "awake"
+            elif options.state3_wake_override and ep_state3[idx]:
+                labels[idx] = "awake"
+            else:
+                labels[idx] = lab
+
+    segments: list[StageSegment] = []
+    for epoch, label in zip(feats, labels):
+        if label is None:
+            continue
+        stage = "wake" if label == "awake" else label
+        seg_start = epoch.start
+        seg_end = epoch.end
+        assert seg_end is not None
+        if segments and segments[-1].stage == stage and segments[-1].end_unix == seg_start:
+            segments[-1].end_unix = seg_end
+        else:
+            segments.append(StageSegment(seg_start, seg_end, stage))
+
+    result = SleepStaging(segments=segments, epochs=hr_epochs, hr_coverage=coverage, reason=coverage_reason)
     for segment in segments:
         minutes = segment.minutes
         if segment.stage == "deep":
