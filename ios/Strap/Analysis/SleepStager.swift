@@ -90,8 +90,14 @@ enum SleepStager {
         var lightToDeepTransitionScale = 1.0
         /// Shadow-only Deep->Light exit sensitivity; preserve the V1 row at 1.
         var deepToLightTransitionScale = 1.0
+        /// Shadow-only Light->REM entry sensitivity; preserve the V1 row at 1.
+        var lightToRemTransitionScale = 1.0
         /// Disable the REM clock bonus independently of the REM latency guard.
         var remClockPriorEnabled = true
+        /// Shadow-only multiplier on the positive late-night REM clock prior.
+        /// 1.0 = V1 (+0.60 * clock); 0.5 halves synthetic clock bias when
+        /// autonomicRatioWeight supplies physiological REM discrimination.
+        var remClockPriorScale = 1.0
         /// Disable only the firmware state-3 post-classification override.
         var state3WakeOverrideEnabled = true
         /// Test unclipped cardiac wake evidence during measured quiescence.
@@ -156,6 +162,8 @@ enum SleepStager {
             options.deepPriorOffset = coefficient(deepPriorOffset, 0)
             options.lightToDeepTransitionScale = nonNegative(lightToDeepTransitionScale, 1.0)
             options.deepToLightTransitionScale = nonNegative(deepToLightTransitionScale, 1.0)
+            options.lightToRemTransitionScale = nonNegative(lightToRemTransitionScale, 1.0)
+            options.remClockPriorScale = coefficient(nonNegative(remClockPriorScale, 1.0), 1.0)
             options.robustHRDeepWeight = coefficient(robustHRDeepWeight, 0)
             options.rmssdDeepWeight = coefficient(rmssdDeepWeight, 0)
             options.autonomicRatioWeight = coefficient(nonNegative(autonomicRatioWeight, 0), 0)
@@ -226,6 +234,21 @@ enum SleepStager {
             return options
         }
 
+        /// V5 shadow candidate extending `candidateV4QualityGated` with REM
+        /// consolidation (`lightToRemTransitionScale = 0.5`, `remClockPriorScale = 0.5`)
+        /// and gentle Deep consolidation (`deepToLightTransitionScale = 0.75`).
+        /// Replayed across 21 retained main nights (>= 3h) against 322-night WHOOP
+        /// personal reference (Deep 25.9%, REM 22.9%, Light 51.3%, Wake 13.1%):
+        /// eliminates V4's REM over-calling/fragmentation (33.0% / 12.0 bouts ->
+        /// ~24.8% / 8.6 bouts) while preserving V4's quiet-awake recovery (~14.1%).
+        static var candidateV5: V2Options {
+            var options = candidateV4QualityGated
+            options.lightToRemTransitionScale = 0.5
+            options.remClockPriorScale = 0.5
+            options.deepToLightTransitionScale = 0.75
+            return options
+        }
+
         /// One-factor-at-a-time ablations plus the combined candidate. The
         /// first entry must equal V1; replay asserts that.
         static var ablations: [(name: String, options: V2Options)] {
@@ -267,7 +290,8 @@ enum SleepStager {
                 ("candidate_v2", candidate),
                 ("candidate_v3", candidateV3),
                 ("candidate_v4", candidateV4),
-                ("candidate_v4_quality_gated", candidateV4QualityGated)
+                ("candidate_v4_quality_gated", candidateV4QualityGated),
+                ("candidate_v5", candidateV5)
             ]
         }
     }
@@ -1140,16 +1164,45 @@ enum SleepStager {
     /// scales use the V1 row; even the largest finite scale cannot make a
     /// negative self-transition or a row with probability above one.
     static func transitionProbabilities(lightToDeepScale: Double = 1.0,
-                                        deepToLightScale: Double = 1.0)
+                                        deepToLightScale: Double = 1.0,
+                                        lightToRemScale: Double = 1.0)
         -> [SleepStage: [SleepStage: Double]] {
         var table = transition
-        if lightToDeepScale != 1.0, lightToDeepScale.isFinite, lightToDeepScale >= 0,
-           var row = table[.light] {
-            let base = row[.deep] ?? 0
-            let available = base + (row[.light] ?? 0)
-            let next = min(available, max(0, base * lightToDeepScale))
-            row[.deep] = next
-            row[.light] = available - next
+        // A neutral (or invalid) REM modifier must leave the existing
+        // Light-to-Deep-only transition contract intact. In particular,
+        // saturating the Deep transition cannot consume REM probability.
+        let remScale = lightToRemScale.isFinite && lightToRemScale >= 0
+            ? lightToRemScale : 1.0
+        if remScale == 1.0 {
+            if lightToDeepScale != 1.0, lightToDeepScale.isFinite, lightToDeepScale >= 0,
+               var row = table[.light] {
+                let base = row[.deep] ?? 0
+                let available = base + (row[.light] ?? 0)
+                let next = min(available, max(0, base * lightToDeepScale))
+                row[.deep] = next
+                row[.light] = available - next
+                table[.light] = row
+            }
+        } else if var row = table[.light] {
+            let baseDeep = row[.deep] ?? 0
+            let baseRem = row[.rem] ?? 0
+            let baseLight = row[.light] ?? 0
+            let budget = baseDeep + baseRem + baseLight
+            let nextDeep = (lightToDeepScale.isFinite && lightToDeepScale >= 0)
+                ? max(0, baseDeep * lightToDeepScale) : baseDeep
+            let nextRem = (lightToRemScale.isFinite && lightToRemScale >= 0)
+                ? max(0, baseRem * lightToRemScale) : baseRem
+            let outgoing = nextDeep + nextRem
+            if outgoing > budget, outgoing > 0 {
+                let scale = budget / outgoing
+                row[.deep] = nextDeep * scale
+                row[.rem] = nextRem * scale
+                row[.light] = 0
+            } else {
+                row[.deep] = nextDeep
+                row[.rem] = nextRem
+                row[.light] = budget - outgoing
+            }
             table[.light] = row
         }
         if deepToLightScale != 1.0, deepToLightScale.isFinite, deepToLightScale >= 0,
@@ -1166,10 +1219,12 @@ enum SleepStager {
 
     static func viterbi(_ emissions: [[SleepStage: Double]],
                        lightToDeepScale: Double = 1.0,
-                       deepToLightScale: Double = 1.0) -> [SleepStage] {
+                       deepToLightScale: Double = 1.0,
+                       lightToRemScale: Double = 1.0) -> [SleepStage] {
         guard !emissions.isEmpty else { return [] }
         let table = transitionProbabilities(lightToDeepScale: lightToDeepScale,
-                                            deepToLightScale: deepToLightScale)
+                                            deepToLightScale: deepToLightScale,
+                                            lightToRemScale: lightToRemScale)
         var logTransition: [SleepStage: [SleepStage: Double]] = [:]
         for (source, row) in table {
             var logged: [SleepStage: Double] = [:]
@@ -1307,7 +1362,8 @@ enum SleepStager {
         let base = baseEmissions(epochs, population: population, shadowV16: shadowV16,
                                  v2: v2, wantDetails: false)
         return viterbi(base.emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0,
-                       deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0)
+                       deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0,
+                       lightToRemScale: v2?.lightToRemTransitionScale ?? 1.0)
     }
 
     private static func stageEpochs(
@@ -1331,7 +1387,8 @@ enum SleepStager {
             }
         }
         var labels = viterbi(emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0,
-                             deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0)
+                             deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0,
+                             lightToRemScale: v2?.lightToRemTransitionScale ?? 1.0)
         if let originalEmissions {
             func winner(_ scores: [SleepStage: Double]) -> SleepStage {
                 stageOrder.max { (scores[$0] ?? -.infinity) < (scores[$1] ?? -.infinity) } ?? .light
@@ -1574,7 +1631,11 @@ enum SleepStager {
             // Pass 1 keeps the latency guards disabled; pass 2 re-adds them
             // from the onset that first pass finds.
             var prior = cyclePrior(clock: epoch.clock, minutesSinceOnset: .infinity)
-            if v2?.remClockPriorEnabled == false { prior[.rem] = 0 }
+            if v2?.remClockPriorEnabled == false {
+                prior[.rem] = 0
+            } else if let scale = v2?.remClockPriorScale, scale != 1.0 {
+                prior[.rem] = (prior[.rem] ?? 0) * scale
+            }
             for stage in stageOrder {
                 emission[stage]! += prior[stage]!
             }
