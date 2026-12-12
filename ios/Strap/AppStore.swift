@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import WidgetKit
 import UserNotifications
+import UIKit
 
 /// Single source of truth for the UI. Settings and journal persist to
 /// UserDefaults; band state lives in `BandLink`, which persists its own
@@ -47,7 +48,22 @@ final class AppStore: ObservableObject {
     private var recordedRunRelayCancellable: AnyCancellable?
     private let healthWidgetCoalescer = WidgetReloadCoalescer(minimumInterval: 60)
     private var lastSavedHealthWidgetSnapshot: HealthWidgetSnapshot?
-    @Published private(set) var healthMonitor = HealthMonitor.make(days: [], session: nil)
+    private struct PublishedMetrics {
+        let daily: DailyMetricPublication
+        let monitor: HealthMonitorSnapshot
+    }
+
+    @Published private var metricsPresentation: PublishedMetrics?
+    private var metricsPublicationPending = false
+    private static let emptyHealthMonitor = HealthMonitor.make(days: [], session: nil)
+
+    var healthMonitor: HealthMonitorSnapshot {
+        guard let metricsPresentation,
+              metricsPresentation.daily.todayKey == JournalStore.dayKey(for: Date()) else {
+            return Self.emptyHealthMonitor
+        }
+        return metricsPresentation.monitor
+    }
     private var fitnessCancellable: AnyCancellable?
     @Published private(set) var fitnessSnapshot: FitnessAgeSnapshot?
     private let activityQueue = DispatchQueue(label: "strap.activities.merge", qos: .utility)
@@ -87,7 +103,11 @@ final class AppStore: ObservableObject {
         health.isDetectedActivityDeleted = activities.isDetectedDeleted
         refreshWhoopImportedHistory()
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--design-preview") {
+        if ProcessInfo.processInfo.arguments.contains("--no-design-preview") {
+            // UI fixtures share a container: omitting the positive flag must
+            // not leave a previous launch's persisted sample mode enabled.
+            self.settings.designPreview = false
+        } else if ProcessInfo.processInfo.arguments.contains("--design-preview") {
             self.settings.designPreview = true
         }
         #endif
@@ -116,42 +136,34 @@ final class AppStore: ObservableObject {
             }
         calendarZoneCancellable = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
             .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))
+            .merge(with: NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification))
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.band.refreshRecordedTodaySteps()
                 self.syncSleepLifecycle(self.band.summary)
-                self.refreshHealthWidget()
+                self.scheduleDailyMetricPublication()
             }
         healthCancellable = health.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        monitorCancellable = Publishers.CombineLatest4(band.$days, band.$summary,
-            band.$isAnalyzingHistory, band.$immediateRecoveryDay)
-            .map { days, summary, _, immediateDay in
-                guard let summary, !summary.latestSleepPublicationPending,
-                      let session = summary.latestSleepSession else {
-                    return HealthMonitor.make(days: days, session: nil)
-                }
-                // Never attribute a transient biometric result to a different
-                // sleep window, even during interleaved @Published updates.
-                if let immediateDay,
-                   DailyAnalysis.recoveryDay(for: session, in: days) == nil,
-                   DailyAnalysis.recoveryDay(for: session, in: [immediateDay]) != nil {
-                    var effectiveDays = days.filter { $0.dateKey != immediateDay.dateKey }
-                    effectiveDays.append(immediateDay)
-                    effectiveDays.sort { $0.dateKey < $1.dateKey }
-                    return HealthMonitor.make(days: effectiveDays, session: session)
-                }
-                return HealthMonitor.make(days: days, session: session)
-            }
-            .sink { [weak self] snapshot in
-                self?.healthMonitor = snapshot
-                DispatchQueue.main.async {
-                    self?.checkRestingHRTrend()
-                    self?.checkRecoveryRecap()
-                }
-            }
+        // Coalesce willSet emissions from a single BandLink update. Sleep, Recovery,
+        // and the exact matched daily row are then read together on the main queue.
+        let metricChanges: [AnyPublisher<Void, Never>] = [
+            band.$days.map { _ in () }.eraseToAnyPublisher(),
+            band.$summary.map { _ in () }.eraseToAnyPublisher(),
+            band.$immediateRecoveryDay.map { _ in () }.eraseToAnyPublisher(),
+            band.$lastSleepAnalysis.map { _ in () }.eraseToAnyPublisher(),
+            band.$estimatedSleepPerformance.map { _ in () }.eraseToAnyPublisher(),
+            band.$isAnalyzingHistory.map { _ in () }.eraseToAnyPublisher(),
+            band.$isReconcilingSleepUpgrade.map { _ in () }.eraseToAnyPublisher(),
+            band.$assessmentIdentity.map { _ in () }.eraseToAnyPublisher(),
+            band.$oxygenPipelineAssessment.map { _ in () }.eraseToAnyPublisher(),
+            band.$respiratoryEvidenceSummary.map { _ in () }.eraseToAnyPublisher(),
+            $settings.map { $0.sleepNeedHours }.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+        ]
+        monitorCancellable = Publishers.MergeMany(metricChanges)
+            .sink { [weak self] in self?.scheduleDailyMetricPublication() }
         // Ignore the publisher's initial cached value. Only newly received
         // battery updates can trigger a low-battery reminder.
         batteryNoticeCancellable = band.$batteryPercent.dropFirst()
@@ -229,7 +241,7 @@ final class AppStore: ObservableObject {
     /// Evaluated only after a completed recorded night, never as a live medical alarm.
     func checkRestingHRTrend() {
         guard defaults.bool(forKey: "strap.rhrTrendAlertsEnabled"), !isPreview,
-              !band.isAnalyzingHistory,
+              !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade,
               let night = band.recoveryNight,
               night.dateKey == JournalStore.dayKey(for: Date()),
               defaults.string(forKey: "strap.rhrTrendAlert.lastDay") != night.dateKey,
@@ -262,12 +274,13 @@ final class AppStore: ObservableObject {
 
     func checkRecoveryRecap() {
         let today = JournalStore.dayKey(for: Date())
-        guard !isPreview, !band.isAnalyzingHistory, band.recoveryNight?.dateKey == today,
+        guard !isPreview, !band.isAnalyzingHistory, !band.isReconcilingSleepUpgrade,
+              band.recoveryNight?.dateKey == today,
               let score = band.recovery.score, score.isFinite, (0...100).contains(score) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
             await LocalWellnessNotice.post(.recovery, id: today, defaults: self.defaults) {
-                !self.isPreview && !self.band.isAnalyzingHistory &&
+                !self.isPreview && !self.band.isAnalyzingHistory && !self.band.isReconcilingSleepUpgrade &&
                     self.band.recoveryNight?.dateKey == today && JournalStore.dayKey(for: Date()) == today &&
                     self.band.recovery.score.map { $0.isFinite && (0...100).contains($0) } == true
             }
@@ -282,28 +295,27 @@ final class AppStore: ObservableObject {
             }
             return
         }
-        guard !band.isAnalyzingHistory else { return }
         let now = Date()
         let key = JournalStore.dayKey(for: now)
-        let night = band.recoveryNight.flatMap { $0.dateKey == key ? $0 : nil }
-        let day = band.days.last { $0.dateKey == key }
+        let vitals = dailyVitals(on: key)
         func valid(_ value: Double?, range: ClosedRange<Double>) -> Double? {
             guard let value, value.isFinite, range.contains(value) else { return nil }
             return value
         }
-        let recovery = night == nil ? nil : valid(band.recovery.score, range: 0...100)
-        let sleep = valid(night?.sleepPerformancePct, range: 0...100)
-        let liveStrain = band.liveDayStrainDateKey == key ? band.liveDayStrain : nil
-        let strain = valid(liveStrain ?? day?.strain, range: 0...21)
+        let recovery = currentNightValue(.recovery, on: now)
+        let sleep = currentNightValue(.sleepPerformance, on: now)
+        let strain = currentLocalStrain(on: now)
         let battery = band.isConnected ? band.batteryPercent.flatMap { (0...100).contains($0) ? $0 : nil } : nil
         let stress = band.stress
         let observed = stress.diagnostics?.lastUpdateUnix.map { Date(timeIntervalSince1970: Double($0)) }
         let snapshot = HealthWidgetSnapshot(dayKey: key, recovery: recovery, sleep: sleep,
                                             strain: strain, battery: battery, savedAt: now,
                                             stress: valid(stress.index, range: 0...3), stressObservedAt: observed,
-                                            batteryObservedAt: battery == nil ? nil : band.batteryObservedAt)
+                                            batteryObservedAt: battery == nil ? nil : band.batteryObservedAt,
+                                            hrv: vitals?.hrv, rhr: vitals?.rhr)
         let unchanged = lastSavedHealthWidgetSnapshot.map { prev in
             prev.dayKey == snapshot.dayKey && prev.recovery == snapshot.recovery &&
+            prev.hrv == snapshot.hrv && prev.rhr == snapshot.rhr &&
             prev.sleep == snapshot.sleep && prev.strain == snapshot.strain &&
             prev.battery == snapshot.battery && prev.stress == snapshot.stress &&
             prev.stressObservedAt == snapshot.stressObservedAt &&
@@ -414,6 +426,9 @@ final class AppStore: ObservableObject {
             return
         }
 
+        // The band owns manual wake validation and persistence. Do not advance
+        // the local lifecycle if it rejects the displayed session.
+        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return }
         if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
             sleepLifecyclePersistence.save(sleepLifecycle)
         } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
@@ -429,7 +444,6 @@ final class AppStore: ObservableObject {
         // An explicit confirmation belongs to the currently displayed session,
         // even if the asynchronous lifecycle has not reached .detected yet.
         // Repeated taps are safe and never change measured sleep bounds.
-        band.confirmManualSleepEnd(sessionID: session.lifecycleID)
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
     }
 
@@ -439,18 +453,9 @@ final class AppStore: ObservableObject {
             band.noteSleepActionFeedback("No active sleep session to process yet.")
             return
         }
-        let sessionID = session.lifecycleID
-        _ = sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
-        if sleepLifecycle.phase == .idle || sleepLifecycle.phase == .completed {
-            sleepLifecycle.beginManualEnd(sessionID: sessionID, startUnix: session.startUnix, at: session.endUnix)
-        } else {
-            sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
-        }
-        if band.lastSleepAnalysis != nil || band.estimatedSleepPerformance != nil {
-            sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !journalEntries.isEmpty)
-        }
-        sleepLifecyclePersistence.save(sleepLifecycle)
-        band.confirmManualSleepEnd(sessionID: sessionID)
+        // Use the validated End Sleep path. An unrelated non-nil cached report
+        // must not immediately finish this night's processing.
+        endSleepNow(expectedSessionID: session.lifecycleID)
     }
 
     /// Acknowledge the morning journal prompt to complete the sleep lifecycle.
@@ -486,6 +491,75 @@ final class AppStore: ObservableObject {
         band.recalculateRetainedMetrics()
     }
 
+    private func scheduleDailyMetricPublication() {
+        guard !metricsPublicationPending else { return }
+        metricsPublicationPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.metricsPublicationPending = false
+            self.publishDailyMetrics()
+        }
+    }
+
+    private func publishDailyMetrics() {
+        let now = Date()
+        let summary = band.summary
+        let days = band.days
+        let immediate = band.immediateRecoveryDay
+        let identity = band.assessmentIdentity
+        let reconciling = band.isReconcilingSleepUpgrade
+        let pending = reconciling || summary?.latestSleepPublicationPending == true
+        let sleep = SleepUpgradeReconciliation.displaySleepPerformance(
+            report: band.lastSleepAnalysis?.performancePct,
+            estimated: band.estimatedSleepPerformance, pending: pending)
+        let daily = DailyMetricPublication.make(days: days, summary: summary, immediateDay: immediate,
+            reconciling: reconciling, archiveRevision: identity.archiveRevision,
+            recovery: band.recovery.score, sleepPerformance: sleep, sleepNeedHours: settings.sleepNeedHours, now: now)
+        let monitor = Self.healthMonitorSnapshot(days: days,
+            summary: daily.latestNight?.dateKey == daily.todayKey && !pending ? summary : nil,
+            analyzing: band.isAnalyzingHistory || reconciling, immediateRecoveryDay: immediate,
+            oxygenAssessment: band.oxygenPipelineAssessment, respiratoryAssessment: band.respiratoryEvidenceSummary,
+            expectedDeviceID: identity.deviceID, expectedArchiveRevision: identity.archiveRevision,
+            dailyVitals: daily.byDate[daily.todayKey])
+        metricsPresentation = PublishedMetrics(daily: daily, monitor: monitor)
+        refreshHealthWidget()
+        checkRestingHRTrend()
+        checkRecoveryRecap()
+    }
+
+    func dailyVitals(on key: String) -> DailyMetricPresentation? {
+        metricsPresentation?.daily.byDate[key]
+    }
+
+    func dailyComparison(on date: Date) -> (Baseline, days: Int)? {
+        metricsPresentation?.daily.comparison(for: date)
+    }
+
+    var latestNightDisplay: LatestNightDisplay? { metricsPresentation?.daily.latestNight }
+
+    func currentNightValue(_ metric: DetailMetric, on date: Date = Date()) -> Double? {
+        guard let latest = latestNightDisplay,
+              latest.dateKey == JournalStore.dayKey(for: date) else { return nil }
+        return latest.value(metric)
+    }
+
+    func currentLocalStrain(on date: Date = Date()) -> Double? {
+        let key = JournalStore.dayKey(for: date)
+        return MetricTimeline.localStrain(
+            recorded: band.days.first(where: { $0.dateKey == key })?.strain,
+            live: band.liveDayStrain, liveDateKey: band.liveDayStrainDateKey, dateKey: key)
+    }
+
+    func applyingLatestNight(to points: [MetricDay]) -> [MetricDay] {
+        guard !isPreview else { return points }
+        let daily = metricsPresentation?.daily ?? DailyMetricPublication.make(
+            days: [], summary: nil, immediateDay: nil, reconciling: false,
+            archiveRevision: 0, recovery: nil, sleepPerformance: nil)
+        let now = Date()
+        return MetricTimeline.applyingCurrentStrain(daily.applying(to: points),
+            todayKey: JournalStore.dayKey(for: now), localStrain: currentLocalStrain(on: now))
+    }
+
     /// Display-only union. It never writes WHOOP fields over band history.
     var historyDays: [DayMetrics] {
         var result = Dictionary(band.days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
@@ -509,6 +583,11 @@ final class AppStore: ObservableObject {
         return SleepCoach.recommendation(baseNeedHours: settings.sleepNeedHours, intent: settings.sleepIntent,
             debtHours: SleepCoach.sleepDebt(nights: nights), wakeMinutes: wake,
             measuredEfficiency: SleepCoach.efficiency(nights: nights), scheduledWake: isPreview ? nil : nextWake)
+    }
+
+    /// Independent transport readiness, historical synchronization, and metric calculation contract.
+    var connectionStateContract: BandConnectionUIStateContract {
+        band.connectionStateContract
     }
 
     func connectBand() {
@@ -690,13 +769,14 @@ final class AppStore: ObservableObject {
     /// Band-detected sessions for a local day. Merges the persisted log with
     /// the latest capture so a session appears the moment a drain lands.
     func detectedActivities(on dateKey: String) -> [ActivitySession] {
-        var seen = Set<Int>()
         let merged = (band.summary?.activities ?? []) + detectedBandActivities
-        return merged
+        let filtered = merged
             .filter { !activities.isDetectedDeleted($0) }
             .filter { JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval($0.startUnix))) == dateKey }
-            .filter { seen.insert($0.startUnix).inserted }
-            .sorted { $0.startUnix < $1.startUnix }
+        // Only genuine duplicates collapse (same identity, or same kind with
+        // substantial overlap). Consecutive and differently typed activities
+        // are preserved; see ActivityDeduplication.
+        return ActivityDeduplication.deduplicate(filtered)
     }
 
     // MARK: - Measured values shared by the health screens
@@ -711,8 +791,10 @@ final class AppStore: ObservableObject {
 
     var recordedDayCount: Int { historyDays.count }
 
+    var recoveryBaselineDayCount: Int { band.recoveryBaselineDayCount }
+
     var hasRecoveryBaseline: Bool {
-        (band.baseline?.days ?? 0) >= Recovery.minBaselineDays
+        recoveryBaselineDayCount >= Recovery.minBaselineDays
     }
 
     /// Uth 2004 (15.3 × HRmax / HRrest). Uses a measured max HR when one is

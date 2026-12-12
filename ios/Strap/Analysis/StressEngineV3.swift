@@ -98,12 +98,111 @@ enum StressEngineV3 {
         return Evidence(hr: Stats.median(valid.map { Double($0.heartRate) }), rmssd: rmssd, motion: motionMean)
     }
 
+    /// Build a reusable 14-day past-only calibration reference using a bounded
+    /// per-day sample loader so multi-day SQLite reads never load 14 days of
+    /// full V18 structs into memory simultaneously.
+    static func buildBoundedCalibrationReference(
+        nowUnix: Int,
+        sleep: [(start: Int, end: Int)],
+        workouts: [(start: Int, end: Int)],
+        calendar: Calendar = .current,
+        loadDay: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> Reference? {
+        let cutoff = nowUnix - horizon
+        let calibrationEnd = cutoff - window
+        let totalStart = calibrationEnd - 14 * horizon
+        func overlaps(_ begin: Int, _ end: Int, _ spans: [(start: Int, end: Int)]) -> Bool {
+            spans.contains { $0.start < end && $0.end >= begin }
+        }
+        var byDay: [String: [Evidence]] = [:]
+        var cursor = totalStart
+        while cursor < calibrationEnd {
+            let chunkEnd = min(calibrationEnd, cursor + horizon)
+            autoreleasepool {
+                let rawRows = loadDay(cursor, chunkEnd - 1)
+                var unique: [Int: V18Sample] = [:]
+                for row in rawRows where row.unix >= cursor && row.unix < chunkEnd {
+                    if let old = unique[row.unix],
+                       !Hrv.preferRetransmittedRR(row.rrIntervalsMS, over: old.rrIntervalsMS) { continue }
+                    unique[row.unix] = row
+                }
+                let ordered = unique.values.sorted { $0.unix < $1.unix }
+                let grouped = Dictionary(grouping: ordered, by: { $0.unix / window })
+                for key in grouped.keys.sorted() {
+                    let begin = key * window, end = begin + window
+                    guard begin >= totalStart, end <= calibrationEnd,
+                          !overlaps(begin, end, sleep), !overlaps(begin, end, workouts),
+                          let rows = grouped[key], let e = evidence(rows),
+                          let motion = e.motion, motion <= 0.10, e.rmssd != nil else { continue }
+                    let day = calendar.dateKey(for: Date(timeIntervalSince1970: Double(begin)))
+                    byDay[day, default: []].append(e)
+                }
+            }
+            cursor = chunkEnd
+        }
+        let eligible = byDay.filter { $0.value.count >= 6 }
+        let calibration = eligible.keys.sorted().flatMap { eligible[$0] ?? [] }
+        guard eligible.count >= 3, calibration.count >= 18 else { return nil }
+        return Reference(hr: calibration.map(\.hr).sorted(),
+            lnRMSSD: calibration.compactMap { $0.rmssd.map(log) }.sorted(),
+            days: eligible.count, endUnix: calibrationEnd)
+    }
+
+    /// Build a reusable 14-day past-only calibration reference from historical samples.
+    static func buildCalibrationReference(
+        samples: [V18Sample], sleep: [(start: Int, end: Int)],
+        workouts: [(start: Int, end: Int)], nowUnix: Int,
+        calendar: Calendar = .current
+    ) -> Reference? {
+        let cutoff = nowUnix - horizon
+        let calibrationEnd = cutoff - window
+        let start = calibrationEnd - 14 * horizon
+        var unique: [Int: V18Sample] = [:]
+        for row in samples where row.unix >= start && row.unix < calibrationEnd {
+            if let old = unique[row.unix],
+               !Hrv.preferRetransmittedRR(row.rrIntervalsMS, over: old.rrIntervalsMS) { continue }
+            unique[row.unix] = row
+        }
+        let ordered = unique.values.sorted { $0.unix < $1.unix }
+        func overlaps(_ begin: Int, _ end: Int, _ spans: [(start: Int, end: Int)]) -> Bool {
+            spans.contains { $0.start < end && $0.end >= begin }
+        }
+        let historical = Dictionary(grouping: ordered, by: { $0.unix / window })
+        var byDay: [String: [Evidence]] = [:]
+        for key in historical.keys.sorted() {
+            let begin = key * window, end = begin + window
+            guard begin >= start, end <= calibrationEnd,
+                  !overlaps(begin, end, sleep), !overlaps(begin, end, workouts),
+                  let rows = historical[key], let e = evidence(rows),
+                  let motion = e.motion, motion <= 0.10, e.rmssd != nil else { continue }
+            let day = calendar.dateKey(for: Date(timeIntervalSince1970: Double(begin)))
+            byDay[day, default: []].append(e)
+        }
+        let eligible = byDay.filter { $0.value.count >= 6 }
+        let calibration = eligible.keys.sorted().flatMap { eligible[$0] ?? [] }
+        guard eligible.count >= 3, calibration.count >= 18 else { return nil }
+        return Reference(hr: calibration.map(\.hr).sorted(),
+            lnRMSSD: calibration.compactMap { $0.rmssd.map(log) }.sorted(),
+            days: eligible.count, endUnix: calibrationEnd)
+    }
+
+    static func isValidCachedReference(_ ref: Reference?, nowUnix: Int) -> Bool {
+        guard let ref, ref.days >= 3, ref.hr.count >= 18, ref.lnRMSSD.count >= 18,
+              ref.endUnix > 0,
+              Double(ref.endUnix) <= Double(nowUnix) - Double(horizon) - Double(window),
+              Double(nowUnix) - Double(ref.endUnix) <= 2 * Double(horizon),
+              ref.hr.allSatisfy({ $0.isFinite && $0 > 0 }),
+              ref.lnRMSSD.allSatisfy({ $0.isFinite }) else { return false }
+        return true
+    }
+
     /// Fixed past-only calibration for the displayed 24h. Nonoverlapping
     /// calibration windows avoid overweighting duplicate rolling windows.
     /// Each scored window ends at a minute boundary and never sees future rows.
     static func build(samples: [V18Sample], sleep: [(start: Int, end: Int)],
                       workouts: [(start: Int, end: Int)], nowUnix: Int,
-                      calendar: Calendar = .current) -> Report {
+                      calendar: Calendar = .current,
+                      cachedReference: Reference? = nil) -> Report {
         let cutoff = nowUnix - horizon
         // Leave a full cardiac-window buffer between calibration and scoring.
         let calibrationEnd = cutoff - window
@@ -118,26 +217,21 @@ enum StressEngineV3 {
         func overlaps(_ begin: Int, _ end: Int, _ spans: [(start: Int, end: Int)]) -> Bool {
             spans.contains { $0.start < end && $0.end >= begin }
         }
-        let historical = Dictionary(grouping: ordered.filter { $0.unix < calibrationEnd }, by: { $0.unix / window })
-        var byDay: [String: [Evidence]] = [:]
-        for key in historical.keys.sorted() {
-            let begin = key * window, end = begin + window
-            guard begin >= start, end <= calibrationEnd,
-                  !overlaps(begin, end, sleep), !overlaps(begin, end, workouts),
-                  let rows = historical[key], let e = evidence(rows),
-                  let motion = e.motion, motion <= 0.10, e.rmssd != nil else { continue }
-            let day = calendar.dateKey(for: Date(timeIntervalSince1970: Double(begin)))
-            byDay[day, default: []].append(e)
+        let freshReference = buildCalibrationReference(
+            samples: ordered, sleep: sleep, workouts: workouts, nowUnix: nowUnix, calendar: calendar
+        )
+        let resolvedReference: Reference?
+        if let cachedReference, isValidCachedReference(cachedReference, nowUnix: nowUnix),
+           cachedReference.days > (freshReference?.days ?? 0) {
+            resolvedReference = cachedReference
+        } else {
+            resolvedReference = freshReference
+                ?? (isValidCachedReference(cachedReference, nowUnix: nowUnix) ? cachedReference : nil)
         }
-        let eligible = byDay.filter { $0.value.count >= 6 }
-        let calibration = eligible.keys.sorted().flatMap { eligible[$0] ?? [] }
-        guard eligible.count >= 3, calibration.count >= 18 else {
+        guard let reference = resolvedReference else {
             return Report(model: version, reference: nil, points: [],
                 reason: "Needs three prior days of qualified quiet-awake HR/RR windows")
         }
-        let reference = Reference(hr: calibration.map(\.hr).sorted(),
-            lnRMSSD: calibration.compactMap { $0.rmssd.map(log) }.sorted(),
-            days: eligible.count, endUnix: calibrationEnd)
         let minutes = Dictionary(grouping: ordered.filter { $0.unix >= cutoff - window }, by: { $0.unix / cadence })
         var points: [Point] = []
         let firstEnd = (cutoff / cadence + 1) * cadence

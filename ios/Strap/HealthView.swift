@@ -1,6 +1,11 @@
 import Foundation
 import SwiftUI
 
+private struct HealthMetricSelection: Identifiable {
+    let vital: HealthVital
+    var id: String { vital.rawValue }
+}
+
 /// Health detail — live HR, the capture series and the recoverable-metric grid.
 /// Respiratory rate is an RSA estimate from R-R timing (v18 carries no
 /// respiration ADC) and SpO₂ is only the band's unvalidated candidate byte,
@@ -10,12 +15,39 @@ struct HealthView: View {
 
     private var demo: Bool { store.isPreview }
     @State private var clock = Date()
+    @State private var selectedMetric: HealthMetricSelection?
 
     var body: some View {
-        Screen {
+        Screen(canvas: .appDeepCanvas) {
             VStack(alignment: .leading, spacing: 0) {
-                hrPanel
+                hrPanel.padding(.horizontal, -AppLayout.screenInset)
+                if !demo && !store.band.isConnected {
+                    NavigationLink {
+                        DeviceSettingsView()
+                    } label: {
+                        BandConnectionIndicator(connection: store.band.connectionPresentation)
+                            .frame(minHeight: AppLayout.actionMinHeight, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Open band connection details")
+                    .accessibilityIdentifier("health.connection.status")
+                }
+                if !demo && monitor.freshness == .recalculating {
+                    Label("Updating health metrics…", systemImage: "arrow.triangle.2.circlepath")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                        .padding(.bottom, 10)
+                        .accessibilityIdentifier("health.metrics.updating")
+                }
                 fiveMetricGrid
+                shareSummary
+                NavigationLink {
+                    healthInformation
+                } label: {
+                    Label("About health metrics", systemImage: "info.circle")
+                        .font(StrapTypography.body(13))
+                        .frame(minHeight: AppLayout.actionMinHeight)
+                }
                 if !demo {
                     NavigationLink {
                         Screen { rrDiagnosticPanel }
@@ -26,11 +58,20 @@ struct HealthView: View {
                     }
                     .padding(.bottom, 14)
                 }
-                Hint("Personal ranges need seven qualifying prior nights. Green checks indicate a personal in-range reading or a favourable HRV/RHR direction, not clinical normality. Respiratory rate is an RSA estimate; SpO₂ and skin temperature are unverified sensor estimates.")
             }
         }
         .navigationTitle("HEALTH MONITOR")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $selectedMetric) { selection in
+            NavigationStack {
+                metricDetails(for: selection.vital)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { selectedMetric = nil }
+                        }
+                    }
+            }
+        }
         .task {
             // A one-second timer invalidated the entire health screen, including charts and\n            // the diagnostics panel. BLE updates still publish live HR independently;\n            // check staleness at a lower cadence to reduce main-thread rendering.
             while !Task.isCancelled {
@@ -44,11 +85,15 @@ struct HealthView: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
             healthMetric("RESPIRATORY RATE", symbol: StrapIcon.Metric.respiration, value: demo ? "18.4" : monitor[.respiration].monitorValueText ?? "—",
                          unit: "rpm", reading: monitor[.respiration])
-            // Explicitly named research estimate, never a measured oxygen value.
+            // Use the same large metric typography for the qualified band estimate,
+            // without making it a measured percentage or a verified range reading.
             let oxygen = monitor[.oxygen]
+            let oxygenEstimate = demo ? nil : oxygen.roundedOxygenCandidateDisplayText
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
-                         value: "—",
-                         unit: "", reading: oxygen)
+                         value: oxygenEstimate ?? "—",
+                         unit: "", reading: oxygen,
+                         status: oxygenEstimate.map { _ in "Band estimate · unverified" },
+                         valueIdentifier: oxygenEstimate == nil ? nil : "health.oxygen.estimatedValue")
             healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
             healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
@@ -58,37 +103,86 @@ struct HealthView: View {
         .padding(.bottom, 18)
     }
 
-    // Show a baseline-relative *candidate* only after seven qualifying prior
-    // nights. Raw v18 skin temperature is not clinically calibrated.
+    // Match the signed baseline-relative card once seven qualifying prior
+    // nights exist. Until then, explicitly distinguish the nightly estimate.
     private var skinTemperatureCard: some View {
         let reading = monitor[.temperature]
-        let hasDelta = reading.baselineDays >= 7 && reading.value != nil
-        let hasNightlyCandidate = !hasDelta && reading.nightlyTemperatureCandidate != nil
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 7) {
-                DashboardMetricIcon(symbol: "thermometer")
-                    .accessibilityHidden(true)
-                Text(hasNightlyCandidate ? "SKIN TEMP\n(NIGHTLY CANDIDATE)" : "SKIN TEMP\n(FROM BASELINE)")
-                    .font(StrapTypography.body(10, weight: .bold))
+        let hasDelta = reading.temperatureDeltaDisplayText != nil
+        let hasNightlyEstimate = !hasDelta && temperatureValue(reading) != "—"
+        return healthMetric(hasNightlyEstimate ? "SKIN TEMP\n(NIGHTLY ESTIMATE)" : "SKIN TEMP\n(FROM BASELINE)",
+                            symbol: "thermometer", value: temperatureValue(reading), unit: "°C", reading: reading,
+                            status: hasNightlyEstimate ? "Baseline \(reading.baselineDays)/7" : nil,
+                            valueIdentifier: "health.skinTemperature.delta")
+    }
+
+    private func temperatureValue(_ reading: HealthReading) -> String {
+        if let delta = reading.temperatureDeltaDisplayText { return delta }
+        guard let nightly = reading.nightlyTemperatureCandidate, nightly.isFinite,
+              (20...43).contains(nightly) else { return "—" }
+        return String(format: "%.1f", nightly)
+    }
+
+    private var shareSummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ShareLink(item: healthSummaryText, subject: Text("STRAP health summary")) {
+                Label("SHARE HEALTH SUMMARY", systemImage: "square.and.arrow.up")
+                    .font(StrapTypography.body(13, weight: .bold))
                     .tracking(0.6)
-                    .foregroundStyle(Color.appMuted)
-                Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .foregroundStyle(Color.appFG)
+                    .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
             }
-            Spacer(minLength: 0)
-            Text(hasDelta ? String(format: "%+.1f", reading.value ?? 0) + " °C" : (reading.nightlyTemperatureCandidate.map { String(format: "%.1f °C", $0) } ?? "—"))
-                .font(StrapTypography.metric(28, weight: .bold))
-                .foregroundStyle(Color.appFG)
-                .accessibilityIdentifier("health.skinTemperature.delta")
-            Text(hasDelta || hasNightlyCandidate ? "UNVERIFIED ESTIMATE" : reading.monitorStatusText)
-                .font(StrapTypography.body(10, weight: .semibold))
+            .buttonStyle(.plain)
+            .disabled(demo)
+            .accessibilityIdentifier("health.shareSummary")
+            Text(demo ? "Sharing is available outside design preview."
+                 : "Share recorded readings, their status and availability.")
+                .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
-            Text(hasDelta ? reading.referenceText : "Personal baseline: \(reading.baselineDays)/7 prior nights")
-                .font(StrapTypography.body(10))
-                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.dashboardCard))
+        .padding(.bottom, 16)
+    }
+
+    // Formatting only: sharing consumes the same qualified snapshot as the
+    // cards. It never calculates a vital from raw data or exports a candidate
+    // oxygen byte as a measured percentage. The user chooses the destination.
+    private var healthSummaryText: String {
+        var lines = ["STRAP health summary",
+                     "Generated: \(Date().formatted(date: .abbreviated, time: .shortened))",
+                     "Times shown in \(TimeZone.current.identifier)."]
+        if let session = store.band.latestSleepSession {
+            let start = Date(timeIntervalSince1970: Double(session.startUnix))
+            let end = Date(timeIntervalSince1970: Double(session.endUnix))
+            lines.append("Selected sleep window: \(start.formatted(date: .abbreviated, time: .shortened)) – \(end.formatted(date: .abbreviated, time: .shortened))")
+        } else {
+            lines.append("Selected sleep window: unavailable")
+        }
+        lines.append("Analysis: \(monitor.freshness == .recalculating ? "Updating; some readings may remain unavailable" : "Current selected-night snapshot")")
+        lines.append("Source: STRAP Health Monitor's selected-night analysis.")
+        for vital in HealthVital.allCases {
+            let reading = monitor[vital]
+            let value: String
+            switch vital {
+            case .oxygen: value = "—"
+            case .temperature:
+                let basis = reading.temperatureDeltaDisplayText != nil
+                    ? "from personal baseline; band estimate" : "nightly band estimate"
+                value = temperatureValue(reading) == "—" ? "—" : temperatureValue(reading) + " °C (\(basis))"
+            case .respiration, .rhr, .hrv:
+                let unit = vital == .respiration ? "rpm" : (vital == .rhr ? "bpm" : "ms")
+                value = reading.monitorValueText.map { $0 + " " + unit } ?? "—"
+            }
+            lines.append("")
+            lines.append("\(metricName(vital)): \(value)")
+            lines.append("Status: \(reading.monitorStatusText)")
+            lines.append(reading.referenceText)
+        }
+        lines.append("")
+        lines.append("Respiratory rate is an estimate from R–R timing. SpO₂ has no validated percentage here; temperature remains an unverified sensor estimate. Personal ranges describe recorded history, not clinical limits.")
+        lines.append("This text summary is not a clinical report or a PDF.")
+        return lines.joined(separator: "\n")
     }
 
     private func healthIcon(for vital: HealthVital) -> String {
@@ -102,212 +196,315 @@ struct HealthView: View {
     }
 
     private func healthMetric(_ title: String, symbol: String, value: String,
-                              unit: String, reading: HealthReading) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 7) {
-                DashboardMetricIcon(symbol: healthIcon(for: reading.vital))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(StrapTypography.body(10, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(Color.appMuted)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-            }
-            Spacer(minLength: 0)
-            HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
-                Text(value)
-                    .font(StrapTypography.metric(28, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.75)
-                    .lineLimit(1)
-                if value != "—" {
-                    Text(unit)
-                        .font(unit == "%" ? StrapTypography.metric(25, weight: .bold) : StrapTypography.body(12))
+                              unit: String, reading: HealthReading, status: String? = nil,
+                              valueIdentifier: String? = nil) -> some View {
+        Button {
+            selectedMetric = HealthMetricSelection(vital: reading.vital)
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .top, spacing: 6) {
+                    DashboardMetricIcon(symbol: healthIcon(for: reading.vital))
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(StrapTypography.body(10, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).title")
+                }
+                .frame(minHeight: 24, alignment: .topLeading)
+                HStack(alignment: .firstTextBaseline, spacing: unit == "%" ? 1 : 4) {
+                    Text(value)
+                        .font(StrapTypography.metric(32, weight: .bold))
                         .foregroundStyle(Color.appFG)
-                        .baselineOffset(unit == "%" ? 0 : 1)
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.75)
+                        .lineLimit(1)
+                        .accessibilityIdentifier(valueIdentifier ?? "health.metric.\(reading.vital.rawValue).value")
+                    if value != "—", !unit.isEmpty {
+                        Text(unit)
+                            .font(unit == "%" ? StrapTypography.metric(25, weight: .bold) : StrapTypography.body(12))
+                            .foregroundStyle(Color.appFG)
+                            .baselineOffset(unit == "%" ? 0 : 1)
+                    }
                 }
+                .frame(minHeight: 36, alignment: .bottomLeading)
+                metricStatus(reading, override: status)
+                    .frame(minHeight: 20, alignment: .leading)
             }
-            let positive = reading.verifiedWithinRange || reading.monitorShowsPositiveDirection
-            let tint = demo ? Color.appMuted : (positive ? Color.healthMonitorGood :
-                (reading.monitorShowsWarning ? Color.appWarn : Color.appMuted))
-            HStack(spacing: 5) {
-                if !demo && positive {
-                    Image(systemName: "checkmark")
-                } else {
-                    Circle().fill(tint).frame(width: 7, height: 7)
-                }
-                Text(demo ? "SAMPLE" : reading.monitorStatusText)
-            }
-            .font(StrapTypography.body(10, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if demo || reading.reference == nil || reading.status == .candidate {
-                Text(demo ? "Design preview" : reading.referenceText)
-                    .font(StrapTypography.body(10)).foregroundStyle(Color.appMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, minHeight: 122, alignment: .topLeading)
+            .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
+            .contentShape(RoundedRectangle(cornerRadius: AppLayout.controlRadius))
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.dashboardCard))
+        .buttonStyle(.plain)
+        // Keep the heading/value children available to VoiceOver and layout
+        // inspection, while the containing card remains an actionable button.
+        // `contain` creates a group, so its role/action must be explicit.
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(reading.vital == .oxygen && !demo && reading.oxygenCandidateDisplayText != nil
+                            ? "Blood oxygen, unverified band estimate" : metricName(reading.vital))
+        .accessibilityAction {
+            selectedMetric = HealthMetricSelection(vital: reading.vital)
+        }
+        .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).open")
+        .accessibilityHint("Show \(metricName(reading.vital)) details")
     }
 
-    // Full-bleed WHOOP-style monitor. Sensor readings are never synthesized.
-    private var hrPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            GeometryReader { geometry in
-                let width = geometry.size.width
-                let height = geometry.size.height
-                let markerX = width - 24
-                let segments = liveChartSegments
-                let samples = segments.flatMap { $0 }
-                let low = max(25, (samples.map(\.heartRate).min() ?? 60) - 8)
-                let high = min(230, (samples.map(\.heartRate).max() ?? 100) + 8)
-                let latestUnix = samples.last?.unix ?? 0
-                let position: (LiveSample) -> CGPoint = { sample in
-                    let xFraction = 1 - CGFloat(latestUnix - sample.unix) / CGFloat(HealthChartReadings.windowSeconds)
-                    let yFraction = CGFloat(high - sample.heartRate) / CGFloat(max(1, high - low))
-                    return CGPoint(x: markerX - max(1, markerX - width * 0.47) * (1 - xFraction),
-                                   y: height * (0.32 + 0.38 * yFraction))
+    private func metricStatus(_ reading: HealthReading, override: String? = nil) -> some View {
+        let positive = reading.verifiedWithinRange || reading.monitorShowsPositiveDirection
+            || reading.monitorTemperatureWithinRange
+        let tint = demo ? Color.appMuted : (positive ? Color.healthMonitorGood :
+            ((reading.monitorShowsWarning || reading.monitorTemperatureOutsideRange) ? Color.appWarn : Color.appMuted))
+        return HStack(spacing: 5) {
+            if !demo && positive {
+                Image(systemName: "checkmark")
+            } else {
+                Circle().fill(tint).frame(width: 7, height: 7)
+            }
+            Text(demo ? "SAMPLE" : override ?? reading.monitorStatusText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).status")
+        }
+        .font(StrapTypography.body(10, weight: .semibold))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func metricName(_ vital: HealthVital) -> String {
+        switch vital {
+        case .respiration: return "Respiratory rate"
+        case .oxygen: return "Blood oxygen"
+        case .rhr: return "Resting heart rate"
+        case .hrv: return "Heart rate variability"
+        case .temperature: return "Skin temperature"
+        }
+    }
+
+    private func metricDetails(for vital: HealthVital) -> some View {
+        let reading = monitor[vital]
+        return Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(metricName(vital))
+                        .font(StrapTypography.body(20, weight: .bold))
+                    metricStatus(reading)
+                    Text(demo ? "Design preview only. Sample cards are not your measurements." : reading.referenceText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("health.metric.\(vital.rawValue).detail")
+                    if !demo, vital == .temperature, reading.value == nil {
+                        Text("Personal baseline: \(reading.baselineDays)/7 prior nights")
+                    }
+                    switch vital {
+                    case .respiration:
+                        Text("Estimated from recorded R–R timing. A value appears only when the overnight signal passes its existing quality checks.")
+                    case .oxygen:
+                        if !demo, let candidate = reading.oxygenCandidateDisplayText {
+                            Text("Band oxygen estimate: \(candidate)")
+                                .accessibilityIdentifier("health.oxygen.researchCandidate")
+                        }
+                        Text("A validated oxygen percentage is unavailable. The band estimate is the median of qualifying V18 frame byte 82 burst medians after signal-quality checks. Its exact physiological meaning and accuracy are not independently validated; do not use it as a measured oxygen value. Additional nights do not establish calibration.")
+                    case .temperature:
+                        if !demo, let nightly = reading.nightlyTemperatureCandidate {
+                            Text(String(format: "Nightly skin temperature: %.2f °C", nightly))
+                                .accessibilityIdentifier("health.skinTemperature.nightly")
+                        }
+                        if !demo, let delta = reading.temperatureDeltaDisplayText {
+                            Text("From personal baseline: \(delta) °C")
+                                .accessibilityIdentifier("health.skinTemperature.baselineDetail")
+                        }
+                        Text("Band-derived skin temperature from the selected sleep window. The signed deviation and range compare your own qualifying prior nights, not clinical temperature limits. At least seven prior nights are required for a baseline.")
+                    case .rhr:
+                        Text("Resting heart rate uses qualifying data from the selected sleep window. A personal range describes recorded history.")
+                    case .hrv:
+                        Text("HRV is reported as RMSSD from qualifying overnight intervals. A personal range describes recorded history.")
+                    }
+                    if !demo, monitor.freshness == .recalculating {
+                        Label("Updating health metrics…", systemImage: "arrow.triangle.2.circlepath")
+                    }
                 }
-                ZStack(alignment: .topLeading) {
-                    Canvas { context, size in
-                        var grid = Path()
-                        stride(from: CGFloat(0), through: size.width, by: 26).forEach { x in
-                            grid.move(to: CGPoint(x: x, y: 0))
-                            grid.addLine(to: CGPoint(x: x, y: size.height))
-                        }
-                        stride(from: CGFloat(0), through: size.height, by: 26).forEach { y in
-                            grid.move(to: CGPoint(x: 0, y: y))
-                            grid.addLine(to: CGPoint(x: size.width, y: y))
-                        }
-                        context.stroke(grid, with: .color(Color(hex: 0x667D88).opacity(0.17)), lineWidth: 0.7)
-                        if let latest = segments.last?.last {
-                            var guide = Path()
-                            guide.move(to: CGPoint(x: markerX, y: 12))
-                            guide.addLine(to: CGPoint(x: markerX, y: size.height - 12))
-                            context.stroke(guide, with: .color(.white.opacity(0.5)),
-                                           style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                            let blue = Color(hex: 0x159EF0)
-                            let bottom = height * 0.80
-                            for segment in segments {
-                                let points = segment.map(position)
-                                guard let first = points.first, let last = points.last else { continue }
-                                if points.count == 1 {
-                                    let dot = CGRect(x: first.x - 2, y: first.y - 2, width: 4, height: 4)
-                                    context.fill(Path(ellipseIn: dot), with: .color(blue))
-                                    continue
-                                }
-                                var trace = Path()
-                                trace.move(to: first)
-                                for (previous, point) in zip(points, points.dropFirst()) {
-                                    let midpoint = (previous.x + point.x) / 2
-                                    trace.addCurve(to: point,
-                                                   control1: CGPoint(x: midpoint, y: previous.y),
-                                                   control2: CGPoint(x: midpoint, y: point.y))
-                                }
-                                var fill = trace
-                                fill.addLine(to: CGPoint(x: last.x, y: bottom))
-                                fill.addLine(to: CGPoint(x: first.x, y: bottom))
-                                fill.closeSubpath()
-                                context.fill(fill, with: .linearGradient(
-                                    Gradient(colors: [blue.opacity(0.28), blue.opacity(0)]),
-                                    startPoint: CGPoint(x: 0, y: height * 0.32),
-                                    endPoint: CGPoint(x: 0, y: bottom)
-                                ))
-                                context.stroke(trace, with: .color(blue),
-                                               style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                            }
-                            let marker = position(latest)
-                            let dot = CGRect(x: marker.x - 4, y: marker.y - 4, width: 8, height: 8)
-                            context.fill(Path(ellipseIn: dot), with: .color(.white))
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("HEART RATE")
-                            .font(StrapTypography.body(16, weight: .bold))
-                            .tracking(1.4)
-                            .padding(.bottom, 14)
-                        StrapIconView(asset: .healthHeartRate, size: 27, frameWidth: 27, color: Color(hex: 0x159EF0))
-                            .accessibilityHidden(true)
-                            .padding(.bottom, 10)
-                        Text(lastHR.map(String.init) ?? "—")
-                            .font(StrapTypography.metric(49, weight: .bold))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityIdentifier("health.live.bpm")
-                            .foregroundStyle(Color.appFG)
-                        Text("BPM")
-                            .font(StrapTypography.body(16, weight: .bold))
-                            .foregroundStyle(Color.appMuted)
-                            .padding(.top, 2)
-                        Text(zoneText)
-                            .font(StrapTypography.body(17, weight: .semibold))
-                            .foregroundStyle(Color.appMuted)
-                            .padding(.top, 16)
-                        HStack(spacing: 4) {
-                            ForEach(0..<5, id: \.self) { _ in
-                                Rectangle()
-                                    .fill(Color.white.opacity(0.14))
-                                    .frame(width: 34, height: 3)
-                            }
-                        }
-                        .padding(.top, 16)
-                    }
-                    .padding(.leading, 18)
-                    .padding(.top, 18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                .font(StrapTypography.body(14))
+                .foregroundStyle(Color.appMuted)
+            }
+        }
+        .navigationTitle(metricName(vital))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var healthInformation: some View {
+        Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionTitle("Personal ranges")
+                    Text("Personal ranges need seven qualifying prior nights. Green checks indicate a personal in-range reading or a favourable HRV/RHR direction, not clinical normality.")
+                    Text("Respiratory rate is an RSA estimate; SpO₂ and skin temperature are unverified sensor estimates.")
+                    Text("Tap a metric card for its range, availability and signal details.")
+                }
+                .font(StrapTypography.body(14))
+                .foregroundStyle(Color.appMuted)
+            }
+        }
+        .navigationTitle("About health metrics")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var hrPanel: some View {
+        let segments = liveChartSegments
+        let bpm = demo ? previewBPM : segments.last?.last?.heartRate
+        let blue = Color(hex: 0x0093E7)
+        return ZStack(alignment: .topLeading) {
+            Canvas { context, size in
+                drawHeartRateGrid(in: context, size: size)
+                if let latest = segments.last?.last {
+                    drawHeartRateTrace(segments, latest: latest, color: blue, in: context, size: size)
                 }
             }
-            .frame(height: 258)
-            // Keep the chart's accessibility separate from the BPM Text.
-            // Applying an identifier to the GeometryReader overrides child
-            // identifiers on iOS and makes the BPM UI tests unqueryable.
-            .overlay(alignment: .bottomTrailing) {
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text("HEART RATE")
+                    .font(StrapTypography.body(13, weight: .bold))
+                    .tracking(1.15)
+                    .padding(.bottom, 8)
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(blue)
+                    .accessibilityHidden(true)
+                    .padding(.bottom, 4)
+                Text(bpm.map(String.init) ?? "—")
+                    .font(StrapTypography.metric(36))
+                    .lineLimit(1)
+                    .accessibilityIdentifier("health.live.bpm")
+                    .foregroundStyle(Color.appFG)
+                Text("BPM")
+                    .font(StrapTypography.body(11, weight: .bold))
+                    .tracking(0.65)
+                    .foregroundStyle(Color.appMuted)
+                    .padding(.top, 2)
+                Text(zoneText(for: bpm))
+                    .font(StrapTypography.body(13, weight: .semibold))
+                    .foregroundStyle(Color.appMuted)
+                    .padding(.top, 7)
+                HStack(spacing: 2) {
+                    ForEach(0..<5, id: \.self) { _ in
+                        Rectangle()
+                            .fill(Color.appMuted.opacity(0.16))
+                            .frame(width: 20, height: 2)
+                    }
+                }
+                .padding(.top, 7)
+                .accessibilityHidden(true)
+            }
+            .padding(.leading, 24)
+            .padding(.top, 9)
+        }
+        .frame(height: 154)
+        .overlay(alignment: .bottomTrailing) {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Heart rate indicator")
+                .accessibilityValue(bpm == nil ? "unavailable" : "live")
+                .accessibilityIdentifier("health.live.indicator")
+        }
+        .overlay(alignment: .bottomLeading) {
+            if let first = segments.first?.first, let last = segments.last?.last {
                 Color.clear
                     .frame(width: 1, height: 1)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Heart rate indicator")
-                    .accessibilityValue(lastHR == nil ? "unavailable" : "live")
-                    .accessibilityIdentifier("health.live.indicator")
-            }
-            let segments = liveChartSegments
-            if let first = segments.first?.first, let last = segments.last?.last {
-                HStack {
-                    Text(Self.clock(first.unix))
-                    Spacer()
-                    Text(Self.clock(last.unix))
-                }
-                .font(StrapTypography.metric(10, weight: .medium))
-                .foregroundStyle(Color.appMuted)
-                .padding(.leading, 18)
-                .padding(.trailing, 24)
-                .accessibilityIdentifier("health.live.timeline")
-            }
-            if !demo {
-                Text(liveHRDiagnostic)
-                    .font(StrapTypography.body(10))
-                    .foregroundStyle(Color.appMuted)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
+                    .accessibilityLabel("Heart rate timeline")
+                    .accessibilityValue(Self.clock(first.unix) + " to " + Self.clock(last.unix))
+                    .accessibilityIdentifier("health.live.timeline")
             }
         }
-        .padding(.bottom, 24)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.appBG)
+        .padding(.bottom, 10)
+    }
+
+    private func drawHeartRateGrid(in context: GraphicsContext, size: CGSize) {
+        var grid = Path()
+        let gridStep: CGFloat = 14
+        for x in stride(from: CGFloat(0), through: size.width, by: gridStep) {
+            grid.move(to: CGPoint(x: x, y: 0))
+            grid.addLine(to: CGPoint(x: x, y: size.height))
+        }
+        for y in stride(from: CGFloat(0), through: size.height, by: gridStep) {
+            grid.move(to: CGPoint(x: 0, y: y))
+            grid.addLine(to: CGPoint(x: size.width, y: y))
+        }
+        let ink = Color.appMuted
+        context.stroke(grid, with: .linearGradient(
+            Gradient(stops: [
+                .init(color: ink.opacity(0), location: 0),
+                .init(color: ink.opacity(0.15), location: 0.25),
+                .init(color: ink.opacity(0.15), location: 0.70),
+                .init(color: ink.opacity(0), location: 1)
+            ]),
+            startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)
+        ), lineWidth: 0.65)
+    }
+
+    private func drawHeartRateTrace(_ segments: [[LiveSample]], latest: LiveSample, color: Color,
+                                    in context: GraphicsContext, size: CGSize) {
+        let markerX = size.width * 0.925
+        let traceWidth = size.width * 0.64
+        let bottom = size.height * 0.96
+        func point(for sample: LiveSample) -> CGPoint {
+            let elapsed = CGFloat(latest.unix - sample.unix) / CGFloat(HealthChartReadings.windowSeconds)
+            let y = HealthChartReadings.normalizedY(for: sample.heartRate, relativeTo: latest.heartRate)
+            return CGPoint(x: markerX - traceWidth * elapsed, y: size.height * y)
+        }
+
+        var guide = Path()
+        guide.move(to: CGPoint(x: markerX, y: 12))
+        guide.addLine(to: CGPoint(x: markerX, y: size.height - 16))
+        context.stroke(guide, with: .color(Color.appMuted.opacity(0.65)),
+                       style: StrokeStyle(lineWidth: 0.8, dash: [2, 2]))
+
+        for segment in segments {
+            let points = segment.map(point(for:))
+            guard let first = points.first, let last = points.last else { continue }
+            if points.count == 1 {
+                let dot = CGRect(x: first.x - 1.4, y: first.y - 1.4, width: 2.8, height: 2.8)
+                context.fill(Path(ellipseIn: dot), with: .color(color))
+                continue
+            }
+            var trace = Path()
+            trace.addLines(points)
+            var fill = trace
+            fill.addLine(to: CGPoint(x: last.x, y: bottom))
+            fill.addLine(to: CGPoint(x: first.x, y: bottom))
+            fill.closeSubpath()
+            context.fill(fill, with: .linearGradient(
+                Gradient(colors: [color.opacity(0.16), color.opacity(0)]),
+                startPoint: CGPoint(x: 0, y: first.y), endPoint: CGPoint(x: 0, y: bottom)
+            ))
+            context.stroke(trace, with: .linearGradient(
+                Gradient(colors: [color.opacity(0), color, color]),
+                startPoint: CGPoint(x: markerX - traceWidth, y: 0),
+                endPoint: CGPoint(x: markerX - traceWidth * 0.6, y: 0)
+            ), style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+        }
+
+        let marker = point(for: latest)
+        let halo = CGRect(x: marker.x - 7, y: marker.y - 7, width: 14, height: 14)
+        let dot = CGRect(x: marker.x - 3.8, y: marker.y - 3.8, width: 7.6, height: 7.6)
+        context.fill(Path(ellipseIn: halo), with: .color(Color.appBG.opacity(0.7)))
+        context.fill(Path(ellipseIn: dot), with: .color(.white))
     }
 
     private var rrDiagnosticPanel: some View {
         Panel {
             SectionTitle("R–R signal diagnostics")
+            Text(liveHRDiagnostic)
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
             let routes = store.band.remainingNativeRoutes
             Text("Connection-local native routes · 0x2B: \(routes.type43Frames) · 0x33: \(routes.type51Frames) · 0x34: \(routes.type52Frames)")
                 .font(StrapTypography.body(12))
@@ -402,11 +599,19 @@ struct HealthView: View {
             let deep = store.band.nativeDeepTelemetry
             Divider().overlay(Color.appLine).padding(.vertical, 6)
             SectionTitle("Native deep records · last history sync")
-            Text("Received frames (may include replay) · V20: \(deep.v20Frames) · IMU: \(deep.imuFrames) · V22: \(deep.v22Frames) · V26: \(deep.v26Frames)")
+            Text("Received frames (may include replay) · V20: \(deep.v20Frames) · IMU: \(deep.imuFrames) · V22: \(deep.v22Frames) · V26: \(deep.v26Frames) · R16/R17 ECG: \(deep.rawECGFrames)/\(deep.filteredECGFrames)")
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             if deep.rawECGFrames > 0 {
                 Text("R16 raw ECG observations: \(deep.rawECGFrames) · last received \(deep.rawECGSampleCount ?? 0) waveform / \(deep.rawECGLeadCount ?? 0) lead slots (uncalibrated)")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let ecg = deep.ecgSummary {
+                let contact = ecg.electrodePresent ? "contact" : "no contact"
+                let verdict = ecg.hasCandidateRhythmVerdict ? "candidate code \(ecg.classifierCode)" : "no candidate verdict"
+                let reasons = ecg.unreadableReasons.isEmpty ? "" : " · flags: \(ecg.unreadableReasons.joined(separator: ", "))"
+                Text("R\(ecg.revision) ECG status: quality \(ecg.qualityCode) · \(contact) · progress \(ecg.progressRaw)% · avg/live \(ecg.averageHR)/\(ecg.liveHR) bpm · \(verdict)\(reasons) (uncalibrated)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
@@ -435,11 +640,13 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let optical = deep.optical {
-                Text("V20 raw optical payload: \(optical.bytes) bytes · \(Date(timeIntervalSince1970: Double(optical.unix)).formatted())")
+                let rateLabel = optical.sampleRateHz.map { " · \($0) Hz" } ?? ""
+                Text("V20 raw optical payload: \(optical.bytes) bytes\(rateLabel) · \(optical.activeBlockCount) active blocks · \(optical.distinctEmitterConfigs) emitter configs · \(Date(timeIntervalSince1970: Double(optical.unix)).formatted())")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 let quality = deep.opticalQuality
-                Text("V20 sample quality · invalid: \(quality.invalidSamples) · at ADC rails: \(quality.saturatedSamples) · flatline slots: \(quality.flatlineSlots)")
+                let validFraction = quality.validSampleFraction.map { String(format: "%.1f%% valid", $0 * 100) } ?? "—"
+                Text("V20 sample quality (\(validFraction)) · invalid: \(quality.invalidSamples) · at ADC rails: \(quality.saturatedSamples) · flatline slots: \(quality.flatlineSlots)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
@@ -476,13 +683,22 @@ struct HealthView: View {
                         .foregroundStyle(Color.appMuted)
                 }
                 if let count = tagged.accelSamplesPerAxis {
-                    Text("R22 acceleration: \(count) samples per axis")
+                    let rmsLabel = tagged.accelCenteredRMSG.map { String(format: " · centered RMS %.3f g", $0) } ?? ""
+                    Text("R22 acceleration: \(count) samples per axis\(rmsLabel)")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let delta = tagged.motionDeltaRaw {
+                    let chHex = tagged.channelStateRaw.map { String(format: "0x%04X", $0) } ?? "—"
+                    let flagsHex = tagged.primaryFlagsRaw.map { String(format: "0x%02X", $0) } ?? "—"
+                    Text("R22 metadata: motion Δ \(String(format: "%.4f", delta)) · channel state \(chHex) · flags \(flagsHex)")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
                 if let channel = tagged.queuedChannel, let count = tagged.queuedSampleCount {
                     let suffix = tagged.firstAmbiguousIndex.map { " · ambiguous from sample \($0)" } ?? ""
-                    Text("V22 v9: channel \(channel) · \(count) reconstructed bit patterns" + (channel == 0 ? "" : " · retained channel") + suffix)
+                    let metaLabel = tagged.queuedPackedMetadata.map { String(format: " · meta 0x%04X", $0) } ?? ""
+                    Text("V22 v9: channel \(channel) · \(count) reconstructed bit patterns" + (channel == 0 ? "" : " · retained channel") + metaLabel + suffix)
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -514,8 +730,32 @@ struct HealthView: View {
             }
             if let oxygen = store.band.oxygenWindowEvidence {
                 let value = oxygen.candidateMean.map { String(format: "%.1f", $0) } ?? "—"
-                Text("Oxygen burst median: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) qualifying/observed bursts · \(oxygen.acceptedSeconds) accepted seconds · latest sync, uncalibrated; separate from nightly mean above")
+                Text("Oxygen burst median: \(value) · \(oxygen.acceptedWindows)/\(oxygen.observedWindows) qualifying/observed bursts · \(oxygen.acceptedSeconds) accepted seconds · latest sync, uncalibrated; separate from the quality-gated nightly estimate above")
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let oxyAssessment = store.band.oxygenPipelineAssessment {
+                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitters \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let respSummary = store.band.respiratoryEvidenceSummary {
+                let rrLabel = respSummary.v18ProductionRPM.map { String(format: "%.1f", $0) } ?? "—"
+                let v26Label = respSummary.v26OpticalRPM.map { String(format: "%.1f", $0) } ?? "—"
+                let v20Label = respSummary.v20OpticalRPM.map { String(format: "%.1f", $0) } ?? "—"
+                Text("Respiration pipeline: \(respSummary.agreement.rawValue) (\(respSummary.confidence.rawValue)) · V18 \(rrLabel) / V26 \(v26Label) / V20 \(v20Label) rpm · non-25Hz rejected: \(respSummary.rejectedNon25HzFrames)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let sleepShadow = store.band.multimodalSleepReport {
+                Text("Sleep shadow features: \(sleepShadow.totalEpochs) epochs · IMU \(sleepShadow.epochsWithV21IMU) · V22 \(sleepShadow.epochsWithV22Motion) · opt \(sleepShadow.epochsWithOpticalQuality) · quietWake \(sleepShadow.quietWakeCandidateCount)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let actMotion = store.band.activityMotionReport, !actMotion.assessedActivities.isEmpty {
+                let summaryText = actMotion.assessedActivities.map { "\($0.kind): \($0.profile.rawValue)" }.joined(separator: ", ")
+                Text("Activity motion intelligence: \(summaryText)")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             if let r10 = store.band.gen5R10Candidate {
@@ -556,7 +796,8 @@ struct HealthView: View {
             }
             if let pip = deep.pip {
                 let rms = pip.deltaRMSADC.map { String(format: "%.1f", $0) } ?? "—"
-                Text("V26 PIP: \(pip.deltaCount) optical deltas · delta RMS \(rms) ADC units · \(Date(timeIntervalSince1970: Double(pip.unix)).formatted())")
+                let non25 = deep.v26Non25HzFrames > 0 ? " · \(deep.v26Non25HzFrames) non-25Hz frames" : ""
+                Text("V26 PIP (\(pip.sampleRateHz) Hz · seq \(pip.pipStateCounter)): \(pip.deltaCount) optical deltas · delta RMS \(rms) ADC units · \(Date(timeIntervalSince1970: Double(pip.unix)).formatted())\(non25)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 let suffix = pip.firstAmbiguousIndex.map { " · ambiguous from sample \($0)" } ?? ""
@@ -641,26 +882,15 @@ struct HealthView: View {
     private var summary: CaptureSummary? { store.band.summary }
     private var monitor: HealthMonitorSnapshot { store.healthMonitor }
 
-    // Use the same validated overnight HRV source as the Home dashboard.
-    // A daytime capture must not overwrite the night's recovery metric.
-    private var displayedNight: DayMetrics? { store.band.recoveryNight }
-
-    private var latestNightHRV: Double? {
-        guard let night = displayedNight, night.hrvWindowSeconds >= 300,
-              let lnRMSSD = night.lnRMSSD, lnRMSSD.isFinite else { return nil }
-        return exp(lnRMSSD)
-    }
-
-    private var displayedNightRHR: Double? { displayedNight?.restingHR }
-
+    private var latestNightHRV: Double? { monitor[.hrv].value }
+    private var displayedNightRHR: Double? { monitor[.rhr].value }
 
     private var freshLiveHR: Int? {
         LiveHeartRateState.fresh(store.band.liveHeartRate, receivedAt: store.band.lastLiveHRAt,
                                  connected: store.band.isConnected, now: max(clock, Date()))
     }
 
-    private var lastHR: Int? {
-        guard demo else { return liveChartSegments.last?.last?.heartRate }
+    private var previewBPM: Int? {
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--preview-hr-stale") { return nil }
@@ -693,12 +923,14 @@ struct HealthView: View {
     private var liveChartSegments: [[LiveSample]] {
         if demo {
             #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--preview-hr-trace"), let bpm = lastHR {
-                return HealthChartReadings.segments([
-                    LiveSample(unix: 1_700_000_000, heartRate: bpm - 4, rrIntervalsMS: []),
-                    LiveSample(unix: 1_700_000_002, heartRate: bpm - 1, rrIntervalsMS: []),
-                    LiveSample(unix: 1_700_000_012, heartRate: bpm, rrIntervalsMS: [])
-                ])
+            if ProcessInfo.processInfo.arguments.contains("--preview-hr-trace"), let bpm = previewBPM {
+                let samples = (0...HealthChartReadings.windowSeconds).filter { !(36...42).contains($0) }
+                    .map { offset in
+                        let drift = [0, -1, -2, -1, 0, 1][(offset / 5) % 6]
+                        return LiveSample(unix: 1_700_000_000 + offset,
+                                          heartRate: min(230, max(25, bpm + drift)), rrIntervalsMS: [])
+                    }
+                return HealthChartReadings.segments(samples)
             }
             #endif
             return []
@@ -715,14 +947,14 @@ struct HealthView: View {
     private var baselineChip: String {
         store.hasRecoveryBaseline
             ? "vs personal norm"
-            : "baseline \(store.recordedDayCount)/7 days"
+            : "baseline \(store.recoveryBaselineDayCount)/\(Recovery.minBaselineDays) days"
     }
 
     // A favourable trend means better than the person's own baseline, not
     // that the reading is clinically normal. No arrows without evidence.
     private var hrvFavourable: Bool {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = latestNightHRV.map({ log($0) }),
               current.isFinite else { return false }
         return current > baseline.lnRMSSDMean
@@ -730,7 +962,7 @@ struct HealthView: View {
 
     private var rhrFavourable: Bool {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = displayedNightRHR,
               current.isFinite else { return false }
         return current < baseline.rhrMean
@@ -738,7 +970,7 @@ struct HealthView: View {
 
     private var hrvTrendChip: String {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = latestNightHRV.map({ log($0) }),
               current.isFinite else { return baselineChip }
         let difference = (exp(current) / exp(baseline.lnRMSSDMean) - 1) * 100
@@ -751,7 +983,7 @@ struct HealthView: View {
 
     private var rhrTrendChip: String {
         guard store.hasRecoveryBaseline,
-              let baseline = store.band.baseline,
+              let baseline = store.dailyComparison(on: Date())?.0,
               let current = displayedNightRHR,
               current.isFinite else { return baselineChip }
         let difference = current - baseline.rhrMean
@@ -789,13 +1021,13 @@ struct HealthView: View {
         store.vo2Estimate.map { String(format: "%.1f", $0) } ?? "—"
     }
 
-    private var zoneText: String {
-        guard let hr = lastHR else { return "Waiting for live HR" }
+    private func zoneText(for bpm: Int?) -> String {
+        guard let hr = bpm else { return "Waiting for live HR" }
         guard let zones = store.liveZones else {
             return "zone needs resting + max HR"
         }
         guard let zone = Karvonen.zoneIndex(heartRate: Double(hr), zones: zones) else { return "Above configured max HR" }
-        return "ZONE \(zone)"
+        return "Zone \(zone)"
     }
 
     private var yLabels: [String] {
@@ -846,6 +1078,12 @@ struct HealthView: View {
 enum HealthChartReadings {
     static let windowSeconds = 90
     static let maximumGapSeconds = 3
+
+    // Use the same vertical scale for every trace. A few beats of drift should
+    // move the line only slightly, while sustained changes remain visible.
+    static func normalizedY(for bpm: Int, relativeTo latest: Int) -> CGFloat {
+        0.60 + CGFloat(latest - bpm) * 0.34 / (230 - 25)
+    }
 
     static func liveSegments(_ samples: [LiveSample], connection: Date, currentBPM: Int) -> [[LiveSample]] {
         guard let latest = samples.last, latest.heartRate == currentBPM,

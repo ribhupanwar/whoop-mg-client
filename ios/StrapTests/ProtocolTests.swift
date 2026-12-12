@@ -619,6 +619,45 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(HistoricalRecordSelection.prefers(sampleBradycardia, over: sampleZeroHR))
         XCTAssertFalse(HistoricalRecordSelection.prefers(sampleZeroHR, over: sampleBradycardia))
     }
+
+    private func oxygenReplaySample(_ index: UInt32, hr: Int = 60, rr: [Int] = [800],
+                                    motion: Double? = 0.01, temp: Double? = nil,
+                                    spo2: Int? = nil) -> V18Sample {
+        let oxygen = V18Decoder.spo2Candidate(raw: spo2)
+        return V18Sample(
+            header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: index,
+                                     unix: 1_700_000_000, subsecQ15: 0),
+            heartRate: hr, rrIntervalsMS: rr, dynamicAccelG: motion, skinTempC: temp,
+            spo2CandidateRaw: spo2, spo2CandidatePct: oxygen.pct, spo2CandidateKind: oxygen.kind)
+    }
+
+    func testHistoricalRecordSelectionPreservesOxygenOnlyAfterGenericPrioritiesTie() {
+        let absent = oxygenReplaySample(1)
+        let valid = oxygenReplaySample(2, spo2: 96)
+        XCTAssertTrue(HistoricalRecordSelection.prefers(valid, over: absent))
+        XCTAssertFalse(HistoricalRecordSelection.prefers(absent, over: valid))
+        for rows in [[absent, valid], [valid, absent]] {
+            XCTAssertEqual(HistoricalCaptureRecovery.merged(rows)[valid.unix]?.spo2CandidatePct, 96)
+        }
+
+        for raw in [0, 1, 69, 101, 128] {
+            let invalid = oxygenReplaySample(0, spo2: raw)
+            XCTAssertFalse(HistoricalRecordSelection.prefers(invalid, over: valid),
+                           "Absent/diagnostic raw \(raw) must not displace a valid candidate")
+        }
+        let offWrist = oxygenReplaySample(0, motion: 0, temp: 20, spo2: 96)
+        XCTAssertFalse(HistoricalRecordSelection.prefers(offWrist, over: valid))
+    }
+
+    func testHistoricalRecordSelectionNeverTradesValidHRorRRforOxygen() {
+        let valid = oxygenReplaySample(2, spo2: 96)
+        let absentHR = oxygenReplaySample(0, hr: 0, spo2: 96)
+        XCTAssertFalse(HistoricalRecordSelection.prefers(absentHR, over: valid))
+
+        let richerRR = oxygenReplaySample(3, rr: [800, 810])
+        XCTAssertTrue(HistoricalRecordSelection.prefers(richerRR, over: valid))
+        XCTAssertFalse(HistoricalRecordSelection.prefers(valid, over: richerRR))
+    }
 }
 
 // MARK: - Standard heart-rate profile (0x2A37)
@@ -732,6 +771,23 @@ final class HistoricalOpticalK21DecoderTests: XCTestCase {
 
 
 final class RemainingNativeRoutesTests: XCTestCase {
+    func testSensorIntegrityEventsAreFramedDiagnosticsOnly() throws {
+        let expected: [(UInt8, BandHardwareEvent, String)] = [
+            (0x24, .afeReset, "afe_reset"),
+            (0x28, .ch1SaturationDetected, "ch1_saturation"),
+            (0x29, .ch2SaturationDetected, "ch2_saturation"),
+            (0x2A, .accelerometerSaturationDetected, "accelerometer_saturation")
+        ]
+        for (id, event, diagnostic) in expected {
+            let packet = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, id, 0]))
+            XCTAssertEqual(packet.event, event)
+            XCTAssertEqual(packet.event?.sensorIntegrityDiagnostic, diagnostic)
+            XCTAssertEqual(packet.rawEventID, UInt16(id))
+            XCTAssertNil(BandHardwareEventPacket.decode([id, 0])?.event)
+            XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0, id, 1])?.event)
+        }
+    }
+
     func testOpaqueRoutesAreCountedWithoutInventingECGOrBiometrics() throws {
         var routes = RemainingNativeRoutes()
         routes.recordMemfaultChunk(bytes: 20)

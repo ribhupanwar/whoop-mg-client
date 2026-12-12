@@ -10,6 +10,7 @@ struct BandCommandResult: Equatable, Codable {
     let receivedAt: Date
 
     var isSuccess: Bool { resultCode == 0x01 }
+    var isPending: Bool { resultCode == 0x02 }
 
     var commandName: String {
         switch commandOpcode {
@@ -17,6 +18,7 @@ struct BandCommandResult: Equatable, Codable {
         case 0x0B: return "GET_CLOCK"
         case 0x0E: return "BROADCAST_HR"
         case 0x13: return "BUZZ"
+        case 0x14: return "ABORT_HISTORICAL_TRANSMITS"
         case 0x16: return "SEND_HISTORICAL_DATA"
         case 0x17: return "HISTORICAL_DATA_ACK"
         case 0x1A: return "GET_BATTERY_LEVEL"
@@ -46,6 +48,51 @@ struct BandCommandResult: Equatable, Codable {
             resultCode: inner[4],
             receivedAt: now
         )
+    }
+}
+
+/// Decoded Gen5 `GET_CLOCK` (`0x0B`) or `GET_CLOCK_GEN5` (`0x93`) command response.
+/// Distinguishes physical `0x0B` capture evidence (`dec05_history_peek.jsonl`:
+/// `24 <seq> 0B <origin> 01 <unix u32 LE> <subsec u16 LE> ...`) from synthetic/public
+/// `0x93` fixtures.
+struct Gen5ClockResponse: Equatable {
+    enum EvidenceSource: String, Equatable {
+        case physicalCapture0x0B
+        case syntheticOrPublic0x93
+    }
+
+    let opcode: UInt8
+    let strapUnix: UInt32
+    let subsecQ15: UInt16?
+    let evidenceSource: EvidenceSource
+
+    static func decodeFromCommandResponse(_ inner: [UInt8]) -> Gen5ClockResponse? {
+        guard inner.count >= 9,
+              inner[0] == 0x24 || inner[0] == 0x26,
+              inner[4] == 0x01 else { return nil }
+        func u16(_ off: Int) -> UInt16 {
+            UInt16(inner[off]) | (UInt16(inner[off + 1]) << 8)
+        }
+        func u32(_ off: Int) -> UInt32 {
+            UInt32(inner[off])
+                | (UInt32(inner[off + 1]) << 8)
+                | (UInt32(inner[off + 2]) << 16)
+                | (UInt32(inner[off + 3]) << 24)
+        }
+        let op = inner[2]
+        if op == 0x0B {
+            let unix = u32(5)
+            guard unix >= 1_700_000_000 else { return nil }
+            let subsec = inner.count >= 11 ? u16(9) : nil
+            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec, evidenceSource: .physicalCapture0x0B)
+        }
+        if op == 0x93, inner.count >= 10, inner[5] == 0x01 {
+            let unix = u32(6)
+            guard unix >= 1_700_000_000 else { return nil }
+            let subsec = inner.count >= 12 ? u16(10) : nil
+            return Gen5ClockResponse(opcode: op, strapUnix: unix, subsecQ15: subsec, evidenceSource: .syntheticOrPublic0x93)
+        }
+        return nil
     }
 }
 

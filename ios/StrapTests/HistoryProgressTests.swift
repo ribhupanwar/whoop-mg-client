@@ -2,6 +2,184 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
+        let start = Date(timeIntervalSince1970: 1000)
+        func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,
+                     written: TimeInterval? = nil, accepted: TimeInterval? = nil) -> HistorySyncPolicy.InitialDrainTimeout? {
+            HistorySyncPolicy.initialDrainTimeout(
+                now: start.addingTimeInterval(elapsed), startedAt: start,
+                queuedAt: queued.map { start.addingTimeInterval($0) },
+                writtenAt: written.map { start.addingTimeInterval($0) },
+                firstFrameSeconds: 25, acceptedAt: accepted.map { start.addingTimeInterval($0) })
+        }
+        XCTAssertNil(timeout(24.9))
+        XCTAssertEqual(timeout(25), .notificationReadiness)
+
+        // A subscription confirmed at 24s is allowed to queue the request.
+        // The old drain-start deadline would falsely report no history here.
+        XCTAssertNil(timeout(25, queued: 24))
+        XCTAssertNil(timeout(83.9, queued: 24))
+        XCTAssertEqual(timeout(84, queued: 24), .commandWrite)
+
+        // The actual ATT completion is the start of the full 25-second
+        // first-frame window, even after a delayed queue/write.
+        XCTAssertNil(timeout(79, queued: 24, written: 70))
+        XCTAssertNil(timeout(94.9, queued: 24, written: 70))
+        XCTAssertEqual(timeout(95, queued: 24, written: 70), .firmwareResponse)
+        XCTAssertNil(timeout(104.9, queued: 24, written: 70, accepted: 80))
+        XCTAssertEqual(timeout(105, queued: 24, written: 70, accepted: 80), .firstFrame)
+    }
+
+    func testMatchingPendingRangeDoesNotSettleOrReleaseFallback() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: start)
+        range.noteDispatch(sequence: 7)
+        range.noteWrite(at: start)
+        XCTAssertFalse(range.notePending(sequence: 8))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(6)))
+        XCTAssertTrue(range.notePending(sequence: 7))
+        XCTAssertFalse(range.receivedResponse)
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(6)))
+        XCTAssertTrue(range.receive(sequence: 7))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(6)))
+        XCTAssertFalse(range.notePending(sequence: 7))
+        range.noteDispatch(sequence: 8)
+        range.noteWrite(at: start)
+        XCTAssertFalse(range.receivedPending)
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(6)))
+    }
+
+    func testHistoryRangePreflightWaitsForMatchingResponseAndATTInEitherOrder() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: start)
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(120)))
+        XCTAssertFalse(range.receive(sequence: 7))
+        range.noteDispatch(sequence: 7)
+        XCTAssertFalse(range.receive(sequence: 6))
+        XCTAssertTrue(range.receive(sequence: 7))
+        XCTAssertFalse(range.receive(sequence: 7))
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(1)))
+        range.noteWrite(at: start.addingTimeInterval(2))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(2)))
+
+        // Retry invalidates observations belonging to the old query.
+        range.noteDispatch(sequence: 8)
+        XCTAssertFalse(range.receive(sequence: 7))
+        range.noteWrite(at: start.addingTimeInterval(3))
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(3.1)))
+        XCTAssertTrue(range.receive(sequence: 8))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(4)))
+    }
+
+    func testRangeFallbackStartsAtActualWriteAndDoesNotShortenHistoryBudget() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: start.addingTimeInterval(24))
+        range.noteDispatch(sequence: 9)
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(83)))
+        func timeout(_ seconds: TimeInterval, sent: TimeInterval? = nil,
+                     written: TimeInterval? = nil, accepted: TimeInterval? = nil)
+            -> HistorySyncPolicy.InitialDrainTimeout? {
+            HistorySyncPolicy.initialDrainTimeout(
+                now: start.addingTimeInterval(seconds), startedAt: start,
+                queuedAt: sent.map { start.addingTimeInterval($0) },
+                writtenAt: written.map { start.addingTimeInterval($0) },
+                firstFrameSeconds: 25, acceptedAt: accepted.map { start.addingTimeInterval($0) },
+                rangePreflight: range)
+        }
+        XCTAssertNil(timeout(83.9))
+        XCTAssertEqual(timeout(84), .rangeWrite)
+        range.noteWrite(at: start.addingTimeInterval(83))
+        XCTAssertFalse(range.maySendHistory(now: start.addingTimeInterval(87.9)))
+        XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(88)))
+        XCTAssertFalse(range.receivedResponse)
+        XCTAssertNil(timeout(88))
+        XCTAssertEqual(timeout(108), .notificationReadiness)
+        XCTAssertNil(timeout(147.9, sent: 88))
+        XCTAssertEqual(timeout(148, sent: 88), .commandWrite)
+        XCTAssertNil(timeout(154.9, sent: 88, written: 110, accepted: 130))
+        XCTAssertEqual(timeout(155, sent: 88, written: 110, accepted: 130), .firstFrame)
+    }
+
+    private func incident(stage: HistoryOffloadIncident.Stage = .firstFrame,
+                          bytes: Int = 0, afterAcceptance: Int = 0, rejected: Int = 0,
+                          pages: Int? = nil, written: Bool = true, accepted: Bool = true) -> HistoryOffloadIncident {
+        HistoryOffloadIncident(peerID: "fixture-peer", observedAt: Date(timeIntervalSince1970: 1000),
+                               firmware: "fixture-version", stage: stage, requestWritten: written,
+                               requestAccepted: accepted, reportedPages: pages, dataBytesDuringPass: bytes,
+                               dataBytesAfterAcceptance: afterAcceptance, rejectedDataCallbacks: rejected,
+                               historicalFrames: 0)
+    }
+
+    func testHistoryIncidentDistinguishesSilenceFromUnusablePayload() {
+        let silent = incident()
+        XCTAssertTrue(silent.diagnosis.contains("no nonempty data callbacks"))
+        XCTAssertTrue(incident(bytes: 512, afterAcceptance: 512).diagnosis.contains("no history records were decoded"))
+        XCTAssertTrue(incident(rejected: 1).diagnosis.contains("callbacks were rejected"))
+        XCTAssertTrue(incident(stage: .backlogWithoutRecords, pages: 3).diagnosis.contains("reported stored pages"))
+        XCTAssertTrue(incident(stage: .firmwareResponse, accepted: false).diagnosis.contains("No final firmware response"))
+        XCTAssertTrue(incident(stage: .commandWrite, written: false, accepted: false).diagnosis.contains("write was not confirmed"))
+        XCTAssertTrue(incident(stage: .rangeWrite, written: false, accepted: false).diagnosis.contains("range query write"))
+        XCTAssertTrue(incident(stage: .notificationReadiness, written: false, accepted: false).diagnosis.contains("subscription was not ready"))
+        XCTAssertTrue(silent.evidence.contains("Reported pages: unknown"))
+        XCTAssertFalse(silent.evidence.contains("fixture-peer"))
+        XCTAssertTrue(incident(pages: 0).evidence.contains("Reported pages: 0"))
+    }
+
+    func testHistoryIncidentRoundTripAndPeerScope() throws {
+        let original = incident(bytes: 2048, afterAcceptance: 1024, rejected: 2, pages: 8)
+        let restored = try JSONDecoder().decode(HistoryOffloadIncident.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(restored, original)
+        XCTAssertTrue(restored.belongs(to: "fixture-peer"))
+        XCTAssertFalse(restored.belongs(to: "other-peer"))
+        XCTAssertFalse(restored.belongs(to: nil))
+        XCTAssertTrue(restored.evidence.contains("Bytes after acceptance: 1024"))
+    }
+
+    func testSilentOffloadCooldownEscalatesAndRemainsBounded() {
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: -1), 90)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 0), 90)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 3), 90)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 6), 180)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 9), 360)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 12), 720)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 15), 900)
+        XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: Int.max), 900)
+    }
+
+    func testSilentHistoryRequiresFreshLinkAfterConfirmedAbort() {
+        XCTAssertTrue(HistorySyncPolicy.InitialDrainTimeout.firstFrame.reconnectAfterConfirmedAbort)
+        XCTAssertTrue(HistorySyncPolicy.InitialDrainTimeout.firmwareResponse.reconnectAfterConfirmedAbort)
+        XCTAssertFalse(HistorySyncPolicy.InitialDrainTimeout.rangeWrite.reconnectAfterConfirmedAbort)
+        XCTAssertFalse(HistorySyncPolicy.InitialDrainTimeout.commandWrite.reconnectAfterConfirmedAbort)
+        XCTAssertFalse(HistorySyncPolicy.InitialDrainTimeout.notificationReadiness.reconnectAfterConfirmedAbort)
+    }
+
+    func testRecoveryWaitsForMatchingAbortResponseAndATTWrite() {
+        var abort = HistoryCommandExchange(sequence: 42)
+        XCTAssertFalse(abort.receive(sequence: 41, success: true))
+        XCTAssertTrue(abort.receive(sequence: 42, success: true))
+        XCTAssertFalse(abort.isConfirmed)
+        XCTAssertFalse(abort.receive(sequence: 42, success: false))
+        abort.noteWrite()
+        XCTAssertTrue(abort.isConfirmed)
+
+        var rejected = HistoryCommandExchange(sequence: 43)
+        rejected.noteWrite()
+        XCTAssertTrue(rejected.receive(sequence: 43, success: false))
+        XCTAssertFalse(rejected.isConfirmed)
+    }
+
+    func testHistoricalTrimAcknowledgementNeedsFirmwareSuccessAfterATTWrite() {
+        var exchange = HistoryCommandExchange(sequence: 27)
+        exchange.noteWrite()
+        XCTAssertFalse(exchange.isConfirmed)
+        XCTAssertFalse(exchange.receive(sequence: 26, success: true))
+        XCTAssertFalse(exchange.isConfirmed)
+        XCTAssertTrue(exchange.receive(sequence: 27, success: true))
+        XCTAssertTrue(exchange.isConfirmed)
+        XCTAssertFalse(exchange.receive(sequence: 27, success: true))
+    }
+
     func testProgressHasNoInventedFractionBeforeWorkAndReportsStalls() {
         let began = Date(timeIntervalSince1970: 1000)
         let preparing = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
@@ -31,6 +209,25 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(HistorySyncPolicy.shouldResumeIncompleteForeground(
             hasIncompleteHistory: false, now: last.addingTimeInterval(90), lastAttempt: last))
     }
+    func testFirstEndSleepRefreshesStaleHistoryButNeverDuplicatesRecentPulls() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        func due(_ tail: Int?, _ attempt: TimeInterval?, acknowledged: Bool = false) -> Bool {
+            HistorySyncPolicy.shouldRefreshForManualSleepEnd(
+                now: now, latestRetainedUnix: tail,
+                lastAttempt: attempt.map { now.addingTimeInterval(-$0) },
+                alreadyAcknowledged: acknowledged
+            )
+        }
+        XCTAssertTrue(due(9_000, 91))
+        XCTAssertTrue(due(9_910, 90))
+        XCTAssertTrue(due(nil, nil))
+        XCTAssertFalse(due(9_911, 91))
+        XCTAssertFalse(due(10_001, 91))
+        XCTAssertFalse(due(9_000, 89))
+        XCTAssertFalse(due(nil, 0))
+        XCTAssertFalse(due(9_000, nil, acknowledged: true))
+    }
+
     func testAutomaticSyncBackoffNeverDelaysManualOrForegroundSync() {
         let last = Date(timeIntervalSince1970: 1000)
         XCTAssertFalse(HistorySyncPolicy.shouldSync(now: last.addingTimeInterval(899), lastAttempt: last))

@@ -1,0 +1,112 @@
+import Combine
+import Foundation
+
+/// The Health Monitor pipeline is a pure function of published inputs so its
+/// refresh behavior can be tested without a BandLink or Bluetooth.
+/// Both history analysis and IPA upgrade reconciliation are observable inputs.
+extension AppStore {
+    static func healthMonitorSnapshot(
+        days: [DayMetrics], summary: CaptureSummary?, analyzing: Bool,
+        immediateRecoveryDay: DayMetrics?,
+        oxygenAssessment: OxygenPipelineAssessment? = nil,
+        respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
+        expectedDeviceID: String? = nil,
+        expectedArchiveRevision: Int? = nil,
+        dailyVitals: DailyMetricPresentation? = nil
+    ) -> HealthMonitorSnapshot {
+        guard let summary, !summary.latestSleepPublicationPending,
+              let session = summary.latestSleepSession else {
+            return HealthMonitor.make(
+                days: days,
+                session: nil,
+                analyzing: analyzing,
+                oxygenAssessment: nil,
+                respiratoryAssessment: nil,
+                dailyVitals: dailyVitals
+            )
+        }
+        // Reject stale assessments whose device, archive revision, or canonical
+        // sleep-session identity no longer matches this snapshot.
+        let scopedOxygen: OxygenPipelineAssessment? = (!analyzing && oxygenAssessment?.belongsTo(
+            deviceID: expectedDeviceID,
+            archiveRevision: expectedArchiveRevision,
+            sleepSessionID: session.lifecycleID
+        ) == true) ? oxygenAssessment : nil
+        let scopedRespiratory: RespiratoryEvidenceSummary? = (!analyzing && respiratoryAssessment?.belongsTo(
+            deviceID: expectedDeviceID,
+            archiveRevision: expectedArchiveRevision,
+            sleepSessionID: session.lifecycleID
+        ) == true) ? respiratoryAssessment : nil
+
+        // Never attribute a transient biometric result to a different
+        // sleep window, even during interleaved @Published updates.
+        if let immediateRecoveryDay,
+           DailyAnalysis.recoveryDay(for: session, in: days) == nil,
+           DailyAnalysis.recoveryDay(for: session, in: [immediateRecoveryDay]) != nil {
+            var effectiveDays = days.filter { $0.dateKey != immediateRecoveryDay.dateKey }
+            effectiveDays.append(immediateRecoveryDay)
+            effectiveDays.sort { $0.dateKey < $1.dateKey }
+            return HealthMonitor.make(
+                days: effectiveDays,
+                session: session,
+                analyzing: analyzing,
+                oxygenAssessment: scopedOxygen,
+                respiratoryAssessment: scopedRespiratory,
+                dailyVitals: dailyVitals
+            )
+        }
+        return HealthMonitor.make(
+            days: days,
+            session: session,
+            analyzing: analyzing,
+            oxygenAssessment: scopedOxygen,
+            respiratoryAssessment: scopedRespiratory,
+            dailyVitals: dailyVitals
+        )
+    }
+
+    static func healthMonitorPublisher(
+        days: AnyPublisher<[DayMetrics], Never>,
+        summary: AnyPublisher<CaptureSummary?, Never>,
+        analyzing: AnyPublisher<Bool, Never>,
+        reconciling: AnyPublisher<Bool, Never>,
+        immediateRecoveryDay: AnyPublisher<DayMetrics?, Never>
+    ) -> AnyPublisher<HealthMonitorSnapshot, Never> {
+        let updating = analyzing.combineLatest(reconciling) { $0 || $1 }.removeDuplicates()
+        return Publishers.CombineLatest4(days, summary, updating, immediateRecoveryDay)
+            .map { days, summary, analyzing, immediateDay in
+                AppStore.healthMonitorSnapshot(days: days, summary: summary, analyzing: analyzing,
+                                               immediateRecoveryDay: immediateDay)
+            }
+            .eraseToAnyPublisher()
+    }
+
+    static func healthMonitorPublisher(
+        days: AnyPublisher<[DayMetrics], Never>,
+        summary: AnyPublisher<CaptureSummary?, Never>,
+        analyzing: AnyPublisher<Bool, Never>,
+        reconciling: AnyPublisher<Bool, Never>,
+        immediateRecoveryDay: AnyPublisher<DayMetrics?, Never>,
+        oxygenAssessment: AnyPublisher<OxygenPipelineAssessment?, Never>,
+        respiratoryAssessment: AnyPublisher<RespiratoryEvidenceSummary?, Never>,
+        assessmentIdentity: AnyPublisher<BandLink.AssessmentIdentity, Never>
+    ) -> AnyPublisher<HealthMonitorSnapshot, Never> {
+        let updating = analyzing.combineLatest(reconciling) { $0 || $1 }.removeDuplicates()
+        let baseInputs = Publishers.CombineLatest4(days, summary, updating, immediateRecoveryDay)
+        let assessmentInputs = Publishers.CombineLatest3(oxygenAssessment, respiratoryAssessment, assessmentIdentity)
+        return Publishers.CombineLatest(baseInputs, assessmentInputs)
+            .map { base, extra in
+                AppStore.healthMonitorSnapshot(
+                    days: base.0,
+                    summary: base.1,
+                    analyzing: base.2,
+                    immediateRecoveryDay: base.3,
+                    oxygenAssessment: extra.0,
+                    respiratoryAssessment: extra.1,
+                    expectedDeviceID: extra.2.deviceID,
+                    expectedArchiveRevision: extra.2.archiveRevision
+                )
+            }
+            .eraseToAnyPublisher()
+    }
+}

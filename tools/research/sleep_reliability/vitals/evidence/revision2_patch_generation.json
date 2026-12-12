@@ -1,0 +1,31 @@
+{
+  "revision": 2,
+  "reference_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "generator_sha256": "30c4baddd0ddaa60d371f4726859e4525bc03c6eb45053bddf2a83e8a298ee82",
+  "exit_code": 0,
+  "stdout": "Prepared review-only patches; no production files changed.\n",
+  "patch_checks": {
+    "01_recorded_night_timezone.patch": {
+      "matches": true,
+      "sha256": "1d62a9f005dfe987c40921ae25b84605448a0f6662f6af24a943845bf4e08662"
+    },
+    "02_respiratory_unavailability_reason.patch": {
+      "matches": true,
+      "sha256": "7a74d61b87342a13a8660728b3a0da4892178f9240b4e32a8424179bbbd7c914"
+    },
+    "03_respiratory_message_only.patch": {
+      "matches": true,
+      "sha256": "832a80dcf0ab2c3abfa2af2928d1a9dac0e25ad77adfd481e798456b6007d65c"
+    }
+  },
+  "manifest_matches": true,
+  "integrated_source_matches": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": true,
+    "ios/Strap/Analysis/CaptureAnalysis.swift": true,
+    "ios/Strap/Analysis/HealthMonitor.swift": true,
+    "ios/Strap/Analysis/Respiration.swift": true,
+    "ios/Strap/Analysis/WhoopImportedHistory.swift": true,
+    "ios/Strap/Band/BandLink.swift": true,
+    "ios/Strap/HealthView.swift": true
+  }
+}

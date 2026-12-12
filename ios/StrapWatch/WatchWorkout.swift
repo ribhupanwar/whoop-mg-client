@@ -22,6 +22,8 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     @Published private(set) var batteryPolicy = WatchBatteryPolicy.evaluate(batteryLevel: nil,
                                                                            lowPowerMode: false,
                                                                            isLuminanceReduced: false)
+    private(set) var isDisplayLuminanceReduced = false
+    private let checkpointQueue = DispatchQueue(label: "com.ribhupanwar.strap.watch.checkpoint", qos: .utility)
     @Published private(set) var personalRecords = WatchPersonalRecords()
     @Published private(set) var lastSummary: WatchPostRunSummary?
     @Published private(set) var stravaState: WatchStravaUploadState = .idle
@@ -88,7 +90,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
             }
         }
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
-        refreshBatteryPolicy(isLuminanceReduced: false)
+        refreshBatteryPolicy(isLuminanceReduced: isDisplayLuminanceReduced)
         refreshAudioRouting()
         audioObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
@@ -145,12 +147,15 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         }
     }
 
-    func refreshBatteryPolicy(isLuminanceReduced: Bool) {
+    func refreshBatteryPolicy(isLuminanceReduced: Bool? = nil) {
+        if let isLuminanceReduced {
+            isDisplayLuminanceReduced = isLuminanceReduced
+        }
         let device = WKInterfaceDevice.current()
         let policy = WatchBatteryPolicy.evaluate(
             batteryLevel: device.batteryLevel >= 0 ? device.batteryLevel : nil,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled || forceBatterySaver,
-            isLuminanceReduced: isLuminanceReduced
+            isLuminanceReduced: isDisplayLuminanceReduced
         )
         if policy != batteryPolicy {
             batteryPolicy = policy
@@ -433,21 +438,46 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private func checkpoint() {
         guard var snapshot = run else { return }
         snapshot.checkpointedAt = Date()
-        do {
-            try files.write(snapshot, to: files.checkpoint)
-            lastCheckpointWrite = Date()
-        } catch {
+        let runFiles = files
+        let checkpointURL = runFiles.checkpoint
+        // Flush synchronously on the dedicated checkpoint queue so finish/pause
+        // transitions never race against an earlier background write.
+        var writeFailed = false
+        checkpointQueue.sync {
+            do {
+                try runFiles.write(snapshot, to: checkpointURL)
+            } catch {
+                writeFailed = true
+            }
+        }
+        if writeFailed {
             status = "Workout checkpoint could not be saved"
+        } else {
+            lastCheckpointWrite = snapshot.checkpointedAt ?? Date()
         }
     }
 
     private func checkpointIfDue(at now: Date) {
-        if now.timeIntervalSince(lastCheckpointWrite) >= 5 { checkpoint() }
+        let interval: TimeInterval = batteryPolicy.mode == .normal ? 5 : 10
+        guard now.timeIntervalSince(lastCheckpointWrite) >= interval, var snapshot = run else { return }
+        snapshot.checkpointedAt = now
+        lastCheckpointWrite = now
+        let runFiles = files
+        let checkpointURL = runFiles.checkpoint
+        checkpointQueue.async { [weak self] in
+            do {
+                try runFiles.write(snapshot, to: checkpointURL)
+            } catch {
+                DispatchQueue.main.async {
+                    self?.status = "Workout checkpoint could not be saved"
+                }
+            }
+        }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let now = Date()
-        refreshBatteryPolicy(isLuminanceReduced: false)
+        refreshBatteryPolicy()
         for point in locations {
             let validElevation = (point.verticalAccuracy >= 0 && point.verticalAccuracy <= 25 && point.altitude.isFinite)
                 ? point.altitude : nil

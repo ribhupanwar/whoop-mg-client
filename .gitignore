@@ -31,3 +31,5 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+# Licensed font files staged locally for iPhone builds.
+/ios/PrivateFontResources/

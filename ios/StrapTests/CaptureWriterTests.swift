@@ -3,6 +3,76 @@ import XCTest
 @testable import Strap
 
 final class CaptureWriterTests: XCTestCase {
+    func testPassiveWireSpoolPreservesUnknownAndSplitNotificationsWithExactQuota() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let channel = "data"
+        let inner: [UInt8] = [0x2F, 28, 0x80, 0x00] + (0..<64).map { UInt8($0) }
+        let first = Gen5Frame.build(inner)
+        let head = Data(first.prefix(12))
+        let tail = Data(first.dropFirst(12))
+        let charge = CaptureRecord.fileHeader.count + first.count + 2 * (channel.utf8.count + 20)
+        let spool = PassiveLiveWireCapture(archiveLimitBytes: charge)
+        var paths: [URL] = []
+        XCTAssertEqual(spool.record(head, channel: channel, source: "BAND-A", directory: dir,
+                                    onOpen: { paths.append($0) }), .admitted)
+        XCTAssertEqual(spool.record(tail, channel: channel, source: "BAND-A", directory: dir,
+                                    onOpen: { paths.append($0) }), .admitted)
+        XCTAssertEqual(paths.count, 1)
+        let path = try XCTUnwrap(paths.first)
+        let durable = expectation(description: "Passive wire bytes fsynced")
+        spool.flushToDisk { success in
+            XCTAssertTrue(success)
+            durable.fulfill()
+        }
+        wait(for: [durable], timeout: 10)
+        let data = try Data(contentsOf: path)
+        XCTAssertEqual(data.count, charge)
+        var offset = CaptureRecord.fileHeader.count
+        guard case let .entry(a) = CaptureRecord.read(data, at: &offset),
+              case let .entry(b) = CaptureRecord.read(data, at: &offset) else {
+            return XCTFail("Missing compact wire records")
+        }
+        XCTAssertEqual(a.kind, .chunk)
+        XCTAssertEqual(b.kind, .chunk)
+        XCTAssertEqual(a.channel, channel)
+        XCTAssertEqual(a.payload, head)
+        XCTAssertEqual(b.payload, tail)
+        XCTAssertEqual(offset, data.endIndex)
+        let reassembler = FrameReassembler()
+        XCTAssertTrue(reassembler.feed(a.payload).isEmpty)
+        XCTAssertEqual(reassembler.feed(b.payload), [inner])
+        XCTAssertEqual(spool.record(Data([1]), channel: channel, source: "BAND-A", directory: dir), .archiveQuota)
+        XCTAssertFalse(spool.hasOpenWriter)
+        // Across app restarts, actual on-disk bytes count towards the cap.
+        let reopened = PassiveLiveWireCapture(archiveLimitBytes: charge)
+        XCTAssertEqual(reopened.record(Data([2]), channel: channel, source: "BAND-A", directory: dir), .archiveQuota)
+        XCTAssertEqual(try Data(contentsOf: path), data)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 1)
+    }
+
+    func testPassiveWireSpoolSeparatesSourcesAndReservesQueuedBytesAcrossSegments() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chunk = Data([1, 2, 3])
+        let cost = CaptureRecord.fileHeader.count + chunk.count + 20 + 4
+        let spool = PassiveLiveWireCapture(archiveLimitBytes: 2 * cost)
+        var files: [URL] = []
+        XCTAssertEqual(spool.record(chunk, channel: "data", source: "A", directory: dir,
+                                    onOpen: { files.append($0) }), .admitted)
+        XCTAssertEqual(spool.record(chunk, channel: "data", source: "B", directory: dir,
+                                    onOpen: { files.append($0) }), .admitted)
+        XCTAssertEqual(Set(files).count, 2)
+        let durable = expectation(description: "Second source flushed")
+        spool.flushToDisk { ok in
+            XCTAssertTrue(ok)
+            durable.fulfill()
+        }
+        wait(for: [durable], timeout: 10)
+        XCTAssertEqual(spool.record(chunk, channel: "data", source: "B", directory: dir), .archiveQuota)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 2)
+    }
+
     func testBulkCaptureIsDurableBeforeFlushCompletion() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -35,6 +105,107 @@ final class CaptureWriterTests: XCTestCase {
         }
         wait(for: [saved], timeout: 30)
         writer.close()
+    }
+
+    func testCompactWireCaptureReplaysSplitFramesAndKeepsDurablePrefixAfterTornTail() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact))
+        func frame(at unix: UInt32) -> [UInt8] {
+            var inner = [UInt8](repeating: 0, count: 112)
+            inner[0] = 0x2f
+            inner[1] = 18
+            inner[2] = 128
+            for byte in 0..<4 {
+                let value = UInt8(truncatingIfNeeded: unix >> (byte * 8))
+                inner[3 + byte] = value
+                inner[7 + byte] = value
+            }
+            inner[14] = 66
+            return Gen5Frame.build(inner)
+        }
+        let time: UInt32 = 1_800_000_000
+        let first = frame(at: time)
+        writer.chunk(Data(first.prefix(11)), uuid: "history")
+        writer.chunk(Data(first.dropFirst(11)), uuid: "history")
+        let second = frame(at: time + 1)
+        writer.chunk(Data(second), uuid: "history")
+        let durable = expectation(description: "Compact file fsynced before ACK")
+        writer.flushToDisk { success in
+            XCTAssertTrue(success)
+            durable.fulfill()
+        }
+        wait(for: [durable], timeout: 10)
+        writer.close()
+
+        let bytes = try Data(contentsOf: writer.url)
+        XCTAssertEqual(Data(bytes.prefix(8)), CaptureRecord.fileHeader)
+        var torn = bytes
+        var third = Data()
+        try CaptureRecord.append(.chunk, channel: "history", seconds: 1,
+                                 payload: Data(frame(at: time + 2)), to: &third)
+        torn.append(contentsOf: third.dropLast(3))
+        let partial = directory.appendingPathComponent("interrupted.strapcap")
+        try torn.write(to: partial)
+
+        let database = try HistoryDatabase(url: directory.appendingPathComponent("history.sqlite"))
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: directory, database: database, sourceResolver: { _ in "fixture" })
+        XCTAssertEqual(audit.partialCaptureFiles, [partial.lastPathComponent])
+        XCTAssertEqual(try database.recentSamples().map(\.unix), [Int(time), Int(time + 1)])
+        let repeated = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: directory, database: database, sourceResolver: { _ in "fixture" })
+        XCTAssertTrue(repeated.completed)
+        XCTAssertEqual(try database.recentSamples().count, 2)
+    }
+
+    func testCompactWriteBudgetSignalsHighWaterAndSafelyRejectsOverflow() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, queueBudgetBytes: 4096, format: .compact))
+        writer.chunk(Data(repeating: 7, count: 3100), uuid: "history")
+        XCTAssertGreaterThanOrEqual(writer.pressure.peakBytes, 3072)
+        writer.chunk(Data(repeating: 8, count: 5000), uuid: "history")
+        XCTAssertTrue(writer.pressure.high)
+        XCTAssertFalse(writer.acceptsWrites)
+        writer.close()
+        let settled = expectation(description: "Rejected burst has no durable ACK")
+        writer.flushToDisk { success in
+            XCTAssertFalse(success)
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 10)
+        let bytes = try Data(contentsOf: writer.url)
+        var offset = CaptureRecord.fileHeader.count
+        guard case let .entry(record) = CaptureRecord.read(bytes, at: &offset) else {
+            return XCTFail("Accepted prefix was lost")
+        }
+        XCTAssertEqual(record.payload, Data(repeating: 7, count: 3100))
+        XCTAssertEqual(offset, bytes.endIndex)
+    }
+
+    func testHistoryDecoderRejectsOverBudgetNotificationAndPreservesSplitFrameOrder() {
+        let decoder = HistoryNotificationDecoder()
+        let now = Date()
+        XCTAssertFalse(decoder.submit(Data(repeating: 0, count: 2 * 1024 * 1024 + 1), at: now) { _ in
+            XCTFail("Unadmitted bytes entered the decoder")
+        })
+        let first = Gen5Frame.build([0x31, 0x02, 0x01, 0x00])
+        let second = Gen5Frame.build([0x31, 0x03, 0x02, 0x00])
+        let split = expectation(description: "Partial notification consumed")
+        let ready = expectation(description: "Both full frames decoded in order")
+        XCTAssertTrue(decoder.submit(Data(first.prefix(10)), at: now) { result in
+            XCTAssertTrue(result.frames.isEmpty)
+            XCTAssertEqual(result.dropped, 0)
+            split.fulfill()
+        })
+        XCTAssertTrue(decoder.submit(Data(first.dropFirst(10) + second), at: now) { result in
+            XCTAssertEqual(result.frames.map(\.bytes), [[0x31, 0x02, 0x01, 0x00], [0x31, 0x03, 0x02, 0x00]])
+            XCTAssertEqual(result.dropped, 0)
+            ready.fulfill()
+        })
+        wait(for: [split, ready], timeout: 10, enforceOrder: true)
+        XCTAssertFalse(decoder.hasPendingNotifications)
     }
 
     func testCloseDrainsQueuedRecordsAndRefusesFurtherACK() throws {

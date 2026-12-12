@@ -2,7 +2,19 @@ import SwiftUI
 
 private final class LoadChartCache {
     static let shared = LoadChartCache()
-    private var lastKey: String = ""
+    private struct ImportedScores: Equatable {
+        let recovery: Double?
+        let strain: Double?
+    }
+    private struct Input: Equatable {
+        let isPreview: Bool
+        let days: [DayMetrics]
+        let sleepNeedHours: Double
+        let imported: [String: ImportedScores]
+        let dayStamp: String
+        let timeZone: String
+    }
+    private var lastInput: Input?
     private var lastPoints: [MetricDay] = []
     private let lock = NSLock()
 
@@ -10,8 +22,12 @@ private final class LoadChartCache {
         lock.lock()
         defer { lock.unlock() }
         let dayStamp = JournalStore.dayKey(for: Date())
-        let key = "\(isPreview)-\(days.count)-\(days.last?.dateKey ?? "")-\(days.last?.strain ?? 0)-\(days.last?.restingHR ?? 0)-\(days.last?.sleepHours ?? 0)-\(sleepNeedHours)-\(imported.count)-\(dayStamp)"
-        if key == lastKey {
+        // Equal counts and last-day HR do not establish equal HRV or prior
+        // baseline rows. Cache the relevant inputs, not a partial string.
+        let input = Input(isPreview: isPreview, days: days, sleepNeedHours: sleepNeedHours,
+                          imported: imported.mapValues { ImportedScores(recovery: $0.recovery, strain: $0.strain) },
+                          dayStamp: dayStamp, timeZone: Calendar.current.timeZone.identifier)
+        if input == lastInput {
             return lastPoints
         }
         let result = isPreview
@@ -26,7 +42,7 @@ private final class LoadChartCache {
                 sleepNeedHours: sleepNeedHours,
                 imported: imported
             )
-        lastKey = key
+        lastInput = input
         lastPoints = result
         return result
     }
@@ -35,16 +51,17 @@ private final class LoadChartCache {
 struct CombinedLoadChart: View {
     @EnvironmentObject private var store: AppStore
     private var points: [MetricDay] {
-        LoadChartCache.shared.points(
+        // Apply the transient morning result outside the archive cache.
+        store.applyingLatestNight(to: LoadChartCache.shared.points(
             isPreview: store.isPreview,
             days: store.band.days,
             sleepNeedHours: store.settings.sleepNeedHours,
             imported: store.whoopImportedDays
-        )
+        ))
     }
     var body: some View {
         let days = points
-        Panel {
+        Panel(fill: .appCanvasCard) {
             CardHead(title: "Strain & Recovery", trailing: "7 days")
             GeometryReader { geometry in
                 let plotH: CGFloat = 180
@@ -55,7 +72,7 @@ struct CombinedLoadChart: View {
                     ForEach(0..<4) { tick in
                         let y = plotH * CGFloat(tick) / 3
                         Path { p in p.move(to: CGPoint(x: left, y: y)); p.addLine(to: CGPoint(x: left + width, y: y)) }
-                            .stroke(Color.appLine, lineWidth: 1)
+                            .stroke(Color.appChartGrid.opacity(StrapDesign.Chart.gridOpacity), lineWidth: StrapDesign.Chart.gridLineWidth)
                         Text("\(21 - tick * 7)").font(StrapTypography.body(8)).foregroundStyle(Color.appAccent).position(x: 9, y: y)
                         Text("\(100 - Int((Double(tick) * 100 / 3).rounded()))%")
                             .font(StrapTypography.body(8)).foregroundStyle(Color.appMuted).position(x: left + width + 18, y: y)
@@ -66,15 +83,15 @@ struct CombinedLoadChart: View {
                             .position(x: left + width - slot / 2, y: (plotH + 44) / 2)
                     }
                     path(days, metric: .strain, scale: 21, left: left, width: width, height: plotH)
-                        .stroke(Color.appAccent.opacity(0.7), lineWidth: 1.5)
+                        .stroke(Color.appAccent.opacity(0.7), lineWidth: StrapDesign.Chart.lineWidth)
                     path(days, metric: .recovery, scale: 100, left: left, width: width, height: plotH)
-                        .stroke(Color.appMuted.opacity(0.6), lineWidth: 1.5)
+                        .stroke(Color.appMuted.opacity(0.6), lineWidth: StrapDesign.Chart.lineWidth)
                     ForEach(Array(days.enumerated()), id: \.element.key) { index, day in
                         let x = left + slot * (CGFloat(index) + 0.5)
                         if let value = day.value(.strain) {
                             let y = plotH * CGFloat(1 - value / 21)
                             Circle().fill(LinearGradient.appCard).frame(width: 7, height: 7)
-                                .overlay(Circle().stroke(Color.appAccent, lineWidth: 2)).position(x: x, y: y)
+                                .overlay(Circle().stroke(Color.appAccent, lineWidth: StrapDesign.Chart.lineWidth)).position(x: x, y: y)
                             Text(DetailMetric.strain.text(value)).font(StrapTypography.body(9, weight: .bold))
                                 .foregroundStyle(Color.appAccent).position(x: x, y: min(plotH - 3, y + 12))
                         }
@@ -82,7 +99,7 @@ struct CombinedLoadChart: View {
                             let y = plotH * CGFloat(1 - value / 100)
                             let color = DetailMetric.recovery.color(value)
                             Circle().fill(LinearGradient.appCard).frame(width: 7, height: 7)
-                                .overlay(Circle().stroke(color, lineWidth: 2)).position(x: x, y: y)
+                                .overlay(Circle().stroke(color, lineWidth: StrapDesign.Chart.lineWidth)).position(x: x, y: y)
                             Text(DetailMetric.recovery.text(value)).font(StrapTypography.body(9, weight: .bold))
                                 .foregroundStyle(color).position(x: x, y: max(6, y - 13))
                         }
@@ -125,7 +142,7 @@ struct RecordedStressChart: View {
                             let y = geometry.size.height * CGFloat(step) / 3
                             p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: geometry.size.width, y: y))
                         }
-                    }.stroke(Color.appLine, lineWidth: 1)
+                    }.stroke(Color.appChartGrid.opacity(StrapDesign.Chart.gridOpacity), lineWidth: StrapDesign.Chart.gridLineWidth)
                     Path { p in
                         var previous: Int?
                         for point in sorted {
@@ -135,7 +152,7 @@ struct RecordedStressChart: View {
                             else { p.move(to: position) }
                             previous = point.unix
                         }
-                    }.stroke(LinearGradient(colors: [.appAccent, .appGood, .appWarn], startPoint: .bottom, endPoint: .top), lineWidth: 1.7)
+                    }.stroke(LinearGradient(colors: [.appAccent, .appGood, .appWarn], startPoint: .bottom, endPoint: .top), lineWidth: StrapDesign.Chart.lineWidth)
                 }
             }.frame(height: 150)
             HStack {

@@ -34,14 +34,6 @@ struct SettingsView: View {
                 overridesPanel
                 sleepPanel
                 baselinePanel
-                Panel {
-                    SectionTitle("STRAP AI CORE")
-                    NavigationLink("Personal learning & accuracy guardian") {
-                        PersonalAICoreView()
-                    }
-                    .foregroundStyle(Color.appAccent)
-                    Hint("Private on-device learning from verified manual corrections.")
-                }
                 healthPanel
                 spo2ResearchPanel
                 whoopImportPanel
@@ -402,11 +394,14 @@ struct SettingsView: View {
             } else {
                 Hint("Firmware revision unavailable until the band exposes its Device Information characteristic.")
             }
-            if let battery = store.band.batteryPercent {
-                Text("Battery \(battery)%")
-                    .font(StrapTypography.body(11))
-                    .foregroundStyle(Color.appMuted)
-                    .padding(.top, 8)
+            BandBatteryReading(band: store.band) { reading in
+                if reading.percent != nil {
+                    Text("Battery \(reading.compactText)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .padding(.top, 8)
+                        .accessibilityLabel(reading.accessibilityText)
+                }
             }
             if store.band.lastHistoryRecordCount > 0 {
                 Text("Last history transfer: \(store.band.lastHistoryRecordCount) record frames")
@@ -448,7 +443,7 @@ struct SettingsView: View {
                     .foregroundStyle(Color.appAccent)
                     .padding(.top, 6)
             }
-            Hint("Two straps in range? Tap Find another band and pick the one on your wrist; the choice is saved by its Bluetooth identifier, so later connects go straight to it. The iPhone's own pairing to the strap must stay off — BLE allows one central, and a stale pairing blocks the app. The first write triggers a pairing prompt; accept it. History lands as a JSONL capture plus per-day metrics.")
+            Hint("Two bands in range? Tap Pair a Device and select the one on your wrist. STRAP saves your choice by its Bluetooth identifier for later connections. If iOS shows a Bluetooth pairing prompt during setup, tap Pair to continue. Keep the selected band near this iPhone and follow the connection status above. Synced history is stored locally as raw captures and daily metrics.")
         }
     }
 

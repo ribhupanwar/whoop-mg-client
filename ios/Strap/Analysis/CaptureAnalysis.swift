@@ -138,6 +138,28 @@ struct CaptureSummary: Codable, Equatable {
         skinTempMax: nil, motionMeanG: nil, steps: nil, strain: nil
     )
 
+    /// SQLite hydration already returns ascending timestamps. Share its buffer
+    /// on the hot path and preserve stable timestamp ordering for external callers.
+    fileprivate static func chronological(_ samples: [V18Sample]) -> [V18Sample] {
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix <= $0.1.unix }) { return samples }
+        return samples.sorted { $0.unix < $1.unix }
+    }
+
+    private struct SummaryStats {
+        var count = 0
+        var total = 0.0
+        var minimum: Double?
+        var maximum: Double?
+        var mean: Double? { count == 0 ? nil : total / Double(count) }
+
+        mutating func add(_ value: Double) {
+            count += 1
+            total += value
+            minimum = min(minimum ?? value, value)
+            maximum = max(maximum ?? value, value)
+        }
+    }
+
     static func make(
         samples: [V18Sample],
         sex: Sex,
@@ -147,47 +169,63 @@ struct CaptureSummary: Codable, Equatable {
         analysisCache: HistoryAnalysisCache? = nil,
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
         sleepTraceSink: SleepDetect.TraceSink? = nil,
-        reuseStressCalibration: Bool = false
+        reuseStressCalibration: Bool = false,
+        previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current,
+        priorDays: [DayMetrics] = [], liveRRRecords: [LiveRRRecord] = [],
+        deferStressV2: Bool = false,
+        shouldContinue: () -> Bool = { true }
     ) -> CaptureSummary {
-        let ordered = samples.sorted { $0.unix < $1.unix }
-        guard !ordered.isEmpty else { return .empty }
-        let wearing = ordered.filter { $0.wearing }
-        let heartRates = wearing.map { Double($0.heartRate) }
-        // Skin temperature is only meaningful while worn. Off-wrist samples
-        // can reflect room temperature and corrupt the nightly baseline.
-        // Band v18 offset 65 is a skin-contact sensor candidate. Ignore
-        // disconnected/invalid temperatures; don't substitute phone weather
-        // or ambient sensors. This is not core body temperature.
-        let skinTemps = wearing.compactMap { sample -> Double? in
-            guard let temp = sample.skinTempC, temp.isFinite,
-                  (20.0...43.0).contains(temp) else { return nil }
-            return temp
+        guard !samples.isEmpty, shouldContinue() else { return .empty }
+        let ordered = chronological(samples)
+        var heartRate = SummaryStats()
+        var temperature = SummaryStats()
+        var motion = SummaryStats()
+        var series: [Double] = []
+        var minute: Int?
+        var minuteSum = 0.0
+        var minuteCount = 0
+        var lastHeartRate: Int?
+        for sample in ordered {
+            if let accel = sample.dynamicAccelG { motion.add(accel) }
+            guard sample.wearing else { continue }
+            let bpm = Double(sample.heartRate)
+            heartRate.add(bpm)
+            lastHeartRate = sample.heartRate
+            if let temp = sample.skinTempC, (20...43).contains(temp) { temperature.add(temp) }
+            let bucket = sample.unix / 60
+            if minute != bucket {
+                if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
+                minute = bucket
+                minuteSum = 0
+                minuteCount = 0
+            }
+            minuteCount += 1
+            minuteSum += bpm
         }
-        let motion = ordered.compactMap { $0.dynamicAccelG }
+        if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
 
-        var minuteBuckets: [Int: [Double]] = [:]
-        for sample in wearing {
-            minuteBuckets[sample.unix / 60, default: []].append(Double(sample.heartRate))
-        }
-        let series = minuteBuckets.keys.sorted().map { Stats.mean(minuteBuckets[$0]!) }
-
+        guard shouldContinue() else { return .empty }
         let resting = Hrv.restingHeartRate(ordered)
         let restingWindow = Hrv.restingHRV(ordered)
 
-        let periods = SleepDetect.detect(ordered, traceSink: sleepTraceSink)
+        guard shouldContinue() else { return .empty }
+        let periods = SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
+        guard shouldContinue() else { return .empty }
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
-                                            cache: analysisCache, progress: sleepProgress)
+                                            cache: analysisCache, progress: sleepProgress,
+                                            previous: previousSleepSessions, calendar: sleepCalendar)
         // Sleep duration, nightly biometrics and awake load must share the
         // canonical edited bounds. The measurements remain sensor-derived.
         let canonicalPeriods = sessions.map {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
                         quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
         }
-        let awakeSamples = ordered.filter { sample in
-            !canonicalPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
-        }
+        guard shouldContinue() else { return .empty }
         var strain: Double?
         if let maxHR, let resting, maxHR > resting {
+            let awakeSamples = ordered.filter { sample in
+                !canonicalPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+            }
             strain = WhoopDerivedStrain.score(awakeSamples, restingHR: resting, maxHR: maxHR)
         }
 
@@ -204,27 +242,35 @@ struct CaptureSummary: Codable, Equatable {
         // Stress Engine V2: hybrid HRV + HR estimator alongside the protected
         // StressWindows path. Sleep windows excluded from awake split;
         // workout windows excluded from outside-workout split.
-        let stressEngineV2 = StressEngineV2.build(
+        guard shouldContinue() else { return .empty }
+        // The full history coordinator can defer this until it has reconciled
+        // the new daily calibration rows, avoiding an analysis of stale days.
+        let stressEngineV2: StressEngineV2.Result? = deferStressV2 ? nil : StressEngineV2.build(
             samples: ordered,
+            liveRecords: liveRRRecords,
             sleepWindows: sleepWindows,
             workoutWindows: workoutWindows,
+            priorDays: priorDays,
             reuseCalibration: reuseStressCalibration
         )
 
         let firstUnix = ordered.first?.unix
         let lastUnix = ordered.last?.unix
-        let span = (firstUnix != nil && lastUnix != nil) ? max(0, lastUnix! - firstUnix!) : 0
+        let span = firstUnix.flatMap { first in lastUnix.map { last in
+            let (difference, overflow) = last.subtractingReportingOverflow(first)
+            return overflow ? Int.max : max(0, difference)
+        } } ?? 0
 
         var summary = CaptureSummary(
             sampleCount: ordered.count,
-            wearingCount: wearing.count,
+            wearingCount: heartRate.count,
             firstUnix: firstUnix,
             lastUnix: lastUnix,
             spanSeconds: span,
-            lastHeartRate: ordered.last(where: { $0.wearing })?.heartRate,
-            heartRateMin: heartRates.min().map { Int($0) },
-            heartRateMax: heartRates.max().map { Int($0) },
-            heartRateMean: heartRates.isEmpty ? nil : Stats.mean(heartRates),
+            lastHeartRate: lastHeartRate,
+            heartRateMin: heartRate.minimum.flatMap { Int(exactly: $0) },
+            heartRateMax: heartRate.maximum.flatMap { Int(exactly: $0) },
+            heartRateMean: heartRate.mean,
             heartRateSeries: series,
             restingHeartRate: resting,
             hrv: restingWindow.result,
@@ -243,10 +289,10 @@ struct CaptureSummary: Codable, Equatable {
             ),
             stressSeries: stressSeries.isEmpty ? nil : stressSeries,
             stressEngineV2: stressEngineV2,
-            skinTempMean: skinTemps.isEmpty ? nil : Stats.mean(skinTemps),
-            skinTempMin: skinTemps.min(),
-            skinTempMax: skinTemps.max(),
-            motionMeanG: motion.isEmpty ? nil : Stats.mean(motion),
+            skinTempMean: temperature.mean,
+            skinTempMin: temperature.minimum,
+            skinTempMax: temperature.maximum,
+            motionMeanG: motion.mean,
             steps: steps,
             strain: strain
         )
@@ -321,11 +367,40 @@ enum DailyAnalysis {
     static func recoveryDay(for session: SleepSession, in days: [DayMetrics],
                             calendar: Calendar = .current) -> DayMetrics? {
         let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
-        let key = JournalStore.dayKey(for: wake, calendar: calendar)
-        return days.last {
-            $0.dateKey == key && $0.state == "sleep"
-                && $0.sleepStartUnix == session.startUnix && $0.sleepEndUnix == session.endUnix - 1
+        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let key = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
+        let fallbackKey = JournalStore.dayKey(for: wake, calendar: calendar)
+        let matching = days.filter {
+            $0.state == "sleep" && $0.sleepStartUnix == session.startUnix
+                && $0.sleepEndUnix == session.endUnix - 1
         }
+        return matching.last { $0.dateKey == key }
+            ?? matching.last { $0.dateKey == fallbackKey }
+    }
+
+    /// Keep exact-night lookup and scoring on the same recorded date. A legacy
+    /// current-calendar row remains valid only after recoveryDay checks its bounds.
+    static func recoveryAssessment(
+        for session: SleepSession?, in days: [DayMetrics], immediateDay: DayMetrics? = nil,
+        sleepNeedHours: Double, date: Date = Date(), calendar: Calendar = .current
+    ) -> DatedRecovery {
+        guard let session else {
+            return DatedRecovery.evaluate(day: nil, priorDays: days, date: date,
+                sleepNeedHours: sleepNeedHours, calendar: calendar)
+        }
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let recordedCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let selected = recoveryDay(for: session, in: days, calendar: calendar)
+            ?? recoveryDay(for: session, in: immediateDay.map { [$0] } ?? [], calendar: calendar)
+        let recordedKey = JournalStore.dayKey(for: wake, calendar: recordedCalendar)
+        let scoreCalendar = selected?.dateKey == recordedKey ? recordedCalendar : calendar
+        // A timezone or pre-upgrade bounds alias of the current physical night is not a prior night.
+        let prior = days.filter { candidate in
+            guard let s = candidate.sleepStartUnix, let e = candidate.sleepEndUnix else { return true }
+            return !(max(s, session.startUnix) < min(e + 1, session.endUnix))
+        }
+        return DatedRecovery.evaluate(day: selected, priorDays: prior, date: wake,
+            sleepNeedHours: sleepNeedHours, calendar: scoreCalendar)
     }
 
     static func metrics(
@@ -342,31 +417,27 @@ enum DailyAnalysis {
         diagnostic: ((String, String, Int) -> Void)? = nil,
         progress: ((Int, Int, Bool) -> Void)? = nil
     ) -> [DayMetrics] {
-        let ordered = samples.sorted { $0.unix < $1.unix }
-        guard !ordered.isEmpty else { return [] }
+        let ordered = CaptureSummary.chronological(samples)
+        guard !ordered.isEmpty, shouldContinue() else { return [] }
 
-        var byDay: [String: [V18Sample]] = [:]
-        var currentDayKey = ""
-        var currentDayStartUnix = Int.max
-        var currentDayEndUnix = Int.min
-
-        for sample in ordered {
-            if sample.unix >= currentDayStartUnix && sample.unix < currentDayEndUnix {
-                byDay[currentDayKey, default: []].append(sample)
-            } else {
-                let date = Date(timeIntervalSince1970: TimeInterval(sample.unix))
-                let key = JournalStore.dayKey(for: date, calendar: calendar)
-                currentDayKey = key
-                if let interval = calendar.dateInterval(of: .day, for: date) {
-                    currentDayStartUnix = Int(interval.start.timeIntervalSince1970)
-                    currentDayEndUnix = Int(interval.end.timeIntervalSince1970)
-                } else {
-                    currentDayStartUnix = sample.unix
-                    currentDayEndUnix = sample.unix + 1
-                }
-                byDay[key, default: []].append(sample)
+        // Keep index ranges rather than copying every archived sample into a
+        // second dictionary. A single day's data is materialized when needed.
+        var byDay: [String: [Range<Int>]] = [:]
+        var runStart = ordered.startIndex
+        var dayKey: String?
+        var dayEnd = -Double.infinity
+        for index in ordered.indices {
+            let unix = Double(ordered[index].unix)
+            guard unix >= dayEnd else { continue }
+            if let dayKey {
+                byDay[dayKey, default: []].append(runStart..<index)
             }
+            let date = Date(timeIntervalSince1970: unix)
+            dayKey = JournalStore.dayKey(for: date, calendar: calendar)
+            dayEnd = calendar.dateInterval(of: .day, for: date)?.end.timeIntervalSince1970 ?? unix
+            runStart = index
         }
+        if let dayKey { byDay[dayKey, default: []].append(runStart..<ordered.endIndex) }
         let sleepSessions = analyzedSleepSessions ?? SleepSession.makeAll(
             samples: ordered, periods: SleepDetect.detect(ordered), overrides: sleepCorrections
         )
@@ -396,14 +467,21 @@ enum DailyAnalysis {
                 stageStart = now
             }
             mark("begin")
-            let daySamples = byDay[key]!
+            let daySamples = byDay[key, default: []].flatMap { ordered[$0] }
             let dayPeriods = periods.filter {
                 let end = Date(timeIntervalSince1970: TimeInterval($0.endUnix))
                 return JournalStore.dayKey(for: end, calendar: calendar) == key
             }
             struct DayContext: Codable {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
-                var respirationRecipe: Int = 2
+                // 3: PR #543 last-valid-beat continuity; 4: restrict empty-RR bridging
+                // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
+                // 5: persist the exact-night estimator result in the daily checkpoint.
+                var respirationRecipe: Int = 5
+                var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
+                // Revisit saved daily rows after strain RHR & temperature backfill repairs.
+                var strainRecipe: Int = 2
+                var temperaturePersistenceRecipe: Int = 1
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
@@ -471,7 +549,11 @@ enum DailyAnalysis {
             let nightlyWindowSeconds = primary?.windowSeconds ?? 0
             let sleepHours = daySleep.reduce(0.0) { $0 + ($1.asleepHours ?? 0) }
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
+            // Persist value, evidence count and rejection reason for the same canonical night.
+            let respiratory = longest.map { _ in Respiration.estimate(primaryRows) }
             let temperature = NightTemperature.measure(primaryRows, session: longest)
+            let oxygenCandidate = longest?.isComplete == true
+                ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
             // Training load needs a measured resting reference, not sleep stages
             // or R-R intervals. A verified five-minute daytime rest can supply it.
             let overlappingPeriods = periods.filter { $0.startUnix <= last && $0.endUnix >= first }
@@ -483,7 +565,9 @@ enum DailyAnalysis {
             mark("awake HRV; starting awake RHR")
             let awakeResting = Hrv.restingHeartRate(awakeDaySamples, windowS: 300)
             mark("awake RHR")
-            let strainResting = awakeResting
+            // Prefer verified overnight RHR when a complete reliable sleep exists;
+            // fall back to quiet-awake resting HR when no reliable sleep is present.
+            let strainResting = (sleepReliable ? resting : nil) ?? awakeResting
             var strain: Double?
             var zoneSeconds: [Int]?
             let zoneSamples = awakeDaySamples.filter { $0.wearing && (35...220).contains($0.heartRate) }
@@ -514,14 +598,18 @@ enum DailyAnalysis {
                     strain: strain,
                     steps: steps,
                     sleepDurationReliable: sleepReliable,
+                    respiratoryRate: respiratory?.breathsPerMinute,
                     zoneSeconds: zoneSeconds,
                     awakeLnRMSSD: awakeWindow.result.lnRMSSD,
                     awakeRestingHR: awakeResting,
                     restingHRWindowSeconds: resting == nil ? nil : 300,
+                    respiratoryWindows: respiratory?.windows,
+                    respiratoryReason: respiratory?.reason,
                     skinTemperatureC: temperature.celsius,
                     skinTemperatureSeconds: temperature.seconds,
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
-                    oxygenCandidatePct: Recovery.spo2Summary(primaryRows).pct,
+                    oxygenCandidatePct: oxygenCandidate,
+                    oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                     zoneCoverageStartUnix: zoneSeconds == nil ? nil : zoneSamples.first?.unix,
                     zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 }
                 )
@@ -536,8 +624,104 @@ enum DailyAnalysis {
 
     /// A corrected night owns its biometric inputs, including unavailable ones.
     /// Keep unrelated recorded totals when a partial sync cannot replace them.
-    static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool) -> DayMetrics {
-        return DayMetrics(
+    ///
+    /// Every session-bound metric (RHR, HRV, respiratory rate and windows,
+    /// Sleep Performance, skin temperature and its provenance, oxygen candidate)
+    /// comes from exactly one sleep window. Each group is taken from `fresh`
+    /// or from `previous` as a unit, never field by field, so values calculated
+    /// from different windows cannot be combined. A legacy gap in `previous`
+    /// is filled from `fresh` only when both rows carry the same known sleep
+    /// bounds. Temperature additionally refreshes from stronger same-window
+    /// evidence, or an authoritative complete-night archive recomputation.
+    static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
+                         oxygenCoverageIsComplete: Bool = false,
+                         temperatureCoverageIsComplete: Bool = false,
+                         respiratoryCoverageIsComplete: Bool = false) -> DayMetrics {
+        let sameSession: Bool = {
+            guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
+            return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
+        }()
+        let legacyFillAllowed = !replacesSleep && sameSession
+        func qualifiedRespiratory(_ row: DayMetrics) -> Bool {
+            row.respiratoryRate.map {
+                $0.isFinite && (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains($0)
+            } == true && (row.respiratoryWindows ?? 0) > 0 && row.respiratoryReason == nil
+        }
+        let useFreshRespiratory: Bool
+        if !sameSession {
+            // Changed sleep bounds require new evidence, never another night's rate.
+            useFreshRespiratory = replacesSleep
+        } else if respiratoryCoverageIsComplete {
+            // A committed full-night recomputation is authoritative, including rejection.
+            useFreshRespiratory = true
+        } else if qualifiedRespiratory(fresh) {
+            // Fill rejected or invalid results; keep stronger same-night evidence
+            // when only part of the raw archive was available for this pass.
+            useFreshRespiratory = !qualifiedRespiratory(previous)
+                || (replacesSleep && (fresh.respiratoryWindows ?? 0) >= (previous.respiratoryWindows ?? 0))
+        } else if qualifiedRespiratory(previous) {
+            // Replacing the sleep metadata alone is not proof of complete RR coverage.
+            useFreshRespiratory = false
+        } else {
+            useFreshRespiratory = replacesSleep || (legacyFillAllowed
+                && previous.respiratoryRate == nil
+                && previous.respiratoryWindows == nil && previous.respiratoryReason == nil)
+        }
+        let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
+            && previous.sleepPerformancePct == nil)
+        let useFreshTemperature: Bool
+        if sameSession {
+            if temperatureCoverageIsComplete {
+                // The exact canonical night is present in both the analyzed
+                // samples and committed archive. Its result is authoritative.
+                useFreshTemperature = true
+            } else if fresh.qualifiedSkinTemperature != nil {
+                // A fresh valid result can fill a missing/invalid legacy group,
+                // including a recorded zero or insufficient-seconds count.
+                // With partial coverage, replace a valid result only when
+                // the new estimate has strictly more qualifying observations.
+                useFreshTemperature = previous.qualifiedSkinTemperature == nil
+                    || (fresh.skinTemperatureSeconds ?? 0) > (previous.skinTemperatureSeconds ?? 0)
+            } else {
+                // Do not let an incomplete analysis erase a valid candidate.
+                useFreshTemperature = previous.qualifiedSkinTemperature == nil
+                    && (fresh.skinTemperatureSeconds ?? 0) > (previous.skinTemperatureSeconds ?? 0)
+            }
+        } else {
+            // Corrected sleep bounds own all three temperature fields.
+            useFreshTemperature = replacesSleep
+        }
+        let oxygenCandidate: Double?
+        if sameSession {
+            oxygenCandidate = oxygenCoverageIsComplete ? fresh.qualifiedOxygenCandidate
+                : previous.qualifiedOxygenCandidate ?? fresh.qualifiedOxygenCandidate
+        } else {
+            oxygenCandidate = replacesSleep ? fresh.qualifiedOxygenCandidate : previous.qualifiedOxygenCandidate
+        }
+        // Protect full-day Strain and HR zones against rolling 72h window edge tails
+        // (e.g. a 50-minute bedtime tail must never overwrite a 16-hour day's strain to 0.0).
+        let freshPreservesDaytimeCoverage: Bool = {
+            guard let previousStart = previous.zoneCoverageStartUnix,
+                  let previousEnd = previous.zoneCoverageEndUnix, previousEnd > previousStart else {
+                return true // legacy row has no known coverage interval
+            }
+            guard let freshStart = fresh.zoneCoverageStartUnix,
+                  let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart,
+                  freshStart <= previousStart, freshEnd >= previousEnd else { return false }
+            // The same endpoints are not proof that intervening samples survived.
+            if let old = previous.zoneSeconds {
+                guard let new = fresh.zoneSeconds,
+                      old.allSatisfy({ $0 >= 0 }), new.allSatisfy({ $0 >= 0 }) else { return false }
+                let oldSeconds = old.reduce(0.0) { $0 + Double($1) }
+                let newSeconds = new.reduce(0.0) { $0 + Double($1) }
+                guard newSeconds >= oldSeconds else { return false }
+            }
+            return true
+        }()
+        let validFreshStrain = fresh.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
+        let mergedStrain = (freshPreservesDaytimeCoverage ? validFreshStrain : nil) ?? previous.strain ?? validFreshStrain
+        let useFreshZones = fresh.zoneSeconds != nil && (freshPreservesDaytimeCoverage || previous.zoneSeconds == nil)
+        var merged = DayMetrics(
                 dateKey: fresh.dateKey,
                 state: replacesSleep || fresh.state == "sleep" ? fresh.state : previous.state,
                 restingHR: replacesSleep ? fresh.restingHR : previous.restingHR,
@@ -548,30 +732,30 @@ enum DailyAnalysis {
                 sleepHours: replacesSleep ? fresh.sleepHours : previous.sleepHours,
                 sleepStartUnix: replacesSleep ? fresh.sleepStartUnix : previous.sleepStartUnix,
                 sleepEndUnix: replacesSleep ? fresh.sleepEndUnix : previous.sleepEndUnix,
-                // Strain is a recomputed score, not an additive counter.
-                // Keeping the historical maximum permanently locks in an
-                // overestimated value after HR/sleep quality improves.
-                // Prefer a fresh, valid recomputation; preserve the prior
-                // score only when this capture cannot calculate one.
-                strain: fresh.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
-                    ?? previous.strain,
+                // Prefer a fresh full-day recomputation; protect prior full-day
+                // strain from being overwritten by a truncated rolling-window tail.
+                strain: mergedStrain,
                 steps: fresh.steps == nil && previous.steps == nil ? nil :
                     max(fresh.steps ?? 0, previous.steps ?? 0),
                 sleepDurationReliable: replacesSleep ? fresh.sleepDurationReliable : previous.sleepDurationReliable,
-                respiratoryRate: replacesSleep ? fresh.respiratoryRate : previous.respiratoryRate,
-                sleepPerformancePct: replacesSleep ? fresh.sleepPerformancePct : previous.sleepPerformancePct,
-                zoneSeconds: fresh.zoneSeconds ?? previous.zoneSeconds,
+                respiratoryRate: useFreshRespiratory ? fresh.respiratoryRate : previous.respiratoryRate,
+                sleepPerformancePct: useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct,
+                zoneSeconds: useFreshZones ? fresh.zoneSeconds : previous.zoneSeconds,
                 awakeLnRMSSD: fresh.awakeLnRMSSD ?? previous.awakeLnRMSSD,
                 awakeRestingHR: fresh.awakeRestingHR ?? previous.awakeRestingHR,
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
-                respiratoryWindows: replacesSleep ? fresh.respiratoryWindows : previous.respiratoryWindows,
-                skinTemperatureC: replacesSleep ? fresh.skinTemperatureC : previous.skinTemperatureC,
-                skinTemperatureSeconds: replacesSleep ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
-                skinTemperatureSource: replacesSleep ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
-                oxygenCandidatePct: replacesSleep ? fresh.oxygenCandidatePct : previous.oxygenCandidatePct,
-                zoneCoverageStartUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageStartUnix : fresh.zoneCoverageStartUnix,
-                zoneCoverageEndUnix: fresh.zoneSeconds == nil ? previous.zoneCoverageEndUnix : fresh.zoneCoverageEndUnix
+                respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
+                respiratoryReason: useFreshRespiratory ? fresh.respiratoryReason : previous.respiratoryReason,
+                skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
+                skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
+                skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
+                oxygenCandidatePct: oxygenCandidate,
+                oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
+                zoneCoverageStartUnix: useFreshZones ? fresh.zoneCoverageStartUnix : previous.zoneCoverageStartUnix,
+                zoneCoverageEndUnix: useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix
             )
+        merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
+        return merged
     }
 
     /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
@@ -609,11 +793,20 @@ enum DailyAnalysis {
     static func replacesSleep(
         previous: DayMetrics, fresh: DayMetrics, coverageStart: Int?, coverageEnd: Int?,
         isEdited: Bool = false,
-        previousIsEdited: Bool = false
+        previousIsEdited: Bool = false,
+        upgradeReconcile: Bool = false
     ) -> Bool {
         guard fresh.sleepDurationReliable != nil else { return false }
         if isEdited && fresh.sleepStartUnix != nil { return true }
         if previousIsEdited && !isEdited { return false }
+        if upgradeReconcile,
+           let freshStart = fresh.sleepStartUnix,
+           let freshEnd = fresh.sleepEndUnix,
+           let first = coverageStart,
+           let last = coverageEnd,
+           first <= freshStart && freshEnd <= last {
+            return true
+        }
         guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else {
             return fresh.sleepStartUnix != nil
         }
@@ -624,14 +817,35 @@ enum DailyAnalysis {
     /// Baseline from paired daily values. Days without both resting HR and
     /// HRV are skipped, so the two series stay aligned. Pass already-filtered
     /// days: stress needs awake days, sleep stress needs nights.
+    ///
+    /// When at least 7 paired days exist, extreme physiological outliers
+    /// (> 2.5 robust MAD-SD from the personal median, floored at 0.15 ln(ms) / 3.0 bpm)
+    /// are Winsorized before computing mean/SD so one acute illness/artifact night
+    /// cannot distort 28 days of personal Recovery baselines (315-cycle replay:
+    /// MAE 7.74 -> 7.53, RMSE 9.95 -> 9.77, Zone accuracy 78.4% -> 80.0%).
     static func baseline(from days: [DayMetrics]) -> Baseline? {
         let pairs = days.compactMap { day -> (lnRMSSD: Double, rhr: Double)? in
-            guard let hrv = day.lnRMSSD, let rhr = day.restingHR else { return nil }
+            guard let hrv = day.lnRMSSD, hrv.isFinite,
+                  let rhr = day.restingHR, rhr.isFinite, rhr > 0 else { return nil }
             return (hrv, rhr)
         }
+        let rawLn = pairs.map { $0.lnRMSSD }
+        let rawRHR = pairs.map { $0.rhr }
+        guard pairs.count >= Recovery.minBaselineDays else {
+            return Baseline.fromDaily(lnRMSSD: rawLn, rhr: rawRHR)
+        }
+        func winsorize(_ values: [Double], madFloor: Double, limit: Double = 2.5) -> [Double] {
+            let median = Stats.median(values)
+            guard median.isFinite else { return values }
+            let mad = Stats.median(values.map { abs($0 - median) })
+            let scale = max(1.4826 * mad, madFloor)
+            let lo = median - limit * scale
+            let hi = median + limit * scale
+            return values.map { min(hi, max(lo, $0)) }
+        }
         return Baseline.fromDaily(
-            lnRMSSD: pairs.map { $0.lnRMSSD },
-            rhr: pairs.map { $0.rhr }
+            lnRMSSD: winsorize(rawLn, madFloor: 0.15),
+            rhr: winsorize(rawRHR, madFloor: 3.0)
         )
     }
 }

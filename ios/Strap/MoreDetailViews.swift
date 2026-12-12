@@ -9,158 +9,81 @@ import UIKit
 struct ConnectionSyncView: View {
     @EnvironmentObject private var store: AppStore
 
+    private var band: BandLink { store.band }
+    private var connection: BandConnectionPresentation { band.connectionPresentation }
+
     var body: some View {
         Screen {
-            VStack(alignment: .leading, spacing: 6) {
-                Panel {
-                    SectionTitle("BAND STATUS")
-                    HStack(spacing: 12) {
-                        Circle()
-                            .fill(store.band.isConnected ? Color.appGood : Color.appMuted)
-                            .frame(width: 10, height: 10)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(store.band.isConnected ? "Connected" : "Disconnected")
-                                .font(StrapTypography.body(14, weight: .bold))
-                                .foregroundStyle(Color.appFG)
-                            Text(store.band.isConnected && store.band.status == .scanning
-                                 ? "Connected · updating connection status"
-                                 : store.band.status.title)
-                                .font(StrapTypography.body(11))
+            VStack(alignment: .leading, spacing: 0) {
+                BandBatteryReading(band: band) { battery in
+                    BandDevicePanel {
+                        SectionTitle("Band status")
+                        BandConnectionIndicator(connection: connection)
+                            .accessibilityIdentifier("connectionSync.status")
+                        if let detail = connection.detail {
+                            Text(detail)
+                                .font(.body)
                                 .foregroundStyle(Color.appMuted)
                         }
-                        Spacer()
-                        if let pct = store.band.batteryPercent {
-                            Text("\(pct)%")
-                                .font(StrapTypography.metric(15, weight: .bold))
-                                .foregroundStyle(Color.appFG)
+                        Divider().overlay(Color.appLine)
+                        metricDiagnosticsRow("Battery", value: battery.accessibilityText)
+                        if band.chargingPresentation == true {
+                            Label("Charging", systemImage: "bolt.fill")
+                                .foregroundStyle(Color.appGood)
                         }
-                    }
-                    .padding(.vertical, 6)
-
-                    Divider().background(Color.appLine).padding(.vertical, 4)
-
-                    HStack {
-                        Text("Device Serial Number")
-                            .font(StrapTypography.body(12, weight: .medium))
-                            .foregroundStyle(Color.appMuted)
-                        Spacer()
-                        Text(store.band.serialNumber ?? (store.band.isConnected ? "Reading from strap…" : "Unavailable offline"))
-                            .font(StrapTypography.body(12, weight: .semibold))
-                            .foregroundStyle(Color.appFG)
-                    }
-
-                    Divider().background(Color.appLine).padding(.vertical, 4)
-
-                    HStack {
-                        Text("Last History Sync")
-                            .font(StrapTypography.body(12, weight: .medium))
-                            .foregroundStyle(Color.appMuted)
-                        Spacer()
-                        Text(store.band.lastHistorySyncAt?.formatted(date: .abbreviated, time: .shortened) ?? "No sync recorded yet")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(store.band.lastHistorySyncAt != nil ? Color.appFG : Color.appMuted)
-                    }
-
-                    Divider().background(Color.appLine).padding(.vertical, 4)
-
-                    HStack {
-                        Text("History Processing")
-                            .font(StrapTypography.body(12, weight: .medium))
-                            .foregroundStyle(Color.appMuted)
-                        Spacer()
-                        Text(pendingDataDescription)
-                            .font(StrapTypography.body(12, weight: .semibold))
-                            .foregroundStyle(store.band.isAnalyzingHistory || store.band.status == .draining ? Color.appAccent : Color.appFG)
-                    }
-
-                    if case .reconnecting(let attempt) = store.band.status {
-                        Divider().background(Color.appLine).padding(.vertical, 4)
-                        HStack {
-                            Text("Reconnect Attempt")
-                                .font(StrapTypography.body(12, weight: .medium))
-                                .foregroundStyle(Color.appWarn)
-                            Spacer()
-                            Text("Attempt \(attempt) · Backoff \(Int(ReconnectBackoffPolicy.delay(forAttempt: attempt)))s")
-                                .font(StrapTypography.metric(11, weight: .semibold))
-                                .foregroundStyle(Color.appWarn)
+                        metricDiagnosticsRow("Device serial number", value: band.serialNumber ?? "Unavailable")
+                        metricDiagnosticsRow(
+                            "Last successful history sync",
+                            value: band.lastHistorySyncAt?.formatted(date: .abbreviated, time: .shortened)
+                                ?? "No completed sync"
+                        )
+                        if case .reconnecting(let attempt) = band.status {
+                            metricDiagnosticsRow("Reconnect attempt", value: attempt.formatted())
                         }
                     }
                 }
 
-                Panel {
-                    SectionTitle("SYNC ACTIONS")
-                    Button {
-                        store.band.readHistory()
-                    } label: {
-                        HStack {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                            Text((store.band.isAnalyzingHistory || store.band.isSavingHistory) ? "Syncing with band…" : "Sync Band History Now")
-                                .font(StrapTypography.body(13, weight: .semibold))
-                            Spacer()
-                            if store.band.isAnalyzingHistory || store.band.isSavingHistory {
-                                ProgressView().controlSize(.small)
-                            }
-                        }
-                        .foregroundStyle(Color.appAccent)
-                        .padding(.vertical, 8)
-                    }
-                    .disabled(store.band.isAnalyzingHistory || store.band.isSavingHistory || !store.band.isConnected)
+                HistorySyncCard()
 
-                    Divider().background(Color.appLine)
+                BandDevicePanel {
+                    SectionTitle("Sync actions")
+                    Button {
+                        band.readHistory()
+                    } label: {
+                        Label("Sync band history now", systemImage: "arrow.clockwise")
+                            .frame(minHeight: AppLayout.actionMinHeight)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(connection != .ready || band.historySyncError != nil)
 
                     Button {
-                        store.band.autoConnectIfNeeded()
+                        band.autoConnectIfNeeded()
                     } label: {
-                        HStack {
-                            StrapIconView(asset: .deviceBleConnected, size: 16, frameWidth: 20, color: .appAccent)
-                                .accessibilityHidden(true)
-                            Text("Reconnect Band Session")
-                                .font(StrapTypography.body(13, weight: .semibold))
-                            Spacer()
+                        Label("Reconnect band session", systemImage: "link")
+                            .frame(minHeight: AppLayout.actionMinHeight)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(band.preferredBandID == nil || connection.inProgress || connection.isReady)
+                }
+
+                if band.status == .draining || band.drainStats.acks > 0 {
+                    BandDevicePanel {
+                        SectionTitle("Band history transfer")
+                        Text("\(band.drainStats.acks) chunks acknowledged · \(band.drainStats.samples) records received")
+                            .font(.footnote)
+                        if band.historyDurableRecords > 0 {
+                            Text("\(band.historyDurableRecords) records saved")
+                                .font(.footnote)
+                                .foregroundStyle(Color.appMuted)
                         }
-                        .foregroundStyle(Color.appAccent)
-                        .padding(.vertical, 8)
                     }
                 }
 
-                if store.band.status == .draining || store.band.drainStats.acks > 0 {
-                    Panel {
-                        SectionTitle("BAND HISTORY TRANSFER")
-                        Text("\(store.band.drainStats.acks) chunks acknowledged · \(store.band.drainStats.samples) records received")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appFG)
-                        Text("These are measured transfer counters, not a percentage of total band history.")
-                            .font(StrapTypography.body(10.5))
-                            .foregroundStyle(Color.appMuted)
-                    }
-                }
-
-                if let progress = store.band.historyProgress {
-                    Panel {
-                        SectionTitle("HISTORICAL BACKFILL PROGRESS")
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("Sync Phase: \(progress.stage.title)")
-                                    .font(StrapTypography.body(12, weight: .bold))
-                                    .foregroundStyle(Color.appFG)
-                                Spacer()
-                                if progress.total > 0 {
-                                    Text("\(progress.completed)/\(progress.total) chunks")
-                                        .font(StrapTypography.metric(12, weight: .medium))
-                                        .foregroundStyle(Color.appMuted)
-                                }
-                            }
-                            if progress.total > 0 {
-                                ProgressView(value: Double(progress.completed), total: Double(progress.total))
-                                    .tint(Color.appAccent)
-                            }
-                            if progress.reused > 0 {
-                                Text("\(progress.reused) verified night records reused from cache.")
-                                    .font(StrapTypography.body(10.5))
-                                    .foregroundStyle(Color.appGood)
-                            }
-                        }
-                        .padding(.vertical, 4)
+                if let progress = band.historyProgress, progress.reused > 0 {
+                    BandDevicePanel {
+                        SectionTitle("Historical analysis")
+                        Text("\(progress.reused) saved results reused")
+                            .font(.footnote)
                     }
                 }
 
@@ -211,19 +134,6 @@ struct ConnectionSyncView: View {
         }
         .navigationTitle("Connection & Sync")
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var pendingDataDescription: String {
-        if store.band.isAnalyzingHistory || store.band.isSavingHistory {
-            if let p = store.band.historyProgress, p.total > 0 {
-                return p.detail(now: Date())
-            }
-            return "Analyzing history…"
-        } else if store.band.status == .draining {
-            return "Draining flash frames…"
-        } else {
-            return "Idle · band backlog unknown"
-        }
     }
 
     private func metricDiagnosticsRow(_ label: String, value: String) -> some View {
@@ -422,7 +332,7 @@ struct BandAlarmsView: View {
                 // Section 4: Emergency Backup Notification
                 Panel {
                     SectionTitle("EMERGENCY PHONE BACKUP")
-                    Text("A local notification alert is automatically scheduled as an emergency backup if your band battery is depleted at wake time.")
+                    Text("When notifications are allowed, your phone schedules an alert for every enabled wake time. This backup does not check the band's battery and can sound even when the band alarm is working.")
                         .font(StrapTypography.body(11.5))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -1046,6 +956,8 @@ struct AppPreferencesView: View {
                         .foregroundStyle(Color.appMuted)
                         .padding(.top, 2)
                 }
+
+                PrivateTypographySettings()
             }
         }
         .navigationTitle("App Preferences")
@@ -1081,22 +993,6 @@ struct AppInfoView: View {
                         .font(StrapTypography.body(12.5))
                         .foregroundStyle(Color.appMuted)
                         .padding(.vertical, 4)
-                }
-
-                Panel {
-                    SectionTitle("TYPOGRAPHY ASSET STATUS")
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Proxima Nova & DIN Pro")
-                                .font(StrapTypography.body(13.5, weight: .semibold))
-                                .foregroundStyle(Color.appFG)
-                            Text(StrapTypography.missingBundledFaces.isEmpty ? "All licensed font faces verified and loaded." : "Missing: \(StrapTypography.missingBundledFaces.joined(separator: ", "))")
-                                .font(StrapTypography.body(11))
-                                .foregroundStyle(StrapTypography.missingBundledFaces.isEmpty ? Color.appGood : Color.appWarn)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 4)
                 }
 
                 Panel {
@@ -1162,6 +1058,11 @@ struct DiagnosticsSupportView: View {
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
+    @State private var confirmLegacyRecovery = false
+    @State private var registeringLegacyRecovery = false
+    @State private var legacyRecoveryStatus: String?
+    @State private var legacyBackfillProgress: HistoryDatabase.OwnerLegacyBackfillProgress?
+    @State private var refreshingLegacyProgress = false
 
     var body: some View {
         Screen {
@@ -1352,6 +1253,29 @@ struct DiagnosticsSupportView: View {
                         ShareLink("Share Activity Decision JSON", item: activityDecisionURL)
                     }
 
+                    Button("Recover Legacy Sensor Captures") {
+                        confirmLegacyRecovery = true
+                    }
+                    .disabled(registeringLegacyRecovery)
+                    Button("Refresh Legacy Recovery Progress") {
+                        refreshLegacyRecoveryProgress()
+                    }
+                    .disabled(refreshingLegacyProgress || registeringLegacyRecovery)
+                    if let progress = legacyBackfillProgress {
+                        infoRow("Legacy captures registered", value: String(progress.registeredFiles))
+                        infoRow("Legacy captures scanned", value: String(progress.scannedFiles))
+                        infoRow("Legacy captures pending", value: String(progress.pendingFiles))
+                        infoRow("New revision records inserted", value: String(progress.insertedRecords))
+                        infoRow("Exact / cross-transport duplicates", value: "\(progress.exactDuplicates) / \(progress.crossTransportDuplicates)")
+                        infoRow("Conflicts / rejected records", value: "\(progress.conflicts) / \(progress.rejectedRecords)")
+                        infoRow("Failed transactions", value: String(progress.failedTransactions))
+                    }
+                    if let legacyRecoveryStatus {
+                        Text(legacyRecoveryStatus)
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+
                     Button("Generate Raw Pipeline Diagnostics JSON") {
                         exportError = nil
                         pipelineDiagnosticsURL = nil
@@ -1396,6 +1320,42 @@ struct DiagnosticsSupportView: View {
         }
         .navigationTitle("Diagnostics & Support")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Confirm legacy capture ownership", isPresented: $confirmLegacyRecovery,
+                            titleVisibility: .visible) {
+            Button("Confirm same band and recover") {
+                registeringLegacyRecovery = true
+                legacyRecoveryStatus = "Checking local capture identity..."
+                store.band.recoverOwnerConfirmedLegacyCaptures { result in
+                    registeringLegacyRecovery = false
+                    switch result {
+                    case .success(let count):
+                        legacyRecoveryStatus = count > 0
+                            ? "\(count) closed captures registered. Replay is queued; registration is not a recovered-record count."
+                            : "No additional eligible legacy captures found."
+                        refreshLegacyRecoveryProgress()
+                    case .failure(let error):
+                        legacyRecoveryStatus = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Confirm only if every older local STRAP capture came from this same paired physical band, with no imported captures or other bands. Raw records will be validated and deduplicated by STRAP. If unsure, cancel.")
+        }
+    }
+
+    private func refreshLegacyRecoveryProgress() {
+        refreshingLegacyProgress = true
+        store.band.readOwnerLegacyBackfillProgress { result in
+            refreshingLegacyProgress = false
+            switch result {
+            case .success(let progress):
+                legacyBackfillProgress = progress
+            case .failure(let error):
+                legacyBackfillProgress = nil
+                legacyRecoveryStatus = error.localizedDescription
+            }
+        }
     }
 
     private func infoRow(_ label: String, value: String) -> some View {

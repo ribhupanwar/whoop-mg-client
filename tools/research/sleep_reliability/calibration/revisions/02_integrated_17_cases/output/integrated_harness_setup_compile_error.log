@@ -1,0 +1,7 @@
+/tmp/strap-recovery-binding-ygzw4qfm/main.swift:267:23: error: cannot find type 'SleepPeriod' in scope
+265 | 
+266 | 
+267 |     var sourcePeriod: SleepPeriod {
+    |                       `- error: cannot find type 'SleepPeriod' in scope
+268 |         SleepPeriod(startUnix: sourceStartUnix,
+269 |                     endUnix: max(sourceStartUnix + 1, sourceEndUnix ?? endUnix) - 1,
