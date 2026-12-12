@@ -135,14 +135,15 @@ final class RespirationQualityRegressionTests: XCTestCase {
 
     func testCorroboratedMultiWindowConsensusRecoversLongSleepWithFlatPeriods() {
         // 16 coherent 5-min windows (4800 s) + 20 flat 5-min windows (6000 s) = 16/36 (44.4%).
-        var coherent: [V18Sample] = []
+        var rrsBySecond: [Int: [Int]] = [:]
         var t = 0.0
         let period = 60.0 / 19.0
         while t < 4800.0 {
             let rr = Int((900.0 + 45.0 * sin(2.0 * Double.pi * t / period)).rounded())
-            coherent.append(row(Int(t), rr: [rr]))
+            rrsBySecond[Int(t), default: []].append(rr)
             t += Double(rr) / 1000.0
         }
+        let coherent = rrsBySecond.keys.sorted().map { row($0, rr: rrsBySecond[$0] ?? []) }
         let flatOK = (4860..<10860).map { row($0, rr: [1000]) }
         let accepted = Respiration.estimate(coherent + flatOK)
         XCTAssertNotNil(accepted.breathsPerMinute)
