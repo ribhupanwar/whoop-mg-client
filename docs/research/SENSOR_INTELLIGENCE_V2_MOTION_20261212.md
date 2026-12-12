@@ -83,3 +83,52 @@ No live BLE or firmware command has been issued. Current PC bridge has
 live capture disabled, so physical acquisitions of missing layouts need
 a separately enabled authorized notification-only capture or owner-run
 controlled experiment. Preserve the daily working band.
+
+## Chip register codes are not record enums
+
+Current NOOP sensor documentation identifies the ICM-45686 for the
+reference R21 and dedicated IMU path:
+https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL_SENSORS.md
+
+TDK's product page confirms selectable accelerometer/gyro ranges:
+https://www.invensense.tdk.com/en-us/products/6-axis/icm-45686
+The ICM45686 driver interface documents hardware register enumeration:
+https://bridle.tiac-systems.net/doc/latest/zephyr/doxygen/html/group__icm45686__interface.html
+
+The accelerometer register selector 3 corresponds to +/-4 g (8192
+counts/g), whereas observed STRAP R21 range code 3 yields stationary
+gravity 1.0026..1.0050 g under 4096 counts/g. Directly applying the
+chip selector table would instead give approximately 0.5013..0.5025 g.
+The prior gravity evidence therefore contradicts treating the recorded
+range byte as the unchanged hardware register selector, assuming the
+retained samples are stationary and on the expected scale. This does
+not establish the full firmware enum mapping or prove the exact chip
+identity on every MG board. The gyro register selector 5 corresponds
+to +/-125 deg/s, not the provisional +/-2000 deg/s interpretation.
+Do not automatically replace the gyro scale with the register value;
+a reference rotation remains necessary.
+
+## Exact Python metadata parity
+
+The existing Swift decoder preserves the two full prefixes; Python
+previously returned the scaled axes without exposing them. Python now
+provides optional V21RawMetadata, constructed from the exact 7-byte
+accelerometer and 12-byte gyro prefixes, with raw peripheral, declared
+counts, rate fields, range codes, flags and signed bias words. Existing
+synthetic constructors without metadata remain compatible. No bias
+subtraction or rate/range-based physical rescaling has been introduced.
+Constructed regression checks use nonzero reserved flags and signed
+bias extrema; sanitized real firmware-50.43.1.0 fixtures independently
+assert retained prefix equality and declared sample counts.
+
+R22 public-reference follow-up: v9/sub0 already exposes the numeric
+channel identifier, packed metadata groups, raw delta words, retained
+channel status and first ambiguous reconstruction index. Public
+documentation still does not qualify v8. The prior all-pass #575
+acquisition experiment has no new physical R22 output. Do not create
+a guessed v8 layout or enable feature settings as a consequence of this
+paper comparison.
+
+No fresh live capture or fresh executable decompilation in this
+follow-up. The comparison uses previously verified raw gravity evidence,
+the retained metadata descriptor and public hardware documentation.
