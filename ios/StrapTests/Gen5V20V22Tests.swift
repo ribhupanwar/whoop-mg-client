@@ -386,7 +386,9 @@ extension Gen5V20V22Tests {
     private func opticalFixture(_ second: UInt32, activeBlocks: Set<Int> = [0, 3],
                                 changedRange: Bool = false, corruptBlock: Int? = nil,
                                 darkBlocks: Set<Int> = [],
-                                respiratoryModulation: Bool = false) -> Gen5V20Record {
+                                respiratoryModulation: Bool = false,
+                                afe: UInt8 = 0, collection: UInt8 = 0,
+                                fourthBlockFlags: UInt8 = 0) -> Gen5V20Record {
         let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
                                       unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
@@ -411,10 +413,11 @@ extension Gen5V20V22Tests {
                                                   offset: 0, samples: samples)
             return Gen5V20Record.Block(sourceA: 1, driveA: darkBlocks.contains(index) ? 0 : 100,
                                        sourceB: 0, driveB: 0,
-                                       detectorA: detector, detectorB: detector, flags: 0)
+                                       detectorA: detector, detectorB: detector,
+                                       flags: index == 3 ? fourthBlockFlags : 0)
         }
         return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks,
-                             afePeripheral: 0, collectionConfiguration: 0, padding: 0)
+                             afePeripheral: afe, collectionConfiguration: collection, padding: 0)
     }
 
     func testV20PulseConsensusExcludesDarkBlocksAndDoesNotRestartFailedSlots() throws {
@@ -462,6 +465,57 @@ extension Gen5V20V22Tests {
         XCTAssertEqual(remaining.agreeingBlocks, 1)
         XCTAssertEqual(remaining.agreeingSlots, 2)
         XCTAssertEqual(interrupted.resetCounters.channelOrConfigChangeResets, 1)
+    }
+
+    func testV20RawRoutingAndAcquisitionChangesCannotStitchWindows() throws {
+        // The fourth block's fallback marker changes even if the numeric
+        // emitter, detector and waveform are otherwise exactly identical.
+        XCTAssertEqual(opticalFixture(0).fourthBlockFallbackMarkerRaw, false)
+        XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 1).fourthBlockFallbackMarkerRaw, true)
+        XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 0x80).fourthBlockFallbackMarkerRaw, false)
+
+        for field in 0..<4 {
+            var pulse = V20MultiChannelPulseEvidence()
+            var respiration = V20OpticalRespiratoryEvidence()
+            for i in UInt32(0)..<40 {
+                let changed = i >= 6
+                let afe: UInt8 = changed && field == 0 ? 4 : 0
+                let collection: UInt8 = changed && field == 1 ? 1 : 0
+                let marker: UInt8 = changed && field == 2 ? 1 : (changed && field == 3 ? 0x80 : 0)
+                if i < 12 {
+                    pulse.ingest(opticalFixture(i, afe: afe, collection: collection,
+                                               fourthBlockFlags: marker))
+                }
+                respiration.ingest(opticalFixture(i, respiratoryModulation: true,
+                                                afe: afe, collection: collection,
+                                                fourthBlockFlags: marker))
+            }
+            XCTAssertEqual(pulse.attemptedWindows, 1)
+            XCTAssertNil(pulse.lastAccepted)
+            XCTAssertEqual(respiration.attemptedWindows, 1)
+            XCTAssertEqual(respiration.resetCounters.channelOrConfigChangeResets, 1)
+            if field < 2 {
+                XCTAssertTrue(respiration.acceptedBursts.isEmpty)
+            } else {
+                // Only the unchanged first block can still supply a
+                // research respiratory candidate; never borrow block 3.
+                let candidate = try XCTUnwrap(respiration.lastAccepted)
+                XCTAssertEqual(candidate.agreeingBlocks, 1)
+                XCTAssertEqual(candidate.agreeingSlots, 2)
+            }
+        }
+        var stablePulse = V20MultiChannelPulseEvidence()
+        var stableRespiration = V20OpticalRespiratoryEvidence()
+        for i in UInt32(0)..<40 {
+            if i < 12 {
+                stablePulse.ingest(opticalFixture(i, afe: 4, collection: 1, fourthBlockFlags: 1))
+            }
+            stableRespiration.ingest(opticalFixture(i, respiratoryModulation: true,
+                afe: 4, collection: 1, fourthBlockFlags: 1))
+        }
+        XCTAssertEqual(stablePulse.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(stableRespiration.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(stableRespiration.resetCounters.channelOrConfigChangeResets, 0)
     }
 
     func testV20CleanDrivenChannelRejectsDarkOnlyWithoutDroppingSamples() {
