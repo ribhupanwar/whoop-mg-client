@@ -89,6 +89,7 @@ enum PhysiologicalFeatureProvider {
         let unix: Int
         let sampleRateHz: UInt16?
         let activeBlockCount: Int
+        /// Clean, driven 25 Hz configurations; not a wavelength count.
         let distinctEmitterConfigs: Int
         let validFraction: Double?
         let saturatedSamples: Int
@@ -1106,8 +1107,9 @@ enum PhysiologicalFeatureProvider {
                     var q = Gen5V20DrainQuality()
                     q.record(v20)
                     let activeBlocks = v20.blocks.filter { !$0.detectorA.samples.isEmpty || !$0.detectorB.samples.isEmpty }
-                    let configs = Set(activeBlocks.map { "\($0.sourceA):\($0.driveA):\($0.sourceB):\($0.driveB)" }).count
-                    let clean25 = v20.hasCleanDriven25HzChannel
+                    let coverage = v20.clean25HzCoverage
+                    let configs = coverage.drivenEmitterConfigurations
+                    let clean25 = coverage.drivenSlots > 0
                         && (q.validSampleFraction ?? 0) >= 0.9
                         && q.saturatedSamples == 0 && q.flatlineSlots == 0
                     let candidate = V20SecondSummary(
@@ -1122,12 +1124,9 @@ enum PhysiologicalFeatureProvider {
                         hasConflictingFrames: false
                     )
                     if let existing = v20ByUnix[unix] {
-                        let same = (existing.sampleRateHz == candidate.sampleRateHz
-                            && existing.activeBlockCount == candidate.activeBlockCount
-                            && existing.distinctEmitterConfigs == candidate.distinctEmitterConfigs
-                            && existing.validFraction == candidate.validFraction
-                            && existing.saturatedSamples == candidate.saturatedSamples
-                            && existing.flatlineSlots == candidate.flatlineSlots)
+                        // Equal quality summaries do not establish duplicate
+                        // waveforms. Gen5V20Record retains the raw body.
+                        let same = v20RecordsByUnix[unix] == v20
                         let conflicted = existing.hasConflictingFrames || !same
                         var winner = prefersV20(candidate, over: existing) ? candidate : existing
                         winner.hasConflictingFrames = conflicted
@@ -1176,10 +1175,9 @@ enum PhysiologicalFeatureProvider {
                         hasConflictingFrames: false
                     )
                     if let existing = v26ByUnix[unix] {
-                        let same = (existing.sampleRateHz == candidate.sampleRateHz
-                            && existing.pipStateCounter == candidate.pipStateCounter
-                            && existing.deltaRMSADC == candidate.deltaRMSADC
-                            && existing.outOfRangeCount == candidate.outOfRangeCount)
+                        // Equal delta RMS does not prove equal reconstructed
+                        // waveform, acquisition state, timing or flags.
+                        let same = v26RecordsByUnix[unix] == v26
                         let conflicted = existing.hasConflictingFrames || !same
                         var winner = prefersV26(candidate, over: existing) ? candidate : existing
                         winner.hasConflictingFrames = conflicted
