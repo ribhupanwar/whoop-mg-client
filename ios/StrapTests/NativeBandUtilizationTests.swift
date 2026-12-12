@@ -340,7 +340,8 @@ final class NativeBandUtilizationTests: XCTestCase {
     }
 
     func testV26ShadowPulseRequiresContinuousClean25HzBlocks() throws {
-        func record(_ second: UInt32, flags: Int = 0x80, clipped: Bool = false) -> Gen5V26Record {
+        func record(_ second: UInt32, flags: Int = 0x80, clipped: Bool = false,
+                    burst: UInt16 = 0, state: UInt16 = 0) -> Gen5V26Record {
             let codes = (0..<25).map { i -> Int32 in
                 let time = Double(second) + Double(i) / 25
                 return Int32((1000 * sin(2 * Double.pi * 1.25 * time)).rounded())
@@ -349,9 +350,9 @@ final class NativeBandUtilizationTests: XCTestCase {
             for i in 1..<codes.count { deltas.append(Int16(codes[i] - codes[i - 1])) }
             if clipped { deltas[0] = Int16.max }
             return Gen5V26Record(header: BandRecordHeader(version: 26, flags: flags,
-                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: 0,
+                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: burst,
                 firstSampleADC: codes[0], opticalDeltas: deltas,
-                channelStateWord: 0, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
+                channelStateWord: state, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
         }
         var evidence = V26PulseEvidence()
         for i in 0..<7 { evidence.ingest(record(UInt32(i))) }
@@ -364,10 +365,30 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNil(evidence.candidate)
         for i in 9...16 { evidence.ingest(record(UInt32(i), flags: 0)) }
         XCTAssertNil(evidence.candidate)
+
+        // A continuous synthetic waveform must not bridge acquisition identity.
+        var wrapped = V26PulseEvidence()
+        var changedState = V26PulseEvidence()
+        for i in UInt32(0)..<8 {
+            wrapped.ingest(record(i, burst: UInt16.max))
+            changedState.ingest(record(i, state: 1))
+        }
+        XCTAssertNotNil(wrapped.candidate)
+        XCTAssertNotNil(changedState.candidate)
+        for i in UInt32(8)..<15 {
+            wrapped.ingest(record(i, burst: 0))
+            changedState.ingest(record(i, state: 2))
+            XCTAssertNil(wrapped.candidate)
+            XCTAssertNil(changedState.candidate)
+        }
+        wrapped.ingest(record(15, burst: 0))
+        changedState.ingest(record(15, state: 2))
+        XCTAssertEqual(try XCTUnwrap(wrapped.candidate).bpm, 75, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(changedState.candidate).bpm, 75, accuracy: 2)
     }
 
     func testV26RespiratoryEvidenceRequiresCleanFullBurst() throws {
-        func block(_ second: UInt32, moving: Bool = false) -> Gen5V26Record {
+        func block(_ second: UInt32, moving: Bool = false, burst: UInt16 = 0) -> Gen5V26Record {
             let modulation = sin(2 * Double.pi * Double(second) / 4)
             let baseline = 5000 + 200 * modulation
             let amplitude = 1000 + 300 * modulation
@@ -378,7 +399,7 @@ final class NativeBandUtilizationTests: XCTestCase {
             var deltas: [Int16] = []
             for j in 1..<codes.count { deltas.append(Int16(codes[j] - codes[j - 1])) }
             return Gen5V26Record(header: BandRecordHeader(version: 26, flags: 0x80,
-                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: 0,
+                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: burst,
                 firstSampleADC: codes[0], opticalDeltas: deltas, accelDeltaG: moving ? 1 : 0.01,
                 channelStateWord: 0, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
         }
@@ -393,6 +414,16 @@ final class NativeBandUtilizationTests: XCTestCase {
         for i in 41..<79 { evidence.ingest(block(UInt32(i))) }
         evidence.ingest(block(80))
         XCTAssertNil(evidence.candidate)
+
+        var acquisition = V26RespiratoryEvidence()
+        for i in UInt32(0)..<20 { acquisition.ingest(block(i, burst: 7)) }
+        for i in UInt32(20)..<59 { acquisition.ingest(block(i, burst: 8)) }
+        XCTAssertEqual(acquisition.attemptedBursts, 0)
+        XCTAssertNil(acquisition.candidate)
+        XCTAssertEqual(acquisition.resetCounters.channelOrConfigChangeResets, 1)
+        acquisition.ingest(block(59, burst: 8))
+        XCTAssertEqual(acquisition.attemptedBursts, 1)
+        XCTAssertEqual(try XCTUnwrap(acquisition.candidate).breathsPerMinute, 15, accuracy: 0.01)
     }
 
     func testDedicatedIMUCountsDoNotReadPaddingOrTrailer() throws {
