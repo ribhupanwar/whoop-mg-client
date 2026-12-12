@@ -480,7 +480,9 @@ enum DailyAnalysis {
                 var respirationRecipe: Int = 5
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
-                var strainRecipe: Int = 2
+                // 3: use verified overnight RHR fallback even when sleepDurationReliable is false
+                // and invalidate previously persisted 0.0/truncated strain checkpoints.
+                var strainRecipe: Int = 3
                 var temperaturePersistenceRecipe: Int = 1
                 let key: String
                 let sex: Sex
@@ -633,6 +635,50 @@ enum DailyAnalysis {
     /// is filled from `fresh` only when both rows carry the same known sleep
     /// bounds. Temperature additionally refreshes from stronger same-window
     /// evidence, or an authoritative complete-night archive recomputation.
+    /// Returns true when `previous` and `fresh` represent disjoint or non-superset
+    /// daytime windows where `max(previous, fresh)` is only a non-destructive floor
+    /// and true cumulative strain requires recomputation over canonical deduplicated
+    /// raw history (`canonicalDayStrain`).
+    static func requiresCanonicalStrainRecomputation(previous: DayMetrics, fresh: DayMetrics) -> Bool {
+        guard let prevStart = previous.zoneCoverageStartUnix,
+              let prevEnd = previous.zoneCoverageEndUnix, prevEnd > prevStart else {
+            return previous.strain != nil && fresh.strain != nil
+        }
+        guard let freshStart = fresh.zoneCoverageStartUnix,
+              let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart else {
+            return true
+        }
+        return !(freshStart <= prevStart && freshEnd >= prevEnd)
+    }
+
+    /// Accumulate daily strain across arbitrarily fragmented/disjoint partial syncs
+    /// by deduplicating raw history by second and excluding canonical sleep windows.
+    /// Duplicate packets never double-count; disjoint morning + afternoon windows
+    /// combine additively on the raw intensity integral before lookup scaling.
+    static func canonicalDayStrain(
+        from rawSamples: [V18Sample],
+        excludingSleep periods: [SleepPeriod],
+        restingHR: Double,
+        maxHR: Double
+    ) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite, restingHR > 0, maxHR > restingHR else { return nil }
+        let ordered = CaptureSummary.chronological(rawSamples)
+        var dedupByUnix: [Int: V18Sample] = [:]
+        dedupByUnix.reserveCapacity(ordered.count)
+        for sample in ordered {
+            if dedupByUnix[sample.unix] == nil {
+                dedupByUnix[sample.unix] = sample
+            }
+        }
+        let awake = dedupByUnix.values
+            .sorted { $0.unix < $1.unix }
+            .filter { sample in
+                !periods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+            }
+        guard !awake.isEmpty else { return nil }
+        return WhoopDerivedStrain.score(awake, restingHR: restingHR, maxHR: maxHR)
+    }
+
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
                          oxygenCoverageIsComplete: Bool = false,
                          temperatureCoverageIsComplete: Bool = false,

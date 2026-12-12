@@ -54,8 +54,44 @@ final class StrainPersistenceMonotonicityTests: XCTestCase {
         let previous = makeDay(strain: 12.0, zoneSeconds: [3600, 600, 0, 0, 0], zoneStart: 1_796_695_000, zoneEnd: 1_796_740_000)
         let freshFull = makeDay(strain: 10.5, zoneSeconds: [7200, 1200, 300, 0, 0], zoneStart: 1_796_691_600, zoneEnd: 1_796_750_000)
 
+        XCTAssertFalse(DailyAnalysis.requiresCanonicalStrainRecomputation(previous: previous, fresh: freshFull))
         let merged = DailyAnalysis.mergeDay(previous: previous, fresh: freshFull, replacesSleep: false)
         XCTAssertEqual(merged.strain ?? 0, 10.5, accuracy: 0.001,
                        "An authoritative full-day superset recomputation may update daily strain")
+    }
+
+    func testDisjointPartialWindowsFlagCanonicalRecomputationAndAccumulateWithoutDoubleCounting() throws {
+        let baseUnix = 1_796_700_000
+        func makeHR(_ unix: Int, bpm: Int) -> V18Sample {
+            V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
+                heartRate: bpm, rrIntervalsMS: [], dynamicAccelG: 0.05,
+                gravityXG: nil, gravityYG: nil, gravityZG: nil,
+                stepCounter: nil, stepCadence: nil, activityClass: 0,
+                skinTempC: nil, tempAux1C: nil, tempAux2C: nil,
+                sleepStateByte: nil, sleepState: 0, cardiacFlags: nil, hrQualityFlags: nil,
+                spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .none,
+                signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
+            )
+        }
+        // Morning workout (30 min @ 145 bpm) + disjoint afternoon workout (30 min @ 145 bpm)
+        let morning = (0..<1800).map { makeHR(baseUnix + $0, bpm: 145) }
+        let afternoon = (0..<1800).map { makeHR(baseUnix + 18_000 + $0, bpm: 145) }
+
+        let prevDay = makeDay(strain: 8.0, zoneSeconds: [0, 0, 1800, 0, 0],
+                              zoneStart: baseUnix, zoneEnd: baseUnix + 1800)
+        let freshDay = makeDay(strain: 8.0, zoneSeconds: [0, 0, 1800, 0, 0],
+                               zoneStart: baseUnix + 18_000, zoneEnd: baseUnix + 19_800)
+        XCTAssertTrue(DailyAnalysis.requiresCanonicalStrainRecomputation(previous: prevDay, fresh: freshDay))
+
+        let sMorning = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: morning, excludingSleep: [], restingHR: 60, maxHR: 185))
+        let sAfternoon = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: afternoon, excludingSleep: [], restingHR: 60, maxHR: 185))
+        // Canonical union must exceed max(morning, afternoon)
+        let sCombined = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: morning + afternoon, excludingSleep: [], restingHR: 60, maxHR: 185))
+        XCTAssertGreaterThan(sCombined, max(sMorning, sAfternoon),
+                             "Canonical deduplicated union must accumulate disjoint partial-sync windows")
+        // Duplicate packets must never inflate strain
+        let sDuplicated = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: morning + morning + afternoon, excludingSleep: [], restingHR: 60, maxHR: 185))
+        XCTAssertEqual(sDuplicated, sCombined, accuracy: 1e-6)
     }
 }
