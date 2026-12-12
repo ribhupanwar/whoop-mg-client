@@ -1,4 +1,5 @@
 """Aggregate backup delta is not a claim of sensor recovery."""
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -34,7 +35,9 @@ def v21(second, index):
 
 
 def build_db(path, rows, rr_rows, sources=(), revision_rows=()):
-    with sqlite3.connect(path) as conn:
+    # A connection context manages transactions, not connection lifetime.
+    # Close explicitly before ZIP reads and Windows temporary-directory cleanup.
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE history_sample(unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
         conn.execute("CREATE TABLE live_rr_record(source_id TEXT PRIMARY KEY, unix INTEGER NOT NULL, payload BLOB NOT NULL)")
         conn.executescript(SCHEMA_SQL)
