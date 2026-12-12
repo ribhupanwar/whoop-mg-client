@@ -7188,15 +7188,22 @@ final class BandLink: NSObject, ObservableObject {
         // ledger, even when the analysis finishes after the history checkpoint.
         refreshRecordedTodaySteps()
         let today = JournalStore.dayKey(for: Date())
-        if let batch = days.first(where: { $0.dateKey == today })?.strain {
-            if let currentLive = liveDayStrain {
-                liveDayStrain = max(batch, currentLive)
-            } else {
-                liveDayStrain = batch
-                if let baseRaw = WhoopDerivedStrain.raw(forScore: batch) {
-                    liveDayRawStrain = max(liveDayRawStrain, baseRaw)
-                }
-            }
+        let batch = days.first(where: { $0.dateKey == today })?.strain
+        let live = batch.flatMap {
+            WhoopDerivedStrain.reconcileLive(
+                batch: $0, liveDateKey: liveDayStrainKey, todayKey: today,
+                raw: liveDayRawStrain, score: liveDayStrain)
+        }
+        if liveDayStrainKey != today {
+            // A sync can cross midnight before the first live HR sample.
+            // Establish today's ownership and clear yesterday's timestamp.
+            liveDayStrainKey = today
+            lastLiveStrainSampleUnix = nil
+            liveDayRawStrain = live?.raw ?? 0.0
+            liveDayStrain = live?.score
+        } else if let live {
+            liveDayRawStrain = live.raw
+            liveDayStrain = live.score
         }
     }
 
