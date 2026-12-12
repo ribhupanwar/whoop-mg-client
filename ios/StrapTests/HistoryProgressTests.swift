@@ -142,6 +142,8 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(incident(bytes: 512, afterAcceptance: 512).diagnosis.contains("no history records were decoded"))
         XCTAssertTrue(incident(rejected: 1).diagnosis.contains("callbacks were rejected"))
         XCTAssertTrue(incident(stage: .backlogWithoutRecords, pages: 3).diagnosis.contains("reported stored pages"))
+        XCTAssertTrue(incident(stage: .emptyRecoveryWithoutRange).diagnosis.contains("confirmed history range"))
+        XCTAssertTrue(incident(stage: .persistence, bytes: 512).diagnosis.contains("durable archive write failed"))
         XCTAssertTrue(incident(stage: .firmwareResponse, accepted: false).diagnosis.contains("No final firmware response"))
         XCTAssertTrue(incident(stage: .commandWrite, written: false, accepted: false).diagnosis.contains("write was not confirmed"))
         XCTAssertTrue(incident(stage: .rangeWrite, written: false, accepted: false).diagnosis.contains("range query write"))
@@ -149,6 +151,21 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(silent.evidence.contains("Reported pages: unknown"))
         XCTAssertFalse(silent.evidence.contains("fixture-peer"))
         XCTAssertTrue(incident(pages: 0).evidence.contains("Reported pages: 0"))
+    }
+
+    func testEmptyRecoveryRequiresConfirmedRangeOrHistoricalFrames() {
+        for recovering in [false, true] {
+            XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: 0, reportedPages: 4, recoveringSilentOffload: recovering), .backlogWithoutRecords)
+            XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: 0, reportedPages: 0, recoveringSilentOffload: recovering))
+        }
+        XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 0, reportedPages: nil, recoveringSilentOffload: true), .emptyRecoveryWithoutRange)
+        XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 0, reportedPages: nil, recoveringSilentOffload: false))
+        XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 1, reportedPages: nil, recoveringSilentOffload: true))
     }
 
     func testHistoryIncidentRoundTripAndPeerScope() throws {

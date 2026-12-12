@@ -114,6 +114,14 @@ enum HistorySyncPolicy {
         return min(periodicSeconds, foregroundSeconds * Double(1 << exponent))
     }
 
+    static func emptyCompletionIncident(historicalFrames: Int, reportedPages: Int?,
+                                        recoveringSilentOffload: Bool) -> HistoryOffloadIncident.Stage? {
+        guard historicalFrames == 0 else { return nil }
+        if let reportedPages, reportedPages > 0 { return .backlogWithoutRecords }
+        if recoveringSilentOffload, reportedPages == nil { return .emptyRecoveryWithoutRange }
+        return nil
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
@@ -250,13 +258,13 @@ struct HistoryCommandExchange {
 }
 
 
-/// A local, peer-scoped record of a failed history startup. A successful
+/// A local, peer-scoped record of a failed history transfer. A successful
 /// command reply is not evidence of a functioning historical data stream.
 /// Counters describe this pass only; they never assert a firmware defect.
 struct HistoryOffloadIncident: Codable, Equatable {
     enum Stage: String, Codable {
         case notificationReadiness, rangeWrite, commandWrite, firmwareResponse
-        case firstFrame, backlogWithoutRecords
+        case firstFrame, backlogWithoutRecords, emptyRecoveryWithoutRange, persistence
     }
 
     let peerID: String
@@ -287,6 +295,10 @@ struct HistoryOffloadIncident: Codable, Equatable {
             return "No final firmware response to the history request was observed."
         case .backlogWithoutRecords:
             return "The band reported stored pages but completed without history records."
+        case .emptyRecoveryWithoutRange:
+            return "The recovery pass completed without records or a confirmed history range."
+        case .persistence:
+            return "History reached the app, but a durable archive write failed."
         case .firstFrame:
             if dataBytesDuringPass > 0 {
                 return "Data-channel bytes arrived, but no history records were decoded."
