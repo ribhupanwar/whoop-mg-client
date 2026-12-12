@@ -170,7 +170,7 @@ enum Hrv {
         let runs = contiguousRuns(ordered)
         return evaluateRuns(runs) { sample in
             // Keep an invalid beat as a boundary instead of joining its neighbours.
-            sample.rrIntervalsMS.map { rrRange.contains($0) ? $0 : 0 }
+            sample.rrWithInvalidBoundaries.map { rrRange.contains($0) ? $0 : 0 }
         }
     }
 
@@ -334,7 +334,7 @@ enum Hrv {
             var recent: [Double] = []
             var seedCandidate: Double?
             for sample in run {
-                let rr = sample.rrIntervalsMS.map(Double.init)
+                let rr = sample.rrWithInvalidBoundaries.map(Double.init)
                 rawBeats += rr.count
                 if rr.isEmpty {
                     previous = nil; recent.removeAll(); seedCandidate = nil
@@ -1056,7 +1056,7 @@ extension Hrv {
             var seedCandidate: Double?
             var seedTimestamp: Int?
             for sample in run {
-                let rr = sample.rrIntervalsMS.map(Double.init)
+                let rr = sample.rrWithInvalidBoundaries.map(Double.init)
                 rawBeats += rr.count
                 if rr.isEmpty {
                     previous = nil; recent.removeAll(); seedCandidate = nil; seedTimestamp = nil
@@ -1256,7 +1256,7 @@ extension Hrv {
                     windowsUsed: 0, windowSeconds: 0, rawBeats: 0, nnBeats: 0, rejectedBeats: 0
                 )
             }
-            let pooled = evaluateRuns(qualifying) { $0.rrIntervalsMS }
+            let pooled = evaluateRuns(qualifying) { $0.rrWithInvalidBoundaries }
             return ShadowCandidateSummary(
                 name: name,
                 rmssdMS: pooled.rmssdMS,
