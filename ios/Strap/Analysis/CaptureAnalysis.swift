@@ -1004,7 +1004,8 @@ enum DailyAnalysis {
     private static func hasArchiveDaytimeStrainCoverage(
         rawOrdered: [V18Sample],
         previous: DayMetrics,
-        fresh: DayMetrics
+        fresh: DayMetrics,
+        canonicalStrain: Double
     ) -> Bool {
         guard let rawFirst = rawOrdered.first?.unix,
               let rawLast = rawOrdered.last?.unix else { return false }
@@ -1012,18 +1013,34 @@ enum DailyAnalysis {
             $0.wearing && (35...220).contains($0.heartRate)
         }.map(\.unix)).count
         guard uniqueWorn >= 300 else { return false }
+
+        let isDownwardCorrection = previous.strain.map {
+            $0.isFinite && (0...21).contains($0) && canonicalStrain < $0
+        } ?? false
+
         if let prevStart = previous.zoneCoverageStartUnix,
            let prevEnd = previous.zoneCoverageEndUnix, prevEnd > prevStart {
             guard rawFirst <= prevStart, rawLast + 1 >= prevEnd else { return false }
+            if let freshStart = fresh.zoneCoverageStartUnix,
+               let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart {
+                guard rawFirst <= freshStart, rawLast + 1 >= freshEnd else { return false }
+            }
             if let oldZones = previous.zoneSeconds {
                 let oldSum = oldZones.reduce(0, +)
                 if oldSum > 0, uniqueWorn < oldSum { return false }
             }
             return true
         }
+
         if let freshStart = fresh.zoneCoverageStartUnix,
            let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart {
-            return rawFirst <= freshStart && rawLast + 1 >= freshEnd
+            guard rawFirst <= freshStart && rawLast + 1 >= freshEnd else { return false }
+        }
+        // When previous has no coverage bounds, require substantial full-day archive
+        // evidence (>= 12h of worn HR) before authorizing a downward reduction so
+        // partial history can never reduce valid existing Strain.
+        if isDownwardCorrection {
+            return uniqueWorn >= 12 * 3600
         }
         return true
     }
@@ -1087,7 +1104,7 @@ enum DailyAnalysis {
                 freshCoverageStart: fresh.zoneCoverageStartUnix,
                 freshCoverageEnd: fresh.zoneCoverageEndUnix
             )
-            let ticket = analysisCache?.ticket(key: "canonical-strain-v1:\(fresh.dateKey)", samples: rawOrdered, context: context)
+            let ticket = analysisCache?.ticket(key: "canonical-strain-v2:\(fresh.dateKey)", samples: rawOrdered, context: context)
             if let cached = analysisCache?.load(CanonicalStrainCheckpointPayload.self, ticket: ticket) {
                 if cached.isAuthoritative {
                     authoritativeKeys.insert(fresh.dateKey)
@@ -1107,20 +1124,26 @@ enum DailyAnalysis {
                 return fresh
             }
             let isAuthoritative = hasArchiveDaytimeStrainCoverage(
-                rawOrdered: rawOrdered, previous: previous, fresh: fresh
+                rawOrdered: rawOrdered, previous: previous, fresh: fresh, canonicalStrain: canonical
             )
+            let resolvedStrain: Double
             if isAuthoritative {
                 authoritativeKeys.insert(fresh.dateKey)
+                resolvedStrain = canonical
+            } else if let prevStrain = previous.strain, prevStrain.isFinite, (0...21).contains(prevStrain) {
+                resolvedStrain = max(prevStrain, canonical)
+            } else {
+                resolvedStrain = canonical
             }
             let payload = CanonicalStrainCheckpointPayload(
-                strain: canonical,
+                strain: resolvedStrain,
                 zoneCoverageStartUnix: rawFirst,
                 zoneCoverageEndUnix: rawLast + 1,
                 isAuthoritative: isAuthoritative
             )
             analysisCache?.save(payload, ticket: ticket)
             return fresh.withStrain(
-                canonical,
+                resolvedStrain,
                 zoneCoverageStartUnix: rawFirst,
                 zoneCoverageEndUnix: rawLast + 1
             )
@@ -1166,8 +1189,9 @@ enum DailyAnalysis {
         var repairedDays: [DayMetrics] = []
         var repairedSessions: [SleepSession] = []
         for previous in previousDays where !activeKeys.contains(previous.dateKey) {
-            // Ordinary awake and chart-only imported rows are not broken nights.
-            guard previous.state == "sleep" || previous.sleepStartUnix != nil else { continue }
+            // Chart-only imported rows are not band recordings; broken/zero-sleep rows
+            // (including legacy "awake" zero-hour rows) remain eligible for archive repair.
+            guard previous.state != "whoop-imported" else { continue }
             let isBroken = previous.sleepDurationReliable != true || previous.sleepHours <= 0
             let isTruncated = previous.state == "sleep" && previous.sleepHours < 2.5
             guard isBroken || isTruncated else { continue }
@@ -1191,7 +1215,7 @@ enum DailyAnalysis {
                 zone: calendar.timeZone.identifier
             )
             let repairTicket = analysisCache?.ticket(
-                key: "historical-sleep-repair-v1:\(previous.dateKey)",
+                key: "historical-sleep-repair-v2:\(previous.dateKey)",
                 samples: contextSamples,
                 context: repairContext
             )

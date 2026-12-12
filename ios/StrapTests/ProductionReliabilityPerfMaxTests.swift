@@ -135,13 +135,14 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
     // MARK: - Priority 1C: Authoritative Downward Canonical Strain Correction
 
     func testCanonicalStrainPermitsAuthoritativeDownwardCorrectionAndMergeDaySupersetUpdates() throws {
-        let baseUnix = 1_796_700_000
-        let calendar = Calendar(identifier: .gregorian)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let baseUnix = 1_796_688_000 // 2026-12-07 00:00:00 UTC
         let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(baseUnix)), calendar: calendar)
 
-        // 1 hour of awake moderate exercise (strain < inflated 15.0)
-        let awakeExercise = (0..<3600).map { makeSample(baseUnix + $0, hr: 135, accel: 0.20, rr: []) }
-        let expected = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: awakeExercise, excludingSleep: [], restingHR: 60, maxHR: 185))
+        // 12 hours (43,200s) of sufficient full-day awake moderate activity (strain < inflated 15.0).
+        let fullDayAwake = (0..<(12 * 3600)).map { makeSample(baseUnix + $0, hr: 100, accel: 0.15, rr: []) }
+        let expected = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: fullDayAwake, excludingSleep: [], restingHR: 60, maxHR: 185))
         XCTAssertLessThan(expected, 15.0)
 
         let inflatedPrev = DayMetrics(
@@ -163,7 +164,7 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
             sleepSessions: [],
             maxHR: 185,
             calendar: calendar
-        ) { _, _ in awakeExercise }
+        ) { _, _ in fullDayAwake }
 
         XCTAssertTrue(reconciled.authoritativeKeys.contains(key))
         let corrected = try XCTUnwrap(reconciled.days.first)
@@ -189,6 +190,56 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
                        "Downward canonical strain correction must survive final mergeDay persistence")
     }
 
+    func testPartialHistoryCannotAuthorizeDownwardStrainCorrection() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let baseUnix = 1_796_688_000
+        let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(baseUnix)), calendar: calendar)
+
+        // Only 1 hour (3,600s) of partial morning samples: insufficient to reduce valid 15.0 Strain.
+        let partialSamples = (0..<3600).map { makeSample(baseUnix + $0, hr: 110, accel: 0.15, rr: []) }
+        let legacyHigh = DayMetrics(
+            dateKey: key, state: "sleep", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 600, sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 15.0, steps: 2000, sleepDurationReliable: true,
+            zoneSeconds: nil, zoneCoverageStartUnix: nil, zoneCoverageEndUnix: nil
+        )
+        let boundedHigh = DayMetrics(
+            dateKey: key, state: "sleep", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 600, sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 15.0, steps: 2000, sleepDurationReliable: true,
+            zoneSeconds: [28_800, 0, 0, 0, 0],
+            zoneCoverageStartUnix: baseUnix, zoneCoverageEndUnix: baseUnix + 28_800
+        )
+        let partialFresh = DayMetrics(
+            dateKey: key, state: "sleep", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 600, sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 1.5, steps: 2000, sleepDurationReliable: true,
+            zoneSeconds: [3600, 0, 0, 0, 0],
+            zoneCoverageStartUnix: baseUnix, zoneCoverageEndUnix: baseUnix + 3600
+        )
+
+        for prev in [legacyHigh, boundedHigh] {
+            let reconciled = DailyAnalysis.reconcileCanonicalStrain(
+                [partialFresh],
+                against: [prev],
+                sleepSessions: [],
+                maxHR: 185,
+                calendar: calendar
+            ) { _, _ in partialSamples }
+            XCTAssertFalse(reconciled.authoritativeKeys.contains(key))
+            let day = try XCTUnwrap(reconciled.days.first)
+            XCTAssertEqual(day.strain ?? 0, 15.0, accuracy: 1e-6)
+            let merged = DailyAnalysis.mergeDay(
+                previous: prev,
+                fresh: day,
+                replacesSleep: false,
+                canonicalStrainIsAuthoritative: reconciled.authoritativeKeys.contains(key)
+            )
+            XCTAssertEqual(merged.strain ?? 0, 15.0, accuracy: 1e-6)
+        }
+    }
+
     func testHistoricalSleepRepairUpdatesCanonicalSessionsAndRejectsSparseArchives() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -208,6 +259,18 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
             hrvWindowSeconds: 600, sleepHours: 0.0, sleepStartUnix: sleepStartUnix, sleepEndUnix: wakeUnix - 1,
             strain: 0.0, steps: 0, sleepDurationReliable: false
         )
+        // Broken row originally persisted as "awake" with zero hours must NOT be skipped;
+        // chart-only "whoop-imported" overlay must never be overwritten.
+        let brokenAwakeZero = DayMetrics(
+            dateKey: dayKey, state: "awake", restingHR: nil, lnRMSSD: nil,
+            hrvWindowSeconds: 0, sleepHours: 0.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 2.0, steps: 0, sleepDurationReliable: false
+        )
+        let importedOverlay = DayMetrics(
+            dateKey: dayKey, state: "whoop-imported", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 0, sleepHours: 0.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 4.0, steps: nil, sleepDurationReliable: false
+        )
 
         // Sparse archive with a 2-hour interior hole must be rejected even when endpoints exist.
         let sparseSamples = completeSamples.filter { $0.unix < sleepStartUnix + 3600 || $0.unix >= sleepStartUnix + 3 * 3600 }
@@ -224,15 +287,28 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
         XCTAssertTrue(sparseResult.days.isEmpty)
         XCTAssertTrue(sparseResult.sessions.isEmpty)
 
-        // Complete dense archive repairs BOTH DayMetrics and canonical SleepSession,
-        // and caches the result in HistoryAnalysisCache.
+        let importedSkipped = DailyAnalysis.reconcileHistoricalBrokenSleep(
+            [importedOverlay],
+            excludingDateKeys: [],
+            sleepCorrections: [:],
+            sex: .male,
+            maxHR: 185,
+            calendar: calendar
+        ) { qStart, qEnd in
+            completeSamples.filter { $0.unix >= qStart && $0.unix <= qEnd }
+        }
+        XCTAssertTrue(importedSkipped.days.isEmpty)
+
+        // Complete dense archive repairs BOTH DayMetrics (including zero-hour "awake" broken rows)
+        // and canonical SleepSession, caches the result in HistoryAnalysisCache, and stays identical
+        // across simulated app restart & IPA upgrade.
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let cache = try HistoryAnalysisCache(url: dir.appendingPathComponent("repair-cache.sqlite"))
 
         let cold = DailyAnalysis.reconcileHistoricalBrokenSleep(
-            [brokenZero],
+            [brokenAwakeZero],
             excludingDateKeys: [],
             sleepCorrections: [:],
             sex: .male,
@@ -243,7 +319,7 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
             completeSamples.filter { $0.unix >= qStart && $0.unix <= qEnd }
         }
         let warm = DailyAnalysis.reconcileHistoricalBrokenSleep(
-            [brokenZero],
+            [brokenAwakeZero],
             excludingDateKeys: [],
             sleepCorrections: [:],
             sex: .male,
@@ -256,11 +332,43 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
 
         XCTAssertEqual(cold.days.map(\.dateKey), [dayKey])
         XCTAssertEqual(cold.sessions.count, 1)
-        XCTAssertEqual(cold.sessions.first?.startUnix, cold.days.first?.sleepStartUnix)
-        XCTAssertEqual(cold.sessions.first?.endUnix, cold.days.first?.sleepEndUnix.map { $0 + 1 })
+        let repairedDay = try XCTUnwrap(cold.days.first)
+        let repairedSession = try XCTUnwrap(cold.sessions.first)
+        XCTAssertEqual(repairedSession.startUnix, repairedDay.sleepStartUnix)
+        XCTAssertEqual(repairedSession.endUnix, repairedDay.sleepEndUnix.map { $0 + 1 })
         XCTAssertEqual(warm.days, cold.days)
         XCTAssertEqual(warm.sessions, cold.sessions)
         XCTAssertGreaterThan(cache.telemetrySnapshot().l1Hits, 0)
+
+        // Simulated restart + IPA upgrade with only trailing >72h samples available:
+        let baseline = Baseline(lnRMSSDMean: log(45.0), lnRMSSDSD: 0.15, rhrMean: 60.0, rhrSD: 3.0, days: 10)
+        let recoveryBeforeRestart = Recovery.score(
+            lnRMSSD: repairedDay.lnRMSSD, rhr: repairedDay.restingHR,
+            sleepHours: repairedDay.sleepHours, sleepNeedHours: 8.0, baseline: baseline
+        )
+        var summary = CaptureSummary.make(samples: completeSamples, sex: .male, maxHR: 185, sleepCalendar: calendar)
+        summary.sleepSessions = [repairedSession]
+        let saved = SavedBandMetrics(days: [repairedDay], summary: summary, sleepAnalysis: nil, estimatedSleepPerformance: nil)
+        let encoded = try JSONEncoder().encode(saved)
+        let restored = try JSONDecoder().decode(SavedBandMetrics.self, from: encoded)
+        let restoredDay = try XCTUnwrap(restored.days.first)
+
+        // Simulate IPA upgrade with only newer samples outside the repaired night's coverage.
+        let laterUnix = wakeUnix + 4 * 86_400
+        let retainedSessions = SleepSession.retainingUncovered(
+            previous: restored.summary?.sleepSessions ?? [],
+            fresh: [],
+            coverageStart: laterUnix,
+            coverageEnd: laterUnix + 3600,
+            upgradeReconcile: true
+        )
+        XCTAssertEqual(retainedSessions, [repairedSession])
+        let recoveryAfterUpgrade = Recovery.score(
+            lnRMSSD: restoredDay.lnRMSSD, rhr: restoredDay.restingHR,
+            sleepHours: restoredDay.sleepHours, sleepNeedHours: 8.0, baseline: baseline
+        )
+        XCTAssertEqual(recoveryBeforeRestart.score, recoveryAfterUpgrade.score)
+        XCTAssertNotNil(recoveryAfterUpgrade.score)
     }
 
     // MARK: - Priority 2: HistoryAnalysisCache Numerical Equivalence
