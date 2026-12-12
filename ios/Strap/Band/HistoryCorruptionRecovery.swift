@@ -56,7 +56,7 @@ enum HistoryCorruptionRecovery {
 
         var marker: Marker
         if files.fileExists(atPath: markerFile.path) {
-            marker = readMarker(markerFile, directory: directory, databaseName: databaseURL.lastPathComponent)
+            marker = try readMarker(markerFile, databaseName: databaseURL.lastPathComponent)
         } else {
             guard files.fileExists(atPath: databaseURL.path) else { return .healthy }
             let check = HistoryDatabase.quickCheckIntegrity(at: databaseURL)
@@ -93,8 +93,12 @@ enum HistoryCorruptionRecovery {
             try write(marker, to: markerFile)
         }
 
-        // A missing staged file in this phase means the rename already happened.
+        // Revalidate before destructive sidecar removal; a missing staged file
+        // alone does not prove that promotion completed.
         if files.fileExists(atPath: staged.path) {
+            guard try seal(staged) == marker.rows else {
+                throw HistoryCorruptionEvidence.Failure(message: "Staged recovery row count changed")
+            }
             for suffix in ["-wal", "-shm"] {
                 let sidecar = URL(fileURLWithPath: databaseURL.path + suffix)
                 if files.fileExists(atPath: sidecar.path) { try files.removeItem(at: sidecar) }
@@ -104,21 +108,36 @@ enum HistoryCorruptionRecovery {
                 throw HistoryCorruptionEvidence.Failure(message: "Could not promote the rebuilt database")
             }
             try HistoryCorruptionEvidence.synchronize(parent)
+        } else {
+            guard files.fileExists(atPath: databaseURL.path),
+                  HistoryDatabase.quickCheckIntegrity(at: databaseURL).ok else {
+                throw HistoryCorruptionEvidence.Failure(message: "Recovery promotion cannot be verified; evidence retained")
+            }
+            let promoted = try HistoryDatabase(url: databaseURL, readOnly: true)
+            guard try promoted.historySampleCount() == marker.rows else {
+                throw HistoryCorruptionEvidence.Failure(message: "Promoted recovery row count does not match marker")
+            }
         }
         try files.removeItem(at: markerFile)
+        try HistoryCorruptionEvidence.synchronize(parent)
         report(marker.salvage)
         let evidence = marker.evidence.last.map { directory.appendingPathComponent($0) } ?? directory
         return .recovered(quarantinedURL: evidence, restoredRows: marker.rows)
     }
 
-    private static func readMarker(_ url: URL, directory: URL, databaseName: String) -> Marker {
-        if let data = try? Data(contentsOf: url),
-           let marker = try? JSONDecoder().decode(Marker.self, from: data) {
-            return marker
+    private static func readMarker(_ url: URL, databaseName: String) throws -> Marker {
+        // Do not guess recovery ownership from unrelated historical quarantines
+        // after a damaged marker. Preserve the files for explicit recovery.
+        guard let data = try? Data(contentsOf: url),
+              let marker = try? JSONDecoder().decode(Marker.self, from: data),
+              marker.rows >= 0,
+              marker.evidence.allSatisfy({
+                  $0.hasPrefix("evidence-") && $0.hasSuffix("-" + databaseName)
+                    && !$0.contains("/") && !$0.contains("\\")
+              }) else {
+            throw HistoryCorruptionEvidence.Failure(message: "Invalid recovery marker; original and quarantine preserved")
         }
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        let evidence = names.filter { $0.hasPrefix("evidence-") && $0.hasSuffix(databaseName) }.sorted()
-        return Marker(phase: .building, evidence: evidence, salvage: Salvage(), rows: 0)
+        return marker
     }
 
     private static func write(_ marker: Marker, to url: URL) throws {

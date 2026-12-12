@@ -44,3 +44,7 @@ Native tests added in `ios/StrapTests/HistoryCorruptionEvidenceTests.swift`. The
 ## Physical validation still needed
 
 Install over an existing database and confirm history, manual sleep corrections and device identity are unchanged, and that a normal sync creates no `wal-pair-*` file.
+
+## Follow-up: recovery integration and remaining validation gates
+
+The uploaded follow-up patch is wired to the production writer: pending recovery before normal opens, resumable recovery, replacement of undecodable stored V18 rows by valid incoming rows, and SQL row counting. Native regression cases are added but not yet executed. The promotion path now rechecks staged integrity/count before removing source sidecars, refuses a missing stage unless the destination verifies against the marker, and preserves invalid recovery markers instead of guessing ownership. Recovery audits remain incomplete until all retained evidence can be accounted for. In particular, the conflict ledger and non-derived metadata are not yet fully restored, and successful WAL quarantine/salvage alone is not proof of complete history. Do not promote to main before native CI and recovery safety review. Physical BLE, retained-archive performance, and incomplete capture replay remain open.

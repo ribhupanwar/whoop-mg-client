@@ -164,6 +164,23 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
     }
 
+    func testMissingPromotionStageDoesNotAcceptCorruptOriginal() throws {
+        let original = Data("CORRUPT".utf8)
+        try original.write(to: databaseURL)
+        try writeMarker(phase: "promoting")
+        XCTAssertThrowsError(try HistoryCorruptionRecovery.recover(databaseURL: databaseURL))
+        XCTAssertTrue(HistoryCorruptionRecovery.isPending(databaseURL))
+        XCTAssertEqual(try Data(contentsOf: databaseURL), original)
+    }
+
+    func testInvalidMarkerDoesNotGuessQuarantineOwnership() throws {
+        try seed(3, at: databaseURL)
+        try Data("broken marker".utf8).write(to: HistoryCorruptionRecovery.markerURL(for: databaseURL))
+        XCTAssertThrowsError(try HistoryCorruptionRecovery.recover(databaseURL: databaseURL))
+        XCTAssertTrue(HistoryCorruptionRecovery.isPending(databaseURL))
+        XCTAssertEqual(try rows(at: databaseURL), 3)
+    }
+
     // MARK: - Corrupted-row handling
 
     func testValidIncomingRowReplacesAnUndecodableStoredRow() throws {
