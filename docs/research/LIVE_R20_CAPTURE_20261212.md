@@ -78,3 +78,19 @@ replay or paired respiration/oxygen reference was run. New exact-head CI is
 required. PR #573 remains draft pending its native replay and visual gates.
 V26 signed anchor handling is already present in current main in both Swift
 and Python; do not duplicate that implementation from older draft #438.
+
+## Downstream candidate correction
+
+The original follow-up above qualified capture and feature-provider evidence,
+but both V20 candidate builders still admitted clean, nonflat zero-drive
+slots. The captured MG configuration contains precisely this ambient group.
+Exclude it before pulse and RIIV/RIAV candidate accumulation, while retaining
+raw observations and ambient quality counters. Preserve the existing pulse
+two-block agreement rule and the respiratory single-driven-block research
+candidate policy. A driven slot that becomes dark cannot rejoin the same
+window. Advance the derived optical burst recipe from 2 to 3 so stale
+candidates cannot be reused after upgrade. Do not alter production RSA,
+calibration, BLE commands or raw history. Add synthetic positive and negative
+consumer regression cases; native CI and retained-night before/after replay
+are required before claiming improved physiological accuracy.
+
