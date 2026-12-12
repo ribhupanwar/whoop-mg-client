@@ -25,6 +25,25 @@ final class BackgroundSyncCompletionGate {
     }
 }
 
+/// Budget checks for non-BGProcessingTask history drains. A positive infinite
+/// value is an unlimited budget; unknown/NaN budgets fail closed.
+enum BackgroundHistoryBudgetPolicy {
+    static let minimumStartTimeRemaining: TimeInterval = 15
+    static let abortTimeRemainingThreshold: TimeInterval = 5
+
+    static func canStartHistoryDrain(isForeground: Bool, hasActiveBGProcessingTask: Bool,
+                                     backgroundTimeRemaining: TimeInterval) -> Bool {
+        if isForeground || hasActiveBGProcessingTask { return true }
+        return backgroundTimeRemaining >= minimumStartTimeRemaining
+    }
+
+    static func shouldAbortActiveDrain(isForeground: Bool, hasActiveBGProcessingTask: Bool,
+                                       backgroundTimeRemaining: TimeInterval) -> Bool {
+        if isForeground || hasActiveBGProcessingTask { return false }
+        return backgroundTimeRemaining.isNaN || backgroundTimeRemaining <= abortTimeRemainingThreshold
+    }
+}
+
 /// Opportunistic BGProcessingTask scheduler for background BLE history sync.
 /// iOS decides when to grant background execution; force-quit apps are not woken.
 final class BackgroundSyncScheduler {

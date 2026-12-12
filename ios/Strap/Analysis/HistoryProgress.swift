@@ -216,6 +216,10 @@ struct HistoryRangePreflight {
         return true
     }
 
+    /// A callback wakeup requires both observations, never merely a pending
+    /// response or the timer's deliberately bounded unknown-range fallback.
+    var isConfirmed: Bool { writtenAt != nil && receivedResponse }
+
     func maySendHistory(now: Date) -> Bool {
         guard let writtenAt else { return false }
         // Only fall back when no matching reply arrived. A matching PENDING
