@@ -1,36 +1,75 @@
-"""Research-only parser for NOOP's observed 88-byte WHOOP 5 v26 wire frame.
+"""Independent research reader of the canonical complete R26 wire frame.
 
-This is NOT STRAP's 76-byte inner Gen5V26Record layout. Never feed the
-two layouts into each other's decoder. Requires a CRC-validated complete frame
-from the caller. No optical ADC calibration or HR/SpO2 scoring.
-Reference: Samirad-code/noop-whoop docs/BLE_REVERSE_ENGINEERING.md,
-WHOOP 5 v26 section (long-corpus correction: channel at frame[21],
-NOT frame[12]). Firmware and format provenance must be retained.
+The legacy module filename is retained. The earlier channel/24-sample
+interpretation from an outdated NOOP fork is superseded by the canonical
+protocol: wire 21..22 is the burst word, wire 23..26 the anchor, and wire
+27..74 holds 24 adjacent deltas. There is only one record layout; 88 is
+the envelope plus 76 inner bytes plus the CRC trailer.
+
+Always verify framing and both CRCs; no caller assertion is a substitute.
+The reconstruction is transmitted ADC evidence, not calibrated PPG or HR.
 """
 from dataclasses import dataclass
 import struct
 
+from whoop.framing import parse_frame
+
 
 @dataclass(frozen=True)
-class NoopV26Evidence:
+class V26WireEvidence:
+    inner: bytes
+    record_index: int
     unix: int
-    channel: int
-    samples_raw: tuple[int, ...]
-    counter: int
+    subsecond_raw: int
+    flags_raw: int
+    burst_counter: int
+    anchor_bits: int
+    anchor: int
+    deltas: tuple[int, ...]
+    samples: tuple[int, ...]
+    first_ambiguous_index: int | None
+    motion_bits: int
+    optical_status_raw: int
+    band_state_raw: int
+    morphology_raw: int
+    padding_raw: int
 
 
-def parse_noop_v26_frame(frame: bytes, *, crc_validated: bool = False) -> NoopV26Evidence | None:
-    """Only accept caller-verified complete 88-byte type-47/v26 wire frames."""
-    if not crc_validated or len(frame) != 88:
+def parse_v26_wire(frame: bytes) -> V26WireEvidence | None:
+    """Return exact metadata, raw deltas and unambiguous prefix of one frame."""
+    if len(frame) != 88:
         return None
-    if frame[0] != 0xAA or frame[8] != 47 or frame[9] != 26:
+    inner = parse_frame(frame)
+    if inner is None or len(inner) != 76 or inner[:2] != b"\x2f\x1a":
         return None
-    channel = frame[21]
-    if not 1 <= channel <= 26:
+
+    def u16(offset):
+        return int.from_bytes(frame[offset:offset+2], "little")
+
+    def u32(offset):
+        return int.from_bytes(frame[offset:offset+4], "little")
+
+    bits = u32(23)
+    lower = bits & 0xfffff
+    extension = bits >> 20
+    if extension != 0 and not (extension == 0xfff and lower >= 0x80000):
         return None
-    unix = struct.unpack_from("<I", frame, 15)[0]
-    if not 1_500_000_000 <= unix <= 4_102_444_800:
-        return None
-    samples = struct.unpack_from("<24h", frame, 27)
-    return NoopV26Evidence(unix=unix, channel=channel,
-                           samples_raw=samples, counter=frame[11])
+    anchor = lower - 0x100000 if lower >= 0x80000 else lower
+    deltas = struct.unpack_from("<24h", frame, 27)
+    samples = [anchor]
+    ambiguous = None
+    for index, delta in enumerate(deltas, start=1):
+        if delta in (-32768, 32767):
+            ambiguous = index
+            break
+        samples.append(samples[-1] + delta)
+
+    return V26WireEvidence(
+        inner=inner, record_index=u32(11), unix=u32(15),
+        subsecond_raw=u16(19), flags_raw=frame[10],
+        burst_counter=u16(21), anchor_bits=bits, anchor=anchor,
+        deltas=deltas, samples=tuple(samples),
+        first_ambiguous_index=ambiguous, motion_bits=u32(75),
+        optical_status_raw=u16(79), band_state_raw=frame[81],
+        morphology_raw=frame[82], padding_raw=frame[83],
+    )
