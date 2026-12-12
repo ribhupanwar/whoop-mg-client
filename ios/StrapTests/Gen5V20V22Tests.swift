@@ -384,25 +384,84 @@ final class Gen5V20V22Tests: XCTestCase {
 
 extension Gen5V20V22Tests {
     private func opticalFixture(_ second: UInt32, activeBlocks: Set<Int> = [0, 3],
-                                changedRange: Bool = false, corruptBlock: Int? = nil) -> Gen5V20Record {
+                                changedRange: Bool = false, corruptBlock: Int? = nil,
+                                darkBlocks: Set<Int> = [],
+                                respiratoryModulation: Bool = false) -> Gen5V20Record {
         let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
                                       unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
             var samples: [Int32?] = []
             if activeBlocks.contains(index) {
                 for i in 0..<25 {
-                    let phase = Double(Int(second) * 25 + i) * 2 * Double.pi / 20
-                    samples.append(Int32((1000 * sin(phase)).rounded()))
+                    if respiratoryModulation {
+                        // Synthetic 12 rpm envelope on both baseline and amplitude.
+                        let envelope = sin(2 * Double.pi * Double(second) * 8 / 40)
+                        let phase = 2 * Double.pi * Double(i) / 25
+                        let value = 10_000 + 1_000 * envelope
+                            + (1_000 + 300 * envelope) * sin(phase)
+                        samples.append(Int32(value.rounded()))
+                    } else {
+                        let phase = Double(Int(second) * 25 + i) * 2 * Double.pi / 20
+                        samples.append(Int32((1000 * sin(phase)).rounded()))
+                    }
                 }
                 if corruptBlock == index { samples[0] = nil }
             }
             let detector = Gen5V20Record.Detector(selector: 1, range: changedRange ? 33 : 32,
                                                   offset: 0, samples: samples)
-            return Gen5V20Record.Block(sourceA: 1, driveA: 100, sourceB: 0, driveB: 0,
+            return Gen5V20Record.Block(sourceA: 1, driveA: darkBlocks.contains(index) ? 0 : 100,
+                                       sourceB: 0, driveB: 0,
                                        detectorA: detector, detectorB: detector, flags: 0)
         }
         return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks,
                              afePeripheral: 0, collectionConfiguration: 0, padding: 0)
+    }
+
+    func testV20PulseConsensusExcludesDarkBlocksAndDoesNotRestartFailedSlots() throws {
+        var darkOnly = V20MultiChannelPulseEvidence()
+        var oneDriven = V20MultiChannelPulseEvidence()
+        var twoDriven = V20MultiChannelPulseEvidence()
+        var interrupted = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 {
+            darkOnly.ingest(opticalFixture(i, darkBlocks: [0, 3]))
+            oneDriven.ingest(opticalFixture(i, darkBlocks: [3]))
+            twoDriven.ingest(opticalFixture(i, activeBlocks: [0, 3, 4], darkBlocks: [3]))
+            interrupted.ingest(opticalFixture(i, darkBlocks: i == 5 ? [3] : []))
+        }
+        XCTAssertNil(darkOnly.lastAccepted)
+        XCTAssertNil(oneDriven.lastAccepted)
+        XCTAssertNil(interrupted.lastAccepted)
+        let candidate = try XCTUnwrap(twoDriven.lastAccepted)
+        XCTAssertEqual(candidate.agreeingBlocks, 2)
+        XCTAssertEqual(candidate.agreeingSlots, 4)
+        XCTAssertEqual(candidate.bpm, 75, accuracy: 1)
+    }
+
+    func testV20RespiratoryConsensusExcludesDarkBlocksAndRetainsDrivenEvidence() throws {
+        var darkOnly = V20OpticalRespiratoryEvidence()
+        var oneDriven = V20OpticalRespiratoryEvidence()
+        var twoDriven = V20OpticalRespiratoryEvidence()
+        var interrupted = V20OpticalRespiratoryEvidence()
+        for i in UInt32(0)..<40 {
+            darkOnly.ingest(opticalFixture(i, darkBlocks: [0, 3], respiratoryModulation: true))
+            oneDriven.ingest(opticalFixture(i, darkBlocks: [3], respiratoryModulation: true))
+            twoDriven.ingest(opticalFixture(i, activeBlocks: [0, 3, 4],
+                                             darkBlocks: [3], respiratoryModulation: true))
+            interrupted.ingest(opticalFixture(i, darkBlocks: i == 20 ? [3] : [],
+                                               respiratoryModulation: true))
+        }
+        XCTAssertTrue(darkOnly.acceptedBursts.isEmpty)
+        let single = try XCTUnwrap(oneDriven.lastAccepted)
+        XCTAssertEqual(single.agreeingBlocks, 1)
+        XCTAssertEqual(single.agreeingSlots, 2)
+        let multiple = try XCTUnwrap(twoDriven.lastAccepted)
+        XCTAssertEqual(multiple.agreeingBlocks, 2)
+        XCTAssertEqual(multiple.agreeingSlots, 4)
+        XCTAssertEqual(multiple.breathsPerMinute, 12, accuracy: 0.001)
+        let remaining = try XCTUnwrap(interrupted.lastAccepted)
+        XCTAssertEqual(remaining.agreeingBlocks, 1)
+        XCTAssertEqual(remaining.agreeingSlots, 2)
+        XCTAssertEqual(interrupted.resetCounters.channelOrConfigChangeResets, 1)
     }
 
     func testV20CleanDrivenChannelRejectsDarkOnlyWithoutDroppingSamples() {
