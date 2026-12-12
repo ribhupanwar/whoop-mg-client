@@ -835,11 +835,6 @@ enum DailyAnalysis {
         let previousReliableFull = previous.sleepDurationReliable == true && previous.sleepHours > 0
         let freshReliable = fresh.sleepDurationReliable == true && fresh.sleepHours > 0
 
-        // Never let an incomplete or zero-hour fresh record overwrite a reliable saved night.
-        if previousReliableFull && !freshReliable {
-            return false
-        }
-
         let freshCovered: Bool = {
             guard let freshStart = fresh.sleepStartUnix,
                   let freshEnd = fresh.sleepEndUnix,
@@ -856,11 +851,21 @@ enum DailyAnalysis {
             return first <= start && end <= last
         }()
 
+        // Preserve the established fully covered awake-day reconciliation contract.
+        // A bounded but unreliable sleep candidate is not evidence of an empty night.
+        if previousReliableFull && !freshReliable {
+            return previousCovered && fresh.state == "awake" && fresh.sleepHours == 0
+                && fresh.sleepDurationReliable == false
+                && fresh.sleepStartUnix == nil && fresh.sleepEndUnix == nil
+        }
+
         // Safe historical repair: a complete, archive-covered night may repair a
         // previously broken/zero-hour row (e.g. 2026-12-04) or a short non-edited
         // truncated fragment (< 2.5h, e.g. 2026-11-28 / 2026-12-03) when the
         // fresh night is at least 3h and at least 2x longer.
         if freshReliable && freshCovered {
+            // Legacy and unreliable rows may still hold a full night. A shorter
+            // fresh night may not replace one whose window it cannot see.
             let previousBroken = !previousReliableFull
                 && (previousCovered || fresh.sleepHours >= previous.sleepHours)
             let previousTruncatedFragment = previous.sleepHours < 2.5
@@ -1210,6 +1215,14 @@ enum DailyAnalysis {
             let queryEnd = Int(interval.end.timeIntervalSince1970.rounded(.up)) + 6 * 3600
             let contextSamples = CaptureSummary.chronological(loadSleepContextSamples(queryStart, queryEnd))
             guard !contextSamples.isEmpty else { continue }
+            // A detector may split around missing raw data and return a dense fragment.
+            // When the stored night has a substantive window, require archive evidence
+            // across that window too before allowing automatic historical replacement.
+            if let savedStart = previous.sleepStartUnix, let savedEnd = previous.sleepEndUnix,
+               savedEnd - savedStart + 1 >= SleepDetect.minSleepS,
+               !hasArchiveSleepCoverage(in: contextSamples, from: savedStart, through: savedEnd) {
+                continue
+            }
 
             let repairContext = HistoricalSleepRepairCheckpointContext(
                 dateKey: previous.dateKey,
@@ -1220,7 +1233,7 @@ enum DailyAnalysis {
                 zone: calendar.timeZone.identifier
             )
             let repairTicket = analysisCache?.ticket(
-                key: "historical-sleep-repair-v2:\(previous.dateKey)",
+                key: "historical-sleep-repair-v3:\(previous.dateKey)",
                 samples: contextSamples,
                 context: repairContext
             )
