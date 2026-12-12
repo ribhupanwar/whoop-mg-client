@@ -619,7 +619,10 @@ struct HealthView: View {
                 Text("IMU v\(motion.version) · \(motion.accelerationSamples) accel / \(motion.gyroSamples) gyro samples · \(Date(timeIntervalSince1970: Double(motion.unix)).formatted())")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
-                Text(String(format: "Centered acceleration RMS %.3f g · gyro RMS %.1f °/s", motion.centeredAccelerationRMSG, motion.angularVelocityRMSDPS))
+                let gyroText = motion.qualifiedAngularVelocityRMSDPS.map { String(format: "%.1f °/s", $0) }
+                    ?? (motion.gyroRailSampleCount.map { $0 > 0 } == true ? "unqualified (rail samples)" : "unavailable")
+                let accelText = motion.qualifiedCenteredAccelerationRMSG.map { String(format: "%.3f g", $0) } ?? "unavailable"
+                Text("Centered acceleration RMS " + accelText + " · gyro RMS " + gyroText)
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let metadata = motion.rawMetadata {
