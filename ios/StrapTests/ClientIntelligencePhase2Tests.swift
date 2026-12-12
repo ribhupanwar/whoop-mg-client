@@ -623,6 +623,36 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertEqual(oxy.calibrationProvenance, .multipleEmitterConfigsUnverifiedWavelengths)
         XCTAssertFalse(oxy.wavelengthMappingVerified)
 
+        // An ambient channel is not an illuminated configuration. A second
+        // driven configuration at a different, unobserved-wear second cannot
+        // establish a quiet multi-emitter observation either.
+        var oneDriven = makeV20Frame(unix: UInt32(baseUnix), index: 100)
+        writeU16(0, into: &oneDriven, offset: 18 + 422 + 2)
+        writeU16(0, into: &oneDriven, offset: 18 + 422 + 5)
+        var darkOnly = oneDriven
+        writeU16(0, into: &darkOnly, offset: 18 + 2)
+        writeU16(0, into: &darkOnly, offset: 18 + 5)
+        let oneQuietSample = [samples[0]]
+        let twoDrivenLater = makeV20Frame(unix: UInt32(baseUnix + 1), index: 101)
+        for (framesToAssess, expectedConfigs, expectedQuiet) in [
+            ([oneDriven], 1, 1),
+            ([darkOnly], 0, 0),
+            ([oneDriven, twoDrivenLater], 2, 1)
+        ] {
+            let partialProvider = PhysiologicalFeatureProvider.build(
+                deviceID: "BAND-MULTIMODAL", archiveRevision: 1, hydrationGeneration: 1,
+                samples: oneQuietSample, deepFrames: framesToAssess
+            )
+            let partial = OxygenPipelineAssessment.assess(
+                day: nil, session: sleepSession, samples: oneQuietSample,
+                provider: partialProvider, deviceID: "BAND-MULTIMODAL"
+            )
+            XCTAssertEqual(partial.v20DistinctEmitterConfigs, expectedConfigs)
+            XCTAssertEqual(partial.quietContactConfirmedSeconds, expectedQuiet)
+            XCTAssertNotEqual(partial.calibrationProvenance, .multipleEmitterConfigsUnverifiedWavelengths)
+            XCTAssertFalse(partial.wavelengthMappingVerified)
+        }
+
         let respSummary = RespiratoryEvidenceSummary.evaluate(provider: provider, deviceID: "BAND-MULTIMODAL", samples: samples, session: sleepSession)
         XCTAssertEqual(respSummary?.sleepSessionID, sleepSession.lifecycleID)
         XCTAssertEqual(respSummary?.v20ValidBursts, 3)
@@ -1056,6 +1086,33 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertEqual(snapOrderA.v20ByUnix[baseUnix], snapOrderB.v20ByUnix[baseUnix])
         XCTAssertEqual(snapOrderA.v20ByUnix[baseUnix]?.hasConflictingFrames, true)
         XCTAssertEqual(snapOrderA.v20ByUnix[baseUnix]?.isConflictFreeClean25Hz, false)
+
+        // Two different waveforms may have identical quality summaries.
+        var differentV20 = cleanV20
+        differentV20[39] ^= 1
+        for frames in [[cleanV20, differentV20], [differentV20, cleanV20]] {
+            let conflicting = PhysiologicalFeatureProvider.build(
+                deviceID: "BAND-CONF", archiveRevision: 1, hydrationGeneration: 1,
+                samples: [], deepFrames: frames
+            )
+            XCTAssertEqual(conflicting.v20ByUnix[baseUnix]?.hasConflictingFrames, true)
+            XCTAssertEqual(conflicting.v20ByUnix[baseUnix]?.isConflictFreeClean25Hz, false)
+        }
+        let repeated = PhysiologicalFeatureProvider.build(
+            deviceID: "BAND-CONF", archiveRevision: 1, hydrationGeneration: 1,
+            samples: [], deepFrames: [cleanV20, cleanV20]
+        )
+        XCTAssertEqual(repeated.v20ByUnix[baseUnix]?.hasConflictingFrames, false)
+        var differentV26 = v26Frames[20]
+        differentV26[71] ^= 1 // channel state changes, delta RMS is identical
+        for frames in [v26Frames + [differentV26], [differentV26] + v26Frames] {
+            let conflicting = PhysiologicalFeatureProvider.build(
+                deviceID: "BAND-AUD", archiveRevision: 1, hydrationGeneration: 1,
+                samples: samples, deepFrames: frames
+            )
+            XCTAssertEqual(conflicting.v26ByUnix[baseUnix + 30]?.hasConflictingFrames, true)
+            XCTAssertTrue(conflicting.v26RespiratoryBursts.isEmpty)
+        }
 
         // C. PFP-3: Clock reliability & future-dated record dropping
         let futureSample = makeV18Sample(unix: Int(Date().timeIntervalSince1970) + 10_000, index: 999, hr: 72)

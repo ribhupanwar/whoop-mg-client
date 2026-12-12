@@ -830,21 +830,25 @@ def verify_all_discrepancies() -> list[tuple[str, str, bool, str]]:
         f"whoop.framing.parse_frame(fmt=0x02)={'accepted' if py_rev2 is not None else 'rejected'} vs Gen5Frame.parse={'accepted' if swift_rev2 is not None else 'rejected'}",
     ))
 
-    # D6: variabilityCandidate half-to-even (Python research_r17_ecg) vs half-away-from-zero (Swift)
-    # 17 samples with alternating [0, 0, ..., 5] or deltas summing to S=25 over 16 steps:
-    # 2 * sqrt(25 / 16) = 2 * 5 / 4 = 2.5 -> Swift rounded() = 3, Python round() = 2.
+    # D6: compare the actual Python research implementation rather than
+    # hard-coding a call to Python's built-in ties-to-even round().
+    from whoop.research_r17_ecg import parse_r17, variability_candidate
+
     samples_d6 = [0] * 16 + [5]
     d6_inner = build_r17_inner_bytes(samples=samples_d6, variability=3)
     strap6 = decode_strap_mg_ecg_inner(d6_inner)
-    assert strap6 is not None
+    python6 = parse_r17(d6_inner)
+    assert strap6 is not None and python6 is not None
     swift_cand = strap_variability_candidate(strap6, window=17, scale=2.0)
-    py_banker_match = round(swift_cand.candidate_value or 0.0) == 3
-    ok6 = swift_cand.matches == py_banker_match
+    python_cand = variability_candidate(python6, window=17, scale=2.0)
+    ok6 = (swift_cand.candidate_value == python_cand.candidate_value
+           and swift_cand.matches == python_cand.matches
+           and swift_cand.matches)
     results.append((
         "D6_ROUNDING_HALF_TO_EVEN_VS_AWAY_FROM_ZERO",
         "inner[21:23] vs R17EcgDiagnostics.variabilityCandidate",
         ok6,
-        f"candidate={swift_cand.candidate_value}: Swift .rounded() match={swift_cand.matches} vs Python round() match={py_banker_match}",
+        f"candidate={swift_cand.candidate_value}: native rounding mirror match={swift_cand.matches} vs Python research match={python_cand.matches}",
     ))
 
     return results

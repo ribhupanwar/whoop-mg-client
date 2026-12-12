@@ -815,13 +815,14 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
                 guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
                 wearConfirmed += 1
 
-                let imuG = provider.imuByUnix[unix]?.centeredAccelerationRMSG
+                let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
                 let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
                 let v18G = v18.dynamicAccelG
-                if let g = imuG, g > 0.08 { return false }
-                if let g = v22G, g > 0.08 { return false }
-                if let g = v18G, g > 0.08 { return false }
-                if imuG != nil || v22G != nil || v18G != nil {
+                let measuredMotion = [imuG, v22G, v18G].compactMap { $0 }
+                if measuredMotion.contains(where: { !$0.isFinite || !(0...0.08).contains($0) }) {
+                    return false
+                }
+                if !measuredMotion.isEmpty {
                     measuredStill += 1
                 }
             }

@@ -7397,6 +7397,17 @@ final class BandLink: NSObject, ObservableObject {
             if type == 0x2B || type == 0x33 || type == 0x34 { publishNativeRoutes() }
         }
         var handledDataType = false
+        // Reference-derived live optical route. The raw capture above has
+        // already received this frame; this is bounded aggregate evidence.
+        // Do not queue it for historical ACKs, archive hydration or scoring.
+        if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 20 {
+            if let optical = Gen5V20Record.decodeLive(inner) {
+                pendingPipelineDiagnostics.recordLiveOptical(optical)
+            } else {
+                pendingPipelineDiagnostics.recordRejected("type43_v20_invalid")
+            }
+            handledDataType = true
+        }
         // Observe the exact R10 candidate passively. Do not divert existing
         // Type-40 processing on the strength of an unverified layout.
         if uuid == BandUUID.data, let rawR10 = Gen5R10RawCandidate.decodeVerifiedInner(inner) {
@@ -7489,11 +7500,36 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
 
+        // R16 raw ECG has a distinct live layout and its own verified decoder.
+        // Preserve the original type-43 payload; do not reinterpret raw codes
+        // as R17 filtered ECG or publish HR/HRV from them.
+        if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 16 {
+            handledDataType = true
+            if let packet = MGRawECGPacket.decodeVerifiedInner(inner),
+               Self.isPersistableRevisionFrame(inner) {
+                _ = pendingNativeDeepTelemetry.ingest(inner)
+                pendingPipelineDiagnostics.recordDecoded("type43_r16_" + packet.wireSignalShape.rawValue)
+                if let revisionSource = activeRevisionDeviceID {
+                    queuePendingRevisionFrame(inner, source: revisionSource)
+                    if drainStartedAt == nil {
+                        scheduleLiveRevisionFlushIfNeeded(
+                            delay: 0.5,
+                            immediate: pendingRevisionEntries.count >= Self.liveRevisionFlushThreshold
+                        )
+                    }
+                }
+            } else {
+                pendingPipelineDiagnostics.recordRejected("type43_r16_invalid")
+            }
+        }
         if uuid == BandUUID.data, type == 0x2B,
            let packet = MGEcgPacket.decodeVerifiedInner(inner),
            Self.isPersistableRevisionFrame(inner) {
             _ = pendingNativeDeepTelemetry.ingest(inner)
             pendingPipelineDiagnostics.recordDecoded("type43_ecg")
+            // Additional signal-shape evidence; preserve the existing route
+            // count and passive R17 record semantics.
+            pendingPipelineDiagnostics.recordDecoded("type43_r17_" + packet.wireSignalShape.rawValue)
             handledDataType = true
             if !packet.samples.isEmpty {
                 passiveECG = packet

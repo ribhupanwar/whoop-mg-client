@@ -5,7 +5,11 @@ import SQLite3
 /// One connection per worker, never shared across queues. Keep raw history on
 /// disk and load only the bounded window needed by current analysis.
 final class HistoryDatabase {
-    static let opticalRespiratoryBurstRecipe = 2
+    // Recipe 4 also isolates V26 acquisition counter/state boundaries.
+    // Recipe 3 excluded zero-drive V20 slots. Rebuild only derived evidence
+    // from retained raw revisions; never reuse stale optical candidates.
+    // Recipe 5 also separates raw V20 AFE/collection/routing changes.
+    static let opticalRespiratoryBurstRecipe = 5
 
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
@@ -1107,7 +1111,7 @@ final class HistoryDatabase {
     /// the summary table. Commit a bounded newest-first cursor with its cache.
     /// Newly arriving and late raw rows continue to be summarized on insertion.
     private func advanceIMUSummaryBackfill(source: String, cutoff: Int64, latest: Int64) throws {
-        let key = "imu_summary_backfill_v2:" + source
+        let key = "imu_summary_backfill_v3:" + source
         let checkpoint = try metadata(key)
         if checkpoint == "done" { return }
         let upper = min(checkpoint.flatMap { Int64($0) } ?? latest, latest)
@@ -1162,7 +1166,7 @@ final class HistoryDatabase {
 
     func imuSummaryBackfillPending(source: String) throws -> Bool {
         guard try revisionEvidenceLatest(source: source, revision: 21) != nil else { return false }
-        return try metadata("imu_summary_backfill_v2:" + source) != "done"
+        return try metadata("imu_summary_backfill_v3:" + source) != "done"
     }
 
     /// Bounded chronological source-scoped summaries. The migration always

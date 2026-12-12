@@ -19,6 +19,7 @@ class WG50V21HardwareRegression(unittest.TestCase):
         # reproduces only the observed rail condition, not a raw capture.
         inner = bytearray(1232)
         inner[0] = 0x2B
+        inner[1] = 21
         struct.pack_into("<H", inner, 16, 99)
         struct.pack_into("<H", inner, 622, 99)
         for axis in range(3):
@@ -36,6 +37,7 @@ class WG50V21HardwareRegression(unittest.TestCase):
     def test_normal_gyro_does_not_report_rail(self):
         inner = bytearray(1232)
         inner[0] = 0x2B
+        inner[1] = 21
         struct.pack_into("<H", inner, 16, 100)
         struct.pack_into("<H", inner, 622, 100)
         imu = decode_v21(bytes(inner))
