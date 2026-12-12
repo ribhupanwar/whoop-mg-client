@@ -109,14 +109,17 @@ def discover(roots: list[str], *, recursive: bool, limit: int | None) -> list[Pa
             print(f"warning: capture root missing: {root}", file=sys.stderr)
             continue
         if path.is_file():
-            files.append(path)
+            if path.stat().st_size > 0:
+                files.append(path)
             continue
         for suffix in ("*.jsonl", "*.strapcap"):
             pattern = "**/" + suffix if recursive else suffix
             for candidate in path.glob(pattern):
                 if candidate.is_file() and candidate.stat().st_size > 0:
                     files.append(candidate)
-    files.sort()
+    # Overlapping directory roots or a file listed separately are not new
+    # observations. Keep one canonical path for each selected capture.
+    files = sorted({path.resolve() for path in files})
     if limit is not None:
         files = files[:limit]
     return files
@@ -135,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="expected selected nonempty STRAPCAP captures from inventory")
     parser.add_argument("--progress-every", type=int, default=100)
     args = parser.parse_args(argv)
+    for expected in (args.expected_jsonl_count, args.expected_compact_count):
+        if expected is not None and expected < 0:
+            parser.error("expected capture counts must be nonnegative")
 
     roots = args.capture_root or [str(ROOT)]
     files = discover(roots, recursive=args.recursive, limit=args.limit)
