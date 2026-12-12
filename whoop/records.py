@@ -540,11 +540,69 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     )
 
 
+@dataclass(frozen=True)
+class V21RawMetadata:
+    """Exact wire metadata; range codes are NOT IMU register selectors.
+
+    Preserve both complete prefixes, including declared counts, flags and
+    signed bias words. ODR/FSR/bias interpretation is independent of the
+    legacy scaled sample view. Never apply a second correction from a
+    raw code without firmware-specific physical validation.
+    """
+    accel_prefix: bytes
+    gyro_prefix: bytes
+
+    def __post_init__(self):
+        if len(self.accel_prefix) != 7 or len(self.gyro_prefix) != 12:
+            raise ValueError("V21 metadata requires complete 7/12-byte prefixes")
+
+    @property
+    def imu_peripheral_raw(self) -> int:
+        return self.accel_prefix[0]
+
+    @property
+    def accel_odr_raw(self) -> int:
+        return struct.unpack_from("<H", self.accel_prefix, 1)[0]
+
+    @property
+    def accel_count_raw(self) -> int:
+        return struct.unpack_from("<H", self.accel_prefix, 3)[0]
+
+    @property
+    def accel_range_raw(self) -> int:
+        return self.accel_prefix[5]
+
+    @property
+    def accel_flags_raw(self) -> int:
+        return self.accel_prefix[6]
+
+    @property
+    def gyro_odr_raw(self) -> int:
+        return struct.unpack_from("<H", self.gyro_prefix, 0)[0]
+
+    @property
+    def gyro_count_raw(self) -> int:
+        return struct.unpack_from("<H", self.gyro_prefix, 2)[0]
+
+    @property
+    def gyro_range_raw(self) -> int:
+        return self.gyro_prefix[4]
+
+    @property
+    def gyro_flags_raw(self) -> int:
+        return self.gyro_prefix[5]
+
+    @property
+    def gyro_bias_raw(self) -> tuple[int, int, int]:
+        return struct.unpack_from("<3h", self.gyro_prefix, 6)
+
+
 @dataclass
 class IMUBuffer:
     header: RecordHeader
     accel_g: list[tuple[float, float, float]]
     gyro_dps: list[tuple[float, float, float]]
+    raw_metadata: V21RawMetadata | None = None
 
     @property
     def unix(self) -> int:
@@ -630,6 +688,7 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
             header=header,
             accel_g=block(V21_ACCEL_OFFSET, accel_count, V21_ACCEL_G_PER_LSB, 4),
             gyro_dps=block(V21_GYRO_OFFSET, gyro_count, V21_GYRO_DPS_PER_LSB, 2),
+            raw_metadata=V21RawMetadata(bytes(inner[13:20]), bytes(inner[620:632])),
         ),
         None,
     )
@@ -647,11 +706,12 @@ def decode_v21(inner: bytes) -> IMUBuffer | None:
     Layout, from byte-level cross-project verification: an accelerometer block
     whose sample count is the u16 at inner[16], then x/y/z int16 blocks of 200
     bytes each from inner[20]; a gyroscope block whose count is the u16 at
-    inner[622], then x/y/z int16 blocks of 200 bytes each from inner[632]. Each
-    block is prefixed by [u16 capacity][u16 count][u8 sensor][u8 flags], so the
-    count is the second word, not the capacity. Counts are independent: read
-    only what each block declares, because the rest of the capacity holds stale
-    bytes that would otherwise decode as motion.
+    inner[622], then x/y/z int16 blocks of 200 bytes each from inner[632].
+    Prefixes retain the peripheral selector, raw rate/range/count/flag fields
+    and three signed gyro-bias words. The first halfword of each sensor
+    prefix is a rate field candidate, not the sample array capacity. Counts
+    are independent: read only declared samples, not stale capacity. The
+    existing physical scale and nominal sample timing remain unchanged.
     """
     buf, _ = decode_v21_with_reason(inner)
     return buf
