@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import zipfile
 
-from tools.v18_relationship_audit import audit_archive
+from tools.v18_relationship_audit import audit_archive, decode_history_start_wire
 from whoop import compact_capture
 from whoop.framing import build_frame
 
@@ -216,6 +216,35 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(s["27"]["varying_bits"], 0x90)
             self.assertEqual(s["27"]["bit_counts"][4], 1)
             self.assertEqual(s["27"]["bit_counts"][7], 1)
+
+    def test_history_start_wire_frame_attributes_cohort_without_marker(self):
+        # Exact 40-byte HISTORY_START (0x31/0x01) layout: 50.44.1.0, sigproc 12.0.6, hw13/pcba69/opt0.
+        hs_inner = bytes.fromhex(
+            "313d01e82d1c6bc2150d0000004500000000000000320000002c00000001000000000000000c0006"
+        )
+        decoded = decode_history_start_wire(hs_inner)
+        self.assertEqual(decoded, {
+            "hardware_family": 13,
+            "pcba_revision": 69,
+            "optical_revision": 0,
+            "firmware": "50.44.1.0",
+            "sigproc": "12.0.6",
+        })
+        self.assertIsNone(decode_history_start_wire(hs_inner[:-1]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr(
+                    "captures/wire_only.jsonl",
+                    jsonl(raw(build_frame(hs_inner)), raw(build_frame(v18()))),
+                )
+            report = audit_archive(path)
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["totals"]["history_start_wire_frames"], 1)
+            expected_cohort = "wire_history_start:50.44.1.0/sp12.0.6/hw13-pcba69-opt0"
+            self.assertIn(expected_cohort, report["firmware_marker_cohorts"])
+            self.assertEqual(report["firmware_marker_cohorts"][expected_cohort]["v18_occurrences"], 1)
 
 
 if __name__ == "__main__":

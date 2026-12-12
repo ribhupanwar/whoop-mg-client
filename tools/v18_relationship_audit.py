@@ -27,6 +27,39 @@ from whoop.framing import FrameReassembler, GEN5_PROFILE
 OFFSETS = tuple(range(112))
 MAX_ROUTES = 32
 MAX_CHUNK_BYTES = 1_048_576
+HISTORY_START_INNER_LEN = 40
+
+
+def decode_history_start_wire(inner: bytes) -> dict | None:
+    """Decode CRC-verified 40-byte HISTORY_START (0x31/0x01) wire metadata.
+
+    Layout verified against WHOOP 5.83.0 `HistoryStartEventPacket`
+    (`@0x10a9794c4`) and physical 50.44.1.0 capture (`post-firmware-research.log`):
+      [0]=0x31, [1]=seq, [2]=0x01, [3:7]=epoch u32 LE, [7:9]=subsec u16 LE,
+      [9:13]=hardwareFamily u32 LE, [13:17]=pcbaRevision u32 LE,
+      [17:21]=opticalRevision u32 LE, [21:25]=fwMajor u32 LE,
+      [25:29]=fwMinor u32 LE, [29:33]=fwPoint u32 LE, [33:37]=fwExtra u32 LE,
+      [37]=sigprocMajor u8, [38]=sigprocMinor u8, [39]=sigprocPatch u8.
+    """
+    if len(inner) != HISTORY_START_INNER_LEN or inner[0] != 0x31 or inner[2] != 0x01:
+        return None
+    hw_family = int.from_bytes(inner[9:13], "little")
+    pcba_rev = int.from_bytes(inner[13:17], "little")
+    opt_rev = int.from_bytes(inner[17:21], "little")
+    fw_major = int.from_bytes(inner[21:25], "little")
+    fw_minor = int.from_bytes(inner[25:29], "little")
+    fw_point = int.from_bytes(inner[29:33], "little")
+    fw_extra = int.from_bytes(inner[33:37], "little")
+    if fw_major > 999 or fw_minor > 999 or fw_point > 999 or fw_extra > 999_999:
+        return None
+    sp_major, sp_minor, sp_patch = inner[37], inner[38], inner[39]
+    return {
+        "hardware_family": hw_family,
+        "pcba_revision": pcba_rev,
+        "optical_revision": opt_rev,
+        "firmware": f"{fw_major}.{fw_minor}.{fw_point}.{fw_extra}",
+        "sigproc": f"{sp_major}.{sp_minor}.{sp_patch}",
+    }
 
 
 def relationship_counts(inner: bytes, counts: Counter) -> None:
@@ -89,6 +122,7 @@ class MemberAudit:
         self.histograms = {offset: Counter() for offset in OFFSETS}
         self.reassemblers = {}
         self.firmware = set()
+        self.wire_history_starts = set()
 
     def marker(self, obj):
         value = obj.get("firmware")
@@ -99,7 +133,11 @@ class MemberAudit:
     def cohort(self):
         if len(self.firmware) == 1:
             return "marker:" + next(iter(self.firmware))
-        return "mixed_markers" if self.firmware else "unlabelled"
+        if self.firmware:
+            return "mixed_markers"
+        if len(self.wire_history_starts) == 1:
+            return "wire_history_start:" + next(iter(self.wire_history_starts))
+        return "mixed_wire_history_start" if self.wire_history_starts else "unlabelled"
 
     def discard_route(self, route):
         # Preserve evidence of errors and incomplete bytes before resetting.
@@ -130,6 +168,12 @@ class MemberAudit:
             self.reassemblers[route] = FrameReassembler(GEN5_PROFILE)
         for inner in self.reassemblers[route].feed(payload):
             self.counts["wire_crc_verified"] += 1
+            hs = decode_history_start_wire(inner)
+            if hs is not None:
+                self.counts["history_start_wire_frames"] += 1
+                self.wire_history_starts.add(
+                    f"{hs['firmware']}/sp{hs['sigproc']}/hw{hs['hardware_family']}-pcba{hs['pcba_revision']}-opt{hs['optical_revision']}"
+                )
             if len(inner) == 112 and inner[:2] == b"\x2f\x12":
                 relationship_counts(inner, self.counts)
                 for offset in OFFSETS:
