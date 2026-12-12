@@ -514,6 +514,9 @@ final class HistoricalArchiveWriter {
                 internalGapSeconds: 0
             )
             var restoredLiveRR = 0
+            // Recovery removes -wal, so keep it with the database first. A
+            // failure here throws and leaves the original for the next attempt.
+            try HistoryCorruptionEvidence.preserveIfCorrupt(databaseURL: databaseURL)
             let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
                 databaseURL: databaseURL,
                 additionalRecovery: { staged in
