@@ -572,10 +572,35 @@ struct DeviceSettingsView: View {
                         infoRow(label: "LAST COMPLETED SYNC", value: band.lastHistorySyncAt.map {
                             $0.formatted(date: .abbreviated, time: .shortened)
                         } ?? "No completed sync")
-                        Text("Keep the band close, charged and synced. These readings are informational, not permission to update.")
+                        if connection.isReady, reading.isCurrent, let percent = reading.percent {
+                            infoRow(label: "OFFICIAL BATTERY GUIDANCE", value: percent < 20
+                                ? "Charge before updating"
+                                : percent < 50 ? "Initial minimum met · charge for retry" : "Initial and retry minimums met")
+                        } else {
+                            infoRow(label: "OFFICIAL BATTERY GUIDANCE", value: "Fresh connected reading required")
+                        }
+                        Text("WHOOP specifies at least 20% charge for the first attempt and 50% before a failed-update retry. Keep the band close and sync first. This is informational, not permission to install.")
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                MoreSettingsCard("OFFICIAL APP UPDATE") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Until STRAP has an authorized firmware provider and validated installer, use the official app if you choose to update.")
+                            .font(StrapTypography.body(13))
+                            .foregroundStyle(Color.appFG)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Update the WHOOP app first if needed. In its Device Settings, open Advanced, then Firmware Check and follow any device-specific offer.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Keep the phone within 10 feet (3 m). A restart may briefly interrupt Bluetooth. Firmware changes can affect third-party syncing; a public release listing is not a reason to update a working band.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("firmwareUpdate.officialHandoff")
                     }
                 }
 
