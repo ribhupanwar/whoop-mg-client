@@ -520,6 +520,36 @@ class TestV21(unittest.TestCase):
         self.assertEqual(buffer.gyro_count, 2)
         self.assertAlmostEqual(buffer.duration_s, 0.05, places=6)
 
+    def test_v21_preserves_full_metadata_without_guessing_calibration(self):
+        original = imu_inner(accel_count=2, gyro_count=1)
+        expected = decode_v21(original)
+        for route in (0x2B, 0x2F):
+            raw = bytearray(original)
+            raw[0] = route
+            raw[13:20] = bytes.fromhex("a16400020003b7")
+            raw[620:632] = bytes.fromhex("6400010005c8ff7f00801234")
+            decoded = decode_v21(bytes(raw))
+            meta = decoded.raw_metadata
+            self.assertEqual(meta.accel_prefix, bytes(raw[13:20]))
+            self.assertEqual(meta.gyro_prefix, bytes(raw[620:632]))
+            self.assertEqual((meta.imu_peripheral_raw, meta.accel_odr_raw,
+                              meta.accel_count_raw, meta.accel_range_raw,
+                              meta.accel_flags_raw), (0xa1, 100, 2, 3, 0xb7))
+            self.assertEqual((meta.gyro_odr_raw, meta.gyro_count_raw,
+                              meta.gyro_range_raw, meta.gyro_flags_raw),
+                             (100, 1, 5, 0xc8))
+            self.assertEqual(meta.gyro_bias_raw, (32767, -32768, 0x3412))
+            self.assertEqual(decoded.accel_g, expected.accel_g)
+            self.assertEqual(decoded.gyro_dps, expected.gyro_dps)
+            # Unknown raw rate/range codes cannot rescale the existing view.
+            raw[18] = 255
+            raw[624] = 254
+            changed = decode_v21(bytes(raw))
+            self.assertEqual(changed.raw_metadata.accel_range_raw, 255)
+            self.assertEqual(changed.raw_metadata.gyro_range_raw, 254)
+            self.assertEqual(changed.accel_g, expected.accel_g)
+            self.assertEqual(changed.gyro_dps, expected.gyro_dps)
+
     def test_revision18_with_v21_shape_is_not_motion(self):
         # Shape alone cannot establish a new record layout.
         other = bytearray(imu_inner())
@@ -572,6 +602,10 @@ class TestV21(unittest.TestCase):
             self.assertEqual(inner[620:632].hex(), entry["gyro_prefix_hex"])
             rec = decode_v21(inner)
             self.assertIsNotNone(rec)
+            self.assertEqual(rec.raw_metadata.accel_prefix.hex(), entry["accel_prefix_hex"])
+            self.assertEqual(rec.raw_metadata.gyro_prefix.hex(), entry["gyro_prefix_hex"])
+            self.assertEqual(rec.raw_metadata.accel_count_raw, entry["accel_count"])
+            self.assertEqual(rec.raw_metadata.gyro_count_raw, entry["gyro_count"])
             self.assertEqual(rec.header.record_index, entry["record_index"])
             self.assertEqual(rec.header.unix, entry["unix"])
             self.assertEqual(rec.header.subsec_q15, entry["subsec_q15"])
