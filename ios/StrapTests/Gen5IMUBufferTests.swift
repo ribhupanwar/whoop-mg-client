@@ -78,7 +78,8 @@ final class Gen5IMUBufferTests: XCTestCase {
             let zero = [Double](repeating: 0, count: 100)
             return Gen5IMUBuffer(
                 version: version, recordIndex: index, unix: unix,
-                rawSubsecond: 0, accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero]
+                rawSubsecond: 0, accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0], gyroPrefix: [])
             )
         }
 
@@ -99,6 +100,71 @@ final class Gen5IMUBufferTests: XCTestCase {
         XCTAssertNotNil(firstCandidate)
         window.ingest(fullBlock(version: 21, unix: 199, index: 999))
         XCTAssertEqual(window.candidate, firstCandidate)
+    }
+
+    func testRhythmRequiresKnownRateCompleteCleanVectorsAndStableConfiguration() throws {
+        func record(_ second: UInt32, range: UInt8 = 3, flags: UInt8 = 0,
+                    peripheral: UInt8 = 4, rate: UInt16 = 100, count: UInt16 = 100,
+                    subsec: UInt16 = 0, clip: Bool = false,
+                    gyroFlags: UInt8 = 2) throws -> Gen5IMUBuffer {
+            var raw = [UInt8](repeating: 0, count: 1232)
+            func put16(_ value: UInt16, _ p: Int) {
+                raw[p] = UInt8(truncatingIfNeeded: value)
+                raw[p+1] = UInt8(truncatingIfNeeded: value >> 8)
+            }
+            func put32(_ value: UInt32, _ p: Int) {
+                put16(UInt16(truncatingIfNeeded: value), p)
+                put16(UInt16(truncatingIfNeeded: value >> 16), p+2)
+            }
+            raw[0] = 0x2B; raw[1] = 21
+            put32(second, 3); put32(1000 + second, 7); put16(subsec, 11)
+            raw[13] = peripheral; put16(rate, 14); put16(count, 16)
+            raw[18] = range; raw[19] = flags
+            put16(100, 620); put16(100, 622); raw[624] = 5; raw[625] = gyroFlags
+            for i in 0..<100 {
+                let value = Int16((4096.0 * (1 + 0.3 * sin(2 * Double.pi * Double(i) / 50))).rounded())
+                put16(UInt16(bitPattern: value), 20 + 2*i)
+            }
+            if clip {
+                put16(0x8000, 20); put16(0x7FFF, 220); put16(0x7FFF, 22)
+            }
+            if count < 100 { put16(0x8000, 20 + Int(count)*2) }
+            return try XCTUnwrap(Gen5IMUBuffer.decode(raw))
+        }
+        let stable = try record(0)
+        XCTAssertEqual(stable.rawMetadata?.accelCountRaw, 100)
+        XCTAssertEqual(stable.rawMetadata?.gyroCountRaw, 100)
+        XCTAssertEqual(stable.accelRailSampleCount, 0)
+        XCTAssertTrue(stable.hasNominal100HzRhythmEvidence)
+        XCTAssertEqual(try record(0, clip: true).accelRailSampleCount, 2)
+        XCTAssertEqual(try record(0, count: 1).accelRailSampleCount, 0)
+        XCTAssertNil(try record(0, count: 0).accelRailSampleCount)
+        for candidate in [try record(0, rate: 0), try record(0, rate: 50),
+                          try record(0, count: 99), try record(0, subsec: 32768),
+                          try record(0, clip: true)] {
+            XCTAssertFalse(candidate.hasNominal100HzRhythmEvidence)
+        }
+        var noMetadata = stable
+        noMetadata.rawMetadata = nil
+        XCTAssertFalse(noMetadata.hasNominal100HzRhythmEvidence)
+        for field in 0..<3 {
+            var window = IMURhythmWindow()
+            for i in UInt32(0)..<6 { window.ingest(try record(i)) }
+            XCTAssertEqual(try XCTUnwrap(window.candidate).frequencyHz, 2, accuracy: 0.1)
+            for i in UInt32(6)..<12 {
+                window.ingest(try record(i, range: field == 0 ? 4 : 3,
+                    flags: field == 1 ? 0x80 : 0, peripheral: field == 2 ? 5 : 4))
+                XCTAssertEqual(window.candidate != nil, i == 11)
+            }
+            window.ingest(try record(12, clip: true))
+            XCTAssertNil(window.candidate)
+        }
+        // Accelerometer-only cadence does not borrow gyro configuration.
+        var independent = IMURhythmWindow()
+        for i in UInt32(0)..<6 {
+            independent.ingest(try record(i, gyroFlags: UInt8(i)))
+        }
+        XCTAssertNotNil(independent.candidate)
     }
 
     func testLiveWorkoutStepAccumulatorReplayAndDiscontinuity() {

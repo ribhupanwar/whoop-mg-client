@@ -666,6 +666,9 @@ class IMUBuffer:
     accel_g: list[tuple[float, float, float]]
     gyro_dps: list[tuple[float, float, float]]
     raw_metadata: V21RawMetadata | None = None
+    # Count declared raw vectors, not individual clipped components.
+    # None denotes unavailable raw evidence, including absent acceleration.
+    accel_rail_sample_count: int | None = None
 
     @property
     def unix(self) -> int:
@@ -752,6 +755,15 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
             accel_g=block(V21_ACCEL_OFFSET, accel_count, V21_ACCEL_G_PER_LSB, 4),
             gyro_dps=block(V21_GYRO_OFFSET, gyro_count, V21_GYRO_DPS_PER_LSB, 2),
             raw_metadata=V21RawMetadata(bytes(inner[13:20]), bytes(inner[620:632])),
+            accel_rail_sample_count=(
+                sum(any(
+                    struct.unpack_from("<h", inner, V21_ACCEL_OFFSET
+                                       + axis * V21_AXIS_STRIDE_BYTES + 2 * i)[0]
+                    in (-32768, 32767)
+                    for axis in range(3)
+                ) for i in range(accel_count))
+                if accel_count > 0 else None
+            ),
         ),
         None,
     )

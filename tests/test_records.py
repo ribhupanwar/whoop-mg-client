@@ -550,6 +550,21 @@ class TestV21(unittest.TestCase):
             self.assertEqual(changed.accel_g, expected.accel_g)
             self.assertEqual(changed.gyro_dps, expected.gyro_dps)
 
+    def test_v21_accel_rail_count_uses_declared_raw_vectors(self):
+        for route in (0x2B, 0x2F):
+            raw = bytearray(imu_inner(accel_count=2, gyro_count=1, packet_type=route))
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 0)
+            # Two clipped components in the same vector count once.
+            struct.pack_into("<h", raw, 20, -32768)
+            struct.pack_into("<h", raw, 220, 32767)
+            struct.pack_into("<h", raw, 22, 32767)
+            struct.pack_into("<h", raw, 24, -32768)  # stale third vector
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 2)
+            struct.pack_into("<H", raw, 16, 1)
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 1)
+            struct.pack_into("<H", raw, 16, 0)
+            self.assertIsNone(decode_v21(bytes(raw)).accel_rail_sample_count)
+
     def test_revision18_with_v21_shape_is_not_motion(self):
         # Shape alone cannot establish a new record layout.
         other = bytearray(imu_inner())

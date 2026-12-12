@@ -132,3 +132,30 @@ paper comparison.
 No fresh live capture or fresh executable decompilation in this
 follow-up. The comparison uses previously verified raw gravity evidence,
 the retained metadata descriptor and public hardware documentation.
+
+## Integrated follow-up: R21 cadence acquisition identity
+
+The exact decoded raw accelerometer prefix now contributes to the existing
+research-only cadence window, rather than inferring 100 Hz from an array's
+length alone. Require declared 100 Hz rate, 100 samples, valid Q15 subsecond,
+three complete rail-free axes and an unchanged 7-byte accelerometer prefix.
+Peripheral, range or flag changes restart the six-second window. Missing
+metadata, partial or clipped blocks cannot supply a cadence candidate.
+Gyro configuration changes do not interrupt accelerometer-only cadence.
+No absolute motion scale, workout step algorithm or physiological score
+formula is changed. Raw decoded data remains available even when the research
+window is unqualified.
+
+Swift now exposes the raw declared accelerometer and gyro counts, and the
+number of declared accelerometer vectors containing either signed Int16 rail.
+Python counts the same raw vectors before rounding scaled data. Absent
+acceleration is unavailable, not zero clipping; unused capacity is excluded.
+
+Focused local verification: the exact edited pure-Swift decoder and rhythm
+region (Git blob 0680d42ffe7dbd656d14a902cd321a647e5fa964) compiled under
+Swift 6.2.1 on Linux and passed 38 constructed assertions, including both
+rail signs, multiple rail components in one vector, stale capacity, missing
+metadata, incompatible nominal rates, configuration transitions and stable
+2 Hz rhythm. This is a standalone decoder test, not the full Xcode/iOS
+suite or physical calibration. Added native XCTest and Python regression
+cases for combined CI. No fresh band capture or IPA decompilation.

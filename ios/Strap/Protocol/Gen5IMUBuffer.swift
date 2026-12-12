@@ -32,12 +32,20 @@ struct Gen5IMUBuffer: Equatable {
             guard accelPrefix.count >= 3 else { return nil }
             return UInt16(accelPrefix[1]) | (UInt16(accelPrefix[2]) << 8)
         }
+        var accelCountRaw: UInt16? {
+            guard accelPrefix.count >= 5 else { return nil }
+            return UInt16(accelPrefix[3]) | (UInt16(accelPrefix[4]) << 8)
+        }
         var accelRangeRaw: UInt8? { accelPrefix.count >= 6 ? accelPrefix[5] : nil }
         var accelFlagsRaw: UInt8? { accelPrefix.count >= 7 ? accelPrefix[6] : nil }
 
         var gyroODRHz: UInt16? {
             guard gyroPrefix.count >= 2 else { return nil }
             return UInt16(gyroPrefix[0]) | (UInt16(gyroPrefix[1]) << 8)
+        }
+        var gyroCountRaw: UInt16? {
+            guard gyroPrefix.count >= 4 else { return nil }
+            return UInt16(gyroPrefix[2]) | (UInt16(gyroPrefix[3]) << 8)
         }
         var gyroRangeRaw: UInt8? { gyroPrefix.count >= 5 ? gyroPrefix[4] : nil }
         var gyroFlagsRaw: UInt8? { gyroPrefix.count >= 6 ? gyroPrefix[5] : nil }
@@ -55,6 +63,32 @@ struct Gen5IMUBuffer: Equatable {
             }
             return "A[13–19] " + hex(accelPrefix) + " · G[620–631] " + hex(gyroPrefix)
         }
+    }
+
+    /// Count declared accelerometer vectors containing either signed-Int16 rail.
+    /// Exact under the existing binary-rational decoder scale; no new calibration.
+    /// Nil means absent or malformed data, not measured zero clipping.
+    var accelRailSampleCount: Int? {
+        let axes = accelerationG
+        let lower = Double(Int16.min) / 4096.0
+        let upper = Double(Int16.max) / 4096.0
+        guard axes.count == 3, let count = axes.first?.count,
+              (1...100).contains(count),
+              axes.allSatisfy({ $0.count == count && $0.allSatisfy { (lower...upper).contains($0) } }) else { return nil }
+        return (0..<count).filter { i in
+            axes.contains { axis in axis[i] == lower || axis[i] == upper }
+        }.count
+    }
+
+    /// Nominal timing qualification for the research cadence window only.
+    /// A full array is not proof of 100 Hz acquisition. Require the observed
+    /// metadata layout and raw rate/count fields; unknown metadata stays raw.
+    var hasNominal100HzRhythmEvidence: Bool {
+        guard version == 21, rawSubsecond < 32768,
+              let metadata = rawMetadata, metadata.accelPrefix.count == 7,
+              metadata.accelODRHz == 100, metadata.accelCountRaw == 100,
+              accelerationG.first?.count == 100 else { return false }
+        return accelRailSampleCount == 0
     }
 
     /// Count declared gyro vectors containing either signed-Int16 rail.
@@ -176,9 +210,7 @@ struct IMURhythmWindow: Equatable {
     private(set) var candidate: Candidate?
 
     mutating func ingest(_ record: Gen5IMUBuffer) {
-        guard record.version == 21,
-              record.accelerationG.count == 3,
-              record.accelerationG.allSatisfy({ $0.count == 100 && $0.allSatisfy { $0.isFinite } }) else {
+        guard record.hasNominal100HzRhythmEvidence else {
             blocks.removeAll()
             candidate = nil
             return
@@ -188,7 +220,8 @@ struct IMURhythmWindow: Equatable {
             if record.unix <= last.unix { return }
             if UInt64(record.unix) != UInt64(last.unix) + 1 ||
                 record.rawSubsecond != last.rawSubsecond ||
-                record.recordIndex != last.recordIndex &+ 1 {
+                record.recordIndex != last.recordIndex &+ 1 ||
+                record.rawMetadata?.accelPrefix != last.rawMetadata?.accelPrefix {
                 blocks.removeAll()
                 candidate = nil
             }

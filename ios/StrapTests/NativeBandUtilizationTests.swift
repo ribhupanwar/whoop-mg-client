@@ -322,7 +322,8 @@ final class NativeBandUtilizationTests: XCTestCase {
             }
             let zero = Array(repeating: 0.0, count: 100)
             return Gen5IMUBuffer(version: 21, recordIndex: second, unix: second, rawSubsecond: 0,
-                                 accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                                 accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                                 rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0], gyroPrefix: []))
         }
         var rhythm = IMURhythmWindow()
         for second in 0..<5 { rhythm.ingest(block(UInt32(second))) }
