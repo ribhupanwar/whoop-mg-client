@@ -112,12 +112,14 @@ final class RespirationLowHRCoverageTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(candidate.segmentation.longestSegmentSeconds, 1150, label)
                 XCTAssertEqual(candidate.segmentation.count(.implausibleEmptyRun), 0, label)
 
-                // Documents the current production defect: every segment ends before 150 s
-                // whenever R-R exceeds 1 s, so no estimate is published. Update this assertion
-                // only when production is intentionally changed under Controlled Algorithm Evolution.
+                // Main now deliberately preserves physiologically plausible empty
+                // seconds at <=60 bpm (PR #543 continuity and subsequent low-HR gate).
+                // Keep the regression strict: the clean low-HR fixture must recover
+                // the known modulation, not merely avoid a wrong published value.
                 if hr <= 55 {
-                    XCTAssertLessThan(longest(productionSegments), 150, label)
-                    XCTAssertNil(production.breathsPerMinute, label)
+                    XCTAssertGreaterThanOrEqual(longest(productionSegments), 1150, label)
+                    XCTAssertEqual(try XCTUnwrap(production.breathsPerMinute, label),
+                                   rpm, accuracy: 1.0, label)
                 }
                 // Never publish a wrong value, whichever estimator produced it.
                 if let value = production.breathsPerMinute {
