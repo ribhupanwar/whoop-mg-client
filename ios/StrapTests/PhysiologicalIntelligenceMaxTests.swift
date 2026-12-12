@@ -274,6 +274,17 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertEqual(query.opticalSignalQuality.artifactStatus, .opticalSaturation)
         XCTAssertEqual(query.opticalSignalQuality.confidence, .low)
         XCTAssertEqual(query.opticalSignalQuality.observedAtUnix, start)
+        let daily = provider.queryDailyWindow(expectedDeviceID: "optical-test",
+            startUnix: session.startUnix, endUnixExclusive: session.endUnix)
+        XCTAssertEqual(daily.opticalQuality, query.opticalSignalQuality)
+        XCTAssertNil(daily.spo2CandidatePct.value)
+        XCTAssertEqual(daily.spo2CandidatePct.confidence, .unavailable)
+        let rejected = provider.queryDailyWindow(expectedDeviceID: "optical-test",
+            startUnix: start + 1, endUnixExclusive: start + 3)
+        XCTAssertNil(rejected.opticalQuality.value)
+        XCTAssertEqual(rejected.opticalQuality.coverageFraction, 0)
+        XCTAssertEqual(rejected.opticalQuality.confidence, .unavailable)
+        XCTAssertNil(rejected.opticalQuality.observedAtUnix)
     }
 
     // MARK: - Phase 4: Sleep Staging V4 Shadow Qualification & Conservation

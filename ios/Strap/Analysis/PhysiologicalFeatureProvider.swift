@@ -699,40 +699,8 @@ enum PhysiologicalFeatureProvider {
                 confidence: imuCov >= 0.5 ? .high : (imuRows.isEmpty ? .unavailable : .moderate)
             )
 
-            // Keep received coverage distinct from qualified evidence coverage.
-            // A conflicting or unsupported second cannot establish clean optical quality.
-            let qualifiedV20 = v20Rows.filter {
-                $0.sampleRateHz == 25 && $0.isConflictFreeClean25Hz
-                    && $0.saturatedSamples == 0 && $0.flatlineSlots == 0
-                    && ($0.validFraction.map { $0.isFinite && (0...1).contains($0) } ?? false)
-            }
-            let v20CleanFractions = qualifiedV20.compactMap(\.validFraction)
-            let optVal = v20CleanFractions.isEmpty ? nil : Stats.mean(v20CleanFractions)
             let optCov = Double(v20Rows.count) / total
-            let qualifiedOptCov = Double(qualifiedV20.count) / total
-            let optArtifact: FeatureArtifactStatus = {
-                if v20Rows.contains(where: { $0.hasConflictingFrames || $0.saturatedSamples > 0 }) { return .opticalSaturation }
-                if v20Rows.contains(where: { $0.sampleRateHz != 25 }) { return .unsupportedSampleRate }
-                if v20Rows.contains(where: { $0.flatlineSlots > 0 }) { return .flatline }
-                return optVal == nil ? .missingData : .clean
-            }()
-            let optFeature = PhysiologicalFeature<Double>(
-                deviceID: deviceID,
-                archiveRevision: archiveRevision,
-                observedAtUnix: qualifiedV20.last?.unix,
-                revision: .v20OpticalPPG,
-                physicalUnit: "ratio",
-                value: optVal,
-                signalQuality: optVal,
-                coverageFraction: qualifiedOptCov,
-                freshnessSeconds: 0,
-                artifactStatus: optArtifact,
-                calibrationStatus: .validatedCandidate,
-                confidence: optVal.map { value in
-                    guard optArtifact == .clean else { return .low }
-                    return value >= 0.8 && qualifiedOptCov >= 0.5 ? .high : .moderate
-                } ?? .unavailable
-            )
+            let optFeature = qualifiedV20OpticalQuality(v20Rows, total: total)
 
             return SleepSessionFeatureQuery(
                 staleOrMismatched: false,
@@ -951,6 +919,44 @@ enum PhysiologicalFeatureProvider {
             )
         }
 
+        private func qualifiedV20OpticalQuality(
+            _ v20Rows: [V20SecondSummary], total: Double
+        ) -> PhysiologicalFeature<Double> {
+            // Keep received coverage distinct from qualified evidence coverage.
+            // A conflicting or unsupported second cannot establish clean optical quality.
+            let qualifiedV20 = v20Rows.filter {
+                $0.sampleRateHz == 25 && $0.isConflictFreeClean25Hz
+                    && $0.saturatedSamples == 0 && $0.flatlineSlots == 0
+                    && ($0.validFraction.map { $0.isFinite && (0...1).contains($0) } ?? false)
+            }
+            let v20CleanFractions = qualifiedV20.compactMap(\.validFraction)
+            let optVal = v20CleanFractions.isEmpty ? nil : Stats.mean(v20CleanFractions)
+            let qualifiedOptCov = Double(qualifiedV20.count) / total
+            let optArtifact: FeatureArtifactStatus = {
+                if v20Rows.contains(where: { $0.hasConflictingFrames || $0.saturatedSamples > 0 }) { return .opticalSaturation }
+                if v20Rows.contains(where: { $0.sampleRateHz != 25 }) { return .unsupportedSampleRate }
+                if v20Rows.contains(where: { $0.flatlineSlots > 0 }) { return .flatline }
+                return optVal == nil ? .missingData : .clean
+            }()
+            return PhysiologicalFeature<Double>(
+                deviceID: deviceID,
+                archiveRevision: archiveRevision,
+                observedAtUnix: qualifiedV20.last?.unix,
+                revision: .v20OpticalPPG,
+                physicalUnit: "ratio",
+                value: optVal,
+                signalQuality: optVal,
+                coverageFraction: qualifiedOptCov,
+                freshnessSeconds: 0,
+                artifactStatus: optArtifact,
+                calibrationStatus: .validatedCandidate,
+                confidence: optVal.map { value in
+                    guard optArtifact == .clean else { return .low }
+                    return value >= 0.8 && qualifiedOptCov >= 0.5 ? .high : .moderate
+                } ?? .unavailable
+            )
+        }
+
         func queryDailyWindow(
             expectedDeviceID: String,
             startUnix: Int,
@@ -981,7 +987,7 @@ enum PhysiologicalFeatureProvider {
                 $0.wearing && $0.spo2CandidateKind == .pct && $0.opticalSaturated != true
             }.compactMap(\.spo2CandidatePct).map(Double.init)
             let v20Rows = range.compactMap { v20ByUnix[$0] }
-            let v20Qual = v20Rows.compactMap(\.validFraction)
+            let opticalFeature = qualifiedV20OpticalQuality(v20Rows, total: width)
             let imuRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedCenteredAccelerationRMSG != nil }
             let ecgCount = range.filter { ecgByUnix[$0] != nil }.count
 
@@ -1001,17 +1007,7 @@ enum PhysiologicalFeatureProvider {
                     calibrationStatus: .calibrated,
                     confidence: temps.count >= 300 ? .high : (temps.isEmpty ? .unavailable : .low)
                 ),
-                opticalQuality: PhysiologicalFeature(
-                    deviceID: deviceID, archiveRevision: archiveRevision, observedAtUnix: v20Rows.last?.unix,
-                    revision: .v20OpticalPPG, physicalUnit: "ratio",
-                    value: v20Qual.isEmpty ? nil : Stats.mean(v20Qual),
-                    signalQuality: v20Qual.isEmpty ? nil : Stats.mean(v20Qual),
-                    coverageFraction: Double(v20Rows.count) / width,
-                    freshnessSeconds: 0,
-                    artifactStatus: v20Qual.isEmpty ? .missingData : .clean,
-                    calibrationStatus: .validatedCandidate,
-                    confidence: v20Rows.isEmpty ? .unavailable : .moderate
-                ),
+                opticalQuality: opticalFeature,
                 spo2CandidatePct: PhysiologicalFeature(
                     deviceID: deviceID, archiveRevision: archiveRevision, observedAtUnix: v18Rows.last?.unix,
                     revision: .v18Biometric, physicalUnit: "pct",
@@ -1021,7 +1017,7 @@ enum PhysiologicalFeatureProvider {
                     freshnessSeconds: 0,
                     artifactStatus: spo2.isEmpty ? .missingData : .clean,
                     calibrationStatus: .uncalibratedRaw,
-                    confidence: .low
+                    confidence: spo2.isEmpty ? .unavailable : .low
                 ),
                 imuActiveSeconds: imuRows.filter { $0.centeredAccelerationRMSG >= 0.08 }.count,
                 ecgObservationSeconds: ecgCount
