@@ -22,19 +22,31 @@ Audited `STRAP-diagnostics-6A13A522-505D-4CE3-A315-18B4A51DCFCB.zip` (`history.s
 | **Awake** | 63.2 min | **13.1%** of in-bed | 12.6% | 6.1% |
 | **Asleep / In-Bed** | 406.8 / 470.2 min | — | — | — |
 
-## 3. Full 23-Night Historical Replay & Failure-Mode Diagnosis
+## 3. Corrected Swift-Parity 26-Night Same-Night Replay (`my_whoop_data_2026_12_12.zip`)
 
-Replayed all 23 retained nights (`2026-11-17` through `2026-12-10`) through Production **V1**, Shadow **V4 Quality-Gated (`V4_QG`)**, and Shadow **V5 (`candidateV5`)**:
+Following independent review, Python `stage_sleep_shadow` was aligned 1-to-1 with Swift `SleepStager.swift` (`preferRecord` deduplication, `strictRRContinuity`, 210 s RR/RSA windows, `observedMotionFraction` with `dynamicAccelG >= 0.12`, `motionQuiescent`, `robustHRReference`, `qualifiedRMSSD`, and sustained active `sleepState == 3` override requiring `>= 10` consecutive `>= 80%` state-3 epochs with active motion). Epoch-by-epoch parity is verified in both `tests/test_sleep_stage_v5_shadow.py` and `ios/StrapTests/SleepStagerV5ShadowTests.swift` on an identical 360-epoch fixture.
 
-### Aggregate Results (21 Main Nights `>= 3h` vs 322-Night WHOOP Personal Reference)
+Using the fresh WHOOP export (`my_whoop_data_2026_12_12.zip`, `2026-10-24` through `2026-12-12`), **all 26 overlapping main nights** (`2026-11-17` through `2026-12-12`, 100% V18 coverage, 0 unmatched, 0 naps in window) were replayed on exact WHOOP sleep windows with a pre-reserved chronological **6-night held-out set (`2026-12-07`–`2026-12-12`)**. Note: WHOOP exports do not include timestamped epoch-level stages, so per-night stage-duration MAE, median AE, and systematic bias are reported rather than epoch-level kappa/F1. The earlier 322-night WHOOP export (`2025-09-21`–`2026-11-10`) is treated strictly as a historical benchmark, not ground truth.
 
-| Model | Deep (% asleep) | REM (% asleep) | Light (% asleep) | Wake (% in-bed) | Deep Bouts (`<3m`) | REM Bouts (`<3m`) | Transitions/hr |
+### All 26 Matched Main Nights (Per-Night Stage Duration Error vs Same-Night WHOOP, minutes)
+
+| Model | Deep MAE / MedAE / Bias | REM MAE / MedAE / Bias | Light MAE / MedAE / Bias | Awake MAE / MedAE / Bias | Deep Bouts | REM Bouts | Trans/hr |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **WHOOP Ref (322 nights)** | **25.9%** | **22.9%** | **51.3%** | **13.1%** | — | — | — |
-| **V1 (Production)** | 23.7% (-2.2%) | 30.3% (+7.4%) | 46.0% (-5.3%) | **6.9%** (-6.2%) | 5.2 (0.0) | 8.7 (0.9) | 7.5 |
-| **V4_QG (Existing Shadow)** | 25.8% (-0.1%) | **33.0%** (+10.1%) | **41.2%** (-10.1%) | 13.7% (+0.6%) | 5.7 (0.2) | **12.0** (1.7) | 9.5 |
-| **V4_QG (no state-3 wake)** | 25.6% (-0.3%) | 32.0% (+9.1%) | 42.4% (-8.9%) | **8.6%** (-4.5%) | 5.8 (0.0) | 12.6 (1.9) | 10.0 |
-| **V5 Shadow (`candidateV5`)** | **25.4%** (-0.5%) | **24.8%** (+1.9%) | **49.9%** (-1.4%) | **14.1%** (+1.0%) | **5.6** (0.2) | **8.6** (0.8) | **9.0** |
+| **V1 (Production)** | 16.5 / 13.5 / -12.7 | 20.9 / 17.4 / +15.6 | 20.9 / 16.3 / +2.5 | 8.9 / 5.6 / -5.0 | 5.5 | 9.4 | 7.8 |
+| **V4Q (Shadow)** | **15.4** / 10.5 / -11.9 | 21.1 / 16.7 / +16.9 | **18.9** / 16.3 / -6.6 | **8.6** / 6.8 / +2.1 | 6.0 | 11.5 | 9.6 |
+| **V5 (Shadow)** | 15.9 / 10.5 / -12.0 | **19.2** / 18.2 / **-11.4** | **23.3** / 16.9 / **+20.1** | 9.7 / 8.0 / +3.6 | 5.8 | **7.7** | 9.1 |
+
+### Held-Out 6 Main Nights (`2026-12-07`–`2026-12-12`, Reserved Before Evaluation)
+
+| Model | Deep MAE / MedAE / Bias | REM MAE / MedAE / Bias | Light MAE / MedAE / Bias | Awake MAE / MedAE / Bias |
+|---|---:|---:|---:|---:|
+| **V1 (Production)** | 21.7 / 22.0 / -18.8 | 23.8 / 20.2 / +12.9 | **10.8** / 7.8 / +5.7 | **6.4** / 5.6 / +0.8 |
+| **V4Q (Shadow)** | **20.8** / 21.2 / -19.4 | 20.5 / 18.0 / +13.2 | 17.1 / 17.4 / +0.1 | 7.4 / 8.0 / +6.6 |
+| **V5 (Shadow)** | **20.8** / 21.2 / -19.4 | **18.8** / 13.0 / -15.2 | **26.8** / 25.4 / +26.8 | 10.2 / 10.5 / +8.2 |
+
+### Key Conclusion: Keep V5 Shadow-Only (Do Not Promote)
+- Once Swift-exact `strictRRContinuity` and sustained active `sleepState == 3` parity were restored, **V5 over-corrected REM** (flipping bias from `+16.9 min` to `-11.4 min` overall and `-15.2 min` on held-out) and **regressed Light MAE** (`18.9 -> 23.3 min` overall; `10.8 -> 26.8 min` on held-out) and Awake MAE (`6.4 -> 10.2 min` on held-out).
+- **V5 therefore remains strictly shadow-only** and is **not** promoted to production. Production V1 remains untouched.
 
 ### Root-Cause Findings Across All Six Audit Axes
 
