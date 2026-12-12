@@ -2,9 +2,30 @@ import SwiftUI
 
 /// A timestamped plot: no line joins missing minute buckets.
 struct SleepHeartRateChart: View {
-    let session: SleepSession
+    let domain: SleepTimeDomain
+    private let readings: [SleepHRPoint]
+    private let segments: [[SleepHRPoint]]
+    private let low: Double
+    private let high: Double
+    private let compact: Bool
+
+    init(domain: SleepTimeDomain, heartRate: [SleepHRPoint], compact: Bool = false) {
+        self.domain = domain
+        self.compact = compact
+        let points = heartRate.map { (unix: $0.unix, bpm: $0.bpm) }
+        let indices = Self.sanitizedIndices(points, start: domain.startUnix, end: domain.endUnix - 1)
+        readings = indices.map { heartRate[$0] }
+        segments = Self.plotSegments(points, indices: indices).map { $0.map { heartRate[$0] } }
+        let bounds = indices.reduce(into: (low: 30.0, high: 110.0)) { range, index in
+            range.low = min(range.low, points[index].bpm - 2)
+            range.high = max(range.high, points[index].bpm + 2)
+        }
+        low = floor(bounds.low)
+        high = ceil(bounds.high)
+    }
+
     static func sanitizedIndices(_ points: [(unix: Int, bpm: Double)], start: Int, end: Int) -> [Int] {
-        guard end > start else { return [] }
+        guard end >= start else { return [] }
         return points.indices.filter { index in
             let point = points[index]
             return point.unix >= start && point.unix <= end
@@ -51,72 +72,76 @@ struct SleepHeartRateChart: View {
         }
     }
 
-    var body: some View {
-        let points = session.heartRate.map { (unix: $0.unix, bpm: $0.bpm) }
-        let indices = Self.sanitizedIndices(points, start: session.startUnix, end: session.endUnix)
-        let low = min(30, floor((indices.map { points[$0].bpm }.min() ?? 30) - 2))
-        let high = max(110, ceil((indices.map { points[$0].bpm }.max() ?? 110) + 2))
-        let segments = Self.plotSegments(points, indices: indices)
-        return VStack(spacing: 4) {
-            HStack(spacing: 8) {
-                VStack {
-                    Text(String(format: "%.0f", high))
-                    Spacer()
-                    Text(String(format: "%.0f", (high + low) / 2))
-                    Spacer()
-                    Text(String(format: "%.0f", low))
-                }
-                .font(StrapTypography.body(9))
-                .foregroundStyle(Color.appMuted)
-                .frame(width: 25)
-                GeometryReader { geometry in
-                    ZStack {
-                        Path { path in
-                            for x in [CGFloat.zero, geometry.size.width] {
-                                path.move(to: CGPoint(x: x, y: 0))
-                                path.addLine(to: CGPoint(x: x, y: geometry.size.height))
-                            }
-                        }
-                        .stroke(Color.appMuted.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
-                        Path { path in
-                            for fraction in [0.0, 0.5, 1.0] {
-                                let y = geometry.size.height * CGFloat(fraction)
-                                path.move(to: CGPoint(x: 0, y: y))
-                                path.addLine(to: CGPoint(x: geometry.size.width, y: y))
-                            }
-                        }.stroke(Color.appLine, lineWidth: 1)
-                        Path { path in
-                            let span = max(1, Double(session.endUnix) - Double(session.startUnix))
-                            for segment in segments {
-                                for (offset, index) in segment.enumerated() {
-                                    let point = points[index]
-                                    let x = geometry.size.width * CGFloat((Double(point.unix) - Double(session.startUnix)) / span)
-                                    let y = geometry.size.height * CGFloat(1 - (point.bpm - low) / max(1, high - low))
-                                    let position = CGPoint(x: x, y: y)
-                                    if offset == 0 { path.move(to: position) }
-                                    else { path.addLine(to: position) }
-                                }
-                            }
-                        }.stroke(Color.appSleep, lineWidth: 1.2)
-                    }
-                }
-            }.frame(height: 160)
-            HStack {
-                Text(clock(session.startUnix))
-                Spacer()
-                Text(clock(session.endUnix))
-            }
-            .font(StrapTypography.metric(10))
-            .foregroundStyle(Color.appFG)
+    /// Saved timestamps mark the beginning of observed minute buckets. Look up
+    /// the original bucket rather than the nearest drawn or reduced point.
+    static func bpm(at unix: Int, readings: [SleepHRPoint]) -> Double? {
+        var lower = 0
+        var upper = readings.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if readings[middle].unix <= unix { lower = middle + 1 }
+            else { upper = middle }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Sleep heart rate, \(clock(session.startUnix)) to \(clock(session.endUnix)), \(indices.count) in-window recorded minute buckets. Missing intervals are gaps.")
+        guard lower > 0, readings[lower - 1].unix / 60 == unix / 60 else { return nil }
+        return readings[lower - 1].bpm
     }
 
-    private func clock(_ unix: Int) -> String {
-        let formatter = DateFormatter()
-        formatter.timeZone = .current
-        formatter.dateFormat = "h:mm a"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
+    var body: some View {
+        if readings.isEmpty {
+            EmptyState(title: "Overnight heart rate unavailable", detail: "Heart rate appears when recorded samples cover the sleep window.")
+        } else {
+            SleepTimePlot(domain: domain, title: "Overnight heart rate", identifier: "sleep.heartRate",
+                          height: compact ? AppLayout.sleepMainHeartRatePlotHeight : AppLayout.sleepHeartRatePlotHeight,
+                          showsHeading: !compact,
+                          axisWidth: compact ? AppLayout.sleepHeartRateAxisWidth : AppLayout.sleepChartAxisWidth) { unix in
+                Self.bpm(at: unix, readings: readings).map { "\(Int($0.rounded())) bpm" } ?? "No reading"
+            } axis: {
+                VStack(alignment: .trailing) {
+                    Text(compact ? "\(Int(high))" : "\(Int(high)) bpm")
+                    Spacer()
+                    Text("\(Int((high + low) / 2))")
+                    Spacer()
+                    Text("\(Int(low))")
+                }
+                .font(StrapTypography.metric(10))
+                .foregroundStyle(Color.appMuted)
+            } plot: {
+                Canvas { context, size in
+                    var guides = Path()
+                    for fraction in [0.0, 0.5, 1.0] {
+                        let y = size.height * fraction
+                        guides.move(to: CGPoint(x: 0, y: y))
+                        guides.addLine(to: CGPoint(x: size.width, y: y))
+                    }
+                    context.stroke(guides, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
+
+                    if compact {
+                        var bounds = Path()
+                        for x in [0.0, size.width] {
+                            bounds.move(to: CGPoint(x: x, y: 0))
+                            bounds.addLine(to: CGPoint(x: x, y: size.height))
+                        }
+                        context.stroke(bounds, with: .color(Color.appMuted.opacity(0.6)),
+                                       style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                    }
+
+                    var path = Path()
+                    var dots = Path()
+                    for segment in segments {
+                        for (index, point) in segment.enumerated() {
+                            let x = size.width * domain.fraction(at: point.unix)
+                            let y = size.height * (1 - (point.bpm - low) / (high - low))
+                            let position = CGPoint(x: x, y: y)
+                            if segment.count == 1 {
+                                dots.addEllipse(in: CGRect(x: x - 1.5, y: y - 1.5, width: 3, height: 3))
+                            } else if index == 0 { path.move(to: position) }
+                            else { path.addLine(to: position) }
+                        }
+                    }
+                    context.stroke(path, with: .color(.appSleep), lineWidth: StrapDesign.Chart.lineWidth)
+                    context.fill(dots, with: .color(.appSleep))
+                }
+            }
+        }
     }
 }

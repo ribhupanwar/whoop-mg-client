@@ -1,0 +1,35 @@
+{
+  "base_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "branch": "fix/sleep-recording-reliability",
+  "run_scope": "local Python protocol suite; not CI matrix or native iOS",
+  "command": [
+    "python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "tests",
+    "-t",
+    "."
+  ],
+  "python": "3.12.16 (main, Oct 26 2026, 14:08:45) [Clang 23.1.3 ]",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "exit_code": 0,
+  "tests": 840,
+  "skipped": 2,
+  "expected_failures": 7,
+  "elapsed_seconds": 58.247,
+  "log_sha256": "5138e212b4334aae88d77796e21491ee69609a111cb61c6d41d1427eaf413c17",
+  "working_swift_hashes": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+    "ios/Strap/Analysis/CaptureAnalysis.swift": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab",
+    "ios/Strap/Analysis/HealthMonitor.swift": "054304d92aff8bdc1d6bef1ac43911dff68daa23b020339f2c9a81a5b8c85192",
+    "ios/Strap/Analysis/Respiration.swift": "10784ce5789eab64fceca94a10c117547fc0bc67016599176885f7d5c3057f07",
+    "ios/Strap/Analysis/SleepDetect.swift": "2497b919449393d6ef9a16c302d3e69936a9f91ba1651e954ce16267643889cc",
+    "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+    "ios/Strap/Analysis/WhoopImportedHistory.swift": "c2bfffe1aecce4b6eac0239a0e3636ae666ed6ea76141042c5159e259df3e71e",
+    "ios/Strap/Band/BandLink.swift": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff",
+    "ios/Strap/HealthView.swift": "e0cfd607e4e60161629476cecec7613fec3fe6112255b93e266f5f6eb48a421a"
+  },
+  "recorded_utc": "2026-12-07T14:41:14.456885+00:00"
+}

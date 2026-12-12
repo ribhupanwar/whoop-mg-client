@@ -16,16 +16,16 @@ final class HomeScoreRingTests: XCTestCase {
         XCTAssertTrue(scrollingContent.exists)
         for _ in 0..<3 where !compactSleep.exists { scrollingContent.swipeUp() }
         XCTAssertTrue(compactSleep.waitForExistence(timeout: 5))
-        // SwiftUI may retain off-screen buttons in the accessibility tree.
-        // What matters is that the scrolled-away Profile control cannot be
-        // tapped while compact scores are displayed.
+        // Owner reference shows a persistent first row above the mini scores.
+        // Keep all three controls reachable instead of hiding them on scroll.
         let profile = app.buttons["Profile"]
-        let profileNotHittable = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "isHittable == false"),
-            object: profile
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [profileNotHittable], timeout: 5), .completed,
-                       "Profile control must be off-screen when compact scores are visible")
+        let date = app.staticTexts["home.today"]
+        let device = app.buttons["home.deviceSettings"]
+        for control in [profile, date, device] {
+            XCTAssertTrue(control.exists)
+            XCTAssertTrue(control.isHittable)
+            XCTAssertLessThanOrEqual(control.frame.maxY, compactSleep.frame.minY + 1)
+        }
         capture("Home compact scores", in: app)
 
         for _ in 0..<4 where compactSleep.exists { scrollingContent.swipeDown() }
@@ -78,7 +78,7 @@ final class HomeScoreRingTests: XCTestCase {
         XCTAssertTrue(device.waitForExistence(timeout: 15))
         XCTAssertTrue(device.isHittable)
         device.tap()
-        XCTAssertTrue(app.staticTexts["DEVICE SETTINGS"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["DEVICE SETTINGS"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["STATUS"].waitForExistence(timeout: 5))
         capture("Device settings status", in: app)
     }

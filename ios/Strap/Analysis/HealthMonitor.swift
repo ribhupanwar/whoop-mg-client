@@ -12,6 +12,7 @@ struct HealthReading {
     var nightlyTemperatureCandidate: Double? = nil
     // Research-only candidate; deliberately excluded from measured vital counts.
     var nightlyOxygenCandidate: Double? = nil
+    var unavailableReason: String? = nil
     var verifiedWithinRange: Bool { status == .withinRange }
     var statusText: String {
         switch status {
@@ -53,8 +54,70 @@ struct HealthReading {
     var monitorValueText: String? {
         value.map { String(format: monitorNumberFormat, $0) }
     }
+    /// Presentation of the qualified V18 research candidate only. This is
+    /// deliberately separate from monitorValueText and the measured value.
+    /// A percentage-like wire byte is not a calibrated saturation reading.
+    private var oxygenCandidateForDisplay: Double? {
+        guard vital == .oxygen, status == .candidate, value == nil, reference == nil,
+              let candidate = nightlyOxygenCandidate, candidate.isFinite,
+              (70...100).contains(candidate) else { return nil }
+        return candidate
+    }
+
+    var oxygenCandidateDisplayText: String? {
+        oxygenCandidateForDisplay.map { String(format: "%.1f", $0) }
+    }
+
+    /// Round only the prominent card value, directly from the saved estimate.
+    /// Keep fractional precision for diagnostic details and historical evidence.
+    var roundedOxygenCandidateDisplayText: String? {
+        oxygenCandidateForDisplay.map { String(Int($0.rounded())) }
+    }
+
+    // Compare a band-derived temperature deviation only with its own
+    // qualified personal history. These presentation flags deliberately do
+    // not promote a sensor estimate into a clinically verified vital.
+    private var temperatureComparisonRange: ClosedRange<Double>? {
+        guard vital == .temperature, status == .candidate, baselineDays >= 7,
+              let nightly = nightlyTemperatureCandidate, nightly.isFinite,
+              (20...43).contains(nightly), let value, value.isFinite,
+              let reference, reference.lowerBound.isFinite,
+              reference.upperBound.isFinite else { return nil }
+        return reference
+    }
+
+    private func signedTemperatureText(_ number: Double) -> String {
+        String(format: "%+.1f", abs(number) < 0.05 ? 0.0 : number)
+    }
+
+    var temperatureDeltaDisplayText: String? {
+        guard temperatureComparisonRange != nil, let value else { return nil }
+        return signedTemperatureText(value)
+    }
+
+    var monitorTemperatureWithinRange: Bool {
+        guard let range = temperatureComparisonRange, let value else { return false }
+        return range.contains(value)
+    }
+
+    var monitorTemperatureOutsideRange: Bool {
+        temperatureComparisonRange != nil && !monitorTemperatureWithinRange
+    }
+
     var monitorStatusText: String {
-        if status == .candidate { return "Unverified estimate" }
+        if vital == .temperature, let range = temperatureComparisonRange, let value {
+            let low = signedTemperatureText(range.lowerBound)
+            let high = signedTemperatureText(range.upperBound)
+            if range.contains(value) { return "within \(low) to \(high)" }
+            // Keep full precision for classification. A rounded value equal
+            // to a boundary must not be paired with a contradictory inequality.
+            let shown = signedTemperatureText(value)
+            if value < range.lowerBound {
+                return shown == low ? "Below personal range" : "low < \(low)"
+            }
+            return shown == high ? "Above personal range" : "high > \(high)"
+        }
+        if status == .candidate { return vital == .oxygen || vital == .temperature ? "Band estimate" : "Unverified estimate" }
         guard let value, let reference else { return statusText }
         let format = monitorNumberFormat
         let low = String(format: format, reference.lowerBound)
@@ -74,6 +137,7 @@ struct HealthReading {
     }
     var referenceText: String {
         if vital == .oxygen { return "Research estimate only — not a validated oxygen reading" }
+        if value == nil, let unavailableReason { return unavailableReason }
         guard let reference else { return "Personal baseline: \(baselineDays)/7 prior nights" }
         let format = vital == .temperature ? "%+.1f to %+.1f °C" :
             (vital == .respiration ? "%.1f–%.1f rpm" : (vital == .rhr ? "%.0f–%.0f bpm" : "%.0f–%.0f ms"))
@@ -81,8 +145,147 @@ struct HealthReading {
     }
 }
 
+/// Phase 5 upstream SpO2 evidence & calibration blocker assessment. Never assumes
+/// single-channel PPG sufficiency, invents a ratio-of-ratios calibration curve, or
+/// hardcodes normal oxygen values.
+struct OxygenPipelineAssessment: Equatable, Codable {
+    enum CalibrationProvenance: String, Codable, Equatable {
+        case hardwareDerivedCandidate
+        case multipleEmitterConfigsUnverifiedWavelengths
+        case singleEmitterConfigInsufficient
+        case blockedNoQualifiedOpticalSignal
+    }
+
+    let deviceID: String
+    let archiveRevision: Int
+    let sleepSessionID: String?
+    let v18CandidatePct: Double?
+    let v18QualifiedSeconds: Int
+    let v20ActiveSeconds: Int
+    let v20DistinctEmitterConfigs: Int
+    let v20SaturatedOrFlatlineSeconds: Int
+    let quietContactConfirmedSeconds: Int
+    let calibrationProvenance: CalibrationProvenance
+    let confidence: FeatureConfidence
+    let wavelengthMappingVerified: Bool
+    let blocker: String
+
+    func belongsTo(deviceID: String?, archiveRevision: Int?, sleepSessionID: String?) -> Bool {
+        guard let sleepSessionID, self.sleepSessionID == sleepSessionID else { return false }
+        if let deviceID, !deviceID.isEmpty, self.deviceID != deviceID { return false }
+        if let archiveRevision, self.archiveRevision != archiveRevision { return false }
+        return true
+    }
+
+    static func assess(
+        day: DayMetrics?,
+        session: SleepSession?,
+        samples: [V18Sample],
+        provider: PhysiologicalFeatureProvider.Snapshot? = nil,
+        deviceID: String? = nil
+    ) -> OxygenPipelineAssessment {
+        let sessionSamples: [V18Sample]
+        if let session {
+            sessionSamples = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+        } else {
+            sessionSamples = samples
+        }
+        let highSignal = OxygenHighSignalEvidence.calculate(sessionSamples)
+
+        var v20Active = 0
+        var maxEmitterConfigs = 0
+        var v20ArtifactSeconds = 0
+        var quietConfirmed = 0
+
+        if let provider, let deviceID,
+           provider.isAuthorized(expectedDeviceID: deviceID),
+           provider.clockReliable {
+            let start = session?.startUnix ?? (provider.v20ByUnix.keys.min() ?? 0)
+            let end = session?.endUnix ?? ((provider.v20ByUnix.keys.max() ?? 0) + 1)
+            if end > start {
+                for unix in start..<end {
+                    if let v20 = provider.v20ByUnix[unix] {
+                        v20Active += 1
+                        maxEmitterConfigs = max(maxEmitterConfigs, v20.distinctEmitterConfigs)
+                        if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 || v20.hasConflictingFrames {
+                            v20ArtifactSeconds += 1
+                        }
+                        // Never treat missing wear or missing motion as proof of a motion-free optical window.
+                        guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
+                        let hasMeasuredMotion = v18.dynamicAccelG != nil
+                            || provider.imuByUnix[unix] != nil
+                            || provider.v22ByUnix[unix]?.accelCenteredRMSG != nil
+                        guard hasMeasuredMotion else { continue }
+                        let quietV18 = v18.dynamicAccelG.map { $0 <= 0.02 } ?? true
+                        let quietIMU = provider.imuByUnix[unix].map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
+                        let quietV22 = provider.v22ByUnix[unix]?.accelCenteredRMSG.map { $0 <= 0.025 } ?? true
+                        if quietV18 && quietIMU && quietV22 && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 && !v20.hasConflictingFrames {
+                            quietConfirmed += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Use the same V2 recipe as daily persistence. A partial set of
+        // seconds from separate, unqualified bursts cannot authorize a value
+        // or borrow a candidate from a previous analysis snapshot.
+        let consistentCandidatePct = highSignal.candidateMedian
+
+        let provenance: CalibrationProvenance
+        let confidence: FeatureConfidence
+        let blocker: String
+
+        if let provider, !provider.clockReliable {
+            provenance = .blockedNoQualifiedOpticalSignal
+            confidence = .unavailable
+            blocker = "Band clock unreliable during capture; oxygen candidate assessment blocked"
+        } else if maxEmitterConfigs >= 2 && quietConfirmed > 0 {
+            provenance = .multipleEmitterConfigsUnverifiedWavelengths
+            confidence = .low
+            blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
+        } else if consistentCandidatePct != nil && highSignal.acceptedWindows > 0 {
+            provenance = .hardwareDerivedCandidate
+            confidence = .low
+            blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
+        } else if v20Active > 0 && maxEmitterConfigs < 2 {
+            provenance = .singleEmitterConfigInsufficient
+            confidence = .unavailable
+            blocker = "Single V20 emitter config observed; calibrated SpO2 requires verified dual-wavelength red/IR channels"
+        } else {
+            provenance = .blockedNoQualifiedOpticalSignal
+            confidence = .unavailable
+            blocker = "No qualified resting multi-emitter optical window or calibration model available"
+        }
+
+        return OxygenPipelineAssessment(
+            deviceID: deviceID ?? provider?.deviceID ?? "",
+            archiveRevision: provider?.archiveRevision ?? 0,
+            sleepSessionID: session?.lifecycleID,
+            v18CandidatePct: consistentCandidatePct,
+            v18QualifiedSeconds: highSignal.acceptedWindowSeconds,
+            v20ActiveSeconds: v20Active,
+            v20DistinctEmitterConfigs: maxEmitterConfigs,
+            v20SaturatedOrFlatlineSeconds: v20ArtifactSeconds,
+            quietContactConfirmedSeconds: quietConfirmed,
+            calibrationProvenance: provenance,
+            confidence: confidence,
+            wavelengthMappingVerified: false,
+            blocker: blocker
+        )
+    }
+}
+
 struct HealthMonitorSnapshot {
+    /// `current`: values come from the session's own saved analysis.
+    /// `recalculating`: analysis or upgrade reconciliation is active. Any
+    /// visible readings still belong to the exact session; missing readings
+    /// remain unavailable until evidence arrives.
+    enum Freshness: Equatable { case current, recalculating }
     let readings: [HealthReading]
+    var freshness: Freshness = .current
+    var oxygenAssessment: OxygenPipelineAssessment? = nil
+    var respiratoryAssessment: RespiratoryEvidenceSummary? = nil
     subscript(_ vital: HealthVital) -> HealthReading { readings.first { $0.vital == vital }! }
     var withinCount: Int { readings.filter(\.verifiedWithinRange).count }
     var availableCount: Int { readings.filter { $0.value != nil }.count }
@@ -92,15 +295,47 @@ struct HealthMonitorSnapshot {
 /// Data availability, clinical validation and an in-range result are distinct.
 enum HealthMonitor {
     static func make(days: [DayMetrics], session: SleepSession?,
-                     calendar: Calendar = .current) -> HealthMonitorSnapshot {
-        let key = session.map { JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar) }
-        let current = days.first {
-            $0.dateKey == key && $0.state == "sleep" && $0.sleepStartUnix == session?.startUnix
-                && $0.sleepEndUnix == session.map { $0.endUnix - 1 }
+                     analyzing: Bool = false,
+                     calendar: Calendar = .current,
+                     oxygenAssessment: OxygenPipelineAssessment? = nil,
+                     respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
+                     dailyVitals: DailyMetricPresentation? = nil) -> HealthMonitorSnapshot {
+        let recordedCalendar = session.map {
+            SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
+        } ?? calendar
+        let key = session.map {
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: recordedCalendar)
         }
-        let prior = days.filter { $0.state == "sleep" && $0.dateKey < (key ?? "") }
+        let fallbackKey = session.map {
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar)
+        }
+        // A day's vitals belong to the exact sleep window they were calculated
+        // from. Analysis in progress never widens this match: a same-date row
+        // with different (or unknown) bounds can hold HRV, RHR, respiration,
+        // temperature and oxygen from a superseded window.
+        func belongsToSession(_ day: DayMetrics) -> Bool {
+            guard day.state == "sleep", let session,
+                  let start = day.sleepStartUnix, let end = day.sleepEndUnix else { return false }
+            return start == session.startUnix && end == session.endUnix - 1
+        }
+        let matching = days.filter(belongsToSession)
+        // Prefer the recorded wake date; a legacy/full-analysis row may have
+        // been keyed in the supplied calendar. Exact physical bounds are still
+        // mandatory, so this fallback cannot select another night's values.
+        let current = matching.first { $0.dateKey == key }
+            ?? matching.first { $0.dateKey == fallbackKey }
+        let prior = days.filter {
+            $0.state == "sleep" && $0.dateKey < (key ?? "") && !belongsToSession($0)
+        }
         let readings = HealthVital.allCases.map { vital -> HealthReading in
-            let value = current.flatMap { measurement($0, vital: vital) }
+            let value: Double?
+            if let dailyVitals, vital == .hrv {
+                value = dailyVitals.hrv
+            } else if let dailyVitals, vital == .rhr {
+                value = dailyVitals.rhr
+            } else {
+                value = current.flatMap { measurement($0, vital: vital) }
+            }
             let qualified = prior.filter { measurement($0, vital: vital) != nil }
             let distinct = Dictionary(qualified.map { ($0.dateKey, $0) }, uniquingKeysWith: { earlier, later in
                 // A duplicate saved night must not depend on enumeration order.
@@ -121,8 +356,10 @@ enum HealthMonitor {
             if vital == .oxygen {
                 // Expose only the saved same-night candidate, separately from
                 // the unavailable measured value. Never classify its range.
+                let oxyBlocker = oxygenAssessment?.blocker
                 return HealthReading(vital: vital, value: nil, status: value == nil ? .unavailable : .candidate,
-                                     baselineDays: values.count, reference: nil, nightlyOxygenCandidate: value)
+                                     baselineDays: values.count, reference: nil,
+                                     nightlyOxygenCandidate: value, unavailableReason: oxyBlocker)
             }
             if vital == .temperature {
                 let delta = value.flatMap { reading in center.map { reading - $0 } }
@@ -134,36 +371,36 @@ enum HealthMonitor {
             let status: HealthReading.Status
             if let value { status = range.map { $0.contains(value) ? .withinRange : .outsideRange } ?? .calibrating }
             else { status = .unavailable }
-            return HealthReading(vital: vital, value: value, status: status, baselineDays: values.count, reference: range)
+            let reason: String? = vital == .respiration && value == nil
+                ? (current?.respiratoryReason ?? respiratoryAssessment?.safeFallbackReason)
+                : nil
+            return HealthReading(vital: vital, value: value, status: status,
+                                 baselineDays: values.count, reference: range, unavailableReason: reason)
         }
-        return HealthMonitorSnapshot(readings: readings)
+        return HealthMonitorSnapshot(readings: readings,
+                                     freshness: analyzing ? .recalculating : .current,
+                                     oxygenAssessment: oxygenAssessment,
+                                     respiratoryAssessment: respiratoryAssessment)
     }
 
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {
         let value: Double?
         switch vital {
-        case .rhr:
-            guard (day.restingHRWindowSeconds ?? day.hrvWindowSeconds) >= 300 else { return nil }
-            value = day.restingHR
-        case .hrv:
-            guard day.hrvWindowSeconds >= 300 else { return nil }
-            value = day.lnRMSSD.map { exp($0) }
+        case .rhr: return DailyMetricPresentation.qualifiedRHR(day)
+        case .hrv: return DailyMetricPresentation.qualifiedHRV(day)
         case .respiration:
             guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
             value = day.respiratoryRate
         case .temperature:
-            guard day.sleepDurationReliable == true, (day.skinTemperatureSeconds ?? 0) >= 300,
-                  day.skinTemperatureSource == NightTemperature.source else { return nil }
-            value = day.skinTemperatureC
-        case .oxygen: value = day.oxygenCandidatePct
+            value = day.qualifiedSkinTemperature
+        case .oxygen: value = day.qualifiedOxygenCandidate
         }
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {
-        case .rhr: return (35...220).contains(value) ? value : nil
+        case .rhr, .hrv: return value
         case .respiration: return (8...25).contains(value) ? value : nil
         case .temperature: return (20...43).contains(value) ? value : nil
         case .oxygen: return (70...100).contains(value) ? value : nil
-        case .hrv: return value
         }
     }
 }

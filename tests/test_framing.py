@@ -137,6 +137,48 @@ class TestReassembler(unittest.TestCase):
         self.assertEqual(reasm.feed(bytes(bad) + good), [pad_inner(b"\x28\x00\x01")])
         self.assertGreaterEqual(reasm.bad_frames, 1)
 
+    def test_crc_valid_unknown_format_does_not_hold_following_good_frame(self):
+        header = bytearray(GEN5_PROFILE.build_header(32000))
+        header[1] = 0x02
+        header[6:8] = crc16_modbus(bytes(header[:6])).to_bytes(2, "little")
+        good = build_frame(b"next", GEN5_PROFILE)
+        for split in range(len(header + good) + 1):
+            with self.subTest(split=split):
+                reasm = FrameReassembler(GEN5_PROFILE)
+                stream = bytes(header) + good
+                actual = reasm.feed(stream[:split]) + reasm.feed(stream[split:])
+                self.assertEqual(actual, [b"next"])
+                self.assertEqual(reasm.pending, 0)
+                self.assertEqual(reasm.unsupported_format_headers, 1)
+
+    def test_crc_valid_invalid_length_does_not_hold_following_good_frame(self):
+        good = build_frame(b"next", GEN5_PROFILE)
+        for declared in (0, 4, 7, 9, 32001, 65532):
+            with self.subTest(declared=declared):
+                header = GEN5_PROFILE.build_header(declared)
+                reasm = FrameReassembler(GEN5_PROFILE)
+                self.assertEqual(reasm.feed(header + good), [b"next"])
+                self.assertEqual(reasm.pending, 0)
+
+    def test_supported_long_frame_does_not_resync_on_embedded_valid_frame(self):
+        embedded = build_frame(b"next", GEN5_PROFILE)
+        inner = b"\x2f\x01\x12\x00" + embedded + bytes(31976)
+        frame = build_frame(inner, GEN5_PROFILE)
+        self.assertEqual(GEN5_PROFILE.declared_len(frame), 32000)
+        reasm = FrameReassembler(GEN5_PROFILE)
+        self.assertEqual(reasm.feed(frame[:28]), [])
+        self.assertEqual(reasm.pending, 28)
+        self.assertEqual(reasm.feed(frame[28:]), [inner])
+        self.assertEqual(reasm.pending, 0)
+
+    def test_gen4_length_byte_is_not_treated_as_gen5_format(self):
+        inner = bytes(252)
+        frame = build_frame(inner, GEN4_PROFILE)
+        self.assertEqual(frame[1], 0)
+        reasm = FrameReassembler(GEN4_PROFILE)
+        self.assertEqual(reasm.feed(frame[:8]), [])
+        self.assertEqual(reasm.feed(frame[8:]), [inner])
+
     def test_corrupt_payload_does_not_swallow_next_frame(self):
         bad = bytearray(build_frame(b"\x30\x00\x02", GEN5_PROFILE))
         bad[-1] ^= 0x01

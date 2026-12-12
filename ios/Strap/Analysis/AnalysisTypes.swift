@@ -404,14 +404,43 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var awakeRestingHR: Double? = nil
     var restingHRWindowSeconds: Int? = nil
     var respiratoryWindows: Int? = nil
+    /// Exact-night estimator explanation when respiratory rate is unavailable.
+    /// Optional for legacy snapshots; never changes metric qualification.
+    var respiratoryReason: String? = nil
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil
     var oxygenCandidatePct: Double? = nil
+    var oxygenCandidateRecipe: String? = nil
     var zoneCoverageStartUnix: Int? = nil
     var zoneCoverageEndUnix: Int? = nil
 
     var id: String { dateKey }
+
+    /// The existing Health Monitor temperature gate, shared with same-night
+    /// persistence so a legacy zero/insufficient coverage count cannot block
+    /// a newly available reading. The nightly estimator is unchanged.
+    var qualifiedSkinTemperature: Double? {
+        guard sleepDurationReliable == true, (skinTemperatureSeconds ?? 0) >= 300,
+              skinTemperatureSource == NightTemperature.source,
+              let value = skinTemperatureC, value.isFinite,
+              (20...43).contains(value) else { return nil }
+        return value
+    }
+
+    var qualifiedOxygenCandidate: Double? {
+        guard oxygenCandidateRecipe == OxygenHighSignalEvidence.recipe,
+              let start = sleepStartUnix, let end = sleepEndUnix, start <= end,
+              let value = oxygenCandidatePct, (70...100).contains(value) else { return nil }
+        return value
+    }
+
+    mutating func removeStaleOxygenCandidate() {
+        if qualifiedOxygenCandidate == nil {
+            oxygenCandidatePct = nil
+            oxygenCandidateRecipe = nil
+        }
+    }
 
     var reliableSleepHours: Double? {
         guard sleepDurationReliable == true, sleepHours.isFinite, sleepHours >= 0 else { return nil }

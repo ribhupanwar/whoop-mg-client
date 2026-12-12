@@ -1,0 +1,1020 @@
+import CoreGraphics
+import CoreText
+import UIKit
+import XCTest
+
+/// iOS simulator captures for the STRAP-owned visual regression baseline.
+/// All routes use the app's normal navigation. The device screens use the
+/// simulator's real empty connection state, with no invented band telemetry.
+final class VisualCaptureTests: XCTestCase {
+    private struct Geometry: Encodable {
+        let viewportPoints: [CGFloat]
+        let anchors: [String: [CGFloat]]
+    }
+
+    override func setUpWithError() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Screenshot fixtures require a fresh iOS simulator")
+        #endif
+        continueAfterFailure = false
+        executionTimeAllowance = 180
+    }
+
+    func testFirstLaunchAndEmptyHome() throws {
+        // Seed the prior state explicitly so this regression is independent
+        // of XCTest method order and catches a preview flag surviving launch.
+        let previewApp = launch()
+        XCTAssertTrue(previewApp.staticTexts["Design preview — sample data"].exists)
+        previewApp.terminate()
+        let app = launch(preview: false, arguments: ["--preview-welcome"])
+        let continueButton = app.buttons["welcome.continue"]
+        let pairButton = app.buttons["welcome.pair"]
+        XCTAssertTrue(continueButton.waitForExistence(timeout: 15))
+        try capture("first-launch", in: app, anchors: ["continue": continueButton, "pair": pairButton])
+        continueButton.tap()
+        XCTAssertTrue(continueButton.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Design preview — sample data"].exists)
+        for metric in ["sleep", "recovery", "strain"] {
+            XCTAssertTrue(app.buttons["home.score." + metric].label.contains("unavailable"),
+                          "Empty Home must not display a sample \(metric) score")
+        }
+        try capture("home-empty", in: app, anchors: homeAnchors(in: app))
+    }
+
+    func testHomeScoreRoutesAndSleepTimelineSelection() throws {
+        let app = launch(arguments: ["--preview-home-connected-battery"])
+        let anchors = homeAnchors(in: app)
+        let date = app.staticTexts["home.today"]
+        XCTAssertTrue(date.waitForExistence(timeout: 5))
+        XCTAssertEqual(date.frame.midX, app.frame.midX, accuracy: 2)
+        XCTAssertTrue(try XCTUnwrap(anchors["device"]).label.contains("Battery 65 percent"))
+        try capture("home-scores", in: app, anchors: anchors.merging([
+            "date": date, "coach": app.buttons["nav.aiCoach"], "last-tab": app.buttons["tab.more"]
+        ]) { _, new in new })
+
+        let coach = app.buttons["nav.aiCoach"]
+        XCTAssertGreaterThanOrEqual(coach.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(coach.frame.height, 44)
+        XCTAssertLessThanOrEqual(app.buttons["tab.more"].frame.maxX, coach.frame.minX,
+                                 "Floating tabs must not overlap Coach")
+        let compact = element("home.compact.sleep", in: app)
+        for _ in 0..<3 where !compact.exists { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(compact.waitForExistence(timeout: 5))
+        let persistentDate = app.staticTexts["home.today"]
+        let persistentDevice = app.buttons["home.deviceSettings"]
+        XCTAssertTrue(persistentDate.isHittable)
+        XCTAssertTrue(persistentDevice.isHittable)
+        XCTAssertLessThanOrEqual(persistentDate.frame.maxY, compact.frame.minY + 1)
+        XCTAssertLessThanOrEqual(persistentDevice.frame.maxY, compact.frame.minY + 1)
+        try capture("home-collapsed", in: app, anchors: ["sleep": compact, "coach": coach,
+                    "date": persistentDate, "device": persistentDevice])
+        for _ in 0..<5 where compact.exists { app.scrollViews.firstMatch.swipeDown() }
+        XCTAssertTrue(compact.waitForNonExistence(timeout: 5))
+
+        try XCTUnwrap(anchors["sleep"]).tap()
+        let summary = element("sleep.summary", in: app)
+        XCTAssertTrue(summary.waitForExistence(timeout: 10))
+        assertReferenceDetailRing(summary, in: app)
+        XCTAssertTrue(app.buttons["tab.home"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nav.aiCoach"].isHittable)
+        try capture("sleep-analysis", in: app, anchors: ["score": summary, "coach": coach])
+
+        let heartRate = element("sleep.heartRate", in: app)
+        reveal(heartRate, in: app)
+        try capture("sleep-hours", in: app, anchors: ["heart-rate": heartRate])
+        let restorative = element("sleep.restorative", in: app)
+        reveal(restorative, in: app)
+        try capture("sleep-distribution", in: app, anchors: ["restorative": restorative])
+
+        let timeline = element("sleep.timeline", in: app)
+        reveal(timeline, in: app, fullyVisible: true)
+        let previousValue = timeline.value as? String
+        timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.50)).tap()
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard let value = timeline.value as? String else { return false }
+            return value != previousValue && !value.isEmpty
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+        try capture("sleep-timeline", in: app, anchors: ["hypnogram": timeline])
+        goBack(in: app)
+        XCTAssertTrue(app.buttons["tab.home"].waitForExistence(timeout: 5))
+
+        for name in ["recovery", "strain"] {
+            let link = try XCTUnwrap(anchors[name])
+            XCTAssertTrue(link.waitForExistence(timeout: 8))
+            link.tap()
+            let score = element("metricDetail.score", in: app)
+            XCTAssertTrue(score.waitForExistence(timeout: 8))
+            assertReferenceDetailRing(score, in: app)
+            let row = name == "strain" ? "strength" : "respiration"
+            let title = app.staticTexts["metricDetail.summary." + row + ".title"]
+            let value = app.staticTexts["metricDetail.summary." + row + ".value"]
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(value.exists)
+            XCTAssertLessThanOrEqual(title.frame.maxX, value.frame.minX,
+                                     "The \(row) heading must not overlap its number")
+            try capture(name, in: app, anchors: ["score": score, "row-title": title, "row-value": value])
+            let previous = app.buttons["metricDetail.previousDay"]
+            let next = app.buttons["metricDetail.nextDay"]
+            XCTAssertTrue(previous.exists)
+            XCTAssertFalse(next.isEnabled)
+            previous.tap()
+            XCTAssertTrue(next.isEnabled)
+            next.tap()
+            XCTAssertFalse(next.isEnabled)
+            goBack(in: app)
+        }
+    }
+
+    func testHomeMonitorCardsAndDashboardPresentation() throws {
+        let app = launch()
+        let health = app.buttons["home.monitor.health"]
+        let stress = app.buttons["home.monitor.stress"]
+        XCTAssertTrue(health.waitForExistence(timeout: 8))
+        XCTAssertTrue(stress.exists)
+        XCTAssertEqual(health.frame.height, stress.frame.height, accuracy: 1)
+        XCTAssertEqual(health.frame.minY, stress.frame.minY, accuracy: 1)
+
+        let outlook = app.buttons["home.dailyOutlook"]
+        reveal(outlook, in: app)
+        XCTAssertTrue(outlook.label.contains("Day In Review"))
+        let activities = element("home.activitiesHeading", in: app)
+        let tonight = app.staticTexts["home.tonightHeading"]
+        XCTAssertTrue(activities.exists)
+        XCTAssertTrue(tonight.exists)
+        XCTAssertEqual(activities.label, "ACTIVITIES")
+        XCTAssertLessThan(outlook.frame.maxY, tonight.frame.minY)
+        XCTAssertLessThan(tonight.frame.maxY, activities.frame.minY)
+
+        let alarm = app.buttons["home.sleepPlanner"]
+        reveal(alarm, in: app)
+        let bedtime = app.staticTexts["home.bedtime"]
+        let wakeTime = app.staticTexts["home.wakeTime"]
+        XCTAssertTrue(bedtime.isHittable)
+        XCTAssertTrue(wakeTime.isHittable)
+        XCTAssertEqual(bedtime.frame.midY, wakeTime.frame.midY, accuracy: 1)
+        XCTAssertEqual(bedtime.frame.height, wakeTime.frame.height, accuracy: 1)
+        try capture("home-tonight-sleep", in: app, anchors: [
+            "bedtime": bedtime, "wake-time": wakeTime, "edit-alarm": alarm
+        ])
+
+        let hrv = app.buttons["dashboard.metric.hrv"]
+        let heading = app.staticTexts["home.dashboard.heading"]
+        let rhr = app.buttons["dashboard.metric.rhr"]
+        reveal(hrv, in: app)
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        XCTAssertTrue(rhr.waitForExistence(timeout: 5))
+        // HRV alone can be hittable at the bottom of the narrower viewport
+        // while RHR is still below it. Capture the complete group, not just
+        // the first visible row, without changing the production dimensions.
+        revealDashboardGroup(heading: heading, hrv: hrv, rhr: rhr, in: app)
+        XCTAssertEqual(hrv.frame.height, rhr.frame.height, accuracy: 1)
+        XCTAssertEqual(hrv.frame.width, rhr.frame.width, accuracy: 1)
+        // The reference has 60pt rows and 12pt gaps across 408pt of content.
+        let dashboardScale = min(1, max(0.9, hrv.frame.width / 408))
+        XCTAssertEqual(hrv.frame.height, 60 * dashboardScale, accuracy: 1)
+        XCTAssertEqual(rhr.frame.minY - hrv.frame.maxY, 12 * dashboardScale, accuracy: 1)
+        try capture("home-dashboard", in: app, anchors: ["heading": heading, "hrv": hrv, "rhr": rhr])
+    }
+
+    func testHomeRefreshPlacementAndCapturesAcrossHeaderStates() throws {
+        let app = launch(arguments: ["--preview-home-refresh"])
+        let today = app.staticTexts["home.today"]
+        let refresh = element("home.history.refresh", in: app)
+        XCTAssertTrue(today.waitForExistence(timeout: 10))
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+        XCTAssertEqual(refresh.label, "Syncing band history")
+        XCTAssertGreaterThan(refresh.frame.minY, today.frame.maxY)
+        XCTAssertGreaterThan(refresh.frame.width, 0)
+        XCTAssertEqual(refresh.frame.width, refresh.frame.height, accuracy: 1)
+        XCTAssertTrue(app.frame.contains(refresh.frame), "The whole refresh control must remain inside the viewport")
+        try capture("home-refresh", in: app, anchors: ["today": today, "refresh": refresh])
+
+        let compact = element("home.compact.sleep", in: app)
+        for _ in 0..<3 where !compact.exists { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(compact.waitForExistence(timeout: 5))
+        XCTAssertTrue(refresh.exists)
+        XCTAssertGreaterThan(refresh.frame.minY, compact.frame.maxY)
+        XCTAssertTrue(app.frame.contains(refresh.frame))
+        XCTAssertEqual(refresh.label, "Syncing band history")
+        try capture("home-refresh-collapsed", in: app, anchors: ["sleep": compact, "refresh": refresh])
+    }
+
+    func testHomeHistoryKeepsSelectedDayAcrossRecoveryAndStrain() throws {
+        let app = launch()
+        let date = app.staticTexts["home.today"]
+        let previous = app.buttons["home.previousDay"]
+        let next = app.buttons["home.nextDay"]
+        XCTAssertTrue(date.waitForExistence(timeout: 8))
+        XCTAssertEqual(date.label, "TODAY")
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertGreaterThanOrEqual(previous.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(previous.frame.height, 44)
+        previous.tap()
+        let yesterday = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "MON 30"), object: date)
+        XCTAssertEqual(XCTWaiter.wait(for: [yesterday], timeout: 5), .completed)
+        XCTAssertTrue(next.isEnabled)
+        let scope = app.staticTexts["home.history.scope"]
+        XCTAssertTrue(scope.exists)
+        XCTAssertTrue(scope.label.contains("Recorded scores and activities"))
+        try capture("home-history", in: app, anchors: ["date": date, "scope": scope,
+                    "recovery": app.buttons["home.score.recovery"], "strain": app.buttons["home.score.strain"]])
+
+        var recoveryDate: String?
+        for metric in ["recovery", "strain"] {
+            app.buttons["home.score." + metric].tap()
+            let detailDate = app.staticTexts["metricDetail.date"]
+            XCTAssertTrue(detailDate.waitForExistence(timeout: 8))
+            // The explicit visual fixture clock is 1 December 2026 UTC.
+            // Check the selected date independently of punctuation/locale ordering.
+            for part in ["MON", "NOV", "30"] { XCTAssertTrue(detailDate.label.contains(part)) }
+            XCTAssertTrue(app.buttons["metricDetail.nextDay"].isEnabled)
+            if let recoveryDate { XCTAssertEqual(detailDate.label, recoveryDate) }
+            else { recoveryDate = detailDate.label }
+            goBack(in: app)
+            XCTAssertTrue(date.waitForExistence(timeout: 5))
+            XCTAssertEqual(date.label, "MON 30", "Returning from a metric must retain Home's selected day")
+        }
+
+        next.tap()
+        let today = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "TODAY"), object: date)
+        XCTAssertEqual(XCTWaiter.wait(for: [today], timeout: 5), .completed)
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertFalse(scope.exists)
+    }
+
+    func testSharedSleepStatusStatesPreserveActionAvailability() throws {
+        let app = launch(arguments: ["--preview-sleep-states"])
+        let title = app.staticTexts["sleepState.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertEqual(title.label, "SAMPLE SLEEP PRESENTATION")
+        let scenario = app.staticTexts["sleepState.scenario"]
+        let next = app.buttons["sleepState.next"]
+        let scenarios = [
+            ("detected", "Ongoing sleep · sample"),
+            ("wake-pending", "Wake confirmation pending · sample"),
+            ("processing", "Processing · sample"),
+            ("unavailable", "Duration unavailable · sample"),
+            ("edited", "Manually edited session · sample")
+        ]
+        for (index, state) in scenarios.enumerated() {
+            let (name, expected) = state
+            let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: scenario)
+            XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+            let pending = name == "wake-pending" || name == "processing"
+            let duration = app.staticTexts[pending ? "home.sleep.pendingDuration" : "home.sleep.detectedDuration"]
+            let start = app.staticTexts[pending ? "home.sleep.pendingStart" : "home.sleep.detectedStart"]
+            XCTAssertTrue(duration.exists)
+            var anchors = ["scenario": scenario, "duration": duration]
+            if name == "unavailable" {
+                XCTAssertEqual(duration.label, "—")
+                XCTAssertFalse(start.exists)
+            } else {
+                XCTAssertEqual(duration.label, "6h 42m")
+                XCTAssertEqual(start.label, "Started 11:18 PM")
+                anchors["start"] = start
+            }
+            let endSleep = app.buttons[pending ? "home.sleep.pendingEndSleep" : "home.sleep.endSleep"]
+            if name == "edited" || name == "unavailable" {
+                XCTAssertFalse(app.buttons["home.sleep.endSleep"].exists)
+                XCTAssertFalse(app.buttons["home.sleep.pendingEndSleep"].exists)
+            } else {
+                XCTAssertTrue(endSleep.exists)
+                XCTAssertGreaterThanOrEqual(endSleep.frame.height, 44)
+                XCTAssertEqual(endSleep.isEnabled, name != "processing")
+                XCTAssertEqual(endSleep.label, name == "processing" ? "Processing sleep" : "End Sleep")
+                anchors["end-sleep"] = endSleep
+            }
+            if name == "processing" {
+                XCTAssertTrue(element("home.sleep.provisionalWake", in: app).label.contains("SLEEP PROCESSING"))
+            }
+            try capture("sleep-state-" + name, in: app, anchors: anchors)
+            if name == "detected" || name == "wake-pending" {
+                XCTAssertTrue(endSleep.isHittable)
+                endSleep.tap()
+                XCTAssertTrue(app.staticTexts["sleepState.actionRequested"].waitForExistence(timeout: 5))
+            } else {
+                XCTAssertFalse(app.staticTexts["sleepState.actionRequested"].exists)
+            }
+            if index < scenarios.count - 1 { next.tap() }
+        }
+        XCTAssertFalse(next.isEnabled)
+    }
+
+    func testHealthHubHealthspanAndStress() throws {
+        let app = launch()
+        selectTab("health", in: app)
+        let tab = app.buttons["tab.health"]
+        let hero = app.buttons["healthspan.open"]
+        XCTAssertTrue(hero.waitForExistence(timeout: 8))
+        XCTAssertTrue(hero.isHittable, "Healthspan must be visible without scrolling")
+        XCTAssertLessThan(hero.frame.minY, app.frame.midY)
+        try capture("health-hub", in: app, anchors: ["tab": tab, "healthspan-hero": hero])
+
+        let healthMonitor = app.buttons["healthHub.monitor"]
+        reveal(healthMonitor, in: app)
+        healthMonitor.tap()
+        XCTAssertTrue(app.staticTexts["health.live.bpm"].waitForExistence(timeout: 8))
+        goBack(in: app)
+
+        let stress = app.buttons["healthHub.stress"]
+        reveal(stress, in: app)
+        stress.tap()
+        let stressTitle = app.navigationBars["STRESS MONITOR"]
+        XCTAssertTrue(stressTitle.waitForExistence(timeout: 8))
+        let gauge = element("stress.gauge", in: app)
+        let readout = element("stress.readout", in: app)
+        XCTAssertTrue(gauge.waitForExistence(timeout: 5))
+        XCTAssertTrue(readout.exists)
+        XCTAssertTrue(gauge.frame.contains(readout.frame), "The readout must fit inside the dial")
+        XCTAssertEqual(readout.frame.midX, gauge.frame.midX, accuracy: 1)
+        try capture("stress-monitor", in: app, anchors: ["navigation": stressTitle,
+                                                       "gauge": gauge, "readout": readout])
+        goBack(in: app)
+
+        let healthspanLink = app.buttons["healthspan.open"]
+        // The hero is above the previously opened Stress card. Preserve
+        // the user's scroll position on Back and navigate back toward it.
+        let healthScroll = app.scrollViews.firstMatch
+        XCTAssertTrue(healthScroll.waitForExistence(timeout: 8))
+        for _ in 0..<8 {
+            if healthspanLink.isHittable, app.frame.contains(healthspanLink.frame) { break }
+            healthScroll.swipeDown()
+        }
+        XCTAssertTrue(healthspanLink.isHittable, "Healthspan must be reachable after returning from Stress")
+        XCTAssertTrue(app.frame.contains(healthspanLink.frame), "Restore the complete hero before tapping")
+        healthspanLink.tap()
+        XCTAssertTrue(app.navigationBars["HEALTHSPAN"].waitForExistence(timeout: 8),
+                      "Tapping the hero must open the actual Healthspan destination")
+        let previous = app.buttons["Previous week"]
+        let next = app.buttons["Next week"]
+        XCTAssertTrue(previous.waitForExistence(timeout: 8))
+        try capture("healthspan", in: app, anchors: ["previous": previous, "next": next,
+                    "week-range": app.staticTexts["healthspan.weekRange"],
+                    "countdown": app.staticTexts["healthspan.countdown"]])
+        XCTAssertFalse(next.isEnabled)
+        previous.tap()
+        XCTAssertTrue(next.isEnabled)
+        next.tap()
+        XCTAssertFalse(next.isEnabled)
+    }
+
+    func testLiveMonitorWithSyntheticTrace() throws {
+        let app = launch(arguments: ["--preview-health-monitor", "--preview-live-bpm=150", "--preview-hr-trace"])
+        let bpm = app.staticTexts["health.live.bpm"]
+        let indicator = element("health.live.indicator", in: app)
+        XCTAssertTrue(bpm.waitForExistence(timeout: 15))
+        XCTAssertEqual(bpm.label, "150")
+        XCTAssertEqual(indicator.value as? String, "live")
+        XCTAssertFalse(element("health.connection.status", in: app).exists)
+        var anchors = ["bpm": bpm, "indicator": indicator]
+        let headings = [("respiration", "RESPIRATORY RATE"), ("oxygen", "BLOOD OXYGEN (SpO₂)")]
+        for (metric, _) in headings {
+            let title = app.staticTexts["health.metric." + metric + ".title"]
+            let value = app.staticTexts["health.metric." + metric + ".value"]
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(value.exists)
+            anchors[metric + "-title"] = title
+            anchors[metric + "-value"] = value
+        }
+        // Preserve the rendered fixture even when a subsequent layout assertion fails.
+        try capture("health-monitor", in: app, anchors: anchors)
+        let fontURL = try XCTUnwrap(Bundle(for: VisualCaptureTests.self)
+            .url(forResource: "ProximaNova-Bold", withExtension: "ttf"))
+        CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+        let headingFont = try XCTUnwrap(UIFont(name: "ProximaNova-Bold", size: 10))
+        for (metric, expected) in headings {
+            let title = try XCTUnwrap(anchors[metric + "-title"])
+            let value = try XCTUnwrap(anchors[metric + "-value"])
+            assertHealthHeadingFits(title, expected: expected, font: headingFont)
+            XCTAssertLessThanOrEqual(title.frame.maxY, value.frame.minY,
+                                     "The \(metric) heading must not overlap its value")
+        }
+        let respiration = app.buttons["health.metric.respiration.open"]
+        XCTAssertTrue(respiration.waitForExistence(timeout: 5), "The metric card must expose a button, while preserving its heading/value children")
+        XCTAssertTrue(respiration.isHittable)
+        respiration.tap()
+        let details = app.staticTexts["health.metric.respiration.detail"]
+        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        try capture("health-metric-detail", in: app, anchors: ["explanation": details])
+        app.buttons["Done"].tap()
+
+        let skin = app.staticTexts["health.metric.temperature.title"]
+        let skinValue = app.staticTexts["health.skinTemperature.delta"]
+        // The heading can enter the viewport before the value below it.
+        // Scroll to the lower anchor so the entire measured card is captured.
+        reveal(skinValue, in: app, fullyVisible: true)
+        XCTAssertTrue(skin.isHittable)
+        XCTAssertTrue(app.frame.contains(skin.frame))
+        XCTAssertTrue(app.frame.contains(skinValue.frame))
+        XCTAssertTrue(skin.label.contains("SKIN TEMP"))
+        XCTAssertFalse(skin.label.contains("…"))
+        assertHealthHeadingFits(skin, expected: skin.label, font: headingFont)
+        XCTAssertLessThanOrEqual(skin.frame.maxY, skinValue.frame.minY)
+        try capture("health-monitor-lower", in: app, anchors: ["skin-title": skin, "skin-value": skinValue])
+    }
+
+    func testEveryHealthMetricCardOpensAndDismissesDetails() throws {
+        let app = launch(arguments: ["--preview-health-monitor"])
+        for metric in ["respiration", "oxygen", "rhr", "hrv", "temperature"] {
+            let card = app.buttons["health.metric." + metric + ".open"]
+            reveal(card, in: app)
+            XCTAssertEqual(app.buttons.matching(identifier: card.identifier).count, 1,
+                           "A metric must expose one unambiguous button")
+            XCTAssertGreaterThanOrEqual(card.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(card.frame.height, 44)
+            card.tap()
+            let details = app.staticTexts["health.metric." + metric + ".detail"]
+            XCTAssertTrue(details.waitForExistence(timeout: 5), "Tapping \(metric) must open that metric's details")
+            let done = app.buttons["Done"]
+            XCTAssertTrue(done.isHittable)
+            done.tap()
+            XCTAssertTrue(details.waitForNonExistence(timeout: 5))
+            assertHittable(card, "Dismissal must return to the same reachable card")
+        }
+    }
+
+    func testRecoveryStatesAndDatedTrendControls() throws {
+        for (name, score) in [("green", 87), ("red", 23)] {
+            let app = launch(arguments: ["--preview-recovery", "--preview-recovery-score=\(score)"])
+            let ring = element("metricDetail.score", in: app)
+            XCTAssertTrue(ring.waitForExistence(timeout: 10))
+            XCTAssertTrue(ring.label.contains(String(score)))
+            try capture("recovery-" + name, in: app, anchors: ["score": ring])
+            app.terminate()
+        }
+        let app = launch(arguments: ["--preview-recovery", "--preview-chart=hrv"])
+        let header = element("metricHistory.header", in: app)
+        let range = app.staticTexts["metricHistory.dateRange"]
+        XCTAssertTrue(header.waitForExistence(timeout: 12))
+        XCTAssertTrue(range.exists)
+        let previous = app.buttons["metricHistory.previousPeriod"]
+        let next = app.buttons["metricHistory.nextPeriod"]
+        XCTAssertLessThanOrEqual(previous.frame.maxX, range.frame.minX)
+        XCTAssertLessThanOrEqual(range.frame.maxX, next.frame.minX)
+        try capture("metric-history", in: app, anchors: ["header": header, "date-range": range])
+        XCTAssertFalse(next.isEnabled)
+        previous.tap()
+        XCTAssertTrue(next.isEnabled)
+        next.tap()
+        XCTAssertFalse(next.isEnabled)
+    }
+
+    func testActivityPrestartAndSavedHistoryRemainReachable() throws {
+        let app = launch(arguments: ["--preview-activity"])
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        let history = app.buttons["running.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 5))
+        XCTAssertTrue(history.isHittable)
+        XCTAssertGreaterThanOrEqual(history.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(history.frame.height, 44)
+        XCTAssertEqual(app.buttons.matching(identifier: "running.history").count, 1)
+        try capture("activity-prestart", in: app, anchors: ["start": start,
+                    "picker": app.buttons["running.activityPicker"], "history": history])
+        // Do not start a sensor/GPS workout merely to manufacture a live screen.
+        history.tap()
+        let saved = element("running.savedActivities", in: app)
+        XCTAssertTrue(saved.waitForExistence(timeout: 8))
+        try capture("activity-history-empty", in: app, anchors: ["history": saved])
+        app.buttons["Done"].tap()
+        XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
+        assertHittable(start, "History dismissal must return to prestart")
+
+        let picker = app.buttons["running.activityPicker"]
+        picker.tap()
+        let search = app.textFields["running.activityPicker.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.isHittable)
+        XCTAssertEqual(app.textFields.matching(identifier: "running.activityPicker.search").count, 1)
+        XCTAssertTrue(history.isHittable, "Saved activities must remain reachable while choosing an activity")
+        history.tap()
+        XCTAssertTrue(saved.waitForExistence(timeout: 8))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
+        assertHittable(search, "Returning from history must preserve the activity picker")
+        app.buttons["running.closePicker"].tap()
+        assertHittable(start, "Closing the picker must return to prestart")
+        let close = app.buttons["running.closePicker"]
+        XCTAssertEqual(close.label, "Close activity")
+        close.tap()
+        XCTAssertTrue(start.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["home.score.sleep"].waitForExistence(timeout: 5),
+                      "Closing idle prestart must return to Home without starting a workout")
+    }
+
+    func testWorkoutCountdownCaptureAndCancellation() throws {
+        let app = launch(arguments: ["--preview-activity", "--activity-live-fixture", "--activity-countdown-fixture"])
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        start.tap()
+        let number = app.staticTexts["workout.countdown"]
+        let cancel = app.buttons["workout.cancelCountdown"]
+        XCTAssertTrue(number.waitForExistence(timeout: 5))
+        XCTAssertEqual(number.label, "Starting in 3")
+        XCTAssertFalse(app.buttons["workout.timerHeader"].exists)
+        try capture("workout-countdown", in: app, anchors: ["countdown": number, "cancel": cancel])
+        cancel.tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["workout.timerHeader"].exists)
+    }
+
+    func testWorkoutLivePagesAndInlineControls() throws {
+        let app = launch(arguments: ["--preview-activity", "--activity-live-fixture"])
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 12))
+        let target = app.buttons["running.strainTarget"]
+        target.tap()
+        let unavailable = app.staticTexts["workout.targetUnavailable"]
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 5))
+        try capture("workout-strain-target", in: app, anchors: ["target": unavailable, "done": app.buttons["Done"]])
+        app.buttons["Done"].tap()
+        assertHittable(start, "Strain Target dismissal must return to the Start button")
+        start.tap()
+
+        let timer = app.buttons["workout.timerHeader"]
+        let strain = app.staticTexts["workout.strain.value"]
+        XCTAssertTrue(timer.waitForExistence(timeout: 10))
+        XCTAssertTrue(strain.isHittable, "Workout must open on Activity Strain")
+        XCTAssertTrue(timer.label.contains("00:07:32"))
+        try capture("workout-live-strain", in: app, anchors: ["timer": timer, "strain": strain])
+
+        // Swiping right from the middle page reaches Heart Rate.
+        let viewport = app.windows.firstMatch
+        viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.43))
+            .press(forDuration: 0.03, thenDragTo: viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.43)))
+        let heartRate = app.staticTexts["workout.heartRate.value"]
+        assertHittable(heartRate, "Swiping from Strain must reach Heart Rate")
+        try capture("workout-live-heart-rate", in: app, anchors: [
+            "timer": timer, "heart-rate": heartRate, "graph": element("workout.heartRate.chart", in: app)
+        ])
+
+        app.buttons["workout.page.map"].tap()
+        let recenter = app.buttons["running.recenterMap"]
+        assertHittable(recenter, "Map must have a usable recenter control")
+        try capture("workout-live-map", in: app, anchors: [
+            "timer": timer, "recenter": recenter, "metrics": element("workout.mapMetrics", in: app)
+        ])
+
+        timer.tap()
+        let discard = app.buttons["workout.discard"]
+        let save = app.buttons["workout.save"]
+        let resume = app.buttons["workout.resumeTimer"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        XCTAssertTrue(recenter.isHittable, "Pause must preserve the selected page")
+        try capture("workout-paused", in: app, anchors: ["discard": discard, "save": save, "resume": resume])
+
+        discard.tap()
+        let alert = app.alerts["Discard Workout?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        try capture("workout-discard-confirmation", in: app, anchors: ["alert": alert])
+        alert.buttons["Cancel"].tap()
+        resume.tap()
+        assertHittable(timer, "Resuming must restore the recording timer")
+        XCTAssertTrue(recenter.isHittable, "Resume must preserve the selected page")
+        timer.tap()
+        discard.tap()
+        alert.buttons["Discard"].tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+    }
+
+    func testSavedActivityDetailsWithIsolatedSyntheticFixture() throws {
+        let app = launch(arguments: ["--preview-activity-detail"])
+        let duration = app.staticTexts["activityDetail.duration"]
+        XCTAssertTrue(duration.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["SAMPLE RUN · UI FIXTURE"].exists)
+        try capture("activity-detail", in: app, anchors: ["duration": duration])
+        let trace = element("activityDetail.heartRate", in: app)
+        reveal(trace, in: app)
+        try capture("activity-heart-rate", in: app, anchors: ["heart-rate": trace])
+        let export = app.buttons["activityDetail.prepareExport"]
+        reveal(export, in: app)
+        export.tap()
+        XCTAssertTrue(app.buttons["activityDetail.shareExport"].waitForExistence(timeout: 12))
+        // Prepare verifies the local writer; never invoke an external share destination.
+    }
+
+    func testActivitySheetClosesWithoutStartingWorkout() throws {
+        let app = launch()
+        let open = app.buttons["home.startActivity"]
+        reveal(open, in: app)
+        open.tap()
+        let start = app.buttons["running.startActivity"]
+        XCTAssertTrue(start.waitForExistence(timeout: 8))
+        let close = app.buttons["running.closePicker"]
+        XCTAssertTrue(close.isHittable)
+        XCTAssertEqual(close.label, "Close activity")
+        close.tap()
+        XCTAssertTrue(start.waitForNonExistence(timeout: 8))
+        assertHittable(open, "Closing prestart must dismiss the sheet and return to its Home action")
+    }
+
+    func testDeviceStatusPairingAndConnectionSync() throws {
+        let app = launch()
+        let device = app.buttons["home.deviceSettings"]
+        XCTAssertTrue(device.waitForExistence(timeout: 12))
+        device.tap()
+        let status = element("deviceSettings.connectionStatus", in: app)
+        XCTAssertTrue(status.waitForExistence(timeout: 8))
+        try capture("device-status", in: app, anchors: ["connection-status": status])
+        let pair = app.buttons["deviceSettings.pair"]
+        reveal(pair, in: app)
+        pair.tap()
+        let pairingTitle = app.navigationBars["Connect a band"]
+        XCTAssertTrue(pairingTitle.waitForExistence(timeout: 8))
+        try capture("pair-band", in: app, anchors: ["navigation": pairingTitle])
+
+        app.terminate()
+        app.launch()
+        selectTab("more", in: app)
+        let sync = app.buttons["more.connectionSync"]
+        reveal(sync, in: app)
+        sync.tap()
+        let syncTitle = app.navigationBars["Connection & Sync"]
+        XCTAssertTrue(syncTitle.waitForExistence(timeout: 8))
+        try capture("connection-sync", in: app, anchors: ["navigation": syncTitle])
+    }
+
+    func testIsolatedDevicePresentationStates() throws {
+        let app = launch(arguments: ["--preview-device-glyphs"])
+        let title = app.staticTexts["deviceGlyphs.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertEqual(title.label, "SAMPLE DEVICE PRESENTATION")
+
+        let batteries = [("full", "100%"), ("normal", "65%"), ("low", "15%"),
+                         ("critical", "6%"), ("zero", "0%"), ("charging", "37%"),
+                         ("stale", "15% last"), ("missing", "—")]
+        var batteryAnchors: [String: XCUIElement] = [:]
+        for (name, expected) in batteries {
+            let value = app.staticTexts["deviceGlyphs.battery." + name + ".value"]
+            XCTAssertTrue(value.waitForExistence(timeout: 5))
+            XCTAssertEqual(value.label, expected)
+            XCTAssertTrue(app.frame.contains(value.frame), "Every battery state must be visible in its fixture")
+            batteryAnchors[name] = value
+        }
+        try capture("device-battery-states", in: app, anchors: batteryAnchors)
+
+        let connections = [("searching", "Searching nearby"), ("connecting", "Connecting"),
+                           ("authenticating", "Authenticating"), ("ready", "Connected"),
+                           ("syncing", "Synchronizing"), ("reconnecting", "Reconnecting"),
+                           ("disconnected", "Disconnected"), ("permission", "Bluetooth permission denied")]
+        reveal(element("deviceGlyphs.connection.permission", in: app), in: app, fullyVisible: true)
+        var connectionAnchors: [String: XCUIElement] = [:]
+        for (name, expected) in connections {
+            let status = element("deviceGlyphs.connection." + name, in: app)
+            XCTAssertTrue(status.exists)
+            XCTAssertTrue(status.label.contains(expected), "Connection presentation must name its actual state")
+            XCTAssertTrue(app.frame.contains(status.frame), "\(expected) must fit fully in the viewport")
+            connectionAnchors[name] = status
+        }
+        try capture("device-connection-states", in: app, anchors: connectionAnchors)
+
+        reveal(app.staticTexts["deviceGlyphs.refresh.sync"], in: app)
+        var refreshAnchors: [String: XCUIElement] = [:]
+        for (name, expected) in [("letter", "Letter"), ("pull", "Pull"), ("sync", "Syncing")] {
+            let label = app.staticTexts["deviceGlyphs.refresh." + name]
+            XCTAssertTrue(label.exists)
+            XCTAssertEqual(label.label, expected)
+            refreshAnchors[name] = label
+        }
+        try capture("refresh-sequence", in: app, anchors: refreshAnchors)
+    }
+
+    func testSettingsAndAppPreferencesShareAppearanceWithoutChangingPreferences() throws {
+        let app = launch()
+        selectTab("more", in: app)
+        XCTAssertTrue(app.buttons["more.profile"].waitForExistence(timeout: 8),
+                      "The More screen must actually open, not only report a selected tab")
+
+        let settingsLink = app.buttons["more.healthActivitySettings"]
+        reveal(settingsLink, in: app)
+        XCTAssertGreaterThanOrEqual(settingsLink.frame.height, 44)
+        settingsLink.tap()
+        let settingsTitle = app.navigationBars["Settings"]
+        XCTAssertTrue(settingsTitle.waitForExistence(timeout: 8))
+        let settingsAppearance = element("settings.appearanceMode", in: app)
+        XCTAssertTrue(settingsAppearance.waitForExistence(timeout: 8))
+        for choice in ["System", "Dark", "Light"] {
+            XCTAssertTrue(settingsAppearance.buttons[choice].exists)
+        }
+        let selectedSettingsTheme = settingsAppearance.buttons.matching(
+            NSPredicate(format: "isSelected == true"))
+        XCTAssertEqual(selectedSettingsTheme.count, 1)
+        let initialTheme = selectedSettingsTheme.firstMatch.label
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        try capture("settings", in: app, anchors: ["navigation": settingsTitle,
+                    "appearance": settingsAppearance])
+        goBack(in: app)
+
+        let preferencesLink = app.buttons["more.appPreferences"]
+        reveal(preferencesLink, in: app)
+        XCTAssertGreaterThanOrEqual(preferencesLink.frame.height, 44)
+        preferencesLink.tap()
+        let preferencesTitle = app.navigationBars["App Preferences"]
+        XCTAssertTrue(preferencesTitle.waitForExistence(timeout: 8))
+        let preferencesAppearance = app.segmentedControls.firstMatch
+        XCTAssertTrue(preferencesAppearance.waitForExistence(timeout: 8))
+        for choice in ["System", "Light", "Dark"] {
+            XCTAssertTrue(preferencesAppearance.buttons[choice].exists)
+        }
+        let selectedPreferencesTheme = preferencesAppearance.buttons.matching(
+            NSPredicate(format: "isSelected == true"))
+        XCTAssertEqual(selectedPreferencesTheme.count, 1)
+        XCTAssertEqual(selectedPreferencesTheme.firstMatch.label, initialTheme,
+                       "Both settings routes must show the same stored appearance")
+        let keepAwake = app.switches["Keep workout screen awake"]
+        XCTAssertTrue(keepAwake.waitForExistence(timeout: 8))
+        let initialKeepAwake = try XCTUnwrap(keepAwake.value as? String)
+        try capture("app-preferences", in: app, anchors: ["navigation": preferencesTitle,
+                    "appearance": preferencesAppearance, "keep-awake": keepAwake])
+
+        // Navigation is read-only: do not toggle appearance, widget sharing,
+        // research capture or a workout setting merely to take screenshots.
+        goBack(in: app)
+        reveal(preferencesLink, in: app)
+        preferencesLink.tap()
+        XCTAssertTrue(preferencesTitle.waitForExistence(timeout: 8))
+        XCTAssertTrue(keepAwake.waitForExistence(timeout: 8))
+        XCTAssertEqual(keepAwake.value as? String, initialKeepAwake)
+        XCTAssertEqual(selectedPreferencesTheme.firstMatch.label, initialTheme)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+    }
+
+    func testMoreAndDailyPlanningRoutes() throws {
+        let app = launch()
+        selectTab("humans", in: app)
+        let streak = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "App-open streak:")).firstMatch
+        XCTAssertTrue(streak.waitForExistence(timeout: 8))
+        try capture("humans", in: app, anchors: ["tab": app.buttons["tab.humans"], "app-open-streak": streak])
+
+        selectTab("more", in: app)
+        let profileLink = app.buttons["more.profile"]
+        XCTAssertTrue(profileLink.waitForExistence(timeout: 8))
+        try capture("more", in: app, anchors: ["profile": profileLink, "tab": app.buttons["tab.more"]])
+        profileLink.tap()
+        let edit = app.buttons["profile.edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 8))
+        try capture("profile", in: app, anchors: ["edit": edit])
+        goBack(in: app)
+
+        let sleepPlanner = app.buttons["more.sleepPlanner"]
+        reveal(sleepPlanner, in: app)
+        sleepPlanner.tap()
+        let bedtime = app.staticTexts["planner.bedtime"]
+        XCTAssertTrue(bedtime.waitForExistence(timeout: 8))
+        try capture("sleep-planner", in: app, anchors: ["bedtime": bedtime])
+        goBack(in: app)
+
+        let journal = app.buttons["more.journal"]
+        reveal(journal, in: app)
+        journal.tap()
+        let date = app.staticTexts["journal.date"]
+        XCTAssertTrue(date.waitForExistence(timeout: 8))
+        try capture("journal", in: app, anchors: ["check-in": app.buttons["Customize"], "journal-heading": date])
+        goBack(in: app)
+
+        let plan = app.buttons["more.trainingPlan"]
+        reveal(plan, in: app)
+        plan.tap()
+        let outlook = app.staticTexts["Green — go hard if you planned it"]
+        XCTAssertTrue(outlook.waitForExistence(timeout: 8))
+        try capture("training-plan", in: app, anchors: ["outlook": outlook])
+    }
+
+    private func launch(preview: Bool = true, arguments: [String] = []) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = ["--visual-capture", "-AppleLanguages", "(en-US)", "-AppleLocale", "en_US"]
+        app.launchArguments.append(preview ? "--design-preview" : "--no-design-preview")
+        app.launchArguments += arguments
+        app.launchEnvironment["TZ"] = "UTC"
+        app.launch()
+        if preview { XCTAssertTrue(app.buttons["nav.aiCoach"].waitForExistence(timeout: 15)) }
+        return app
+    }
+
+    private func assertReferenceDetailRing(_ ring: XCUIElement, in app: XCUIApplication,
+                                           file: StaticString = #filePath, line: UInt = #line) {
+        let expected = 260 * min(1, max(0, (app.frame.width - 32) / 408))
+        XCTAssertEqual(ring.frame.width, expected, accuracy: 2, file: file, line: line)
+        XCTAssertEqual(ring.frame.height, expected, accuracy: 2, file: file, line: line)
+        XCTAssertTrue(app.frame.contains(ring.frame), file: file, line: line)
+    }
+
+    private func homeAnchors(in app: XCUIApplication) -> [String: XCUIElement] {
+        ["device": app.buttons["home.deviceSettings"],
+         "sleep": app.buttons["home.score.sleep"], "recovery": app.buttons["home.score.recovery"],
+         "strain": app.buttons["home.score.strain"]]
+    }
+
+    private func assertHealthHeadingFits(_ title: XCUIElement, expected: String, font: UIFont,
+                                        file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(title.label, expected, file: file, line: line)
+        // Measure with the app's 10-point Proxima Nova Bold and 0.6-point tracking.
+        // One point covers fractional glyph bounds and trailing-kern differences
+        // between UIKit measurement and SwiftUI accessibility frames.
+        let tolerance: CGFloat = 1
+        let text = NSAttributedString(string: expected, attributes: [
+            .font: font, .kern: 0.6
+        ])
+        let required = text.boundingRect(
+            with: CGSize(width: title.frame.width + tolerance, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        XCTAssertLessThanOrEqual(required.width, title.frame.width + tolerance,
+                                "The complete heading must fit horizontally", file: file, line: line)
+        XCTAssertLessThanOrEqual(required.height, title.frame.height + tolerance,
+                                "The complete heading must fit vertically", file: file, line: line)
+    }
+
+    private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    private func selectTab(_ name: String, in app: XCUIApplication) {
+        let tab = app.buttons["tab." + name]
+        // Existence alone can precede safe-area layout or launch transitions.
+        // Use the original readiness budget; do not retry a failed user tap.
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard tab.exists, tab.isHittable else { return false }
+            let frame = tab.frame
+            return !frame.isEmpty && app.frame.contains(frame)
+        }, object: tab)
+        let readiness = XCTWaiter.wait(for: [ready], timeout: 12)
+        guard readiness == .completed else {
+            attachTabFailureEvidence(name, stage: "not hittable", in: app)
+            XCTFail("Tab \(name) must be visible and hittable before navigation: \(readiness)")
+            return
+        }
+
+        tab.tap()
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: tab)
+        let selection = XCTWaiter.wait(for: [selected], timeout: 8)
+        if selection != .completed {
+            attachTabFailureEvidence(name, stage: "selection did not change after tap", in: app)
+        }
+        XCTAssertEqual(selection, .completed, "Tab \(name) must become selected after a single tap")
+    }
+
+    private func attachTabFailureEvidence(_ name: String, stage: String, in app: XCUIApplication) {
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = "Tab \(name) - \(stage) - accessibility hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Tab \(name) - \(stage) - screenshot"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    /// Position the heading and both measured rows together inside the actual
+    /// scrollable viewport, excluding the sticky Home header and floating tabs.
+    /// All geometry assertions and the capture's required anchors remain intact.
+    private func revealDashboardGroup(heading: XCUIElement, hrv: XCUIElement,
+                                      rhr: XCUIElement, in app: XCUIApplication) {
+        let scroll = app.scrollViews.firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+        let anchors = [heading, hrv, rhr]
+        let header = [app.staticTexts["home.today"], app.buttons["home.deviceSettings"],
+                      element("home.compact.sleep", in: app)]
+        let navigation = [app.buttons["tab.more"], app.buttons["nav.aiCoach"]]
+
+        for _ in 0..<10 {
+            let scrollFrame = scroll.frame
+            let viewport = app.frame.intersection(scrollFrame)
+            guard !viewport.isNull, !viewport.isEmpty else {
+                XCTFail("Dashboard scroll viewport is unavailable")
+                return
+            }
+
+            let headerBottom = header.filter { $0.exists && !$0.frame.isEmpty }
+                .map { $0.frame.maxY }.max() ?? viewport.minY
+            let navigationTop = navigation.filter { $0.exists && !$0.frame.isEmpty }
+                .map { $0.frame.minY }.min() ?? viewport.maxY
+            let top = max(viewport.minY, headerBottom) + 8
+            let bottom = min(viewport.maxY, navigationTop) - 8
+            guard bottom > top else {
+                XCTFail("Dashboard has no unobstructed viewport")
+                return
+            }
+            let visible = CGRect(x: viewport.minX, y: top, width: viewport.width, height: bottom - top)
+            let frames = anchors.map { $0.frame }
+            guard anchors.allSatisfy({ $0.exists }),
+                  frames.allSatisfy({ !$0.isEmpty && !$0.isNull }) else {
+                XCTFail("Dashboard heading and both metric rows must exist")
+                return
+            }
+            let group = frames.reduce(CGRect.null) { $0.union($1) }
+            guard group.height <= visible.height, group.width <= visible.width else {
+                XCTFail("Dashboard heading, HRV and RHR must fit together above the floating navigation")
+                return
+            }
+            if visible.contains(group), hrv.isHittable, rhr.isHittable { return }
+
+            // Drag toward the center of the available area, using the same
+            // noninteractive left gutter as the ordinary reveal helper.
+            let limit = visible.height * 0.42
+            let desired = visible.midY - group.midY
+            let shift = max(-limit, min(limit, desired))
+            guard abs(shift) >= 1 else { break }
+            let delta = abs(shift) < 20 ? (shift < 0 ? CGFloat(-20) : CGFloat(20)) : shift
+            let startY = visible.midY - delta / 2
+            let endY = visible.midY + delta / 2
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(
+                dx: 0.08, dy: (startY - scrollFrame.minY) / scrollFrame.height))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(
+                dx: 0.08, dy: (endY - scrollFrame.minY) / scrollFrame.height))
+            start.press(forDuration: 0.02, thenDragTo: end)
+        }
+
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = "Dashboard group visibility failure - accessibility hierarchy"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Dashboard group visibility failure - screenshot"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        XCTFail("Dashboard heading, HRV and RHR must be fully visible together before capture")
+    }
+
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication, fullyVisible: Bool = false) {
+        let topSafeEdge = app.frame.minY + 110
+        var lastMinY: CGFloat?
+        var stalledCount = 0
+        for _ in 0..<14 {
+            let exists = element.exists
+            let hittable = exists && element.isHittable
+            let frame = exists ? element.frame : .zero
+            let visible = hittable && (!fullyVisible || app.frame.contains(frame))
+            if visible { break }
+
+            let scroll = app.scrollViews.firstMatch
+            let container = scroll.exists ? scroll : app
+            if exists, !frame.isEmpty, frame.minY < topSafeEdge {
+                let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.35))
+                let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.73))
+                start.press(forDuration: 0.02, thenDragTo: end)
+                stalledCount = 0
+                lastMinY = frame.minY
+            } else {
+                if let prev = lastMinY, exists, !frame.isEmpty, abs(frame.minY - prev) < 8 {
+                    stalledCount += 1
+                } else {
+                    stalledCount = 0
+                }
+                lastMinY = (exists && !frame.isEmpty) ? frame.minY : nil
+
+                if stalledCount >= 2 {
+                    // Fallback to standard scroll swipe if an interactive subview intercepted gutter drag.
+                    container.swipeUp()
+                } else {
+                    // Drag along the left margin gutter (`dx = 0.08`) so interactive chart plots
+                    // (`SleepTimePlot`) and bottom-right floating controls are never intercepted.
+                    let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.78))
+                    let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.40))
+                    start.press(forDuration: 0.02, thenDragTo: end)
+                }
+            }
+        }
+        XCTAssertTrue(element.isHittable, "\(element) must be reachable in the scroll view")
+        if fullyVisible {
+            XCTAssertTrue(app.frame.contains(element.frame), "\(element) must fit fully in the viewport")
+        }
+    }
+
+    private func assertHittable(_ element: XCUIElement, _ message: String,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [reachable], timeout: 5), .completed, message, file: file, line: line)
+    }
+
+    private func goBack(in app: XCUIApplication) {
+        let button = app.navigationBars.firstMatch.buttons.firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        button.tap()
+    }
+
+    private func capture(_ id: String, in app: XCUIApplication, anchors: [String: XCUIElement]) throws {
+        let viewport = app.frame
+        var frames: [String: [CGFloat]] = [:]
+        for (name, anchor) in anchors {
+            XCTAssertTrue(anchor.waitForExistence(timeout: 5), "Missing \(id) geometry anchor \(name)")
+            let frame = anchor.frame
+            XCTAssertTrue(!frame.isEmpty && viewport.intersects(frame), "Offscreen \(id) geometry anchor \(name)")
+            frames[name] = [frame.minX - viewport.minX, frame.minY - viewport.minY, frame.width, frame.height]
+        }
+        let geometry = Geometry(viewportPoints: [viewport.width, viewport.height], anchors: frames)
+        let url = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
+            .appendingPathComponent("STRAPVisualCapture", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let screenshot = app.screenshot()
+        try screenshot.pngRepresentation.write(to: url.appendingPathComponent(id + ".png"), options: .atomic)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(geometry).write(to: url.appendingPathComponent(id + ".json"), options: .atomic)
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = "STRAP fixture " + id
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

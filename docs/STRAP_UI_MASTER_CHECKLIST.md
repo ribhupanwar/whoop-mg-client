@@ -1,5 +1,20 @@
 # STRAP Master Checklist — Reconciled 2026-11-22
 
+## 2026-12-08 — UI V3 final capture-coverage checkpoint
+
+Historical milestones below are preserved. Current implementation/acceptance belongs to [the parity matrix](STRAP_WHOOP_UI_MASTER_PARITY_MATRIX.md), [state matrix](STRAP_COMPLETE_STATE_MATRIX.md) and [execution report](STRAP_VISUAL_REGRESSION_REPORT.md). The next commit builds on published `253325d1c1b14f6cd2b6b1c35a645ca441c71128`; its SHA and native results are pending in the PR body.
+
+Current bounded evidence: [CAPTURE_EXTENSION_VALIDATION_20261208.json](research/ui_parity_v3/CAPTURE_EXTENSION_VALIDATION_20261208.json). It preserves the literal scope failure and unchanged model/project/packaging/policy hashes.
+
+- [x] **IMPLEMENTED:** Existing PR #520 continues from `161bda82`; W/battery, Health actions, activity history/close, dated Home/Journal/Plan, shared Sleep states and chart styling remain integrated.
+- [x] **IMPLEMENTED capture inputs:** 45 iPhone capture names / 16 visual methods + 14 other UI methods (30 total). Settings/App Preferences use actual More routes without changing preferences. Nine Watch states reuse shared prestart/summary, metrics, controls and pager on compact/large native profiles.
+- [x] **VERIFIED on `253325d1` only:** [Six protocol jobs](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754168), [freeze](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754124), and [23 Watch tests, zero failures](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754176/job/147175900809). iPhone Debug compilation passed; archive and [visual #38](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/47976754149) remained pending at this checkpoint. This does not verify the final coverage batch.
+- [x] **TESTED locally:** Earlier 856 protocol tests (2 skips, 7 expected failures); final tooling 13 comparator/Watch-validator tests and 15 bounded source/UI checks. No native rendering is implied.
+- [x] **VERIFIED source boundary:** Same 176 of 178 audited paths unchanged; battery and Watch UI are deliberate exceptions. Literal equality check exits 1; guard/manifest unchanged. Watch capture branches before `WatchWorkout.shared` and avoids HealthKit/GPS/audio/recording/production storage/sync; only temporary readiness metadata is written.
+- [ ] **PENDING final-head native acceptance:** 45 phone captures on each iPhone profile, nine Watch states on each compact/large profile, builds/tests/IPA and freeze. Record exact final SHA/artifacts in the PR body.
+- [ ] **NOT COVERED by Watch samples:** Complete scroll content, taps, Effort/Route/Pacing/Coach, live GAP gating, Always On and actual authorization/sensors/save/delivery. Three uncaptured pager pages are clear placeholders; receipts are supplied-state evidence.
+- [ ] **BLOCKED/NOT VERIFIED:** Approved equivalent baselines, exact WHOOP 5.81.0 IPA/font/reference scale, whole-app pixel/60 FPS parity and real-band/installed-Watch acceptance.
+
 ## 2026-11-22 — Verified reconciliation and competitor comparison (supersedes older pending labels where noted)
 
 > Evidence categories: MERGED = commit history confirms integration; CI VERIFIED = exact workflow run checked; CODE DOCUMENTED = existing repository evidence, not a fresh end-to-end test; DEVICE VERIFY = physical-band comparison still required. This snapshot does not assert the latest post-merge main workflow passed.

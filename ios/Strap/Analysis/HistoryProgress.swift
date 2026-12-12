@@ -54,6 +54,66 @@ struct HistoryProgress: Equatable {
 enum HistorySyncPolicy {
     static let periodicSeconds: TimeInterval = 15 * 60
     static let foregroundSeconds: TimeInterval = 90
+
+    enum InitialDrainTimeout: Equatable {
+        case notificationReadiness
+        case rangeWrite
+        case commandWrite
+        case firmwareResponse
+        case firstFrame
+
+        /// A silent or unresponsive offload must not retry on the same
+        /// potentially stalled notification stream after abort succeeds.
+        var reconnectAfterConfirmedAbort: Bool {
+            self == .firstFrame || self == .firmwareResponse
+        }
+    }
+
+    // Independent bounded budgets for readiness and queuing. The existing
+    // first-frame deadline is still measured in full after the actual ATT
+    // write callback, not when the request was placed in the command queue.
+    static let historyNotificationReadinessSeconds: TimeInterval = 25
+    static let historyRequestWriteSeconds: TimeInterval = 60
+
+    static func initialDrainTimeout(now: Date, startedAt: Date,
+                                    queuedAt: Date?, writtenAt: Date?,
+                                    firstFrameSeconds: TimeInterval, acceptedAt: Date? = nil,
+                                    rangePreflight: HistoryRangePreflight? = nil) -> InitialDrainTimeout? {
+        if let writtenAt {
+            if let acceptedAt {
+                return now.timeIntervalSince(max(writtenAt, acceptedAt)) >= firstFrameSeconds ? .firstFrame : nil
+            }
+            return now.timeIntervalSince(writtenAt) >= firstFrameSeconds ? .firmwareResponse : nil
+        }
+        if let queuedAt {
+            return now.timeIntervalSince(queuedAt) >= historyRequestWriteSeconds ? .commandWrite : nil
+        }
+        if let rangePreflight {
+            // A delayed range query must not consume the independent budget
+            // for SEND_HISTORICAL_DATA.
+            if let rangeWritten = rangePreflight.writtenAt {
+                // Fallback becomes eligible after five seconds. If the
+                // notification route vanished, bound that readiness wait too.
+                return now.timeIntervalSince(rangeWritten) >= historyNotificationReadinessSeconds
+                    ? .notificationReadiness : nil
+            }
+            return now.timeIntervalSince(rangePreflight.queuedAt) >= historyRequestWriteSeconds
+                ? .rangeWrite : nil
+        }
+        return now.timeIntervalSince(startedAt) >= historyNotificationReadinessSeconds
+            ? .notificationReadiness : nil
+    }
+
+    /// Repeated no-progress sessions keep the existing short recovery
+    /// budget, but consecutive exhausted cycles back off rather than
+    /// continuously reconnecting every 90 seconds. Never infer that a
+    /// sleeping or unresponsive band has no stored records.
+    static func silentHistoryCooldown(consecutiveFailures: Int) -> TimeInterval {
+        let cycles = max(0, consecutiveFailures) / 3
+        let exponent = min(4, max(0, cycles - 1))
+        return min(periodicSeconds, foregroundSeconds * Double(1 << exponent))
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
@@ -74,6 +134,20 @@ enum HistorySyncPolicy {
                                                  now: Date, lastAttempt: Date?,
                                                  foreground: Bool = true) -> Bool {
         hasIncompleteHistory || shouldSync(now: now, lastAttempt: lastAttempt, foreground: foreground)
+    }
+
+    /// A first explicit End Sleep can request the normal authenticated
+    /// history pull when recent measurements are missing, even if the
+    /// previous drain completed normally. Use the existing foreground
+    /// freshness/cooldown rather than introducing a new sensor threshold.
+    /// A future-dated measurement does not authorize another pull.
+    static func shouldRefreshForManualSleepEnd(now: Date, latestRetainedUnix: Int?,
+                                                lastAttempt: Date?, alreadyAcknowledged: Bool) -> Bool {
+        guard !alreadyAcknowledged,
+              shouldSync(now: now, lastAttempt: lastAttempt, foreground: true) else { return false }
+        guard let latestRetainedUnix else { return true }
+        let age = now.timeIntervalSince1970 - Double(latestRetainedUnix)
+        return age >= foregroundSeconds
     }
 
     /// Chase only a genuinely advancing, still-old backlog. Never spin on
@@ -100,4 +174,128 @@ struct HistoryClockGate {
     }
 
     func permitsHistory(on peer: UUID) -> Bool { !invalidPeers.contains(peer) }
+}
+
+/// Generation-scoped read-only GET_DATA_RANGE preflight. Wait for the actual
+/// ATT write and correlated response, in either order. A missing/unsupported
+/// response is not evidence of an empty archive: allow one bounded fallback
+/// after the write, leaving the range unknown.
+struct HistoryRangePreflight {
+    static let responseWaitSeconds: TimeInterval = 5
+    let queuedAt: Date
+    private(set) var sequence: UInt8?
+    private(set) var writtenAt: Date?
+    private(set) var receivedResponse = false
+    private(set) var receivedPending = false
+
+    init(queuedAt: Date) { self.queuedAt = queuedAt }
+
+    mutating func noteDispatch(sequence: UInt8) {
+        self.sequence = sequence
+        writtenAt = nil
+        receivedResponse = false
+        receivedPending = false
+    }
+
+    mutating func noteWrite(at now: Date) {
+        guard sequence != nil, writtenAt == nil else { return }
+        writtenAt = now
+    }
+
+    @discardableResult
+    mutating func notePending(sequence: UInt8) -> Bool {
+        guard self.sequence == sequence, !receivedResponse else { return false }
+        receivedPending = true
+        return true
+    }
+
+    @discardableResult
+    mutating func receive(sequence: UInt8) -> Bool {
+        guard self.sequence == sequence, !receivedResponse else { return false }
+        receivedResponse = true
+        return true
+    }
+
+    func maySendHistory(now: Date) -> Bool {
+        guard let writtenAt else { return false }
+        // Only fall back when no matching reply arrived. A matching PENDING
+        // confirms that the firmware is still servicing this range query.
+        // The outer notification-readiness deadline remains the hard bound.
+        return receivedResponse || (!receivedPending &&
+            now.timeIntervalSince(writtenAt) >= Self.responseWaitSeconds)
+    }
+}
+
+/// ATT completions and firmware responses can arrive in either order.
+struct HistoryCommandExchange {
+    enum Response: Equatable { case accepted, rejected }
+    let sequence: UInt8
+    private(set) var response: Response?
+    private(set) var written = false
+
+    var isConfirmed: Bool { written && response == .accepted }
+
+    mutating func noteWrite() { written = true }
+
+    @discardableResult
+    mutating func receive(sequence: UInt8, success: Bool) -> Bool {
+        guard self.sequence == sequence, response == nil else { return false }
+        response = success ? .accepted : .rejected
+        return true
+    }
+}
+
+
+/// A local, peer-scoped record of a failed history startup. A successful
+/// command reply is not evidence of a functioning historical data stream.
+/// Counters describe this pass only; they never assert a firmware defect.
+struct HistoryOffloadIncident: Codable, Equatable {
+    enum Stage: String, Codable {
+        case notificationReadiness, rangeWrite, commandWrite, firmwareResponse
+        case firstFrame, backlogWithoutRecords
+    }
+
+    let peerID: String
+    let observedAt: Date
+    let firmware: String?
+    let stage: Stage
+    let requestWritten: Bool
+    let requestAccepted: Bool
+    let reportedPages: Int?
+    let dataBytesDuringPass: Int
+    let dataBytesAfterAcceptance: Int
+    let rejectedDataCallbacks: Int
+    let historicalFrames: Int
+
+    func belongs(to peerID: String?) -> Bool {
+        peerID == self.peerID
+    }
+
+    var diagnosis: String {
+        switch stage {
+        case .notificationReadiness:
+            return "History notification subscription was not ready."
+        case .rangeWrite:
+            return "The history range query write was not confirmed."
+        case .commandWrite:
+            return "The history request write was not confirmed."
+        case .firmwareResponse:
+            return "No final firmware response to the history request was observed."
+        case .backlogWithoutRecords:
+            return "The band reported stored pages but completed without history records."
+        case .firstFrame:
+            if dataBytesDuringPass > 0 {
+                return "Data-channel bytes arrived, but no history records were decoded."
+            }
+            if rejectedDataCallbacks > 0 {
+                return "The history request was accepted, but data callbacks were rejected."
+            }
+            return "The history request was accepted, but no nonempty data callbacks arrived."
+        }
+    }
+
+    var evidence: String {
+        let pages = reportedPages.map(String.init) ?? "unknown"
+        return "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
+    }
 }

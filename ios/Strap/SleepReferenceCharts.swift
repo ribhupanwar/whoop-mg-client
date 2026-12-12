@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// Reference-sized sleep charts. A nil point leaves a visible day-sized gap.
-/// The last column is the selected day, including when it has no reading.
+/// Fixed calendar slots preserve missing dates in weekly and longer views.
 struct SleepTrendChart: View {
     enum Style { case bars, line, stacked, range }
+
     let dates: [Date]
     let values: [Double?]
     var secondary: [Double?] = []
@@ -17,136 +17,243 @@ struct SleepTrendChart: View {
     var format: (Double) -> String = { "\(Int($0.rounded()))%" }
     var secondaryFormat: ((Double) -> String)? = nil
 
-    private let plotHeight: CGFloat = 200
-    private func value(_ series: [Double?], _ index: Int) -> Double? {
-        guard series.indices.contains(index), let v = series[index], v.isFinite else { return nil }
-        return v
-    }
-    private func y(_ value: Double) -> CGFloat {
-        let fraction = CGFloat(min(1, max(0, (value - minimum) / max(0.001, maximum - minimum))))
-        return plotHeight * (style == .range ? fraction : 1 - fraction)
-    }
+    @State private var selectedIndex: Int?
+
     var body: some View {
-        GeometryReader { geometry in
-            let slot = geometry.size.width / CGFloat(max(1, dates.count))
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: slot * 0.62, height: plotHeight + 44)
-                    .offset(x: slot * (CGFloat(max(0, dates.count - 1)) + 0.19), y: -3)
-                ForEach(0...4, id: \.self) { tick in
-                    Path { path in
-                        let ordinate = plotHeight * CGFloat(tick) / 4
-                        path.move(to: CGPoint(x: 0, y: ordinate))
-                        path.addLine(to: CGPoint(x: geometry.size.width, y: ordinate))
-                    }.stroke(Color.appLine, lineWidth: 0.7)
+        let selected = selectedIndex ?? dates.indices.last
+        VStack(alignment: .leading, spacing: 8) {
+            if let selected, dates.indices.contains(selected) {
+                Text("\(dates[selected].formatted(.dateTime.month(.abbreviated).day())) · \(reading(at: selected))")
+                    .font(StrapTypography.body(12, weight: .semibold))
+                    .foregroundStyle(Color.appFG)
+                    .accessibilityHidden(true)
+            }
+            HStack(spacing: AppLayout.sleepChartAxisGap) {
+                VStack(alignment: .trailing) {
+                    Text(format(style == .range ? minimum : maximum))
+                    Spacer()
+                    Text(format((minimum + maximum) / 2))
+                    Spacer()
+                    Text(format(style == .range ? maximum : minimum))
                 }
-                if style == .line {
-                    seriesPath(values, slot: slot).stroke(color.opacity(0.65), lineWidth: 1.7)
-                    seriesPath(secondary, slot: slot).stroke(secondaryColor.opacity(0.65), lineWidth: 1.7)
-                }
-                ForEach(dates.indices, id: \.self) { index in
-                    let x = slot * (CGFloat(index) + 0.5)
-                    if let v = value(values, index) {
+                .font(StrapTypography.metric(10))
+                .foregroundStyle(Color.appMuted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(width: AppLayout.sleepChartAxisWidth, alignment: .trailing)
+                .accessibilityHidden(true)
+
+                GeometryReader { geometry in
+                    let slot = geometry.size.width / CGFloat(max(1, dates.count))
+                    Canvas { context, size in
+                        var grid = Path()
+                        for fraction in [0.0, 0.5, 1.0] {
+                            let y = size.height * fraction
+                            grid.move(to: CGPoint(x: 0, y: y))
+                            grid.addLine(to: CGPoint(x: size.width, y: y))
+                        }
+                        context.stroke(grid, with: .color(.appChartGrid.opacity(StrapDesign.Chart.gridOpacity)), lineWidth: StrapDesign.Chart.gridLineWidth)
                         if style == .line {
-                            marker(color).position(x: x, y: y(v))
-                            annotation(format(v), color: color).position(x: x, y: min(plotHeight - 6, y(v) + 14))
-                            if let other = value(secondary, index) {
-                                marker(secondaryColor).position(x: x, y: y(other))
-                                annotation((secondaryFormat ?? format)(other), color: secondaryColor)
-                                    .position(x: x, y: max(8, y(other) - 13))
-                            }
-                        } else if style == .range {
-                            if let end = value(secondary, index) {
-                                RoundedRectangle(cornerRadius: 2).fill(color)
-                                    .frame(width: 15, height: max(2, abs(y(end) - y(v))))
-                                    .position(x: x, y: (y(v) + y(end)) / 2)
-                                annotation(format(v), color: color).position(x: x, y: y(v) - 11)
-                                annotation((secondaryFormat ?? format)(end), color: color).position(x: x, y: y(end) + 11)
-                            }
+                            drawLine(values, color: color, slot: slot, height: size.height, context: context)
+                            drawLine(secondary, color: secondaryColor, slot: slot, height: size.height, context: context)
                         } else {
-                            let second = value(secondary, index) ?? 0
-                            let third = value(tertiary, index) ?? 0
-                            let total = style == .stacked ? v + second + third : v
-                            VStack(spacing: 1.5) {
-                                if style == .stacked {
-                                    if third > 0 { tertiaryColor.frame(height: max(1, plotHeight - y(third))) }
-                                    if second > 0 { secondaryColor.frame(height: max(1, plotHeight - y(second))) }
-                                }
-                                color.frame(height: max(0, plotHeight - y(v)))
+                            for index in dates.indices {
+                                drawColumn(at: index, slot: slot, height: size.height, context: context)
                             }
-                            .frame(width: 15)
-                            .clipShape(RoundedRectangle(cornerRadius: 1.5))
-                            .position(x: x, y: plotHeight - (plotHeight - y(total)) / 2)
-                            annotation(format(total), color: style == .stacked ? .appFG : color)
-                                .position(x: x, y: max(8, y(total) - 12))
                         }
                     }
-                    VStack(spacing: 3) {
-                        Text(dates[index].formatted(.dateTime.weekday(.abbreviated)))
-                        Text(dates[index].formatted(.dateTime.day()))
+                    .overlay(alignment: .leading) {
+                        if let selected {
+                            Rectangle().fill(Color.appFG.opacity(0.72)).frame(width: StrapDesign.Chart.selectedLineWidth)
+                                .offset(x: slot * (CGFloat(selected) + 0.5))
+                                .allowsHitTesting(false)
+                        }
                     }
-                    .font(StrapTypography.body(10, weight: index == dates.count - 1 ? .bold : .regular))
-                    .foregroundStyle(index == dates.count - 1 ? Color.appFG : Color.appMuted)
-                    .position(x: x, y: plotHeight + 24)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .gesture(SpatialTapGesture().onEnded { select(x: $0.location.x, slot: slot) })
+                    .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { value in
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        select(x: value.location.x, slot: slot)
+                    })
                 }
             }
-        }
-        .frame(height: plotHeight + 44)
-        .padding(.top, 24)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(dates.indices.map { index in
-            "\(dates[index].formatted(date: .abbreviated, time: .omitted)): \(value(values, index).map(format) ?? "No reading")"
-        }.joined(separator: ", "))
-    }
-    private func annotation(_ text: String, color: Color) -> some View {
-        Text(text).font(StrapTypography.metric(12, weight: .bold)).foregroundStyle(color)
-    }
-    private func marker(_ color: Color) -> some View {
-        Circle().fill(Color.appSurface).frame(width: 7, height: 7)
-            .overlay(Circle().stroke(color, lineWidth: 1.8))
-    }
-    private func seriesPath(_ series: [Double?], slot: CGFloat) -> Path {
-        Path { path in
-            var connected = false
-            for index in dates.indices {
-                guard let v = value(series, index) else { connected = false; continue }
-                let point = CGPoint(x: slot * (CGFloat(index) + 0.5), y: y(v))
-                if connected { path.addLine(to: point) } else { path.move(to: point) }
-                connected = true
+            .frame(height: AppLayout.sleepHeartRatePlotHeight)
+            HStack {
+                if let first = dates.first {
+                    Text(first.formatted(.dateTime.month(.abbreviated).day()))
+                }
+                Spacer()
+                if let last = dates.last {
+                    Text(last.formatted(.dateTime.month(.abbreviated).day()))
+                }
             }
+            .font(StrapTypography.metric(11))
+            .foregroundStyle(Color.appMuted)
+            .padding(.leading, AppLayout.sleepChartAxisWidth + AppLayout.sleepChartAxisGap)
+            .accessibilityHidden(true)
+        }
+        .padding(.top, 12)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Daily readings")
+        .accessibilityValue(selected.map { index in
+            guard dates.indices.contains(index) else { return "No readings" }
+            return "\(dates[index].formatted(date: .abbreviated, time: .omitted)), \(reading(at: index))"
+        } ?? "No readings")
+        .accessibilityHint("Swipe up or down to explore by day")
+        .accessibilityAdjustableAction { direction in
+            guard let selected, !dates.isEmpty else { return }
+            switch direction {
+            case .increment: selectedIndex = min(dates.count - 1, selected + 1)
+            case .decrement: selectedIndex = max(0, selected - 1)
+            @unknown default: break
+            }
+        }
+        .onChange(of: dates) { _, _ in selectedIndex = nil }
+    }
+
+    private func select(x: CGFloat, slot: CGFloat) {
+        guard slot > 0, !dates.isEmpty else { return }
+        let index = min(dates.count - 1, max(0, Int(x / slot)))
+        if selectedIndex != index { selectedIndex = index }
+    }
+
+    private func value(_ series: [Double?], _ index: Int) -> Double? {
+        guard series.indices.contains(index), let value = series[index], value.isFinite else { return nil }
+        return value
+    }
+
+    private func reading(at index: Int) -> String {
+        let first = value(values, index)
+        let second = value(secondary, index)
+        let third = value(tertiary, index)
+        let otherFormat = secondaryFormat ?? format
+        switch style {
+        case .stacked:
+            if let first, let parts = stackedValues(primary: first, index: index) {
+                return "\(format(parts.reduce(0, +))) total"
+            }
+            return first != nil || second != nil || third != nil ? "Partial data" : "No reading"
+        case .range:
+            guard let first, let second else { return "No reading" }
+            return "\(format(first)) – \(otherFormat(second))"
+        case .line:
+            if !secondary.isEmpty && (first != nil || second != nil) {
+                return "\(first.map(format) ?? "No reading") / \(second.map(otherFormat) ?? "No reading")"
+            }
+            return first.map(format) ?? "No reading"
+        case .bars:
+            return first.map(format) ?? "No reading"
+        }
+    }
+
+    private func stackedValues(primary: Double, index: Int) -> [Double]? {
+        var values = [primary]
+        if !secondary.isEmpty {
+            guard let secondary = value(secondary, index) else { return nil }
+            values.append(secondary)
+        }
+        if !tertiary.isEmpty {
+            guard let tertiary = value(tertiary, index) else { return nil }
+            values.append(tertiary)
+        }
+        return values
+    }
+
+    private func y(_ value: Double, height: CGFloat) -> CGFloat {
+        let fraction = min(1, max(0, (value - minimum) / max(0.001, maximum - minimum)))
+        return height * (style == .range ? fraction : 1 - fraction)
+    }
+
+    private func drawLine(_ series: [Double?], color: Color, slot: CGFloat, height: CGFloat, context: GraphicsContext) {
+        var path = Path()
+        var dots = Path()
+        var previous: CGPoint?
+        for index in dates.indices {
+            guard let value = value(series, index) else {
+                previous = nil
+                continue
+            }
+            let point = CGPoint(x: slot * (CGFloat(index) + 0.5), y: y(value, height: height))
+            if previous != nil { path.addLine(to: point) }
+            else { path.move(to: point) }
+            let radius: CGFloat = dates.count <= 10 ? 2.4 : 1.3
+            dots.addEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: 2 * radius, height: 2 * radius))
+            previous = point
+        }
+        context.stroke(path, with: .color(color), lineWidth: StrapDesign.Chart.lineWidth)
+        context.fill(dots, with: .color(color))
+    }
+
+    private func drawColumn(at index: Int, slot: CGFloat, height: CGFloat, context: GraphicsContext) {
+        guard let value = value(values, index) else { return }
+        let width = min(16, slot * 0.64)
+        let x = slot * (CGFloat(index) + 0.5) - width / 2
+        let upper = y(value, height: height)
+        if style == .range {
+            guard let end = self.value(secondary, index) else { return }
+            let lower = y(end, height: height)
+            context.fill(Path(CGRect(x: x, y: min(upper, lower), width: width, height: abs(lower - upper))), with: .color(color))
+        } else if style == .stacked {
+            guard let values = stackedValues(primary: value, index: index) else { return }
+            var sum = 0.0
+            for (part, tint) in zip(values, [color, secondaryColor, tertiaryColor]) {
+                let bottom = y(sum, height: height)
+                sum += part
+                let top = y(sum, height: height)
+                context.fill(Path(CGRect(x: x, y: top, width: width, height: max(0, bottom - top))), with: .color(tint))
+            }
+        } else {
+            context.fill(Path(CGRect(x: x, y: upper, width: width, height: height - upper)), with: .color(color))
         }
     }
 }
 
-/// True timestamped stage segments; unclassified time remains a hatched gap.
+/// Asleep and awake each occupy their own row. The unclassified row only
+/// contains uncovered intervals from the recorded time-in-bed window.
 struct SleepEfficiencyTimeline: View {
-    let session: SleepSession
+    let domain: SleepTimeDomain
+    let segments: [SleepStageSegment]
+
     var body: some View {
+        let staged = StageHypnogram.clippedSegments(segments, in: domain)
+        let asleep = staged.filter { $0.stage != .wake }.map { $0.startUnix..<$0.endUnix }
+        let awake = staged.filter { $0.stage == .wake }.map { $0.startUnix..<$0.endUnix }
+        let unclassified = StageHypnogram.unclassifiedIntervals(in: domain, segments: staged)
         VStack(spacing: 12) {
-            timeline(awake: false)
-            timeline(awake: true)
+            timeline("Asleep", color: .appSleep, intervals: asleep)
+            timeline("Awake", color: .appSleepAwake, intervals: awake)
+            if !unclassified.isEmpty {
+                timeline("Unknown", color: .appSleepUnclassified, intervals: unclassified, dashed: true)
+            }
         }
+        .accessibilityHidden(true)
     }
-    private func timeline(awake: Bool) -> some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                SleepHatchedTrack()
-                ForEach(session.staging.segments) { segment in
-                    let start = max(session.startUnix, segment.startUnix)
-                    let end = min(session.endUnix, segment.startUnix + segment.durationS)
-                    // Reject out-of-window and empty segments instead of drawing
-                    // a zero-width rectangle beyond the recorded timeline.
-                    if end > start && (segment.stage == .wake) == awake {
-                        let span = Double(max(1, session.endUnix - session.startUnix))
-                        Rectangle()
-                            .fill(awake ? Color(hex: 0xD2D5D7) : Color.appSleep)
-                            .frame(width: geometry.size.width * CGFloat(Double(end - start) / span))
-                            .offset(x: geometry.size.width * CGFloat(Double(start - session.startUnix) / span))
+
+    private func timeline(_ title: String, color: Color, intervals: [Range<Int>], dashed: Bool = false) -> some View {
+        HStack(spacing: AppLayout.sleepChartAxisGap) {
+            Text(title)
+                .font(StrapTypography.body(10, weight: .medium))
+                .foregroundStyle(Color.appMuted)
+                .frame(width: AppLayout.sleepChartAxisWidth, alignment: .trailing)
+            Canvas { context, size in
+                for interval in intervals {
+                    let start = size.width * domain.fraction(at: interval.lowerBound)
+                    let end = size.width * domain.fraction(at: interval.upperBound)
+                    let rect = CGRect(x: start, y: 0, width: end - start, height: size.height)
+                    context.fill(Path(rect), with: .color(color.opacity(dashed ? 0.20 : 1)))
+                    if dashed {
+                        var line = Path()
+                        line.move(to: CGPoint(x: rect.minX, y: rect.midY))
+                        line.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+                        context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2, dash: [2, 2]))
                     }
                 }
-            }.clipShape(RoundedRectangle(cornerRadius: 3))
-        }.frame(height: 15)
+            }
+            .frame(height: AppLayout.sleepStageTrackHeight)
+            .background(Color.appRaised, in: Capsule())
+            .clipShape(Capsule())
+        }
     }
 }
 

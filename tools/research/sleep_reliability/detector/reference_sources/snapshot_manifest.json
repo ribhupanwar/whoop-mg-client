@@ -1,0 +1,140 @@
+{
+  "reference_commit": "5ef3e32d442843d3a469af88110c03565fad90c8",
+  "source_selection": "exact unchanged source; line selections recorded below; no algorithm reimplementation",
+  "sources": {
+    "V18Record.swift": {
+      "original_path": "ios/Strap/Protocol/V18Record.swift",
+      "original_sha256": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad",
+      "first_line": 1,
+      "last_line": 501,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad"
+    },
+    "Gen5Frame.swift": {
+      "original_path": "ios/Strap/Protocol/Gen5Frame.swift",
+      "original_sha256": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+      "first_line": 1,
+      "last_line": 149,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131"
+    },
+    "BandChecksums.swift": {
+      "original_path": "ios/Strap/Protocol/BandChecksums.swift",
+      "original_sha256": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+      "first_line": 1,
+      "last_line": 50,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2"
+    },
+    "Hrv.swift": {
+      "original_path": "ios/Strap/Analysis/Hrv.swift",
+      "original_sha256": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d",
+      "first_line": 1,
+      "last_line": 1292,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d"
+    },
+    "SleepDetect.swift": {
+      "original_path": "ios/Strap/Analysis/SleepDetect.swift",
+      "original_sha256": "f8cdc5ddf30820e69946999d1380e12446b692aafc791bf79240edbc43629dae",
+      "first_line": 1,
+      "last_line": 1711,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "f8cdc5ddf30820e69946999d1380e12446b692aafc791bf79240edbc43629dae"
+    },
+    "SleepStager.swift": {
+      "original_path": "ios/Strap/Analysis/SleepStager.swift",
+      "original_sha256": "ec1d1687fa6a6a541a8546f384108222065cadbedf64129e99dc428954de3e8f",
+      "first_line": 1,
+      "last_line": 1426,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "ec1d1687fa6a6a541a8546f384108222065cadbedf64129e99dc428954de3e8f"
+    },
+    "SleepStagerPersonalization.swift": {
+      "original_path": "ios/Strap/Analysis/SleepStagerPersonalization.swift",
+      "original_sha256": "cd2c0b53e7ea6e7d8ca24c0d9fc8cb3e13c1f5ba68a7bc49981e4086be7591a3",
+      "first_line": 1,
+      "last_line": 92,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "cd2c0b53e7ea6e7d8ca24c0d9fc8cb3e13c1f5ba68a7bc49981e4086be7591a3"
+    },
+    "SleepStagerReplay.swift": {
+      "original_path": "ios/Strap/Analysis/SleepStagerReplay.swift",
+      "original_sha256": "8f36169ed76a2f1ce46ce18b5dc7a29d99305f2d724412ff516e023c3d5ea02b",
+      "first_line": 1,
+      "last_line": 306,
+      "selection": "complete file",
+      "appended_suffix": "",
+      "compiled_sha256": "8f36169ed76a2f1ce46ce18b5dc7a29d99305f2d724412ff516e023c3d5ea02b"
+    },
+    "AnalysisTypes.swift": {
+      "original_path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "original_sha256": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+      "first_line": 1,
+      "last_line": 177,
+      "selection": "unchanged Foundation prefix before struct StressSplit",
+      "appended_suffix": "",
+      "compiled_sha256": "c6d511462a0ca5062303c8739d2b96b52e151c8ee2f3eb23eb2fe3dd098ca11d"
+    },
+    "HistoricalCaptureRecovery.swift": {
+      "original_path": "ios/Strap/Band/HistoricalCaptureRecovery.swift",
+      "original_sha256": "3758ba234fe5df82bbad5915ff0deaa4b1d8048890bd57245e74a141483f17e2",
+      "first_line": 1,
+      "last_line": 15,
+      "selection": "unchanged prefix including merged(); only enclosing enum closing brace appended",
+      "appended_suffix": "}\n",
+      "compiled_sha256": "a0f9a6ee74ee1b2d8342eca42fd9b814a5f097bf1d8e18d51465704f375905f2"
+    },
+    "Sex.swift": {
+      "original_path": "ios/Shared/ActivityKind.swift",
+      "original_sha256": "2dff7cbbf7586feeb243003454f6e03e5f6cc7e3646fabf9acda0f8a9b1d809d",
+      "first_line": 509,
+      "last_line": 521,
+      "selection": "unchanged complete type declaration",
+      "appended_suffix": "",
+      "compiled_sha256": "b92a6bb0ff39471bb52eaa3ff9d0d21ad6260b727c805bd298873a47024124a0"
+    },
+    "LiveSample.swift": {
+      "original_path": "ios/Strap/Band/BandLink.swift",
+      "original_sha256": "ad3fa95eaac086a22f780dbeb92a7197a1978f614779ddb99cc46a610caca6e0",
+      "first_line": 187,
+      "last_line": 193,
+      "selection": "unchanged complete type declaration",
+      "appended_suffix": "",
+      "compiled_sha256": "d8b041a47cfbd0d6aaa3532bc518cfb382ebf7cf586b5ea29367419ba015b65a"
+    },
+    "WristContactState.swift": {
+      "original_path": "ios/Strap/Band/BandHardwareEventDecoder.swift",
+      "original_sha256": "17f758f0f0882241d067ab22d3f8e492153c58ee98c44c88e0ffc91d69548fbd",
+      "first_line": 4,
+      "last_line": 9,
+      "selection": "unchanged complete type declaration",
+      "appended_suffix": "",
+      "compiled_sha256": "3c64b28c093afd144fda05afce68cd2cac6d549b0b9e5925059673b4e9e82554"
+    }
+  },
+  "tests": {
+    "SleepBathroomBreakMergingTests.swift": {
+      "original_path": "ios/StrapTests/SleepBathroomBreakMergingTests.swift",
+      "sha256": "48ac13c9f408f80c9c6763a52cf39ae877340525f6898dc99a9bca16661b82d4",
+      "test_selection": "all bodies, except final app-wide CaptureSummary/DailyAnalysis integration test in the early-evening file"
+    },
+    "SleepDetectInvalidMotionTests.swift": {
+      "original_path": "ios/StrapTests/SleepDetectInvalidMotionTests.swift",
+      "sha256": "ead91714f840911fc609a4178d2ae2af747e30c73a3848f95cbd0f6e43862b23",
+      "test_selection": "all bodies, except final app-wide CaptureSummary/DailyAnalysis integration test in the early-evening file"
+    },
+    "SleepEarlyEveningAndWakeGapRegressionTests.swift": {
+      "original_path": "ios/StrapTests/SleepEarlyEveningAndWakeGapRegressionTests.swift",
+      "sha256": "79eb30483c26a19940f703bf945d4e151698ad6e86c06ff4a5dc0e4f7c7eadf2",
+      "test_selection": "all bodies, except final app-wide CaptureSummary/DailyAnalysis integration test in the early-evening file"
+    }
+  }
+}

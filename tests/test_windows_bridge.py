@@ -20,6 +20,7 @@ from whoop.windows_bridge import (
     CMD_ABORT_HISTORICAL,
     CMD_GET_CLOCK,
     CMD_GET_DATA_RANGE,
+    CMD_GET_FEATURE_FLAG,
     CMD_HELLO_GEN5,
     CMD_SEND_HISTORICAL,
     CMD_START_RAW_DATA,
@@ -29,9 +30,13 @@ from whoop.windows_bridge import (
     HR_MEASUREMENT_UUID,
     VERIFIED_CLIENT_HELLO_FRAME,
     BridgeState,
+    CommandAck,
+    R22_READBACK_KEYS,
     PrivateJsonlWriter,
     WhoopWindowsBridgeSession,
     build_client_hello_frame,
+    build_r22_readback_body,
+    decode_r22_readback,
     build_raw_imu_start_frames,
     build_raw_imu_stop_frames,
     build_toggle_realtime_hr_frame,
@@ -238,6 +243,13 @@ class FakeBleakClient:
         elif op == CMD_STOP_RAW_DATA:
             ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_STOP_RAW_DATA, seq, CommandResult.SUCCESS])
             self._emit_puffin(GEN5.cmd_from, ack)
+        elif op == CMD_GET_FEATURE_FLAG:
+            assert inner[3] == 1
+            key = inner[4:36]
+            assert key.rstrip(b"\x00").decode("ascii") in R22_READBACK_KEYS
+            payload = bytes([1]) + key + b"1".ljust(32, b"\x00")
+            ack = bytes([PacketType.COMMAND_RESPONSE, seq, op, seq, CommandResult.SUCCESS]) + payload
+            self._emit_puffin(GEN5.cmd_from, ack)
         elif op == CMD_GET_CLOCK:
             payload = struct.pack("<IH5s", 1796206895, 32440, b"\x00" * 5)
             ack = bytes([PacketType.COMMAND_RESPONSE, seq, CMD_GET_CLOCK, seq, CommandResult.SUCCESS]) + payload
@@ -258,6 +270,36 @@ class FakeBleakClient:
 
 
 class TestFramingAndCommands(unittest.TestCase):
+    def test_r22_readback_contract_and_refusal(self) -> None:
+        key = R22_READBACK_KEYS[0]
+        request = build_r22_readback_body(key)
+        self.assertEqual(len(request), 33)
+        self.assertEqual(request[0], 1)
+        self.assertEqual(request[1:].rstrip(b"\x00"), key.encode("ascii"))
+        _, inner, wire = build_verified_command_frame(CMD_GET_FEATURE_FLAG, request, seq=7)
+        self.assertEqual(inner[2], 0x80)
+        self.assertEqual(parse_frame(wire, GEN5_PROFILE), pad_inner(inner))
+        for op, body in ((0x80, b"\x01"), (0x78, request), (0x77, request)):
+            with self.assertRaises(ValueError):
+                build_verified_command_frame(op, body)
+        with self.assertRaises(ValueError):
+            build_r22_readback_body("unapproved")
+        def ack(body, origin=7, result=CommandResult.SUCCESS):
+            return CommandAck(CMD_GET_FEATURE_FLAG, origin, 1, result, body, 0x24)
+        body = request + b"1".ljust(32, b"\x00")
+        self.assertEqual(decode_r22_readback(ack(body), key, 7)["stored_policy"], 1)
+        self.assertEqual(decode_r22_readback(ack(body + b"\x00\x00"), key, 7)["stored_policy"], 1)
+        self.assertEqual(decode_r22_readback(ack(body, origin=8), key, 7)["status"], "uncorrelated")
+        self.assertEqual(decode_r22_readback(ack(body, result=0), key, 7)["status"], "firmware_refused")
+        self.assertEqual(decode_r22_readback(ack(body[:-1]), key, 7)["status"], "unqualified_shape")
+        self.assertEqual(decode_r22_readback(ack(body + b"\x00\x01"), key, 7)["status"], "unqualified_shape")
+        wrong = build_r22_readback_body(R22_READBACK_KEYS[1]) + body[33:]
+        self.assertEqual(decode_r22_readback(ack(wrong), key, 7)["status"], "key_mismatch")
+        self.assertEqual(decode_r22_readback(ack(request + b"3".ljust(32, b"\x00")), key, 7)["status"], "unqualified_value")
+        zero = decode_r22_readback(ack(request + b"0".ljust(32, b"\x00")), key, 7)
+        self.assertTrue(zero["zero_may_be_storage_fallback"])
+        self.assertEqual(decode_r22_readback(None, key, 7)["status"], "timeout")
+
     def test_client_hello_exact_verified_frame(self) -> None:
         seq, inner, frame = build_client_hello_frame(seq=1)
         self.assertEqual(seq, 1)
@@ -306,6 +348,49 @@ class TestDiagnosticsAndMemfault(unittest.TestCase):
         self.assertEqual(sum(summary["reassembly_bad_frames_by_char"].values()), 0)
         self.assertEqual(sum(summary["reassembly_dropped_bytes_by_char"].values()), 0)
         self.assertEqual(summary["hr_diagnosis"], "handshake_unacked")
+
+    def test_puffin_event_known_and_opaque_layouts_are_not_unknown_packets(self) -> None:
+        def event(sub_id: int, body: bytes) -> bytes:
+            return struct.pack("<BBHIHH", 0x36, 0, sub_id, 1796190050, 0, len(body)) + body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "puffin.jsonl"
+            writer = PrivateJsonlWriter(out)
+            state = BridgeState(writer=writer)
+            try:
+                charge = event(2, bytes([0, 0xC1, 0x01, 0]))
+                pack = bytearray(32)
+                pack[2:11] = b"TESTPACK1"
+                struct.pack_into("<H", pack, 30, 1000)
+                opaque = event(9, bytes([1, 2, 3, 4]))
+                unavailable = event(2, bytes([0, 0xE9, 0x03, 0]))
+                for inner in (charge, event(20, bytes(pack)), opaque, unavailable):
+                    frame = _build_inbound_gen5_frame(inner)
+                    for i in range(0, len(frame), 7):
+                        state.ingest_notification(GEN5.events, frame[i:i + 7])
+            finally:
+                writer.close()
+
+            rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+            decoded = [r for r in rows if r.get("kind") == "puffin_event"]
+            self.assertEqual([r["sub_event_id"] for r in decoded], [2, 20, 9, 2])
+            self.assertEqual([r["layout"] for r in decoded], ["battery", "battery", "opaque", "battery"])
+            self.assertEqual([r["battery_pct"] for r in decoded], [44.9, 100.0, None, None])
+            self.assertTrue(all("serial" not in r and "bt_address" not in r for r in decoded))
+            self.assertEqual(state.summary_dict()["rejected_frames_by_reason"], {})
+            self.assertEqual(state.summary_dict()["parsed_packet_types"]["0x36"], 4)
+
+    def test_puffin_event_malformed_body_or_padding_is_rejected(self) -> None:
+        state = BridgeState()
+        # All outer frames have valid CRCs; their inner layouts are invalid.
+        for inner in (
+            bytes([0x36, 0, 2, 0]),
+            struct.pack("<BBHIHH", 0x36, 0, 2, 1796190050, 0, 8) + bytes(4),
+            struct.pack("<BBHIHH", 0x36, 0, 9, 1796190050, 0, 1) + bytes([1, 1, 0, 0]),
+            struct.pack("<BBHIHH", 0x36, 0, 9, 1796190050, 0, 0) + bytes(4),
+        ):
+            state.ingest_notification(GEN5.events, _build_inbound_gen5_frame(inner))
+        self.assertEqual(state.summary_dict()["rejected_frames_by_reason"], {"puffin_event_invalid": 4})
 
     def test_type51_and_zero_hr_and_wrist_off_diagnoses(self) -> None:
         # 1. Zero-HR Type-40 after valid CLIENT_HELLO ACK -> zero_hr_only
@@ -390,6 +475,22 @@ class TestDiagnosticsAndMemfault(unittest.TestCase):
 
 
 class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_r22_readback_only_sends_allowlisted_gets(self) -> None:
+        client = FakeBleakClient()
+        state = BridgeState()
+        session = WhoopWindowsBridgeSession(client, state, ack_timeout=1.0, command_spacing=0.01)
+        try:
+            hello = await session.initialize()
+            self.assertTrue(hello.is_success)
+            report = await session.probe_r22_readback()
+        finally:
+            await session.cleanup()
+        self.assertEqual(set(report["readings"]), set(R22_READBACK_KEYS))
+        self.assertTrue(all(v["status"] == "readback" for v in report["readings"].values()))
+        self.assertFalse(report["effective_emission_verified"])
+        self.assertEqual([op for op, _, _ in client.written_opcodes],
+                         [CMD_HELLO_GEN5] + [CMD_GET_FEATURE_FLAG] * len(R22_READBACK_KEYS))
+
     async def test_bonded_full_hr_then_imu_capture_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "capture.jsonl"
@@ -515,6 +616,12 @@ class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCliArgs(unittest.TestCase):
+    def test_r22_readback_exclusive_mode(self) -> None:
+        self.assertTrue(bridge_cli.parse_args(["--r22-readback-only"]).r22_readback_only)
+        for mode in (["--hello-only"], ["--probe-modes"], ["--history-peek-seconds", "5"]):
+            with self.assertRaises(SystemExit):
+                bridge_cli.parse_args(["--r22-readback-only", *mode])
+
     def test_parse_args_defaults(self) -> None:
         args = bridge_cli.parse_args([])
         self.assertEqual(args.hr_seconds, 20.0)

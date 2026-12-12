@@ -1,0 +1,24 @@
+{
+  "revision": 2,
+  "base": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "patches": {
+    "01_recorded_night_timezone.patch": "1d62a9f005dfe987c40921ae25b84605448a0f6662f6af24a943845bf4e08662",
+    "02_respiratory_unavailability_reason.patch": "7a74d61b87342a13a8660728b3a0da4892178f9240b4e32a8424179bbbd7c914",
+    "03_respiratory_message_only.patch": "832a80dcf0ab2c3abfa2af2928d1a9dac0e25ad77adfd481e798456b6007d65c"
+  },
+  "patched_source_sha256": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+    "ios/Strap/Analysis/CaptureAnalysis.swift": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab",
+    "ios/Strap/Analysis/HealthMonitor.swift": "054304d92aff8bdc1d6bef1ac43911dff68daa23b020339f2c9a81a5b8c85192",
+    "ios/Strap/Analysis/Respiration.swift": "ebf352910ab5ec67698be7e9c8988e6e57f4434fafe457fb3be235ec45b0e36b",
+    "ios/Strap/Analysis/WhoopImportedHistory.swift": "c2bfffe1aecce4b6eac0239a0e3636ae666ed6ea76141042c5159e259df3e71e",
+    "ios/Strap/Band/BandLink.swift": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff",
+    "ios/Strap/HealthView.swift": "e0cfd607e4e60161629476cecec7613fec3fe6112255b93e266f5f6eb48a421a"
+  },
+  "source_checks": {
+    "two_nightly_reason_assignments": true,
+    "active_grid_displays_reason_with_prior_baseline": true,
+    "old_import_reason_preserved": true,
+    "zero_attempts_distinguished_from_no_modulation": true
+  }
+}

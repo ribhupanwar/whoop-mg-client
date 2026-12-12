@@ -12,7 +12,7 @@ here from its description rather than copied:
 
   1. per-night z-scores of HR, 5-minute HR variability, movement fraction and
      R-R RSA regularity;
-  2. a deep gate on the night's own 11-minute HR-flatness percentile;
+  2. a deep gate on the night's own 12-minute HR-flatness percentile;
   3. a soft sleep-cycle prior (deep early, REM rising, plus REM/deep latency
      guards measured from the first sustained sleep run);
   4. a wake gate on peak jerk relative to the night's own quiescent floor;
@@ -20,8 +20,8 @@ here from its description rather than copied:
 
 Two departures from that recipe, both deliberate:
 
-  * Staging refuses below 50 % HR coverage. A night with no cardiac data would
-    otherwise collapse to "all light" — a fabricated stage, not a measurement.
+  * Full-night scoring requires 50 % measured-second HR coverage. Partial
+    nights retain at least an hour of valid epochs and leave gaps unclassified.
   * Deep/REM latency guards use absolute minutes from the run's onset, so a
     long window cannot stretch the first-REM guard.
 
@@ -140,12 +140,13 @@ class _Epoch:
     hr: float | None
     hr_var: float | None
     hr_flat11: float | None
-    move_frac: float
+    move_frac: float | None
     jerk_max: float
     resp_reg: float | None
     clock: float
     jerk_scale: float
     minutes: float
+    end: int | None = None
 
 
 def _zfun(values: list[float | None]):
@@ -202,14 +203,16 @@ def _resp_regularity(beats: list[tuple[int, float]]) -> float | None:
     max_power = 0.0
     sum_power = 0.0
     for k in range(lo, hi + 1):
-        omega = 2.0 * math.pi * k / count
-        re = 0.0
-        im = 0.0
-        for j, value in enumerate(grid):
-            angle = omega * j
-            re += value * math.cos(angle)
-            im -= value * math.sin(angle)
-        power = re * re + im * im
+        # Goertzel computes the identical DFT bin power with 1 cosine per bin
+        # instead of 2N sin/cos evaluations across ~1,000 overnight epochs.
+        coeff = 2.0 * math.cos(2.0 * math.pi * k / count)
+        prev = 0.0
+        bprev = 0.0
+        for value in grid:
+            cur = value + coeff * prev - bprev
+            bprev = prev
+            prev = cur
+        power = bprev * bprev + prev * prev - coeff * prev * bprev
         sum_power += power
         if power > max_power:
             max_power = power
@@ -226,67 +229,88 @@ def _features(
     rr_by_sec: dict[int, list[float]],
 ) -> list[_Epoch]:
     span = max(1, end - start)
-    first = ((start + EPOCH_S - 1) // EPOCH_S) * EPOCH_S
+    first = (start // EPOCH_S) * EPOCH_S
 
     raw: list[tuple[int, float | None, float | None, float | None, list[float], int, float, float | None, float, float]] = []
     all_jerks: list[float] = []
 
-    epoch_start = first
-    while epoch_start < end:
+    lo_idx = start - 360
+    hi_idx = end + 420
+    n_tot = hi_idx - lo_idx + 1
+    p_cnt = [0] * (n_tot + 1)
+    p_sum = [0.0] * (n_tot + 1)
+    p_sq = [0.0] * (n_tot + 1)
+    for k in range(n_tot):
+        sec = lo_idx + k
+        val = sec_hr.get(sec)
+        if val is not None:
+            p_cnt[k + 1] = p_cnt[k] + 1
+            p_sum[k + 1] = p_sum[k] + val
+            p_sq[k + 1] = p_sq[k] + val * val
+        else:
+            p_cnt[k + 1] = p_cnt[k]
+            p_sum[k + 1] = p_sum[k]
+            p_sq[k + 1] = p_sq[k]
+
+    def window_std(lo: int, hi: int) -> float | None:
+        a = max(0, lo - lo_idx)
+        b = min(n_tot, hi - lo_idx)
+        c = p_cnt[b] - p_cnt[a]
+        if c < 2:
+            return None
+        s = p_sum[b] - p_sum[a]
+        sq = p_sq[b] - p_sq[a]
+        return math.sqrt(max(0.0, sq / c - (s / c) ** 2))
+
+    grid_start = first
+    while grid_start < end:
+        epoch_start = max(start, grid_start)
+        epoch_end = min(end, grid_start + EPOCH_S)
         hrs: list[float] = []
-        gravity: list[tuple[float, float, float]] = []
-        for second in range(epoch_start, epoch_start + EPOCH_S):
+        for second in range(epoch_start, epoch_end):
             value = sec_hr.get(second)
             if value is not None:
                 hrs.append(value)
-            point = sec_gravity.get(second)
-            if point is not None:
-                gravity.append(point)
-        if not hrs and not gravity:
-            epoch_start += EPOCH_S
-            continue
+        valid = len(hrs) / (epoch_end - epoch_start) >= MIN_HR_COVERAGE
 
         jerks: list[float] = []
-        for index in range(1, len(gravity)):
-            ax, ay, az = gravity[index - 1]
-            bx, by, bz = gravity[index]
-            jerks.append(math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2))
+        if valid:
+            for second in range(epoch_start + 1, epoch_end):
+                a, b = sec_gravity.get(second - 1), sec_gravity.get(second)
+                if a is None or b is None:
+                    continue
+                jerk = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+                if math.isfinite(jerk):
+                    jerks.append(jerk)
         all_jerks.extend(jerks)
         jerk_max = max(jerks) if jerks else 0.0
 
         five_lo = epoch_start - 150
-        five_hi = epoch_start + EPOCH_S + 150
+        five_hi = epoch_end + 150
         eleven_lo = epoch_start - 330
-        eleven_hi = epoch_start + EPOCH_S + 360
-
-        def window_std(lo: int, hi: int) -> float | None:
-            values = [sec_hr[s] for s in range(lo, hi) if s in sec_hr]
-            if len(values) < 2:
-                return None
-            mean = sum(values) / len(values)
-            variance = sum((v - mean) ** 2 for v in values) / len(values)
-            return math.sqrt(max(0.0, variance))
+        eleven_hi = epoch_end + 360
 
         beats: list[tuple[int, float]] = []
-        for second in range(epoch_start - 90, epoch_start + 120):
-            for value in rr_by_sec.get(second, []):
-                beats.append((second, min(max(value, RR_MIN_MS), RR_MAX_MS)))
+        if valid:
+            for second in range(max(start, epoch_start - 90), min(end, epoch_end + 90)):
+                for value in rr_by_sec.get(second, []):
+                    beats.append((second, min(max(value, RR_MIN_MS), RR_MAX_MS)))
 
         raw.append(
             (
                 epoch_start,
-                sum(hrs) / len(hrs) if hrs else None,
-                window_std(five_lo, five_hi),
-                window_std(eleven_lo, eleven_hi),
+                sum(hrs) / len(hrs) if valid else None,
+                window_std(max(start, five_lo), min(end, five_hi)) if valid else None,
+                window_std(max(start, eleven_lo), min(end, eleven_hi)) if valid else None,
                 jerks,
-                max(1, len(gravity) - 1),
+                epoch_end - epoch_start - 1,
                 jerk_max,
                 _resp_regularity(beats),
-                (epoch_start + 15 - start) / span,
-                (epoch_start + 15 - start) / 60.0,
+                ((epoch_start + epoch_end) / 2 - start) / span,
+                ((epoch_start + epoch_end) / 2 - start) / 60.0,
             )
         )
-        epoch_start += EPOCH_S
+        grid_start += EPOCH_S
 
     if not all_jerks:
         jerk_scale = 1e-6
@@ -305,19 +329,22 @@ def _features(
                 hr=hr,
                 hr_var=hr_var,
                 hr_flat11=flat,
-                move_frac=moves / gaps,
+                move_frac=(moves / len(jerks)
+                           if gaps > 0 and len(jerks) / gaps >= 0.8 else None),
                 jerk_max=jerk_max,
                 resp_reg=resp,
                 clock=clock,
                 jerk_scale=jerk_scale,
                 minutes=minutes,
+                end=min(end, (start_e // EPOCH_S + 1) * EPOCH_S),
             )
         )
     return feats
 
 
 def _motion_quiescent(epoch: _Epoch) -> bool:
-    return epoch.move_frac <= 0.0 and epoch.jerk_max <= epoch.jerk_scale * JERK_FLOOR_GATE_MULT
+    return (epoch.move_frac is not None and epoch.move_frac <= 0.0
+            and epoch.jerk_max <= epoch.jerk_scale * JERK_FLOOR_GATE_MULT)
 
 
 def _rem_latency_guard(minutes_since_onset: float) -> float:
@@ -415,14 +442,15 @@ def _local_hr_zscores(feats: list[_Epoch], radius_epochs: int = 90) -> list[floa
     return out
 
 
-def _stage_epochs(feats: list[_Epoch]) -> list[str]:
+def _base_emissions(feats: list[_Epoch], population: list[_Epoch] | None = None) -> list[dict[str, float]]:
     if not feats:
         return []
+    population = feats if population is None else population
     local_hr = _local_hr_zscores(feats)
-    z_var = _zfun([f.hr_var for f in feats])
-    z_move = _zfun([f.move_frac for f in feats])
-    z_resp = _zfun([f.resp_reg for f in feats])
-    flat_sorted = sorted(v for v in (f.hr_flat11 for f in feats) if v is not None)
+    z_var = _zfun([f.hr_var for f in population])
+    z_move = _zfun([f.move_frac for f in population])
+    z_resp = _zfun([f.resp_reg for f in population])
+    flat_sorted = sorted(v for v in (f.hr_flat11 for f in population) if v is not None)
 
     emissions: list[dict[str, float]] = []
     for index, f in enumerate(feats):
@@ -450,18 +478,63 @@ def _stage_epochs(feats: list[_Epoch]) -> list[str]:
             emission["rem"] -= RESP_WEIGHT * value
         emissions.append(emission)
 
-    provisional = _viterbi(emissions)
-    onset_index = _sustained_sleep_onset(provisional)
-    origin = feats[onset_index].minutes if onset_index is not None else 0.0
+    return emissions
 
+
+def _labels_with_onset(feats: list[_Epoch], emissions: list[dict[str, float]],
+                       origin: float | None) -> list[str]:
+    emissions = [row.copy() for row in emissions]
     for index, f in enumerate(feats):
-        since_onset = f.minutes - origin
+        since_onset = f.minutes - origin if origin is not None else math.inf
         emissions[index]["rem"] -= _rem_latency_guard(since_onset)
         emissions[index]["deep"] -= _deep_latency_guard(since_onset)
     labels = _viterbi(emissions)
-    if onset_index is not None and onset_index > 0:
-        for idx in range(onset_index):
-            labels[idx] = "awake"
+    if origin is not None:
+        for idx, feat in enumerate(feats):
+            if feat.minutes < origin:
+                labels[idx] = "awake"
+    return labels
+
+
+def _stage_epochs(feats: list[_Epoch]) -> list[str]:
+    """Stage one contiguous measured run, retained for research callers."""
+    if not feats:
+        return []
+    emissions = _base_emissions(feats)
+    onset = _sustained_sleep_onset(_viterbi(emissions))
+    origin = feats[onset].minutes if onset is not None else feats[0].minutes
+    return _labels_with_onset(feats, emissions, origin)
+
+
+def _labels_for_valid_runs(feats: list[_Epoch]) -> list[str | None]:
+    """Restart the HMM at gaps; share only an evidenced session latency origin.
+
+    This follows Swift's valid-run control flow. It is not a claim of complete
+    Swift parity: auxiliary motion, RSA and firmware-state features still differ.
+    """
+    population = [f for f in feats if f.hr is not None]
+    runs: list[list[int]] = []
+    for index, feat in enumerate(feats):
+        if feat.hr is None:
+            continue
+        if (not runs or index != runs[-1][-1] + 1
+                or feats[runs[-1][-1]].end != feat.start):
+            runs.append([])
+        runs[-1].append(index)
+    labels: list[str | None] = [None] * len(feats)
+    run_feats = [[feats[i] for i in run] for run in runs]
+    emissions = [_base_emissions(run, population) for run in run_feats]
+    provisional = [_viterbi(rows) for rows in emissions]
+    origin = None
+    if runs:
+        onset = _sustained_sleep_onset(provisional[0])
+        if len(runs) == 1:
+            origin = run_feats[0][onset if onset is not None else 0].minutes
+        elif onset is not None and onset > 0 and "awake" in provisional[0][:onset]:
+            origin = run_feats[0][onset].minutes
+    for indices, run, rows in zip(runs, run_feats, emissions):
+        for index, label in zip(indices, _labels_with_onset(run, rows, origin)):
+            labels[index] = label
     return labels
 
 
@@ -472,14 +545,12 @@ def stage_sleep(samples: list[V18Sample], period: SleepPeriod) -> SleepStaging:
     if end <= start:
         return SleepStaging(reason="empty sleep window")
 
-    first_epoch = ((start + EPOCH_S - 1) // EPOCH_S) * EPOCH_S
-    grid_epochs = max(0, (end - first_epoch + EPOCH_S - 1) // EPOCH_S)
-    if grid_epochs == 0:
+    # Keep this reference API's historical short-window refusal. Swift can
+    # accept a covered clipped epoch; record that difference in the parity matrix.
+    if end - start < EPOCH_S:
         return SleepStaging(reason=f"sleep window shorter than one {EPOCH_S} s epoch")
 
     ordered = sorted(samples, key=lambda s: s.unix)
-    pad_lo = start - 360
-    pad_hi = end + 420
 
     hr_sum: dict[int, float] = {}
     hr_count: dict[int, int] = {}
@@ -487,7 +558,7 @@ def stage_sleep(samples: list[V18Sample], period: SleepPeriod) -> SleepStaging:
     rr_by_sec: dict[int, list[float]] = {}
     for sample in ordered:
         second = sample.unix
-        if second < pad_lo or second >= pad_hi:
+        if second < start or second >= end:
             continue
         if sample.heart_rate > 0:
             hr_sum[second] = hr_sum.get(second, 0.0) + sample.heart_rate
@@ -513,32 +584,37 @@ def stage_sleep(samples: list[V18Sample], period: SleepPeriod) -> SleepStaging:
 
     feats = _features(start, end, sec_hr, sec_gravity, rr_by_sec)
     hr_epochs = sum(1 for f in feats if f.hr is not None)
-    coverage = hr_epochs / grid_epochs
-    if coverage < MIN_HR_COVERAGE:
+    coverage = len(sec_hr) / (end - start)
+    coverage_reason = (
+        f"heart rate covers {coverage * 100:.0f}% of the sleep window; "
+        f"full-night scoring needs at least {MIN_HR_COVERAGE * 100:.0f}%"
+    ) if coverage < MIN_HR_COVERAGE else None
+    if coverage_reason is not None and hr_epochs < 120:
         return SleepStaging(
-            epochs=len(feats),
+            epochs=hr_epochs,
             hr_coverage=coverage,
-            reason=(
-                f"heart rate covers {coverage * 100:.0f}% of the sleep window; "
-                f"staging needs at least {MIN_HR_COVERAGE * 100:.0f}%"
-            ),
+            reason=coverage_reason,
         )
 
-    labels = _stage_epochs(feats)
+    labels = _labels_for_valid_runs(feats)
     if len(labels) != len(feats):
         return SleepStaging(epochs=len(feats), hr_coverage=coverage, reason="staging produced no labels")
 
     segments: list[StageSegment] = []
     for index, (epoch, label) in enumerate(zip(feats, labels)):
+        if label is None:
+            continue
         stage = "wake" if label == "awake" else label
-        seg_start = start if index == 0 else epoch.start
-        seg_end = end if index == len(feats) - 1 else feats[index + 1].start
-        if segments and segments[-1].stage == stage:
+        seg_start = epoch.start
+        seg_end = epoch.end
+        assert seg_end is not None
+        if segments and segments[-1].stage == stage and segments[-1].end_unix == seg_start:
             segments[-1].end_unix = seg_end
         else:
             segments.append(StageSegment(seg_start, seg_end, stage))
 
-    result = SleepStaging(segments=segments, epochs=len(feats), hr_coverage=coverage)
+    result = SleepStaging(segments=segments, epochs=hr_epochs, hr_coverage=coverage,
+                          reason=coverage_reason)
     for segment in segments:
         minutes = segment.minutes
         if segment.stage == "deep":

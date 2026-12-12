@@ -1,6 +1,6 @@
 import SwiftUI
 
-let strainBlue = Color.appAccent
+let strainBlue = Color.appStrain
 let recoveryLineBlue = Color.appSleep
 let zonePalette: [Color] = [Color(hex: 0x337099), Color(hex: 0x2D9CDB), Color(hex: 0x00B2FE), Color(hex: 0xF2994A), Color(hex: 0xEB5757)]
 
@@ -61,8 +61,17 @@ struct MetricDetailView: View {
     @State private var detail: DetailMetric?
     @State private var showInfo = false
     @State private var expandedInsight = false
+    @State private var scoreContentWidth: CGFloat = 388
 
-    private var endDate: Date { Calendar.current.date(byAdding: .day, value: dayOffset, to: Date()) ?? Date() }
+    init(recoveryMode: Bool, initialDayOffset: Int = 0) {
+        self.recoveryMode = recoveryMode
+        _dayOffset = State(initialValue: min(0, initialDayOffset))
+    }
+
+    private var endDate: Date {
+        let now = StrapPreviewClock.now(isPreview: store.isPreview)
+        return Calendar.current.date(byAdding: .day, value: dayOffset, to: now) ?? now
+    }
     private var selectedKey: String { JournalStore.dayKey(for: endDate) }
     private var mainMetric: DetailMetric { recoveryMode ? .recovery : .strain }
     private var metrics: [DetailMetric] {
@@ -84,9 +93,27 @@ struct MetricDetailView: View {
         return values
     }
     private var points: [MetricDay] {
-        if store.isPreview { return MetricTimeline.preview(ending: endDate) }
-        return MetricTimeline.make(days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
-                            caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours, imported: store.whoopImportedDays)
+        if store.isPreview {
+            var preview = MetricPreviewTimeline.make(ending: endDate, count: 37,
+                referenceToday: StrapPreviewClock.now(isPreview: true))
+            #if DEBUG
+            // Isolated visual states, unavailable to production builds and
+            // never written to the store or used for physiological tuning.
+            if StrapMotion.capturingFixture,
+               let option = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-recovery-score=") }),
+               let score = Double(option.dropFirst("--preview-recovery-score=".count)),
+               [23.0, 53.0, 87.0].contains(score), let day = preview.last {
+                preview[preview.count - 1] = MetricDay(date: day.date, key: day.key,
+                    recorded: day.recorded, recovery: score, zones: day.zones,
+                    calories: day.calories, strength: day.strength, vo2: day.vo2, imported: day.imported)
+            }
+            #endif
+            return preview
+        }
+        return store.applyingLatestNight(to: MetricTimelineMemoizer.shared.timeline(
+            days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
+            caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours,
+            imported: store.whoopImportedDays))
     }
 
     var body: some View {
@@ -129,13 +156,7 @@ struct MetricDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(dayOffset == 0 ? "TODAY" : endDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()).uppercased())
-                    .font(StrapTypography.body(12, weight: .bold)).tracking(1)
-                    .contextMenu {
-                        Button("Previous day") { dayOffset -= 1 }
-                        Button("Next day") { dayOffset = min(0, dayOffset + 1) }.disabled(dayOffset == 0)
-                        Button("Today") { dayOffset = 0 }
-                    }
+                dateControl.frame(maxWidth: 240)
             }
             ToolbarItem(placement: .topBarTrailing) { Button { showInfo = true } label: { Image(systemName: "info.circle").foregroundStyle(Color.appMuted) } }
         }
@@ -145,7 +166,7 @@ struct MetricDetailView: View {
             Text("Band Recovery and Strain are local estimates. WHOOP imported scores fill missing chart values and are labelled separately. The white strain-ring marker is the previous 30-day recorded average. Recovery requires earlier baseline days. Zone time is recorded HR coverage; calories are active session estimates, not a full-day total. Missing data stays blank. Local estimates are not WHOOP scores; imported WHOOP values are preserved as reported.")
         }
         .navigationDestination(item: $detail) { metric in
-            MetricHistoryView(metric: metric)
+            MetricHistoryView(metric: metric, initialDayOffset: dayOffset)
         }
         .onAppear {
             #if DEBUG
@@ -157,14 +178,25 @@ struct MetricDetailView: View {
     }
 
     private var dateControl: some View {
-        HStack {
-            Button { dayOffset -= 1 } label: { Image(systemName: "chevron.left").frame(width: 44, height: 40) }
-            Spacer()
+        HStack(spacing: 4) {
+            Button { dayOffset -= 1 } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                .accessibilityLabel("Previous day")
+                .accessibilityIdentifier("metricDetail.previousDay")
             Text(dayOffset == 0 ? "TODAY" : endDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()).uppercased())
                 .font(StrapTypography.body(12, weight: .bold)).tracking(1)
-            Spacer()
-            Button { dayOffset = min(0, dayOffset + 1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 40) }
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("metricDetail.date")
+                .contextMenu {
+                    Button("Previous day") { dayOffset -= 1 }
+                    Button("Next day") { dayOffset = min(0, dayOffset + 1) }.disabled(dayOffset == 0)
+                    Button("Today") { dayOffset = 0 }
+                }
+            Button { dayOffset = min(0, dayOffset + 1) } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
                 .disabled(dayOffset == 0)
+                .accessibilityLabel("Next day")
+                .accessibilityIdentifier("metricDetail.nextDay")
         }.foregroundStyle(Color.appFG)
     }
 
@@ -172,20 +204,24 @@ struct MetricDetailView: View {
         let value = day?.value(mainMetric)
         let scale = recoveryMode ? 100.0 : 21.0
         let mean = MetricTimeline.comparison(mainMetric, before: selectedKey, in: history)
+        let factor = StrapDesign.Ring.referenceScale(contentWidth: scoreContentWidth)
+        let diameter = StrapDesign.Ring.scoreDetailDiameter(contentWidth: scoreContentWidth)
+        let stroke = StrapDesign.Ring.referenceDetailStroke * factor
         return ZStack {
-            Circle().stroke(Color.appRingTrack, lineWidth: 12)
+            Circle().strokeBorder(Color.appRingTrack, lineWidth: stroke)
             if let value {
                 Circle().trim(from: 0, to: min(1, max(0, value / scale)))
-                    .stroke(mainMetric.color(value), style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                    .stroke(mainMetric.color(value), style: StrokeStyle(lineWidth: stroke, lineCap: .round))
+                    .padding(stroke / 2)
                     .rotationEffect(.degrees(-90))
             }
             if !recoveryMode, let mean {
-                Rectangle().fill(Color.appFG).frame(width: 3.5, height: 12)
-                    .offset(y: -90).rotationEffect(.degrees(mean / 21 * 360))
+                Rectangle().fill(Color.appFG).frame(width: 3.5, height: stroke)
+                    .offset(y: -(diameter - stroke) / 2).rotationEffect(.degrees(mean / 21 * 360))
             }
             VStack(spacing: 4) {
                 Text("STRAP").font(StrapTypography.body(14, weight: .light)).tracking(3).foregroundStyle(Color.appMuted)
-                ScoreValueText(value: mainMetric.text(value), size: 48)
+                ScoreValueText(value: mainMetric.text(value), size: StrapDesign.Ring.referenceDetailValueSize * factor)
                     .minimumScaleFactor(0.7).lineLimit(1)
                 Text(mainMetric.title.uppercased()).font(StrapTypography.body(11, weight: .bold)).tracking(1)
                 if recoveryMode, let value {
@@ -196,11 +232,17 @@ struct MetricDetailView: View {
                 }
             }.padding(16)
         }
-        .frame(width: 180, height: 180)
+        .frame(width: diameter, height: diameter)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("metricDetail.score")
         .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            if width > 0 { scoreContentWidth = width }
+        }
         .padding(.top, 24)
         .padding(.bottom, 34)
-        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
@@ -224,15 +266,21 @@ struct MetricDetailView: View {
                 HStack(spacing: 10) {
                     Image(systemName: metric.icon).font(.system(size: 18, weight: .light)).foregroundStyle(Color.appMuted).frame(width: 24)
                     Text(metric.title.uppercased()).font(StrapTypography.body(11, weight: .bold)).tracking(0.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("metricDetail.summary.\(metric.rawValue).title")
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(metric.text(day?.value(metric))).font(StrapTypography.metric(21, weight: .bold))
+                                .lineLimit(1)
+                                .accessibilityIdentifier("metricDetail.summary.\(metric.rawValue).value")
                             comparisonIndicator(metric, day: day, history: history)
                         }
                         Text(metric.text(MetricTimeline.comparison(metric, before: selectedKey, in: history)))
                             .font(StrapTypography.metric(10, weight: .regular)).foregroundStyle(Color.appMuted)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 }.padding(.vertical, 14)
                 if metric != rows.last { Divider().overlay(Color.appLine) }
             }
@@ -387,20 +435,23 @@ struct WeeklyMetricChart: View {
                             let y = height * CGFloat(fraction)
                             path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: width, y: y))
                         }
-                    }.stroke(Color.appLine, lineWidth: 1)
+                    }.stroke(Color.appChartGrid.opacity(StrapDesign.Chart.gridOpacity), lineWidth: StrapDesign.Chart.gridLineWidth)
                     ForEach(Array(points.enumerated()), id: \.element.key) { index, day in
                         let x = slot * (CGFloat(index) + 0.5)
                         if day.key == selectedKey {
                             RoundedRectangle(cornerRadius: 5).fill(Color.appFG.opacity(0.08))
                                 .frame(width: slot * 0.62, height: height + 50).position(x: x, y: (height + 50) / 2)
                         }
-                        if let value = day.value(metric) {
-                            let barHeight = height * CGFloat(max(0, value - low) / range)
+                        if let value = day.value(metric), value.isFinite, range.isFinite, range > 0, low.isFinite {
+                            let ratio = min(1, max(0, (value - low) / range))
+                            let barHeight = height * CGFloat(ratio.isFinite ? ratio : 0)
                             if !metric.isLine {
-                                if let zones = day.zones, metric == .zonesLow || metric == .zonesHigh {
+                                if let zones = day.zones, zones.count >= zonePalette.count, zones.allSatisfy({ $0.isFinite }),
+                                   metric == .zonesLow || metric == .zonesHigh {
                                     ForEach(zoneIndices, id: \.self) { zone in
-                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { $0 + zones[$1] / 60 }
-                                        let part = height * CGFloat(zones[zone] / 60 / range)
+                                        let preceding = zoneIndices.filter { $0 < zone }.reduce(0.0) { acc, idx in let v = zones[idx]; return acc + (v.isFinite ? max(0, v) : 0) / 60 }
+                                        let partRatio = max(0, zones[zone] / 60 / range)
+                                        let part = height * CGFloat(partRatio.isFinite ? partRatio : 0)
                                         Rectangle().fill(zonePalette[zone]).frame(width: min(15, slot * 0.38), height: part)
                                             .position(x: x, y: height - height * CGFloat(preceding / range) - part / 2)
                                     }

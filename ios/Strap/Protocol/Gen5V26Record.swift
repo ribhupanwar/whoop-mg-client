@@ -184,7 +184,7 @@ struct V26PulseEvidence: Equatable {
 /// frequency. One-second modulation features, not beat intervals. No clinical
 /// interpretation, nightly aggregation, or replacement of the RR estimator.
 struct V26RespiratoryEvidence: Equatable {
-    struct Candidate: Equatable {
+    struct Candidate: Codable, Equatable {
         let endUnix: UInt32
         let breathsPerMinute: Double
         let intensityConcentration: Double
@@ -198,6 +198,7 @@ struct V26RespiratoryEvidence: Equatable {
     private(set) var observedSeconds: Set<UInt32> = []
     private(set) var usableSeconds: Set<UInt32> = []
     private(set) var coverageTruncated = false
+    private(set) var resetCounters = OpticalBurstResetCounters()
     private(set) var candidate: Candidate?
     private(set) var lastAccepted: Candidate?
     private(set) var acceptedBursts: [Candidate] = []
@@ -217,21 +218,44 @@ struct V26RespiratoryEvidence: Equatable {
     mutating func ingest(_ record: Gen5V26Record) {
         if observedSeconds.count < 86400 { observedSeconds.insert(record.header.unix) }
         else if !observedSeconds.contains(record.header.unix) { coverageTruncated = true }
-        if let last, record.header.unix <= last.header.unix { return }
+        if let last, record.header.unix <= last.header.unix {
+            resetCounters.nonMonotonicTimestampDrops += 1
+            return
+        }
+        let activeBuffer = !intensity.isEmpty
+        if record.header.ppgSampleRateHz != 25 {
+            if activeBuffer { resetCounters.sampleRateResets += 1 }
+            reset(); return
+        }
         let reconstruction = record.reconstruction
-        guard record.header.ppgSampleRateHz == 25, reconstruction.codes.count == 25,
+        guard reconstruction.codes.count == 25,
               reconstruction.firstAmbiguousIndex == nil, reconstruction.outOfRangeCount == 0,
               record.morphologyByte == 1,
               let motion = record.accelDeltaG, motion.isFinite,
               motion >= 0, motion <= Hrv.restingQuietAccelG,
               !reconstruction.codes.contains(where: { $0 == -524288 || $0 == 524287 }) else {
+            if activeBuffer { resetCounters.qualityGateResets += 1 }
             reset(); return
         }
         if let previous = last {
-            if UInt64(record.header.unix) != UInt64(previous.header.unix) + 1 ||
-                record.header.recordIndex != (previous.header.recordIndex &+ 1) ||
-                record.header.subsecQ15 != previous.header.subsecQ15 ||
-                record.channelStateWord != previous.channelStateWord {
+            var hadDiscontinuity = false
+            if UInt64(record.header.unix) != UInt64(previous.header.unix) + 1 {
+                if activeBuffer { resetCounters.timestampGapResets += 1 }
+                hadDiscontinuity = true
+            }
+            if record.header.recordIndex != (previous.header.recordIndex &+ 1) {
+                if activeBuffer { resetCounters.recordIndexDiscontinuityResets += 1 }
+                hadDiscontinuity = true
+            }
+            if record.header.subsecQ15 != previous.header.subsecQ15 {
+                if activeBuffer { resetCounters.subsecondMismatchResets += 1 }
+                hadDiscontinuity = true
+            }
+            if record.channelStateWord != previous.channelStateWord {
+                if activeBuffer { resetCounters.channelOrConfigChangeResets += 1 }
+                hadDiscontinuity = true
+            }
+            if hadDiscontinuity {
                 reset()
             }
         }
@@ -243,7 +267,10 @@ struct V26RespiratoryEvidence: Equatable {
             let delta = code - mean
             variance += delta * delta
         }
-        guard variance > 0 else { reset(); return }
+        guard variance > 0 else {
+            if !intensity.isEmpty { resetCounters.qualityGateResets += 1 }
+            reset(); return
+        }
         if usableSeconds.count < 86400 { usableSeconds.insert(record.header.unix) }
         else if !usableSeconds.contains(record.header.unix) { coverageTruncated = true }
         intensity.append(mean)

@@ -1,0 +1,14 @@
+diff --git a/ios/Strap/Analysis/Respiration.swift b/ios/Strap/Analysis/Respiration.swift
+--- a/ios/Strap/Analysis/Respiration.swift
++++ b/ios/Strap/Analysis/Respiration.swift
+@@ -100,7 +100,9 @@
+                     ? "no usable RSA peak train — RR beat duration exceeded elapsed recording time"
+                     : (undercoveredSegments > 0
+                         ? "no usable RSA peak train — insufficient RR beat-time coverage"
+-                        : "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"),
++                        : (longestUnbrokenS < minRequiredS
++                            ? "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"
++                            : "no usable RSA peak train — no qualifying respiratory modulation in the eligible R-R windows")),
+                 beats: totalBeats,
+                 windows: 0
+             )
