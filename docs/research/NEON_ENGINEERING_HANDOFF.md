@@ -14,7 +14,8 @@ This handoff consolidates all completed research, production fixes, shadow-mode 
 | **#594** | `feat/metric-utilization-accuracy-20261212` | `2ec810ec` | SpO₂ V2 26-night replay (26/26 qualified), V26 respiration audit, V18 RSA corroborated consensus (7/19 → 14/19 nights) | Reviewable PR |
 | **#595** | `feat/vo2max-gps-integration-20261212` | `cb7cda3a` | Production GPS+HR VO₂max (`RunningVO2Evaluator`, Watch elevation + mean HR transfer, `GPSRunHistory`, `AppStore`, `Healthspan`) | Reviewable PR |
 | **#596** | `feat/sleep-classification-intel-20261212` | `0bd28372` | 26-night sleep classification audit, 1-to-1 Swift/Python V5 shadow parity, fixed Swift test APIs (`V5` kept **shadow-only**) | Reviewable PR |
-| **#597** | `feat/strain-persistence-monotonicity-v6-20261212` | *(this PR)* | Daily Strain persistence & checkpoint invalidation (`strainRecipe = 3`), canonical deduplicated strain accumulation, reusable `tools/whoop_v6_benchmark.py`, V6 benchmark report, and this handoff | Reviewable PR |
+| **#597** | `feat/strain-persistence-monotonicity-v6-20261212` | `e43ce97d` | Daily Strain persistence & checkpoint invalidation (`strainRecipe = 3`), canonical deduplicated strain accumulation, reusable `tools/whoop_v6_benchmark.py`, V6 benchmark report, and this handoff | Reviewable PR |
+| **#598** | `feat/sleep-repair-and-physio-intel-20261212` | `9bea9b07` | Forensic sleep repair (`sleepRepairRecipe = 1`, hardened `DailyAnalysis.replacesSleep` fixing `11-28`, `12-03`, `12-04` and cutting Recovery MAE `15.47 → 11.67`), plus shadow Baevsky SI, HRR-60/120, and CTL-ATL-TSB (`CardiacTrainingShadow.swift` / `whoop/cardiac_training_shadow.py`) | Reviewable PR |
 
 ---
 
@@ -89,7 +90,8 @@ git diff --check
 3. **Merge PR #595** (GPS+HR VO₂max) — adds `RunningVO2Evaluator`, Watch elevation/mean-HR transfer, and `Healthspan` wiring (backward-compatible JSON).
 4. **Merge PR #596** (Sleep V5 shadow parity + Swift test fixes) — strictly shadow-only; zero production V1 impact.
 5. **Merge PR #597** (Daily Strain persistence monotonicity + `strainRecipe = 3` checkpoint invalidation + `tools/whoop_v6_benchmark.py` + handoff) — automatically repairs previously persisted `0.0` / truncated daily strain on next app recalculation while preserving sleep, HRV, RHR, manual corrections, and Golden UI.
-6. **Verify macOS `xcodebuild` CI green** on every PR before merge (Windows environment cannot run `xcodebuild` locally).
+6. **Merge PR #598** (Safe historical sleep repair + `sleepRepairRecipe = 1` + shadow Baevsky SI / HRR-60/120 / CTL-ATL-TSB) — resolves the `11-28`, `12-03`, and `12-04` zero/truncated sleep bugs (lifting 15-night Recovery MAE `15.47 → 11.67`) while strictly preserving manually edited nights.
+7. **Verify macOS `xcodebuild` CI green** on every PR before merge (Windows environment cannot run `xcodebuild` locally).
 
 ## 6. Outstanding Blockers & Physical-Device Verification
 
