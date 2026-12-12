@@ -109,3 +109,25 @@ The supplied firmware-method-index-5830.log reports the expected SHA-256 and 210
 Prepared a separate, owner-run Python Mach-O reader (strap_swift_firmware_index.py, delivered as a conversation attachment, not a committed repository source in this update). It uses the direct Swift type-reference table rather than guessing class addresses. It validates the SHA-256 and executable size, parses the Mach-O section mappings and exact class/module names, and only reports candidate executable addresses from non-generic supported descriptors; it also includes a bounded neighborhood fallback for the earlier report's addresses. Indirect/tagged pointers, unsupported layouts and non-code pointers are not guessed. Output is a new firmware-swift-abi-index-5830.log, containing only labels, addresses and scan statistics. No network, credentials, firmware extraction or device operation. Python compilation and seven synthetic tests passed (direct signed relative pointers, async/non-code exclusion, generic skip, module mismatch, oversized vtable, indirect skip, fallback, invalid header). Actual IPA scan has not run. Source SHA-256: 87e58656fe0c240ede607e9f06952732c17e9d615c6af3be9f04a5cb44bc37dc.
 
 References: Swift ABI TargetTypeMetadataRecord, TargetTypeContextDescriptor, TargetClassDescriptor and MethodDescriptor definitions in https://github.com/swiftlang/swift/blob/main/include/swift/ABI/Metadata.h and https://github.com/swiftlang/swift/blob/main/include/swift/ABI/MetadataValues.h. The new scan is still research, not validated OTA behavior. Manufacturer-authorized package delivery and physical installation remain unresolved. No BLE, UI, algorithm or band changes.
+
+### Owner-run Mach-O Swift ABI index — six classes resolved
+
+Read firmware-swift-abi-index-5830.log directly through STRAP-PC diagnostics. Complete report: 3,985 bytes, SHA-256 b3e5e762249d794c27c6514a1a0401a64b1e004aa6d382bde0f1f451831694dd. The executable SHA-256 matches the pinned 5.83.0 main binary. The reader enumerated 31,498 __swift5_types records and 21 __swift5_types2 records (31,519 total). This succeeds where the earlier seed-neighborhood Java descriptor search recovered no classes.
+
+The report identifies six non-generic classes with the expected module. These are static candidate VAs, not yet decompiled method identities:
+
+| Class | Class descriptor | Metadata accessor candidate | Method / override candidates |
+|---|---|---|---|
+| FirmwareUpdatesAPIService | 0x10aa1bb38 | 0x106658874 | None (vtable count 1) |
+| FirmwareUpdatesRepository | Unresolved | — | — |
+| FirmwareArchive | 0x10aa1bd74 | 0x10665c5dc | slot 2: 0x10665c308 |
+| GenericFirmwareUpdateProcess | 0x10aa1bddc | 0x106661400 | slots 4, 11, 12, 13: 0x10665d48c, 0x10665e068, 0x10665e988, 0x106660c68 |
+| HarvardFirmwareUpdateProcess | 0x10aa1c278 | 0x1066a9c60 | override slots 0, 1: 0x1066a8784, 0x1066a8f60 |
+| FirmwareUpdatesInteractor | 0x10aa1b8e8 | 0x1066525c8 | slot 16: 0x106650ffc |
+| FirmwareUpdateStatusPublisher | 0x10aa1b604 | 0x10664a070 | slot 0: 0x106646aa4 |
+
+Nine candidate methods (seven regular and two overrides) plus six metadata accessors. Final/static/inlined methods, unsupported method descriptors and indirect dispatch are not recovered by this scan. No matching repository record is not proof that the repository is absent. APIService has a verified-by-parser class descriptor but no qualifying method entry, so a downloader has not been resolved.
+
+Attempted remote decompilation of the archive method and all four generic-process candidates. Each returned the same bridge execution error, as did the previously successful gFirmwareUpdateStrapBatteryMin query. Ghidra status still reports ready, the pinned project hash matches and the previous job is complete. This suggests a general decompiler-access issue, not five proven invalid candidate addresses. A GUI project lock remains only a hypothesis; inspect/close the local CodeBrowser if it is still open and restore normal headless access before interpreting any candidate. No fresh full analysis requested.
+
+No firmware URL or manufacturer-authorized delivery contract recovered; no image downloaded, no physical installation, no change to UI, BLE, sync, algorithms or device. Record the addresses for subsequent read-only decompilation rather than implementing an unverified OTA writer.
