@@ -44,6 +44,27 @@ final class Gen5ProtocolReconstructionTests: XCTestCase {
         XCTAssertNil(sample?.nativeRespRateRPM)
     }
 
+    func testV18AllOpticalStatusWordsRetainBitsAndDetectEachChannel() throws {
+        var clean = realV18Inner()
+        clean[72] = 0x0C
+        let decoded = try XCTUnwrap(V18Decoder.decode(clean))
+        XCTAssertEqual(decoded.opticalSaturated, false)
+        XCTAssertEqual(decoded.opticalStatusWords.compactMap { $0?.channelIndex }, [0, 1, 2])
+        XCTAssertEqual(decoded.opticalStatusWords[2]?.auxiliaryBitsRaw, 1)
+        XCTAssertEqual(decoded.opticalStatusWords[0]?.agcOffsetIndexRaw, 4)
+        XCTAssertEqual(decoded.opticalStatusWords[0]?.ledCurrentIndexRaw, 11)
+        for offset in [68, 70, 72] {
+            var saturated = clean
+            saturated[offset] |= 0x20
+            XCTAssertEqual(V18Decoder.decode(saturated)?.opticalSaturated, true)
+        }
+        var mismatched = clean
+        mismatched[69] = 0
+        XCTAssertNil(V18Decoder.decode(mismatched)?.opticalSaturated)
+        mismatched[68] |= 0x20
+        XCTAssertEqual(V18Decoder.decode(mismatched)?.opticalSaturated, true)
+    }
+
     func testV26SignExtendsBoth20BitMaskedAnd32BitFirmwareNegativesAndRejectsCorruptUpperBits() {
         func baseV26(_ anchorBits: UInt32) -> [UInt8] {
             var b = [UInt8](repeating: 0, count: 76)

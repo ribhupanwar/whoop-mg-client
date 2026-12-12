@@ -510,6 +510,12 @@ struct HealthView: View {
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             let pipeline = store.band.rawPipelineDiagnostics
+            if let optical = pipeline.liveOpticalEvidence {
+                let quality = optical.quality
+                Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)

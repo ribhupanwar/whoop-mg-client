@@ -5,7 +5,11 @@ import SQLite3
 /// One connection per worker, never shared across queues. Keep raw history on
 /// disk and load only the bounded window needed by current analysis.
 final class HistoryDatabase {
-    static let opticalRespiratoryBurstRecipe = 2
+    // Recipe 4 also isolates V26 acquisition counter/state boundaries.
+    // Recipe 3 excluded zero-drive V20 slots. Rebuild only derived evidence
+    // from retained raw revisions; never reuse stale optical candidates.
+    // Recipe 5 also separates raw V20 AFE/collection/routing changes.
+    static let opticalRespiratoryBurstRecipe = 5
 
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
