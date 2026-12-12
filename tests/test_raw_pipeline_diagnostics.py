@@ -194,6 +194,30 @@ class RawPipelineDiagnosticsTests(unittest.TestCase):
             struct.pack_into("<H", v21_like, 622, 1)
             self.assertEqual(decode_v21_with_reason(bytes(v21_like)), (None, f"v21_wrong_packet_type_0x{pkt_type:02X}"))
 
+    def test_ecg_live_and_stored_routes_distinguish_idle_from_waveform(self):
+        lines = []
+        for packet_type, prefix in ((0x2B, "type43_r"), (0x2F, "hist_r")):
+            for revision, size, capacity in ((16, 1572, 500), (17, 228, 100)):
+                for count in (0, capacity, capacity + 1, 2):
+                    inner = bytearray(size)
+                    inner[:13] = _make_hist_header(revision)
+                    inner[0] = packet_type
+                    struct.pack_into("<H", inner, 24, count)
+                    if count == 2:
+                        # Two distinct ADC codes; R16 is big-endian 18-bit,
+                        # R17 is little-endian signed 16-bit.
+                        inner[28] = 1
+                    lines.extend(_jsonl_pair(DATA_UUID, bytes(inner)))
+        audit = audit_capture_lines(lines)
+        for prefix in ("type43_r", "hist_r"):
+            for revision in (16, 17):
+                route = prefix + str(revision)
+                self.assertEqual(audit.decoded_by_route[route + "_empty"], 1)
+                self.assertEqual(audit.decoded_by_route[route + "_flatline"], 1)
+                self.assertEqual(audit.decoded_by_route[route + "_varying"], 1)
+                self.assertEqual(audit.rejected_by_route[route + "_invalid"], 1)
+        self.assertNotEqual(audit.missing_stage(), "observed")
+
     def test_passive_audit_counts_all_layers_and_versions_18_20_21_22_26_and_51_52(self):
         lines = [json.dumps({"t": 0.0, "marker": "raw_imu_start", "firmware": "50.40.1.0"})]
         for inner in (

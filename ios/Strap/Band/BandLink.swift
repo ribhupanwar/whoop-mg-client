@@ -7489,11 +7489,36 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
 
+        // R16 raw ECG has a distinct live layout and its own verified decoder.
+        // Preserve the original type-43 payload; do not reinterpret raw codes
+        // as R17 filtered ECG or publish HR/HRV from them.
+        if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 16 {
+            handledDataType = true
+            if let packet = MGRawECGPacket.decodeVerifiedInner(inner),
+               Self.isPersistableRevisionFrame(inner) {
+                _ = pendingNativeDeepTelemetry.ingest(inner)
+                pendingPipelineDiagnostics.recordDecoded("type43_r16_" + packet.wireSignalShape.rawValue)
+                if let revisionSource = activeRevisionDeviceID {
+                    queuePendingRevisionFrame(inner, source: revisionSource)
+                    if drainStartedAt == nil {
+                        scheduleLiveRevisionFlushIfNeeded(
+                            delay: 0.5,
+                            immediate: pendingRevisionEntries.count >= Self.liveRevisionFlushThreshold
+                        )
+                    }
+                }
+            } else {
+                pendingPipelineDiagnostics.recordRejected("type43_r16_invalid")
+            }
+        }
         if uuid == BandUUID.data, type == 0x2B,
            let packet = MGEcgPacket.decodeVerifiedInner(inner),
            Self.isPersistableRevisionFrame(inner) {
             _ = pendingNativeDeepTelemetry.ingest(inner)
             pendingPipelineDiagnostics.recordDecoded("type43_ecg")
+            // Additional signal-shape evidence; preserve the existing route
+            // count and passive R17 record semantics.
+            pendingPipelineDiagnostics.recordDecoded("type43_r17_" + packet.wireSignalShape.rawValue)
             handledDataType = true
             if !packet.samples.isEmpty {
                 passiveECG = packet
