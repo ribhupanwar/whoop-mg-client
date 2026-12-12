@@ -11,7 +11,7 @@ final class SleepStagerV5ShadowTests: XCTestCase {
         gravity: (Double, Double, Double)? = (0.0, 0.0, 1.0),
         sleepState: Int? = 2,
         recordIndex: UInt32? = nil,
-        subsecQ15: UInt16 = 0
+        subsecQ15: Int = 0
     ) -> V18Sample {
         V18Sample(
             header: BandRecordHeader(
@@ -39,7 +39,7 @@ final class SleepStagerV5ShadowTests: XCTestCase {
             hrQualityFlags: nil,
             spo2CandidateRaw: nil,
             spo2CandidatePct: nil,
-            spo2CandidateKind: .none,
+            spo2CandidateKind: .absent,
             signalQualityLogVariance: nil,
             psnrB: nil,
             psnrA: nil
