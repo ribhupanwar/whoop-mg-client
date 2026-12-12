@@ -172,6 +172,7 @@ struct CaptureSummary: Codable, Equatable {
         reuseStressCalibration: Bool = false,
         previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current,
         priorDays: [DayMetrics] = [], liveRRRecords: [LiveRRRecord] = [],
+        deferStressV2: Bool = false,
         shouldContinue: () -> Bool = { true }
     ) -> CaptureSummary {
         guard !samples.isEmpty, shouldContinue() else { return .empty }
@@ -242,7 +243,9 @@ struct CaptureSummary: Codable, Equatable {
         // StressWindows path. Sleep windows excluded from awake split;
         // workout windows excluded from outside-workout split.
         guard shouldContinue() else { return .empty }
-        let stressEngineV2 = StressEngineV2.build(
+        // The full history coordinator can defer this until it has reconciled
+        // the new daily calibration rows, avoiding an analysis of stale days.
+        let stressEngineV2: StressEngineV2.Result? = deferStressV2 ? nil : StressEngineV2.build(
             samples: ordered,
             liveRecords: liveRRRecords,
             sleepWindows: sleepWindows,
@@ -473,7 +476,8 @@ enum DailyAnalysis {
                 // Invalidate daily biometric checkpoints without changing saved sleep bounds.
                 // 3: PR #543 last-valid-beat continuity; 4: restrict empty-RR bridging
                 // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
-                var respirationRecipe: Int = 4
+                // 5: persist the exact-night estimator result in the daily checkpoint.
+                var respirationRecipe: Int = 5
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 var strainRecipe: Int = 2
@@ -545,6 +549,8 @@ enum DailyAnalysis {
             let nightlyWindowSeconds = primary?.windowSeconds ?? 0
             let sleepHours = daySleep.reduce(0.0) { $0 + ($1.asleepHours ?? 0) }
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
+            // Persist value, evidence count and rejection reason for the same canonical night.
+            let respiratory = longest.map { _ in Respiration.estimate(primaryRows) }
             let temperature = NightTemperature.measure(primaryRows, session: longest)
             let oxygenCandidate = longest?.isComplete == true
                 ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
@@ -592,10 +598,13 @@ enum DailyAnalysis {
                     strain: strain,
                     steps: steps,
                     sleepDurationReliable: sleepReliable,
+                    respiratoryRate: respiratory?.breathsPerMinute,
                     zoneSeconds: zoneSeconds,
                     awakeLnRMSSD: awakeWindow.result.lnRMSSD,
                     awakeRestingHR: awakeResting,
                     restingHRWindowSeconds: resting == nil ? nil : 300,
+                    respiratoryWindows: respiratory?.windows,
+                    respiratoryReason: respiratory?.reason,
                     skinTemperatureC: temperature.celsius,
                     skinTemperatureSeconds: temperature.seconds,
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
@@ -626,15 +635,38 @@ enum DailyAnalysis {
     /// evidence, or an authoritative complete-night archive recomputation.
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
                          oxygenCoverageIsComplete: Bool = false,
-                         temperatureCoverageIsComplete: Bool = false) -> DayMetrics {
+                         temperatureCoverageIsComplete: Bool = false,
+                         respiratoryCoverageIsComplete: Bool = false) -> DayMetrics {
         let sameSession: Bool = {
             guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
             return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
         }()
         let legacyFillAllowed = !replacesSleep && sameSession
-        let useFreshRespiratory = replacesSleep || (legacyFillAllowed
-            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil
-            && previous.respiratoryReason == nil)
+        func qualifiedRespiratory(_ row: DayMetrics) -> Bool {
+            row.respiratoryRate.map {
+                $0.isFinite && (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains($0)
+            } == true && (row.respiratoryWindows ?? 0) > 0 && row.respiratoryReason == nil
+        }
+        let useFreshRespiratory: Bool
+        if !sameSession {
+            // Changed sleep bounds require new evidence, never another night's rate.
+            useFreshRespiratory = replacesSleep
+        } else if respiratoryCoverageIsComplete {
+            // A committed full-night recomputation is authoritative, including rejection.
+            useFreshRespiratory = true
+        } else if qualifiedRespiratory(fresh) {
+            // Fill rejected or invalid results; keep stronger same-night evidence
+            // when only part of the raw archive was available for this pass.
+            useFreshRespiratory = !qualifiedRespiratory(previous)
+                || (replacesSleep && (fresh.respiratoryWindows ?? 0) >= (previous.respiratoryWindows ?? 0))
+        } else if qualifiedRespiratory(previous) {
+            // Replacing the sleep metadata alone is not proof of complete RR coverage.
+            useFreshRespiratory = false
+        } else {
+            useFreshRespiratory = replacesSleep || (legacyFillAllowed
+                && previous.respiratoryRate == nil
+                && previous.respiratoryWindows == nil && previous.respiratoryReason == nil)
+        }
         let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
             && previous.sleepPerformancePct == nil)
         let useFreshTemperature: Bool

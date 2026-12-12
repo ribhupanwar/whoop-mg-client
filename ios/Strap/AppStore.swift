@@ -298,15 +298,13 @@ final class AppStore: ObservableObject {
         let now = Date()
         let key = JournalStore.dayKey(for: now)
         let vitals = dailyVitals(on: key)
-        let day = band.days.last { $0.dateKey == key }
         func valid(_ value: Double?, range: ClosedRange<Double>) -> Double? {
             guard let value, value.isFinite, range.contains(value) else { return nil }
             return value
         }
         let recovery = currentNightValue(.recovery, on: now)
         let sleep = currentNightValue(.sleepPerformance, on: now)
-        let liveStrain = band.liveDayStrainDateKey == key ? band.liveDayStrain : nil
-        let strain = valid(liveStrain ?? day?.strain, range: 0...21)
+        let strain = currentLocalStrain(on: now)
         let battery = band.isConnected ? band.batteryPercent.flatMap { (0...100).contains($0) ? $0 : nil } : nil
         let stress = band.stress
         let observed = stress.diagnostics?.lastUpdateUnix.map { Date(timeIntervalSince1970: Double($0)) }
@@ -545,12 +543,21 @@ final class AppStore: ObservableObject {
         return latest.value(metric)
     }
 
+    func currentLocalStrain(on date: Date = Date()) -> Double? {
+        let key = JournalStore.dayKey(for: date)
+        return MetricTimeline.localStrain(
+            recorded: band.days.first(where: { $0.dateKey == key })?.strain,
+            live: band.liveDayStrain, liveDateKey: band.liveDayStrainDateKey, dateKey: key)
+    }
+
     func applyingLatestNight(to points: [MetricDay]) -> [MetricDay] {
         guard !isPreview else { return points }
         let daily = metricsPresentation?.daily ?? DailyMetricPublication.make(
             days: [], summary: nil, immediateDay: nil, reconciling: false,
             archiveRevision: 0, recovery: nil, sleepPerformance: nil)
-        return daily.applying(to: points)
+        let now = Date()
+        return MetricTimeline.applyingCurrentStrain(daily.applying(to: points),
+            todayKey: JournalStore.dayKey(for: now), localStrain: currentLocalStrain(on: now))
     }
 
     /// Display-only union. It never writes WHOOP fields over band history.

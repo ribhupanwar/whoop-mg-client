@@ -1,5 +1,6 @@
 """Regression tests for tools.replay_production_archive and strict frame gating."""
 
+from contextlib import closing
 import json
 import sqlite3
 import struct
@@ -42,8 +43,9 @@ def _make_v21(pkt: int = 0x2F, unix: int = 1_769_000_000, seq: int = 2, accel_z:
 
 def _write_jsonl(path: Path, inners: list[bytes]) -> None:
     lines = [
-        json.dumps({"frame": {"t": 1.0, "uuid": "fd4b0005-cce1-4033-93ce-002d5875f58a", "inner": b.hex()}})
-        for b in inners
+        json.dumps({"t": float(i), "uuid": "fd4b0005-cce1-4033-93ce-002d5875f58a",
+                    "chunk": build_frame(inner).hex()})
+        for i, inner in enumerate(inners)
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -136,6 +138,108 @@ class ProductionReplayTests(unittest.TestCase):
             ok, _ = validate_revision_frame(bytes(bad))
             self.assertFalse(ok)
 
+    def test_strict_replay_does_not_promote_asserted_or_guessed_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            conn = sqlite3.connect(str(archive))
+            conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+            conn.executescript(SCHEMA_SQL)
+            conn.executemany(
+                "INSERT INTO capture_inventory(filename, source, source_confidence) VALUES (?,?,?)",
+                [("verified.jsonl", "BAND-TEST", "explicit_runtime"),
+                 ("guessed.jsonl", "BAND-TEST", "unverified_hint")],
+            )
+            conn.commit()
+            conn.close()
+            cap = root / "captures"
+            cap.mkdir()
+            valid = _make_v21(seq=10)
+            asserted = _make_v21(seq=11)
+            rejected = _make_v21(seq=12)
+            uuid = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+            rows = [
+                {"t": 1, "uuid": uuid, "chunk": build_frame(valid).hex()},
+                {"frame": {"t": 1, "uuid": uuid, "inner": valid.hex()}},
+                {"frame": {"t": 2, "uuid": uuid, "inner": asserted.hex()}},
+                {"event": "frame", "uuid": uuid, "inner_hex": rejected.hex(), "crc_ok": False},
+            ]
+            (cap / "verified.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+            _write_jsonl(cap / "guessed.jsonl", [_make_v21(seq=13)])
+            copy = root / "copy.sqlite"
+            report = run_replay(archive, copy, [cap])
+            self.assertEqual(report["source_resolution_files"],
+                             {"recorded_source": 1, "unverified_registry": 1})
+            rev = report["per_revision"]["21"]
+            self.assertEqual(rev["crc_provenance"],
+                             {"wire_crc_verified": 2, "asserted_only": 1, "crc_rejected": 1})
+            self.assertEqual(rev["newly_persisted"], 1)
+            self.assertEqual(rev["unattributed"], 1)
+            with closing(sqlite3.connect(str(copy))) as db:
+                self.assertEqual(db.execute("SELECT sequence FROM revision_evidence").fetchall(), [(10,)])
+                self.assertEqual(db.execute(
+                    "SELECT source_confidence FROM capture_inventory WHERE filename='verified.jsonl'"
+                ).fetchone()[0], "explicit_runtime")
+            with closing(sqlite3.connect(str(archive))) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM revision_evidence").fetchone()[0], 0)
+
+    def test_v18_epoch_presence_is_not_exact_payload_match_or_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            epoch = 1_769_100_000
+            conn = sqlite3.connect(str(archive))
+            conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+            conn.execute("INSERT INTO history_sample VALUES (?, ?)", (epoch, b"stored"))
+            conn.executescript(SCHEMA_SQL)
+            conn.commit()
+            conn.close()
+            def frame(second, seq):
+                inner = bytearray(112)
+                inner[:2] = bytes([0x2F, 18])
+                struct.pack_into("<IIH", inner, 3, seq, second, 0)
+                return bytes(inner)
+            cap = root / "captures"
+            cap.mkdir()
+            _write_jsonl(cap / "v18.jsonl", [frame(epoch, 1), frame(epoch + 1, 2), frame(epoch + 1, 2)])
+            copy = root / "copy.sqlite"
+            report = run_replay(archive, copy, [cap])
+            self.assertEqual(report["v18_epoch_comparison"], {
+                "existing_distinct_epochs": 1, "missing_distinct_epochs": 1,
+                "comparison_scope": "timestamp_only_not_payload_or_source",
+                "inserted_by_reference_harness": 0,
+            })
+            self.assertEqual(report["per_revision"]["18"]["exact_duplicates"], 0)
+            self.assertEqual(report["after"]["history_sample"], 1)
+            with closing(sqlite3.connect(str(copy))) as db:
+                self.assertEqual(db.execute("SELECT v18_complete FROM capture_inventory").fetchone()[0], 0)
+
+    def test_ambiguous_basename_cannot_inherit_flat_source_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            conn = sqlite3.connect(str(archive))
+            conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+            conn.executescript(SCHEMA_SQL)
+            conn.execute(
+                "INSERT INTO capture_inventory(filename, source, source_confidence) VALUES (?,?,?)",
+                ("capture.jsonl", "BAND-TEST", "verified_registry"))
+            conn.commit()
+            conn.close()
+            caps = root / "captures"
+            for i in (1, 2):
+                folder = caps / str(i) / "same"
+                folder.mkdir(parents=True)
+                _write_jsonl(folder / "capture.jsonl", [_make_v21(seq=i)])
+            copy = root / "copy.sqlite"
+            report = run_replay(archive, copy, [caps])
+            self.assertEqual(report["source_resolution_files"], {"ambiguous_basename": 2})
+            self.assertEqual(report["per_revision"]["21"]["unattributed"], 2)
+            self.assertEqual(report["after"]["revision_evidence"], {})
+            with closing(sqlite3.connect(str(copy))) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM capture_inventory").fetchone()[0], 3)
+
     def test_cross_transport_vs_same_transport_conflict_and_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -169,7 +273,8 @@ class ProductionReplayTests(unittest.TestCase):
             self.assertEqual(res_attr["per_revision"]["17"]["newly_persisted"], 1)
             self.assertEqual(res_attr["per_revision"]["17"]["native_swift_consumer_reach"]["frames_with_waveform_samples"], 0)
             self.assertEqual(res_attr["after"]["revision_evidence_conflict"].get(21), 1)
-            self.assertEqual(res_attr["restart_o1_skipped_files"], 1)
+            self.assertEqual(res_attr["restart_o1_skipped_files"], 0)
+            self.assertEqual(res_attr["restart_eligible_files"], 1)
             self.assertIsNotNone(res_attr["peak_rss_mib"])
             self.assertGreater(res_attr["peak_rss_mib"], 0)
 
