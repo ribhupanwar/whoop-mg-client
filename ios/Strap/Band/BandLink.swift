@@ -5667,11 +5667,18 @@ final class BandLink: NSObject, ObservableObject {
     /// the same command/data notification readiness required by HELLO before
     /// asking the band to begin an offload. The drain timer bounds this wait.
     private func enqueueInitialHistoryRequestIfReady(now: Date = Date()) {
-        guard drainStartedAt != nil, historyRequestQueuedAt == nil,
+        guard drainStartedAt != nil, historyAbortReason == nil, historyRequestQueuedAt == nil,
               captureWriter?.acceptsWrites == true,
               hrBondConfirmed, let peripheral, peripheral.state == .connected,
               commandCharacteristic != nil,
               historyClock.permitsHistory(on: peripheral.identifier) else { return }
+        #if canImport(UIKit)
+        guard !BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(
+            isForeground: historyForegroundActive,
+            hasActiveBGProcessingTask: backgroundSyncCompletion != nil,
+            backgroundTimeRemaining: UIApplication.shared.backgroundTimeRemaining
+        ) else { return }
+        #endif
         let required = [BandUUID.commandFrom, BandUUID.data]
         guard required.allSatisfy({ uuid in
             subscribed.contains(uuid) && notifyCharacteristics.contains(where: {
@@ -5689,10 +5696,12 @@ final class BandLink: NSObject, ObservableObject {
                       self.historySyncGeneration == generation,
                       self.connectionGeneration == connGen else { return }
                 self.historyRangePreflight?.noteWrite(at: Date())
+                self.scheduleConfirmedHistoryStart()
             })
             return
         }
-        // The drain timer polls this gate; preserve normal ATT command spacing.
+        // Confirmed replies wake this gate immediately after command spacing.
+        // The timer remains the bounded fallback for missing replies/readiness.
         // Do not send 0x16 merely because 0x22 entered the command queue.
         guard let preflight = historyRangePreflight, preflight.maySendHistory(now: now) else { return }
         historyRequestQueuedAt = now
@@ -5707,6 +5716,26 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("history startup SEND_HISTORICAL_DATA ATT write completed gen=\(generation)")
             self.finishCompletedDrainIfReady()
         })
+    }
+
+    /// Avoid waiting for the next one-second drain tick after both correlated
+    /// GET_DATA_RANGE callbacks. Retain ATT pacing, all readiness/clock/budget
+    /// gates, and the original missing-response fallback. A retired connection
+    /// or drain cannot launch another request through a queued wakeup.
+    private func scheduleConfirmedHistoryStart() {
+        guard historyAbortReason == nil, drainStartedAt != nil,
+              historyRequestQueuedAt == nil,
+              let preflight = historyRangePreflight, preflight.isConfirmed,
+              let sequence = preflight.sequence else { return }
+        let generation = historySyncGeneration
+        let connection = connectionGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.commandSpacing) { [weak self] in
+            guard let self, self.historySyncGeneration == generation,
+                  self.connectionGeneration == connection,
+                  self.historyRangePreflight?.sequence == sequence,
+                  self.historyRangePreflight?.isConfirmed == true else { return }
+            self.enqueueInitialHistoryRequestIfReady()
+        }
     }
 
     /// Persist one bounded diagnostic receipt before abort/reconnect resets the
@@ -6882,21 +6911,27 @@ final class BandLink: NSObject, ObservableObject {
             }
             self.historyDurableRecords = max(self.historyDurableRecords, self.durableChunkPrefix)
             self.performanceMetrics.durableRecords = self.historyDurableRecords
-            // Saved and committed to SQLite; now safe for Home steps.
-            self.ingestDurableStepSamples(incoming)
-            if progress.newestInserted != nil { self.scheduleMorningMetrics(reason: "durable_chunk") }
-            if revisionHandoff.hasBatches {
-                self.hydrateRevisionEvidenceSnapshot(force: true)
+            // All publication still uses committed samples. Queue the next
+            // hardware ACK before derived work when the burst is eligible.
+            // Ineligible bursts publish locally but never send a trim ACK.
+            func publishDurableChunk() {
+                self.ingestDurableStepSamples(incoming)
+                if progress.newestInserted != nil { self.scheduleMorningMetrics(reason: "durable_chunk") }
+                if revisionHandoff.hasBatches {
+                    self.hydrateRevisionEvidenceSnapshot(force: true)
+                }
             }
 
             guard allowHardwareAck, !self.revisionPersistenceFailed else {
                 // Critical invariant: incomplete or unvalidated bursts persist locally
                 // WITHOUT issuing destructive hardware trim ACK (0x17).
+                publishDurableChunk()
                 self.pendingHistoryFlushes -= 1
                 self.finishCompletedDrainIfReady()
                 return
             }
             guard !self.historyPersistenceStalled, writer.acceptsWrites else {
+                publishDurableChunk()
                 self.historyPersistenceStalled = true
                 self.pendingHistoryFlushes -= 1
                 self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(token, reason: "Capture writer stalled before ACK")
@@ -6918,6 +6953,7 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 self.finishCompletedDrainIfReady()
             }
+            publishDurableChunk()
         case .failure(let error):
             self.pendingHistoryFlushes -= 1
             self.historyPersistenceStalled = true
@@ -7893,6 +7929,9 @@ final class BandLink: NSObject, ObservableObject {
                 } else {
                     _ = dataRangeCrcGate.recordFailure()
                 }
+                // Apply the decoded range/dating evidence before waking the
+                // request gate. Either ATT/reply ordering is supported.
+                scheduleConfirmedHistoryStart()
             } else if cmdResult.commandOpcode == BandCommand.rebootStrap.rawValue {
                 if cmdResult.isSuccess {
                     rebootExpectedDisconnect = true

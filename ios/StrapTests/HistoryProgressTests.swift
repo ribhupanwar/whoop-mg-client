@@ -71,6 +71,32 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(4)))
     }
 
+    func testConfirmedRangeWakeupRequiresBothCallbacksAndRejectsPendingOrRetiredReplies() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: now)
+        range.noteDispatch(sequence: 7)
+        XCTAssertFalse(range.isConfirmed)
+        XCTAssertTrue(range.receive(sequence: 7))
+        XCTAssertFalse(range.isConfirmed)
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.isConfirmed)
+        XCTAssertTrue(range.maySendHistory(now: now))
+        range.noteDispatch(sequence: 8)
+        XCTAssertFalse(range.isConfirmed)
+        range.noteWrite(at: now)
+        XCTAssertFalse(range.receive(sequence: 7))
+        XCTAssertTrue(range.notePending(sequence: 8))
+        XCTAssertFalse(range.isConfirmed)
+        XCTAssertFalse(range.maySendHistory(now: now.addingTimeInterval(6)))
+        XCTAssertTrue(range.receive(sequence: 8))
+        XCTAssertTrue(range.isConfirmed)
+        XCTAssertTrue(range.maySendHistory(now: now))
+        range.noteDispatch(sequence: 9)
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.maySendHistory(now: now.addingTimeInterval(5)))
+        XCTAssertFalse(range.isConfirmed, "A timer fallback is not a confirmed callback wakeup")
+    }
+
     func testRangeFallbackStartsAtActualWriteAndDoesNotShortenHistoryBudget() {
         let start = Date(timeIntervalSince1970: 1_000)
         var range = HistoryRangePreflight(queuedAt: start.addingTimeInterval(24))
