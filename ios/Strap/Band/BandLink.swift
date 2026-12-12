@@ -2514,6 +2514,18 @@ final class BandLink: NSObject, ObservableObject {
                 }
             )
             guard !cancellation.isCancelled else { return }
+            let roStrainDB = try? HistoryDatabase(url: databaseURL, readOnly: true)
+            freshDays = DailyAnalysis.reconcilingCanonicalStrain(
+                freshDays,
+                against: daysSnapshot,
+                sleepSessions: fresh.sleepSessions ?? [],
+                maxHR: maxSnapshot,
+                calendar: calendar
+            ) { dayStart, dayEnd in
+                guard !cancellation.isCancelled, let roStrainDB else { return [] }
+                return (try? roStrainDB.samples(from: dayStart, through: dayEnd)) ?? []
+            }
+            guard !cancellation.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request else { return }
                 self.historyProgress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,

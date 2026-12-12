@@ -480,7 +480,9 @@ enum DailyAnalysis {
                 var respirationRecipe: Int = 5
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
-                var strainRecipe: Int = 2
+                // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
+                // Preserve the established reliable-night / quiet-awake Strain anchor gate.
+                var strainRecipe: Int = 3
                 var temperaturePersistenceRecipe: Int = 1
                 let key: String
                 let sex: Sex
@@ -565,8 +567,8 @@ enum DailyAnalysis {
             mark("awake HRV; starting awake RHR")
             let awakeResting = Hrv.restingHeartRate(awakeDaySamples, windowS: 300)
             mark("awake RHR")
-            // Prefer verified overnight RHR when a complete reliable sleep exists;
-            // fall back to quiet-awake resting HR when no reliable sleep is present.
+            // Incomplete sleep RHR may calibrate zones, but Strain requires
+            // reliable overnight RHR or an independently observed quiet-awake reference.
             let strainResting = (sleepReliable ? resting : nil) ?? awakeResting
             var strain: Double?
             var zoneSeconds: [Int]?
@@ -633,6 +635,109 @@ enum DailyAnalysis {
     /// is filled from `fresh` only when both rows carry the same known sleep
     /// bounds. Temperature additionally refreshes from stronger same-window
     /// evidence, or an authoritative complete-night archive recomputation.
+    /// Returns true when `previous` and `fresh` represent disjoint or non-superset
+    /// daytime windows where `max(previous, fresh)` is only a non-destructive floor
+    /// and true cumulative strain requires recomputation over canonical deduplicated
+    /// raw history (`canonicalDayStrain`).
+    static func requiresCanonicalStrainRecomputation(previous: DayMetrics, fresh: DayMetrics) -> Bool {
+        guard let prevStart = previous.zoneCoverageStartUnix,
+              let prevEnd = previous.zoneCoverageEndUnix, prevEnd > prevStart else {
+            return previous.strain != nil && fresh.strain != nil
+        }
+        guard let freshStart = fresh.zoneCoverageStartUnix,
+              let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart else {
+            return true
+        }
+        return !(freshStart <= prevStart && freshEnd >= prevEnd)
+    }
+
+    /// Accumulate daily strain across arbitrarily fragmented/disjoint partial syncs
+    /// by deduplicating raw history by second and excluding canonical sleep windows.
+    /// Duplicate packets never double-count; disjoint morning + afternoon windows
+    /// combine additively on the raw intensity integral before lookup scaling.
+    static func canonicalDayStrain(
+        from rawSamples: [V18Sample],
+        excludingSleep periods: [SleepPeriod],
+        restingHR: Double,
+        maxHR: Double
+    ) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite, restingHR > 0, maxHR > restingHR else { return nil }
+        let ordered = CaptureSummary.chronological(rawSamples)
+        var dedupByUnix: [Int: V18Sample] = [:]
+        dedupByUnix.reserveCapacity(ordered.count)
+        for sample in ordered {
+            if dedupByUnix[sample.unix] == nil {
+                dedupByUnix[sample.unix] = sample
+            }
+        }
+        let awake = dedupByUnix.values
+            .sorted { $0.unix < $1.unix }
+            .filter { sample in
+                !periods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+            }
+        guard !awake.isEmpty else { return nil }
+        return WhoopDerivedStrain.score(awake, restingHR: restingHR, maxHR: maxHR)
+    }
+
+    /// Reconciles freshly computed daily rows against persisted `previousDays`:
+    /// whenever `requiresCanonicalStrainRecomputation` is true (disjoint partial
+    /// syncs or legacy rows without coverage bounds), loads canonical deduplicated
+    /// raw samples for that calendar day and updates `strain` to the full-day union.
+    static func reconcilingCanonicalStrain(
+        _ freshDays: [DayMetrics],
+        against previousDays: [DayMetrics],
+        sleepSessions: [SleepSession],
+        maxHR: Double?,
+        calendar: Calendar = .current,
+        loadSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> [DayMetrics] {
+        guard let maxHR, maxHR.isFinite else { return freshDays }
+        let previousByKey = Dictionary(previousDays.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
+        let sleepPeriods = sleepSessions.map {
+            SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
+                        quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        return freshDays.map { fresh in
+            guard let previous = previousByKey[fresh.dateKey],
+                  requiresCanonicalStrainRecomputation(previous: previous, fresh: fresh),
+                  let dayDate = formatter.date(from: fresh.dateKey),
+                  let interval = calendar.dateInterval(of: .day, for: dayDate) else {
+                return fresh
+            }
+            // Canonical archive recomputation must honor the same quality gate
+            // as DailyAnalysis.metrics, including on legacy/partial nights.
+            let rhr = (fresh.sleepDurationReliable == true ? fresh.restingHR : nil)
+                ?? fresh.awakeRestingHR
+                ?? (previous.sleepDurationReliable == true ? previous.restingHR : nil)
+                ?? previous.awakeRestingHR
+            guard let rhr, rhr.isFinite, rhr > 0, maxHR > rhr else { return fresh }
+            let dayStart = Int(interval.start.timeIntervalSince1970.rounded(.down))
+            let dayEnd = Int(interval.end.timeIntervalSince1970.rounded(.up)) - 1
+            guard dayEnd >= dayStart else { return fresh }
+            let rawDaySamples = loadSamples(dayStart, dayEnd)
+            guard !rawDaySamples.isEmpty,
+                  let canonical = canonicalDayStrain(
+                    from: rawDaySamples,
+                    excludingSleep: sleepPeriods,
+                    restingHR: rhr,
+                    maxHR: maxHR
+                  ) else {
+                return fresh
+            }
+            let floored = [previous.strain, fresh.strain, canonical]
+                .compactMap { $0 }
+                .filter { $0.isFinite && (0...21).contains($0) }
+                .max()
+            return fresh.withStrain(floored)
+        }
+    }
+
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
                          oxygenCoverageIsComplete: Bool = false,
                          temperatureCoverageIsComplete: Bool = false,
@@ -700,6 +805,8 @@ enum DailyAnalysis {
         }
         // Protect full-day Strain and HR zones against rolling 72h window edge tails
         // (e.g. a 50-minute bedtime tail must never overwrite a 16-hour day's strain to 0.0).
+        let previousHasCoverageWindow = previous.zoneCoverageStartUnix != nil
+            && (previous.zoneCoverageEndUnix ?? Int.min) > (previous.zoneCoverageStartUnix ?? Int.max)
         let freshPreservesDaytimeCoverage: Bool = {
             guard let previousStart = previous.zoneCoverageStartUnix,
                   let previousEnd = previous.zoneCoverageEndUnix, previousEnd > previousStart else {
@@ -718,8 +825,22 @@ enum DailyAnalysis {
             }
             return true
         }()
+        let validPreviousStrain = previous.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
         let validFreshStrain = fresh.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
-        let mergedStrain = (freshPreservesDaytimeCoverage ? validFreshStrain : nil) ?? previous.strain ?? validFreshStrain
+        let mergedStrain: Double?
+        if previousHasCoverageWindow && freshPreservesDaytimeCoverage {
+            // Authoritative full-day superset recomputation may update daily strain.
+            mergedStrain = validFreshStrain ?? validPreviousStrain
+        } else {
+            // Legacy row without coverage bounds or partial sync / edge tail:
+            // enforce cumulative strain monotonicity so a truncated sync never erases strain.
+            switch (validPreviousStrain, validFreshStrain) {
+            case let (old?, new?): mergedStrain = max(old, new)
+            case let (old?, nil): mergedStrain = old
+            case let (nil, new?): mergedStrain = new
+            case (nil, nil): mergedStrain = nil
+            }
+        }
         let useFreshZones = fresh.zoneSeconds != nil && (freshPreservesDaytimeCoverage || previous.zoneSeconds == nil)
         var merged = DayMetrics(
                 dateKey: fresh.dateKey,
