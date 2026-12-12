@@ -192,6 +192,31 @@ enum WhoopDerivedStrain {
         return currentRaw + weight * dt / 691200.0
     }
 
+    /// Reconcile batch strain with the live accumulator without summing
+    /// potentially overlapping history. A different day owns no live carryover.
+    /// The lookup inversion is a display-score approximation, not a new
+    /// physiological calculation.
+    static func reconcileLive(batch: Double, liveDateKey: String, todayKey: String,
+                              raw liveRaw: Double, score liveScore: Double?) -> (raw: Double, score: Double)? {
+        guard batch.isFinite, (0...21).contains(batch),
+              let batchRaw = raw(forScore: batch) else { return nil }
+        var mergedRaw = batchRaw
+        if liveDateKey == todayKey {
+            if liveRaw.isFinite, liveRaw >= 0 {
+                mergedRaw = max(mergedRaw, liveRaw)
+            }
+            // Repair an already inconsistent live display without repeatedly
+            // rounding a correctly represented raw integral up to its midpoint.
+            if let prior = liveScore, prior.isFinite, (0...21).contains(prior),
+               let represented = display(raw: mergedRaw), represented < prior,
+               let priorRaw = raw(forScore: prior) {
+                mergedRaw = max(mergedRaw, priorRaw)
+            }
+        }
+        guard let score = display(raw: mergedRaw) else { return nil }
+        return (raw: mergedRaw, score: score)
+    }
+
     static func score(_ samples: [V18Sample], restingHR: Double, maxHR: Double) -> Double? {
         guard let value = raw(samples, restingHR: restingHR, maxHR: maxHR) else { return nil }
         return display(raw: value)
