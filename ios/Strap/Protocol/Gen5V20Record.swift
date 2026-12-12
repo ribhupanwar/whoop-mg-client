@@ -57,6 +57,8 @@ struct Gen5V20Record: Equatable {
         var drivenSlots = 0
         var drivenBlocks = 0
         var darkSlots = 0
+        // Counts clean driven configurations, not physical wavelengths.
+        var drivenEmitterConfigurations = 0
     }
 
     /// Structural signal-quality evidence only, not an assertion of
@@ -64,6 +66,7 @@ struct Gen5V20Record: Equatable {
     var clean25HzCoverage: Clean25HzCoverage {
         var coverage = Clean25HzCoverage()
         guard sampleRateHz == 25 else { return coverage }
+        var drivenConfigurations = Set<String>()
         for block in blocks {
             let count = [block.detectorA, block.detectorB].filter { detector in
                 detector.samples.count == 25 && detector.samples.allSatisfy { $0 != nil }
@@ -73,9 +76,17 @@ struct Gen5V20Record: Equatable {
                 coverage.darkSlots += count
             } else {
                 coverage.drivenSlots += count
-                if count > 0 { coverage.drivenBlocks += 1 }
+                if count > 0 {
+                    coverage.drivenBlocks += 1
+                    // Disabled emitters cannot distinguish two illuminated
+                    // configurations solely by their unused source selectors.
+                    let sourceA = block.driveA == 0 ? UInt8(0) : block.sourceA
+                    let sourceB = block.driveB == 0 ? UInt8(0) : block.sourceB
+                    drivenConfigurations.insert("\(sourceA):\(block.driveA):\(sourceB):\(block.driveB)")
+                }
             }
         }
+        coverage.drivenEmitterConfigurations = drivenConfigurations.count
         return coverage
     }
 
