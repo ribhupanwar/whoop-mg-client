@@ -88,7 +88,7 @@ struct HealthView: View {
             // Use the same large metric typography for the qualified band estimate,
             // without making it a measured percentage or a verified range reading.
             let oxygen = monitor[.oxygen]
-            let oxygenEstimate = demo ? nil : oxygen.oxygenCandidateDisplayText
+            let oxygenEstimate = demo ? nil : oxygen.roundedOxygenCandidateDisplayText
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
                          value: oxygenEstimate ?? "—",
                          unit: "", reading: oxygen,
