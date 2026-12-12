@@ -98,10 +98,16 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
                 movingSeconds: elapsedSeconds, distanceMeters: distanceMeters,
                 splitSeconds: splitSeconds,
                 route: route.map {
-                    GPSRunPoint(latitude: $0.coordinate.latitude,
-                                longitude: $0.coordinate.longitude,
-                                unix: $0.timestamp.timeIntervalSince1970,
-                                accuracyMeters: $0.horizontalAccuracy)
+                    let validAltitude = ($0.verticalAccuracy >= 0 && $0.verticalAccuracy <= 25 && $0.altitude.isFinite)
+                        ? $0.altitude : nil
+                    let validVerticalAccuracy = ($0.verticalAccuracy >= 0 && $0.verticalAccuracy.isFinite)
+                        ? $0.verticalAccuracy : nil
+                    return GPSRunPoint(latitude: $0.coordinate.latitude,
+                                       longitude: $0.coordinate.longitude,
+                                       unix: $0.timestamp.timeIntervalSince1970,
+                                       accuracyMeters: $0.horizontalAccuracy,
+                                       altitudeMeters: validAltitude,
+                                       verticalAccuracyMeters: validVerticalAccuracy)
                 }
             )
             guard history.save(record) else {
@@ -114,6 +120,13 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
     }
 
     func acceptWatchRun(_ record: GPSRunRecord) -> Bool {
+        guard history.save(record) else { return false }
+        savedRuns = history.all()
+        return true
+    }
+
+    @discardableResult
+    func updateRun(_ record: GPSRunRecord) -> Bool {
         guard history.save(record) else { return false }
         savedRuns = history.all()
         return true
