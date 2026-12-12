@@ -4,6 +4,7 @@ struct DeviceSettingsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: Tab = .status
     private enum Tab { case status, advanced }
 
@@ -15,10 +16,12 @@ struct DeviceSettingsView: View {
     @State private var showSafetySheet = false
     @State private var showRebootConfirmation = false
     @State private var showClearCacheConfirmation = false
+    @State private var showDeviceInfo = false
 
     var body: some View {
         Screen {
-            VStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
+                deviceOverviewHeader
                 segmentedTabBar
                     .padding(.top, 4)
 
@@ -31,6 +34,39 @@ struct DeviceSettingsView: View {
         }
         .navigationTitle("DEVICE SETTINGS")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(Color.appFG)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Close device settings")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showDeviceInfo = true } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 23))
+                        .foregroundStyle(Color.appFG)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Device information")
+            }
+        }
+        .sheet(isPresented: $showDeviceInfo) {
+            NavigationStack {
+                Screen { advancedHardwareSection }
+                    .navigationTitle("DEVICE INFORMATION")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showDeviceInfo = false }
+                        }
+                    }
+            }
+        }
         .sheet(isPresented: $showPairingSheet) {
             PairDeviceView()
                 .environmentObject(store)
@@ -74,12 +110,50 @@ struct DeviceSettingsView: View {
         }
     }
 
+    private var deviceOverviewHeader: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(connection.isReady ? "CONNECTED TO" : connection.title.uppercased())
+                    .font(StrapTypography.body(11, weight: .bold))
+                    .tracking(1.1)
+                    .foregroundStyle(connection.tint)
+                    .accessibilityIdentifier("deviceSettings.connectionStatus")
+                Text(deviceDisplayName.uppercased())
+                    .font(StrapTypography.body(15, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(Color.appFG)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text("LAST SYNC")
+                    .font(StrapTypography.body(10, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(Color.appMuted)
+                HStack(spacing: 6) {
+                    Text(band.lastHistorySyncAt.map { date in
+                        Calendar.current.isDateInToday(date)
+                            ? date.formatted(date: .omitted, time: .shortened)
+                            : date.formatted(date: .abbreviated, time: .shortened)
+                    } ?? "Not synced")
+                        .font(StrapTypography.body(11, weight: .semibold))
+                        .multilineTextAlignment(.trailing)
+                    Image(systemName: band.lastHistorySyncAt == nil ? "icloud" : "checkmark.icloud")
+                        .foregroundStyle(Color.appMuted)
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(Color.appFG)
+            }
+        }
+        .padding(.top, 12)
+    }
+
     private var segmentedTabBar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 34) {
             tabButton("STATUS", tab: .status)
             tabButton("ADVANCED", tab: .advanced)
+            Spacer(minLength: 0)
         }
-        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
     }
 
     private func tabButton(_ title: String, tab: Tab) -> some View {
@@ -88,40 +162,86 @@ struct DeviceSettingsView: View {
             StrapFeedback.selection()
             withAnimation(reduceMotion ? nil : StrapMotion.selection) { selectedTab = tab }
         } label: {
-            Text(title)
-                .font(StrapTypography.body(13, weight: .semibold))
-                .foregroundStyle(selectedTab == tab ? Color.appFG : Color.appMuted)
-                .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
-                .background {
-                    if selectedTab == tab {
-                        RoundedRectangle(cornerRadius: AppLayout.controlRadius)
-                            .fill(Color.appAccent.opacity(0.16))
-                    }
-                }
-                .contentShape(Rectangle())
+            VStack(spacing: 7) {
+                Text(title)
+                    .font(StrapTypography.body(12, weight: .bold))
+                    .tracking(0.7)
+                    .foregroundStyle(selectedTab == tab ? Color.appFG : Color.appMuted)
+                Rectangle()
+                    .fill(selectedTab == tab ? Color.appFG : Color.clear)
+                    .frame(height: 2)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minHeight: AppLayout.actionMinHeight)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
     }
 
     private var statusTabView: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 20) {
+            deviceHeroPanel
+            broadcastHRPanel
+            HistorySyncCard()
             statusHeaderPanel
             batteryGaugePanel
-            HistorySyncCard()
-            broadcastHRPanel
             alarmHapticsPanel
+        }
+    }
+
+    private var deviceHeroPanel: some View {
+        BandBatteryReading(band: band) { reading in
+            let charging = band.chargingPresentation == true
+            let color: Color = !reading.isCurrent ? .appMuted :
+                (charging ? .appGood : ((reading.percent ?? 100) < 20 ? .appHigh :
+                    ((reading.percent ?? 100) < 50 ? .appWarn : .appGood)))
+            HStack(alignment: .center, spacing: 10) {
+                DeviceBandArtwork()
+                    .aspectRatio(0.9, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityHidden(true)
+                HStack(alignment: .bottom, spacing: 8) {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 1) {
+                            Text(reading.percent.map { String($0) } ?? "—")
+                                .font(StrapTypography.metric(34, weight: .bold))
+                                .monospacedDigit()
+                            if reading.percent != nil {
+                                Text("%").font(StrapTypography.metric(17, weight: .bold))
+                            }
+                        }
+                        .foregroundStyle(Color.appFG)
+                        .accessibilityLabel(reading.accessibilityText)
+                        .accessibilityIdentifier("deviceSettings.heroBattery")
+                        Text(charging ? "CHARGING" : (reading.isCurrent ? "BATTERY" : (reading.percent == nil ? "UNAVAILABLE" : "LAST REPORTED")))
+                            .font(StrapTypography.body(10, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    ZStack(alignment: .bottom) {
+                        Capsule().fill(Color.appFG.opacity(0.12))
+                        if let percent = reading.percent, percent > 0 {
+                            Capsule().fill(color)
+                                .frame(height: 136 * CGFloat(min(100, max(0, percent))) / 100)
+                        }
+                    }
+                    .frame(width: 5, height: 136)
+                    .accessibilityHidden(true)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.vertical, 26)
+            .frame(maxWidth: .infinity)
+            .accessibilityIdentifier("deviceSettings.bandHero")
         }
     }
 
     private var statusHeaderPanel: some View {
         BandDevicePanel {
-            Label(deviceName, systemImage: StrapIcon.Device.bandSensor)
-                .font(.title2.weight(.bold))
-                .accessibilityAddTraits(.isHeader)
-
+            SectionTitle("Connection details")
             BandConnectionIndicator(connection: connection)
-                .accessibilityIdentifier("deviceSettings.connectionStatus")
 
             if let detail = connection.detail {
                 Text(detail)
@@ -176,6 +296,21 @@ struct DeviceSettingsView: View {
     private var deviceName: String {
         if band.isConnected { return band.bandName ?? band.modelNumber ?? "Your band" }
         return band.preferredBandName ?? "Your band"
+    }
+
+    // Restrict model labels to explicit DIS identifiers observed in Gen5 captures.
+    // Otherwise retain the actual device name, including unknown models.
+    private var deviceDisplayName: String {
+        guard band.isConnected else { return deviceName }
+        let hardware = band.hardwareRevision?.uppercased() ?? ""
+        let model = band.modelNumber?.uppercased() ?? ""
+        if hardware == "WS50_R00" || model == "WHOOP MG" || model == "MG" {
+            return "WHOOP MG"
+        }
+        if hardware == "WG50_R45" || model == "WHOOP 5.0" || model == "5.0" {
+            return "WHOOP 5.0"
+        }
+        return deviceName
     }
 
     private var connectionFailed: Bool {
@@ -246,20 +381,28 @@ struct DeviceSettingsView: View {
     }
 
     private var broadcastHRPanel: some View {
-        Panel {
+        Panel(fill: .appRaised) {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(isOn: Binding(
                     get: { store.band.isBroadcastingHR },
                     set: { store.setBroadcastHeartRate(enabled: $0) }
                 )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("BROADCAST HEART RATE")
-                            .font(StrapTypography.metric(12, weight: .bold))
+                    HStack(spacing: 12) {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color.appFG)
-
-                        Text("TO COMPATIBLE APPS & DEVICES")
-                            .font(StrapTypography.metric(9, weight: .semibold))
-                            .foregroundStyle(Color.appMuted)
+                            .frame(width: 27, height: 27)
+                            .background(Color.appFG.opacity(0.10), in: Circle())
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("BROADCAST HEART RATE")
+                                .font(StrapTypography.body(12, weight: .bold))
+                                .tracking(0.5)
+                                .foregroundStyle(Color.appFG)
+                            Text("TO COMPATIBLE APPS & DEVICES")
+                                .font(StrapTypography.body(10, weight: .semibold))
+                                .foregroundStyle(Color.appMuted)
+                        }
                     }
                 }
                 .disabled(!connection.isReady)
@@ -314,22 +457,132 @@ struct DeviceSettingsView: View {
     // MARK: - ADVANCED TAB VIEW
 
     private var advancedTabView: some View {
-        VStack(spacing: 16) {
-            // 1. Hardware Details (Device ID, Firmware Version)
+        VStack(alignment: .leading, spacing: 28) {
+            if band.preferredBandID != nil || band.isConnected {
+                Button {
+                    showUnpairConfirmation = true
+                } label: {
+                    deviceAction("UNPAIR DEVICE", icon: "link.badge.minus",
+                                 subtitle: "Unpair your WHOOP from STRAP. This will remove the Bluetooth connection.")
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    showPairingSheet = true
+                } label: {
+                    deviceAction("PAIR A DEVICE", icon: "link",
+                                 subtitle: "Find your own nearby WHOOP.")
+                }
+                .buttonStyle(.plain)
+            }
+            NavigationLink {
+                RegulatoryLabelsView().environmentObject(store)
+            } label: {
+                deviceAction("REGULATORY LABELS", icon: "tag",
+                             subtitle: "View regulatory labels and compliance information for your WHOOP device.")
+            }
+            .buttonStyle(.plain)
+            Button {
+                showSafetySheet = true
+            } label: {
+                deviceAction("SAFETY & REGULATORY", icon: "tag",
+                             subtitle: "Important safety information, regulatory statements and product compliance details.")
+            }
+            .buttonStyle(.plain)
+            NavigationLink {
+                firmwareCheckView
+            } label: {
+                deviceAction("FIRMWARE CHECK", icon: "cpu",
+                             subtitle: "View current firmware and official update availability.")
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("deviceSettings.firmwareCheck")
+            Button {
+                showRebootConfirmation = true
+            } label: {
+                deviceAction("REBOOT DEVICE", icon: "power",
+                             subtitle: band.rebootMessage ?? "Reboot your WHOOP to restart the device.")
+            }
+            .buttonStyle(.plain)
+            .disabled(!band.isConnected || band.isRebooting)
+            deviceAction("ERASE DEVICE DATA", icon: "trash",
+                         subtitle: "Irreversible on-band erase is quarantined (FORCE_TRIM 0x19). No data will be erased.")
+                .opacity(0.65)
+                .accessibilityIdentifier("deviceSettings.eraseQuarantined")
+
+            // Keep all existing hardware information and research tools reachable.
             advancedHardwareSection
-
-            // 2. Connectivity & Pairing (Pair, Unpair)
-            advancedConnectivitySection
-
-            // 3. Maintenance Controls (Firmware Check, Reboot, Erase)
             advancedMaintenanceSection
-
-            // 4. Regulatory & Compliance
-            advancedRegulatorySection
-
-            // 5. Diagnostics & Telemetry
             diagnosticsTelemetrySection
         }
+    }
+
+    private func deviceAction(_ title: String, icon: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 15) {
+                Image(systemName: icon)
+                    .font(.system(size: 22, weight: .regular))
+                    .foregroundStyle(Color.appMuted)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(StrapTypography.body(13, weight: .bold))
+                    .tracking(1)
+                    .foregroundStyle(Color.appFG)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(minHeight: 52)
+            .background(Color.appFG.opacity(0.095), in: RoundedRectangle(cornerRadius: 4))
+            Text(subtitle)
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var firmwareCheckView: some View {
+        Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    infoRow(label: "DEVICE", value: deviceDisplayName)
+                    infoRow(label: "CURRENT FIRMWARE", value: band.firmwareRevision ?? "Unavailable")
+                    infoRow(label: "HARDWARE REVISION", value: band.hardwareRevision ?? "Unavailable")
+                    Divider().overlay(Color.appLine)
+                    infoRow(label: "LATEST AVAILABLE", value: "Not checked")
+                    Text("Official update availability is not connected to STRAP. Check for and install signed firmware using the official WHOOP app.")
+                        .font(StrapTypography.body(13))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("deviceSettings.firmwareAvailability")
+                    if let releaseNotes = URL(string: "https://support.whoop.com/s/article/WHOOP-5-0-MG-Firmware-Release-Notes?language=en_US") {
+                        Link(destination: releaseNotes) {
+                        Label("VIEW OFFICIAL RELEASE NOTES", systemImage: "arrow.up.right.square")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                        .accessibilityIdentifier("deviceSettings.firmwareReleaseNotes")
+                    }
+                    Text("Public release notes do not establish whether your band is eligible for an update.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("STRAP does not install firmware or send bootloader commands.")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .navigationTitle("FIRMWARE CHECK")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var advancedHardwareSection: some View {
@@ -379,33 +632,8 @@ struct DeviceSettingsView: View {
         }
     }
 
-    private var advancedConnectivitySection: some View {
-        MoreSettingsCard("CONNECTIVITY & PAIRING") {
-            Button {
-                showPairingSheet = true
-            } label: {
-                MoreSettingsDetailRow(title: pairActionTitle, icon: "link",
-                    subtitle: "Find your own nearby WHOOP. The saved band changes only after successful pairing.",
-                    accessory: .navigation)
-            }
-            .buttonStyle(MoreSettingsPressStyle())
-
-            if store.band.preferredBandID != nil || store.band.isConnected {
-                Divider().overlay(Color.appLine)
-                Button {
-                    showUnpairConfirmation = true
-                } label: {
-                    MoreSettingsDetailRow(title: "UNPAIR DEVICE", icon: "xmark.circle",
-                        subtitle: "Remove this band from STRAP and disconnect Bluetooth.",
-                        titleColor: .appHigh, accessory: .action("UNPAIR", .appHigh))
-                }
-                .buttonStyle(MoreSettingsPressStyle())
-            }
-        }
-    }
-
     private var advancedMaintenanceSection: some View {
-        MoreSettingsCard("MAINTENANCE CONTROLS") {
+        MoreSettingsCard("RESEARCH & MAINTENANCE") {
             NavigationLink {
                 FirmwareImageLabView()
             } label: {
@@ -429,19 +657,6 @@ struct DeviceSettingsView: View {
 
             Divider().overlay(Color.appLine)
             Button {
-                showRebootConfirmation = true
-            } label: {
-                MoreSettingsDetailRow(title: "REBOOT DEVICE", icon: "arrow.clockwise",
-                    subtitle: store.band.rebootMessage ?? "Reboot your WHOOP to restart the device without losing stored flash data.",
-                    accessory: store.band.isRebooting ? .progress :
-                        .action(store.band.isConnected ? "REBOOT" : "OFFLINE",
-                                store.band.isConnected ? .appAccent : .appMuted))
-            }
-            .buttonStyle(MoreSettingsPressStyle())
-            .disabled(!store.band.isConnected || store.band.isRebooting)
-
-            Divider().overlay(Color.appLine)
-            Button {
                 showClearCacheConfirmation = true
             } label: {
                 MoreSettingsDetailRow(title: "CLEAR LOCAL APP CACHE", icon: "trash",
@@ -450,34 +665,6 @@ struct DeviceSettingsView: View {
             }
             .buttonStyle(MoreSettingsPressStyle())
 
-            Divider().overlay(Color.appLine)
-            MoreSettingsDetailRow(title: "ON-BAND FLASH ERASE", icon: "lock.shield",
-                subtitle: "Destructive hardware flash wipe (FORCE_TRIM 0x19) is quarantined. Restricted to factory calibration harnesses.",
-                titleColor: .appMuted, accessory: .restricted("QUARANTINED"))
-        }
-    }
-
-    private var advancedRegulatorySection: some View {
-        MoreSettingsCard("LEGAL & REGULATORY") {
-            NavigationLink {
-                RegulatoryLabelsView()
-                    .environmentObject(store)
-            } label: {
-                MoreSettingsDetailRow(title: "REGULATORY LABELS", icon: "doc.text",
-                    subtitle: "View regulatory labels and compliance information for your WHOOP device.",
-                    accessory: .navigation)
-            }
-            .buttonStyle(MoreSettingsPressStyle())
-
-            Divider().overlay(Color.appLine)
-            Button {
-                showSafetySheet = true
-            } label: {
-                MoreSettingsDetailRow(title: "SAFETY & REGULATORY", icon: "checkmark.shield",
-                    subtitle: "Important safety information, regulatory statements and product compliance details.",
-                    accessory: .navigation)
-            }
-            .buttonStyle(MoreSettingsPressStyle())
         }
     }
 
@@ -610,6 +797,106 @@ struct DeviceSettingsView: View {
     }
 }
 
+
+
+/// Independently drawn, unbranded wearable artwork. No extracted app images.
+/// The illustration never represents a measured sensor or connection state.
+private struct DeviceBandArtwork: View {
+    var body: some View {
+        Canvas { context, size in
+            let scale = min(size.width / 240, size.height / 270)
+            guard scale > 0 else { return }
+            let ox = (size.width - 240 * scale) / 2
+            let oy = (size.height - 270 * scale) / 2
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: ox + x * scale, y: oy + y * scale)
+            }
+            func ink(_ gray: Double) -> Color {
+                Color(red: gray, green: gray, blue: gray)
+            }
+            let loop = Path { p in
+                p.move(to: pt(87, 12))
+                p.addCurve(to: pt(204, 63), control1: pt(128, 0), control2: pt(181, 17))
+                p.addCurve(to: pt(221, 190), control1: pt(228, 111), control2: pt(235, 158))
+                p.addCurve(to: pt(117, 260), control1: pt(203, 233), control2: pt(168, 264))
+                p.addCurve(to: pt(28, 220), control1: pt(68, 263), control2: pt(42, 247))
+                p.addCurve(to: pt(8, 98), control1: pt(5, 182), control2: pt(0, 134))
+                p.addCurve(to: pt(87, 12), control1: pt(17, 54), control2: pt(39, 20))
+                p.closeSubpath()
+                p.move(to: pt(87, 65))
+                p.addCurve(to: pt(49, 139), control1: pt(59, 75), control2: pt(48, 105))
+                p.addCurve(to: pt(103, 212), control1: pt(48, 183), control2: pt(71, 209))
+                p.addCurve(to: pt(163, 180), control1: pt(134, 218), control2: pt(156, 201))
+                p.addCurve(to: pt(142, 77), control1: pt(176, 139), control2: pt(158, 103))
+                p.addQuadCurve(to: pt(87, 65), control: pt(123, 54))
+                p.closeSubpath()
+            }
+            context.fill(loop, with: .linearGradient(Gradient(colors: [ink(0.17), ink(0.038), ink(0.12)]),
+                                                       startPoint: pt(8, 42), endPoint: pt(218, 235)),
+                         style: FillStyle(eoFill: true))
+            var fabric = context
+            fabric.clip(to: loop, style: FillStyle(eoFill: true))
+            // Fine woven crosshatch, clipped to the textile rather than the opening.
+            var warp = Path()
+            for x in stride(from: -260, through: 260, by: 4) {
+                warp.move(to: pt(CGFloat(x), 0))
+                warp.addLine(to: pt(CGFloat(x + 160), 270))
+            }
+            var weft = Path()
+            for y in stride(from: -100, through: 420, by: 4) {
+                weft.move(to: pt(0, CGFloat(y)))
+                weft.addLine(to: pt(240, CGFloat(y - 120)))
+            }
+            fabric.stroke(warp, with: .color(ink(0.24).opacity(0.32)), lineWidth: 1.1 * scale)
+            fabric.stroke(weft, with: .color(ink(0.01).opacity(0.65)), lineWidth: 1.4 * scale)
+
+            // A separately modeled angled metal clasp and dark textile insert.
+            let clasp = Path { p in
+                p.move(to: pt(87, 23))
+                p.addQuadCurve(to: pt(108, 17), control: pt(96, 13))
+                p.addLine(to: pt(164, 32))
+                p.addQuadCurve(to: pt(177, 46), control: pt(174, 35))
+                p.addLine(to: pt(222, 153))
+                p.addQuadCurve(to: pt(216, 171), control: pt(228, 166))
+                p.addLine(to: pt(158, 183))
+                p.addQuadCurve(to: pt(143, 171), control: pt(147, 184))
+                p.addLine(to: pt(83, 41))
+                p.addQuadCurve(to: pt(87, 23), control: pt(79, 28))
+                p.closeSubpath()
+            }
+            context.fill(clasp, with: .linearGradient(Gradient(colors: [ink(0.90), ink(0.40), ink(0.12), ink(0.74)]),
+                                                       startPoint: pt(89, 19), endPoint: pt(223, 183)))
+            let insert = Path { p in
+                p.move(to: pt(103, 23))
+                p.addLine(to: pt(162, 37))
+                p.addLine(to: pt(207, 150))
+                p.addLine(to: pt(153, 158))
+                p.closeSubpath()
+            }
+            context.fill(insert, with: .linearGradient(Gradient(colors: [ink(0.15), ink(0.055)]),
+                                                        startPoint: pt(100, 20), endPoint: pt(210, 160)))
+            var insertTexture = context
+            insertTexture.clip(to: insert)
+            insertTexture.stroke(warp, with: .color(ink(0.30).opacity(0.34)), lineWidth: 1.1 * scale)
+            insertTexture.stroke(weft, with: .color(.black.opacity(0.55)), lineWidth: 1.4 * scale)
+            let crossbar = Path { p in
+                p.move(to: pt(149, 159))
+                p.addLine(to: pt(214, 148))
+                p.addLine(to: pt(220, 162))
+                p.addLine(to: pt(158, 176))
+                p.closeSubpath()
+            }
+            context.fill(crossbar, with: .linearGradient(Gradient(colors: [ink(0.86), ink(0.35), ink(0.17)]),
+                                                         startPoint: pt(158, 148), endPoint: pt(163, 178)))
+            let rail = Path { p in
+                p.move(to: pt(89, 29))
+                p.addLine(to: pt(151, 168))
+            }
+            context.stroke(rail, with: .color(ink(0.88)),
+                           style: StrokeStyle(lineWidth: 5 * scale, lineCap: .round))
+        }
+    }
+}
 
 /// Research-only panel. No background or automatic physiological data upload.
 private struct ResearchBridgeDiagnosticsView: View {
