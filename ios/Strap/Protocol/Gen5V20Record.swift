@@ -49,6 +49,14 @@ struct Gen5V20Record: Equatable {
     let collectionConfiguration: UInt8
     let padding: UInt8
 
+    /// Reference documentation associates bit 0 of the fourth block's
+    /// leading marker with alternate routing. This is a raw observation,
+    /// not proof of wavelength, signal quality, or a validated MG enum.
+    var fourthBlockFallbackMarkerRaw: Bool? {
+        guard blocks.count == Self.numBlocks else { return nil }
+        return blocks[3].flags & 0x01 != 0
+    }
+
     /// Zero configured emitter drive is a dark/ambient candidate, not
     /// independent evidence of an illuminated PPG channel. Keep those raw
     /// samples and their quality counters; require a driven clean slot for
@@ -196,6 +204,11 @@ struct V20MultiChannelPulseEvidence: Equatable {
         let agreeingSlots: Int
     }
     private struct Configuration: Equatable {
+        // AFE identity, collection settings and channel flags can change
+        // without changing the numeric emitter or detector selectors.
+        let afePeripheral: UInt8
+        let collectionConfiguration: UInt8
+        let blockFlagsRaw: UInt8
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -246,7 +259,9 @@ struct V20MultiChannelPulseEvidence: Equatable {
                     slots[slotIndex] = nil
                     continue
                 }
-                let configuration = Configuration(sourceA: block.sourceA, driveA: block.driveA,
+                let configuration = Configuration(afePeripheral: record.afePeripheral,
+                    collectionConfiguration: record.collectionConfiguration, blockFlagsRaw: block.flags,
+                    sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
                 let samples = detector.samples.compactMap { $0 }
@@ -366,6 +381,11 @@ struct V20OpticalRespiratoryEvidence: Equatable {
     }
 
     private struct Configuration: Equatable {
+        // AFE identity, collection settings and channel flags can change
+        // without changing the numeric emitter or detector selectors.
+        let afePeripheral: UInt8
+        let collectionConfiguration: UInt8
+        let blockFlagsRaw: UInt8
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -448,6 +468,9 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                     continue
                 }
                 let configuration = Configuration(
+                    afePeripheral: record.afePeripheral,
+                    collectionConfiguration: record.collectionConfiguration,
+                    blockFlagsRaw: block.flags,
                     sourceA: block.sourceA,
                     driveA: block.driveA,
                     sourceB: block.sourceB,
