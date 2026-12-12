@@ -699,22 +699,39 @@ enum PhysiologicalFeatureProvider {
                 confidence: imuCov >= 0.5 ? .high : (imuRows.isEmpty ? .unavailable : .moderate)
             )
 
-            let v20CleanFractions = v20Rows.compactMap(\.validFraction)
+            // Keep received coverage distinct from qualified evidence coverage.
+            // A conflicting or unsupported second cannot establish clean optical quality.
+            let qualifiedV20 = v20Rows.filter {
+                $0.sampleRateHz == 25 && $0.isConflictFreeClean25Hz
+                    && $0.saturatedSamples == 0 && $0.flatlineSlots == 0
+                    && ($0.validFraction.map { $0.isFinite && (0...1).contains($0) } ?? false)
+            }
+            let v20CleanFractions = qualifiedV20.compactMap(\.validFraction)
             let optVal = v20CleanFractions.isEmpty ? nil : Stats.mean(v20CleanFractions)
             let optCov = Double(v20Rows.count) / total
+            let qualifiedOptCov = Double(qualifiedV20.count) / total
+            let optArtifact: FeatureArtifactStatus = {
+                if v20Rows.contains(where: { $0.hasConflictingFrames || $0.saturatedSamples > 0 }) { return .opticalSaturation }
+                if v20Rows.contains(where: { $0.sampleRateHz != 25 }) { return .unsupportedSampleRate }
+                if v20Rows.contains(where: { $0.flatlineSlots > 0 }) { return .flatline }
+                return optVal == nil ? .missingData : .clean
+            }()
             let optFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: v20Rows.last?.unix,
+                observedAtUnix: qualifiedV20.last?.unix,
                 revision: .v20OpticalPPG,
                 physicalUnit: "ratio",
                 value: optVal,
                 signalQuality: optVal,
-                coverageFraction: optCov,
+                coverageFraction: qualifiedOptCov,
                 freshnessSeconds: 0,
-                artifactStatus: optVal == nil ? .missingData : .clean,
+                artifactStatus: optArtifact,
                 calibrationStatus: .validatedCandidate,
-                confidence: optVal.map { $0 >= 0.8 ? .high : .moderate } ?? .unavailable
+                confidence: optVal.map { value in
+                    guard optArtifact == .clean else { return .low }
+                    return value >= 0.8 && qualifiedOptCov >= 0.5 ? .high : .moderate
+                } ?? .unavailable
             )
 
             return SleepSessionFeatureQuery(

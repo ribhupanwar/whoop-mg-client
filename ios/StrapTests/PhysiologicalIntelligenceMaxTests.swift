@@ -248,6 +248,34 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(conflicted.qualifiedAngularVelocityRMSDPS)
     }
 
+    func testSleepSessionOpticalQualitySeparatesReceivedAndQualifiedCoverage() {
+        let start = 1_796_000_000
+        let period = SleepPeriod(startUnix: start, endUnix: start + 119,
+                                 quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let session = SleepSession.make(samples: [], period: period, timezoneIdentifier: "UTC")
+        func row(_ unix: Int, conflict: Bool = false, rate: UInt16 = 25) -> PhysiologicalFeatureProvider.V20SecondSummary {
+            .init(unix: unix, sampleRateHz: rate, activeBlockCount: 1,
+                  distinctEmitterConfigs: 1, validFraction: 1, saturatedSamples: 0,
+                  flatlineSlots: 0, hasClean25HzChannel: true, hasConflictingFrames: conflict)
+        }
+        let provider = PhysiologicalFeatureProvider.Snapshot(
+            deviceID: "optical-test", archiveRevision: 1, hydrationGeneration: 1,
+            builtAtUnix: start + 120, clockReliable: true, droppedImplausibleClockRecords: 0,
+            v18ByUnix: [:], imuByUnix: [:],
+            v20ByUnix: [start: row(start), start + 1: row(start + 1, conflict: true),
+                        start + 2: row(start + 2, rate: 50)],
+            v22ByUnix: [:], v26ByUnix: [:], ecgByUnix: [:],
+            v20RespiratoryBursts: [], v26RespiratoryBursts: [])
+        let query = provider.querySleepSession(expectedDeviceID: "optical-test", session: session)
+        let duration = Double(session.endUnix - session.startUnix)
+        XCTAssertEqual(query.v20CoverageFraction, 3 / duration, accuracy: 1e-9)
+        XCTAssertEqual(query.opticalSignalQuality.coverageFraction, 1 / duration, accuracy: 1e-9)
+        XCTAssertEqual(query.opticalSignalQuality.value, 1)
+        XCTAssertEqual(query.opticalSignalQuality.artifactStatus, .opticalSaturation)
+        XCTAssertEqual(query.opticalSignalQuality.confidence, .low)
+        XCTAssertEqual(query.opticalSignalQuality.observedAtUnix, start)
+    }
+
     // MARK: - Phase 4: Sleep Staging V4 Shadow Qualification & Conservation
 
     func testSleepStagerV4CandidatesPreserveCanonicalV1AndDurationConservation() {
