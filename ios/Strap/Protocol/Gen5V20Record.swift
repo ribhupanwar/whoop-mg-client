@@ -228,6 +228,13 @@ struct V20MultiChannelPulseEvidence: Equatable {
         for (index, block) in record.blocks.enumerated() {
             for (detectorIndex, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slotIndex = index * 2 + detectorIndex
+                // An ambient/dark detector can be nonflat and periodic, but
+                // must not supply a second illuminated-block pulse vote.
+                // Once a slot loses eligibility, do not restart it mid-window.
+                guard !block.isDarkBlock else {
+                    slots[slotIndex] = nil
+                    continue
+                }
                 let configuration = Configuration(sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
@@ -331,7 +338,8 @@ struct OpticalBurstResetCounters: Codable, Equatable {
 
 /// Bounded multi-block 25 Hz optical respiratory modulation (RIIV baseline & RIAV amplitude)
 /// across clean consecutive V20 frames. Uses strictly validated `sampleRateHz == 25` slots with
-/// zero ADC-rail saturation, zero flatlines, and stable emitter configuration over 40s bursts.
+/// nonzero emitter drive, zero ADC-rail saturation, zero flatlines, and stable
+/// emitter configuration over 40s bursts.
 /// Remains an evidence candidate; never replaces protected `Respiration.estimate` formulas.
 struct V20OpticalRespiratoryEvidence: Equatable {
     static let seconds = 40
@@ -420,6 +428,14 @@ struct V20OpticalRespiratoryEvidence: Equatable {
         for (blockIdx, block) in record.blocks.enumerated() {
             for (detIdx, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slotIndex = blockIdx * 2 + detIdx
+                // Zero emitter drive is ambient control evidence, not a
+                // physiological RIIV/RIAV source. Preserve the raw record,
+                // but invalidate this slot for the rest of the burst.
+                guard !block.isDarkBlock else {
+                    if slots[slotIndex] != nil { hadConfigChange = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
                 let configuration = Configuration(
                     sourceA: block.sourceA,
                     driveA: block.driveA,
