@@ -45,6 +45,7 @@ from whoop.records import (  # noqa: E402
 from whoop.revision_verification import CaptureReplay  # noqa: E402
 
 R17_VERIFIED_LEN = 228
+RECORDED_SOURCE_CONFIDENCE = frozenset({"verified_registry", "explicit_runtime", "owner_confirmed_same_band"})
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS revision_evidence (
@@ -289,9 +290,11 @@ def run_replay(
                 seen_paths.add(rf)
                 unique_files.append(f)
 
-        existing_sources: dict[str, str] = {}
-        for fn, src in conn.execute("SELECT filename, source FROM capture_inventory WHERE source IS NOT NULL"):
-            existing_sources[fn] = src
+        existing_sources: dict[str, tuple[str, str]] = {}
+        for fn, src, confidence in conn.execute(
+            "SELECT filename, source, source_confidence FROM capture_inventory WHERE source IS NOT NULL"
+        ):
+            existing_sources[fn] = (src, confidence)
 
         t0 = time.perf_counter()
 
@@ -309,6 +312,9 @@ def run_replay(
         files_skipped_restart = 0
 
         additional_v18_epochs: set[int] = set()
+        existing_v18_epochs: set[int] = set()
+        provenance_by_rev: dict[int, Counter[str]] = defaultdict(Counter)
+        source_resolution: Counter[str] = Counter()
         now_ts = int(time.time())
         r17_with_samples = 0
 
@@ -318,7 +324,9 @@ def run_replay(
         def _inv_key(p: Path) -> str:
             if basename_counts[p.name] == 1:
                 return p.name
-            return f"{p.parent.name}/{p.name}"
+            # A basename is not a unique file identity across multiple roots.
+            # Never inherit a flat production registry entry for these files.
+            return "replay-ambiguous:" + hashlib.sha256(str(p.resolve()).encode("utf-8")).hexdigest()
 
         for idx_file, path in enumerate(unique_files, start=1):
             if idx_file % 500 == 0:
@@ -327,7 +335,24 @@ def run_replay(
             inv_key = _inv_key(path)
             replay = CaptureReplay()
             replay.ingest_file(path)
-            src = existing_sources.get(inv_key) or existing_sources.get(path.name) or attributed_source
+            recorded = existing_sources.get(path.name) if basename_counts[path.name] == 1 else None
+            src = None
+            if basename_counts[path.name] != 1:
+                resolution = "ambiguous_basename"
+            elif recorded and isinstance(recorded[0], str) and recorded[0].strip() and recorded[1] in RECORDED_SOURCE_CONFIDENCE:
+                src = recorded[0]
+                resolution = "recorded_source"
+            elif recorded:
+                resolution = "unverified_registry"
+            elif attributed_source and attributed_source.strip():
+                # Explicit counterfactual replay only. Never present this as
+                # independently recorded device provenance.
+                src = attributed_source
+                resolution = "explicit_replay_assumption"
+            else:
+                resolution = "unattributed"
+            source_resolution[resolution] += 1
+            file_v18_missing_or_unverified = False
             unattr_in_file = 0
             file_attempted = 0
             file_valid = 0
@@ -345,6 +370,22 @@ def run_replay(
                         continue
                     rev = inner[1]
                     captured_by_rev[rev] += 1
+                    if item.synthetic:
+                        provenance = "synthetic"
+                    elif not item.crc_validated:
+                        provenance = "crc_rejected"
+                    elif not item.crc_verified:
+                        provenance = "asserted_only"
+                    else:
+                        provenance = "wire_crc_verified"
+                    provenance_by_rev[rev][provenance] += 1
+                    if provenance != "wire_crc_verified":
+                        file_attempted += 1
+                        file_rej += 1
+                        rejected_by_reason[f"rev{rev}:{provenance}"] += 1
+                        if rev == 18:
+                            file_v18_missing_or_unverified = True
+                        continue
                     ok, reason = validate_revision_frame(inner)
                     seq = _u32(inner, 3)
                     epoch = _u32(inner, 7)
@@ -353,16 +394,20 @@ def run_replay(
                         file_attempted += 1
                         file_rej += 1
                         rejected_by_reason[f"rev{rev}:{reason}"] += 1
+                        if rev == 18:
+                            file_v18_missing_or_unverified = True
                         continue
 
                     unique_identities[rev].add((rev, epoch, subsec, seq))
                     if rev == 18:
                         eligible_by_rev[18] += 1
                         if conn.execute("SELECT 1 FROM history_sample WHERE unix=?", (epoch,)).fetchone():
-                            exact_dup_by_rev[18] += 1
-                            consumed_by_rev[18] += 1
+                            # A timestamp match does not prove identical payload
+                            # or device source. This harness does not insert V18.
+                            existing_v18_epochs.add(epoch)
                         else:
                             additional_v18_epochs.add(epoch)
+                            file_v18_missing_or_unverified = True
                         continue
 
                     file_attempted += 1
@@ -434,6 +479,11 @@ def run_replay(
                         file_new += rc
 
                 status = "completed" if src else ("isolated_unattributed" if unattr_in_file > 0 else "completed_v18_only")
+                if file_v18_missing_or_unverified and status != "isolated_unattributed":
+                    status = "partial_v18"
+                stored_source, stored_confidence = recorded if recorded else (
+                    src, "replay_assumption" if src else "unattributed"
+                )
                 conn.execute(
                     """INSERT OR REPLACE INTO capture_inventory(
                         filename, source, source_confidence, file_size, modified_unix, byte_offset,
@@ -443,8 +493,8 @@ def run_replay(
                         unattributed_records, durably_persisted_records, last_error, updated_unix
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        inv_key, src, "replay_attributed" if src else "unattributed",
-                        st.st_size, st.st_mtime, st.st_size, 1,
+                        inv_key, stored_source, stored_confidence,
+                        st.st_size, st.st_mtime, st.st_size, int(not file_v18_missing_or_unverified),
                         1 if (src is not None or unattr_in_file == 0) else 0,
                         status, file_attempted, file_valid, file_new, file_exact,
                         file_cross, file_conf, file_rej, 0, unattr_in_file, file_persisted,
@@ -458,7 +508,7 @@ def run_replay(
         }
         for path in unique_files:
             entry = inv_map.get(_inv_key(path))
-            if entry and entry[0] == path.stat().st_size and (entry[2] == 1 or entry[1] == "isolated_unattributed"):
+            if entry and entry[0] == path.stat().st_size and entry[1] != "partial_v18" and (entry[2] == 1 or entry[1] == "isolated_unattributed"):
                 files_skipped_restart += 1
 
         if attributed_source:
@@ -527,7 +577,17 @@ def run_replay(
     return {
         "mode": "python_reference_replay",
         "files_examined": len(unique_files),
-        "restart_o1_skipped_files": files_skipped_restart,
+        # Every file was replayed in this run. This is only a model of
+        # restart eligibility, not a measured O(1) skip.
+        "restart_o1_skipped_files": 0,
+        "restart_eligible_files": files_skipped_restart,
+        "source_resolution_files": dict(sorted(source_resolution.items())),
+        "v18_epoch_comparison": {
+            "existing_distinct_epochs": len(existing_v18_epochs),
+            "missing_distinct_epochs": len(additional_v18_epochs),
+            "comparison_scope": "timestamp_only_not_payload_or_source",
+            "inserted_by_reference_harness": 0,
+        },
         "elapsed_seconds": round(elapsed, 3),
         "peak_rss_mib": _peak_rss_mib(),
         "before": before,
@@ -535,6 +595,7 @@ def run_replay(
         "per_revision": {
             str(rev): {
                 "captured_frames": captured_by_rev[rev],
+                "crc_provenance": dict(sorted(provenance_by_rev[rev].items())),
                 "unique_identities": len(unique_identities[rev]),
                 "eligible_records": eligible_by_rev[rev],
                 "newly_persisted": newly_inserted_by_rev[rev],
