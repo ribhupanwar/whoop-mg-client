@@ -635,20 +635,38 @@ enum DailyAnalysis {
     /// evidence, or an authoritative complete-night archive recomputation.
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
                          oxygenCoverageIsComplete: Bool = false,
-                         temperatureCoverageIsComplete: Bool = false) -> DayMetrics {
+                         temperatureCoverageIsComplete: Bool = false,
+                         respiratoryCoverageIsComplete: Bool = false) -> DayMetrics {
         let sameSession: Bool = {
             guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
             return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
         }()
         let legacyFillAllowed = !replacesSleep && sameSession
-        let qualifiedFreshRespiratory = fresh.respiratoryRate.map {
-            $0.isFinite && (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains($0)
-        } == true && (fresh.respiratoryWindows ?? 0) > 0 && fresh.respiratoryReason == nil
-        // A rejected exact-night result must not permanently block later qualified
-        // evidence. Never borrow a result from different sleep bounds.
-        let useFreshRespiratory = replacesSleep || (legacyFillAllowed
-            && previous.respiratoryRate == nil && (qualifiedFreshRespiratory
-                || (previous.respiratoryWindows == nil && previous.respiratoryReason == nil)))
+        func qualifiedRespiratory(_ row: DayMetrics) -> Bool {
+            row.respiratoryRate.map {
+                $0.isFinite && (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains($0)
+            } == true && (row.respiratoryWindows ?? 0) > 0 && row.respiratoryReason == nil
+        }
+        let useFreshRespiratory: Bool
+        if !sameSession {
+            // Changed sleep bounds require new evidence, never another night's rate.
+            useFreshRespiratory = replacesSleep
+        } else if respiratoryCoverageIsComplete {
+            // A committed full-night recomputation is authoritative, including rejection.
+            useFreshRespiratory = true
+        } else if qualifiedRespiratory(fresh) {
+            // Fill rejected or invalid results; keep stronger same-night evidence
+            // when only part of the raw archive was available for this pass.
+            useFreshRespiratory = !qualifiedRespiratory(previous)
+                || (replacesSleep && (fresh.respiratoryWindows ?? 0) >= (previous.respiratoryWindows ?? 0))
+        } else if qualifiedRespiratory(previous) {
+            // Replacing the sleep metadata alone is not proof of complete RR coverage.
+            useFreshRespiratory = false
+        } else {
+            useFreshRespiratory = replacesSleep || (legacyFillAllowed
+                && previous.respiratoryRate == nil
+                && previous.respiratoryWindows == nil && previous.respiratoryReason == nil)
+        }
         let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
             && previous.sleepPerformancePct == nil)
         let useFreshTemperature: Bool

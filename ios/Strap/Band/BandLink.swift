@@ -7180,7 +7180,8 @@ final class BandLink: NSObject, ObservableObject {
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
                 oxygenCoverageIsComplete: exactNightCoverage,
-                temperatureCoverageIsComplete: exactNightCoverage)
+                temperatureCoverageIsComplete: exactNightCoverage,
+                respiratoryCoverageIsComplete: exactNightCoverage)
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor

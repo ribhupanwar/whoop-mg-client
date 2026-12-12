@@ -119,6 +119,38 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
                                             replacesSleep: false).respiratoryRate)
     }
 
+    func testPartialSameNightReconciliationPreservesQualifiedRespiration() throws {
+        let night = session()
+        let saved = try day(night, rpm: 18.6, windows: 12)
+        let rejected = try day(night, reason: "Insufficient RSA consensus", windows: 0)
+        let partial = DailyAnalysis.mergeDay(previous: saved, fresh: rejected, replacesSleep: true)
+        XCTAssertEqual(partial.respiratoryRate, 18.6)
+        XCTAssertEqual(partial.respiratoryWindows, 12)
+        XCTAssertNil(partial.respiratoryReason)
+        XCTAssertEqual(HealthMonitor.make(days: [partial], session: night)[.respiration].value, 18.6)
+
+        let weaker = try day(night, rpm: 17.2, windows: 3)
+        let kept = DailyAnalysis.mergeDay(previous: saved, fresh: weaker, replacesSleep: true)
+        XCTAssertEqual(kept.respiratoryRate, 18.6)
+        let authoritative = DailyAnalysis.mergeDay(previous: saved, fresh: weaker,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(authoritative.respiratoryRate, 17.2)
+        let completeRejection = DailyAnalysis.mergeDay(previous: saved, fresh: rejected,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertNil(completeRejection.respiratoryRate)
+        XCTAssertEqual(completeRejection.respiratoryReason, rejected.respiratoryReason)
+
+        let changed = try day(night, reason: "New bounds lack RR", offset: 60)
+        let replaced = DailyAnalysis.mergeDay(previous: saved, fresh: changed, replacesSleep: true)
+        XCTAssertNil(replaced.respiratoryRate)
+        XCTAssertEqual(replaced.respiratoryReason, changed.respiratoryReason)
+
+        let invalidSaved = try day(night, rpm: 18.6, windows: 0)
+        let recovered = DailyAnalysis.mergeDay(previous: invalidSaved, fresh: weaker, replacesSleep: false)
+        XCTAssertEqual(recovered.respiratoryRate, 17.2)
+        XCTAssertEqual(recovered.respiratoryWindows, 3)
+    }
+
     func testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne() throws {
         let night = session()
         let legacy = try day(night, windows: nil)
