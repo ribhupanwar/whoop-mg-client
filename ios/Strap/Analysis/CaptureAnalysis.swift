@@ -483,6 +483,8 @@ enum DailyAnalysis {
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 var strainRecipe: Int = 2
                 var temperaturePersistenceRecipe: Int = 1
+                // Invalidate broken/zero-hour/truncated sleep checkpoints for safe historical repair.
+                var sleepRepairRecipe: Int = 1
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
@@ -789,7 +791,8 @@ enum DailyAnalysis {
         return nil
     }
 
-    /// Rolling partial archives cannot replace a saved full night with its tail.
+    /// Rolling partial archives cannot replace a saved full night with its tail
+    /// or overwrite a reliable night with an incomplete/zero-hour record.
     /// Explicit user edits may change the bounds even when old raw data has expired.
     static func replacesSleep(
         previous: DayMetrics, fresh: DayMetrics, coverageStart: Int?, coverageEnd: Int?,
@@ -800,19 +803,64 @@ enum DailyAnalysis {
         guard fresh.sleepDurationReliable != nil else { return false }
         if isEdited && fresh.sleepStartUnix != nil { return true }
         if previousIsEdited && !isEdited { return false }
-        if upgradeReconcile,
-           let freshStart = fresh.sleepStartUnix,
-           let freshEnd = fresh.sleepEndUnix,
-           let first = coverageStart,
-           let last = coverageEnd,
-           first <= freshStart && freshEnd <= last {
+
+        let previousReliableFull = previous.sleepDurationReliable == true && previous.sleepHours > 0
+        let freshReliable = fresh.sleepDurationReliable == true && fresh.sleepHours > 0
+
+        let freshCovered: Bool = {
+            guard let freshStart = fresh.sleepStartUnix,
+                  let freshEnd = fresh.sleepEndUnix,
+                  let first = coverageStart,
+                  let last = coverageEnd else { return false }
+            return first <= freshStart && freshEnd <= last
+        }()
+
+        let previousCovered: Bool = {
+            guard let start = previous.sleepStartUnix,
+                  let end = previous.sleepEndUnix,
+                  let first = coverageStart,
+                  let last = coverageEnd else { return false }
+            return first <= start && end <= last
+        }()
+
+        // Preserve the established fully covered awake-day reconciliation contract.
+        // A bounded but unreliable sleep candidate is not evidence of an empty night.
+        if previousReliableFull && !freshReliable {
+            return previousCovered && fresh.state == "awake" && fresh.sleepHours == 0
+                && fresh.sleepDurationReliable == false
+                && fresh.sleepStartUnix == nil && fresh.sleepEndUnix == nil
+        }
+
+        // Safe historical repair: a complete, archive-covered night may repair a
+        // previously broken/zero-hour row (e.g. 2026-12-04) or a short non-edited
+        // truncated fragment (< 2.5h, e.g. 2026-11-28 / 2026-12-03) when the
+        // fresh night is at least 3h and at least 2x longer.
+        if freshReliable && freshCovered {
+            // Legacy and unreliable rows may still hold a full night. A shorter
+            // fresh night may not replace one whose window it cannot see.
+            let previousBroken = !previousReliableFull
+                && (previousCovered || fresh.sleepHours >= previous.sleepHours)
+            let previousTruncatedFragment = previous.sleepHours < 2.5
+                && fresh.sleepHours >= max(3.0, previous.sleepHours * 2.0)
+            if previousBroken || previousTruncatedFragment {
+                return true
+            }
+        }
+
+        // Guard against replacing a reliable >= 3h overnight sleep with a short
+        // < 2.5h evening/morning fragment unless the archive provably covered
+        // the entire previous sleep window (preventing rolling-window truncation).
+        if previous.sleepHours >= 3.0 && fresh.sleepHours < 2.5 {
+            return previousCovered
+        }
+
+        if upgradeReconcile && freshCovered {
             return true
         }
-        guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else {
+        guard previous.sleepStartUnix != nil, previous.sleepEndUnix != nil else {
             return fresh.sleepStartUnix != nil
         }
-        guard let first = coverageStart, let last = coverageEnd else { return false }
-        return first <= start && end <= last
+        return previousCovered
     }
 
     /// Baseline from paired daily values. Days without both resting HR and
