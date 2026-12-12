@@ -5,6 +5,34 @@ import SwiftUI
 
 final class DeviceControlTests: XCTestCase {
 
+    // MARK: - Device presentation identity
+
+    func testDeviceArtworkAndLabelUseSerialMatchedHelloBeforeGenericDISModel() throws {
+        var packet = [UInt8](repeating: 0, count: 109)
+        packet[0] = 0x24; packet[2] = 0x91; packet[4] = 0x01; packet[5] = 1
+        let serial = "5AG0240135"
+        for (index, byte) in serial.utf8.enumerated() { packet[19 + index] = byte }
+        packet[92] = 10
+        let mg = try XCTUnwrap(Gen5HelloInfo.decodeFromCommandResponse(packet))
+        XCTAssertEqual(DeviceBandAppearance.resolve(hello: mg, serial: serial,
+            hardware: "WG50_R45", model: "WHOOP 5.0"), .mg)
+        XCTAssertEqual(DeviceBandAppearance.resolve(hello: mg, serial: "OTHER",
+            hardware: "WG50_R45", model: "WHOOP 5.0"), .five)
+        XCTAssertEqual(DeviceBandAppearance.resolve(hello: mg, serial: nil,
+            hardware: nil, model: nil), .unknown)
+        packet[92] = 60
+        let five = try XCTUnwrap(Gen5HelloInfo.decodeFromCommandResponse(packet))
+        XCTAssertEqual(DeviceBandAppearance.resolve(hello: five, serial: serial,
+            hardware: "WS50_R00", model: "WHOOP MG"), .five)
+        XCTAssertEqual(DeviceBandAppearance.resolve(hello: nil, serial: nil,
+            hardware: "WS50_R00", model: nil), .mg)
+        XCTAssertEqual(DeviceBandAppearance.resolve(hello: nil, serial: nil,
+            hardware: nil, model: "Unidentified wearable"), .unknown)
+        XCTAssertEqual(DeviceBandAppearance.mg.title, "WHOOP MG")
+        XCTAssertEqual(DeviceBandAppearance.five.title, "WHOOP 5.0")
+        XCTAssertNil(DeviceBandAppearance.unknown.title)
+    }
+
     // MARK: - Broadcast Heart Rate Command Tests
 
     func testBroadcastHRCommandOpcodesAndPayloads() {
