@@ -1715,7 +1715,19 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
         center = statistics.median(active_rates)
         agreeing = sum(abs(rate - center) <= 2.0 for rate in active_rates)
         corroborated = bool(rates) and abs(statistics.median(rates) - center) <= 2.0
-        if agreeing * 2 < attempted_windows or (len(active_rates) < 3 and not corroborated):
+        majority_consensus = agreeing * 2 >= attempted_windows and (len(active_rates) >= 3 or corroborated)
+        # Long overnight sleeps include REM/light/movement windows where RSA
+        # amplitude drops below spectral prominence. Accept a strong corroborated
+        # multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
+        # attempted windows, >= 50% of active spectral windows, and time-domain
+        # peak-train corroboration within 2.0 rpm).
+        corroborated_multi_window = (
+            corroborated
+            and agreeing >= 15
+            and agreeing * 5 >= attempted_windows * 2
+            and agreeing * 2 >= len(active_rates)
+        )
+        if not (majority_consensus or corroborated_multi_window):
             return RespRate(None, f"Insufficient RSA consensus: {agreeing}/{attempted_windows} eligible windows agree; "
                             "or thin evidence lacks peak-train corroboration",
                             total_beats, len(active_rates))
