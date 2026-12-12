@@ -123,6 +123,11 @@ struct Gen5IMUBuffer: Equatable {
         guard bytes.count == 1232 else {
             return (nil, "v21_bad_length_\(bytes.count)")
         }
+        // Same length/count positions are not proof of revision identity.
+        // Physical historical and live R21 use selector 21.
+        guard bytes[1] == 21 else {
+            return (nil, "v21_wrong_revision_\(bytes[1])")
+        }
         func word(_ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
         func dword(_ offset: Int) -> UInt32 { UInt32(word(offset)) | UInt32(word(offset + 2)) << 16 }
         let accelCount = Int(word(16)), gyroCount = Int(word(622))
