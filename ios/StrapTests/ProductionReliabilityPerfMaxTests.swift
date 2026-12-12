@@ -157,7 +157,7 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
             zoneSeconds: [1800, 0, 0, 0, 0], zoneCoverageStartUnix: baseUnix, zoneCoverageEndUnix: baseUnix + 1800
         )
 
-        let reconciled = DailyAnalysis.reconcilingCanonicalStrain(
+        let reconciled = DailyAnalysis.reconcileCanonicalStrain(
             [partialFresh],
             against: [inflatedPrev],
             sleepSessions: [],
@@ -165,8 +165,102 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
             calendar: calendar
         ) { _, _ in awakeExercise }
 
-        XCTAssertEqual(reconciled.first?.strain ?? 0, expected, accuracy: 1e-6,
+        XCTAssertTrue(reconciled.authoritativeKeys.contains(key))
+        let corrected = try XCTUnwrap(reconciled.days.first)
+        XCTAssertEqual(corrected.strain ?? 0, expected, accuracy: 1e-6,
                        "Authoritative full-day canonical strain must be permitted to correct inflated strain downward")
+
+        // Authoritative canonical strain must survive the final mergeDay persistence step.
+        let nonAuthoritativeMerge = DailyAnalysis.mergeDay(
+            previous: inflatedPrev,
+            fresh: corrected,
+            replacesSleep: false
+        )
+        XCTAssertEqual(nonAuthoritativeMerge.strain ?? 0, 15.0, accuracy: 1e-6,
+                       "Without canonical authority, legacy nil coverage falls back to max(previous, fresh)")
+
+        let authoritativeMerge = DailyAnalysis.mergeDay(
+            previous: inflatedPrev,
+            fresh: corrected,
+            replacesSleep: false,
+            canonicalStrainIsAuthoritative: reconciled.authoritativeKeys.contains(key)
+        )
+        XCTAssertEqual(authoritativeMerge.strain ?? 0, expected, accuracy: 1e-6,
+                       "Downward canonical strain correction must survive final mergeDay persistence")
+    }
+
+    func testHistoricalSleepRepairUpdatesCanonicalSessionsAndRejectsSparseArchives() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let baseUnix = 1_796_256_000
+        let awakeBefore = (0..<7200).map { makeSample(baseUnix + $0, hr: 80, accel: 0.12, rr: []) }
+        let sleepStartUnix = baseUnix + 7200
+        let fullSleep = (0..<(7 * 3600)).map { offset in
+            makeSample(sleepStartUnix + offset, hr: 52 + (offset % 3), accel: 0.008, rr: [1100], state: 2)
+        }
+        let wakeUnix = sleepStartUnix + 7 * 3600
+        let awakeAfter = (0..<7200).map { makeSample(wakeUnix + $0, hr: 82, accel: 0.14, rr: []) }
+        let completeSamples = awakeBefore + fullSleep + awakeAfter
+
+        let dayKey = JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(wakeUnix - 1)), calendar: calendar)
+        let brokenZero = DayMetrics(
+            dateKey: dayKey, state: "sleep", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 600, sleepHours: 0.0, sleepStartUnix: sleepStartUnix, sleepEndUnix: wakeUnix - 1,
+            strain: 0.0, steps: 0, sleepDurationReliable: false
+        )
+
+        // Sparse archive with a 2-hour interior hole must be rejected even when endpoints exist.
+        let sparseSamples = completeSamples.filter { $0.unix < sleepStartUnix + 3600 || $0.unix >= sleepStartUnix + 3 * 3600 }
+        let sparseResult = DailyAnalysis.reconcileHistoricalBrokenSleep(
+            [brokenZero],
+            excludingDateKeys: [],
+            sleepCorrections: [:],
+            sex: .male,
+            maxHR: 185,
+            calendar: calendar
+        ) { qStart, qEnd in
+            sparseSamples.filter { $0.unix >= qStart && $0.unix <= qEnd }
+        }
+        XCTAssertTrue(sparseResult.days.isEmpty)
+        XCTAssertTrue(sparseResult.sessions.isEmpty)
+
+        // Complete dense archive repairs BOTH DayMetrics and canonical SleepSession,
+        // and caches the result in HistoryAnalysisCache.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = try HistoryAnalysisCache(url: dir.appendingPathComponent("repair-cache.sqlite"))
+
+        let cold = DailyAnalysis.reconcileHistoricalBrokenSleep(
+            [brokenZero],
+            excludingDateKeys: [],
+            sleepCorrections: [:],
+            sex: .male,
+            maxHR: 185,
+            calendar: calendar,
+            analysisCache: cache
+        ) { qStart, qEnd in
+            completeSamples.filter { $0.unix >= qStart && $0.unix <= qEnd }
+        }
+        let warm = DailyAnalysis.reconcileHistoricalBrokenSleep(
+            [brokenZero],
+            excludingDateKeys: [],
+            sleepCorrections: [:],
+            sex: .male,
+            maxHR: 185,
+            calendar: calendar,
+            analysisCache: cache
+        ) { qStart, qEnd in
+            completeSamples.filter { $0.unix >= qStart && $0.unix <= qEnd }
+        }
+
+        XCTAssertEqual(cold.days.map(\.dateKey), [dayKey])
+        XCTAssertEqual(cold.sessions.count, 1)
+        XCTAssertEqual(cold.sessions.first?.startUnix, cold.days.first?.sleepStartUnix)
+        XCTAssertEqual(cold.sessions.first?.endUnix, cold.days.first?.sleepEndUnix.map { $0 + 1 })
+        XCTAssertEqual(warm.days, cold.days)
+        XCTAssertEqual(warm.sessions, cold.sessions)
+        XCTAssertGreaterThan(cache.telemetrySnapshot().l1Hits, 0)
     }
 
     // MARK: - Priority 2: HistoryAnalysisCache Numerical Equivalence

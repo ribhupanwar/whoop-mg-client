@@ -132,4 +132,30 @@ final class RespirationQualityRegressionTests: XCTestCase {
         XCTAssertNil(result.breathsPerMinute)
         XCTAssertTrue(result.reason?.contains("longest unbroken stretch 100 s, short of 150 s") == true)
     }
+
+    func testCorroboratedMultiWindowConsensusRecoversLongSleepWithFlatPeriods() {
+        // 16 coherent 5-min windows (4800 s) + 20 flat 5-min windows (6000 s) = 16/36 (44.4%).
+        var rrsBySecond: [Int: [Int]] = [:]
+        var t = 0.0
+        let period = 60.0 / 19.0
+        while t < 4800.0 {
+            let rr = Int((900.0 + 45.0 * sin(2.0 * Double.pi * t / period)).rounded())
+            rrsBySecond[Int(t), default: []].append(rr)
+            t += Double(rr) / 1000.0
+        }
+        let coherent = rrsBySecond.keys.sorted().map { row($0, rr: rrsBySecond[$0] ?? []) }
+        let flatOK = (4860..<10860).map { row($0, rr: [1000]) }
+        let accepted = Respiration.estimate(coherent + flatOK)
+        XCTAssertNotNil(accepted.breathsPerMinute)
+        if let rpm = accepted.breathsPerMinute {
+            XCTAssertEqual(rpm, 19.0, accuracy: 0.6)
+        }
+        XCTAssertGreaterThanOrEqual(accepted.windows, 15)
+
+        // Negative control: < 40% attempted (16/42 = 38.1%) must still be rejected.
+        let flatTooLong = (4860..<12660).map { row($0, rr: [1000]) }
+        let rejected = Respiration.estimate(coherent + flatTooLong)
+        XCTAssertNil(rejected.breathsPerMinute)
+        XCTAssertTrue(rejected.reason?.contains("Insufficient RSA consensus") == true)
+    }
 }
