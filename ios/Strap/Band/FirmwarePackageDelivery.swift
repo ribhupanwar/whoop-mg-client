@@ -196,7 +196,8 @@ struct FirmwareGen5TransferPlan {
             UInt8(truncatingIfNeeded: position >> 8),
             UInt8(truncatingIfNeeded: position >> 16),
             UInt8(truncatingIfNeeded: position >> 24), UInt8(length)])
-        body.append(image.bytes[offset..<(offset + length)])
+        let start = image.bytes.startIndex + offset
+        body.append(image.bytes[start..<(start + length)])
         return Command(operation: .load, body: body)
     }
 
