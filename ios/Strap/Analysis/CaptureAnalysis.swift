@@ -679,6 +679,60 @@ enum DailyAnalysis {
         return WhoopDerivedStrain.score(awake, restingHR: restingHR, maxHR: maxHR)
     }
 
+    /// Reconciles freshly computed daily rows against persisted `previousDays`:
+    /// whenever `requiresCanonicalStrainRecomputation` is true (disjoint partial
+    /// syncs or legacy rows without coverage bounds), loads canonical deduplicated
+    /// raw samples for that calendar day and updates `strain` to the full-day union.
+    static func reconcilingCanonicalStrain(
+        _ freshDays: [DayMetrics],
+        against previousDays: [DayMetrics],
+        sleepSessions: [SleepSession],
+        maxHR: Double?,
+        calendar: Calendar = .current,
+        loadSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> [DayMetrics] {
+        guard let maxHR, maxHR.isFinite else { return freshDays }
+        let previousByKey = Dictionary(previousDays.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
+        let sleepPeriods = sleepSessions.map {
+            SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
+                        quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        return freshDays.map { fresh in
+            guard let previous = previousByKey[fresh.dateKey],
+                  requiresCanonicalStrainRecomputation(previous: previous, fresh: fresh),
+                  let dayDate = formatter.date(from: fresh.dateKey),
+                  let interval = calendar.dateInterval(of: .day, for: dayDate) else {
+                return fresh
+            }
+            let rhr = fresh.restingHR ?? previous.restingHR ?? fresh.awakeRestingHR ?? previous.awakeRestingHR
+            guard let rhr, rhr.isFinite, rhr > 0, maxHR > rhr else { return fresh }
+            let dayStart = Int(interval.start.timeIntervalSince1970.rounded(.down))
+            let dayEnd = Int(interval.end.timeIntervalSince1970.rounded(.up)) - 1
+            guard dayEnd >= dayStart else { return fresh }
+            let rawDaySamples = loadSamples(dayStart, dayEnd)
+            guard !rawDaySamples.isEmpty,
+                  let canonical = canonicalDayStrain(
+                    from: rawDaySamples,
+                    excludingSleep: sleepPeriods,
+                    restingHR: rhr,
+                    maxHR: maxHR
+                  ) else {
+                return fresh
+            }
+            let floored = [previous.strain, fresh.strain, canonical]
+                .compactMap { $0 }
+                .filter { $0.isFinite && (0...21).contains($0) }
+                .max()
+            return fresh.withStrain(floored)
+        }
+    }
+
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
                          oxygenCoverageIsComplete: Bool = false,
                          temperatureCoverageIsComplete: Bool = false,

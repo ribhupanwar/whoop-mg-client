@@ -93,5 +93,32 @@ final class StrainPersistenceMonotonicityTests: XCTestCase {
         // Duplicate packets must never inflate strain
         let sDuplicated = try XCTUnwrap(DailyAnalysis.canonicalDayStrain(from: morning + morning + afternoon, excludingSleep: [], restingHR: 60, maxHR: 185))
         XCTAssertEqual(sDuplicated, sCombined, accuracy: 1e-6)
+
+        // End-to-end DailyAnalysis.reconcilingCanonicalStrain integration test
+        let calendar = Calendar(identifier: .gregorian)
+        let dayDate = Date(timeIntervalSince1970: TimeInterval(baseUnix))
+        let dayKey = JournalStore.dayKey(for: dayDate, calendar: calendar)
+        let prevWithKey = DayMetrics(
+            dateKey: dayKey, state: "sleep", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 600, sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: sMorning, steps: 2000, sleepDurationReliable: true,
+            zoneSeconds: [0, 0, 1800, 0, 0],
+            zoneCoverageStartUnix: baseUnix, zoneCoverageEndUnix: baseUnix + 1800
+        )
+        let freshWithKey = DayMetrics(
+            dateKey: dayKey, state: "sleep", restingHR: 60, lnRMSSD: log(48.0),
+            hrvWindowSeconds: 600, sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: sAfternoon, steps: 2500, sleepDurationReliable: true,
+            zoneSeconds: [0, 0, 1800, 0, 0],
+            zoneCoverageStartUnix: baseUnix + 18_000, zoneCoverageEndUnix: baseUnix + 19_800
+        )
+        let reconciled = DailyAnalysis.reconcilingCanonicalStrain(
+            [freshWithKey],
+            against: [prevWithKey],
+            sleepSessions: [],
+            maxHR: 185,
+            calendar: calendar
+        ) { _, _ in morning + afternoon }
+        XCTAssertEqual(reconciled.first?.strain ?? 0, sCombined, accuracy: 1e-6)
     }
 }
