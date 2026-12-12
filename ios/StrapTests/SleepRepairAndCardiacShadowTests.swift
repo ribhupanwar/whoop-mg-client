@@ -70,6 +70,18 @@ final class SleepRepairAndCardiacShadowTests: XCTestCase {
         ))
     }
 
+    func testUncoveredLegacyNightIsNotReplacedByShortFragment() {
+        let fragment = makeSleepDay(dateKey: "2026-11-28", hours: 1.16, reliable: true, start: 80_000, end: 84_200)
+        for reliable in [Bool?.none, Optional(false)] {
+            let saved = makeSleepDay(dateKey: "2026-11-28", hours: 7.34, reliable: reliable, start: 1000, end: 28_000)
+            for upgrade in [false, true] {
+                XCTAssertFalse(DailyAnalysis.replacesSleep(
+                    previous: saved, fresh: fragment,
+                    coverageStart: 50_000, coverageEnd: 90_000, upgradeReconcile: upgrade))
+            }
+        }
+    }
+
     func testManualEditedSleepIsNeverOverwrittenByAutomaticRepair() {
         let manualShort = makeSleepDay(dateKey: "2026-12-03", hours: 1.27, reliable: true, start: 22_000, end: 27_200)
         let autoFull = makeSleepDay(dateKey: "2026-12-03", hours: 7.58, reliable: true, start: 1000, end: 28_000)

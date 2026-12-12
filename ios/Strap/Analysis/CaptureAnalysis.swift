@@ -832,7 +832,10 @@ enum DailyAnalysis {
         // truncated fragment (< 2.5h, e.g. 2026-11-28 / 2026-12-03) when the
         // fresh night is at least 3h and at least 2x longer.
         if freshReliable && freshCovered {
+            // Legacy and unreliable rows may still hold a full night. A shorter
+            // fresh night may not replace one whose window it cannot see.
             let previousBroken = !previousReliableFull
+                && (previousCovered || fresh.sleepHours >= previous.sleepHours)
             let previousTruncatedFragment = previous.sleepHours < 2.5
                 && fresh.sleepHours >= max(3.0, previous.sleepHours * 2.0)
             if previousBroken || previousTruncatedFragment {
@@ -843,7 +846,7 @@ enum DailyAnalysis {
         // Guard against replacing a reliable >= 3h overnight sleep with a short
         // < 2.5h evening/morning fragment unless the archive provably covered
         // the entire previous sleep window (preventing rolling-window truncation).
-        if previousReliableFull && previous.sleepHours >= 3.0 && fresh.sleepHours < 2.5 {
+        if previous.sleepHours >= 3.0 && fresh.sleepHours < 2.5 {
             return previousCovered
         }
 
