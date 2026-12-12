@@ -9572,4 +9572,27 @@ extension BandLink: CBPeripheralDelegate {
             }
         }
     }
+
+    /// Read-only query for archived 1 Hz band heart-rate samples overlapping a
+    /// time window (e.g. a saved GPS run). Calls `completion` on the main queue.
+    func readHeartRateSamples(from startUnix: Int, through endUnix: Int,
+                              completion: @escaping ([(unix: Int, bpm: Int)]) -> Void) {
+        guard startUnix <= endUnix else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        archiveWriter.samples(from: startUnix, through: endUnix) { result in
+            switch result {
+            case .success(let rows):
+                let pairs = rows.compactMap { row -> (unix: Int, bpm: Int)? in
+                    let bpm = Int(row.heartRate)
+                    guard (40...230).contains(bpm) else { return nil }
+                    return (unix: row.unix, bpm: bpm)
+                }
+                completion(pairs)
+            case .failure:
+                completion([])
+            }
+        }
+    }
 }

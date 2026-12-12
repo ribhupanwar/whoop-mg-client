@@ -65,7 +65,11 @@ final class AppStore: ObservableObject {
         return metricsPresentation.monitor
     }
     private var fitnessCancellable: AnyCancellable?
+    private var runningVO2Cancellable: AnyCancellable?
+    private var evaluatingRunningVO2RunIDs: Set<UUID> = []
     @Published private(set) var fitnessSnapshot: FitnessAgeSnapshot?
+    @Published private(set) var runningVO2Trend: RunningVO2TrendSnapshot?
+    @Published private(set) var qualifiedRunningVO2Observations: [RunningVO2Observation] = []
     private let activityQueue = DispatchQueue(label: "strap.activities.merge", qos: .utility)
     private var detectedGeneration = 0
     private let fitnessQueue = DispatchQueue(label: "strap.fitness.snapshot", qos: .utility)
@@ -206,6 +210,11 @@ final class AppStore: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] value in
                 if self?.fitnessSnapshot != value { self?.fitnessSnapshot = value }
+            }
+        runningVO2Cancellable = Publishers.CombineLatest3(GPSRunRecorder.shared.$savedRuns, band.$days, $settings)
+            .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
+            .sink { [weak self] runs, _, _ in
+                self?.refreshRunningVO2(runs: runs)
             }
         if settings.healthKitEnabled {
             Task { [weak self] in
@@ -797,14 +806,22 @@ final class AppStore: ObservableObject {
         recoveryBaselineDayCount >= Recovery.minBaselineDays
     }
 
-    /// Uth 2004 (15.3 × HRmax / HRrest). Uses a measured max HR when one is
-    /// set; otherwise the documented 208 − 0.7 × age estimate, labelled as
-    /// such. Needs a measured resting HR — the ratio means nothing without it.
+    /// Qualified GPS+HR running VO₂max trend (ACSM + HRR, 30-day median across
+    /// >= 3 distinct qualifying run days) when available; otherwise Uth 2004
+    /// passive estimate (15.3 × HRmax / HRrest). Never fabricates an estimate
+    /// when required physiological anchors or running evidence are absent.
     var vo2Estimate: Double? {
+        if let runningTrend = runningVO2Trend {
+            return runningTrend.value
+        }
         // Require a confirmed age or explicit maximum and an overnight anchor.
         guard let maxHR = settings.profileMaxHeartRate(),
               let resting = settings.restingHROverride ?? latestOvernightRestingHR else { return nil }
         return Hrv.vo2Max(maxHR: maxHR, restingHR: resting)
+    }
+
+    var vo2Source: VO2MaxSource? {
+        vo2Estimate != nil ? .internalEstimate : nil
     }
 
     /// Use a dated night-associated resting measurement for fitness trends.
@@ -814,12 +831,54 @@ final class AppStore: ObservableObject {
             .max { $0.dateKey < $1.dateKey }?.restingHR
     }
 
-    /// Where the max HR in the VO₂ estimate came from, for the caption.
+    /// Provenance caption for the active VO₂max estimate.
     var vo2Basis: String? {
         guard vo2Estimate != nil else { return nil }
+        if let runningTrend = runningVO2Trend {
+            let runWord = runningTrend.qualifiedRuns == 1 ? "run" : "runs"
+            return "ACSM + HRR · \(runningTrend.qualifiedRuns) GPS \(runWord) (30d)"
+        }
         return settings.maxHROverride == nil
             ? "Uth 2004 · age-predicted max HR"
             : "Uth 2004 · your measured max HR"
+    }
+
+    private func refreshRunningVO2(runs: [GPSRunRecord]) {
+        let nowUnix = Int(Date().timeIntervalSince1970)
+        let persisted = runs.compactMap(\.vo2Observation).sorted { $0.unix > $1.unix }
+        if qualifiedRunningVO2Observations != persisted {
+            qualifiedRunningVO2Observations = persisted
+        }
+        let trend = RunningVO2Evaluator.trend(from: persisted, nowUnix: nowUnix)
+        if runningVO2Trend != trend {
+            runningVO2Trend = trend
+        }
+
+        guard let maxHR = settings.profileMaxHeartRate(),
+              let restingHR = settings.restingHROverride ?? latestOvernightRestingHR else {
+            return
+        }
+        let cutoff = Date(timeIntervalSince1970: TimeInterval(nowUnix - 30 * 86_400))
+        for run in runs where run.vo2Observation == nil && run.endedAt >= cutoff {
+            guard !evaluatingRunningVO2RunIDs.contains(run.id) else { continue }
+            evaluatingRunningVO2RunIDs.insert(run.id)
+            let startUnix = Int(run.startedAt.timeIntervalSince1970.rounded(.down))
+            let endUnix = Int(run.endedAt.timeIntervalSince1970.rounded(.up))
+            band.readHeartRateSamples(from: startUnix, through: endUnix) { [weak self] bandHR in
+                guard let self else { return }
+                self.evaluatingRunningVO2RunIDs.remove(run.id)
+                let evaluation = RunningVO2Evaluator.evaluate(
+                    run: run,
+                    bandHeartRates: bandHR,
+                    restingHR: restingHR,
+                    maxHR: maxHR
+                )
+                guard let obs = evaluation.observation else { return }
+                var updated = run
+                updated.vo2Observation = obs
+                GPSRunRecorder.shared.updateRun(updated)
+            }
+        }
     }
 
     /// Recorded trailing seven calendar days, including known live-session

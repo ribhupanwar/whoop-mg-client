@@ -626,6 +626,13 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                     if let bpm, let currentRun = self.run, currentRun.phase == .running {
                         let elapsed = currentRun.elapsed(at: Date())
                         self.hrHistory.append((elapsed: elapsed, bpm: bpm))
+                        let hrCount = self.hrHistory.count
+                        self.run?.heartRateSampleCount = hrCount
+                        self.run?.meanHeartRate = self.hrHistory.reduce(0.0) { $0 + $1.bpm } / Double(hrCount)
+                        if let firstElapsed = self.hrHistory.first?.elapsed,
+                           let lastElapsed = self.hrHistory.last?.elapsed {
+                            self.run?.heartRateCoverageSeconds = max(0, lastElapsed - firstElapsed)
+                        }
                         if self.restingHR > 0, self.maximumHR > self.restingHR + 20 {
                             self.effort.record(bpm: bpm, at: Date(),
                                                restingHR: Double(self.restingHR),

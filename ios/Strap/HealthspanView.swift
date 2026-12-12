@@ -45,13 +45,15 @@ struct HealthspanView: View {
         let detected: [ActivitySession]
         let live: [LiveActivityRecord]
         let manual: [ManualActivity]
+        let runningVO2: [RunningVO2Observation]
         let settings: AppSettings
         let currentSnapshot: FitnessAgeSnapshot?
     }
 
     private var inputs: Inputs {
         Inputs(date: selectedEnd, count: window, days: store.band.days, detected: store.detectedBandActivities,
-               live: store.liveActivities, manual: store.manualActivities, settings: store.settings,
+               live: store.liveActivities, manual: store.manualActivities,
+               runningVO2: store.qualifiedRunningVO2Observations, settings: store.settings,
                currentSnapshot: store.fitnessSnapshot)
     }
     var body: some View {
@@ -380,13 +382,16 @@ struct HealthspanView: View {
             let days = MetricTimeline.make(days: input.days, live: input.live, manual: input.manual,
                 caloriesByDay: [:], ending: input.date, count: 14, sleepNeedHours: input.settings.sleepNeedHours,
                 maxHR: input.settings.profileMaxHeartRate(on: input.date),
+                runningVO2Observations: input.runningVO2,
                 calendar: calendar)
             let latest = FitnessAgeModel.snapshot(age: input.settings.age, sex: input.settings.sex,
                 ageConfirmed: input.settings.ageConfirmed, days: input.days, detected: input.detected,
                 live: input.live, asOf: input.date, birthDate: input.settings.birthDate)
             let leanMass = HealthspanInsights.recentLeanMass(input.settings.leanMass,
                                                               endingOn: input.date, now: now, calendar: calendar)
-            return (series, HealthspanInsights(days: days, leanMass: leanMass), latest)
+            return (series, HealthspanInsights(days: days, leanMass: leanMass,
+                                               runningVO2Observations: input.runningVO2,
+                                               calendar: calendar), latest)
         }.value
         guard !Task.isCancelled else { return }
         points = input.settings.designPreview ? [] : result.0
