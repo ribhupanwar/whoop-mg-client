@@ -587,56 +587,6 @@ enum V18Decoder {
     }
 }
 
-
-/// Research-only decoder for OpenWHOOP's historical optical k=21 array layout.
-/// Input is the unwrapped 1244-byte optical record body, NOT the BLE frame.
-/// This does not identify a red wavelength or calculate calibrated SpO2.
-struct HistoricalOpticalK21: Equatable {
-    let green: [[Int16]]
-    let infrared: [[Int16]]
-}
-
-/// Optical signal diagnostics only. These raw ADC counts cannot be converted
-/// into calibrated SpO2 without verified wavelength mapping and calibration.
-enum OpticalSignalValidity: Equatable {
-    case missing, flatline, clipped, variable
-}
-
-extension HistoricalOpticalK21 {
-    var signalValidity: OpticalSignalValidity {
-        let channels = green + infrared
-        guard channels.count == 6, channels.allSatisfy({ $0.count == 100 }) else { return .missing }
-        // Signed ADC rails are not valid oxygen saturation measurements.
-        if channels.contains(where: { $0.contains(Int16.min) || $0.contains(Int16.max) }) {
-            return .clipped
-        }
-        if channels.allSatisfy({ channel in
-            guard let first = channel.first else { return true }
-            return channel.allSatisfy { $0 == first }
-        }) { return .flatline }
-        return .variable
-    }
-}
-
-enum HistoricalOpticalK21Decoder {
-    static let expectedBodyBytes = 1244
-    static let samplesPerChannel = 100
-    private static let greenOffsets = [20, 220, 420]
-    private static let infraredOffsets = [632, 832, 1032]
-
-    static func decode(body: [UInt8]) -> HistoricalOpticalK21? {
-        guard body.count == expectedBodyBytes else { return nil }
-        func channel(at offset: Int) -> [Int16]? {
-            guard offset >= 0, offset + samplesPerChannel * 2 <= body.count else { return nil }
-            return (0..<samplesPerChannel).map { index in
-                let position = offset + index * 2
-                let bits = UInt16(body[position]) | (UInt16(body[position + 1]) << 8)
-                return Int16(bitPattern: bits)
-            }
-        }
-        let green = greenOffsets.compactMap { channel(at: $0) }
-        let infrared = infraredOffsets.compactMap { channel(at: $0) }
-        guard green.count == 3, infrared.count == 3 else { return nil }
-        return HistoricalOpticalK21(green: green, infrared: infrared)
-    }
-}
+// The superseded HistoricalOpticalK21 prototype mislabelled the R21 six-axis
+// motion arrays as optical channels. Use Gen5IMUBuffer with verified framing,
+// route and declared counts. No optical evidence is derived from those arrays.
