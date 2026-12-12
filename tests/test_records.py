@@ -604,6 +604,16 @@ class TestV21(unittest.TestCase):
         self.assertIsNone(rec)
         self.assertEqual(reason, "v21_wrong_packet_type_0x33")
 
+    def test_unknown_revision_same_shape_does_not_decode_as_v21(self):
+        for route in (0x2F, 0x2B):
+            for revision in (0, 20, 22, 24, 28, 255):
+                with self.subTest(route=route, revision=revision):
+                    inner = bytearray(imu_inner(packet_type=route))
+                    inner[1] = revision
+                    self.assertEqual(decode_v21_with_reason(bytes(inner)),
+                                     (None, f"v21_wrong_revision_{revision}"))
+            self.assertIsNotNone(decode_v21(imu_inner(packet_type=route)))
+
     def test_decode_v21_rejection_reasons_instrumented(self):
         self.assertEqual(decode_v21_with_reason(imu_inner()[:1231]), (None, "v21_bad_length_1231"))
         self.assertEqual(decode_v21_with_reason(imu_inner(0, 0)), (None, "v21_both_counts_zero"))
