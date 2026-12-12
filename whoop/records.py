@@ -1038,6 +1038,26 @@ class ECGStatus:
     def variability_raw(self) -> int | None:
         return None if self.hrv_related_raw == 0xFFFF else self.hrv_related_raw
 
+    @property
+    def entered_state_one_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x01)
+
+    @property
+    def state_one_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x02)
+
+    @property
+    def one_to_two_transition_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x04)
+
+    @property
+    def presence_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x08)
+
+    @property
+    def state_reserved_bits_raw(self) -> int:
+        return self.state_bits & 0xF0
+
 
 def _parse_ecg_status(inner: bytes) -> ECGStatus:
     return ECGStatus(
@@ -1099,6 +1119,18 @@ def decode_r17(inner: bytes, *, allow_stored: bool = True) -> R17Packet | None:
 class R16Sample:
     code: int
     flags_and_reserved: int
+
+    @property
+    def sample_flag6_raw(self) -> bool:
+        return bool(self.flags_and_reserved & 0x40)
+
+    @property
+    def lead_state_flag7_raw(self) -> bool:
+        return bool(self.flags_and_reserved & 0x80)
+
+    @property
+    def reserved_bits_raw(self) -> int:
+        return self.flags_and_reserved & 0x3C
 
 
 @dataclass(frozen=True)
