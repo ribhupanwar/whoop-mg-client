@@ -146,6 +146,13 @@ struct NativeDeepTelemetry: Equatable {
         let centeredAccelerationRMSG: Double
         let angularVelocityRMSDPS: Double
         let gyroRailSampleCount: Int?
+        // Keep the raw zero placeholder for compatibility; a missing or
+        // single-sample acceleration block is not measured centered motion.
+        var qualifiedCenteredAccelerationRMSG: Double? {
+            guard accelerationSamples > 1, centeredAccelerationRMSG.isFinite,
+                  centeredAccelerationRMSG >= 0 else { return nil }
+            return centeredAccelerationRMSG
+        }
         var qualifiedAngularVelocityRMSDPS: Double? {
             guard gyroSamples > 0, gyroRailSampleCount == 0,
                   angularVelocityRMSDPS.isFinite else { return nil }
