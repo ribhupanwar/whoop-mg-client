@@ -247,7 +247,7 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
         let awakeBefore = (0..<7200).map { makeSample(baseUnix + $0, hr: 80, accel: 0.12, rr: []) }
         let sleepStartUnix = baseUnix + 7200
         let fullSleep = (0..<(7 * 3600)).map { offset in
-            makeSample(sleepStartUnix + offset, hr: 52 + (offset % 3), accel: 0.008, rr: [1100], state: 2)
+            makeSample(sleepStartUnix + offset, hr: 52 + (offset % 3), accel: 0.008, rr: [1100])
         }
         let wakeUnix = sleepStartUnix + 7 * 3600
         let awakeAfter = (0..<7200).map { makeSample(wakeUnix + $0, hr: 82, accel: 0.14, rr: []) }
