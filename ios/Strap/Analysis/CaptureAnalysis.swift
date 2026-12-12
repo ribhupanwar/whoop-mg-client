@@ -806,11 +806,6 @@ enum DailyAnalysis {
         let previousReliableFull = previous.sleepDurationReliable == true && previous.sleepHours > 0
         let freshReliable = fresh.sleepDurationReliable == true && fresh.sleepHours > 0
 
-        // Never let an incomplete or zero-hour fresh record overwrite a reliable saved night.
-        if previousReliableFull && !freshReliable {
-            return false
-        }
-
         let freshCovered: Bool = {
             guard let freshStart = fresh.sleepStartUnix,
                   let freshEnd = fresh.sleepEndUnix,
@@ -826,6 +821,14 @@ enum DailyAnalysis {
                   let last = coverageEnd else { return false }
             return first <= start && end <= last
         }()
+
+        // Preserve the established fully covered awake-day reconciliation contract.
+        // A bounded but unreliable sleep candidate is not evidence of an empty night.
+        if previousReliableFull && !freshReliable {
+            return previousCovered && fresh.state == "awake" && fresh.sleepHours == 0
+                && fresh.sleepDurationReliable == false
+                && fresh.sleepStartUnix == nil && fresh.sleepEndUnix == nil
+        }
 
         // Safe historical repair: a complete, archive-covered night may repair a
         // previously broken/zero-hour row (e.g. 2026-12-04) or a short non-edited
