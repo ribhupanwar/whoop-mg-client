@@ -4296,7 +4296,12 @@ final class BandLink: NSObject, ObservableObject {
         guard liveStressConnected else { return }
         if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
         lastLiveStressAttemptUnix = unix
-        liveStressEstimate = summary?.stressEngineV2?.reference.flatMap {
+        let currentStress = summary?.stressEngineV2
+        let reference = StressEngineV2.referenceForLive(
+            summaryReference: currentStress?.reference,
+            summaryModelVersion: currentStress?.diagnostics.modelVersion,
+            priorDays: days, nowUnix: unix)
+        liveStressEstimate = reference.flatMap {
             StressEngineV2.estimateLive(windows: liveRRSourceWindows,
                 reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)
         }
