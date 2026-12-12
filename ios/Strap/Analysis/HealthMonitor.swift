@@ -202,13 +202,15 @@ struct OxygenPipelineAssessment: Equatable, Codable {
                         }
                         // Never treat missing wear or missing motion as proof of a motion-free optical window.
                         guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
-                        let hasMeasuredMotion = v18.dynamicAccelG != nil
-                            || provider.imuByUnix[unix] != nil
-                            || provider.v22ByUnix[unix]?.accelCenteredRMSG != nil
-                        guard hasMeasuredMotion else { continue }
-                        let quietV18 = v18.dynamicAccelG.map { $0 <= 0.02 } ?? true
-                        let quietIMU = provider.imuByUnix[unix].map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
-                        let quietV22 = provider.v22ByUnix[unix]?.accelCenteredRMSG.map { $0 <= 0.025 } ?? true
+                        let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
+                        let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
+                        let v18G = v18.dynamicAccelG
+                        // A gyro-only block, an ambiguous IMU second, or a
+                        // single acceleration sample cannot prove stillness.
+                        guard imuG != nil || v22G != nil || v18G != nil else { continue }
+                        let quietV18 = v18G.map { $0.isFinite && (0...0.02).contains($0) } ?? true
+                        let quietIMU = imuG.map { $0 <= 0.025 } ?? true
+                        let quietV22 = v22G.map { $0.isFinite && (0...0.025).contains($0) } ?? true
                         if quietV18 && quietIMU && quietV22 && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 && !v20.hasConflictingFrames {
                             quietConfirmed += 1
                         }
