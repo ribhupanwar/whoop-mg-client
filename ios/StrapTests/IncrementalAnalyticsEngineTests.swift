@@ -98,7 +98,7 @@ final class IncrementalAnalyticsEngineTests: XCTestCase {
         var times: [Double] = []
         var t = 0.0
         for i in 0..<180 {
-            let v = 900.0 + 40.0 * sin(2.0 * .pi * 0.1 * t)
+            let v = 900.0 + 40.0 * sin(2.0 * .pi * 0.1 * (t / 1_000.0))
             nn.append(v)
             t += v
             times.append(t)
