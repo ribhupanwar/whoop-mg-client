@@ -132,7 +132,10 @@ enum PhysiologicalFeatureProvider {
         }
 
         var qualifiedCenteredAccelerationRMSG: Double? {
+            // Keep legacy RMS compatibility until the existing raw backfill
+            // requalifies it. A known clipped block is never valid stillness.
             guard !hasConflictingFrames, accelSampleCount > 1,
+                  (accelRailSampleCount ?? 0) == 0,
                   centeredAccelerationRMSG.isFinite,
                   centeredAccelerationRMSG >= 0 else { return nil }
             return centeredAccelerationRMSG
@@ -1044,7 +1047,10 @@ enum PhysiologicalFeatureProvider {
             }
             let liveIMUUnix = liveIMU.map { Int($0.unix) }
             let liveAge = liveIMUUnix.map { nowUnix - $0 }
-            let liveFresh = liveAge.map { $0 >= 0 && $0 <= maxFreshnessSeconds } ?? false
+            let liveFresh = clockReliable
+                && (liveAge.map { $0 >= 0 && $0 <= maxFreshnessSeconds } ?? false)
+            let imuClockUnreliable = liveIMU != nil
+                && (!clockReliable || (liveAge.map { $0 < 0 } ?? false))
             let liveAccel = liveFresh ? liveIMU?.qualifiedCenteredAccelerationRMSG : nil
             let accelAvailable = liveAccel != nil
             let motionFeature = PhysiologicalFeature<Double>(
@@ -1057,7 +1063,7 @@ enum PhysiologicalFeatureProvider {
                 signalQuality: accelAvailable ? 1.0 : nil,
                 coverageFraction: accelAvailable ? 1.0 : 0.0,
                 freshnessSeconds: liveAge,
-                artifactStatus: !liveFresh && liveIMU != nil ? .clockUnreliable : (accelAvailable ? .clean : .missingData),
+                artifactStatus: imuClockUnreliable ? .clockUnreliable : (accelAvailable ? .clean : .missingData),
                 calibrationStatus: .validatedCandidate,
                 confidence: accelAvailable ? .high : .unavailable
             )
@@ -1073,7 +1079,7 @@ enum PhysiologicalFeatureProvider {
                 signalQuality: gyroAvailable ? 1.0 : nil,
                 coverageFraction: gyroAvailable ? 1.0 : 0.0,
                 freshnessSeconds: liveAge,
-                artifactStatus: !liveFresh && liveIMU != nil ? .clockUnreliable : (gyroAvailable ? .clean : .missingData),
+                artifactStatus: imuClockUnreliable ? .clockUnreliable : (gyroAvailable ? .clean : .missingData),
                 calibrationStatus: .validatedCandidate,
                 confidence: gyroAvailable ? .high : .unavailable
             )
@@ -1082,6 +1088,8 @@ enum PhysiologicalFeatureProvider {
             let ecgFresh = clockReliable && ecgSummary?.packetType == 43
                 && (ecgAge.map { $0 >= 0 && $0 <= maxFreshnessSeconds } ?? false)
             let liveECG = ecgFresh ? ecgSummary : nil
+            let ecgClockUnreliable = ecgSummary != nil
+                && (!clockReliable || (ecgAge.map { $0 < 0 } ?? false))
             let contactFeature = PhysiologicalFeature<Bool>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
@@ -1092,7 +1100,7 @@ enum PhysiologicalFeatureProvider {
                 signalQuality: nil,
                 coverageFraction: liveECG == nil ? 0 : 1,
                 freshnessSeconds: ecgAge,
-                artifactStatus: !ecgFresh && ecgSummary != nil ? .clockUnreliable : (liveECG.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData),
+                artifactStatus: ecgClockUnreliable ? .clockUnreliable : (liveECG.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData),
                 calibrationStatus: .uncalibratedRaw,
                 confidence: liveECG == nil ? .unavailable : .low
             )
@@ -1120,13 +1128,14 @@ enum PhysiologicalFeatureProvider {
                 signalQuality: nil,
                 coverageFraction: liveECG?.variabilityRaw == nil ? 0 : 1,
                 freshnessSeconds: ecgAge,
-                artifactStatus: !ecgFresh && ecgSummary != nil ? .clockUnreliable : .missingData,
+                artifactStatus: ecgClockUnreliable ? .clockUnreliable : .missingData,
                 calibrationStatus: .uncalibratedRaw,
                 confidence: liveECG?.variabilityRaw == nil ? .unavailable : .low
             )
             return LiveMeasurementFeatureQuery(
                 staleOrMismatched: false,
-                observedAtUnix: [liveIMUUnix, ecgFresh ? ecgUnix : nil].compactMap { $0 }.max(),
+                observedAtUnix: [accelAvailable || gyroAvailable ? liveIMUUnix : nil,
+                                 ecgFresh ? ecgUnix : nil].compactMap { $0 }.max(),
                 liveMotionIntensityG: motionFeature,
                 liveAngularVelocityDPS: gyroFeature,
                 electrodeContact: contactFeature,

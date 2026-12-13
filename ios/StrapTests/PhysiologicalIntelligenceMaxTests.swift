@@ -294,6 +294,67 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(conflict.qualifiedAccelerationFeatures)
     }
 
+    func testConstantAccelerationRailCannotMasqueradeAsMeasuredStillness() throws {
+        let base: UInt32 = 1_796_000_000
+        let clippedFrame = makeV21Frame(unix: base, seq: 1, accelZRaw: Int16.min)
+        let record = try XCTUnwrap(Gen5IMUBuffer.decode(clippedFrame))
+        let motion = NativeDeepTelemetry.Motion(record)
+        XCTAssertEqual(motion.accelRailSampleCount, 100)
+        XCTAssertEqual(motion.centeredAccelerationRMSG, 0)
+        XCTAssertNil(motion.qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(motion.accelerationFeatures)
+        XCTAssertNil(motion.features)
+        XCTAssertEqual(motion.qualifiedAngularVelocityRMSDPS, 0)
+
+        let summary = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: clippedFrame))
+        XCTAssertEqual(summary.accelRailSampleCount, 100)
+        XCTAssertEqual(summary.centeredAccelerationRMSG, 0)
+        XCTAssertNil(summary.qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(summary.qualifiedAccelerationFeatures)
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "rail-proof", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [clippedFrame],
+            now: Date(timeIntervalSince1970: Double(base) + 1))
+        let epoch = provider.querySleepEpoch(expectedDeviceID: "rail-proof",
+            sleepSessionID: "rail", epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 1)
+        XCTAssertNil(epoch.imuMovementIntensityG.value)
+        XCTAssertEqual(epoch.imuMovementIntensityG.coverageFraction, 0)
+        let live = provider.queryLiveMeasurement(expectedDeviceID: "rail-proof",
+            nowUnix: Int(base) + 1, liveIMU: motion)
+        XCTAssertNil(live.liveMotionIntensityG.value)
+        XCTAssertEqual(live.liveAngularVelocityDPS.value, 0)
+    }
+
+    func testLiveIMUClockGateAndObservationTimestamp() throws {
+        let base: UInt32 = 1_796_000_000
+        let frame = makeV21Frame(unix: base, seq: 1)
+        let motion = NativeDeepTelemetry.Motion(try XCTUnwrap(Gen5IMUBuffer.decode(frame)))
+        func snapshot(_ reliable: Bool) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "clock-proof", archiveRevision: 1,
+                hydrationGeneration: 1, samples: [], deepFrames: [], clockReliable: reliable,
+                now: Date(timeIntervalSince1970: Double(base) + 20))
+        }
+        let fresh = snapshot(true).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+            nowUnix: Int(base) + 1, liveIMU: motion)
+        XCTAssertEqual(fresh.liveMotionIntensityG.value, 0)
+        XCTAssertEqual(fresh.observedAtUnix, Int(base))
+        let stale = snapshot(true).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+            nowUnix: Int(base) + 16, liveIMU: motion)
+        XCTAssertNil(stale.liveMotionIntensityG.value)
+        XCTAssertNil(stale.observedAtUnix)
+        XCTAssertEqual(stale.liveMotionIntensityG.artifactStatus, .missingData)
+        for blocked in [
+            snapshot(false).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+                nowUnix: Int(base) + 1, liveIMU: motion),
+            snapshot(true).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+                nowUnix: Int(base) - 1, liveIMU: motion)
+        ] {
+            XCTAssertNil(blocked.liveMotionIntensityG.value)
+            XCTAssertNil(blocked.liveAngularVelocityDPS.value)
+            XCTAssertNil(blocked.observedAtUnix)
+            XCTAssertEqual(blocked.liveMotionIntensityG.artifactStatus, .clockUnreliable)
+        }
+    }
+
     func testV21V4BackfillUpgradesLegacyWarmupSummaryWithoutDeletingRawHistory() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("V21Independent-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

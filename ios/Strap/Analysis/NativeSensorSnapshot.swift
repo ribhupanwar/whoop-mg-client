@@ -228,10 +228,12 @@ struct NativeDeepTelemetry: Equatable {
         let centeredAccelerationRMSG: Double
         let angularVelocityRMSDPS: Double
         let gyroRailSampleCount: Int?
-        // Keep the raw zero placeholder for compatibility; a missing or
-        // single-sample acceleration block is not measured centered motion.
+        let accelRailSampleCount: Int?
+        // A constant clipped block can have zero centered RMS. Do not
+        // publish it as measured stillness; the raw diagnostic stays intact.
         var qualifiedCenteredAccelerationRMSG: Double? {
-            guard accelerationSamples > 1, centeredAccelerationRMSG.isFinite,
+            guard accelerationSamples > 1, accelRailSampleCount == 0,
+                  centeredAccelerationRMSG.isFinite,
                   centeredAccelerationRMSG >= 0 else { return nil }
             return centeredAccelerationRMSG
         }
@@ -246,7 +248,9 @@ struct NativeDeepTelemetry: Equatable {
 
         init(_ record: Gen5IMUBuffer) {
             gyroRailSampleCount = record.gyroRailSampleCount
-            features = record.gyroRailSampleCount == 0 ? record.blockFeatures : nil
+            accelRailSampleCount = record.accelRailSampleCount
+            features = record.gyroRailSampleCount == 0 && record.accelRailSampleCount == 0
+                ? record.blockFeatures : nil
             accelerationFeatures = record.accelerationFeatures
             rawMetadata = record.rawMetadata
             version = record.version
