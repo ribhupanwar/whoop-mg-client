@@ -612,3 +612,35 @@ enum HistoricalOpticalK21Decoder {
         return HistoricalOpticalK21(green: green, infrared: infrared)
     }
 }
+
+extension V18Sample {
+    // Reference 50.41.1.0 serializer copies two complete internal words.
+    // Reconstruct from existing persisted fields; no new storage or score gates.
+    // These are distinct from the older statusWord/1/2 at inner[67...72].
+    private func referenceWord(_ bytes: [Int?]) -> UInt32? {
+        guard bytes.count == 4 else { return nil }
+        var word: UInt32 = 0
+        for (index, raw) in bytes.enumerated() {
+            guard let raw, (0...255).contains(raw) else { return nil }
+            word |= UInt32(raw) << (index * 8)
+        }
+        return word
+    }
+
+    var sigprocStatusWordRaw: UInt32? {
+        referenceWord([auxiliaryDiagnostics?.rawByte(at: 24), cardiacFlags,
+                       auxiliaryDiagnostics?.rawByte(at: 26), auxiliaryDiagnostics?.rawByte(at: 27)])
+    }
+    var sigprocSecondStatusWordRaw: UInt32? {
+        referenceWord([hrQualityFlags, heartRateAlt,
+                       auxiliaryDiagnostics?.rawByte(at: 30), auxiliaryDiagnostics?.rawByte(at: 31)])
+    }
+    var sigprocSleepCodeRaw: Int? { sigprocStatusWordRaw.map { Int(($0 >> 29) & 3) } }
+    var sigprocSignalByteRaw: Int? { auxiliaryDiagnostics?.rawByte(at: 97) }
+    var quantizedOpticalBRaw: Int? { auxiliaryDiagnostics?.rawByte(at: 98) }
+    var quantizedOpticalARaw: Int? { auxiliaryDiagnostics?.rawByte(at: 99) }
+
+    /// Reference firmware may emit 98 as an estimate or a zero-baseline fallback.
+    /// This flags ambiguity only, not an invalid sample or a verified fallback.
+    var spo2Reference98Ambiguous: Bool? { spo2CandidateRaw.map { $0 == 98 } }
+}
