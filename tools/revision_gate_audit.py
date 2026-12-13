@@ -1,26 +1,19 @@
-"""Why is revision_evidence empty? Evaluate the production write gate on real frames.
+"""Audit the native revision write predicate without claiming persistence.
 
-`HistoryDatabase.isPersistableRevisionFrame` is the gate every revision frame must
-pass before it can be queued or committed:
-
-    frame.count in 13...4096
-    frame[0] == 0x2F                 (historical Type-47 only)
-    frame[1] in {9,10,11,12,16,17,18,19,20,21,22,24,25,26}
-    subsec  = u16(frame, 11); subsec < 32768
-
-This tool evaluates that exact predicate over every CRC-validated non-V18 frame in
-the retained corpus and reports, per revision, how many frames would be accepted and
-the exact reason each rejected frame fails. It also reports the subsec distribution,
-because a high-rate record that legitimately uses the full 16-bit subsecond range
-would be rejected by the `< 32768` half-scale assumption.
+Mirrors HistoryDatabase.validateRevisionFrame (source pinned in the companion
+research report). Only independently CRC-verified, non-synthetic observations
+enter the physical gate totals. Explicit-only mirrors and rejected CRC rows
+are reported separately. Non-V18 revision-bearing routes are the audit scope;
+non-revision packet types must never be interpreted as revision selectors.
 
 Usage:
-    python tools/revision_gate_audit.py --capture-root DIR [DIR...] --recursive
+    python tools/revision_gate_audit.py --capture-root DIR [--capture-root DIR...] --recursive
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -28,23 +21,152 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from whoop.revision_verification import CaptureReplay  # noqa: E402
-
-PERSISTABLE_REVISIONS = {9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26}
+# Match the native switch. Inclusion is write-predicate eligibility only;
+# particularly R24 does not establish a verified sensor decoder.
+PERSISTABLE_REVISIONS = frozenset({16, 17, 18, 20, 21, 22, 24, 26})
+LIVE_PERSISTABLE_REVISIONS = frozenset({16, 17, 21})
 
 
 def gate(inner: bytes) -> str | None:
-    """Return None when accepted, else the exact rejection reason."""
-    if not (13 <= len(inner) <= 4096):
-        return f"length_{len(inner)}_outside_13_4096"
-    if inner[0] != 0x2F:
-        return f"packet_type_0x{inner[0]:02X}_not_historical"
-    if inner[1] not in PERSISTABLE_REVISIONS:
-        return f"revision_{inner[1]}_not_persistable"
-    subsec = inner[11] | (inner[12] << 8)
+    """Return None for native structural acceptance, otherwise native reason."""
+    size = len(inner)
+    if not 13 <= size <= 4096:
+        return f"invalid_length_{size}"
+
+    def u16(offset: int) -> int:
+        return int.from_bytes(inner[offset:offset + 2], "little")
+
+    packet, revision = inner[:2]
+    epoch = int.from_bytes(inner[7:11], "little")
+    subsec = u16(11)
     if subsec >= 32768:
-        return "subsec_q15_at_or_above_half_scale"
+        return f"invalid_subsec_{subsec}"
+    if packet == 0x2B:
+        if revision not in LIVE_PERSISTABLE_REVISIONS:
+            return f"unsupported_live_revision_{revision}"
+    elif packet == 0x2F:
+        if revision not in PERSISTABLE_REVISIONS:
+            return f"unsupported_historical_revision_{revision}"
+    else:
+        return f"unsupported_packet_type_0x{packet:02X}"
+
+    if revision == 16:
+        if size != 1572 or inner[1571] != 0 or u16(24) > 500 or inner[1526] > 11:
+            return "r16_invalid_structure"
+    elif revision == 17:
+        if size != 228 or inner[226] != 0 or inner[227] != 0 or u16(24) > 100:
+            return "r17_invalid_structure"
+        if packet == 0x2B:
+            return None if epoch > 0 or u16(24) > 0 else "r17_control_or_zero_timestamp"
+    elif revision == 18:
+        if size != 112:
+            return f"v18_bad_length_{size}"
+    elif revision == 20:
+        if size != 2128:
+            return f"v20_bad_length_{size}"
+        if any(inner[18 + index * 422] > 50 for index in range(5)):
+            return "v20_invalid_structure"
+    elif revision == 21:
+        if size != 1232:
+            return f"v21_bad_length_{size}"
+        accel, gyro = u16(16), u16(622)
+        if accel > 100:
+            return f"v21_accel_count_gt_100_{accel}"
+        if gyro > 100:
+            return f"v21_gyro_count_gt_100_{gyro}"
+        if accel == 0 and gyro == 0:
+            return "v21_both_counts_zero"
+    elif revision == 22:
+        if size != 176:
+            return f"v22_bad_length_{size}"
+    elif revision == 24:
+        if size not in (24, 112):
+            return f"v24_bad_length_{size}"
+    elif revision == 26:
+        if size != 76:
+            return f"v26_bad_length_{size}"
+    if epoch == 0:
+        prefix = "r" if revision in (16, 17) else "v"
+        return f"{prefix}{revision}_zero_timestamp"
     return None
+
+
+class GateAudit:
+    """Observation census, not unique seconds, source attribution or DB rows."""
+
+    def __init__(self):
+        self.accepted = Counter()
+        self.rejected = Counter()
+        self.reasons = defaultdict(Counter)
+        self.subsec_max = defaultdict(int)
+        self.subsec_over = Counter()
+        self.inner_types = defaultdict(Counter)
+        self.non_revision_transports = Counter()
+        self.provenance = Counter()
+        self.excluded_revision_provenance = defaultdict(Counter)
+        self.verified_by_route = Counter()
+        self.v18_excluded = 0
+        self.missing_revision_selector = 0
+
+    def observe(self, frame):
+        inner = frame.inner
+        if frame.synthetic:
+            provenance = "synthetic"
+        elif not frame.crc_validated:
+            provenance = "crc_rejected"
+        elif not frame.crc_verified:
+            provenance = "asserted_only"
+        else:
+            provenance = "independently_crc_verified"
+        self.provenance[provenance] += 1
+        if not inner or inner[0] not in (0x2F, 0x2B):
+            if inner and provenance == "independently_crc_verified":
+                self.non_revision_transports[f"0x{inner[0]:02X}"] += 1
+            return
+        if len(inner) < 2:
+            self.missing_revision_selector += 1
+            return
+        revision = inner[1]
+        if provenance != "independently_crc_verified":
+            self.excluded_revision_provenance[revision][provenance] += 1
+            return
+        if revision == 18:
+            self.v18_excluded += 1
+            return
+        packet = f"0x{inner[0]:02X}"
+        self.inner_types[revision][packet] += 1
+        self.verified_by_route[f"{packet}/R{revision}/{len(inner)}"] += 1
+        if len(inner) >= 13:
+            subsec = int.from_bytes(inner[11:13], "little")
+            self.subsec_max[revision] = max(self.subsec_max[revision], subsec)
+            if subsec >= 32768:
+                self.subsec_over[revision] += 1
+        reason = gate(inner)
+        if reason is None:
+            self.accepted[revision] += 1
+        else:
+            self.rejected[revision] += 1
+            self.reasons[revision][reason] += 1
+
+    def summary(self, *, files: int, files_read: int) -> dict:
+        return {
+            "scope": "non-V18 revision observations; native write predicate only, not actual persistence",
+            "files": files,
+            "files_read": files_read,
+            "files_unreadable": files - files_read,
+            "accepted": dict(self.accepted),
+            "rejected": dict(self.rejected),
+            "reasons": {k: dict(v) for k, v in self.reasons.items()},
+            "maxSubsec": dict(self.subsec_max),
+            "subsec_over": dict(self.subsec_over),
+            "innerTypes": {k: dict(v) for k, v in self.inner_types.items()},
+            "frame_provenance": dict(self.provenance),
+            "excluded_revision_provenance": {k: dict(v) for k, v in self.excluded_revision_provenance.items()},
+            "verified_revision_shapes": dict(self.verified_by_route),
+            "non_revision_transports": dict(self.non_revision_transports),
+            "verified_v18_excluded": self.v18_excluded,
+            "missing_revision_selector": self.missing_revision_selector,
+        }
 
 
 def discover(roots, recursive):
@@ -55,76 +177,45 @@ def discover(roots, recursive):
             files.append(base)
         elif base.is_dir():
             files.extend(sorted(base.rglob("*.jsonl") if recursive else base.glob("*.jsonl")))
-    return [f for f in files if f.is_file() and f.stat().st_size > 0]
+    return list(dict.fromkeys(f.resolve() for f in files if f.is_file() and f.stat().st_size > 0))
 
 
 def main(argv=None) -> int:
+    from whoop.revision_verification import CaptureReplay
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--capture-root", action="append", required=True)
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
-
     files = discover(args.capture_root, args.recursive)
-    accepted = Counter()
-    rejected = Counter()
-    reasons = defaultdict(Counter)
-    subsec_max = defaultdict(int)
-    subsec_over = Counter()
-    inner_types = defaultdict(Counter)
-    non_revision_transports = Counter()
-
+    audit = GateAudit()
+    files_read = 0
     for path in files:
         replay = CaptureReplay()
         try:
             replay.ingest_file(path)
         except OSError:
             continue
+        files_read += 1
         for frame in replay.frames:
-            inner = frame.inner
-            # Only 0x2F (historical) and 0x2B (live raw) carry a record revision
-            # in inner[1]. Elsewhere that byte is a sequence number or sub-channel,
-            # and reading it as a revision invents hundreds of phantom revisions.
-            if not inner or inner[0] not in (0x2F, 0x2B) or len(inner) < 13:
-                if inner:
-                    non_revision_transports[f"0x{inner[0]:02X}"] += 1
-                continue
-            if inner[1] == 18:
-                continue
-            revision = inner[1]
-            reason = gate(inner)
-            inner_types[revision][f"0x{inner[0]:02X}"] += 1
-            if reason is None:
-                accepted[revision] += 1
-                subsec = inner[11] | (inner[12] << 8)
-                subsec_max[revision] = max(subsec_max[revision], subsec)
-            else:
-                rejected[revision] += 1
-                reasons[revision][reason] += 1
-                if reason == "subsec_q15_at_or_above_half_scale":
-                    subsec_over[revision] += 1
-
-    print(f"files={len(files)}")
+            audit.observe(frame)
+    result = audit.summary(files=len(files), files_read=files_read)
+    print(f"files={len(files)} read={files_read} unreadable={len(files) - files_read}")
+    print("CRC-verified native write-predicate results (not persisted rows)")
     print(f"{'rev':>4} {'accepted':>9} {'rejected':>9} {'maxSubsec':>10} {'over':>7}  innerTypes")
-    for revision in sorted(set(accepted) | set(rejected)):
-        print(f"{revision:>4} {accepted[revision]:>9} {rejected[revision]:>9} "
-              f"{subsec_max[revision]:>10} {subsec_over[revision]:>7}  "
-              f"{dict(inner_types[revision])}")
+    for revision in sorted(set(audit.accepted) | set(audit.rejected)):
+        print(f"{revision:>4} {audit.accepted[revision]:>9} {audit.rejected[revision]:>9} "
+              f"{audit.subsec_max.get(revision, 0):>10} {audit.subsec_over[revision]:>7}  "
+              f"{dict(audit.inner_types[revision])}")
     print("\nrejection reasons")
-    for revision in sorted(reasons):
-        print(f"  rev {revision}: {dict(reasons[revision])}")
-    print(f"\nnon-revision-bearing transports (excluded): {dict(non_revision_transports)}")
-
+    for revision in sorted(audit.reasons):
+        print(f"  rev {revision}: {dict(audit.reasons[revision])}")
+    print(f"\nframe provenance: {result['frame_provenance']}")
+    print(f"excluded revision provenance: {result['excluded_revision_provenance']}")
+    print(f"non-revision-bearing transports (excluded): {result['non_revision_transports']}")
     if args.out:
-        import json
-        Path(args.out).write_text(json.dumps({
-            "files": len(files),
-            "accepted": {str(k): v for k, v in accepted.items()},
-            "rejected": {str(k): v for k, v in rejected.items()},
-            "reasons": {str(k): dict(v) for k, v in reasons.items()},
-            "maxSubsec": {str(k): v for k, v in subsec_max.items()},
-            "innerTypes": {str(k): dict(v) for k, v in inner_types.items()},
-        }, indent=2), encoding="utf-8")
+        Path(args.out).write_text(json.dumps(result, indent=2), encoding="utf-8")
     return 0
 
 
