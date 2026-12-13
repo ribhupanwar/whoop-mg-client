@@ -82,3 +82,31 @@ The actual upstream producer, sensor origin and decision thresholds
 remain open; do not promote any new class or SPM interpretation.
 
 No production physiological algorithms or history persistence changed.
+
+
+## Follow-up: context copy versus actual gait production
+
+The subsequent bounded Thumb inspection resolves one earlier caller:
+0x1ea0 checks a mode byte against 4 and tail-branches to 0x7782c
+only in that mode. 0x7782c copies 0x1bc bytes from a referenced buffer
+through helper 0x400, returning zero on its non-null path. The caller
+at 0x476dc passes context+0x1c as the destination. This specific copy
+ends at context+0x1d8 (exclusive), well before +0x1a15, so it is not
+the direct producer of that class byte.
+
+The alternative-context branch at 0x71490 selects a table row after
+state checks and calls 0x70f84. The latter saves the context+0x1c
+region, calls a candidate memory-fill helper 0xa59b8 with arguments
+(context, 0, 0x1a44), and rewrites fields. This warrants distinguishing
+normal sensor acquisition from transformed/reconstructed contexts.
+The complete downstream class-byte value flow is not yet resolved.
+Do not interpret these mode checks as walking/running decision thresholds.
+
+Five synthetic tests were independently executed on the exact GitHub
+blob contents in a local Python environment; all passed. Neither the
+whole reference image candidate scan nor the full CI has run in that
+environment. The firmware function-read bridge returned busy for
+0x71490, 0x714d4 and 0x713a8; the bounded disassembly calls succeeded.
+The PC source-image path was independently confirmed in the saved
+rebased import log as C:\STRAP-MCP\firmware\maverick-50.41.1.0.bin.
+No physical band interaction is required for the read-only candidate scan.
