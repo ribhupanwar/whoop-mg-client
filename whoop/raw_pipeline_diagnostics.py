@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from .accuracy.v18_reference_sideband import ReferenceSidebandAudit
 from .framing import GEN5_PROFILE, FrameReassembler, parse_frame
 from .records import (
     V18,
@@ -133,6 +134,7 @@ class RawPipelineAudit:
     markers: list[str] = field(default_factory=list)
     decoded_by_route: Counter[str] = field(default_factory=Counter)
     rejected_by_route: Counter[str] = field(default_factory=Counter)
+    v18_reference_sideband: ReferenceSidebandAudit = field(default_factory=ReferenceSidebandAudit, repr=False)
 
     def _classify_inner(self, inner: bytes) -> tuple[str | None, str | None]:
         if not inner:
@@ -270,6 +272,7 @@ class RawPipelineAudit:
             "reassembly_pending_bytes_by_char": dict(self.reassembly_pending_bytes_by_char),
             "decoded_by_route": dict(self.decoded_by_route),
             "rejected_by_route": dict(self.rejected_by_route),
+            "v18_reference_sideband": self.v18_reference_sideband.summary(),
         }
 
 
@@ -292,7 +295,9 @@ def audit_capture_lines(
     def non_protocol(char_key: str) -> bool:
         return char_key in ("fd4b0007_memfault", "2a37_hr")
 
-    def retire_partial(uuid: str | None = None) -> None:
+    def retire_partial(uuid: str | None = None, reason: str = "capture_boundary") -> None:
+        if uuid is None or short_characteristic_name(uuid) == "fd4b0005_data":
+            audit.v18_reference_sideband.interrupt(reason)
         # A missing/corrupt chunk or session boundary cannot supply the rest
         # of a partial frame. Report abandoned bytes without claiming CRC failure.
         keys = list(reassemblers) if uuid is None else [uuid]
@@ -311,7 +316,7 @@ def audit_capture_lines(
             audit.rejected_by_route["jsonl_corrupt_line"] += 1
             mirrors.clear()
             mirror_uuid = None
-            retire_partial()
+            retire_partial(reason="corrupt_json")
             continue
         if not isinstance(obj, dict):
             continue
@@ -323,7 +328,7 @@ def audit_capture_lines(
             if marker in ("session_start", "session_end"):
                 mirrors.clear()
                 mirror_uuid = None
-                retire_partial()
+                retire_partial(reason="session_boundary")
             continue
         if obj.get("type") == "command_tx":
             continue
@@ -340,7 +345,7 @@ def audit_capture_lines(
                 raw_bytes = bytes.fromhex(obj["chunk"])
             except ValueError:
                 audit.rejected_by_route["jsonl_bad_chunk_hex"] += 1
-                retire_partial(uuid)
+                retire_partial(uuid, reason="bad_chunk_hex")
                 continue
             audit.notification_chunks_by_char[char_key] += 1
             audit.notification_bytes_by_char[char_key] += len(raw_bytes)
@@ -353,8 +358,18 @@ def audit_capture_lines(
             audit.reassembly_dropped_bytes_by_char[char_key] += r.dropped_bytes - before_drop
             audit.reassembly_bad_frames_by_char[char_key] += r.bad_frames - before_bad
             audit.reassembled_frames_by_char[char_key] += len(frames)
+            # The existing reassembler validates Format-1 CRCs. Only raw data
+            # notifications feed this reference comparison, never inner-only
+            # mirrors. Error order within a notification is unknown; skip
+            # the entire damaged batch for sideband continuity alone.
+            data_notification = char_key == "fd4b0005_data"
+            damaged_batch = r.dropped_bytes != before_drop or r.bad_frames != before_bad
+            if data_notification and damaged_batch:
+                audit.v18_reference_sideband.interrupt("damaged_notification")
             for inner in frames:
                 audit.ingest_inner(char_key, inner)
+                if data_notification and not damaged_batch:
+                    audit.v18_reference_sideband.observe(inner)
                 mirrors[inner] += 1
         elif "frame" in obj and isinstance(obj["frame"], dict):
             f = obj["frame"]
@@ -370,6 +385,8 @@ def audit_capture_lines(
                     raise ValueError("empty inner")
             except ValueError:
                 audit.rejected_by_route["jsonl_bad_frame_hex"] += 1
+                if char_key == "fd4b0005_data":
+                    audit.v18_reference_sideband.interrupt("bad_explicit_frame")
                 continue
             frame_time = f.get("t", obj.get("t"))
             if uuid == mirror_uuid and frame_time is not None and frame_time == mirror_time and mirrors[inner] > 0:
@@ -382,9 +399,11 @@ def audit_capture_lines(
             # An independent explicit observation (legacy or missing wire row).
             # Never infer CRC validity from the decoded payload alone.
             audit.jsonl_unmatched_frames += 1
+            if char_key == "fd4b0005_data":
+                audit.v18_reference_sideband.interrupt("unverified_explicit_frame")
             audit.ingest_inner(char_key, inner, from_jsonl_frame=True)
 
-    retire_partial()
+    retire_partial(reason="capture_end")
     return audit
 
 def audit_capture_file(path: str | Path) -> RawPipelineAudit:
