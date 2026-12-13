@@ -630,5 +630,50 @@ class TestCliArgs(unittest.TestCase):
         self.assertFalse(args.hello_only)
 
 
+class TestV21WireMetadata(unittest.TestCase):
+    def test_live_and_history_diagnostics_preserve_independent_counts(self) -> None:
+        from whoop.windows_bridge import observe_v21_wire_metadata
+
+        for packet_type, counts in ((0x2B, (100, 0)), (0x2F, (99, 99)),
+                                    (0x2B, (100, 100))):
+            with self.subTest(packet_type=packet_type, counts=counts):
+                inner = bytearray(_make_v21_type43_inner(count=counts[0]))
+                inner[0] = packet_type
+                struct.pack_into("<BHHBB", inner, 13, 4, 100, counts[0], 3, 0)
+                struct.pack_into("<HHBBhhh", inner, 620, 100, counts[1],
+                                 5, 2, -32768, 0, 32767)
+                expected = observe_v21_wire_metadata(bytes(inner))
+                self.assertIsNotNone(expected)
+                self.assertEqual(expected["accel_count_raw"], counts[0])
+                self.assertEqual(expected["gyro_count_raw"], counts[1])
+                self.assertEqual(expected["gyro_bias_raw"], [-32768, 0, 32767])
+                self.assertEqual(expected["accel_prefix_hex"], inner[13:20].hex())
+                self.assertEqual(expected["gyro_prefix_hex"], inner[620:632].hex())
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "metadata.jsonl"
+                    writer = PrivateJsonlWriter(out)
+                    state = BridgeState(writer=writer)
+                    try:
+                        state.ingest_notification(GEN5.data, _build_inbound_gen5_frame(bytes(inner)))
+                    finally:
+                        writer.close()
+                    rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+                    decoded = [row for row in rows if row.get("kind") in ("type43_v21", "v21_hist")]
+                    self.assertEqual(len(decoded), 1)
+                    self.assertEqual(decoded[0]["v21_wire_metadata"], expected)
+                    self.assertEqual(decoded[0]["gyro_count"], counts[1])
+
+    def test_invalid_shape_and_revision_are_not_labeled(self) -> None:
+        from whoop.windows_bridge import observe_v21_wire_metadata
+
+        valid = _make_v21_type43_inner()
+        for offset, value in ((0, 0x33), (1, 22), (16, 101)):
+            invalid = bytearray(valid)
+            invalid[offset] = value
+            self.assertIsNone(observe_v21_wire_metadata(bytes(invalid)))
+        self.assertIsNone(observe_v21_wire_metadata(valid[:-1]))
+        self.assertIsNone(observe_v21_wire_metadata(_make_v21_type43_inner(count=0)))
+
+
 if __name__ == "__main__":
     unittest.main()
