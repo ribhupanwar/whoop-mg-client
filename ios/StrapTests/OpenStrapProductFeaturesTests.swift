@@ -219,8 +219,73 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         let napSamples = HealthKitBridge.sleepSamples(for: nap, sleepType: sleepType)
         XCTAssertEqual(napSamples.count, 2)
         XCTAssertEqual(napSamples[0].value, HKCategoryValueSleepAnalysis.inBed.rawValue)
-        XCTAssertEqual(napSamples[1].value, HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue)
+        XCTAssertEqual(napSamples[1].value, HKCategoryValueSleepAnalysis.asleepDeep.rawValue)
         XCTAssertEqual(napSamples[0].metadata?[HKMetadataKeyExternalUUID] as? String, HealthKitBridge.sleepExternalUUID(for: nap))
+
+        // Unqualified / unstaged / unconfirmed sleep must NEVER export asleepUnspecified or claim full sleep.
+        let unstagedOvernight = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: nightStart,
+            startUnix: nightStart,
+            endUnix: nightStart + 8 * 3600,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            bandSleepConfirmed: true,
+            timezoneIdentifier: "UTC"
+        )
+        let unstagedSamples = HealthKitBridge.sleepSamples(for: unstagedOvernight, sleepType: sleepType)
+        XCTAssertEqual(unstagedSamples.map(\.value), [HKCategoryValueSleepAnalysis.inBed.rawValue])
+        XCTAssertFalse(HealthKitBridge.isQualifiedAsleepSession(unstagedOvernight))
+
+        let unconfirmed = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: nightStart,
+            startUnix: nightStart,
+            endUnix: nightStart + 8 * 3600,
+            staging: overnight.staging,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            bandSleepConfirmed: false,
+            timezoneIdentifier: "UTC"
+        )
+        XCTAssertTrue(HealthKitBridge.sleepSamples(for: unconfirmed, sleepType: sleepType).isEmpty)
+
+        // Boundary refinements +/- 30m keep the exact same logical export identity.
+        let refinedOvernight = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: nightStart - 900,
+            startUnix: nightStart - 900,
+            endUnix: nightStart + 8 * 3600 + 1800,
+            staging: overnight.staging,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: true,
+            bandSleepConfirmed: true,
+            timezoneIdentifier: "UTC"
+        )
+        XCTAssertEqual(
+            HealthKitBridge.sleepExternalUUID(for: refinedOvernight),
+            HealthKitBridge.sleepExternalUUID(for: overnight)
+        )
+        let refinedNap = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: napStart + 600,
+            startUnix: napStart + 600,
+            endUnix: napStart + 4500,
+            staging: nap.staging,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            bandSleepConfirmed: true,
+            timezoneIdentifier: "UTC"
+        )
+        XCTAssertEqual(
+            HealthKitBridge.sleepExternalUUID(for: refinedNap),
+            HealthKitBridge.sleepExternalUUID(for: nap)
+        )
 
         // Unqualified days must never produce RMSSD export values.
         let unreliable = DayMetrics(
@@ -284,5 +349,87 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         XCTAssertTrue(lock.isUnlocked)
         XCTAssertFalse(lock.isPrivacyObscured)
         XCTAssertFalse(lock.shouldShieldContent)
+    }
+
+    @MainActor
+    func testHealthKitExportSerializesConcurrentCallsAndReconcilesSupersededSafely() async {
+        let nightStart = 1_796_256_000
+        let overnight = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: nightStart,
+            startUnix: nightStart,
+            endUnix: nightStart + 8 * 3600,
+            staging: SleepStaging(
+                segments: [SleepStageSegment(startUnix: nightStart, endUnix: nightStart + 8 * 3600, stage: .light)],
+                deepMinutes: 0, lightMinutes: 480, remMinutes: 0, wakeMinutes: 0,
+                epochs: 960, hrCoverage: 1.0, reason: nil
+            ),
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            bandSleepConfirmed: true,
+            timezoneIdentifier: "UTC"
+        )
+
+        var events: [String] = []
+        var activeBackendOps = 0
+        var maxConcurrentOps = 0
+        var allowSave = true
+
+        // Include BOTH a superseded pre-refinement overnight record and an unrelated nap record.
+        let legacyOvernight = HealthKitBridge.ExportSampleRecord(
+            externalUUID: "strap-sleep-overnight-legacy-mutable-id",
+            sourceTag: "strap-sleep-overnight",
+            startDate: Date(timeIntervalSince1970: TimeInterval(nightStart + 60)),
+            endDate: Date(timeIntervalSince1970: TimeInterval(nightStart + 7 * 3600)),
+            categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue
+        )
+        let unrelatedNap = HealthKitBridge.ExportSampleRecord(
+            externalUUID: "strap-sleep-nap-other",
+            sourceTag: "strap-sleep-nap",
+            startDate: Date(timeIntervalSince1970: TimeInterval(nightStart + 10 * 3600)),
+            endDate: Date(timeIntervalSince1970: TimeInterval(nightStart + 11 * 3600)),
+            categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue
+        )
+
+        let bridge = HealthKitBridge()
+        bridge.configureExportBackendForTesting(.init(
+            isHealthDataAvailable: { true },
+            sleepAuthorized: { true },
+            rmssdAuthorized: { false },
+            existingSamples: { _, _ in
+                activeBackendOps += 1
+                maxConcurrentOps = max(maxConcurrentOps, activeBackendOps)
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                activeBackendOps -= 1
+                return [legacyOvernight, unrelatedNap]
+            },
+            saveSamples: { samples in
+                events.append("save:\(samples.count)")
+                return allowSave
+            },
+            deleteRecords: { records in
+                let deletedIDs = records.compactMap(\.externalUUID).joined(separator: ",")
+                events.append("delete:\(deletedIDs)")
+                return true
+            }
+        ))
+
+        // 1. Failing save must NEVER delete existing records.
+        allowSave = false
+        await bridge.exportNightlyMetrics(days: [], sessions: [overnight])
+        XCTAssertTrue(events.allSatisfy { !$0.hasPrefix("delete:") })
+
+        // 2. Concurrent overlapping calls serialize and delete ONLY superseded overnight (never nap).
+        events.removeAll()
+        allowSave = true
+        async let pass1: Void = bridge.exportNightlyMetrics(days: [], sessions: [overnight])
+        async let pass2: Void = bridge.exportNightlyMetrics(days: [], sessions: [overnight])
+        _ = await (pass1, pass2)
+
+        XCTAssertEqual(maxConcurrentOps, 1)
+        XCTAssertEqual(events.first, "save:2")
+        XCTAssertEqual(events.dropFirst().first, "delete:strap-sleep-overnight-legacy-mutable-id")
+        XCTAssertFalse(events.joined(separator: "|").contains("strap-sleep-nap-other"))
     }
 }
