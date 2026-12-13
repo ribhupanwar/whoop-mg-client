@@ -153,6 +153,44 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
         XCTAssertEqual(roundTrip, diagnostics)
     }
 
+    func testV26SummaryAndReadinessShareStructuralQualityGate() {
+        func record(anchor: Int32 = 0, delta: Int16 = 1, count: Int = 24,
+                    morphology: UInt8 = 1, flags: Int = 0x80) -> Gen5V26Record {
+            Gen5V26Record(header: BandRecordHeader(version: 26, flags: flags,
+                recordIndex: 1, unix: base, subsecQ15: 0),
+                pipStateCounter: 7, firstSampleADC: anchor,
+                opticalDeltas: Array(repeating: delta, count: count),
+                channelStateWord: 1, primaryFlagsByte: 0,
+                morphologyByte: morphology, alignedTailByte: 0)
+        }
+        let cases: [(String, Gen5V26Record, Bool)] = [
+            ("clean", record(), true),
+            ("lower ADC rail", record(anchor: -524_288), false),
+            ("upper ADC rail", record(anchor: 524_287, delta: -1), false),
+            ("flatline", record(delta: 0), false),
+            ("morphology", record(morphology: 0), false),
+            ("50 Hz", record(flags: 0), false),
+            ("short waveform", record(count: 23), false),
+            ("ambiguous delta", record(delta: Int16.max), false),
+            ("out of range", record(anchor: 524_280), false)
+        ]
+        for (name, raw, qualified) in cases {
+            let summary = PhysiologicalFeatureProvider.V26SecondSummary.from(record: raw)
+            var readiness = V26AcquisitionReadiness()
+            readiness.record(raw)
+            XCTAssertEqual(summary.isClean25Hz, qualified, name)
+            XCTAssertEqual(readiness.structuralFrames, qualified ? 1 : 0, name)
+            XCTAssertEqual(readiness.currentSeconds, qualified ? 1 : 0, name)
+        }
+        var conflict = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
+        conflict.hasConflictingFrames = true
+        XCTAssertFalse(conflict.isClean25Hz)
+        let unknown = PhysiologicalFeatureProvider.V26SecondSummary(unix: Int(base),
+            sampleRateHz: 25, pipStateCounter: 7, deltaRMSADC: 1,
+            outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: nil)
+        XCTAssertFalse(unknown.isClean25Hz)
+    }
+
     func testV26StructuralRunRejectsRailFlatlineAndChannelChanges() {
         func record(_ second: UInt32, anchor: Int32 = 0, flat: Bool = false,
                     channel: UInt16 = 1, flags: Int = 0x80) -> Gen5V26Record {

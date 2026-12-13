@@ -389,8 +389,23 @@ enum PhysiologicalFeatureProvider {
         let hasAmbiguousDeltas: Bool
         let accelDeltaG: Double?
         var hasConflictingFrames: Bool = false
+        // Missing raw-shape evidence must never qualify a synthetic summary.
+        var structuralWaveformQualified: Bool = false
         var isClean25Hz: Bool {
-            sampleRateHz == 25 && outOfRangeCount == 0 && !hasAmbiguousDeltas && !hasConflictingFrames
+            structuralWaveformQualified && sampleRateHz == 25 && outOfRangeCount == 0
+                && !hasAmbiguousDeltas && !hasConflictingFrames
+        }
+
+        static func from(record: Gen5V26Record) -> Self {
+            let squares = record.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
+            let rms = record.opticalDeltas.isEmpty ? nil : sqrt(squares / Double(record.opticalDeltas.count))
+            let decoded = record.reconstruction
+            let quality = V26StructuralQuality(record: record, waveform: decoded)
+            return Self(unix: Int(record.header.unix), sampleRateHz: record.header.ppgSampleRateHz,
+                pipStateCounter: record.pipStateCounter, deltaRMSADC: rms,
+                outOfRangeCount: decoded.outOfRangeCount,
+                hasAmbiguousDeltas: decoded.firstAmbiguousIndex != nil,
+                accelDeltaG: record.accelDeltaG, structuralWaveformQualified: quality.isQualified25Hz)
         }
     }
 
@@ -1445,19 +1460,7 @@ enum PhysiologicalFeatureProvider {
                 } else if let v26 = Gen5V26Record.decode(frame) {
                     let unix = Int(v26.header.unix)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
-                    let squares = v26.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
-                    let rms = v26.opticalDeltas.isEmpty ? nil : sqrt(squares / Double(v26.opticalDeltas.count))
-                    let dec = v26.reconstruction
-                    let candidate = V26SecondSummary(
-                        unix: unix,
-                        sampleRateHz: v26.header.ppgSampleRateHz,
-                        pipStateCounter: v26.pipStateCounter,
-                        deltaRMSADC: rms,
-                        outOfRangeCount: dec.outOfRangeCount,
-                        hasAmbiguousDeltas: dec.firstAmbiguousIndex != nil,
-                        accelDeltaG: v26.accelDeltaG,
-                        hasConflictingFrames: false
-                    )
+                    let candidate = V26SecondSummary.from(record: v26)
                     if let existing = v26ByUnix[unix] {
                         // Equal delta RMS does not prove equal reconstructed
                         // waveform, acquisition state, timing or flags.

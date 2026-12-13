@@ -142,6 +142,24 @@ struct V20AcquisitionReadiness: Equatable, Codable {
     }
 }
 
+/// Shared structural evidence for retained summaries and acquisition runs.
+/// A clean shape is not a calibrated pulse, respiration or oxygen estimate.
+struct V26StructuralQuality: Equatable {
+    let hasRail: Bool
+    let isFlatline: Bool
+    let isQualified25Hz: Bool
+
+    init(record: Gen5V26Record, waveform: Gen5V26Record.Reconstruction) {
+        let rail = waveform.codes.contains { $0 == -524_288 || $0 == 524_287 }
+        let flat = waveform.codes.first.map { first in waveform.codes.allSatisfy { $0 == first } } ?? true
+        hasRail = rail
+        isFlatline = flat
+        isQualified25Hz = record.header.ppgSampleRateHz == 25 && waveform.codes.count == 25
+            && waveform.firstAmbiguousIndex == nil && waveform.outOfRangeCount == 0
+            && record.morphologyByte == 1 && !rail && !flat
+    }
+}
+
 /// V26 is one reconstructed waveform. Even an arbitrarily long structural
 /// run cannot provide a simultaneous multi-wavelength calibration pair.
 struct V26AcquisitionReadiness: Equatable {
@@ -176,14 +194,10 @@ struct V26AcquisitionReadiness: Equatable {
         lastHeader = header
         previousState = record.pipStateCounter
         previousChannel = record.channelStateWord
-        let waveform = record.reconstruction
-        let rail = waveform.codes.contains { $0 == -524_288 || $0 == 524_287 }
-        let flat = waveform.codes.first.map { first in waveform.codes.allSatisfy { $0 == first } } ?? true
-        if rail { railFrames += 1 }
-        if flat { flatlineFrames += 1 }
-        guard header.ppgSampleRateHz == 25, waveform.codes.count == 25,
-              waveform.firstAmbiguousIndex == nil, waveform.outOfRangeCount == 0,
-              record.morphologyByte == 1, !rail, !flat else {
+        let quality = V26StructuralQuality(record: record, waveform: record.reconstruction)
+        if quality.hasRail { railFrames += 1 }
+        if quality.isFlatline { flatlineFrames += 1 }
+        guard quality.isQualified25Hz else {
             currentSeconds = 0
             return
         }
