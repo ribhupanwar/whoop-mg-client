@@ -593,9 +593,26 @@ struct HealthView: View {
                 let opticalB = sensor.opticalRawB.map(String.init) ?? "unavailable"
                 let logVar = sensor.signalQualityLogVariance.map { String(format: "%.2f", $0) } ?? "—"
                 let qualityFresh = store.band.isConnected && sensor.isSampleFresh(at: clock) ? "FRESH" : "STALE"
-                Text("Optical bytes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
+                Text("Available pSNR codes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if let evidence = sensor.wireEvidence {
+                    Text("V18 raw diagnostic evidence · \(Date(timeIntervalSince1970: Double(evidence.unix)).formatted()) · \(qualityFresh)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text(evidence.cardiacSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text(evidence.opticalSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text(evidence.stepSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if evidence.oxygenRaw74 == 98 {
+                        Hint("Raw oxygen code 98 is ambiguous in the reference firmware; it does not independently establish a calibrated oxygen value.")
+                    }
+                }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
                     Text("Native cadence: \(cadence) spm · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
                         .font(StrapTypography.body(12))

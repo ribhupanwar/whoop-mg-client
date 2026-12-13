@@ -26,6 +26,87 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let spo2CandidateKind: Spo2CandidateKind
     var batteryVoltageMV: Int? = nil
 
+    /// Retained V18 wire evidence from the same measured sample as the
+    /// snapshot. Not a calibrated metric; missing legacy fields stay nil.
+    struct WireEvidence: Equatable, Codable {
+        let recordIndex: UInt32
+        let unix: UInt32
+        let subsecQ15: Int
+        let auxiliary: V18AuxiliaryDiagnostics?
+        let cardiacWordRaw: UInt32?
+        let secondCardiacWordRaw: UInt32?
+        let alternateHRRaw: Int?
+        let cardiacStatusRaw: Int?
+        let primaryStepCounterRaw: Int?
+        let alternateStepCounterRaw: Int?
+        let stepOverrideRaw: Int?
+        let hardwareStepCounterCandidate: Int?
+        let softwareStepCounterCandidate: Int?
+        let signalByte97Raw: Int?
+        let opticalBRaw98: Int?
+        let opticalARaw99: Int?
+        let psnrBRaw100: Int?
+        let psnrARaw101: Int?
+        let statusWordsRaw: [Int?]
+        let oxygenRaw74: Int?
+
+        init(_ sample: V18Sample) {
+            recordIndex = sample.header.recordIndex
+            unix = sample.header.unix
+            subsecQ15 = sample.header.subsecQ15
+            auxiliary = sample.auxiliaryDiagnostics
+            cardiacWordRaw = sample.sigprocStatusWordRaw
+            secondCardiacWordRaw = sample.sigprocSecondStatusWordRaw
+            alternateHRRaw = sample.heartRateAlt
+            cardiacStatusRaw = sample.auxiliaryDiagnostics?.cardiacStatusRaw
+            primaryStepCounterRaw = sample.stepCounter
+            alternateStepCounterRaw = sample.auxiliaryDiagnostics?.alternateStepCounterRaw
+            stepOverrideRaw = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            hardwareStepCounterCandidate = sample.hardwareStepCounterCandidate
+            softwareStepCounterCandidate = sample.softwareStepCounterCandidate
+            signalByte97Raw = sample.sigprocSignalByteRaw
+            opticalBRaw98 = sample.quantizedOpticalBRaw
+            opticalARaw99 = sample.quantizedOpticalARaw
+            // A recorded 0x80 is an unavailable value, not a missing wire byte.
+            psnrBRaw100 = sample.opticalRawB
+            psnrARaw101 = sample.opticalRawA
+            statusWordsRaw = [sample.statusWord, sample.statusWord1, sample.statusWord2]
+            oxygenRaw74 = sample.spo2CandidateRaw
+        }
+
+        private func code(_ value: Int?) -> String {
+            value.map { String($0) } ?? "missing"
+        }
+
+        private func hex(_ value: UInt32?) -> String {
+            value.map { String(format: "0x%08X", $0) } ?? "missing"
+        }
+
+        private func psnrCode(_ value: Int?) -> String {
+            guard let value else { return "missing" }
+            return String(format: "0x%02X", value) + (value == 0x80 ? " (unavailable)" : "")
+        }
+
+        var cardiacSummary: String {
+            "Cardiac words 24–27 / 28–31: " + hex(cardiacWordRaw) + " / " + hex(secondCardiacWordRaw)
+                + " · byte 32: " + code(cardiacStatusRaw)
+        }
+
+        var opticalSummary: String {
+            "Raw 97 / 98 / 99: " + code(signalByte97Raw) + " / " + code(opticalBRaw98) + " / " + code(opticalARaw99)
+                + " · pSNR B/A (100/101): " + psnrCode(psnrBRaw100) + " / " + psnrCode(psnrARaw101)
+        }
+
+        var stepSummary: String {
+            "Step words 49 / 53: " + code(primaryStepCounterRaw) + " / " + code(alternateStepCounterRaw)
+                + " · override 56: " + code(stepOverrideRaw)
+                + " · HW/SW candidates: " + code(hardwareStepCounterCandidate) + " / " + code(softwareStepCounterCandidate)
+        }
+    }
+
+    // Optional additive field so old diagnostic snapshots remain decodable.
+    var wireEvidence: WireEvidence? = nil
+
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
 
@@ -128,7 +209,8 @@ struct NativeSensorSnapshot: Equatable, Codable {
             skinTempC: latestSample?.skinTempC,
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
-            batteryVoltageMV: statusPacket?.batteryMV
+            batteryVoltageMV: statusPacket?.batteryMV,
+            wireEvidence: latestSample.map { WireEvidence($0) }
         )
     }
 }
