@@ -417,6 +417,37 @@ struct DayMetrics: Identifiable, Equatable, Codable {
 
     var id: String { dateKey }
 
+    func withStrain(_ newStrain: Double?) -> DayMetrics {
+        DayMetrics(
+            dateKey: dateKey,
+            state: state,
+            restingHR: restingHR,
+            lnRMSSD: lnRMSSD,
+            hrvWindowSeconds: hrvWindowSeconds,
+            sleepHours: sleepHours,
+            sleepStartUnix: sleepStartUnix,
+            sleepEndUnix: sleepEndUnix,
+            strain: newStrain,
+            steps: steps,
+            sleepDurationReliable: sleepDurationReliable,
+            respiratoryRate: respiratoryRate,
+            sleepPerformancePct: sleepPerformancePct,
+            zoneSeconds: zoneSeconds,
+            awakeLnRMSSD: awakeLnRMSSD,
+            awakeRestingHR: awakeRestingHR,
+            restingHRWindowSeconds: restingHRWindowSeconds,
+            respiratoryWindows: respiratoryWindows,
+            respiratoryReason: respiratoryReason,
+            skinTemperatureC: skinTemperatureC,
+            skinTemperatureSeconds: skinTemperatureSeconds,
+            skinTemperatureSource: skinTemperatureSource,
+            oxygenCandidatePct: oxygenCandidatePct,
+            oxygenCandidateRecipe: oxygenCandidateRecipe,
+            zoneCoverageStartUnix: zoneCoverageStartUnix,
+            zoneCoverageEndUnix: zoneCoverageEndUnix
+        )
+    }
+
     /// The existing Health Monitor temperature gate, shared with same-night
     /// persistence so a legacy zero/insufficient coverage count cannot block
     /// a newly available reading. The nightly estimator is unchanged.
