@@ -161,7 +161,12 @@ ATT_DEFAULT_MTU = 23
 
 def mtu_report(client):
     """Report the initial and negotiated ATT MTU separately."""
-    negotiated = getattr(client, "mtu_size", None)
+    try:
+        negotiated = getattr(client, "mtu_size", None)
+    except AssertionError:
+        # WinRT can clear its GATT session before the diagnostic property read.
+        # MTU is then unknown; never substitute a negotiated value.
+        negotiated = None
     return {
         "initial_mtu": ATT_DEFAULT_MTU,
         "negotiated_mtu": negotiated,
@@ -1376,6 +1381,9 @@ class WhoopWindowsBridgeSession:
         """Safe initialization: DIS read, subscribe, CLIENT_HELLO (0x91) + verified ACK."""
         dis = await self.read_device_info()
         mtu = mtu_report(self.client)
+        if not self.client.is_connected:
+            self.state.marker("initialization_link_lost", stage="device_info_mtu")
+            raise RuntimeError("BLE link disconnected during device information/MTU read; reconnect before sending commands")
         self.state.marker(
             "session_start",
             firmware=dis.get("firmware_revision", "unknown"),
