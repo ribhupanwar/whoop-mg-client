@@ -432,6 +432,41 @@ class TestDiagnosticsAndMemfault(unittest.TestCase):
 
 
 class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_dis_disconnect_stops_before_any_command(self) -> None:
+        class DisconnectingClient(FakeBleakClient):
+            async def read_gatt_char(self, uuid: str) -> bytes:
+                self.is_connected = False
+                raise RuntimeError("simulated WinRT link loss")
+
+        client = DisconnectingClient()
+        session = WhoopWindowsBridgeSession(client, BridgeState(), ack_timeout=1.0, command_spacing=0.01)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "device_info:manufacturer:after"):
+                await session.initialize()
+        finally:
+            await session.cleanup()
+        self.assertEqual(client.written_opcodes, [])
+
+    async def test_hello_first_defers_dis_until_hello_and_keeps_gets_read_only(self) -> None:
+        class HelloFirstClient(FakeBleakClient):
+            async def read_gatt_char(self, uuid: str) -> bytes:
+                if not any(op == CMD_HELLO_GEN5 for op, _, _ in self.written_opcodes):
+                    raise RuntimeError("DIS attempted before HELLO")
+                return await super().read_gatt_char(uuid)
+
+        client = HelloFirstClient()
+        session = WhoopWindowsBridgeSession(client, BridgeState(), ack_timeout=1.0, command_spacing=0.01)
+        try:
+            ack = await session.initialize(hello_first=True)
+            self.assertTrue(ack.is_success)
+            self.assertEqual(session.dis_info["firmware_revision"], "50.43.1.0")
+            report = await session.probe_r22_readback()
+        finally:
+            await session.cleanup()
+        self.assertFalse(report["effective_emission_verified"])
+        self.assertEqual([op for op, _, _ in client.written_opcodes],
+                         [CMD_HELLO_GEN5] + [CMD_GET_FEATURE_FLAG] * len(R22_READBACK_KEYS))
+
     async def test_r22_readback_only_sends_allowlisted_gets(self) -> None:
         client = FakeBleakClient()
         state = BridgeState()
