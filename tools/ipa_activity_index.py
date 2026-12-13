@@ -152,16 +152,26 @@ def string_index(image):
     return groups
 
 
+OWNER_FIELDS = {
+    "autoactivityrecs", "savewadactivity", "startghostactivity",
+    "auto_detect_sleep", "auto_detect_workout", "auto_classify_workout",
+    "autodetectworkout", "autoclassifyworkout", "predictedactivity",
+    "activityclassification", "workoutclassification", "activityrecommendation",
+    "activityclassifier", "repdetector", "engineeventrouter",
+    "strengthworkouteventhandler", "engineeventhandler",
+}
+
+
 def type_index(image):
-    rows = []
-    records = unresolved = matched = 0
+    rows, owner_rows = [], []
+    records = unresolved = matched = owners_matched = field_records_examined = 0
+    field_scan_incomplete = 0
     for _, sec, va, size, off in image.sections:
         if sec not in ("__swift5_types", "__swift5_types2"):
             continue
         for p in range(off, off + size-3, 4):
             records += 1
             rel = i32(image.data, p)
-            # Only direct, untagged type records. Do not guess indirect layouts.
             if not rel or rel & 3:
                 unresolved += 1
                 continue
@@ -178,37 +188,64 @@ def type_index(image):
             if not name:
                 unresolved += 1
                 continue
-            if not matches(name):
-                continue
-            matched += 1
-            if len(rows) >= LIMIT:
-                continue
-            accessor = image.relative(desc+12)
+            name_match = bool(matches(name))
             fields = image.relative(desc+16)
-            field_names = []
+            field_names, selected = [], []
             field_total = None
             if fields is not None:
                 f = image.locate(fields, 16)
-                if f is not None:
+                if f is None:
+                    field_scan_incomplete += 1
+                else:
                     stride = struct.unpack_from("<H", image.data, f+10)[0]
                     field_total = u32(image.data, f+12)
-                    if 12 <= stride <= 128 and field_total <= 4096:
-                        for n in range(min(field_total, 64)):
+                    if not 12 <= stride <= 128 or field_total > 4096:
+                        field_scan_incomplete += 1
+                    elif image.locate(fields, 16 + field_total*stride) is None:
+                        field_scan_incomplete += 1
+                    else:
+                        # All field records, including owners whose names do
+                        # not match TERMS. A reflection field is not a method.
+                        for n in range(field_total):
                             rec = fields + 16 + n*stride
-                            if image.locate(rec, 12) is None:
-                                break
+                            field_records_examined += 1
                             target = image.relative(rec+8)
                             field = image.identifier(target) if target is not None else None
-                            if field:
+                            if field is None:
+                                continue
+                            if len(field_names) < 64:
                                 field_names.append(field)
+                            if field.lower() in OWNER_FIELDS:
+                                if len(selected) < LIMIT:
+                                    selected.append({"field": field,
+                                                     "field_record_va": hex(rec),
+                                                     "name_reference_va": hex(rec+8),
+                                                     "name_va": hex(target)})
+            if not name_match and not selected:
+                continue
+            accessor = image.relative(desc+12)
             executable = accessor is not None and any(
                 sec2 == "__text" and start <= accessor < start + length
                 for _, sec2, start, length, _ in image.sections)
-            rows.append({"type_name": name, "kind": kind, "descriptor_va": hex(desc),
-                         "accessor_candidate_va": hex(accessor) if executable else None,
-                         "field_count": field_total, "field_identifiers": field_names})
+            row = {"type_name": name, "kind": kind, "descriptor_va": hex(desc),
+                   "accessor_candidate_va": hex(accessor) if executable else None,
+                   "field_descriptor_va": hex(fields) if fields is not None else None,
+                   "field_count": field_total, "field_identifiers": field_names}
+            if name_match:
+                matched += 1
+                if len(rows) < LIMIT:
+                    rows.append(row)
+            if selected:
+                owners_matched += 1
+                if len(owner_rows) < LIMIT:
+                    owner_rows.append({**row, "matched_fields": selected})
     return {"records_examined": records, "unresolved_records": unresolved,
-            "matched": matched, "truncated": matched > LIMIT, "candidates": rows}
+            "matched": matched, "truncated": matched > LIMIT, "candidates": rows,
+            "field_records_examined": field_records_examined,
+            "field_descriptors_incomplete": field_scan_incomplete,
+            "field_owners_matched": owners_matched,
+            "field_owners_truncated": owners_matched > LIMIT,
+            "field_owner_candidates": owner_rows}
 
 
 def adr_target(word, pc):
@@ -278,7 +315,7 @@ def audit(path):
     types = type_index(image)
     targets = {int(row["string_va"], 16) for group in strings.values()
                for row in group["candidates"]}
-    return {"format": "STRAP_IPA_ACTIVITY_INDEX_V1", "program_sha256": digest,
+    return {"format": "STRAP_IPA_ACTIVITY_INDEX_V2", "program_sha256": digest,
             "binary_uuid": image.uuid, "binary_bytes": len(data), "cryptid": image.cryptid,
             "model_assets": models, "strings": strings, "swift_types": types,
             "direct_reference_candidates": adjacent_reference_index(image, targets),
