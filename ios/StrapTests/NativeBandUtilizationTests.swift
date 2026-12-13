@@ -968,6 +968,15 @@ final class NativeBandUtilizationTests: XCTestCase {
     }
 
     func testBandLinkEmptyCompletionWaitsForRawFlushAndNeverTrimsHistory() throws {
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletionValue = defaults.object(forKey: completionKey)
+        let previousIncompleteValue = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletionValue, forKey: completionKey)
+            defaults.set(previousIncompleteValue, forKey: incompleteKey)
+        }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BandLinkEmpty-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

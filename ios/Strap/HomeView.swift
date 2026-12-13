@@ -28,7 +28,7 @@ struct HomeView: View {
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
     @State private var syncSuccessDismissal: Task<Void, Never>?
-    @State private var hasObservedInitialSync = false
+    @State private var lastPresentedSyncAt: Date?
     @State private var dayOffset = 0
     @State private var historicalScores: HomeDatedScores?
     @State private var showLogger = false
@@ -69,6 +69,10 @@ struct HomeView: View {
         guard !demo else { return false }
         return isPullRefreshing || store.band.historySyncPresentation.isWorking
             || store.band.status == .authenticating
+    }
+
+    private var presentableSyncCompletion: Date? {
+        store.band.historySyncPresentation == .complete ? store.band.lastHistorySyncAt : nil
     }
 
     private var isRefreshingVisible: Bool {
@@ -141,7 +145,7 @@ struct HomeView: View {
         .onAppear {
             UIRefreshControl.appearance().tintColor = .clear
             // An existing persisted completion is not a new sync success.
-            hasObservedInitialSync = true
+            lastPresentedSyncAt = store.band.lastHistorySyncAt
             AppOpenDayTracker.recordOpen()
             appStreak = AppOpenStreak.stored().current
             nextWake = WakeAlarm.nextWakeDate()
@@ -221,15 +225,11 @@ struct HomeView: View {
             let startTime = Date()
             var observedActive = false
             while Date().timeIntervalSince(startTime) < 35 {
-                if store.band.historySyncError != nil {
+                let stage = store.band.historySyncPresentation
+                if stage == .failed {
                     break
                 }
-                let active = HomeHistoryRefresh.isActive(
-                    status: store.band.status,
-                    saving: store.band.isSavingHistory,
-                    analyzing: store.band.isAnalyzingHistory,
-                    failed: false
-                )
+                let active = stage.isWorking || store.band.status == .authenticating
                 if active {
                     observedActive = true
                 } else if observedActive || Date().timeIntervalSince(startTime) > 1.2 {
@@ -242,9 +242,9 @@ struct HomeView: View {
                 }
             }
         }
-        .onChange(of: store.band.lastHistorySyncAt) { _, completedAt in
-            guard hasObservedInitialSync, let completedAt,
-                  store.band.historySyncError == nil else { return }
+        .onChange(of: presentableSyncCompletion) { _, completedAt in
+            guard let completedAt, completedAt != lastPresentedSyncAt else { return }
+            lastPresentedSyncAt = completedAt
             syncSuccessDismissal?.cancel()
             withAnimation(.easeInOut(duration: 0.25)) { syncSuccessAt = completedAt }
             syncSuccessDismissal = Task { @MainActor in
