@@ -117,6 +117,19 @@ enum PhysiologicalFeatureProvider {
         // Optional for decoding older persisted summaries. Only a raw replay
         // may qualify a legacy row; absence must not become a clean zero.
         var gyroRailSampleCount: Int? = nil
+        // Additive cache fields. The existing combined features and RMS
+        // remain unchanged; old records need raw replay to populate these.
+        var accelRailSampleCount: Int? = nil
+        var independentAccelerationFeatures: Gen5IMUBuffer.AccelerationFeatures? = nil
+
+        var qualifiedAccelerationFeatures: Gen5IMUBuffer.AccelerationFeatures? {
+            guard !hasConflictingFrames, accelSampleCount > 1, accelRailSampleCount == 0,
+                  let evidence = independentAccelerationFeatures,
+                  evidence.magnitudeVariationG.isFinite, evidence.magnitudeVariationG >= 0,
+                  let adjacent = evidence.adjacentMagnitudeChangeRMSG,
+                  adjacent.isFinite, adjacent >= 0 else { return nil }
+            return evidence
+        }
 
         var qualifiedCenteredAccelerationRMSG: Double? {
             guard !hasConflictingFrames, accelSampleCount > 1,
@@ -154,7 +167,9 @@ enum PhysiologicalFeatureProvider {
                 accelSampleCount: imu.accelerationG.first?.count ?? 0,
                 gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0,
                 hasConflictingFrames: false,
-                gyroRailSampleCount: imu.gyroRailSampleCount
+                gyroRailSampleCount: imu.gyroRailSampleCount,
+                accelRailSampleCount: imu.accelRailSampleCount,
+                independentAccelerationFeatures: imu.accelerationFeatures
             )
         }
 
@@ -168,15 +183,33 @@ enum PhysiologicalFeatureProvider {
             // When both assessments exist, a disagreement remains a conflict.
             let qualityDisagrees = left.gyroRailSampleCount != nil && right.gyroRailSampleCount != nil
                 && left.gyroRailSampleCount != right.gyroRailSampleCount
+            let accelQualityDisagrees = left.accelRailSampleCount != nil && right.accelRailSampleCount != nil
+                && (left.accelRailSampleCount != right.accelRailSampleCount
+                    || left.independentAccelerationFeatures != right.independentAccelerationFeatures)
             left.gyroRailSampleCount = nil
             right.gyroRailSampleCount = nil
+            left.accelRailSampleCount = nil
+            right.accelRailSampleCount = nil
+            left.independentAccelerationFeatures = nil
+            right.independentAccelerationFeatures = nil
             // Do not ignore changed posture merely because centered RMS is identical.
-            let same = left == right && !qualityDisagrees
+            let same = left == right && !qualityDisagrees && !accelQualityDisagrees
             let conflicted = existing.hasConflictingFrames || candidate.hasConflictingFrames || !same
             let candidateScore = candidate.accelSampleCount + candidate.gyroSampleCount
             let existingScore = existing.accelSampleCount + existing.gyroSampleCount
-            let improvesQuality = same && existing.gyroRailSampleCount == nil && candidate.gyroRailSampleCount != nil
-            var winner = candidateScore > existingScore || improvesQuality ? candidate : existing
+            var winner = candidateScore > existingScore ? candidate : existing
+            if same {
+                // Matching legacy summaries may acquire either assessment
+                // independently, without dropping the other or hiding a conflict.
+                winner.gyroRailSampleCount = existing.gyroRailSampleCount ?? candidate.gyroRailSampleCount
+                if existing.accelRailSampleCount != nil {
+                    winner.accelRailSampleCount = existing.accelRailSampleCount
+                    winner.independentAccelerationFeatures = existing.independentAccelerationFeatures
+                } else {
+                    winner.accelRailSampleCount = candidate.accelRailSampleCount
+                    winner.independentAccelerationFeatures = candidate.independentAccelerationFeatures
+                }
+            }
             winner.hasConflictingFrames = conflicted
             return winner
         }
@@ -294,6 +327,9 @@ enum PhysiologicalFeatureProvider {
         let motionArtifactFraction: Double?
         let pairedSecondCount: Int
         let imuSecondCount: Int
+        var independentAccelerationSeconds: Int = 0
+        var meanMagnitudeVariationG: Double? = nil
+        var meanAdjacentChangeRMSG: Double? = nil
     }
 
     struct LiveMeasurementFeatureQuery: Equatable {
@@ -761,7 +797,11 @@ enum PhysiologicalFeatureProvider {
             let v22Cov = Double(v22Accel.count) / width
             let meanV22 = v22Accel.isEmpty ? nil : Stats.mean(v22Accel)
 
-            let paired = range.filter { v18ByUnix[$0] != nil && imuByUnix[$0]?.qualifiedCenteredAccelerationRMSG != nil }.count
+            // The HR summary already requires positive wear and in-range HR.
+            // Pair against those exact seconds, not merely a V18 row's presence.
+            let paired = v18Rows.filter { imuByUnix[$0.unix]?.qualifiedCenteredAccelerationRMSG != nil }.count
+            let independentAccel = imuRows.compactMap(\.qualifiedAccelerationFeatures)
+            let adjacentChanges = independentAccel.compactMap(\.adjacentMagnitudeChangeRMSG)
             let highMotionCount = imuRows.filter { $0.centeredAccelerationRMSG >= 0.08 }.count
             let artifactFrac = imuRows.isEmpty ? nil : Double(highMotionCount) / Double(imuRows.count)
 
@@ -805,7 +845,10 @@ enum PhysiologicalFeatureProvider {
                 ),
                 motionArtifactFraction: artifactFrac,
                 pairedSecondCount: paired,
-                imuSecondCount: imuRows.count
+                imuSecondCount: imuRows.count,
+                independentAccelerationSeconds: independentAccel.count,
+                meanMagnitudeVariationG: independentAccel.isEmpty ? nil : Stats.mean(independentAccel.map(\.magnitudeVariationG)),
+                meanAdjacentChangeRMSG: adjacentChanges.isEmpty ? nil : Stats.mean(adjacentChanges)
             )
         }
 

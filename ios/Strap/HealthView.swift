@@ -636,9 +636,10 @@ struct HealthView: View {
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
-                if let features = motion.features {
+                if let features = motion.accelerationFeatures {
                     let change = features.adjacentMagnitudeChangeRMSG.map { String(format: "%.3f g/sample", $0) } ?? "—"
-                    Text(String(format: "Magnitude variation %.3f g · mean rotation %.1f °/s", features.magnitudeVariationG, features.meanAngularSpeedDPS) + " · adjacent change " + change)
+                    let rotation = motion.features.map { String(format: "%.1f °/s", $0.meanAngularSpeedDPS) } ?? "unavailable"
+                    Text(String(format: "Magnitude variation %.3f g", features.magnitudeVariationG) + " · mean rotation " + rotation + " · adjacent change " + change)
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -762,7 +763,10 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let actMotion = store.band.activityMotionReport, !actMotion.assessedActivities.isEmpty {
-                let summaryText = actMotion.assessedActivities.map { "\($0.kind): \($0.profile.rawValue)" }.joined(separator: ", ")
+                let summaryText = actMotion.assessedActivities.map {
+                    let support = $0.v21QualifiedAccelerationSeconds.map { " · \($0) qualified accel s" } ?? ""
+                    return "\($0.kind): \($0.profile.rawValue)" + support
+                }.joined(separator: ", ")
                 Text("Activity motion intelligence: \(summaryText)")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
@@ -784,6 +788,12 @@ struct HealthView: View {
                 Text("Type-43 IMU: \(motion.accelerationSamples) accel / \(motion.gyroSamples) gyro samples · \(recent ? "recent" : "stale")")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if recent, let features = motion.accelerationFeatures {
+                    let change = features.adjacentMagnitudeChangeRMSG.map { String(format: "%.3f g/sample", $0) } ?? "—"
+                    Text(String(format: "Live acceleration variation %.3f g", features.magnitudeVariationG) + " · adjacent change " + change)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let metadata = motion.rawMetadata {
                     Text("IMU raw metadata (unclassified): " + metadata.summary)
                         .font(StrapTypography.body(11))
