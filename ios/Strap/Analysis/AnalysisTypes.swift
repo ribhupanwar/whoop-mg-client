@@ -417,7 +417,11 @@ struct DayMetrics: Identifiable, Equatable, Codable {
 
     var id: String { dateKey }
 
-    func withStrain(_ newStrain: Double?) -> DayMetrics {
+    func withStrain(
+        _ newStrain: Double?,
+        zoneCoverageStartUnix newCoverageStart: Int? = nil,
+        zoneCoverageEndUnix newCoverageEnd: Int? = nil
+    ) -> DayMetrics {
         DayMetrics(
             dateKey: dateKey,
             state: state,
@@ -443,8 +447,8 @@ struct DayMetrics: Identifiable, Equatable, Codable {
             skinTemperatureSource: skinTemperatureSource,
             oxygenCandidatePct: oxygenCandidatePct,
             oxygenCandidateRecipe: oxygenCandidateRecipe,
-            zoneCoverageStartUnix: zoneCoverageStartUnix,
-            zoneCoverageEndUnix: zoneCoverageEndUnix
+            zoneCoverageStartUnix: newCoverageStart ?? zoneCoverageStartUnix,
+            zoneCoverageEndUnix: newCoverageEnd ?? zoneCoverageEndUnix
         )
     }
 
@@ -460,7 +464,8 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     }
 
     var qualifiedOxygenCandidate: Double? {
-        guard oxygenCandidateRecipe == OxygenHighSignalEvidence.recipe,
+        guard let recipe = oxygenCandidateRecipe,
+              OxygenHighSignalEvidence.qualifiedRecipes.contains(recipe),
               let start = sleepStartUnix, let end = sleepEndUnix, start <= end,
               let value = oxygenCandidatePct, (70...100).contains(value) else { return nil }
         return value
