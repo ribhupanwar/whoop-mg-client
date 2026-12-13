@@ -26,6 +26,37 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let spo2CandidateKind: Spo2CandidateKind
     var batteryVoltageMV: Int? = nil
 
+    /// Raw R18 wire fields traced to the 50.41.1.0 writer. This does not
+    /// establish sample firmware provenance or qualify a physiological unit.
+    /// Keep the explicit signed sentinel and the original sample timestamp.
+    struct WriterFields: Equatable, Codable {
+        let byte97Raw: Int
+        let unsigned98Raw: Int
+        let unsigned99Raw: Int
+        let signed100Raw: Int?
+        let signed101Raw: Int?
+        let statusWordsRaw: [Int?]
+        let stateGroupsRaw: [Int]?
+
+        init?(sample: V18Sample) {
+            guard let aux = sample.auxiliaryDiagnostics,
+                  let b97 = aux.rawByte(at: 97),
+                  let b98 = aux.rawByte(at: 98),
+                  let b99 = aux.rawByte(at: 99) else { return nil }
+            byte97Raw = b97
+            unsigned98Raw = b98
+            unsigned99Raw = b99
+            signed100Raw = sample.psnrB
+            signed101Raw = sample.psnrA
+            statusWordsRaw = [sample.statusWord, sample.statusWord1, sample.statusWord2]
+            stateGroupsRaw = sample.sleepStateByte.map { byte in
+                [0, 2, 4, 6].map { (byte >> $0) & 3 }
+            }
+        }
+    }
+
+    var writerFields: WriterFields? = nil
+
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
 
@@ -128,7 +159,8 @@ struct NativeSensorSnapshot: Equatable, Codable {
             skinTempC: latestSample?.skinTempC,
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
-            batteryVoltageMV: statusPacket?.batteryMV
+            batteryVoltageMV: statusPacket?.batteryMV,
+            writerFields: latestSample.flatMap { WriterFields(sample: $0) }
         )
     }
 }
@@ -223,6 +255,8 @@ struct NativeDeepTelemetry: Equatable {
         let channelStateRaw: UInt16?
         let primaryFlagsRaw: UInt8?
         let ambiguousWindowCount: Int?
+        // Bounded latest-record comparison, never a provenance or metric assertion.
+        var writerComparison: Gen5V22FirmwareStaticEvidence? = nil
     }
 
     struct PIP: Equatable {
@@ -428,7 +462,8 @@ struct NativeDeepTelemetry: Equatable {
                     motionDeltaRaw: fields?.motionDeltaRaw,
                     channelStateRaw: fields?.channelStateRaw,
                     primaryFlagsRaw: fields?.primaryFlagsRaw,
-                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count
+                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count,
+                    writerComparison: Gen5V22FirmwareStaticEvidence.compareRawLayout(inner)
                 )
             }
         } else {

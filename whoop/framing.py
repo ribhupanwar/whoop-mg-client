@@ -29,6 +29,13 @@ class BandProfile:
     def total_len(self, declared: int) -> int:
         return self.header_len + declared
 
+    def valid_declared_len(self, declared: int) -> bool:
+        # Match the streaming and native format-1 envelope bound. A valid
+        # checksum must not make an oversized frame acceptable offline.
+        if declared < 4 or self.total_len(declared) > 65535:
+            return False
+        return self.name != "gen5" or (declared >= 8 and declared % 4 == 0)
+
     def declared_len(self, frame: bytes) -> int:
         return frame[self.size_offset] | (frame[self.size_offset + 1] << 8)
 
@@ -63,8 +70,11 @@ def pad_inner(inner: bytes) -> bytes:
 
 
 def build_frame(inner: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes:
+    padded_size = (len(inner) + 3) & ~3
+    declared = padded_size + 4
+    if not profile.valid_declared_len(declared):
+        raise ValueError("Invalid frame length")
     padded = pad_inner(inner)
-    declared = len(padded) + 4
     return profile.build_header(declared) + padded + crc32(padded).to_bytes(4, "little")
 
 
@@ -80,9 +90,7 @@ def parse_frame(frame: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes | No
     if not profile.header_valid(frame):
         return None
     declared = profile.declared_len(frame)
-    if declared < 4:
-        return None
-    if profile.name == "gen5" and (declared < 8 or declared % 4 != 0):
+    if not profile.valid_declared_len(declared):
         return None
     if len(frame) != profile.total_len(declared):
         return None
@@ -136,10 +144,7 @@ class FrameReassembler:
                 continue
             declared = self.profile.declared_len(self._buffer)
             total = self.profile.total_len(declared)
-            invalid_gen5_length = self.profile.name == "gen5" and (
-                declared < 8 or declared % 4 != 0
-            )
-            if declared < 4 or total > 65535 or invalid_gen5_length:
+            if not self.profile.valid_declared_len(declared):
                 del self._buffer[0]
                 self.dropped_bytes += 1
                 continue

@@ -596,6 +596,11 @@ struct HealthView: View {
                 Text("Optical bytes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if let raw = sensor.writerFields {
+                    Text("R18 raw writer bytes 97–101 · \(raw.byte97Raw) · \(raw.unsigned98Raw)/\(raw.unsigned99Raw) · \(raw.signed100Raw.map(String.init) ?? "—")/\(raw.signed101Raw.map(String.init) ?? "—") · \(qualityFresh)")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
                     Text("Native cadence: \(cadence) spm · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
                         .font(StrapTypography.body(12))
@@ -685,6 +690,21 @@ struct HealthView: View {
                     Text("R22 typed optical windows: \(count) · ambiguous: \(tagged.ambiguousWindowCount ?? 0)")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
+                }
+                if let comparison = tagged.writerComparison {
+                    switch comparison {
+                    case .tag3(let windows):
+                        let counts = windows.map { String($0.deltasRaw.count) }.joined(separator: "/")
+                        let words = windows.map { String(format: "0x%04X", $0.unassignedWordRaw) }.joined(separator: "/")
+                        Text("R22 50.41 layout comparison: \(counts) written deltas · extra words \(words) · provenance unverified")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                    case .tag6(let raw):
+                        let counters = raw.axisCounterBytesRaw.map(String.init).joined(separator: "/")
+                        Text("R22 raw tag 6 metadata · \(raw.prefixWordRaw)/\(raw.prefixByteRaw) · counters \(counters) · suffix \(raw.suffixByteRaw)/\(raw.suffixWordRaw)")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                    }
                 }
                 if let unix = tagged.embeddedUnix {
                     Text("R22 embedded PIP time: \(Date(timeIntervalSince1970: Double(unix)).formatted())")
