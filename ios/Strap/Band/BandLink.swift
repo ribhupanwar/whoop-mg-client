@@ -6264,6 +6264,13 @@ final class BandLink: NSObject, ObservableObject {
             || message.contains("peer removed pairing")
     }
 
+    static func isTransientRegistrationAuthentication(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == CBATTErrorDomain &&
+            (ns.code == CBATTError.insufficientAuthentication.rawValue ||
+             ns.code == CBATTError.insufficientEncryption.rawValue)
+    }
+
     private func isAuthenticationError(_ error: Error) -> Bool {
         let ns = error as NSError
         if ns.domain == CBATTErrorDomain {
@@ -9469,6 +9476,30 @@ extension BandLink: CBPeripheralDelegate {
                 return
             }
             restoredCCCDRearm.clearPending(characteristic.uuid)
+        }
+        // CoreBluetooth may report transient ATT security errors while the
+        // existing link negotiates encryption. Retry that exact CCCD before
+        // falling back to the established pairing/HELLO recovery.
+        if let error, !characteristic.isNotifying,
+           peripheral.state == .connected, !hrBondConfirmed, !handshakeStarted,
+           !helloBondProbe,
+           let delay = initialNotificationRegistration.retryAuthentication(
+               characteristic.uuid, transient: Self.isTransientRegistrationAuthentication(error)) {
+            subscribed.remove(characteristic.uuid)
+            discoveryGate.noteSubscriptionState(characteristic.uuid, isNotifying: false)
+            let generation = connectionGeneration
+            let link = linkGeneration
+            let uuid = characteristic.uuid
+            BLEDiagnosticLog.shared.log("initial CCCD transient authentication; retry in place uuid=\(uuid.uuidString)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak peripheral] in
+                guard let self, let peripheral, peripheral === self.peripheral,
+                      peripheral.state == .connected, self.connectionGeneration == generation,
+                      self.linkGeneration == link, !self.hrBondConfirmed,
+                      !self.handshakeStarted, !self.helloBondProbe,
+                      self.initialNotificationRegistration.pending == uuid else { return }
+                peripheral.setNotifyValue(true, for: characteristic)
+            }
+            return
         }
         let initialCallback = initialNotificationRegistration.complete(
             characteristic.uuid, notifying: error == nil && characteristic.isNotifying)
