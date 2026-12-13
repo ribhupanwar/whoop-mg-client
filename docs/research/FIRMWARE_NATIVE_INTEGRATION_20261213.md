@@ -209,3 +209,30 @@ provider and decoder regressions await current-head CI. The inspected
 170 R18, no R26; therefore it does not independently validate the
 new R26 findings against that archive. No full archive replay or
 physical calibration claim is made.
+
+## Python / Windows format-2 transport parity
+
+The native AA02 quarantine is mirrored in the Python streaming
+reassembler. Only complete inbound envelopes with valid bounded length,
+header CRC and payload CRC establish an opaque boundary. Never emit
+their body or scan embedded AA01-looking records as independent frames.
+Retain existing dropped/bad counters and separate quarantine counts.
+Corrupt candidates still use the prior resynchronization path; unknown
+formats and the outbound marker remain unsupported. This is containment,
+not support for the opaque message's semantics.
+
+The live Windows route passes its existing monotonic elapsed time to
+expire a recognized stalled AA02 prefix after 12 seconds. Offline replay
+without timestamps remains deterministic and retains incomplete tails
+as pending. Windows and chunk replay diagnostics expose separate
+quarantined frame/byte counters; Windows also reports partial timeouts.
+Legacy explicit JSONL frame rows retain their existing audit treatment;
+this is not a re-verification of those rows.
+
+Ten focused hardware-free Python tests passed against repository
+framing, checksum and GATT sources, whose baseline Git blob hashes
+were verified locally. Coverage includes all fragmentation boundaries,
+bytewise and consecutive envelopes, corrupt CRCs, incompatible formats,
+invalid and maximum length, explicit timeout, deterministic offline
+pending tails, and unchanged Gen4/AA01 behavior. Windows and capture
+audit integration regression cases are added for full CI.

@@ -112,6 +112,24 @@ def _jsonl_pair(char_uuid: str, inner: bytes, t: float = 1.0) -> list[str]:
 
 
 class RawPipelineDiagnosticsTests(unittest.TestCase):
+    def test_opaque_format2_chunk_audit_counts_transport_not_nested_history(self):
+        from whoop.crc import crc16_modbus
+        nested = build_frame(_make_v18_inner())
+        opaque = bytearray(build_frame(b"\x40\x01\x00\x00" + nested))
+        opaque[1] = 2
+        opaque[4:6] = b"\x01\x00"
+        opaque[6:8] = crc16_modbus(opaque[:6]).to_bytes(2, "little")
+        genuine = build_frame(_make_v18_inner(unix=1795480001))
+        audit = audit_capture_lines([
+            json.dumps({"uuid": DATA_UUID, "chunk": bytes(opaque[:12]).hex()}),
+            json.dumps({"uuid": DATA_UUID, "chunk": (bytes(opaque[12:]) + genuine).hex()}),
+        ])
+        key = "fd4b0005_data"
+        self.assertEqual(audit.reassembled_frames_by_char[key], 1)
+        self.assertEqual(audit.reassembly_quarantined_format2_frames_by_char[key], 1)
+        self.assertEqual(audit.reassembly_quarantined_format2_bytes_by_char[key], len(opaque))
+        self.assertEqual(audit.decoded_by_route["v18"], 1)
+
     def test_verified_whoop5_raw_imu_command_sequences(self):
         self.assertEqual(Command.START_RAW_DATA, 0x51)
         self.assertEqual(Command.STOP_RAW_DATA, 0x52)
