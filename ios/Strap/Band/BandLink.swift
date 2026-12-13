@@ -1279,6 +1279,7 @@ final class BandLink: NSObject, ObservableObject {
     private static let historyDiagnosticLimit = 32_768
     private static let historyPendingFlushLimit = 8
     private var drainCoverage = HistoryCoverage.Accumulator()
+    private var offloadStepDiagnostics = OffloadStepDiagnostics()
     private var drainDiagnosticSamples: [V18Sample] = []
     private var drainDiagnosticsTruncated = false
     private var retainedHistoricalSamples: [V18Sample] = []
@@ -6457,6 +6458,7 @@ final class BandLink: NSObject, ObservableObject {
         // Reset per-pass dedup/integrity state while preserving boot epoch across passes
         // so firmware recordIndex resets or rollovers never drop valid new history.
         recordDedupTracker.beginNewPass(deviceIdentifier: preferredBandID, preserveEpoch: true)
+        offloadStepDiagnostics = OffloadStepDiagnostics()
         durablePrefixTracker.reset()
         // A new independently validated pass must not inherit stale token/ACK state.
         transferIntegrityTracker.reset()
@@ -6824,6 +6826,8 @@ final class BandLink: NSObject, ObservableObject {
                 ?? "History sync stopped (\(reason)). Saved data is safe; retry to fetch the remaining records."
         }
         BLEDiagnosticLog.shared.log(performanceMetrics.summaryLogLine)
+        BLEDiagnosticLog.shared.log("[SYNC] Gen5 counter evidence: \(offloadStepDiagnostics.summary)")
+        offloadStepDiagnostics = OffloadStepDiagnostics()
         if restoreConnectedState {
             if let bpm = liveHeartRate {
                 status = .streaming(bpm: bpm)
@@ -7971,6 +7975,7 @@ final class BandLink: NSObject, ObservableObject {
             performanceMetrics.receivedRecords = capturedSamples.count
             performanceMetrics.peakHistoryBufferRecords = max(performanceMetrics.peakHistoryBufferRecords, capturedSamples.retainedCount)
             drainCoverage.ingest(sample)
+            offloadStepDiagnostics.observe(unix: sample.unix, counter: sample.stepCounter, wearing: sample.wearing)
             if !drainDiagnosticsTruncated {
                 if memoryPressureRelief == nil && drainDiagnosticSamples.count < Self.historyDiagnosticLimit {
                     drainDiagnosticSamples.append(sample)
