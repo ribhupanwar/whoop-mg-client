@@ -112,6 +112,47 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
         XCTAssertEqual(decoded.currentPairSeconds, 1)
     }
 
+    func testLiveTransportLossDoesNotBridgeStructuralPairs() throws {
+        let data = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+        let command = "fd4b0003-cce1-4033-93ce-002d5875f58a"
+        var diagnostics = RawPipelineDiagnostics()
+        diagnostics.recordReassemblyResult(characteristicUUID: data, framesProduced: 0,
+            droppedBytesDelta: 0, badFramesDelta: 1)
+        XCTAssertNil(diagnostics.liveOpticalEvidence)
+        for i in UInt32(0)..<9 {
+            diagnostics.recordReassemblyResult(characteristicUUID: data, framesProduced: 1,
+                droppedBytesDelta: 0, badFramesDelta: 0)
+            diagnostics.recordLiveOptical(optical(i))
+        }
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.currentPairSeconds, 9)
+        diagnostics.recordReassemblyResult(characteristicUUID: command, framesProduced: 0,
+            droppedBytesDelta: 4, badFramesDelta: 1)
+        diagnostics.recordRejected("type43_v21_invalid")
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.currentPairSeconds, 9)
+        // All observations in a mixed error batch remain visible, but none
+        // may extend the current pair or manufacture a ten-second run.
+        diagnostics.recordReassemblyResult(characteristicUUID: data, framesProduced: 2,
+            droppedBytesDelta: 1, badFramesDelta: 0)
+        diagnostics.recordLiveOptical(optical(9))
+        diagnostics.recordLiveOptical(optical(10))
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.currentPairSeconds, 0)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.observedFrames, 11)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.longestPairSeconds, 9)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.framesWithTenSecondPair, 0)
+        diagnostics.recordReassemblyResult(characteristicUUID: data, framesProduced: 1,
+            droppedBytesDelta: 0, badFramesDelta: 0)
+        diagnostics.recordLiveOptical(optical(11))
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.currentPairSeconds, 1)
+        diagnostics.recordRejected("type43_v20_invalid")
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.currentPairSeconds, 0)
+        diagnostics.recordLiveOptical(optical(12))
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.currentPairSeconds, 1)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.acquisitionReadiness?.longestPairSeconds, 9)
+        let roundTrip = try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diagnostics))
+        XCTAssertEqual(roundTrip, diagnostics)
+    }
+
     func testV26StructuralRunRejectsRailFlatlineAndChannelChanges() {
         func record(_ second: UInt32, anchor: Int32 = 0, flat: Bool = false,
                     channel: UInt16 = 1, flags: Int = 0x80) -> Gen5V26Record {

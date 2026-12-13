@@ -383,6 +383,16 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         var acquisitionReadiness: V20AcquisitionReadiness? = nil
     }
     private(set) var liveOpticalEvidence: LiveOpticalEvidence? = nil
+    // A notification can produce several frames with loss in unknown order.
+    // Keep their observations, but never join pairs across that error batch.
+    private var liveOpticalReassemblyUncertain: Bool? = nil
+
+    private mutating func interruptLiveOpticalAcquisition() {
+        guard var evidence = liveOpticalEvidence, var readiness = evidence.acquisitionReadiness else { return }
+        readiness.interruptStream()
+        evidence.acquisitionReadiness = readiness
+        liveOpticalEvidence = evidence
+    }
 
     mutating func recordLiveOptical(_ record: Gen5V20Record) {
         var evidence = liveOpticalEvidence ?? LiveOpticalEvidence()
@@ -397,7 +407,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         if qualified.drivenBlocks >= 2 { coverage.framesWithTwoDrivenBlocks += 1 }
         evidence.slotCoverage = coverage
         var readiness = evidence.acquisitionReadiness ?? V20AcquisitionReadiness()
+        if liveOpticalReassemblyUncertain == true { readiness.interruptStream() }
         readiness.record(record)
+        if liveOpticalReassemblyUncertain == true { readiness.interruptStream() }
         evidence.acquisitionReadiness = readiness
         liveOpticalEvidence = evidence
         recordDecoded("type43_v20")
@@ -473,6 +485,11 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         if badFramesDelta > 0 {
             reassemblyBadFramesByCharacteristic[charKey, default: 0] += badFramesDelta
         }
+        if charKey == "fd4b0005_data" {
+            let uncertain = droppedBytesDelta > 0 || badFramesDelta > 0
+            liveOpticalReassemblyUncertain = uncertain
+            if uncertain { interruptLiveOpticalAcquisition() }
+        }
     }
 
     mutating func recordParsedInner(characteristicUUID: String, inner: [UInt8], wroteJSONL: Bool) {
@@ -514,6 +531,7 @@ struct RawPipelineDiagnostics: Equatable, Codable {
 
     mutating func recordRejected(_ reason: String) {
         rejectedByRoute[reason, default: 0] += 1
+        if reason == "type43_v20_invalid" { interruptLiveOpticalAcquisition() }
     }
 
     mutating func recordIMUStartRequested() {

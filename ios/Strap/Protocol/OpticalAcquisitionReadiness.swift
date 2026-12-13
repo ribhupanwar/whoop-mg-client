@@ -59,6 +59,12 @@ struct V20AcquisitionReadiness: Equatable, Codable {
 
     var currentPairSeconds: Int { runs.map(\.seconds).max() ?? 0 }
 
+    /// Preserve cumulative observations, but do not bridge a known transport
+    /// interruption. Retain the last accepted header for monotonicity.
+    mutating func interruptStream() {
+        runs.removeAll()
+    }
+
     mutating func record(_ record: Gen5V20Record) {
         observedFrames += 1
         let header = record.header
