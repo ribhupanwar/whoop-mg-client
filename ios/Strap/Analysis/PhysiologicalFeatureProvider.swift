@@ -1578,7 +1578,7 @@ enum PhysiologicalFeatureProvider {
                 v18ByUnix: canonicalV18,
                 imuByUnix: imuByUnix,
                 v20ByUnix: v20ByUnix,
-                v22ByUnix: v22ByUnix,
+                v22ByUnix: v22Snapshot.representatives,
                 v26ByUnix: v26ByUnix,
                 ecgByUnix: ecgByUnix,
                 v20RespiratoryBursts: v20BurstMap.values.sorted { $0.endUnix < $1.endUnix },
