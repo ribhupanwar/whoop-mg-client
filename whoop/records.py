@@ -920,6 +920,22 @@ class V22Tag6WireFields:
         return self.suffix_halfword_raw <= 0xFF
 
 
+@dataclass(frozen=True)
+class V22Tag3FirmwareLayout:
+    """Candidate layout from the pinned firmware 50.41.1.0 tag-3 writer.
+
+    The writer stores 23 deltas per anchor, not 24. Two intervening words
+    are not written by that routine. This view is research-only: the outer
+    packet linkage and cross-firmware equivalence are not yet established.
+    """
+    windows: tuple[V22OpticalWindow, V22OpticalWindow]
+    unwritten_words_raw: tuple[int, int]
+    signal_words_raw: tuple[int, ...]
+    metadata_words_raw: tuple[int, int, int]
+    flags_raw: tuple[int, int]
+    opaque_tail: bytes
+
+
 @dataclass
 class V22ResearchRecord:
     header: RecordHeader
@@ -929,6 +945,34 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def tag3_firmware_layout(self) -> V22Tag3FirmwareLayout | None:
+        """Separate writer-backed 24-sample windows from unwritten words.
+
+        Do not silently substitute this for the reference-based tagged_fields
+        view or use it for physiological scoring before capture validation.
+        """
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 3 or body[:2] != b"\x03\x00":
+            return None
+        windows = tuple(
+            V22OpticalWindow(
+                offset + V22_TAG_OFFSET,
+                struct.unpack_from("<i", body, offset)[0],
+                list(struct.unpack_from("<23h", body, offset + 4)),
+            )
+            for offset in (2, 54)
+        )
+        return V22Tag3FirmwareLayout(
+            windows=(windows[0], windows[1]),
+            unwritten_words_raw=(struct.unpack_from("<H", body, 52)[0],
+                                 struct.unpack_from("<H", body, 104)[0]),
+            signal_words_raw=struct.unpack_from("<5I", body, 106),
+            metadata_words_raw=struct.unpack_from("<3H", body, 126),
+            flags_raw=(body[132], body[133]),
+            opaque_tail=body[134:163],
+        )
 
     @property
     def tag6_wire_fields(self) -> V22Tag6WireFields | None:
