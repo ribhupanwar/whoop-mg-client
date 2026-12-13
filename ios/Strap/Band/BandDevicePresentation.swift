@@ -123,9 +123,16 @@ struct BandBatteryPresentation: Equatable {
     let observedAt: Date?
     let currentUntil: Date?
     let isCurrent: Bool
+    /// Nil when the caller does not know the source; text is then unchanged.
+    let origin: BandBatteryOrigin?
+    /// For a saved reading, the source that originally reported it.
+    let reportedBy: BandBatteryOrigin?
 
-    init(percent: Int?, currentLinkObservedAt: Date?, cachedObservedAt: Date?, connected: Bool, now: Date) {
+    init(percent: Int?, currentLinkObservedAt: Date?, cachedObservedAt: Date?, connected: Bool, now: Date,
+         origin: BandBatteryOrigin? = nil, reportedBy: BandBatteryOrigin? = nil) {
         self.percent = percent
+        self.origin = percent == nil ? nil : origin
+        self.reportedBy = percent == nil ? nil : reportedBy
         observedAt = percent == nil ? nil : currentLinkObservedAt ?? cachedObservedAt
         currentUntil = percent != nil && connected
             ? currentLinkObservedAt?.addingTimeInterval(Self.currentInterval) : nil
@@ -143,7 +150,40 @@ struct BandBatteryPresentation: Equatable {
 
     var accessibilityText: String {
         guard let percent else { return "Battery level unavailable" }
-        return isCurrent ? "Battery \(percent) percent" : "Last battery reading \(percent) percent"
+        let base = isCurrent ? "Battery \(percent) percent" : "Last battery reading \(percent) percent"
+        guard let sourceText else { return base }
+        return "\(base), \(sourceText)"
+    }
+
+    /// Where the value came from. Nil when the source is unknown or the reading is
+    /// a current vendor reading, which needs no qualification.
+    var sourceText: String? {
+        guard percent != nil, let origin else { return nil }
+        switch origin {
+        case .vendorTelemetry:
+            return isCurrent ? nil : origin.label
+        case .standardGATT:
+            return origin.label
+        case .cached:
+            return reportedBy.map { "saved reading from \($0.label)" } ?? origin.label
+        }
+    }
+
+    /// Settings/firmware row text. Identical to the previous wording whenever the
+    /// source is unknown; the genuine observation time is only ever the reading's own.
+    var settingsText: String {
+        guard let percent else { return "Unavailable" }
+        guard origin != nil else { return isCurrent ? "\(percent)%" : "\(percent)% · last reported" }
+        var parts = ["\(percent)%"]
+        if !isCurrent {
+            if let observedAt {
+                parts.append("last reported \(observedAt.formatted(date: .abbreviated, time: .shortened))")
+            } else {
+                parts.append("last reported")
+            }
+        }
+        if let sourceText { parts.append(sourceText) }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -160,9 +200,10 @@ extension BandLink {
     var batteryPresentation: BandBatteryPresentation { batteryPresentation(at: Date()) }
 
     func batteryPresentation(at now: Date) -> BandBatteryPresentation {
-        let percent = preferredBandID != nil || isConnected ? batteryPercent : nil
-        return BandBatteryPresentation(percent: percent, currentLinkObservedAt: batteryObservedAt,
-                               cachedObservedAt: nil, connected: isConnected, now: now)
+        BandBatteryPresentationResolver.resolve(
+            livePercent: batteryPercent, liveObservedAt: batteryObservedAt, liveSource: batterySource,
+            cached: BandBatteryReadingCache.shared.lastReading(for: preferredBandID),
+            hasBand: preferredBandID != nil || isConnected, connected: isConnected, now: now)
     }
 
     var chargingPresentation: Bool? {
