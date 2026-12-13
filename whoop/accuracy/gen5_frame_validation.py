@@ -52,3 +52,44 @@ def encode_frame(frame: Frame) -> bytes:
     prefix = bytes((0xAA, 0x01)) + length.to_bytes(2, "little") + frame.field.to_bytes(2, "little")
     return (prefix + crc16_modbus(prefix).to_bytes(2, "little") +
             frame.inner + binascii.crc32(frame.inner).to_bytes(4, "little"))
+
+
+@dataclass(frozen=True)
+class Format2EnvelopeObservation:
+    """Structural evidence only; never a decoded sensor or accepted frame."""
+
+    field: int
+    declared_length: int
+    padded_body_length: int
+    header_crc_matches_format1: bool
+    body_crc_matches_format1: bool
+
+
+def inspect_format2_envelope(data: bytes) -> Format2EnvelopeObservation:
+    """Inspect one complete, bounded AA/02 candidate without routing its body.
+
+    Pinned Maverick 50.41.1.0 Thumb code writes an eight-byte header,
+    word-aligned body, and four-byte trailer for both format selectors.
+    Both builders call the same checksum routines, but the exact format-2
+    runtime checksum behavior and body semantics lack physical validation.
+    Consequently the checksum results are comparisons against known format-1
+    algorithms, not an acceptance verdict. The body is never returned.
+    """
+    # Match the existing Swift reassembler's total-length bound. A structural
+    # candidate may have no body; this does not imply a valid wire packet.
+    if not 12 <= len(data) <= 65_535 or data[:2] != b"\xaa\x02":
+        raise ValueError("invalid format-2 candidate or envelope size")
+    declared = int.from_bytes(data[2:4], "little")
+    if declared < 4 or declared % 4 or len(data) != declared + 8:
+        raise ValueError("format-2 candidate length mismatch")
+    return Format2EnvelopeObservation(
+        field=int.from_bytes(data[4:6], "little"),
+        declared_length=declared,
+        padded_body_length=declared - 4,
+        header_crc_matches_format1=(
+            crc16_modbus(data[:6]) == int.from_bytes(data[6:8], "little")
+        ),
+        body_crc_matches_format1=(
+            binascii.crc32(data[8:-4]) == int.from_bytes(data[-4:], "little")
+        ),
+    )

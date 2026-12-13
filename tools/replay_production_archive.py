@@ -27,7 +27,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from whoop.records import (  # noqa: E402
-    R16_MIN_INNER_LEN,
     V18_INNER_LEN,
     V20_INNER_LEN,
     V21_INNER_LEN,
@@ -43,7 +42,11 @@ from whoop.records import (  # noqa: E402
     decode_v26,
 )
 from whoop.revision_verification import CaptureReplay  # noqa: E402
+from whoop.research_optical_coverage import V22LayoutCoverage, V26WireCoverage  # noqa: E402
 
+# Match MGRawECGPacket.decodeVerifiedInner and HistoryDatabase, not the
+# flexible decoder's minimum unpadded length of 1571.
+R16_VERIFIED_LEN = 1572
 R17_VERIFIED_LEN = 228
 RECORDED_SOURCE_CONFIDENCE = frozenset({"verified_registry", "explicit_runtime", "owner_confirmed_same_band"})
 
@@ -160,7 +163,7 @@ def validate_revision_frame(frame: bytes) -> tuple[bool, str | None]:
         return False, f"invalid_subsec_{subsec}"
     if pkt == 0x2B:
         if rev == 16:
-            if n != R16_MIN_INNER_LEN or frame[1571] != 0 or decode_r16(frame) is None:
+            if n != R16_VERIFIED_LEN or frame[-1] != 0 or decode_r16(frame) is None:
                 return False, "r16_invalid_structure"
             return (True, None) if epoch > 0 else (False, "r16_zero_timestamp")
         if rev == 17:
@@ -181,7 +184,7 @@ def validate_revision_frame(frame: bytes) -> tuple[bool, str | None]:
         return False, f"unsupported_live_revision_{rev}"
     if pkt == 0x2F:
         if rev == 16:
-            if n != R16_MIN_INNER_LEN or frame[1571] != 0 or decode_r16(frame) is None:
+            if n != R16_VERIFIED_LEN or frame[-1] != 0 or decode_r16(frame) is None:
                 return False, "r16_invalid_structure"
             return (True, None) if epoch > 0 else (False, "r16_zero_timestamp")
         if rev == 17:
@@ -317,6 +320,11 @@ def run_replay(
         source_resolution: Counter[str] = Counter()
         now_ts = int(time.time())
         r17_with_samples = 0
+        r16_with_samples = 0
+        r16_sample_count = 0
+        r16_lead_pairs = 0
+        r16_variability_unavailable = 0
+        v26_decode_rejected = 0
 
         # Track unique inventory key across multi-root corpora (iOS uses a single flat captures dir).
         basename_counts = Counter(p.name for p in unique_files)
@@ -511,9 +519,14 @@ def run_replay(
             if entry and entry[0] == path.stat().st_size and entry[1] != "partial_v18" and (entry[2] == 1 or entry[1] == "isolated_unattributed"):
                 files_skipped_restart += 1
 
+        # Report only the selected source; unattributed captures never
+        # become a zero-quality measurement.
+        v20q = v22q = v26q = None
         if attributed_source:
             last_hydrated_identity: dict[int, tuple[int, int, int]] = {}
             v20q = V20DrainQuality()
+            v22q = V22LayoutCoverage()
+            v26q = V26WireCoverage()
             for rev, epoch, subsec, seq, payload in conn.execute(
                 "SELECT revision, epoch, subsec, sequence, payload FROM revision_evidence WHERE source=? ORDER BY revision, epoch, subsec, sequence",
                 (attributed_source,),
@@ -531,16 +544,36 @@ def run_replay(
                         consumed_by_rev[20] += 1
                 elif rev == 21 and decode_v21(payload_b) is not None:
                     consumed_by_rev[21] += 1
-                elif rev == 26 and decode_v26(payload_b) is not None:
-                    consumed_by_rev[26] += 1
+                elif rev == 26:
+                    wave = decode_v26(payload_b)
+                    if wave is not None:
+                        consumed_by_rev[26] += 1
+                        v26q.record(payload_b, wave)
+                    else:
+                        v26_decode_rejected += 1
+                elif rev == 16:
+                    # Do not count previously stored malformed rows as decoded.
+                    rec16 = decode_r16(payload_b) if validate_revision_frame(payload_b)[0] else None
+                    if rec16 is not None:
+                        consumed_by_rev[16] += 1
+                        r16_with_samples += int(bool(rec16.samples))
+                        r16_sample_count += len(rec16.samples)
+                        r16_lead_pairs += len(rec16.lead_i)
+                        r16_variability_unavailable += int(rec16.status.variability_raw is None)
                 elif rev == 17:
                     rec17 = decode_r17(payload_b)
                     if rec17 is not None:
                         consumed_by_rev[17] += 1
                         if len(rec17.samples) > 0:
                             r17_with_samples += 1
-                elif rev == 22 and decode_v22(payload_b) is not None:
-                    consumed_by_rev[22] += 1
+                elif rev == 22:
+                    rec22 = decode_v22(payload_b)
+                    if rec22 is not None:
+                        # A raw retained record is decodable as an envelope even
+                        # when its inner tagged layout is unknown. Report that
+                        # distinction separately; no unknown tag is promoted.
+                        consumed_by_rev[22] += 1
+                        v22q.record(rec22)
 
         elapsed = time.perf_counter() - t0
         after = snapshot_db(conn)
@@ -608,6 +641,22 @@ def run_replay(
             }
             for rev in sorted(set(captured_by_rev) | set(eligible_by_rev))
         },
+        "v20_optical_container_quality": (
+            v20q.diagnostic_summary() if v20q is not None else None
+        ),
+        "r16_archive_decode": ({
+            "frames": consumed_by_rev[16],
+            "frames_with_waveform_samples": r16_with_samples,
+            "declared_samples": r16_sample_count,
+            "declared_lead_pairs": r16_lead_pairs,
+            "variability_unavailable_frames": r16_variability_unavailable,
+        } if attributed_source else None),
+        "v26_wire_reconstruction": ({
+            **v26q.summary(), "decode_rejected_frames": v26_decode_rejected,
+        } if v26q is not None else None),
+        "v22_reference_layout_coverage": (
+            v22q.summary() if v22q is not None else None
+        ),
         "rejected_by_reason": dict(rejected_by_reason),
     }
 

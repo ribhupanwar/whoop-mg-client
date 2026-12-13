@@ -165,6 +165,36 @@ class V18DirectZipTests(unittest.TestCase):
             for i, value in enumerate(inner):
                 self.assertEqual(hist[str(i)], {value: 1})
 
+    def test_static_writer_comparison_is_counted_by_cohort_without_rejecting_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a = bytearray(v18())
+            a[96:102] = bytes.fromhex("01fffeff8080")
+            b = bytearray(v18())
+            b[75] = 1
+            b[100] = 128
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    {"marker": "start", "firmware": "50.44.1.0"},
+                    raw(build_frame(a)), raw(build_frame(b)),
+                    {"frame": {"uuid": CHANNEL, "inner": a.hex()}},
+                ))
+            result = audit_archive(path)
+            c = result["totals"]
+            self.assertTrue(result["complete"])
+            self.assertEqual(c["v18_occurrences"], 2)
+            self.assertEqual(c["fw5041_r18_trials"], 2)
+            self.assertEqual(c["fw5041_r18_zero_shape_match"], 1)
+            self.assertEqual(c["fw5041_r18_zero_shape_mismatch"], 1)
+            self.assertEqual(c["fw5041_r18_nonzero_region_75_95"], 1)
+            self.assertEqual(c["fw5041_r18_byte97_ceiling"], 1)
+            self.assertEqual(c["fw5041_r18_signed_pair_80_both"], 1)
+            self.assertEqual(c["fw5041_r18_signed_pair_80_one"], 1)
+            cohort = result["firmware_marker_cohorts"]["marker:50.44.1.0"]
+            self.assertEqual(cohort["fw5041_r18_trials"], 2)
+            self.assertTrue(result["static_writer_reference"]["comparison_only"])
+            self.assertFalse(result["static_writer_reference"]["record_provenance_verified"])
+
     def test_zero_only_agreement_is_not_active_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"

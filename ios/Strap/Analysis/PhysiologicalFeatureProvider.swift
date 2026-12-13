@@ -117,6 +117,19 @@ enum PhysiologicalFeatureProvider {
         // Optional for decoding older persisted summaries. Only a raw replay
         // may qualify a legacy row; absence must not become a clean zero.
         var gyroRailSampleCount: Int? = nil
+        // Additive cache fields. The existing combined features and RMS
+        // remain unchanged; old records need raw replay to populate these.
+        var accelRailSampleCount: Int? = nil
+        var independentAccelerationFeatures: Gen5IMUBuffer.AccelerationFeatures? = nil
+
+        var qualifiedAccelerationFeatures: Gen5IMUBuffer.AccelerationFeatures? {
+            guard !hasConflictingFrames, accelSampleCount > 1, accelRailSampleCount == 0,
+                  let evidence = independentAccelerationFeatures,
+                  evidence.magnitudeVariationG.isFinite, evidence.magnitudeVariationG >= 0,
+                  let adjacent = evidence.adjacentMagnitudeChangeRMSG,
+                  adjacent.isFinite, adjacent >= 0 else { return nil }
+            return evidence
+        }
 
         var qualifiedCenteredAccelerationRMSG: Double? {
             guard !hasConflictingFrames, accelSampleCount > 1,
@@ -154,7 +167,9 @@ enum PhysiologicalFeatureProvider {
                 accelSampleCount: imu.accelerationG.first?.count ?? 0,
                 gyroSampleCount: imu.angularVelocityDPS.first?.count ?? 0,
                 hasConflictingFrames: false,
-                gyroRailSampleCount: imu.gyroRailSampleCount
+                gyroRailSampleCount: imu.gyroRailSampleCount,
+                accelRailSampleCount: imu.accelRailSampleCount,
+                independentAccelerationFeatures: imu.accelerationFeatures
             )
         }
 
@@ -168,15 +183,33 @@ enum PhysiologicalFeatureProvider {
             // When both assessments exist, a disagreement remains a conflict.
             let qualityDisagrees = left.gyroRailSampleCount != nil && right.gyroRailSampleCount != nil
                 && left.gyroRailSampleCount != right.gyroRailSampleCount
+            let accelQualityDisagrees = left.accelRailSampleCount != nil && right.accelRailSampleCount != nil
+                && (left.accelRailSampleCount != right.accelRailSampleCount
+                    || left.independentAccelerationFeatures != right.independentAccelerationFeatures)
             left.gyroRailSampleCount = nil
             right.gyroRailSampleCount = nil
+            left.accelRailSampleCount = nil
+            right.accelRailSampleCount = nil
+            left.independentAccelerationFeatures = nil
+            right.independentAccelerationFeatures = nil
             // Do not ignore changed posture merely because centered RMS is identical.
-            let same = left == right && !qualityDisagrees
+            let same = left == right && !qualityDisagrees && !accelQualityDisagrees
             let conflicted = existing.hasConflictingFrames || candidate.hasConflictingFrames || !same
             let candidateScore = candidate.accelSampleCount + candidate.gyroSampleCount
             let existingScore = existing.accelSampleCount + existing.gyroSampleCount
-            let improvesQuality = same && existing.gyroRailSampleCount == nil && candidate.gyroRailSampleCount != nil
-            var winner = candidateScore > existingScore || improvesQuality ? candidate : existing
+            var winner = candidateScore > existingScore ? candidate : existing
+            if same {
+                // Matching legacy summaries may acquire either assessment
+                // independently, without dropping the other or hiding a conflict.
+                winner.gyroRailSampleCount = existing.gyroRailSampleCount ?? candidate.gyroRailSampleCount
+                if existing.accelRailSampleCount != nil {
+                    winner.accelRailSampleCount = existing.accelRailSampleCount
+                    winner.independentAccelerationFeatures = existing.independentAccelerationFeatures
+                } else {
+                    winner.accelRailSampleCount = candidate.accelRailSampleCount
+                    winner.independentAccelerationFeatures = candidate.independentAccelerationFeatures
+                }
+            }
             winner.hasConflictingFrames = conflicted
             return winner
         }
@@ -192,6 +225,156 @@ enum PhysiologicalFeatureProvider {
         let motionDeltaRaw: Double?
         let channelStateRaw: UInt16?
         let primaryFlagsRaw: UInt8?
+        var recordIndex: UInt32 = 0
+        var subsecQ15: Int = 0
+        var embeddedUnixRaw: UInt32? = nil
+        var queuedChannelRaw: UInt8? = nil
+        var queuedRetainedChannelRaw: Bool? = nil
+        var hasConflictingFrames: Bool = false
+    }
+
+    // Tag/subversion/channel are numeric wire identities, not wavelengths
+    // or claims of effective configuration, sample freshness, or calibration.
+    struct V22LayoutKey: Hashable {
+        let tag: UInt8
+        let subversion: UInt8
+        let queuedChannel: UInt8?
+
+        init(_ record: Gen5V22Record) {
+            tag = record.tag
+            subversion = record.rawBody[1]
+            queuedChannel = record.queuedOptical?.channel
+        }
+
+        fileprivate var sortKey: (Int, Int, Int) {
+            (Int(tag), Int(subversion), queuedChannel.map(Int.init) ?? 256)
+        }
+    }
+
+    struct V22LayoutEvidence: Equatable {
+        var observedIdentities = 0
+        var conflictingIdentities = 0
+        var latestUnconflicted: V22SecondSummary?
+        var strongestMotion: V22SecondSummary?
+    }
+
+    // Transient build-only deduplication using the archive's per-revision
+    // record identity. Different layouts in distinct records at the same
+    // second are expected; different bytes under one identity are not.
+    private struct V22EvidenceAccumulator {
+        struct Identity: Hashable {
+            let unix: Int
+            let subsecQ15: Int
+            let index: UInt32
+        }
+        struct Observation {
+            let record: Gen5V22Record
+            var layouts: Set<V22LayoutKey>
+            var conflicting = false
+        }
+        var observations: [Identity: Observation] = [:]
+
+        mutating func ingest(_ record: Gen5V22Record) {
+            let id = Identity(unix: Int(record.header.unix),
+                              subsecQ15: record.header.subsecQ15,
+                              index: record.header.recordIndex)
+            let layout = V22LayoutKey(record)
+            if var existing = observations[id] {
+                if existing.record != record { existing.conflicting = true }
+                existing.layouts.insert(layout)
+                observations[id] = existing
+            } else {
+                observations[id] = Observation(record: record, layouts: [layout])
+            }
+        }
+
+        private static func summary(_ record: Gen5V22Record) -> V22SecondSummary {
+            let fields = record.taggedFields
+            let queued = record.queuedOptical
+            let motion = fields.flatMap { field -> Double? in
+                guard field.accelerationAxesG.count == 3,
+                      let count = field.accelerationAxesG.first?.count, count > 1,
+                      field.accelerationAxesG.allSatisfy({ $0.count == count }) else { return nil }
+                return NativeDeepTelemetry.Motion.vectorRMS(field.accelerationAxesG, centered: true)
+            }
+            let ambiguous = (fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0)
+                + (queued?.firstAmbiguousIndex != nil ? 1 : 0)
+            return V22SecondSummary(
+                unix: Int(record.header.unix), tag: record.tag,
+                hasKnownLayout: record.hasKnownLayout,
+                hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || queued != nil,
+                ambiguousOpticalWindows: ambiguous, accelCenteredRMSG: motion,
+                motionDeltaRaw: fields?.motionDeltaRaw, channelStateRaw: fields?.channelStateRaw,
+                primaryFlagsRaw: fields?.primaryFlagsRaw,
+                recordIndex: record.header.recordIndex, subsecQ15: record.header.subsecQ15,
+                embeddedUnixRaw: fields?.embeddedUnix,
+                queuedChannelRaw: queued?.channel, queuedRetainedChannelRaw: queued?.isRetainedChannel
+            )
+        }
+
+        func finalize() -> (representatives: [Int: V22SecondSummary],
+                            layouts: [Int: [V22LayoutKey: V22LayoutEvidence]]) {
+            var layouts: [Int: [V22LayoutKey: V22LayoutEvidence]] = [:]
+            // Stable order for out-of-order replays, including equal-motion ties.
+            let ordered = observations.keys.sorted {
+                ($0.unix, $0.subsecQ15, $0.index) < ($1.unix, $1.subsecQ15, $1.index)
+            }
+            for id in ordered {
+                guard let observation = observations[id] else { continue }
+                for key in observation.layouts {
+                    var evidence = layouts[id.unix]?[key] ?? V22LayoutEvidence()
+                    evidence.observedIdentities += 1
+                    if observation.conflicting {
+                        evidence.conflictingIdentities += 1
+                    } else {
+                        let row = Self.summary(observation.record)
+                        evidence.latestUnconflicted = row
+                        if let motion = row.accelCenteredRMSG,
+                           motion >= (evidence.strongestMotion?.accelCenteredRMSG ?? -1) {
+                            evidence.strongestMotion = row
+                        }
+                    }
+                    layouts[id.unix, default: [:]][key] = evidence
+                }
+            }
+
+            var representatives: [Int: V22SecondSummary] = [:]
+            for (unix, seconds) in layouts {
+                let keys = seconds.keys.sorted { $0.sortKey < $1.sortKey }
+                let accepted = keys.compactMap { key -> V22LayoutEvidence? in
+                    guard let evidence = seconds[key], evidence.conflictingIdentities == 0 else { return nil }
+                    return evidence
+                }
+                // Preserve a measured tag-6 block even if optical or opaque
+                // tags arrive later. If several distinct valid tag-6 blocks
+                // occur in one second, use the largest observed motion so a
+                // quiet block cannot erase measured movement.
+                if let peak = accepted.compactMap(\.strongestMotion).max(by: {
+                    let left = $0.accelCenteredRMSG ?? -1
+                    let right = $1.accelCenteredRMSG ?? -1
+                    if left != right { return left < right }
+                    return ($0.subsecQ15, $0.recordIndex) < ($1.subsecQ15, $1.recordIndex)
+                }) {
+                    representatives[unix] = peak
+                } else if let latest = accepted.compactMap(\.latestUnconflicted).max(by: {
+                    if $0.hasKnownLayout != $1.hasKnownLayout { return !$0.hasKnownLayout }
+                    return ($0.subsecQ15, $0.recordIndex) < ($1.subsecQ15, $1.recordIndex)
+                }) {
+                    representatives[unix] = latest
+                } else if let key = keys.first {
+                    // Received coverage is retained without exposing a
+                    // conflicting payload as valid motion or optical evidence.
+                    representatives[unix] = V22SecondSummary(
+                        unix: unix, tag: key.tag, hasKnownLayout: false,
+                        hasOpticalWindow: false, ambiguousOpticalWindows: 0,
+                        accelCenteredRMSG: nil, motionDeltaRaw: nil,
+                        channelStateRaw: nil, primaryFlagsRaw: nil,
+                        hasConflictingFrames: true
+                    )
+                }
+            }
+            return (representatives, layouts)
+        }
     }
 
     struct V26SecondSummary: Equatable {
@@ -219,6 +402,8 @@ enum PhysiologicalFeatureProvider {
         let variabilityRaw: UInt16?
         let heartKeyStressRaw: UInt8
         var hasConflictingFrames: Bool = false
+        var wireSignalShape: ECGWireSignalShape? = nil
+        var unreadableFlagsRaw: UInt8? = nil
     }
 
     /// Scoped query return for a single sleep epoch (e.g. 30-second window).
@@ -294,6 +479,9 @@ enum PhysiologicalFeatureProvider {
         let motionArtifactFraction: Double?
         let pairedSecondCount: Int
         let imuSecondCount: Int
+        var independentAccelerationSeconds: Int = 0
+        var meanMagnitudeVariationG: Double? = nil
+        var meanAdjacentChangeRMSG: Double? = nil
     }
 
     struct LiveMeasurementFeatureQuery: Equatable {
@@ -333,6 +521,13 @@ enum PhysiologicalFeatureProvider {
         let ecgByUnix: [Int: ECGSecondSummary]
         let v20RespiratoryBursts: [V20OpticalRespiratoryEvidence.Candidate]
         let v26RespiratoryBursts: [V26RespiratoryEvidence.Candidate]
+        // Separate raw and filtered status evidence. The legacy per-second
+        // index below is a deterministic representative, not a merged ECG.
+        var rawECGByUnix: [Int: ECGSecondSummary] = [:]
+        var filteredECGByUnix: [Int: ECGSecondSummary] = [:]
+        // Retained layout observations; the legacy v22ByUnix index is only
+        // the conservative one-second projection used by existing consumers.
+        var v22LayoutEvidenceByUnix: [Int: [V22LayoutKey: V22LayoutEvidence]] = [:]
 
         func isAuthorized(
             expectedDeviceID: String,
@@ -602,8 +797,19 @@ enum PhysiologicalFeatureProvider {
                 confidence: respConfidence
             )
 
-            let ecgRows = range.compactMap { ecgByUnix[$0] }
+            let ecgRows = range.compactMap { ecgByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let latestECG = ecgRows.last
+            let ecgArtifact: FeatureArtifactStatus = {
+                guard let row = latestECG else { return .missingData }
+                if !row.electrodePresent { return .electrodeOffBody }
+                if row.wireSignalShape == .flatline { return .flatline }
+                // A status-only packet, progress percentage or unreadable
+                // waveform is not evidence of a clean electrical signal.
+                if row.wireSignalShape != .varying || row.unreadableFlagsRaw != 0 || row.progressRaw == 255 {
+                    return .missingData
+                }
+                return .clean
+            }()
             let ecgFeature = PhysiologicalFeature<UInt8>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
@@ -611,12 +817,12 @@ enum PhysiologicalFeatureProvider {
                 revision: latestECG?.revision == 16 ? .v16RawECG : .v17FilteredECG,
                 physicalUnit: "code",
                 value: latestECG?.qualityCode,
-                signalQuality: latestECG.map { min(1.0, Double($0.progressRaw) / 100.0) },
+                signalQuality: nil,
                 coverageFraction: Double(ecgRows.count) / Double(width),
-                freshnessSeconds: 0,
-                artifactStatus: latestECG.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData,
+                freshnessSeconds: latestECG == nil ? nil : 0,
+                artifactStatus: ecgArtifact,
                 calibrationStatus: .uncalibratedRaw,
-                confidence: latestECG.map { $0.electrodePresent ? .moderate : .low } ?? .unavailable
+                confidence: latestECG == nil ? .unavailable : .low
             )
 
             return SleepEpochFeatureQuery(
@@ -761,7 +967,11 @@ enum PhysiologicalFeatureProvider {
             let v22Cov = Double(v22Accel.count) / width
             let meanV22 = v22Accel.isEmpty ? nil : Stats.mean(v22Accel)
 
-            let paired = range.filter { v18ByUnix[$0] != nil && imuByUnix[$0]?.qualifiedCenteredAccelerationRMSG != nil }.count
+            // The HR summary already requires positive wear and in-range HR.
+            // Pair against those exact seconds, not merely a V18 row's presence.
+            let paired = v18Rows.filter { imuByUnix[$0.unix]?.qualifiedCenteredAccelerationRMSG != nil }.count
+            let independentAccel = imuRows.compactMap(\.qualifiedAccelerationFeatures)
+            let adjacentChanges = independentAccel.compactMap(\.adjacentMagnitudeChangeRMSG)
             let highMotionCount = imuRows.filter { $0.centeredAccelerationRMSG >= 0.08 }.count
             let artifactFrac = imuRows.isEmpty ? nil : Double(highMotionCount) / Double(imuRows.count)
 
@@ -805,7 +1015,10 @@ enum PhysiologicalFeatureProvider {
                 ),
                 motionArtifactFraction: artifactFrac,
                 pairedSecondCount: paired,
-                imuSecondCount: imuRows.count
+                imuSecondCount: imuRows.count,
+                independentAccelerationSeconds: independentAccel.count,
+                meanMagnitudeVariationG: independentAccel.isEmpty ? nil : Stats.mean(independentAccel.map(\.magnitudeVariationG)),
+                meanAdjacentChangeRMSG: adjacentChanges.isEmpty ? nil : Stats.mean(adjacentChanges)
             )
         }
 
@@ -866,19 +1079,22 @@ enum PhysiologicalFeatureProvider {
             )
             let ecgUnix = ecgSummary.map { Int($0.unix) }
             let ecgAge = ecgUnix.map { nowUnix - $0 }
+            let ecgFresh = clockReliable && ecgSummary?.packetType == 43
+                && (ecgAge.map { $0 >= 0 && $0 <= maxFreshnessSeconds } ?? false)
+            let liveECG = ecgFresh ? ecgSummary : nil
             let contactFeature = PhysiologicalFeature<Bool>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: ecgUnix,
+                observedAtUnix: ecgFresh ? ecgUnix : nil,
                 revision: ecgSummary?.revision == 16 ? .v16RawECG : .v17FilteredECG,
                 physicalUnit: "bool",
-                value: ecgSummary?.electrodePresent,
-                signalQuality: ecgSummary.map { $0.electrodePresent ? 1.0 : 0.0 },
-                coverageFraction: ecgSummary == nil ? 0 : 1,
+                value: liveECG?.electrodePresent,
+                signalQuality: nil,
+                coverageFraction: liveECG == nil ? 0 : 1,
                 freshnessSeconds: ecgAge,
-                artifactStatus: ecgSummary.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData,
-                calibrationStatus: .calibrated,
-                confidence: ecgSummary == nil ? .unavailable : .high
+                artifactStatus: !ecgFresh && ecgSummary != nil ? .clockUnreliable : (liveECG.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData),
+                calibrationStatus: .uncalibratedRaw,
+                confidence: liveECG == nil ? .unavailable : .low
             )
             let mvFeature = PhysiologicalFeature<Int>(
                 deviceID: deviceID,
@@ -897,20 +1113,20 @@ enum PhysiologicalFeatureProvider {
             let varFeature = PhysiologicalFeature<UInt16>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: ecgUnix,
+                observedAtUnix: liveECG?.variabilityRaw != nil ? ecgUnix : nil,
                 revision: ecgSummary?.revision == 16 ? .v16RawECG : .v17FilteredECG,
                 physicalUnit: "raw_u16",
-                value: ecgSummary?.variabilityRaw,
-                signalQuality: ecgSummary.map { min(1.0, Double($0.progressRaw) / 100.0) },
-                coverageFraction: ecgSummary?.variabilityRaw == nil ? 0 : 1,
+                value: liveECG?.variabilityRaw,
+                signalQuality: nil,
+                coverageFraction: liveECG?.variabilityRaw == nil ? 0 : 1,
                 freshnessSeconds: ecgAge,
-                artifactStatus: ecgSummary?.variabilityRaw == nil ? .missingData : .clean,
+                artifactStatus: !ecgFresh && ecgSummary != nil ? .clockUnreliable : .missingData,
                 calibrationStatus: .uncalibratedRaw,
-                confidence: ecgSummary?.variabilityRaw == nil ? .unavailable : .low
+                confidence: liveECG?.variabilityRaw == nil ? .unavailable : .low
             )
             return LiveMeasurementFeatureQuery(
                 staleOrMismatched: false,
-                observedAtUnix: [liveIMUUnix, ecgUnix].compactMap { $0 }.max(),
+                observedAtUnix: [liveIMUUnix, ecgFresh ? ecgUnix : nil].compactMap { $0 }.max(),
                 liveMotionIntensityG: motionFeature,
                 liveAngularVelocityDPS: gyroFeature,
                 electrodeContact: contactFeature,
@@ -1128,10 +1344,37 @@ enum PhysiologicalFeatureProvider {
             }
             var v20ByUnix: [Int: V20SecondSummary] = [:]
             var v20RecordsByUnix: [Int: Gen5V20Record] = [:]
-            var v22ByUnix: [Int: V22SecondSummary] = [:]
+            var v22Evidence = V22EvidenceAccumulator()
             var v26ByUnix: [Int: V26SecondSummary] = [:]
             var v26RecordsByUnix: [Int: Gen5V26Record] = [:]
             var ecgByUnix: [Int: ECGSecondSummary] = [:]
+            var rawECGByUnix: [Int: ECGSecondSummary] = [:]
+            var filteredECGByUnix: [Int: ECGSecondSummary] = [:]
+            var rawECGPayloads: [Int: [UInt8]] = [:]
+            var filteredECGPayloads: [Int: [UInt8]] = [:]
+
+            // Ignore only the equivalent live/history transport byte. Do
+            // not treat matching counts or quality flags as matching payloads.
+            func recordECG(_ candidate: ECGSecondSummary, frame: [UInt8],
+                           into rows: inout [Int: ECGSecondSummary],
+                           payloads: inout [Int: [UInt8]]) {
+                let unix = candidate.unix
+                var payload = frame
+                payload[0] = 0x2F
+                if let existing = rows[unix], let old = payloads[unix] {
+                    let conflict = existing.hasConflictingFrames || old != payload
+                    // Stable representative regardless of input order.
+                    let preferNew = candidate.sampleCount > existing.sampleCount
+                        || (candidate.sampleCount == existing.sampleCount && payload.lexicographicallyPrecedes(old))
+                    var winner = preferNew ? candidate : existing
+                    winner.hasConflictingFrames = conflict
+                    rows[unix] = winner
+                    if preferNew { payloads[unix] = payload }
+                } else {
+                    rows[unix] = candidate
+                    payloads[unix] = payload
+                }
+            }
 
             for frame in deepFrames {
                 if let rawU = headerUnix(frame) {
@@ -1189,23 +1432,7 @@ enum PhysiologicalFeatureProvider {
                 } else if let v22 = Gen5V22Record.decode(frame) {
                     let unix = Int(v22.header.unix)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
-                    let fields = v22.taggedFields
-                    let accelRMS = fields.flatMap { f -> Double? in
-                        guard f.accelerationAxesG.count == 3, let n = f.accelerationAxesG.first?.count, n > 0 else { return nil }
-                        return NativeDeepTelemetry.Motion.vectorRMS(f.accelerationAxesG, centered: true)
-                    }
-                    let ambigCount = fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0
-                    v22ByUnix[unix] = V22SecondSummary(
-                        unix: unix,
-                        tag: v22.tag,
-                        hasKnownLayout: v22.hasKnownLayout,
-                        hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || v22.queuedOptical != nil,
-                        ambiguousOpticalWindows: ambigCount,
-                        accelCenteredRMSG: accelRMS,
-                        motionDeltaRaw: fields?.motionDeltaRaw,
-                        channelStateRaw: fields?.channelStateRaw,
-                        primaryFlagsRaw: fields?.primaryFlagsRaw
-                    )
+                    v22Evidence.ingest(v22)
                 } else if let v26 = Gen5V26Record.decode(frame) {
                     let unix = Int(v26.header.unix)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
@@ -1241,58 +1468,43 @@ enum PhysiologicalFeatureProvider {
                     let unix = Int(rawECG.strapSeconds)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
                     let candidate = ECGSecondSummary(
-                        unix: unix,
-                        revision: 16,
-                        qualityCode: rawECG.status.qualityCode,
-                        electrodePresent: rawECG.status.presence,
-                        progressRaw: rawECG.status.progressRaw,
-                        classifierCode: rawECG.status.classifierCode,
-                        sampleCount: rawECG.samples.count,
-                        variabilityRaw: rawECG.status.variabilityRaw,
-                        heartKeyStressRaw: rawECG.status.heartKeyStressRaw,
-                        hasConflictingFrames: false
+                        unix: unix, revision: 16, qualityCode: rawECG.status.qualityCode,
+                        electrodePresent: rawECG.status.presence, progressRaw: rawECG.status.progressRaw,
+                        classifierCode: rawECG.status.classifierCode, sampleCount: rawECG.samples.count,
+                        variabilityRaw: rawECG.status.variabilityRaw, heartKeyStressRaw: rawECG.status.heartKeyStressRaw,
+                        wireSignalShape: rawECG.wireSignalShape, unreadableFlagsRaw: rawECG.status.flagsRaw
                     )
-                    if let existing = ecgByUnix[unix] {
-                        let same = (existing.revision == candidate.revision
-                            && existing.qualityCode == candidate.qualityCode
-                            && existing.electrodePresent == candidate.electrodePresent
-                            && existing.sampleCount == candidate.sampleCount)
-                        let conflicted = existing.hasConflictingFrames || !same
-                        var winner = candidate.sampleCount > existing.sampleCount ? candidate : existing
-                        winner.hasConflictingFrames = conflicted
-                        ecgByUnix[unix] = winner
-                    } else {
-                        ecgByUnix[unix] = candidate
-                    }
+                    recordECG(candidate, frame: frame, into: &rawECGByUnix, payloads: &rawECGPayloads)
                 } else if let filteredECG = MGEcgPacket.decodeVerifiedInner(frame), let status = filteredECG.status {
                     let unix = Int(filteredECG.strapSeconds)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
                     let candidate = ECGSecondSummary(
-                        unix: unix,
-                        revision: 17,
-                        qualityCode: status.qualityCode,
-                        electrodePresent: status.presence,
-                        progressRaw: status.progressRaw,
-                        classifierCode: status.classifierCode,
-                        sampleCount: filteredECG.samples.count,
-                        variabilityRaw: status.variabilityRaw,
-                        heartKeyStressRaw: status.heartKeyStressRaw,
-                        hasConflictingFrames: false
+                        unix: unix, revision: 17, qualityCode: status.qualityCode,
+                        electrodePresent: status.presence, progressRaw: status.progressRaw,
+                        classifierCode: status.classifierCode, sampleCount: filteredECG.samples.count,
+                        variabilityRaw: status.variabilityRaw, heartKeyStressRaw: status.heartKeyStressRaw,
+                        wireSignalShape: filteredECG.wireSignalShape, unreadableFlagsRaw: status.flagsRaw
                     )
-                    if let existing = ecgByUnix[unix] {
-                        let same = (existing.revision == candidate.revision
-                            && existing.qualityCode == candidate.qualityCode
-                            && existing.electrodePresent == candidate.electrodePresent
-                            && existing.sampleCount == candidate.sampleCount)
-                        let conflicted = existing.hasConflictingFrames || !same
-                        var winner = (candidate.sampleCount > existing.sampleCount || existing.revision != 17) ? candidate : existing
-                        winner.hasConflictingFrames = conflicted
-                        ecgByUnix[unix] = winner
-                    } else {
-                        ecgByUnix[unix] = candidate
-                    }
+                    recordECG(candidate, frame: frame, into: &filteredECGByUnix, payloads: &filteredECGPayloads)
                 }
             }
+
+            // R16 and R17 at the same second are expected, complementary
+            // streams. Prefer clean filtered evidence for the legacy status
+            // index; retain both independent summaries including conflicts.
+            for unix in Set(rawECGByUnix.keys).union(filteredECGByUnix.keys) {
+                let raw = rawECGByUnix[unix]
+                let filtered = filteredECGByUnix[unix]
+                if let filtered, !filtered.hasConflictingFrames {
+                    ecgByUnix[unix] = filtered
+                } else if let raw, !raw.hasConflictingFrames {
+                    ecgByUnix[unix] = raw
+                } else {
+                    ecgByUnix[unix] = filtered ?? raw
+                }
+            }
+
+            let v22Snapshot = v22Evidence.finalize()
 
             // Replay canonical winning optical records in strict chronological order so
             // duplicate/out-of-order frames produce deterministic burst candidates.
@@ -1361,7 +1573,10 @@ enum PhysiologicalFeatureProvider {
                 v26ByUnix: v26ByUnix,
                 ecgByUnix: ecgByUnix,
                 v20RespiratoryBursts: v20BurstMap.values.sorted { $0.endUnix < $1.endUnix },
-                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix }
+                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix },
+                rawECGByUnix: rawECGByUnix,
+                filteredECGByUnix: filteredECGByUnix,
+                v22LayoutEvidenceByUnix: v22Snapshot.layouts
             )
         }
     }

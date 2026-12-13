@@ -107,30 +107,36 @@ struct Gen5IMUBuffer: Equatable {
         }.count
     }
 
+    struct AccelerationFeatures: Codable, Equatable {
+        let magnitudeVariationG: Double
+        let adjacentMagnitudeChangeRMSG: Double?
+    }
+
     struct BlockFeatures: Equatable {
         let magnitudeVariationG: Double
         let adjacentMagnitudeChangeRMSG: Double?
         let meanAngularSpeedDPS: Double
     }
 
-    /// Per-block features only; independent accel/gyro sample counts are kept.
-    /// A one-second block is too short for a reliable gait cadence estimate.
-    var blockFeatures: BlockFeatures? {
-        func magnitudes(_ axes: [[Double]]) -> [Double]? {
-            guard axes.count == 3, let n = axes.first?.count, n > 0,
-                  axes.allSatisfy({ $0.count == n && $0.allSatisfy { $0.isFinite } }) else { return nil }
-            var result: [Double] = []
-            result.reserveCapacity(n)
-            for i in 0..<n {
-                let x = axes[0][i]
-                let y = axes[1][i]
-                let z = axes[2][i]
-                let xy = x * x + y * y
-                result.append(sqrt(xy + z * z))
-            }
-            return result
+    private static func magnitudes(_ axes: [[Double]]) -> [Double]? {
+        guard axes.count == 3, let n = axes.first?.count, n > 0,
+              axes.allSatisfy({ $0.count == n && $0.allSatisfy { $0.isFinite } }) else { return nil }
+        var result: [Double] = []
+        result.reserveCapacity(n)
+        for i in 0..<n {
+            let x = axes[0][i]
+            let y = axes[1][i]
+            let z = axes[2][i]
+            let xy = x * x + y * y
+            result.append(sqrt(xy + z * z))
         }
-        guard let a = magnitudes(accelerationG), let g = magnitudes(angularVelocityDPS) else { return nil }
+        return result
+    }
+
+    // Keep legacy combined-feature arithmetic unchanged. The independent
+    // path below applies its own raw accelerometer quality qualification.
+    private var rawAccelerationFeatures: AccelerationFeatures? {
+        guard let a = Self.magnitudes(accelerationG) else { return nil }
         let mean = a.reduce(0, +) / Double(a.count)
         var squaredDeviation = 0.0
         for value in a {
@@ -143,7 +149,21 @@ struct Gen5IMUBuffer: Equatable {
             return d * d
         }
         let adjacent = changes.isEmpty ? nil : sqrt(changes.reduce(0, +) / Double(changes.count))
-        return BlockFeatures(magnitudeVariationG: variation, adjacentMagnitudeChangeRMSG: adjacent,
+        return AccelerationFeatures(magnitudeVariationG: variation, adjacentMagnitudeChangeRMSG: adjacent)
+    }
+
+    /// Per-block acceleration evidence independent of gyro warmup/rails.
+    /// A missing, clipped or single-sample block cannot establish variation.
+    var accelerationFeatures: AccelerationFeatures? {
+        guard (accelerationG.first?.count ?? 0) > 1, accelRailSampleCount == 0 else { return nil }
+        return rawAccelerationFeatures
+    }
+
+    /// Legacy combined diagnostic; still requires both streams.
+    var blockFeatures: BlockFeatures? {
+        guard let a = rawAccelerationFeatures, let g = Self.magnitudes(angularVelocityDPS) else { return nil }
+        return BlockFeatures(magnitudeVariationG: a.magnitudeVariationG,
+                             adjacentMagnitudeChangeRMSG: a.adjacentMagnitudeChangeRMSG,
                              meanAngularSpeedDPS: g.reduce(0, +) / Double(g.count))
     }
 

@@ -71,6 +71,37 @@ struct Gen5V22Record: Equatable {
             channelRaw: rawBody[120], opaqueTail: Array(rawBody[121..<163]))
     }
 
+    /// Raw tag-6 offsets corroborated by the pinned 50.41.1.0 writer.
+    /// No new calibration, timestamps or availability rules are inferred.
+    /// The last two body bytes remain opaque, not assumed zero padding.
+    struct Tag6WireFields: Equatable {
+        let prefixHalfwordRaw: UInt16
+        let prefixByteRaw: UInt8
+        let accelerationAxesRaw: [[Int16]]
+        let axisActivityCountersRaw: [UInt8]
+        let suffixByteRaw: UInt8
+        let suffixHalfwordRaw: UInt16
+        let opaqueTail: [UInt8]
+
+        /// The inspected writer zero-extends an input byte. Diagnostic only.
+        var suffixHighByteZero: Bool { suffixHalfwordRaw <= 0xFF }
+    }
+
+    var tag6WireFields: Tag6WireFields? {
+        guard rawBody.count == 163, tag == 6, rawBody[0] == 6,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        let axes = [5, 55, 105].map { start in
+            (0..<25).map { Int16(bitPattern: u16(start + 2 * $0)) }
+        }
+        return Tag6WireFields(prefixHalfwordRaw: u16(2), prefixByteRaw: rawBody[4],
+            accelerationAxesRaw: axes, axisActivityCountersRaw: Array(rawBody[155..<158]),
+            suffixByteRaw: rawBody[158], suffixHalfwordRaw: u16(159),
+            opaqueTail: Array(rawBody[161..<163]))
+    }
+
     var queuedOptical: QueuedOptical? {
         // rawBody begins at inner 13 (frame absolute 21).
         guard rawBody.count == 163, rawBody[0] == 9, rawBody[1] == 0,
@@ -107,6 +138,40 @@ struct Gen5V22Record: Equatable {
             }
             return result
         }
+    }
+
+    /// Candidate layout from the pinned 50.41.1.0 tag-3 writer. The
+    /// writer stores 23 deltas per anchor; intervening words are not written
+    /// by that routine. Research-only until packet and version linkage.
+    struct Tag3FirmwareLayout: Equatable {
+        let windows: [OpticalWindow]
+        let unwrittenWordsRaw: [UInt16]
+        let signalWordsRaw: [UInt32]
+        let metadataWordsRaw: [UInt16]
+        let flagsRaw: [UInt8]
+        let opaqueTail: [UInt8]
+    }
+
+    var tag3FirmwareLayout: Tag3FirmwareLayout? {
+        guard rawBody.count == 163, tag == 3, rawBody[0] == 3,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        let windows = [2, 54].map { offset in
+            OpticalWindow(innerOffset: offset + Self.tagOffset,
+                          firstADC: Int32(bitPattern: u32(offset)),
+                          deltas: (0..<23).map { Int16(bitPattern: u16(offset + 4 + 2 * $0)) })
+        }
+        return Tag3FirmwareLayout(windows: windows,
+            unwrittenWordsRaw: [u16(52), u16(104)],
+            signalWordsRaw: (0..<5).map { u32(106 + 4 * $0) },
+            metadataWordsRaw: [u16(126), u16(128), u16(130)],
+            flagsRaw: [rawBody[132], rawBody[133]],
+            opaqueTail: Array(rawBody[134..<163]))
     }
 
     struct TaggedFields: Equatable {

@@ -65,6 +65,34 @@ class TestHeader(unittest.TestCase):
 
 
 class TestV18AuxiliaryDiagnostics(unittest.TestCase):
+    def test_firmware_status_words_from_real_decoder(self):
+        from dataclasses import replace
+        frame = bytearray(REAL_V18)
+        struct.pack_into("<II", frame, 24, 0xA0000140, 0x11223344)
+        frame[74] = 98
+        frame[97:102] = bytes((255, 180, 182, 128, 35))
+        sample = decode_v18(bytes(frame))
+        self.assertEqual(sample.sigproc_status_word_raw, 0xA0000140)
+        self.assertEqual(sample.sigproc_second_status_word_raw, 0x11223344)
+        self.assertEqual(sample.sigproc_sleep_code_raw, 1)
+        self.assertEqual(sample.sigproc_signal_byte_raw, 255)
+        self.assertEqual((sample.quantized_optical_b_raw, sample.quantized_optical_a_raw), (180, 182))
+        self.assertTrue(sample.spo2_reference_98_ambiguous)
+        self.assertEqual(sample.spo2_candidate_pct, 98)
+        self.assertIsNone(sample.available_psnr_b)
+        self.assertEqual(sample.available_psnr_a, 35)
+        self.assertEqual(sample.heart_rate, decode_v18(REAL_V18).heart_rate)
+        self.assertEqual(sample.rr_intervals_ms, decode_v18(REAL_V18).rr_intervals_ms)
+
+        for auxiliary in (None, (), (0,) * 11, (0,) * 13):
+            legacy = replace(sample, auxiliary_diagnostic_bytes=auxiliary)
+            self.assertIsNone(legacy.sigproc_status_word_raw)
+            self.assertIsNone(legacy.sigproc_second_status_word_raw)
+            self.assertIsNone(legacy.sigproc_signal_byte_raw)
+        for invalid in (None, -1, 256):
+            self.assertIsNone(replace(sample, cardiac_flags=invalid).sigproc_status_word_raw)
+        self.assertIsNone(replace(sample, spo2_candidate_raw=None).spo2_reference_98_ambiguous)
+
     def test_reference_counter_source_and_hold_bits(self):
         frame = bytearray(REAL_V18)
         frame[28], frame[73], frame[56] = 0x60, 0xC0, 0x10

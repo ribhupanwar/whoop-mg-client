@@ -79,8 +79,17 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
     var mirroredBandStateRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 13) & 3 } }
     var unmappedCardiacWordLow13Raw: Int? { packedCardiacStateWordRaw.map { $0 & 0x1FFF } }
     var cardiacWordHighBitRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 15) & 1 } }
+    // These are raw views, not proof of a diagnostic stream or its beginning.
+    // The reference writer uses the nibble and may overwrite byte 26.
+    var cardiacWordNibbleRaw: Int? { rawByte(at: 27).map { $0 & 0x0F } }
+    var cardiacWordBit12Raw: Int? { rawByte(at: 27).map { ($0 >> 4) & 1 } }
+    var cardiacWordByte26Raw: Int? { rawByte(at: 26) }
     var cardiacByte24Bit6Raw: Int? { rawByte(at: 24).map { ($0 >> 6) & 1 } }
+    // Legacy raw little-endian view only. The 50.41.1.0 normal writer packs
+    // two separately quantized cardiac candidate slots here, not an RR interval.
     var packedRRRaw: Int? { word(at: 30) }
+    var cardiacCandidateSlot0Raw: Int? { rawByte(at: 30) }
+    var cardiacCandidateSlot1Raw: Int? { rawByte(at: 31) }
     var cardiacStatusRaw: Int? { rawByte(at: 32) }
     var alternateStepCounterRaw: Int? { word(at: 53) }
     var stepOverrideRaw: Int? { rawByte(at: 56) }
@@ -590,3 +599,35 @@ enum V18Decoder {
 // The superseded HistoricalOpticalK21 prototype mislabelled the R21 six-axis
 // motion arrays as optical channels. Use Gen5IMUBuffer with verified framing,
 // route and declared counts. No optical evidence is derived from those arrays.
+
+extension V18Sample {
+    // Reference 50.41.1.0 serializer copies two complete internal words.
+    // Reconstruct from existing persisted fields; no new storage or score gates.
+    // These are distinct from the older statusWord/1/2 at inner[67...72].
+    private func referenceWord(_ bytes: [Int?]) -> UInt32? {
+        guard bytes.count == 4 else { return nil }
+        var word: UInt32 = 0
+        for (index, raw) in bytes.enumerated() {
+            guard let raw, (0...255).contains(raw) else { return nil }
+            word |= UInt32(raw) << (index * 8)
+        }
+        return word
+    }
+
+    var sigprocStatusWordRaw: UInt32? {
+        referenceWord([auxiliaryDiagnostics?.rawByte(at: 24), cardiacFlags,
+                       auxiliaryDiagnostics?.rawByte(at: 26), auxiliaryDiagnostics?.rawByte(at: 27)])
+    }
+    var sigprocSecondStatusWordRaw: UInt32? {
+        referenceWord([hrQualityFlags, heartRateAlt,
+                       auxiliaryDiagnostics?.rawByte(at: 30), auxiliaryDiagnostics?.rawByte(at: 31)])
+    }
+    var sigprocSleepCodeRaw: Int? { sigprocStatusWordRaw.map { Int(($0 >> 29) & 3) } }
+    var sigprocSignalByteRaw: Int? { auxiliaryDiagnostics?.rawByte(at: 97) }
+    var quantizedOpticalBRaw: Int? { auxiliaryDiagnostics?.rawByte(at: 98) }
+    var quantizedOpticalARaw: Int? { auxiliaryDiagnostics?.rawByte(at: 99) }
+
+    /// Reference firmware may emit 98 as an estimate or a zero-baseline fallback.
+    /// This flags ambiguity only, not an invalid sample or a verified fallback.
+    var spo2Reference98Ambiguous: Bool? { spo2CandidateRaw.map { $0 == 98 } }
+}

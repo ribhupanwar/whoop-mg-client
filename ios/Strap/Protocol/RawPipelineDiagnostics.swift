@@ -205,6 +205,8 @@ struct RawByteEvidence: Equatable, Codable {
         var framesSampled = 0
         // Optional so older exported layouts decode without these counters.
         var v18Relationships: V18RelationshipEvidence? = nil
+        // Optional for old exports. Reference writer, not connected firmware identity.
+        var v18FirmwareReference: V18FirmwareReferenceEvidence? = nil
 
         init(offsets: [Int]) {
             self.offsets = offsets
@@ -225,6 +227,8 @@ struct RawByteEvidence: Equatable, Codable {
             if inner.count == 112, inner[0] == 0x2F, inner[1] == 18 {
                 if v18Relationships == nil { v18Relationships = V18RelationshipEvidence() }
                 v18Relationships?.observe(inner)
+                if v18FirmwareReference == nil { v18FirmwareReference = V18FirmwareReferenceEvidence() }
+                v18FirmwareReference?.observe(inner)
             }
         }
     }
