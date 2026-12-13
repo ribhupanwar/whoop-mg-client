@@ -21,9 +21,32 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
     private(set) var oxygenDiagnosticBit7 = 0
     private(set) var oxygenOpaqueCodes = 0
 
+    /// Optional for diagnostics exported before this comparison was added.
+    /// The denominator covers only observations made by this version.
+    struct ZeroFillEvidence: Equatable, Codable {
+        private static let offsets = Array(75...95) + [102, 103, 104, 109, 110, 111]
+        private(set) var frames = 0
+        private(set) var framesWithConflicts = 0
+        private(set) var nonzeroCountsByOffset: [Int: Int] = [:]
+
+        mutating func observe(_ inner: [UInt8]) {
+            frames += 1
+            var conflict = false
+            for offset in Self.offsets where inner[offset] != 0 {
+                nonzeroCountsByOffset[offset, default: 0] += 1
+                conflict = true
+            }
+            if conflict { framesWithConflicts += 1 }
+        }
+    }
+
+    private(set) var zeroFill: ZeroFillEvidence? = nil
+
     mutating func observe(_ inner: [UInt8]) {
         guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return }
         frames += 1
+        if zeroFill == nil { zeroFill = ZeroFillEvidence() }
+        zeroFill?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {
             sleepStateWordMatches += 1
         }
