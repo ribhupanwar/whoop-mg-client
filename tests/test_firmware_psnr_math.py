@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from tools.firmware_psnr_math import (
-    FIRMWARE_SHA256, LOG_EPSILON, NOISE_CONSTANT, ROW1_WORDS, inspect_psnr_math,
+    COEFFICIENT_WORDS, FIRMWARE_SHA256, LOG_EPSILON, NOISE_CONSTANT, ROW1_WORDS, inspect_psnr_math,
 )
 
 
@@ -31,8 +31,18 @@ class FirmwarePSNRMathTests(unittest.TestCase):
         self.assertEqual(obs.power_ratio_raw, 0.0)
         self.assertAlmostEqual(obs.psnr_db_reference, 20 * math.log10(LOG_EPSILON))
 
-    def test_missing_rows_and_wrong_image_rejected(self):
-        for group in (-1, 0, 2, 3, 4, 5, 6, True, 1.0):
+    def test_all_six_rows_and_exact_words(self):
+        common = (0x37D1B717, 0x3875C945, 0x38BCBE62, 0x3F800000)
+        self.assertEqual(COEFFICIENT_WORDS, (common, ROW1_WORDS, common, common, common, common))
+        for group, words in enumerate(COEFFICIENT_WORDS):
+            a, b, c, d = [struct.unpack("<f", struct.pack("<I", w))[0] for w in words]
+            noise = (a*a*125*125 + NOISE_CONSTANT/b*125 + c*c)*d
+            obs = inspect(group, 125, noise*100)
+            self.assertEqual(obs.group_index, group)
+            self.assertAlmostEqual(obs.psnr_db_reference, 20, places=8)
+
+    def test_out_of_range_groups_and_wrong_image_rejected(self):
+        for group in (-1, 6, True, 1.0):
             self.assertIsNone(inspect(group, 1, 1))
         self.assertIsNone(inspect(1, 1, 1, "other"))
 
