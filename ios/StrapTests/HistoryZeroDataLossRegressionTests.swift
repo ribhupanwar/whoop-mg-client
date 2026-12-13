@@ -362,7 +362,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         accounting.observe(frame, onDataCharacteristic: true)
         let evidence = accounting.seal()
         let receipt = HistoryBurstReceipt(device: "paired-band", link: UUID(), capture: "synthetic.strapcap",
-            end: Data(end), frameDigests: evidence.frameDigests, epoch: 1, gaps: gaps, unboundedGaps: false)
+            end: Data(Gen5Frame.padded(end)), frameDigests: evidence.frameDigests, epoch: 1, gaps: gaps, unboundedGaps: false)
         XCTAssertTrue(HistoricalCaptureRecovery.containsBurstReceipt(in: complete, receipt: receipt))
         let otherWire = Data(Gen5Frame.build(sequenceFixtureFrame(index: 41, unix: base + 1, heartRate: 72)))
         let otherBurst = try capture(kind: .chunk, payload: otherWire)
@@ -473,6 +473,30 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         let otherPass = try nextWriter.commitReportingProgress([], token: token,
             burst: .init(receipt: otherDevice, currentFrames: [], archiveCandidates: [], recoveredMarker: false))
         XCTAssertFalse(otherPass.burstCanAcknowledge)
+    }
+
+    func testBurstReceiptFailureRollsBackHistoryAndTokenTogether() throws {
+        let url = directory.appendingPathComponent("receipt-failure.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let receipt = HistoryBurstReceipt(device: "band-a", link: UUID(), capture: "test.strapcap",
+            end: sequenceFixtureEnd(), frameDigests: [Data(repeating: 10, count: 32)],
+            epoch: 1, gaps: [:], unboundedGaps: false)
+        try db.registerCaptureSource(filename: receipt.capture, source: receipt.device)
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &connection), SQLITE_OK)
+        defer { sqlite3_close(connection) }
+        let trigger = """
+            CREATE TRIGGER fail_burst_receipt BEFORE INSERT ON history_burst_receipt
+            BEGIN SELECT RAISE(ABORT, 'synthetic receipt write failure'); END
+            """
+        XCTAssertEqual(sqlite3_exec(connection, trigger, nil, nil, nil), SQLITE_OK)
+        let frame = sequenceFixtureFrame(index: 41, unix: base + 1)
+        let stored = try XCTUnwrap(V18Decoder.decode(frame))
+        XCTAssertThrowsError(try db.commitReportingProgress([stored], token: "0700000000000000",
+            burst: .init(receipt: receipt, currentFrames: [Data(frame)], archiveCandidates: [], recoveredMarker: false)))
+        XCTAssertTrue(try db.samples(from: base, through: base + 2).isEmpty)
+        XCTAssertNil(try db.metadata("last_history_chunk"))
+        XCTAssertNil(try db.pendingBurstReceipt(device: receipt.device, link: receipt.link, end: receipt.end))
     }
 
     func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
