@@ -401,10 +401,10 @@ enum ActivityDetect {
     static func stepRate(_ samples: [V18Sample], at index: Int) -> Double? {
         guard samples.indices.contains(index) else { return nil }
         let lower = max(0, index - stepWindowS - 1)
-        let source = samples[index].auxiliaryDiagnostics?.stepOverrideCandidate
+        let source = samples[index].auxiliaryDiagnostics?.stepOverrideRaw
         var start = index
         while start > lower,
-              samples[start - 1].auxiliaryDiagnostics?.stepOverrideCandidate == source {
+              samples[start - 1].auxiliaryDiagnostics?.stepOverrideRaw == source {
             start -= 1
         }
         return stepRate(samples, at: index, sourceStart: start)
@@ -412,9 +412,9 @@ enum ActivityDetect {
 
     private static func stepCounterSourceStarts(_ samples: [V18Sample]) -> [Int] {
         var start = 0
-        var previous: Bool?
+        var previous: Int?
         return samples.enumerated().map { index, sample in
-            let source = sample.auxiliaryDiagnostics?.stepOverrideCandidate
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
             if index > 0, source != previous { start = index }
             previous = source
             return start
@@ -422,6 +422,11 @@ enum ActivityDetect {
     }
 
     private static func stepRate(_ samples: [V18Sample], at index: Int, sourceStart: Int) -> Double? {
+        // Absent metadata is a legacy archive, not an observed unknown code.
+        // The reference serializer emits only 0 / 0x10. Preserve unsupported
+        // raw codes, but do not interpret their counter as measured cadence.
+        if let source = samples[index].auxiliaryDiagnostics?.stepOverrideRaw,
+           source != 0 && source != 0x10 { return nil }
         if sourceStart <= max(0, index - stepWindowS - 1) {
             return StepCounter.rate(samples, at: index, windowSeconds: stepWindowS)
         }

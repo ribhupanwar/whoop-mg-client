@@ -83,11 +83,14 @@ def _step_rate(
     """
     if not 0 <= i < len(samples):
         return None
+    source = samples[i].auxiliary_byte(56)
+    # Missing legacy metadata differs from a present unsupported source code.
+    if source is not None and source not in (0, 0x10):
+        return None
     lower = max(0, i - STEP_WINDOW_S - 1)
     if source_start is None:
-        source = samples[i].step_override_candidate
         source_start = i
-        while source_start > lower and samples[source_start - 1].step_override_candidate == source:
+        while source_start > lower and samples[source_start - 1].auxiliary_byte(56) == source:
             source_start -= 1
     if source_start <= lower:
         return step_rate(samples, i, window_s=STEP_WINDOW_S, continuous_only=True)
@@ -100,7 +103,7 @@ def _step_counter_source_starts(samples: list[V18Sample]) -> list[int]:
     previous = None
     start = 0
     for i, sample in enumerate(samples):
-        source = sample.step_override_candidate
+        source = sample.auxiliary_byte(56)
         if i and source != previous:
             start = i
         previous = source

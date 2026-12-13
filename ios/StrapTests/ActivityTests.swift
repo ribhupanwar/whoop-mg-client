@@ -353,6 +353,20 @@ final class StepDrivenDetectTests: XCTestCase {
         XCTAssertEqual(sessions[1].startUnix, 4_260)
     }
 
+    func testUnknownCounterSourceIsNotLegacyCadence() {
+        let unknown = (0..<720).map {
+            sample($0, hr: 75, steps: $0 * 3, gait: nil, accel: nil, source: 0x11)
+        }
+        XCTAssertNil(ActivityDetect.stepRate(unknown, at: 719))
+        XCTAssertTrue(ActivityDetect.detect(unknown).isEmpty)
+        XCTAssertEqual(StepCounter.total(unknown), 2157)
+        let mixed = [sample(0, hr: 75, steps: 0, source: 0x11),
+                     sample(1, hr: 75, steps: 3),
+                     sample(2, hr: 75, steps: 6)]
+        XCTAssertNil(ActivityDetect.stepRate(mixed, at: 1))
+        XCTAssertEqual(ActivityDetect.stepRate(mixed, at: 2), 180)
+    }
+
     func testCounterSourceChangesCannotManufactureRunningCadence() {
         let mixed = (0..<720).map {
             sample($0, hr: 75, steps: $0 * 3, gait: nil, accel: nil,

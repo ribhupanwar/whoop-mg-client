@@ -111,6 +111,18 @@ class TestDetectActivities(unittest.TestCase):
         self.assertAlmostEqual(sessions[0].minutes, 22.0, places=6)
         self.assertEqual(sessions[0].kind, "run")
 
+    def test_unknown_counter_source_is_not_legacy_cadence(self):
+        rows = stream(0, 720, 75, accel=None, spm=180, gait=None)
+        for row in rows:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x11,) + (0,) * 3
+        self.assertIsNone(_step_rate(rows, 719))
+        self.assertEqual(detect_activities(rows), [])
+        self.assertEqual(step_total(rows), 2157)
+        mixed = stream(0, 3, 75, spm=180)
+        mixed[0].auxiliary_diagnostic_bytes = (0,) * 8 + (0x11,) + (0,) * 3
+        self.assertIsNone(_step_rate(mixed, 1))
+        self.assertEqual(_step_rate(mixed, 2), 180)
+
     def test_counter_source_changes_cannot_manufacture_running_cadence(self):
         rows = stream(0, 720, 75, accel=None, spm=180, gait=None)
         for i, row in enumerate(rows):
