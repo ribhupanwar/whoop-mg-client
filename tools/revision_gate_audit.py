@@ -91,6 +91,38 @@ def gate(inner: bytes) -> str | None:
     return None
 
 
+def dedicated_imu_layout_comparison(inner: bytes) -> dict[str, str] | None:
+    """Compare two unqualified count spans; never choose a sensor decoder.
+
+    The input is an already CRC-validated padded Gen5 inner. A shape match
+    requires nonzero total counts and exactly the expected four-byte alignment.
+    A longer opaque tail is distinct from an exact match, not invalid wire data.
+    No sample words, inferred units or timestamps are returned.
+    """
+    if not inner or inner[0] not in (0x33, 0x34):
+        return None
+    result = {}
+    for count_offset in (16, 20):
+        start = count_offset + 4
+        name = f"inner_count_{count_offset}_{count_offset + 2}"
+        if len(inner) < start:
+            result[name] = "truncated_header"
+            continue
+        if len(inner) > 65520 or len(inner) % 4:
+            result[name] = "invalid_padded_length"
+            continue
+        accel = int.from_bytes(inner[count_offset:count_offset + 2], "little")
+        gyro = int.from_bytes(inner[count_offset + 2:start], "little")
+        if not (accel or gyro):
+            result[name] = "zero_counts"
+            continue
+        end = start + 6 * (accel + gyro)
+        aligned = (end + 3) & ~3
+        result[name] = ("exact_span" if aligned == len(inner) else
+                        "span_overflow" if aligned > len(inner) else "opaque_suffix")
+    return result
+
+
 class GateAudit:
     """Observation census, not unique seconds, source attribution or DB rows."""
 
@@ -109,6 +141,9 @@ class GateAudit:
         self.excluded_revision_direction = defaultdict(Counter)
         self.v18_excluded = 0
         self.missing_revision_selector = 0
+        self.dedicated_imu_shapes = defaultdict(Counter)
+        self.dedicated_imu_layout_results = defaultdict(Counter)
+        self.dedicated_imu_exclusions = defaultdict(Counter)
 
     def observe(self, frame):
         inner = frame.inner
@@ -124,6 +159,21 @@ class GateAudit:
         direction = getattr(frame, "wire_direction", None) or "unavailable"
         if provenance == "independently_crc_verified":
             self.verified_wire_directions[direction] += 1
+        if inner and inner[0] in (0x33, 0x34):
+            packet = f"0x{inner[0]:02X}"
+            if provenance != "independently_crc_verified":
+                self.dedicated_imu_exclusions[packet][provenance] += 1
+            elif direction != "inbound":
+                self.dedicated_imu_exclusions[packet][f"direction_{direction}"] += 1
+            elif getattr(frame, "characteristic", None) != "fd4b0005_data":
+                self.dedicated_imu_exclusions[packet]["non_data_characteristic"] += 1
+            else:
+                comparison = dedicated_imu_layout_comparison(inner)
+                exact = [name for name, status in comparison.items() if status == "exact_span"]
+                shape = "both" if len(exact) == 2 else exact[0] + "_only" if exact else "neither"
+                self.dedicated_imu_shapes[packet][shape] += 1
+                for name, status in comparison.items():
+                    self.dedicated_imu_layout_results[packet][f"{name}:{status}"] += 1
         if not inner or inner[0] not in (0x2F, 0x2B):
             if inner and provenance == "independently_crc_verified" and direction == "inbound":
                 self.non_revision_transports[f"0x{inner[0]:02X}"] += 1
@@ -176,6 +226,13 @@ class GateAudit:
             "non_revision_transports": dict(self.non_revision_transports),
             "verified_v18_excluded": self.v18_excluded,
             "missing_revision_selector": self.missing_revision_selector,
+            "dedicated_imu_layout_comparison": {
+                "body_schema_verified": False,
+                "scope": "CRC-verified inbound data-characteristic observations; shape only",
+                "exact_span_matches": {k: dict(v) for k, v in self.dedicated_imu_shapes.items()},
+                "layout_results": {k: dict(v) for k, v in self.dedicated_imu_layout_results.items()},
+                "excluded_observations": {k: dict(v) for k, v in self.dedicated_imu_exclusions.items()},
+            },
         }
 
 
@@ -226,6 +283,7 @@ def main(argv=None) -> int:
     print(f"verified wire directions: {result['verified_wire_directions']}")
     print(f"excluded revision direction: {result['excluded_revision_direction']}")
     print(f"non-revision-bearing transports (excluded): {result['non_revision_transports']}")
+    print(f"dedicated IMU shape comparison: {result['dedicated_imu_layout_comparison']}")
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=2), encoding="utf-8")
     return 0

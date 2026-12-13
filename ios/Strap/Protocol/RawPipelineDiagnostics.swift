@@ -419,6 +419,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var rawIMUStartAcknowledged = false
     private(set) var rawIMUStartFailed = false
     private(set) var lastObservedRawIMUUnix: Int?
+    // Phone receipt time is not a band sample timestamp. Optional preserves
+    // compatibility with earlier diagnostic exports.
+    private(set) var lastDedicatedIMUReceiptUnix: Int? = nil
 
     init(
         sessionTag: String = "session-1",
@@ -527,6 +530,14 @@ struct RawPipelineDiagnostics: Equatable, Codable {
                 lastObservedRawIMUUnix = rawIMUUnix
             }
         }
+    }
+
+    /// Dedicated IMU layout is only a candidate. Record arrival separately
+    /// from timestamps decoded from qualified band records.
+    mutating func recordDedicatedIMUCandidate(packetType: UInt8, receivedAtUnix: Int) {
+        guard packetType == 51 || packetType == 52 else { return }
+        recordDecoded(packetType == 51 ? "type51_raw" : "type52_raw")
+        lastDedicatedIMUReceiptUnix = max(lastDedicatedIMUReceiptUnix ?? receivedAtUnix, receivedAtUnix)
     }
 
     mutating func recordRejected(_ reason: String) {
