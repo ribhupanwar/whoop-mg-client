@@ -725,47 +725,39 @@ final class StandardHeartRateTests: XCTestCase {
 }
 
 
-final class HistoricalOpticalK21DecoderTests: XCTestCase {
-    func testRejectsTruncatedOrOversizedBodies() {
-        XCTAssertNil(HistoricalOpticalK21Decoder.decode(body: []))
-        XCTAssertNil(HistoricalOpticalK21Decoder.decode(body: [UInt8](repeating: 0, count: 1243)))
-        XCTAssertNil(HistoricalOpticalK21Decoder.decode(body: [UInt8](repeating: 0, count: 1245)))
-    }
-
-    func testRawOpticalSignalValidityNeverImpliesCalibratedSpo2() {
-        let flat = HistoricalOpticalK21(
-            green: Array(repeating: Array(repeating: Int16(500), count: 100), count: 3),
-            infrared: Array(repeating: Array(repeating: Int16(600), count: 100), count: 3))
-        XCTAssertEqual(flat.signalValidity, .flatline)
-        var variable = flat
-        var green = variable.green
-        green[0][5] = 501
-        variable = HistoricalOpticalK21(green: green, infrared: variable.infrared)
-        XCTAssertEqual(variable.signalValidity, .variable)
-        green[0][5] = Int16.max
-        XCTAssertEqual(HistoricalOpticalK21(green: green, infrared: flat.infrared).signalValidity, .clipped)
-        XCTAssertEqual(HistoricalOpticalK21(green: [], infrared: []).signalValidity, .missing)
-    }
-
-    func testSixChannelsDecodeIndependentlyWithSignedLittleEndian() {
-        var body = [UInt8](repeating: 0, count: 1244)
-        let offsets = [20, 220, 420, 632, 832, 1032]
-        for (channel, offset) in offsets.enumerated() {
-            let value = Int16(channel % 2 == 0 ? -(channel + 1) : channel + 1)
-            let bits = UInt16(bitPattern: value)
-            body[offset] = UInt8(truncatingIfNeeded: bits)
-            body[offset + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+final class HistoricalR21MotionLayoutTests: XCTestCase {
+    func testVerifiedWireR21ContainsCountBoundedIMUNotOpticalChannels() throws {
+        var inner = [UInt8](repeating: 0, count: 1232)
+        inner[0] = 0x2F
+        inner[1] = 21
+        inner[2] = 0x80
+        func put(_ raw: Int16, _ offset: Int) {
+            let bits = UInt16(bitPattern: raw)
+            inner[offset] = UInt8(truncatingIfNeeded: bits)
+            inner[offset + 1] = UInt8(truncatingIfNeeded: bits >> 8)
         }
-        let decoded = HistoricalOpticalK21Decoder.decode(body: body)
-        XCTAssertEqual(decoded?.green.count, 3)
-        XCTAssertEqual(decoded?.infrared.count, 3)
-        XCTAssertEqual(decoded?.green[0][0], -1)
-        XCTAssertEqual(decoded?.green[1][0], 2)
-        XCTAssertEqual(decoded?.green[2][0], -3)
-        XCTAssertEqual(decoded?.infrared[0][0], 4)
-        XCTAssertEqual(decoded?.infrared[1][0], -5)
-        XCTAssertEqual(decoded?.infrared[2][0], 6)
-        XCTAssertEqual(decoded?.infrared[2][99], 0)
+        put(100, 14)
+        put(2, 16)
+        put(100, 620)
+        put(1, 622)
+        put(-4096, 20); put(2048, 22); put(Int16.max, 24)
+        put(4096, 220); put(0, 222)
+        put(4096, 420); put(4096, 422)
+        put(16384, 632); put(Int16.min, 634)
+        let wire = Gen5Frame.build(inner)
+        XCTAssertEqual(wire.count, 1244)
+        XCTAssertNil(Gen5IMUBuffer.decode(wire))
+        let verified = try XCTUnwrap(Gen5Frame.parse(wire))
+        let record = try XCTUnwrap(Gen5IMUBuffer.decode(verified))
+        XCTAssertEqual(record.accelerationG[0], [-1, 0.5])
+        XCTAssertEqual(record.accelerationG[1], [1, 0])
+        XCTAssertEqual(record.accelerationG[2], [1, 1])
+        XCTAssertEqual(record.angularVelocityDPS[0], [1000])
+        XCTAssertEqual(record.angularVelocityDPS[1], [0])
+        XCTAssertEqual(record.angularVelocityDPS[2], [0])
+        var corrupt = wire
+        corrupt[28] ^= 1
+        XCTAssertNil(Gen5Frame.parse(corrupt))
     }
 }
 
