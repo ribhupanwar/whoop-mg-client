@@ -102,3 +102,59 @@ do not substitute that job for new-reference full-archive testing.
 The bridge's arbitrary/new Python test execution is disabled.
 No private fixture, raw health record, or per-record identifier
 was committed or exported.
+
+## Additional sensor status-word validation
+
+Reference writer function file 0x58038 and parent instructions
+0x59fb0..0x59fcc produce three halfwords, output+0x202/204/206,
+serialized at V18 inner 67..72. The low two bits identify group 0/1/2.
+For group 2, a separate byte condition may additionally set 0x04.
+Disabled path at 0x580a0 ORs the prefix with 0x0c00.
+The enabled path packs independent two-bit fields at bits 4..5 and
+6..7, a four-bit field at 8..11, and upper flags from input
++0x21c..0x21f at shifts 12,14,13,15 respectively, truncated to u16.
+No new LED current scale, wavelength, physiological saturation label,
+or physical disabled-state inference is established.
+
+Independently reassembled FD4B0005 raw chunk lines and validated both CRCs:
+* Complete post-firmware-research.log, 50.44.1.0: 124 valid frames,
+  46 V18 occurrences, zero CRC failures, skipped or trailing bytes.
+* Eight 12000-byte windows of archive capture-20261117-073348,
+  offsets 0,400000,1000000,2000000,4000000,6000000,8000000,10000000:
+  144 valid frames, 109 unique V18 records within the sample, zero
+  identity conflicts, CRC failures, skipped or trailing bytes.
+  These windows overlap the earlier documented sample; do not add
+  them to its unique-record census. Partial edge JSONL lines excluded.
+  Historical capture firmware is not independently established.
+
+Across these 46+109 observations all three low-two-bit selectors and
+reference low-nibble prefixes match. Group0 raw words: 0x0b50 (139),
+0x0960 (14), 0x4960 (1), 0x5960 (1). Group1 0x0c01 (155) and
+group2 0x0c06 (155). Both latter groups have the disabled-path
+pattern, not proof that physical optical hardware was disabled.
+Group0 upper nibble is nonzero in two observations. All 155 have
+oxygen code 0, fit code 0 and second status-word bit7 clear.
+
+The routine file 0x64514 loads a float from RAM 0x100ae914, returns
+zero when nonpositive, otherwise clamps 30..210 (upper literal
+0x6456c = 0x43520000), adds 0.5 and converts to an unsigned byte.
+At 0x58c14..0x58c22, one conditional path shifts this byte into
+output+8 bits8..15 and ORs bit7. The other path at 0x58d10..0x58d36
+can set bit7 independently and packs other internal bytes. Therefore
+the presence of bit7 alone is not a validated alternate-HR validity
+gate, and byte29 is not established as respiratory rate. No nonzero
+bit7 observations in these samples; further source tracing needed.
+
+Native V18FirmwareReferenceEvidence.SensorWordEvidence is wired
+through its existing observed historical packet route; own optional
+denominator for older exports. Bounded histograms retain separate
+raw bit slices, count selector/prefix mismatches and disabled-path
+patterns separately from upper flags. No decoder acceptance,
+calibration, production metrics, storage, UI or BLE changes.
+Standalone Linux Swift compiled the exact source blob
+66b0ca05bdcaf7f131508fff559b6f033ff694b5; aggregate histogram regression
+on 155 constructed diagnostic frames, mismatch and wrong-layout
+checks, Codable round trip and legacy-denominator assertions passed.
+The aggregate histogram regression is not a native replay of the
+original raw frames. Added native parsed-inner XCTest; full iOS CI
+remains pending. No private fixture or raw record was committed.
