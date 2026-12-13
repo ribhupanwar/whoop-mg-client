@@ -334,6 +334,40 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(restored.zeroFill?.framesWithConflicts, 1)
     }
 
+    func testFirmwareStatusWordsOnDecodedAndPersistedV18() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner.replaceSubrange(24..<32, with: [0x40, 1, 0, 0xA0, 0x44, 0x33, 0x22, 0x11])
+        inner[74] = 98
+        inner.replaceSubrange(97..<102, with: [255, 180, 182, 128, 35])
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(sample.sigprocStatusWordRaw, 0xA0000140)
+        XCTAssertEqual(sample.sigprocSecondStatusWordRaw, 0x11223344)
+        XCTAssertEqual(sample.sigprocSleepCodeRaw, 1)
+        XCTAssertEqual(sample.sigprocSignalByteRaw, 255)
+        XCTAssertEqual(sample.quantizedOpticalBRaw, 180)
+        XCTAssertEqual(sample.quantizedOpticalARaw, 182)
+        XCTAssertEqual(sample.spo2Reference98Ambiguous, true)
+        XCTAssertEqual(sample.spo2CandidatePct, 98)
+        XCTAssertNil(sample.availablePSNRB)
+        XCTAssertEqual(sample.availablePSNRA, 35)
+        XCTAssertEqual(sample.heartRate, 70)
+
+        let encoded = try JSONEncoder().encode(sample)
+        let restored = try JSONDecoder().decode(V18Sample.self, from: encoded)
+        XCTAssertEqual(restored.sigprocStatusWordRaw, sample.sigprocStatusWordRaw)
+        XCTAssertEqual(restored.sigprocSecondStatusWordRaw, sample.sigprocSecondStatusWordRaw)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "auxiliaryDiagnostics")
+        let old = try JSONDecoder().decode(V18Sample.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.sigprocStatusWordRaw)
+        XCTAssertNil(old.sigprocSecondStatusWordRaw)
+        XCTAssertNil(old.sigprocSignalByteRaw)
+        XCTAssertEqual(old.spo2Reference98Ambiguous, true)
+        XCTAssertEqual(old.heartRate, 70)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
