@@ -675,5 +675,65 @@ class TestV21WireMetadata(unittest.TestCase):
         self.assertIsNone(observe_v21_wire_metadata(_make_v21_type43_inner(count=0)))
 
 
+class TestLiveECGDiagnostics(unittest.TestCase):
+    @staticmethod
+    def inner(revision: int, count: int, leads: int = 0) -> bytearray:
+        inner = bytearray(1572 if revision == 16 else 228)
+        inner[:2] = bytes((0x2B, revision))
+        struct.pack_into("<IIH", inner, 3, 1, 1_800_000_000, 0)
+        struct.pack_into("<H", inner, 21, 0xFFFF)
+        struct.pack_into("<H", inner, 24, count)
+        if revision == 16:
+            inner[1526] = leads
+        return inner
+
+    def test_captured_shapes_and_status_only_do_not_enter_imu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "ecg.jsonl"
+            writer = PrivateJsonlWriter(out)
+            state = BridgeState(writer=writer)
+            imu_events = []
+            state.on_imu_reading = imu_events.append
+            try:
+                for revision, count, leads in (
+                    (16, 0, 0), (16, 245, 10), (16, 496, 10), (16, 500, 11),
+                    (17, 0, 0), (17, 49, 0), (17, 99, 0), (17, 100, 0),
+                ):
+                    state.ingest_notification(
+                        GEN5.data, _build_inbound_gen5_frame(bytes(self.inner(revision, count, leads))))
+            finally:
+                writer.close()
+            summary = state.summary_dict()
+            self.assertEqual(summary["ecg_live_frames_by_revision"], {16: 4, 17: 4})
+            self.assertEqual(summary["ecg_live_samples_by_revision"], {16: 1241, 17: 248})
+            self.assertEqual(summary["ecg_live_r16_lead_pairs"], 31)
+            self.assertEqual(summary["ecg_live_status_only_by_revision"], {16: 1, 17: 1})
+            self.assertEqual(summary["ecg_live_variability_unavailable_by_revision"], {16: 4, 17: 4})
+            self.assertEqual(summary["imu_type43_raw_frames"], 0)
+            self.assertEqual(summary["imu_type43_rejected_frames"], 0)
+            self.assertEqual(imu_events, [])
+            decoded = [row for row in map(json.loads, out.read_text(encoding="utf-8").splitlines())
+                       if row.get("kind") in ("type43_r16", "type43_r17")]
+            self.assertEqual(len(decoded), 8)
+            self.assertTrue(all(row["variability_unavailable"] for row in decoded))
+            self.assertEqual(sum(row["status_only"] for row in decoded), 2)
+
+    def test_malformed_ecg_is_rejected_without_imu_fallback(self) -> None:
+        state = BridgeState()
+        bad_r16_pad = self.inner(16, 500, 11)
+        bad_r16_pad[-1] = 1
+        bad_r17_pad = self.inner(17, 100)
+        bad_r17_pad[-1] = 1
+        for inner in (bad_r16_pad, self.inner(16, 501), self.inner(16, 500, 12),
+                      bad_r17_pad, self.inner(17, 101), self.inner(17, 100)[:-4]):
+            state.ingest_notification(GEN5.data, _build_inbound_gen5_frame(bytes(inner)))
+        summary = state.summary_dict()
+        self.assertEqual(summary["ecg_live_frames_by_revision"], {})
+        self.assertEqual(summary["ecg_live_rejected_by_revision"], {16: 3, 17: 3})
+        self.assertEqual(summary["imu_type43_raw_frames"], 0)
+        self.assertEqual(summary["rejected_frames_by_reason"],
+                         {"r16_live_invalid_structure": 3, "r17_live_invalid_structure": 3})
+
+
 if __name__ == "__main__":
     unittest.main()
