@@ -196,11 +196,17 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         v18Inner[1] = 18
         v18Inner[2] = 0x80
         let unix: UInt32 = 1_768_100_000
-        v18Inner[3] = UInt8(unix & 0xFF)
-        v18Inner[4] = UInt8((unix >> 8) & 0xFF)
-        v18Inner[5] = UInt8((unix >> 16) & 0xFF)
-        v18Inner[6] = UInt8((unix >> 24) & 0xFF)
+        // The sequence is at 3..<7; the sample timestamp is at 7..<11.
+        // A zero timestamp is deliberately rejected by the history pipeline.
+        v18Inner[3] = 1
+        v18Inner[7] = UInt8(unix & 0xFF)
+        v18Inner[8] = UInt8((unix >> 8) & 0xFF)
+        v18Inner[9] = UInt8((unix >> 16) & 0xFF)
+        v18Inner[10] = UInt8((unix >> 24) & 0xFF)
         v18Inner[14] = 62
+        let decodedFixture = try XCTUnwrap(V18Decoder.decode(v18Inner))
+        XCTAssertEqual(decodedFixture.header.recordIndex, 1)
+        XCTAssertEqual(decodedFixture.header.unix, unix)
         let v18Frame = Gen5Frame.build(v18Inner)
 
         var phantomHeader: [UInt8] = [0xAA, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]
