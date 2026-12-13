@@ -337,8 +337,13 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             v21[2] = 0x80
             writeU32(UInt32(100 + offset), into: &v21, offset: 3)
             writeU32(UInt32(baseUnix + offset), into: &v21, offset: 7)
+            v21[13] = 4
+            writeU16(100, into: &v21, offset: 14)
             writeU16(100, into: &v21, offset: 16)
-            writeU16(100, into: &v21, offset: 622)
+            v21[18] = 3
+            writeU16(100, into: &v21, offset: 620)
+            writeU16(offset < 10 ? 0 : 100, into: &v21, offset: 622)
+            v21[624] = 5; v21[625] = 2
             // Z axis = 4096 (+1.0g resting flat) for every sample -> clean magnitude 1.0g & stable zAngle.
             for s in 0..<100 {
                 writeU16(4096, into: &v21, offset: 420 + s * 2)
@@ -444,6 +449,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertGreaterThanOrEqual(band.nativeIMUClassifierReport?.sleepAngleWindows ?? 0, 1,
             "Hydrating >= 240 V21 frames must restore complete 5-minute sleepAngleWindows after relaunch")
         XCTAssertEqual(band.nativeIMUClassifierReport?.sleepPairedSeconds, 250)
+        XCTAssertEqual(band.nativeIMUClassifierReport?.pairedGyroSeconds, 240,
+            "Gyro warmup must not erase independently qualified acceleration after relaunch")
         XCTAssertEqual(band.opticalRRComparison?.opticalRPM ?? 0, 15.0, accuracy: 0.2)
         if ownerConfirmedLegacyReplay {
             XCTAssertEqual(band.durableRevisionFrameCounts[20], 40)

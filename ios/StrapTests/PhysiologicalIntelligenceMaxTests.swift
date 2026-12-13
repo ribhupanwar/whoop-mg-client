@@ -29,8 +29,13 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         v21[2] = 0x80
         writeLE32(seq, into: &v21, offset: 3)
         writeLE32(unix, into: &v21, offset: 7)
+        v21[13] = 4
+        writeLE16(100, into: &v21, offset: 14)
         writeLE16(100, into: &v21, offset: 16)
+        v21[18] = 3
+        writeLE16(100, into: &v21, offset: 620)
         writeLE16(100, into: &v21, offset: 622)
+        v21[624] = 5; v21[625] = 2
         for i in 0..<100 {
             writeLE16(UInt16(bitPattern: accelZRaw), into: &v21, offset: 420 + i * 2)
         }
@@ -158,8 +163,11 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(warmupRecord.gyroRailSampleCount)
         XCTAssertEqual(railRecord.gyroRailSampleCount, 2)
         XCTAssertEqual(railRecord.angularVelocityDPS[0][0], -2000)
-        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(cleanRecord))
-        XCTAssertNil(NativeIMUClassifierEvidence.Second(railRecord))
+        XCTAssertEqual(NativeIMUClassifierEvidence.Second(cleanRecord)?.meanRotation, 0)
+        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(warmupRecord))
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(warmupRecord)?.meanRotation)
+        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(railRecord))
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(railRecord)?.meanRotation)
         let cleanMotion = NativeDeepTelemetry.Motion(cleanRecord)
         let warmupMotion = NativeDeepTelemetry.Motion(warmupRecord)
         let railMotion = NativeDeepTelemetry.Motion(railRecord)

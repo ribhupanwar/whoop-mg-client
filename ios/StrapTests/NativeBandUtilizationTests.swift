@@ -616,7 +616,9 @@ final class NativeBandUtilizationTests: XCTestCase {
         let one = Array(repeating: 1.0, count: 100)
         func block(_ unix: UInt32, index: UInt32? = nil) -> Gen5IMUBuffer {
             Gen5IMUBuffer(version: 21, recordIndex: index ?? unix, unix: unix, rawSubsecond: 0,
-                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                          rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0],
+                                             gyroPrefix: [100, 0, 100, 0, 5, 2, 0, 0, 0, 0, 0, 0]))
         }
         let samples = (100..<400).map { sec in
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: UInt32(sec),

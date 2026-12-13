@@ -91,6 +91,21 @@ struct Gen5IMUBuffer: Equatable {
         return accelRailSampleCount == 0
     }
 
+    /// Independent dense gyroscope qualification. Raw range and bias fields
+    /// are retained; no new scale or bias correction is inferred from them.
+    var hasNominal100HzGyroEvidence: Bool {
+        guard version == 21, rawSubsecond < 32768,
+              let metadata = rawMetadata, metadata.gyroPrefix.count == 12,
+              metadata.gyroODRHz == 100, metadata.gyroCountRaw == 100,
+              angularVelocityDPS.first?.count == 100,
+              gyroRailSampleCount == 0 else { return false }
+        let lower = -2000.0
+        let upper = Double(Int16.max) * (2000.0 / 32768.0)
+        return angularVelocityDPS.allSatisfy { axis in
+            axis.allSatisfy { (lower...upper).contains($0) }
+        }
+    }
+
     /// Count declared gyro vectors containing either signed-Int16 rail.
     /// Both values are exact in the decoder's existing binary-rational scale.
     /// Nil means absent, malformed or nonfinite data, never measured zero.
@@ -326,8 +341,9 @@ struct DedicatedIMURawRecord: Equatable {
 
 
 /// Compact per-second observations for comparing native motion with the
-/// existing classifiers. A dense buffer is required; no imputed seconds.
-/// The mean-axis angle is a GGIR-inspired proxy, not the GGIR classifier.
+/// existing classifiers. A dense accelerometer buffer is required; gyro
+/// qualification is independent. The angle is a GGIR-inspired proxy, not
+/// the GGIR classifier or evidence that the wearer was still.
 struct NativeIMUClassifierEvidence: Equatable {
     struct Second: Equatable {
         let unix: Int
@@ -336,15 +352,11 @@ struct NativeIMUClassifierEvidence: Equatable {
         let zAngle: Double?
         let maxMagnitudeDelta: Double
         let magnitudeVariation: Double
-        let meanRotation: Double
+        let meanRotation: Double?
 
         init?(_ record: Gen5IMUBuffer) {
-            guard record.accelerationG.count == 3,
-                  record.accelerationG.allSatisfy({ $0.count == 100 }),
-                  record.angularVelocityDPS.count == 3,
-                  record.angularVelocityDPS.allSatisfy({ $0.count == 100 }),
-                  record.gyroRailSampleCount == 0,
-                  let features = record.blockFeatures else { return nil }
+            guard record.hasNominal100HzRhythmEvidence,
+                  let features = record.accelerationFeatures else { return nil }
             unix = Int(record.unix)
             recordIndex = record.recordIndex
             subsecond = record.rawSubsecond
@@ -360,7 +372,8 @@ struct NativeIMUClassifierEvidence: Equatable {
             }
             maxMagnitudeDelta = maxDelta
             magnitudeVariation = features.magnitudeVariationG
-            meanRotation = features.meanAngularSpeedDPS
+            meanRotation = record.hasNominal100HzGyroEvidence
+                ? record.blockFeatures?.meanAngularSpeedDPS : nil
             let x = Stats.mean(record.accelerationG[0])
             let y = Stats.mean(record.accelerationG[1])
             let z = Stats.mean(record.accelerationG[2])
@@ -378,6 +391,7 @@ struct NativeIMUClassifierEvidence: Equatable {
         let inactiveSleepWindows: Int
         let activityPairedSeconds: Int
         let activityHRAndMotionSeconds: Int
+        var pairedGyroSeconds: Int = 0
     }
 
     // Store compact values, not high-rate arrays. Bounded per drain.
@@ -427,6 +441,7 @@ struct NativeIMUClassifierEvidence: Equatable {
         guard !rows.isEmpty else { return nil }
         let canonical = HistoricalCaptureRecovery.merged(samples)
         var paired = 0
+        var pairedGyro = 0
         var motionErrors: [Double] = []
         var sleepPairs = 0
         var angleBuckets: [Int: [Double]] = [:]
@@ -437,6 +452,7 @@ struct NativeIMUClassifierEvidence: Equatable {
                   sample.header.recordIndex == imu.recordIndex,
                   sample.header.subsecQ15 == Int(imu.subsecond) else { continue }
             paired += 1
+            if imu.meanRotation != nil { pairedGyro += 1 }
             if let motion = sample.dynamicAccelG, motion.isFinite, motion >= 0 {
                 motionErrors.append(abs(motion - imu.maxMagnitudeDelta))
             }
@@ -465,7 +481,7 @@ struct NativeIMUClassifierEvidence: Equatable {
                       motionMeanAbsoluteDifferenceG: motionErrors.isEmpty ? nil : Stats.mean(motionErrors),
                       sleepPairedSeconds: sleepPairs, sleepAngleWindows: eligible.count,
                       inactiveSleepWindows: inactive, activityPairedSeconds: activityPairs,
-                      activityHRAndMotionSeconds: activityMotion)
+                      activityHRAndMotionSeconds: activityMotion, pairedGyroSeconds: pairedGyro)
     }
 }
 

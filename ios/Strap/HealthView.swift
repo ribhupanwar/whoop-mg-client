@@ -784,10 +784,10 @@ struct HealthView: View {
             }
             if let evidence = store.band.nativeIMUClassifierReport {
                 let error = evidence.motionMeanAbsoluteDifferenceG.map { String(format: "%.4f g", $0) } ?? "—"
-                Text("Paired IMU/R18: \(evidence.pairedSeconds) seconds · motion difference \(error) (\(evidence.motionComparisonSeconds) pairs)")
+                Text("Paired dense acceleration/R18: \(evidence.pairedSeconds)s · motion difference \(error) (\(evidence.motionComparisonSeconds) pairs) · qualified gyro \(evidence.pairedGyroSeconds)s")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
-                Text("Sleep evidence: \(evidence.sleepPairedSeconds) paired seconds · \(evidence.inactiveSleepWindows)/\(evidence.sleepAngleWindows) inactive orientation windows")
+                Text("Sleep evidence: \(evidence.sleepPairedSeconds) paired seconds · \(evidence.inactiveSleepWindows)/\(evidence.sleepAngleWindows) stable acceleration-angle windows (not proof of stillness)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 Text("Activity evidence: \(evidence.activityHRAndMotionSeconds)/\(evidence.activityPairedSeconds) paired HR + movement seconds · research only")
