@@ -766,6 +766,16 @@ class V20DrainQuality:
     saturated_samples: int = 0
     flatline_slots: int = 0
     dark_active_blocks: int = 0
+    # Declared counts, not the fixed capacity of each detector. An empty
+    # detector is not a zero-valued optical sample.
+    declared_samples: int = 0
+    valid_samples: int = 0
+    empty_detector_slots: int = 0
+
+    @property
+    def valid_sample_fraction(self) -> float | None:
+        """Container validity only; rail samples are valid codes, not usable physiology."""
+        return self.valid_samples / self.declared_samples if self.declared_samples else None
 
     def record(self, frame: V20OpticalBuffer) -> None:
         self.frames += 1
@@ -773,10 +783,30 @@ class V20DrainQuality:
             if block.is_dark_block and (block.detector_a.samples or block.detector_b.samples):
                 self.dark_active_blocks += 1
             for slot in (block.detector_a, block.detector_b):
-                self.invalid_samples += sum(sample is None for sample in slot.samples)
+                count = len(slot.samples)
+                invalid = sum(sample is None for sample in slot.samples)
+                self.declared_samples += count
+                self.valid_samples += count - invalid
+                self.invalid_samples += invalid
+                if count == 0:
+                    self.empty_detector_slots += 1
                 self.saturated_samples += slot.saturated_sample_count
                 if slot.is_flatline:
                     self.flatline_slots += 1
+
+    def diagnostic_summary(self) -> dict:
+        """Aggregate counters only; no raw waveform or clinical quality claim."""
+        return {
+            "frames": self.frames,
+            "declared_samples": self.declared_samples,
+            "valid_samples": self.valid_samples,
+            "invalid_samples": self.invalid_samples,
+            "valid_sample_fraction": self.valid_sample_fraction,
+            "saturated_samples": self.saturated_samples,
+            "empty_detector_slots": self.empty_detector_slots,
+            "flatline_slots": self.flatline_slots,
+            "dark_active_blocks": self.dark_active_blocks,
+        }
 
 
 @dataclass
