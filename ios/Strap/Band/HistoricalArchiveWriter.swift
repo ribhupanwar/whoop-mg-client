@@ -202,6 +202,52 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    enum BurstInput {
+        case validated(HistoryBurstReceipt, frames: Set<Data>)
+        case marker(device: String, link: UUID, end: Data)
+    }
+
+    func persistBurst(
+        _ incoming: [V18Sample], token: String, checkpoint: HistoryDatabase.SyncCheckpoint,
+        revisionBatches: [RevisionBatch], input: BurstInput,
+        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void
+    ) {
+        queue.async {
+            let result = Result {
+                let db = try self.open()
+                let receipt: HistoryBurstReceipt
+                let frames: Set<Data>
+                let recoveredMarker: Bool
+                switch input {
+                case .validated(let validated, let v18Frames):
+                    receipt = validated
+                    frames = v18Frames
+                    recoveredMarker = false
+                case .marker(let device, let link, let end):
+                    guard let pending = try db.pendingBurstReceipt(device: device, link: link, end: end) else {
+                        var held = checkpoint
+                        held.lastToken = nil
+                        return try self.commit(incoming, token: nil, checkpoint: held, revisionBatches: revisionBatches)
+                    }
+                    receipt = pending
+                    frames = []
+                    recoveredMarker = true
+                }
+                let candidates: Set<Data>
+                if !receipt.gaps.isEmpty, let directory = self.captureDirectory {
+                    candidates = try HistoricalCaptureRecovery.sequenceCandidates(
+                        directory: directory, inventory: db.allCaptureInventoryEntries(), receipt: receipt)
+                } else {
+                    candidates = []
+                }
+                return try self.commit(incoming, token: token, checkpoint: checkpoint, revisionBatches: revisionBatches,
+                    burst: HistoryDatabase.BurstCommit(receipt: receipt, currentFrames: frames,
+                                                       archiveCandidates: candidates, recoveredMarker: recoveredMarker))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     func samples(from start: Int, through end: Int,
                  completion: @escaping (Result<[V18Sample], Error>) -> Void) {
         queue.async {
@@ -584,7 +630,8 @@ final class HistoricalArchiveWriter {
 
     private func commit(_ incoming: [V18Sample], token: String?,
                         checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
-                        revisionBatches: [RevisionBatch] = []) throws -> HistoryDatabase.CommitProgress {
+                        revisionBatches: [RevisionBatch] = [],
+                        burst: HistoryDatabase.BurstCommit? = nil) throws -> HistoryDatabase.CommitProgress {
         for sample in incoming {
             if let old = pending[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
             pending[sample.unix] = sample
@@ -619,7 +666,8 @@ final class HistoricalArchiveWriter {
                 Array(pending.values),
                 token: token,
                 checkpoint: checkpoint,
-                revisionBatches: orderedRevisionBatches
+                revisionBatches: orderedRevisionBatches,
+                burst: burst
             )
             // PRAGMA data_version excludes commits on this connection.
             // Track inserts and replacements, including out-of-order replay,

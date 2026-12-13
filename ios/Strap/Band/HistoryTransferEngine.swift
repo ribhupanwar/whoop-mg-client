@@ -181,6 +181,34 @@ struct SlotQualitySignature: Equatable {
     }
 }
 
+/// A sequence index is shared by historical revisions, but a frame's
+/// identity includes the revision and full payload. Time bounds prevent using
+/// a durable record from another occurrence of the same sequence index.
+struct HistorySequenceWindow: Equatable, Codable {
+    let lowerUnix: Int
+    let upperUnix: Int
+    var expectedArchiveUnix: Int? = nil
+
+    func matchesArchive(_ unix: Int) -> Bool { expectedArchiveUnix == unix && contains(unix) }
+    func contains(_ unix: Int) -> Bool { lowerUnix < unix && unix < upperUnix }
+}
+
+struct HistoryBurstReceipt: Codable {
+    let device: String
+    let link: UUID
+    let capture: String
+    let end: Data
+    let frameDigests: [Data]
+    let epoch: UInt64
+    let gaps: [UInt32: HistorySequenceWindow]
+    let unboundedGaps: Bool
+
+    static func frameCount(in end: Data) -> Int? {
+        guard end.count >= 21, end[0] == BandPacket.metadata, end[2] == BandPacket.historyEnd else { return nil }
+        return Int(end[9]) | (Int(end[10]) << 8) | (Int(end[11]) << 16) | (Int(end[12]) << 24)
+    }
+}
+
 /// Reboot-safe, wraparound-safe, and cross-version sequence-aware deduplication tracker.
 ///
 /// Uses an O(1) circular ring array (`ringKeys`) instead of `Array.removeFirst()`,
@@ -213,7 +241,10 @@ struct HistoryRecordDedupTracker: Equatable {
     private(set) var richerRetransmissionCount: Int = 0
     private(set) var recoveredGapCount: Int = 0
     private(set) var openSequenceGaps: Set<GapKey> = []
-    private var exceededSequenceGapBudget = false
+    private(set) var gapWindows: [GapKey: HistorySequenceWindow] = [:]
+    private(set) var exceededSequenceGapBudget = false
+    private var frontierUnix: Int?
+    private var revisionFrontiers: [Int: UInt32] = [:]
     private static let maximumTrackedGaps = 8192
 
     var sequenceGapCount: Int { openSequenceGaps.count + (exceededSequenceGapBudget ? 1 : 0) }
@@ -251,61 +282,65 @@ struct HistoryRecordDedupTracker: Equatable {
         recoveredGapCount = 0
         openSequenceGaps.removeAll(keepingCapacity: false)
         exceededSequenceGapBudget = false
+        gapWindows.removeAll(keepingCapacity: false)
+        revisionFrontiers.removeAll(keepingCapacity: false)
+        frontierUnix = nil
         slotsByTime.removeAll(keepingCapacity: false)
         ringKeys = [TimeSlotKey?](repeating: nil, count: maxTrackedSlots)
         ringCursor = 0
     }
 
-    /// Every `0x2F` frame header (`v18`, `v20`, `v21`, `v22`, `v26`, etc.) shares the strap's
-    /// global flash sequence space. Observing non-V18 frame headers prevents misclassifying
-    /// interleaved deep telemetry packets as missing V18 gaps.
-    mutating func observeGlobalSequenceHeader(recordIndex idx: UInt32, unix: Int) {
-        let gapKey = GapKey(epoch: currentEpoch, recordIndex: idx)
-        if openSequenceGaps.remove(gapKey) != nil {
-            recoveredGapCount += 1
-        }
-
-        if let prevHigh = highestRecordIndexInEpoch {
-            let isLikely24BitWrap = prevHigh > 0x00F0_0000 && prevHigh <= 0x00FF_FFFF && idx < 0x0001_0000
-            let isLikely32BitWrap = prevHigh > 0xFFF0_0000 && idx < 0x0010_0000
-            let unixNotEarlier = lastObservedUnix.map { unix >= $0 } ?? true
-            let isRebootReset = idx < prevHigh && (prevHigh - idx) > 32 && unixNotEarlier
-
-            if isLikely24BitWrap || isLikely32BitWrap || isRebootReset {
+    @discardableResult
+    mutating func observeGlobalSequenceHeader(recordIndex idx: UInt32, unix: Int, revision: Int = 18) -> Bool {
+        let previousRevisionIndex = revisionFrontiers[revision]
+        let newerThanPass = lastObservedUnix.map { unix > $0 } ?? true
+        if let previousRevisionIndex, newerThanPass, idx < previousRevisionIndex {
+            let wrap24 = previousRevisionIndex > 0x00F0_0000 && previousRevisionIndex <= 0x00FF_FFFF && idx < 0x0001_0000
+            let wrap32 = previousRevisionIndex > 0xFFF0_0000 && idx < 0x0010_0000
+            if wrap24 || wrap32 || previousRevisionIndex - idx > 32 {
                 currentEpoch &+= 1
                 firmwareResetCount += 1
-                highestRecordIndexInEpoch = idx
-                lastObservedUnix = unix
-                return
+                highestRecordIndexInEpoch = nil
+                frontierUnix = nil
+                revisionFrontiers.removeAll(keepingCapacity: true)
             }
+        }
 
-            if prevHigh < UInt32.max && idx > prevHigh &+ 1 {
-                let delta = Int(idx - prevHigh - 1)
-                if delta > 4_096 || delta > Self.maximumTrackedGaps - openSequenceGaps.count {
-                    // Too much unverified sequence space to prove continuity. Keep raw
-                    // evidence and require a new pass before authorizing a trim.
-                    exceededSequenceGapBudget = true
-                } else {
-                    var gapIndex = prevHigh &+ 1
-                    while gapIndex < idx {
-                        openSequenceGaps.insert(GapKey(epoch: currentEpoch, recordIndex: gapIndex))
-                        if gapIndex == UInt32.max { break }
-                        gapIndex &+= 1
+        let gap = GapKey(epoch: currentEpoch, recordIndex: idx)
+        let recovered = gapWindows[gap]?.contains(unix) == true && resolveGap(gap)
+
+        if let high = highestRecordIndexInEpoch, idx > high, idx - high > 1 {
+            let delta = Int(idx - high - 1)
+            if delta > 4_096 || delta > Self.maximumTrackedGaps - openSequenceGaps.count {
+                exceededSequenceGapBudget = true
+            } else {
+                for index in (high + 1)..<idx {
+                    let key = GapKey(epoch: currentEpoch, recordIndex: index)
+                    openSequenceGaps.insert(key)
+                    if let frontierUnix, frontierUnix < unix {
+                        let expected = unix - frontierUnix == Int(idx - high)
+                            ? frontierUnix + Int(index - high) : nil
+                        gapWindows[key] = HistorySequenceWindow(lowerUnix: frontierUnix, upperUnix: unix,
+                                                               expectedArchiveUnix: expected)
                     }
                 }
             }
-            if idx > prevHigh {
-                highestRecordIndexInEpoch = idx
-            }
-        } else {
+        }
+        if highestRecordIndexInEpoch.map({ idx > $0 }) ?? true {
             highestRecordIndexInEpoch = idx
+            frontierUnix = unix
         }
+        revisionFrontiers[revision] = max(revisionFrontiers[revision] ?? idx, idx)
+        lastObservedUnix = max(lastObservedUnix ?? unix, unix)
+        return recovered
+    }
 
-        if let lastUnix = lastObservedUnix {
-            if unix > lastUnix { lastObservedUnix = unix }
-        } else {
-            lastObservedUnix = unix
-        }
+    @discardableResult
+    mutating func resolveGap(_ key: GapKey) -> Bool {
+        guard openSequenceGaps.remove(key) != nil else { return false }
+        gapWindows[key] = nil
+        recoveredGapCount += 1
+        return true
     }
 
     mutating func evaluate(_ sample: V18Sample) -> Verdict {
@@ -316,10 +351,7 @@ struct HistoryRecordDedupTracker: Equatable {
         let candidateSig = SlotQualitySignature(sample, digest64: digest)
         let key = TimeSlotKey(unix: unix, subsecQ15: UInt16(truncatingIfNeeded: subsec))
 
-        let wasGap = openSequenceGaps.remove(GapKey(epoch: currentEpoch, recordIndex: idx)) != nil
-        if wasGap {
-            recoveredGapCount += 1
-        }
+        let wasGap = observeGlobalSequenceHeader(recordIndex: idx, unix: unix, revision: sample.header.version)
 
         if let existing = slotsByTime[key] {
             if existing.digest64 == digest {
@@ -334,8 +366,6 @@ struct HistoryRecordDedupTracker: Equatable {
             duplicateCount += 1
             return .duplicate
         }
-
-        observeGlobalSequenceHeader(recordIndex: idx, unix: unix)
 
         if let evicted = ringKeys[ringCursor] {
             slotsByTime.removeValue(forKey: evicted)
@@ -391,6 +421,9 @@ struct HistoryBurstFrameAccounting {
         let archivedTypeCounts: [UInt8: Int]
         let unclassifiedTypeCounts: [UInt8: Int]
         let distinctFrames: Int
+        let frameDigests: [Data]
+        let isBareEnd: Bool
+        let v18Frames: Set<Data>
 
         var historicalRecords: Int { archivedTypeCounts[BandPacket.historicalData, default: 0] }
         var hardwareEvents: Int { archivedTypeCounts[BandPacket.hardwareEvent, default: 0] }
@@ -414,10 +447,12 @@ struct HistoryBurstFrameAccounting {
     private static let maximumFrames = 8192
     private(set) var hasOpenBurst = false
     private var boundaryInvalid = false
+    private var hasUnscopedPayload = false
     private var candidateCount = 0
     private var archivedTypeCounts: [UInt8: Int] = [:]
     private var unclassifiedTypeCounts: [UInt8: Int] = [:]
     private var identities: Set<SHA256.Digest> = []
+    private var v18Frames: Set<Data> = []
 
     mutating func begin() {
         // A nested START must not erase an unsealed payload, including
@@ -433,6 +468,10 @@ struct HistoryBurstFrameAccounting {
         guard onDataCharacteristic, let type = inner.first else { return false }
         let role = Self.role(for: type)
         guard hasOpenBurst else {
+            switch role {
+            case .archived, .unclassified: hasUnscopedPayload = true
+            case .excluded: break
+            }
             if type == BandPacket.historicalData { boundaryInvalid = true }
             return false
         }
@@ -453,7 +492,11 @@ struct HistoryBurstFrameAccounting {
         case .archived:
             archivedTypeCounts[type, default: 0] += 1
             // Exact duplicates cannot substitute for a missing distinct packet.
-            identities.insert(SHA256.hash(data: Data(inner)))
+            let payload = Data(inner)
+            identities.insert(SHA256.hash(data: payload))
+            if type == BandPacket.historicalData, inner.count == 112, inner[1] == 18 {
+                v18Frames.insert(payload)
+            }
             return true
         case .unclassified:
             unclassifiedTypeCounts[type, default: 0] += 1
@@ -467,7 +510,10 @@ struct HistoryBurstFrameAccounting {
         let result = Evidence(hasScopedBurst: hasOpenBurst && !boundaryInvalid,
                               archivedTypeCounts: archivedTypeCounts,
                               unclassifiedTypeCounts: unclassifiedTypeCounts,
-                              distinctFrames: identities.count)
+                              distinctFrames: identities.count,
+                              frameDigests: identities.map { Data($0) }.sorted { $0.lexicographicallyPrecedes($1) },
+                              isBareEnd: !hasOpenBurst && !boundaryInvalid && !hasUnscopedPayload && candidateCount == 0,
+                              v18Frames: v18Frames)
         self = Self()
         return result
     }

@@ -303,6 +303,124 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertEqual(dedup.sequenceGapCount, 0)
     }
 
+    func testInterleavedRevisionsWithSharedSlotsDoNotAdvanceBootEpoch() {
+        var tracker = HistoryRecordDedupTracker(deviceIdentifier: "paired-band")
+        tracker.observeGlobalSequenceHeader(recordIndex: 100, unix: base, revision: 18)
+        tracker.observeGlobalSequenceHeader(recordIndex: 140, unix: base + 40, revision: 26)
+        tracker.observeGlobalSequenceHeader(recordIndex: 101, unix: base + 41, revision: 18)
+        tracker.observeGlobalSequenceHeader(recordIndex: 141, unix: base + 42, revision: 26)
+        tracker.observeGlobalSequenceHeader(recordIndex: 141, unix: base + 42, revision: 18)
+        XCTAssertEqual(tracker.firmwareResetCount, 0)
+        XCTAssertEqual(tracker.highestRecordIndexInEpoch, 141)
+        XCTAssertEqual(tracker.sequenceGapCount, 39, "A reused index outside its time window cannot fill the gap")
+    }
+
+    private func sequenceFixtureFrame(index: UInt32, unix: Int, heartRate: UInt8 = 64) -> [UInt8] {
+        var frame = [UInt8](repeating: 0, count: 112)
+        frame[0] = BandPacket.historicalData
+        frame[1] = 18
+        frame[14] = heartRate
+        for offset in 0..<4 {
+            frame[3 + offset] = UInt8(truncatingIfNeeded: index >> (offset * 8))
+            frame[7 + offset] = UInt8(truncatingIfNeeded: unix >> (offset * 8))
+        }
+        return frame
+    }
+
+    private func sequenceFixtureEnd() -> Data {
+        var end = Data(repeating: 0, count: 21)
+        end[0] = BandPacket.metadata
+        end[2] = BandPacket.historyEnd
+        end[9] = 1
+        end[13] = 7
+        return end
+    }
+
+    func testArchiveCandidatesRequireCompleteCRCVerifiedBurstOnHistoryRoute() throws {
+        let frame = sequenceFixtureFrame(index: 41, unix: base + 1)
+        let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
+        let end = Array(sequenceFixtureEnd())
+        let gaps = [UInt32(41): HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2, expectedArchiveUnix: base + 1)]
+        let dataChannel = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+
+        func capture(kind: CaptureRecord.Kind, payload: Data, includeStart: Bool = true) throws -> Data {
+            var bytes = CaptureRecord.fileHeader
+            if includeStart {
+                try CaptureRecord.append(.chunk, channel: dataChannel, seconds: 0,
+                                         payload: Data(Gen5Frame.build(start)), to: &bytes)
+            }
+            try CaptureRecord.append(kind, channel: dataChannel, seconds: 1, payload: payload, to: &bytes)
+            try CaptureRecord.append(.chunk, channel: dataChannel, seconds: 2,
+                                     payload: Data(Gen5Frame.build(end)), to: &bytes)
+            return bytes
+        }
+
+        let wire = Data(Gen5Frame.build(frame))
+        let complete = try capture(kind: .chunk, payload: wire)
+        XCTAssertEqual(HistoricalCaptureRecovery.sequenceCandidates(in: complete, gaps: gaps), [Data(frame)])
+        let mirror = try capture(kind: .frame, payload: Data(frame))
+        XCTAssertTrue(HistoricalCaptureRecovery.sequenceCandidates(in: mirror, gaps: gaps).isEmpty)
+        let noStart = try capture(kind: .chunk, payload: wire, includeStart: false)
+        XCTAssertTrue(HistoricalCaptureRecovery.sequenceCandidates(in: noStart, gaps: gaps).isEmpty)
+        var corruptWire = wire
+        corruptWire[corruptWire.count - 1] ^= 1
+        let damaged = try capture(kind: .chunk, payload: corruptWire)
+        XCTAssertTrue(HistoricalCaptureRecovery.sequenceCandidates(in: damaged, gaps: gaps).isEmpty)
+    }
+
+    func testDeviceScopedBurstReceiptRequiresFullSQLiteIdentityAndExactMarker() throws {
+        let url = directory.appendingPathComponent("sequence.sqlite")
+        let end = sequenceFixtureEnd()
+        let candidate = Data(sequenceFixtureFrame(index: 41, unix: base + 1))
+        let stored = try XCTUnwrap(V18Decoder.decode(Array(candidate)))
+        let differentPayload = Data(sequenceFixtureFrame(index: 41, unix: base + 1, heartRate: 71))
+        let link = UUID()
+        let gaps = [UInt32(41): HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2, expectedArchiveUnix: base + 1)]
+        let receipt = HistoryBurstReceipt(
+            device: "band-a", link: link, capture: "test.strapcap", end: end,
+            frameDigests: [Data(repeating: 10, count: 32)], epoch: 1, gaps: gaps, unboundedGaps: false
+        )
+        let token = "0700000000000000"
+
+        do {
+            let db = try HistoryDatabase(url: url)
+            try db.registerCaptureSource(filename: receipt.capture, source: receipt.device)
+            let held = try db.commitReportingProgress([stored], token: token,
+                burst: .init(receipt: receipt, currentFrames: [], archiveCandidates: [differentPayload], recoveredMarker: false))
+            XCTAssertFalse(held.burstCanAcknowledge)
+            XCTAssertTrue(held.reconciledSequenceIndices.isEmpty)
+        }
+
+        let reopened = try HistoryDatabase(url: url)
+        XCTAssertNil(try reopened.pendingBurstReceipt(device: "band-b", link: link, end: end))
+        XCTAssertNil(try reopened.pendingBurstReceipt(device: "band-a", link: UUID(), end: end))
+        var otherEnd = end
+        otherEnd[3] = 1
+        XCTAssertNil(try reopened.pendingBurstReceipt(device: "band-a", link: link, end: otherEnd))
+        XCTAssertNotNil(try reopened.pendingBurstReceipt(device: "band-a", link: link, end: end))
+        let verified = try reopened.commitReportingProgress([], token: token,
+            burst: .init(receipt: receipt, currentFrames: [], archiveCandidates: [candidate], recoveredMarker: true))
+        XCTAssertTrue(verified.burstCanAcknowledge)
+        XCTAssertEqual(verified.reconciledSequenceIndices, [41])
+        XCTAssertNil(try reopened.pendingBurstReceipt(device: "band-a", link: link, end: end))
+        let repeatMarker = try reopened.commitReportingProgress([], token: token,
+            burst: .init(receipt: receipt, currentFrames: [], archiveCandidates: [candidate], recoveredMarker: true))
+        XCTAssertFalse(repeatMarker.burstCanAcknowledge)
+        let nextCapture = HistoryBurstReceipt(device: "band-a", link: UUID(), capture: "next.strapcap",
+            end: end, frameDigests: receipt.frameDigests, epoch: 1, gaps: gaps, unboundedGaps: false)
+        let nextWriter = try HistoryDatabase(url: url)
+        try nextWriter.registerCaptureSource(filename: nextCapture.capture, source: nextCapture.device)
+        let nextPass = try nextWriter.commitReportingProgress([], token: token,
+            burst: .init(receipt: nextCapture, currentFrames: [], archiveCandidates: [], recoveredMarker: false))
+        XCTAssertTrue(nextPass.burstCanAcknowledge)
+        let otherDevice = HistoryBurstReceipt(device: "band-b", link: UUID(), capture: "other.strapcap",
+            end: end, frameDigests: receipt.frameDigests, epoch: 1, gaps: gaps, unboundedGaps: false)
+        try nextWriter.registerCaptureSource(filename: otherDevice.capture, source: otherDevice.device)
+        let otherPass = try nextWriter.commitReportingProgress([], token: token,
+            burst: .init(receipt: otherDevice, currentFrames: [], archiveCandidates: [], recoveredMarker: false))
+        XCTAssertFalse(otherPass.burstCanAcknowledge)
+    }
+
     func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
         // Precise Double fields (temp 33.400001 vs 33.400002, signalQualityLogVariance) must NOT collide!
         let a = sample(unix: base, index: 1, temp: 33.400001, signalVar: 0.123456789)

@@ -96,6 +96,87 @@ enum HistoricalCaptureRecovery {
             captures: candidates.sorted { $0.filename < $1.filename }, source: source)
     }
 
+    /// Search already attributed captures for gap candidates without importing
+    /// rows or trusting decoded mirrors. Only complete wire-verified bursts may
+    /// contribute candidates. SQLite separately compares every decoded field.
+    static func sequenceCandidates(
+        directory: URL, inventory: [HistoryDatabase.CaptureInventoryEntry],
+        receipt: HistoryBurstReceipt
+    ) throws -> Set<Data> {
+        var remaining = 16 * 1024 * 1024
+        var candidates = Set<Data>()
+        for entry in inventory.lazy.filter({
+            $0.source == receipt.device && $0.sourceConfidence == "explicit_runtime" &&
+            $0.filename != receipt.capture && $0.filename.hasSuffix("." + CaptureRecord.fileExtension)
+        }).prefix(64) {
+            guard remaining > 0, entry.filename == URL(fileURLWithPath: entry.filename).lastPathComponent else { continue }
+            let file = directory.appendingPathComponent(entry.filename)
+            guard let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  info.isRegularFile == true, info.isSymbolicLink != true,
+                  let size = info.fileSize, size > 0, size <= remaining,
+                  entry.fileSize == 0 || entry.fileSize == Int64(size),
+                  let handle = try? FileHandle(forReadingFrom: file) else { continue }
+            defer { try? handle.close() }
+            remaining -= size
+            guard let bytes = try handle.read(upToCount: size), bytes.count == size else { continue }
+            candidates.formUnion(sequenceCandidates(in: bytes, gaps: receipt.gaps))
+        }
+        return candidates
+    }
+
+    static func sequenceCandidates(in bytes: Data, gaps: [UInt32: HistorySequenceWindow]) -> Set<Data> {
+        guard bytes.starts(with: CaptureRecord.fileHeader) else { return [] }
+        var offset = CaptureRecord.fileHeader.count
+        let reassembler = FrameReassembler()
+        var accounting = HistoryBurstFrameAccounting()
+        var pending = Set<Data>()
+        var candidates = Set<Data>()
+        var clean = false
+        while offset < bytes.endIndex {
+            guard case .entry(let record) = CaptureRecord.read(bytes, at: &offset) else { break }
+            // Data notifications are the original wire bytes. Mirrors, control
+            // characteristics and capture markers cannot establish membership.
+            guard record.kind == .chunk,
+                  record.channel.lowercased() == "fd4b0005-cce1-4033-93ce-002d5875f58a" else { continue }
+            let previousDropped = reassembler.droppedBytes
+            let frames = reassembler.feed(record.payload,
+                now: Date(timeIntervalSinceReferenceDate: Double(record.elapsedTicks) / 10_000))
+            let chunkClean = previousDropped == reassembler.droppedBytes
+            if !chunkClean { clean = false }
+            for frame in frames {
+                if frame.count >= 3, frame[0] == BandPacket.metadata {
+                    switch frame[2] {
+                    case BandPacket.historyStart:
+                        accounting.begin()
+                        pending.removeAll(keepingCapacity: true)
+                        clean = chunkClean
+                    case BandPacket.historyEnd:
+                        let transport = accounting.seal()
+                        if clean, transport.hasScopedBurst, transport.unclassifiedFrames == 0,
+                           let count = HistoryBurstReceipt.frameCount(in: Data(frame)),
+                           count > 0, transport.total == count, transport.distinctFrames == count {
+                            candidates.formUnion(pending)
+                        }
+                        pending.removeAll(keepingCapacity: true)
+                        clean = false
+                    default: break
+                    }
+                } else if accounting.observe(frame, onDataCharacteristic: true),
+                          frame.first == BandPacket.historicalData {
+                    guard HistoryDatabase.isPersistableRevisionFrame(frame) else {
+                        clean = false
+                        continue
+                    }
+                    if frame[1] == 18, let sample = V18Decoder.decode(frame),
+                       gaps[sample.header.recordIndex]?.matchesArchive(sample.unix) == true {
+                        pending.insert(Data(frame))
+                    }
+                }
+            }
+        }
+        return candidates
+    }
+
     static func merged(_ samples: [V18Sample]) -> [Int: V18Sample] {
         var result: [Int: V18Sample] = [:]
         for sample in samples {

@@ -1773,6 +1773,11 @@ final class BandLink: NSObject, ObservableObject {
     // for sequence continuity. A subsequent END-only retry of that same token
     // does not by itself demonstrate that the notification producer is dead.
     private var historySequenceRecoveryToken: [UInt8]?
+    private var historyReceiptLink = UUID()
+    private var historyTestPeer: String?
+    private var historyBurstValidationToken: [UInt8]?
+    private var historyRecoveredMarker = false
+    private var historySequenceRetryParked = false
     // Survives ordinary reconnect and cooldown expiry, but not a new band,
     // explicit idle retry or an integrity-qualified completion.
     private var historySilentOffloadFailures = 0
@@ -5222,6 +5227,7 @@ final class BandLink: NSObject, ObservableObject {
         historyAbortReason = nil
         historyAbortRequiresFreshLink = false
         historySequenceRecoveryToken = nil
+        historyReceiptLink = UUID()
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
         historyRestartWork?.cancel()
@@ -5400,6 +5406,7 @@ final class BandLink: NSObject, ObservableObject {
                 historyRepairAttempts = 0
                 historyRepairCooldownUntil = nil
                 historySequenceRecoveryToken = nil
+                historySequenceRetryParked = false
                 historySilentOffloadFailures = 0
                 resetPublishedRevisionTelemetry(incrementGeneration: true)
                 hydrateRevisionEvidenceIfNeeded()
@@ -5668,7 +5675,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRepairCooldownUntil = nil
         if drainStartedAt == nil && historyAbortReason == nil && historyRestartWork == nil {
             historyRepairAttempts = 0
-            historySequenceRecoveryToken = nil
+            historySequenceRetryParked = false
             historySilentOffloadFailures = 0
         }
         requestUrgentSync(reason: .explicitUserSync)
@@ -5739,6 +5746,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRepairAttempts = 0
         historyRepairCooldownUntil = nil
         historySequenceRecoveryToken = nil
+        historySequenceRetryParked = false
         historySilentOffloadFailures = 0
         lastHistorySyncAt = now
         UserDefaults.standard.set(now, forKey: "strap.history.lastComplete.v1")
@@ -5747,7 +5755,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func startDraining(continuing: Bool = false) {
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
-              historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
+              !historySequenceRetryParked, historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
               let peripheral else { return }
         #if canImport(UIKit)
         if !BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
@@ -5961,6 +5969,7 @@ final class BandLink: NSObject, ObservableObject {
         )
         var finalReason = reason
         if disposition.exhausted {
+            historySequenceRetryParked = retainLinkAfterConfirmedAbort && !disposition.reconnect
             let cooldown = HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: historySilentOffloadFailures)
             historyRepairCooldownUntil = Date().addingTimeInterval(cooldown)
             finalReason = historySilentOffloadFailures >= 3
@@ -6032,7 +6041,9 @@ final class BandLink: NSObject, ObservableObject {
         if let cooldown, cooldown > 0 {
             BLEDiagnosticLog.shared.log("history validation: confirmed non-trimming abort; keeping authenticated link during cooldown")
         }
-        scheduleHistoryRestart(connection: connection, generation: generation, delay: cooldown)
+        if !historySequenceRetryParked {
+            scheduleHistoryRestart(connection: connection, generation: generation, delay: cooldown)
+        }
         finishDrain(reason: reason)
     }
 
@@ -6441,6 +6452,8 @@ final class BandLink: NSObject, ObservableObject {
         // A new independently validated pass must not inherit stale token/ACK state.
         transferIntegrityTracker.reset()
         historyBurstAccounting = HistoryBurstFrameAccounting()
+        historyBurstValidationToken = nil
+        historyRecoveredMarker = false
         historicalRecordFrames = 0
         burstUniqueValidatedCount = 0
         burstCorruptBytes = false
@@ -6472,6 +6485,7 @@ final class BandLink: NSObject, ObservableObject {
         historyDurableRecords = 0
         missingPacketCount = 0
         sequenceGapCount = 0
+        packetGapCount = 0
         richerRetransmissionCount = 0
         incompleteHistoryReason = nil
         performanceMetrics.receivedRecords = 0
@@ -6637,7 +6651,7 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             if let incident = HistorySyncPolicy.emptyCompletionIncident(
-                historicalFrames: historicalRecordFrames, reportedPages: historyRangePages,
+                historicalFrames: historyRecoveredMarker ? max(1, historicalRecordFrames) : historicalRecordFrames, reportedPages: historyRangePages,
                 recoveringSilentOffload: historySilentOffloadFailures > 0
             ) {
                 recordHistoryOffloadIncident(incident)
@@ -6956,7 +6970,10 @@ final class BandLink: NSObject, ObservableObject {
         if let active { central.cancelPeripheralConnection(active) }
     }
 
-    private func persistHistoryChunk(token: [UInt8], writer: CaptureWriter, allowHardwareAck: Bool = true) {
+    private func persistHistoryChunk(
+        token: [UInt8], writer: CaptureWriter, allowHardwareAck: Bool = false,
+        burst: HistoricalArchiveWriter.BurstInput? = nil
+    ) {
         let tokenHex = token.map { String(format: "%02x", $0) }.joined()
         BLEDiagnosticLog.shared.log("historyChunk start token=\(tokenHex) allowAck=\(allowHardwareAck) gen=\(linkGeneration)")
         guard !historyPersistenceStalled || !allowHardwareAck else { return }
@@ -7012,45 +7029,22 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             let revisionHandoff = self.snapshotPendingRevisionBatchesForArchiveEnqueue()
-            if let tokenStr = checkpointToken {
-                self.archiveWriter.persistChunkReportingProgress(
-                    incoming,
-                    token: tokenStr,
-                    checkpoint: syncCheckpoint,
-                    revisionBatches: revisionHandoff.batches
-                ) { [weak self] result in
-                    self?.handlePersistChunkResult(
-                        result,
-                        incoming: incoming,
-                        token: token,
-                        chunkStart: chunkStart,
-                        chunkEnd: chunkEnd,
-                        generation: generation,
-                        writer: writer,
-                        allowHardwareAck: allowHardwareAck,
-                        revisionHandoff: revisionHandoff
-                    )
-                }
+            let completion: (Result<HistoryDatabase.CommitProgress, Error>) -> Void = { [weak self] result in
+                self?.handlePersistChunkResult(
+                    result, incoming: incoming, token: token, chunkStart: chunkStart, chunkEnd: chunkEnd,
+                    generation: generation, writer: writer, burst: burst, revisionHandoff: revisionHandoff
+                )
+            }
+            if let burst, let tokenStr = checkpointToken {
+                self.archiveWriter.persistBurst(
+                    incoming, token: tokenStr, checkpoint: syncCheckpoint,
+                    revisionBatches: revisionHandoff.batches, input: burst, completion: completion
+                )
             } else {
-                // Persist received valid rows from incomplete/unvalidated bursts WITHOUT
-                // advancing `last_history_chunk` or sending a destructive hardware ACK.
                 self.archiveWriter.persistRecordsReportingProgress(
-                    incoming,
-                    checkpoint: syncCheckpoint,
-                    revisionBatches: revisionHandoff.batches
-                ) { [weak self] result in
-                    self?.handlePersistChunkResult(
-                        result,
-                        incoming: incoming,
-                        token: token,
-                        chunkStart: chunkStart,
-                        chunkEnd: chunkEnd,
-                        generation: generation,
-                        writer: writer,
-                        allowHardwareAck: false,
-                        revisionHandoff: revisionHandoff
-                    )
-                }
+                    incoming, checkpoint: syncCheckpoint, revisionBatches: revisionHandoff.batches,
+                    completion: completion
+                )
             }
         }
     }
@@ -7063,7 +7057,7 @@ final class BandLink: NSObject, ObservableObject {
         chunkEnd: Int,
         generation: Int,
         writer: CaptureWriter,
-        allowHardwareAck: Bool,
+        burst: HistoricalArchiveWriter.BurstInput?,
         revisionHandoff: RevisionHandoff
     ) {
         switch result {
@@ -7073,8 +7067,23 @@ final class BandLink: NSObject, ObservableObject {
             self.completeRevisionHandoff(revisionHandoff, succeeded: false)
         }
         guard self.historySyncGeneration == generation, self.captureWriter === writer else { return }
+        if burst != nil { historyBurstValidationToken = nil }
         switch result {
         case .success(let progress):
+            if case .validated(let receipt, _) = burst {
+                for index in progress.reconciledSequenceIndices {
+                    let key = HistoryRecordDedupTracker.GapKey(epoch: receipt.epoch, recordIndex: index)
+                    if recordDedupTracker.gapWindows[key] == receipt.gaps[index] {
+                        recordDedupTracker.resolveGap(key)
+                    }
+                }
+                refreshSequenceDiagnostics()
+            } else if case .marker = burst, let remaining = progress.remainingBurstSequenceGaps {
+                sequenceGapCount = remaining
+                packetGapCount = missingPacketCount + remaining
+                performanceMetrics.sequenceGapCount = remaining
+                performanceMetrics.recoveredPacketCount += progress.reconciledSequenceIndices.count
+            }
             self.syncRecoveryAuditState()
             if progress.changed > 0 || revisionHandoff.hasBatches {
                 self.archiveRevisionCounter += 1
@@ -7101,12 +7110,23 @@ final class BandLink: NSObject, ObservableObject {
                 }
             }
 
-            guard allowHardwareAck, !self.revisionPersistenceFailed else {
+            guard burst != nil, progress.burstCanAcknowledge, !self.revisionPersistenceFailed,
+                  sequenceGapCount == 0, !transferIntegrityTracker.hasUnrecoverableMissing else {
                 // Critical invariant: incomplete or unvalidated bursts persist locally
                 // WITHOUT issuing destructive hardware trim ACK (0x17).
                 publishDurableChunk()
                 self.pendingHistoryFlushes -= 1
-                self.finishCompletedDrainIfReady()
+                if burst != nil, peripheral != nil, !historyPersistenceStalled {
+                    let reason = sequenceGapCount > 0
+                        ? "Unresolved historical sequence gaps"
+                        : "Could not verify persisted history burst"
+                    transferIntegrityTracker.markTokenPersistenceOrAckFailed(token, reason: reason)
+                    incompleteHistoryReason = recordDedupTracker.openGapSummary.map { "Unresolved sequence gaps: \($0)" } ?? reason
+                    historySequenceRecoveryToken = token
+                    recoverHistoryTransfer(reason: reason, retainLinkAfterConfirmedAbort: !revisionPersistenceFailed)
+                } else {
+                    self.finishCompletedDrainIfReady()
+                }
                 return
             }
             guard !self.historyPersistenceStalled, writer.acceptsWrites else {
@@ -7116,6 +7136,11 @@ final class BandLink: NSObject, ObservableObject {
                 self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(token, reason: "Capture writer stalled before ACK")
                 self.finishCompletedDrainIfReady()
                 return
+            }
+            historySequenceRecoveryToken = nil
+            if case .marker = burst {
+                historyRecoveredMarker = true
+                incompleteHistoryReason = nil
             }
             let acknowledgedDelta = incoming.count
             let ackQueuedAt = Date()
@@ -7624,6 +7649,23 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private func refreshSequenceDiagnostics() {
+        let gaps = recordDedupTracker.sequenceGapCount
+        let totalRecovered = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+        performanceMetrics.recoveredPacketCount = totalRecovered
+        guard sequenceGapCount != gaps else { return }
+        sequenceGapCount = gaps
+        packetGapCount = missingPacketCount + gaps
+        performanceMetrics.sequenceGapCount = gaps
+        if let summary = recordDedupTracker.openGapSummary {
+            hasIncompleteHistory = true
+            UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+            incompleteHistoryReason = "Unresolved sequence gaps: " + summary
+        } else {
+            incompleteHistoryReason = transferIntegrityTracker.incompleteReason
+        }
+    }
+
     private func handleFrame(_ inner: [UInt8], uuid: CBUUID,
                              captureNotificationTime: Double?, rawNotificationTime: Double?,
                              decodedHistory: HistoryNotificationDecoder.Frame? = nil) {
@@ -7809,13 +7851,9 @@ final class BandLink: NSObject, ObservableObject {
                     | (UInt32(inner[5]) << 16) | (UInt32(inner[6]) << 24)
                 let globalUnix = Int(UInt32(inner[7]) | (UInt32(inner[8]) << 8)
                     | (UInt32(inner[9]) << 16) | (UInt32(inner[10]) << 24))
-                let prevGaps = recordDedupTracker.sequenceGapCount
-                recordDedupTracker.observeGlobalSequenceHeader(recordIndex: globalIdx, unix: globalUnix)
-                if recordDedupTracker.sequenceGapCount != prevGaps {
-                    sequenceGapCount = recordDedupTracker.sequenceGapCount
-                    performanceMetrics.sequenceGapCount = sequenceGapCount
-                }
-                performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                recordDedupTracker.observeGlobalSequenceHeader(
+                    recordIndex: globalIdx, unix: globalUnix, revision: Int(inner[1]))
+                refreshSequenceDiagnostics()
             }
             // Waveform reconstruction and optical scoring use committed evidence.
             if revisionIsVerified, inner[1] == 20 || inner[1] == 26 {
@@ -7863,7 +7901,8 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 return
             }
-            guard let sample = decodedHistory == nil ? V18Decoder.decode(inner) : decodedHistory?.sample else {
+            guard inner.count == 112,
+                  let sample = decodedHistory == nil ? V18Decoder.decode(inner) : decodedHistory?.sample else {
                 pendingHistoryUndecodableFrames += 1
                 unknownRecordCount += 1
                 ingestQuarantineLedger.recordUndecodedFrame(reason: .invalidVersion)
@@ -7873,8 +7912,8 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             pendingPipelineDiagnostics.recordDecoded("v18")
-            let prevGapCount = recordDedupTracker.sequenceGapCount
             let dedupVerdict = recordDedupTracker.evaluate(sample)
+            refreshSequenceDiagnostics()
             switch dedupVerdict {
             case .duplicate:
                 duplicatePacketCount = recordDedupTracker.duplicateCount
@@ -7887,25 +7926,8 @@ final class BandLink: NSObject, ObservableObject {
                 richerRetransmissionCount = recordDedupTracker.richerRetransmissionCount
                 performanceMetrics.richerRetransmissionCount = richerRetransmissionCount
                 burstUniqueValidatedCount += 1
-            case .acceptNew(_, let resolvedPreviousGap):
+            case .acceptNew:
                 burstUniqueValidatedCount += 1
-                if resolvedPreviousGap {
-                    performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
-                }
-                let newGapCount = recordDedupTracker.sequenceGapCount
-                if newGapCount != prevGapCount {
-                    sequenceGapCount = newGapCount
-                    packetGapCount = missingPacketCount + sequenceGapCount
-                    performanceMetrics.sequenceGapCount = sequenceGapCount
-                    if newGapCount > prevGapCount {
-                        hasIncompleteHistory = true
-                        UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
-                        incompleteHistoryReason = recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
-                    } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0 {
-                        incompleteHistoryReason = nil
-                    }
-                    BLEDiagnosticLog.shared.log("history sequence gapCount=\(sequenceGapCount) recovered=\(recordDedupTracker.recoveredGapCount) idx=\(sample.header.recordIndex)")
-                }
             }
             guard capturedSamples.retainedCount < Self.historyPassRecordLimit,
                   capturedSamples.append(sample) else {
@@ -7963,6 +7985,24 @@ final class BandLink: NSObject, ObservableObject {
                 burstUniqueValidatedCount = 0
                 burstCorruptBytes = false
 
+                let bareRetry = transport.isBareEnd && expected > 0 && !hadCorrupt && burstUndecodable == 0
+                if historyBurstValidationToken == token, bareRetry { return }
+                if historyBurstValidationToken != nil, !bareRetry {
+                    recoverHistoryTransfer(reason: "Overlapping history burst while validating the prior token")
+                    return
+                }
+                let connectedDevice = peripheral?.identifier.uuidString ?? historyTestPeer
+                let verifiedDevice = connectedDevice.flatMap { $0 == activeRevisionDeviceID && hrBondConfirmed ? $0 : nil }
+                if bareRetry, historySequenceRecoveryToken == token, let device = verifiedDevice,
+                   let writer = captureWriter, !historyPersistenceStalled, pendingHistoryFlushes == 0,
+                   historicalRecordFrames == 0, capturedSamples.count == lastChunkCount,
+                   !transferIntegrityTracker.hasUnrecoverableMissing {
+                    historyBurstValidationToken = token
+                    persistHistoryChunk(token: token, writer: writer, allowHardwareAck: true,
+                                        burst: .marker(device: device, link: historyReceiptLink, end: Data(inner)))
+                    return
+                }
+
                 let endDecision = transferIntegrityTracker.noteHistoryEnd(
                     token: token,
                     declaredExpectedFrames: expected,
@@ -8002,19 +8042,25 @@ final class BandLink: NSObject, ObservableObject {
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
-                    let continuityVerified = recordDedupTracker.sequenceGapCount == 0 &&
-                        !transferIntegrityTracker.hasUnrecoverableMissing
-                    persistHistoryChunk(token: token, writer: writer,
-                                        allowHardwareAck: allowHardwareAck && continuityVerified)
-                    if !continuityVerified, peripheral != nil {
-                        let sequenceOnly = allowHardwareAck && recordDedupTracker.sequenceGapCount > 0 &&
-                            !transferIntegrityTracker.hasUnrecoverableMissing && !historyPersistenceStalled
-                        historySequenceRecoveryToken = sequenceOnly ? token : nil
-                        recoverHistoryTransfer(reason: "unresolved historical sequence gap",
-                                               retainLinkAfterConfirmedAbort: sequenceOnly)
-                    } else if continuityVerified {
-                        historySequenceRecoveryToken = nil
+                    guard allowHardwareAck, let device = verifiedDevice,
+                          !transferIntegrityTracker.hasUnrecoverableMissing, !historyPersistenceStalled else {
+                        persistHistoryChunk(token: token, writer: writer)
+                        if peripheral != nil { recoverHistoryTransfer(reason: "Unverified history burst or device") }
+                        return
                     }
+                    let currentEpoch = recordDedupTracker.currentEpoch
+                    var gaps: [UInt32: HistorySequenceWindow] = [:]
+                    for (key, window) in recordDedupTracker.gapWindows where key.epoch == currentEpoch {
+                        gaps[key.recordIndex] = window
+                    }
+                    let receipt = HistoryBurstReceipt(
+                        device: device, link: historyReceiptLink, capture: writer.url.lastPathComponent,
+                        end: Data(inner), frameDigests: transport.frameDigests, epoch: currentEpoch, gaps: gaps,
+                        unboundedGaps: gaps.count != recordDedupTracker.sequenceGapCount
+                    )
+                    historyBurstValidationToken = token
+                    persistHistoryChunk(token: token, writer: writer, allowHardwareAck: true,
+                                        burst: .validated(receipt, frames: transport.v18Frames))
                 }
             } else if inner[2] == 3, drainStartedAt != nil {
                 // Completion can be delivered before the queued ATT callback.
@@ -8846,6 +8892,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func beginAuthenticatedHistoricalDrainForTesting() {
+        historyTestPeer = preferredBandID
         hrBondConfirmed = true
         status = .draining
         transportLifecycle = .ready
