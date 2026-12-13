@@ -276,23 +276,23 @@ final class HistoryDatabaseTests: XCTestCase {
         var reuse: [Bool] = []
         let cancelled = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190, calendar: calendar,
                                               analyzedSleepSessions: [], analysisCache: cache,
-                                              shouldContinue: { progress.count < 3 }) {
+                                              shouldContinue: { progress.count < 3 }, progress: {
             completed, _, reused in
             progress.append(completed)
             reuse.append(reused)
-        }
+        })
         XCTAssertEqual(cancelled.count, 3)
         XCTAssertEqual(progress, [1, 2, 3])
         XCTAssertEqual(reuse, [true, true, false])
         progress = []
         reuse = []
         let result = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190, calendar: calendar,
-                                           analyzedSleepSessions: [], analysisCache: cache) {
+                                           analyzedSleepSessions: [], analysisCache: cache, progress: {
             completed, total, reused in
             XCTAssertEqual(total, 4)
             progress.append(completed)
             reuse.append(reused)
-        }
+        })
         XCTAssertEqual(progress, [1, 2, 3, 4])
         XCTAssertEqual(reuse, [true, true, true, false])
         XCTAssertEqual(result.count, 4)
@@ -338,29 +338,29 @@ final class HistoryDatabaseTests: XCTestCase {
         let cache = try HistoryAnalysisCache(url: url)
         var reuse: [Bool] = []
         let first = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190,
-                                          calendar: calendar, analyzedSleepSessions: [], analysisCache: cache) {
+                                          calendar: calendar, analyzedSleepSessions: [], analysisCache: cache, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false])
         reuse = []
         let resumed = try HistoryAnalysisCache(url: url)
         let second = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190,
-                                           calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed) {
+                                           calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(second, first)
         XCTAssertEqual(reuse, [true])
         reuse = []
         _ = DailyAnalysis.metrics(from: rows, sex: .female, maxHR: 190,
-                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed) {
+                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false])
         reuse = []
         _ = DailyAnalysis.metrics(from: rows + [historySample(start + 601)], sex: .female, maxHR: 190,
-                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed) {
+                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false])
     }
 
@@ -475,9 +475,9 @@ final class HistoryDatabaseTests: XCTestCase {
         changed[0] = historySample(midnight - 300, hr: 70, rr: [850, 900])
         var reuse: [Bool] = []
         _ = DailyAnalysis.metrics(from: changed, sex: .male, maxHR: 190,
-                                  calendar: calendar, analyzedSleepSessions: [session], analysisCache: cache) {
+                                  calendar: calendar, analyzedSleepSessions: [session], analysisCache: cache, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false, false], "Today's overnight HRV depends on yesterday's part of the night")
     }
 
