@@ -111,6 +111,51 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         }
     }
 
+    /// Quantized signal-classifier output (reference byte 32), not a
+    /// calibrated probability. The reference model compares against 240
+    /// only on a specific internal path; never gate HR or RR on this byte.
+    struct ClassifierEvidence: Equatable, Codable {
+        struct Group: Equatable, Codable {
+            private(set) var frames = 0
+            private(set) var framesWithDeclaredRRInRange = 0
+            private(set) var framesWithBothPSNRAvailable = 0
+            private(set) var framesWithNonzeroHR = 0
+
+            mutating func observe(_ inner: [UInt8]) {
+                frames += 1
+                let count = Int(inner[15])
+                if (1...4).contains(count) {
+                    for index in 0..<count {
+                        let offset = 16 + index * 2
+                        let raw = UInt16(inner[offset]) | (UInt16(inner[offset + 1]) << 8)
+                        if (200...3000).contains(Int(raw)) {
+                            framesWithDeclaredRRInRange += 1
+                            break
+                        }
+                    }
+                }
+                if inner[100] != 0x80 && inner[101] != 0x80 { framesWithBothPSNRAvailable += 1 }
+                if inner[14] != 0 { framesWithNonzeroHR += 1 }
+            }
+        }
+
+        private(set) var countsByCode: [Int: Int] = [:]
+        private(set) var below240 = Group()
+        private(set) var atLeast240 = Group()
+        var frames: Int { below240.frames + atLeast240.frames }
+
+        mutating func observe(_ inner: [UInt8]) {
+            guard inner.count == 112, inner[0] == 0x2f, inner[1] == 18 else { return }
+            let code = Int(inner[32])
+            countsByCode[code, default: 0] += 1
+            if code < 240 { below240.observe(inner) }
+            else { atLeast240.observe(inner) }
+        }
+    }
+
+    // Optional, preserving legacy exports and an independent denominator.
+    private(set) var classifier: ClassifierEvidence? = nil
+
     // Own denominator: older diagnostic exports did not collect this evidence.
     private(set) var sensorWords: SensorWordEvidence? = nil
 
@@ -126,6 +171,8 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         strapFit?.observe(inner)
         if sensorWords == nil { sensorWords = SensorWordEvidence() }
         sensorWords?.observe(inner)
+        if classifier == nil { classifier = ClassifierEvidence() }
+        classifier?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {
             sleepStateWordMatches += 1
         }
