@@ -6643,7 +6643,11 @@ final class BandLink: NSObject, ObservableObject {
     private func finishDrain(reason: String = "interrupted", restoreConnectedState: Bool = true) {
         guard drainStartedAt != nil else { return }
         let generation = historySyncGeneration
+        let connection = connectionGeneration
         let clockRevision = historyClock.revision
+        let reportedRangePages = historyRangePages
+        let reportedStrapNewest = strapReportedNewestUnix
+        let emptyFrontierCandidateUnix = newestInsertedThisPass ?? continuationFrontier ?? retainedHistoricalSamples.last?.unix
         let finishedAt = Date()
         sampleHistoryProcessFootprint(finishing: true)
         transferResourcesAtStart = nil
@@ -6793,11 +6797,28 @@ final class BandLink: NSObject, ObservableObject {
                         && !self.revisionPersistenceFailed
                         && self.pendingRevisionEntries.isEmpty
                         && integrityClean
-                    if completed, persistClean, self.historySyncGeneration == generation {
+                    let emptyConfirmed = HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+                        now: Date(),
+                        completed: completed && self.historicalRecordFrames == 0,
+                        persistClean: persistClean,
+                        integrityClean: integrityClean,
+                        generationMatches: self.historySyncGeneration == generation,
+                        connectionMatches: self.connectionGeneration == connection,
+                        clockRevisionMatches: self.historyClock.revision == clockRevision,
+                        authenticated: self.peripheral == nil || (self.isConnected && self.hrBondConfirmed),
+                        reportedPages: reportedRangePages,
+                        strapReportedNewestUnix: reportedStrapNewest,
+                        durableFrontierUnix: emptyFrontierCandidateUnix ?? self.retainedHistoricalSamples.last?.unix
+                    )
+                    if emptyConfirmed {
                         self.recordCompletedHistorySync()
+                    } else if completed && self.historicalRecordFrames == 0 {
+                        BLEDiagnosticLog.shared.log(
+                            "history empty-drain NOT confirmed current: frontier=\(emptyFrontierCandidateUnix ?? 0) pages=\(reportedRangePages ?? -1) strapNewest=\(reportedStrapNewest ?? 0)"
+                        )
                     }
                     self.updateHistoryResearchAvailability()
-                    self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: completed && persistClean)
+                    self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: completed && persistClean && (self.historicalRecordFrames > 0 || emptyConfirmed))
                     self.resumePendingForegroundHistory()
                 }
             } else {

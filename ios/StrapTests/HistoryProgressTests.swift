@@ -90,6 +90,57 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(105, queued: 24, written: 70, accepted: 80), .firstFrame)
     }
 
+    func testEmptyDrainRecentFrontierConfirmationRequiresRecentFrontierClockAndZeroBacklog() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let recent = Int(now.timeIntervalSince1970) - 1800
+        let stale = Int(now.timeIntervalSince1970) - 72 * 3600
+
+        XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
+            durableFrontierUnix: recent
+        ))
+        // Stale or absent durable frontier must never confirm up-to-date.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
+            durableFrontierUnix: stale
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
+            durableFrontierUnix: nil
+        ))
+        // Contradictory backlog or clock/generation mismatch must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 5, strapReportedNewestUnix: recent,
+            durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: false,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
+            durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: false, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
+            durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent + 300,
+            durableFrontierUnix: recent
+        ))
+    }
+
     func testMatchingPendingRangeDoesNotSettleOrReleaseFallback() {
         let start = Date(timeIntervalSince1970: 1_000)
         var range = HistoryRangePreflight(queuedAt: start)

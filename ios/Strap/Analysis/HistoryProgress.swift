@@ -177,6 +177,40 @@ enum HistorySyncPolicy {
         return nil
     }
 
+    /// Maximum age of the newest durably stored record allowed to treat an
+    /// empty `HISTORY_COMPLETE` pass as "up to date" (OpenStrap/edge#1154).
+    static let recentEmptyFrontierMaxAgeSeconds: TimeInterval = 36 * 3600
+
+    /// Correlated empty-drain confirmation: only confirm the durable archive as
+    /// current when generation/connection/clock match, zero backlog or gaps exist,
+    /// zero unsaved records remain, and the durable frontier is sufficiently recent.
+    static func canConfirmEmptyDrainAsUpToDate(
+        now: Date,
+        completed: Bool,
+        persistClean: Bool,
+        integrityClean: Bool,
+        generationMatches: Bool,
+        connectionMatches: Bool,
+        clockRevisionMatches: Bool,
+        authenticated: Bool,
+        reportedPages: Int?,
+        strapReportedNewestUnix: Int?,
+        durableFrontierUnix: Int?,
+        maxFrontierAgeSeconds: TimeInterval = recentEmptyFrontierMaxAgeSeconds
+    ) -> Bool {
+        guard completed, persistClean, integrityClean,
+              generationMatches, connectionMatches, clockRevisionMatches, authenticated else {
+            return false
+        }
+        if let reportedPages, reportedPages > 0 { return false }
+        guard let frontier = durableFrontierUnix, frontier > 0 else { return false }
+        if let strapNewest = strapReportedNewestUnix, strapNewest > frontier + 60 {
+            return false
+        }
+        let age = now.timeIntervalSince1970 - Double(frontier)
+        return age <= maxFrontierAgeSeconds
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
