@@ -92,6 +92,27 @@ class IPAActivityIndexTests(unittest.TestCase):
             "name_va": "0x100004090",
         }])
 
+    def test_qualified_owner_from_direct_module_and_nested_type(self):
+        data = bytearray(fixture())
+        # Nominal context +4 -> nested parent at +0xa0.
+        struct.pack_into("<i", data, 0x704, 0x9c)
+        # Nested parent +4 -> module at +0xc0; name at +0xe0.
+        struct.pack_into("<Iii", data, 0x7a0, 17, 0x1c, 0x38)
+        struct.pack_into("<Iii", data, 0x7c0, 0, 0, 0x28)
+        data[0x7e0:0x7e9] = b"Response\0"
+        data[0x7f0:0x7f9] = b"TestAPI\0\0"
+        row = type_index(Image(bytes(data)))["candidates"][0]
+        self.assertEqual(row["qualified_type_name"], "TestAPI.Response.ActivityClassifier")
+        self.assertEqual(row["parent_context"]["status"], "complete")
+
+    def test_indirect_and_cyclic_parent_are_not_guessed(self):
+        for rel, status in [(0x9d, "indirect_parent_unresolved"), (-4, "parent_cycle")]:
+            data = bytearray(fixture())
+            struct.pack_into("<i", data, 0x704, rel)
+            row = type_index(Image(bytes(data)))["candidates"][0]
+            self.assertIsNone(row["qualified_type_name"])
+            self.assertEqual(row["parent_context"]["status"], status)
+
     def test_invalid_field_record_span_is_reported_incomplete(self):
         data = bytearray(fixture())
         struct.pack_into("<I", data, 0x76c, 4096)
