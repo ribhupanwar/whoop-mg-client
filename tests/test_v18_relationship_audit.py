@@ -131,6 +131,32 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["b97_nonzero_both_psnr_80"], 1)
             self.assertEqual(result["target_byte_histograms"]["71"], {6: 2})
 
+    def test_reference_spectral_code_counts_use_only_crc_verified_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            rows = []
+            for code in (0, 33, 33, 255):
+                payload = bytearray(v18())
+                payload[97] = code
+                payload[100:102] = b"\x80\x80" if code == 33 else b"\x01\x02"
+                rows.append(raw(build_frame(payload)))
+            # An explicit decoded-frame mirror cannot count as raw proof.
+            rows.append({"event": "frame", "uuid": CHANNEL, "inner_hex": bytes(payload).hex()})
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/spectrum.jsonl", jsonl(*rows))
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["b97_reference_occurrences"], 4)
+            self.assertEqual(c["b97_reference_zero_trials"], 1)
+            self.assertEqual(c["b97_reference_interior_trials"], 2)
+            self.assertEqual(c["b97_reference_ceiling_trials"], 1)
+            self.assertEqual(c["b97_code_33_trials"], 2)
+            self.assertEqual(c["b97_code_33_both_psnr_80"], 2)
+            self.assertEqual(c["b97_reference_ceiling_neither_psnr_80"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertEqual(c["b97_nonzero_trials"], 3)
+
     def test_route_reset_preserves_prior_wire_errors_and_partial_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
+from whoop.v18_spectral_reference import count_v18_spectral_source
 
 # Full fixed-layout census; unlabelled bytes remain opaque.
 OFFSETS = tuple(range(112))
@@ -67,6 +68,7 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
     if len(inner) != 112 or inner[:2] != b"\x2f\x12":
         return
     counts["v18_occurrences"] += 1
+    count_v18_spectral_source(inner, counts)
     for name, a, b in (
         ("b24_b28_bit6", (inner[24] >> 6) & 1, (inner[28] >> 6) & 1),
         ("b25_b73_bit0", inner[25] & 1, inner[73] & 1),
