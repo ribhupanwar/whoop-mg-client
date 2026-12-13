@@ -146,22 +146,22 @@ final class AppleWatchECGReader {
             var voltages: [Voltage] = []
             voltages.reserveCapacity(expectedCount)
             let microvolt = HKUnit.voltUnit(with: .micro)
-            let query = HKElectrocardiogramQuery(electrocardiogram: recording) { _, result in
-                switch result {
-                case .measurement(let measurement):
+            let query = HKElectrocardiogramQuery(electrocardiogram: recording) { _, measurement, done, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                if let measurement {
                     guard voltages.count < expectedCount,
                           let value = measurement.quantity(for: .appleWatchSimilarToLeadI)?.doubleValue(for: microvolt),
                           value.isFinite, measurement.timeSinceSampleStart.isFinite,
                           measurement.timeSinceSampleStart >= 0,
                           voltages.last.map({ $0.seconds < measurement.timeSinceSampleStart }) ?? true else { return }
                     voltages.append(Voltage(seconds: measurement.timeSinceSampleStart, microvolts: value))
-                case .done:
+                }
+                if done {
                     if voltages.count == expectedCount { continuation.resume(returning: voltages) }
                     else { continuation.resume(throwing: ReadError.incompleteSeries) }
-                case .error(let error):
-                    continuation.resume(throwing: error)
-                @unknown default:
-                    break
                 }
             }
             store.execute(query)
