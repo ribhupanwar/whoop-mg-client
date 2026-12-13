@@ -179,6 +179,19 @@ struct SavedBandMetrics: Codable {
     let summary: CaptureSummary?
     let sleepAnalysis: SleepAnalysis?
     let estimatedSleepPerformance: Double?
+
+    /// A manual End Sleep receipt is written before the asynchronous metrics
+    /// snapshot. Restore it before exposing a potentially older summary to UI.
+    static func restoringManualWake(in summary: CaptureSummary?, defaults: UserDefaults) -> CaptureSummary? {
+        guard var restored = summary, restored.latestSleepWakePending,
+              let session = restored.latestSleepSession,
+              session.matchesManualWake(
+                  sessionID: defaults.string(forKey: "strap.manuallyEndedSleepSessionID"),
+                  confirmedAtUnix: defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int
+              ) else { return summary }
+        restored.confirmedWakeSessionID = session.lifecycleID
+        return restored
+    }
 }
 
 struct DrainStats: Equatable {
@@ -1808,6 +1821,10 @@ final class BandLink: NSObject, ObservableObject {
                 lastSleepAnalysis = saved
             }
         }
+        // A force quit can leave the asynchronous snapshot behind the separately
+        // saved manual wake receipt. Reconcile before AppStore subscribes to
+        // summary; do not reopen the acknowledged night during startup.
+        summary = SavedBandMetrics.restoringManualWake(in: summary, defaults: .standard)
         let migratedDays = days.map { day in
             var migrated = day
             migrated.removeStaleOxygenCandidate()
