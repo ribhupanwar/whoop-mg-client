@@ -188,8 +188,11 @@ struct HistorySequenceWindow: Equatable, Codable {
     let lowerUnix: Int
     let upperUnix: Int
     var expectedArchiveUnix: Int? = nil
+    var expectedArchiveSubsecQ15: Int? = nil
 
-    func matchesArchive(_ unix: Int) -> Bool { expectedArchiveUnix == unix && contains(unix) }
+    func matchesArchive(unix: Int, subsecQ15: Int) -> Bool {
+        expectedArchiveUnix == unix && expectedArchiveSubsecQ15 == subsecQ15 && contains(unix)
+    }
     func contains(_ unix: Int) -> Bool { lowerUnix < unix && unix < upperUnix }
 }
 
@@ -244,6 +247,7 @@ struct HistoryRecordDedupTracker: Equatable {
     private(set) var gapWindows: [GapKey: HistorySequenceWindow] = [:]
     private(set) var exceededSequenceGapBudget = false
     private var frontierUnix: Int?
+    private var frontierSubsecQ15: Int?
     private var revisionFrontiers: [Int: UInt32] = [:]
     private static let maximumTrackedGaps = 8192
 
@@ -285,13 +289,16 @@ struct HistoryRecordDedupTracker: Equatable {
         gapWindows.removeAll(keepingCapacity: false)
         revisionFrontiers.removeAll(keepingCapacity: false)
         frontierUnix = nil
+        frontierSubsecQ15 = nil
         slotsByTime.removeAll(keepingCapacity: false)
         ringKeys = [TimeSlotKey?](repeating: nil, count: maxTrackedSlots)
         ringCursor = 0
     }
 
     @discardableResult
-    mutating func observeGlobalSequenceHeader(recordIndex idx: UInt32, unix: Int, revision: Int = 18) -> Bool {
+    mutating func observeGlobalSequenceHeader(
+        recordIndex idx: UInt32, unix: Int, revision: Int = 18, subsecQ15: Int = 0
+    ) -> Bool {
         let previousRevisionIndex = revisionFrontiers[revision]
         let newerThanPass = lastObservedUnix.map { unix > $0 } ?? true
         if let previousRevisionIndex, newerThanPass, idx < previousRevisionIndex {
@@ -302,6 +309,7 @@ struct HistoryRecordDedupTracker: Equatable {
                 firmwareResetCount += 1
                 highestRecordIndexInEpoch = nil
                 frontierUnix = nil
+                frontierSubsecQ15 = nil
                 revisionFrontiers.removeAll(keepingCapacity: true)
             }
         }
@@ -318,10 +326,12 @@ struct HistoryRecordDedupTracker: Equatable {
                     let key = GapKey(epoch: currentEpoch, recordIndex: index)
                     openSequenceGaps.insert(key)
                     if let frontierUnix, frontierUnix < unix {
-                        let expected = unix - frontierUnix == Int(idx - high)
-                            ? frontierUnix + Int(index - high) : nil
-                        gapWindows[key] = HistorySequenceWindow(lowerUnix: frontierUnix, upperUnix: unix,
-                                                               expectedArchiveUnix: expected)
+                        let sameCadence = unix - frontierUnix == Int(idx - high) && frontierSubsecQ15 == subsecQ15
+                        gapWindows[key] = HistorySequenceWindow(
+                            lowerUnix: frontierUnix, upperUnix: unix,
+                            expectedArchiveUnix: sameCadence ? frontierUnix + Int(index - high) : nil,
+                            expectedArchiveSubsecQ15: sameCadence ? subsecQ15 : nil
+                        )
                     }
                 }
             }
@@ -329,6 +339,7 @@ struct HistoryRecordDedupTracker: Equatable {
         if highestRecordIndexInEpoch.map({ idx > $0 }) ?? true {
             highestRecordIndexInEpoch = idx
             frontierUnix = unix
+            frontierSubsecQ15 = subsecQ15
         }
         revisionFrontiers[revision] = max(revisionFrontiers[revision] ?? idx, idx)
         lastObservedUnix = max(lastObservedUnix ?? unix, unix)
@@ -351,7 +362,9 @@ struct HistoryRecordDedupTracker: Equatable {
         let candidateSig = SlotQualitySignature(sample, digest64: digest)
         let key = TimeSlotKey(unix: unix, subsecQ15: UInt16(truncatingIfNeeded: subsec))
 
-        let wasGap = observeGlobalSequenceHeader(recordIndex: idx, unix: unix, revision: sample.header.version)
+        let wasGap = observeGlobalSequenceHeader(
+            recordIndex: idx, unix: unix, revision: sample.header.version, subsecQ15: subsec
+        )
 
         if let existing = slotsByTime[key] {
             if existing.digest64 == digest {

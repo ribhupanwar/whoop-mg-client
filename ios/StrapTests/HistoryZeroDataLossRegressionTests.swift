@@ -340,7 +340,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         let frame = sequenceFixtureFrame(index: 41, unix: base + 1)
         let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
         let end = Array(sequenceFixtureEnd())
-        let gaps = [UInt32(41): HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2, expectedArchiveUnix: base + 1)]
+        let gaps = [UInt32(41): HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2, expectedArchiveUnix: base + 1, expectedArchiveSubsecQ15: 0)]
         let dataChannel = "fd4b0005-cce1-4033-93ce-002d5875f58a"
 
         func capture(kind: CaptureRecord.Kind, payload: Data, includeStart: Bool = true) throws -> Data {
@@ -357,6 +357,16 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
 
         let wire = Data(Gen5Frame.build(frame))
         let complete = try capture(kind: .chunk, payload: wire)
+        var accounting = HistoryBurstFrameAccounting()
+        accounting.begin()
+        accounting.observe(frame, onDataCharacteristic: true)
+        let evidence = accounting.seal()
+        let receipt = HistoryBurstReceipt(device: "paired-band", link: UUID(), capture: "synthetic.strapcap",
+            end: Data(end), frameDigests: evidence.frameDigests, epoch: 1, gaps: gaps, unboundedGaps: false)
+        XCTAssertTrue(HistoricalCaptureRecovery.containsBurstReceipt(in: complete, receipt: receipt))
+        let otherWire = Data(Gen5Frame.build(sequenceFixtureFrame(index: 41, unix: base + 1, heartRate: 72)))
+        let otherBurst = try capture(kind: .chunk, payload: otherWire)
+        XCTAssertFalse(HistoricalCaptureRecovery.containsBurstReceipt(in: otherBurst, receipt: receipt))
         XCTAssertEqual(HistoricalCaptureRecovery.sequenceCandidates(in: complete, gaps: gaps), [Data(frame)])
         let mirror = try capture(kind: .frame, payload: Data(frame))
         XCTAssertTrue(HistoricalCaptureRecovery.sequenceCandidates(in: mirror, gaps: gaps).isEmpty)
@@ -368,6 +378,50 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertTrue(HistoricalCaptureRecovery.sequenceCandidates(in: damaged, gaps: gaps).isEmpty)
     }
 
+    func testProductionBandLinkReconcilesArchivedV18BeforeTrim() throws {
+        for exactMatch in [false, true] {
+            let device = "SYNTHETIC-SEQUENCE-\(exactMatch)"
+            let root = directory.appendingPathComponent(device)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let archive = root.appendingPathComponent("history.json")
+            let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+            let frame = sequenceFixtureFrame(index: 41, unix: base + 1)
+            let sqliteFrame = sequenceFixtureFrame(index: 41, unix: base + 1, heartRate: exactMatch ? 64 : 71)
+            try db.commit([XCTUnwrap(V18Decoder.decode(sqliteFrame))])
+
+            let previous = root.appendingPathComponent("prior.strapcap")
+            let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
+            var captured = CaptureRecord.fileHeader
+            for (offset, inner) in [start, frame, Array(sequenceFixtureEnd())].enumerated() {
+                try CaptureRecord.append(.chunk, channel: "fd4b0005-cce1-4033-93ce-002d5875f58a",
+                    seconds: Double(offset), payload: Data(Gen5Frame.build(inner)), to: &captured)
+            }
+            try captured.write(to: previous)
+            try db.registerCaptureSource(filename: previous.lastPathComponent, source: device)
+
+            let band = BandLink(restoreIdentifier: nil, captureDirectory: root, archiveURL: archive)
+            band.setPreferredBandIDForTesting(device)
+            band.beginAuthenticatedHistoricalDrainForTesting()
+            band.feedHistoricalInnerForTesting(start)
+            band.feedHistoricalInnerForTesting(sequenceFixtureFrame(index: 40, unix: base))
+            band.feedHistoricalInnerForTesting(sequenceFixtureFrame(index: 42, unix: base + 2))
+            var end = sequenceFixtureEnd()
+            end[9] = 2
+            end[13] = 9
+            band.feedHistoricalInnerForTesting(Array(end))
+            let deadline = Date().addingTimeInterval(5)
+            while band.historyDurableRecords != 2 && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(band.historyDurableRecords, 2)
+            XCTAssertEqual(band.sequenceGapCount, exactMatch ? 0 : 1)
+            let acks = band.commandEmissionLogForTesting.filter { $0.opcode == BandCommand.historicalDataResult.rawValue }
+            XCTAssertEqual(acks.count, exactMatch ? 1 : 0)
+            XCTAssertEqual(try db.latestSyncCheckpoint()?.lastToken, exactMatch ? "0900000000000000" : nil)
+            band.completeQueuedCommandsForTesting()
+        }
+    }
+
     func testDeviceScopedBurstReceiptRequiresFullSQLiteIdentityAndExactMarker() throws {
         let url = directory.appendingPathComponent("sequence.sqlite")
         let end = sequenceFixtureEnd()
@@ -375,7 +429,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         let stored = try XCTUnwrap(V18Decoder.decode(Array(candidate)))
         let differentPayload = Data(sequenceFixtureFrame(index: 41, unix: base + 1, heartRate: 71))
         let link = UUID()
-        let gaps = [UInt32(41): HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2, expectedArchiveUnix: base + 1)]
+        let gaps = [UInt32(41): HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2, expectedArchiveUnix: base + 1, expectedArchiveSubsecQ15: 0)]
         let receipt = HistoryBurstReceipt(
             device: "band-a", link: link, capture: "test.strapcap", end: end,
             frameDigests: [Data(repeating: 10, count: 32)], epoch: 1, gaps: gaps, unboundedGaps: false

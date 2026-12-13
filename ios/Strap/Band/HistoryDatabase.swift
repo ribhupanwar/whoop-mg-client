@@ -429,7 +429,8 @@ final class HistoryDatabase {
         var matches: [UInt32: Set<Data>] = [:]
         for payload in burst.archiveCandidates {
             guard let sample = try matchingStoredSample(payload),
-                  receipt.gaps[sample.header.recordIndex]?.matchesArchive(sample.unix) == true else { continue }
+                  receipt.gaps[sample.header.recordIndex]?.matchesArchive(
+                    unix: sample.unix, subsecQ15: sample.header.subsecQ15) == true else { continue }
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
@@ -442,7 +443,10 @@ final class HistoryDatabase {
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
                 let payload = blob(lookup, column: 0)
-                if try matchingStoredSample(payload) != nil { matches[index, default: []].insert(payload) }
+                if let sample = try matchingStoredSample(payload),
+                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
+                    matches[index, default: []].insert(payload)
+                }
             }
             reset(lookup)
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }

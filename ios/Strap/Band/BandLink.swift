@@ -5946,8 +5946,7 @@ final class BandLink: NSObject, ObservableObject {
         hadUndecodable: Bool, hadCorruptBytes: Bool
     ) -> Bool {
         guard let priorToken, priorToken == token, declaredExpectedFrames > 0 else { return false }
-        return !transport.hasScopedBurst && transport.candidateTotal == 0 &&
-            transport.distinctFrames == 0 && !hadUndecodable && !hadCorruptBytes
+        return transport.isBareEnd && !hadUndecodable && !hadCorruptBytes
     }
 
     /// Retire the old transfer before authorizing another request on this link.
@@ -7846,13 +7845,11 @@ final class BandLink: NSObject, ObservableObject {
             // interleaved v20/v21/v22/v26 packets do not create false sequence gaps.
             let revisionIsVerified = inner.count >= 13 && inner[1] != 18 &&
                 Self.isPersistableRevisionFrame(inner)
-            if revisionIsVerified {
-                let globalIdx = UInt32(inner[3]) | (UInt32(inner[4]) << 8)
-                    | (UInt32(inner[5]) << 16) | (UInt32(inner[6]) << 24)
-                let globalUnix = Int(UInt32(inner[7]) | (UInt32(inner[8]) << 8)
-                    | (UInt32(inner[9]) << 16) | (UInt32(inner[10]) << 24))
+            if revisionIsVerified, let header = V18Decoder.header(of: inner) {
                 recordDedupTracker.observeGlobalSequenceHeader(
-                    recordIndex: globalIdx, unix: globalUnix, revision: Int(inner[1]))
+                    recordIndex: header.recordIndex, unix: Int(header.unix),
+                    revision: header.version, subsecQ15: header.subsecQ15
+                )
                 refreshSequenceDiagnostics()
             }
             // Waveform reconstruction and optical scoring use committed evidence.

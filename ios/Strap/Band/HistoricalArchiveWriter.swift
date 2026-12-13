@@ -224,7 +224,10 @@ final class HistoricalArchiveWriter {
                     frames = v18Frames
                     recoveredMarker = false
                 case .marker(let device, let link, let end):
-                    guard let pending = try db.pendingBurstReceipt(device: device, link: link, end: end) else {
+                    guard let pending = try db.pendingBurstReceipt(device: device, link: link, end: end),
+                          let directory = self.captureDirectory,
+                          try HistoricalCaptureRecovery.containsBurstReceipt(directory: directory, receipt: pending)
+                    else {
                         var held = checkpoint
                         held.lastToken = nil
                         return try self.commit(incoming, token: nil, checkpoint: held, revisionBatches: revisionBatches)
