@@ -4,17 +4,24 @@ import Foundation
 /// connecting, waiting for clock preflight or saving another pass leaves it queued.
 struct ForegroundHistoryIntent {
     private(set) var isActive = false
+    private var sceneIsActive = false
     private(set) var pendingAt: Date?
 
     @discardableResult
     mutating func activate(at now: Date) -> Bool {
-        guard !isActive else { return false }
+        guard !sceneIsActive else { return false }
+        sceneIsActive = true
         isActive = true
-        pendingAt = now
+        if pendingAt == nil { pendingAt = now }
         return true
     }
 
+    mutating func sceneBecameInactive() {
+        sceneIsActive = false
+    }
+
     mutating func deactivate() {
+        sceneBecameInactive()
         isActive = false
         pendingAt = nil
     }

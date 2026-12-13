@@ -216,8 +216,10 @@ struct RootView: View {
                     }
                 }
                 store.refreshHealthWidget()
+            } else {
+                store.band.historySceneDidBecomeInactive()
+                if phase == .background { store.band.persistLiveRRArchive(force: true) }
             }
-            else if phase == .background { store.band.persistLiveRRArchive(force: true) }
         }
         .onAppear {
             if fixtureWelcome || (!bandWelcomeComplete && !store.isPreview && store.band.preferredBandID == nil) {

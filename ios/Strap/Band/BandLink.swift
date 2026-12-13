@@ -2311,6 +2311,8 @@ final class BandLink: NSObject, ObservableObject {
     func historyForegroundDidBecomeActive() {
         let now = Date()
         guard foregroundHistoryIntent.activate(at: now) else { return }
+        foregroundMaintenanceWork?.cancel()
+        foregroundMaintenanceWork = nil
         if !isConnected { autoConnectIfNeeded() }
         _ = sensorLeaseRegistry.setForeground(true)
         // Let the existing authenticated link enter preflight before lower
@@ -2334,6 +2336,10 @@ final class BandLink: NSObject, ObservableObject {
         foregroundMaintenanceWork = work
         let delay = preferredBandID.flatMap(UUID.init(uuidString:)) == nil ? 0.0 : 5.0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func historySceneDidBecomeInactive() {
+        foregroundHistoryIntent.sceneBecameInactive()
     }
 
     private func resumePendingForegroundHistory() {
@@ -5626,7 +5632,8 @@ final class BandLink: NSObject, ObservableObject {
     /// Refresh recent history while the stress screen is visible using the
     /// authenticated drain and the same backoff as foreground workout history.
     func refreshStressHistoryIfNeeded(now: Date = Date()) {
-        guard status.isReady, isConnected, hrBondConfirmed,
+        guard historyForegroundActive, foregroundHistoryIntent.pendingAt == nil,
+              status.isReady, isConnected, hrBondConfirmed,
               drainStartedAt == nil, !isSavingHistory, !isAnalyzingHistory else { return }
         let backoff = min(4.0, pow(2, Double(max(0, min(emptySyncStreak - 2, 2)))))
         let interval = HistorySyncPolicy.foregroundSeconds * backoff

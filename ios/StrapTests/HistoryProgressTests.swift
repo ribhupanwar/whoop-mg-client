@@ -30,6 +30,20 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertNil(intent.pendingAt)
     }
 
+    func testInactiveSceneCanResumeWithoutDroppingAnOutstandingIntent() {
+        var intent = ForegroundHistoryIntent()
+        let launch = Date(timeIntervalSince1970: 1000)
+        intent.activate(at: launch)
+        intent.sceneBecameInactive()
+        XCTAssertTrue(intent.isActive, "A transient inactive scene still has foreground execution budget")
+        XCTAssertTrue(intent.activate(at: launch.addingTimeInterval(1)))
+        XCTAssertEqual(intent.beginDrain(), launch)
+        intent.sceneBecameInactive()
+        let resumedAt = launch.addingTimeInterval(2)
+        XCTAssertTrue(intent.activate(at: resumedAt))
+        XCTAssertEqual(intent.beginDrain(), resumedAt)
+    }
+
     func testDurableCompletionCannotAppearAlongsideNewerWorkOrFailure() {
         func stage(preparing: Bool = false, receiving: Bool = false, validating: Bool = false,
                    saving: Bool = false, analyzing: Bool = false, failed: Bool = false,
