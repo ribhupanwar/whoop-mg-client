@@ -56,6 +56,61 @@ class R22PolicyTests(unittest.TestCase):
         state._handle_inner(m.GEN5.events.lower(), "fd4b0004_evt", event, 29.0)
         self.assertFalse(state.wrist_on)
 
+    def test_duplicate_history_is_not_fresh_sensor_evidence(self):
+        state = m.R22State()
+        state.phase = "baseline"
+        record = bytearray(112)
+        record[0:2] = bytes((47, 18))
+        record[3:7] = (42).to_bytes(4, "little")
+        record[7:11] = (1797191434).to_bytes(4, "little")
+        record = bytes(record)
+        with patch.object(m.BridgeState, "_handle_inner"):
+            state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", record, 1.0)
+            state.phase = "enabled"
+            state.fresh_cutoff = 1797191594
+            state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", record, 2.0)
+            state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", record, 3.0)
+            base, result = state.snapshot("baseline"), state.snapshot("enabled")
+            self.assertEqual(result["history_unique_records"], 1)
+            self.assertEqual(result["history_duplicate_records"], 1)
+            self.assertEqual(result["history_replayed_from_baseline"], 1)
+            self.assertEqual(result["history_after_cutoff"], 0)
+            self.assertEqual(m.classify_emission(base, result), "inconclusive_stale_history_replay")
+            # A different post-enable V18 demonstrates fresh history access,
+            # not a positive or negative proof of R22 generation.
+            later = bytearray(record)
+            later[7:11] = (1797191600).to_bytes(4, "little")
+            state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", bytes(later), 4.0)
+            result = state.snapshot("enabled")
+            self.assertEqual(result["history_after_cutoff"], 1)
+            self.assertEqual(m.classify_emission(base, result), "fresh_history_no_r22_observed")
+
+    def test_repeated_end_detects_stall_but_new_data_resets_it(self):
+        state = m.R22State()
+        state.phase = "enabled"
+        end = bytes.fromhex("31630297f71e6b3d0a62000000664e010012000000000000")
+        with patch.object(m.BridgeState, "_handle_inner"):
+            for t in range(3):
+                state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", end, float(t))
+            self.assertEqual(state.snapshot("enabled")["history_end_repeats_without_progress"], 2)
+            state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", bytes((50, 0, 2)), 4.0)
+            self.assertEqual(state.snapshot("enabled")["history_end_repeats_without_progress"], 0)
+            state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", end, 5.0)
+            self.assertEqual(state.snapshot("enabled")["history_end_repeats_without_progress"], 0)
+
+    def test_tracking_overflow_is_inconclusive(self):
+        state = m.R22State()
+        state.phase = "baseline"
+        with patch.object(m.BridgeState, "_handle_inner"), patch.object(m, "MAX_TRACKED_HISTORY_PER_PHASE", 1):
+            for timestamp in (1797191433, 1797191434):
+                record = bytearray(112)
+                record[0:2] = bytes((47, 18))
+                record[7:11] = timestamp.to_bytes(4, "little")
+                state._handle_inner(m.GEN5.data.lower(), "fd4b0005_data", bytes(record), 1.0)
+        self.assertFalse(state.snapshot("baseline")["history_tracking_complete"])
+        self.assertEqual(m.classify_emission(state.snapshot("baseline"), state.snapshot("enabled")),
+                         "inconclusive_tracking_incomplete")
+
     def test_exact_model_hardware_firmware_and_serial(self):
         session = fake_session()
         m.attest(session)
