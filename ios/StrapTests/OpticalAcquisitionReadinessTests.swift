@@ -1,0 +1,97 @@
+import Foundation
+import XCTest
+@testable import Strap
+
+final class OpticalAcquisitionReadinessTests: XCTestCase {
+    private let base: UInt32 = 1_796_000_000
+
+    // Synthetic fixture reproducing the observed configuration topology,
+    // never containing the owner's original waveform samples.
+    private func optical(_ second: UInt32, rail: Bool = false,
+                         sameSource: Bool = false, identical: Bool = false,
+                         offset: Int16 = 800, rate: UInt16 = 25,
+                         subsec: Int = 4915) -> Gen5V20Record {
+        let header = BandRecordHeader(version: 20, flags: 0x80,
+            recordIndex: second, unix: base + second, subsecQ15: subsec)
+        let blocks = (0..<5).map { index -> Gen5V20Record.Block in
+            let populated = [0, 3, 4].contains(index)
+            var samples: [Int32?] = populated ? (0..<25).map {
+                Int32($0 * 10 + (index == 4 && !identical ? 17 : 0))
+            } : []
+            if index == 0 && rail { samples[0] = 524_287 }
+            let detector = Gen5V20Record.Detector(selector: 3, range: 32,
+                offset: index == 0 ? offset : 0, samples: samples)
+            let empty = Gen5V20Record.Detector(selector: 4, range: 32, offset: 0, samples: [])
+            return Gen5V20Record.Block(sourceA: index == 4 && !sameSource ? 2 : 1,
+                driveA: index == 0 ? 2200 : (index == 4 ? 200 : 0),
+                sourceB: 0, driveB: 0, detectorA: detector, detectorB: empty, flags: 0)
+        }
+        return Gen5V20Record(header: header, rawBody: [], sampleRateHz: rate, blocks: blocks,
+            afePeripheral: 4, collectionConfiguration: 0, padding: 0)
+    }
+
+    func testRailBreaksPhysicalTopologyPairRunAndTenSecondPrerequisite() throws {
+        var evidence = V20AcquisitionReadiness()
+        for i in UInt32(0)..<7 { evidence.record(optical(i, rail: i == 1 || i == 2)) }
+        XCTAssertEqual(evidence.observedFrames, 7)
+        XCTAssertEqual(evidence.framesWithSameDetectorPair, 5)
+        XCTAssertEqual(evidence.framesWithDifferentActiveSourcePatterns, 5)
+        XCTAssertEqual(evidence.longestPairSeconds, 4)
+        XCTAssertEqual(evidence.framesWithTenSecondPair, 0)
+        for i in UInt32(7)..<13 { evidence.record(optical(i)) }
+        XCTAssertEqual(evidence.currentPairSeconds, 10)
+        XCTAssertEqual(evidence.framesWithTenSecondPair, 1)
+        XCTAssertEqual(try JSONDecoder().decode(V20AcquisitionReadiness.self,
+            from: JSONEncoder().encode(evidence)), evidence)
+        // ADC offset change starts a new raw acquisition run.
+        evidence.record(optical(13, offset: 801))
+        XCTAssertEqual(evidence.currentPairSeconds, 1)
+        evidence.record(optical(13, offset: 801))
+        XCTAssertEqual(evidence.currentPairSeconds, 0)
+        XCTAssertEqual(evidence.nonMonotonicFrames, 1)
+        evidence.record(optical(14, rate: 50))
+        XCTAssertEqual(evidence.currentPairSeconds, 0)
+        evidence.record(optical(16, offset: 801))
+        XCTAssertEqual(evidence.currentPairSeconds, 1)
+    }
+
+    func testDriveOnlyChangesDarkAndIdenticalCodesCannotProvePair() {
+        var same = V20AcquisitionReadiness()
+        same.record(optical(0, sameSource: true))
+        XCTAssertEqual(same.framesWithSameDetectorPair, 0)
+        var identical = V20AcquisitionReadiness()
+        identical.record(optical(0, identical: true))
+        XCTAssertEqual(identical.framesWithDifferentActiveSourcePatterns, 1)
+        XCTAssertEqual(identical.equalWaveformPairObservations, 1)
+        XCTAssertEqual(identical.currentPairSeconds, 0)
+        XCTAssertEqual(identical.latestSlots.filter(\.cleanDriven25Hz).count, 2)
+        XCTAssertFalse(identical.latestSlots[6].cleanDriven25Hz)
+    }
+
+    func testV26StructuralRunRejectsRailFlatlineAndChannelChanges() {
+        func record(_ second: UInt32, anchor: Int32 = 0, flat: Bool = false,
+                    channel: UInt16 = 1, flags: Int = 0x80) -> Gen5V26Record {
+            Gen5V26Record(header: BandRecordHeader(version: 26, flags: flags,
+                recordIndex: second, unix: base + second, subsecQ15: 0),
+                pipStateCounter: 1, firstSampleADC: anchor,
+                opticalDeltas: Array(repeating: flat ? 0 : 1, count: 24),
+                channelStateWord: channel, primaryFlagsByte: 0,
+                morphologyByte: 1, alignedTailByte: 0)
+        }
+        var evidence = V26AcquisitionReadiness()
+        evidence.record(record(0))
+        evidence.record(record(1))
+        XCTAssertEqual(evidence.currentSeconds, 2)
+        evidence.record(record(2, channel: 2))
+        XCTAssertEqual(evidence.currentSeconds, 1)
+        evidence.record(record(3, flat: true, channel: 2))
+        XCTAssertEqual(evidence.currentSeconds, 0)
+        evidence.record(record(4, anchor: -524_288, channel: 2))
+        XCTAssertEqual(evidence.railFrames, 1)
+        evidence.record(record(5, channel: 2, flags: 0))
+        XCTAssertEqual(evidence.currentSeconds, 0)
+        XCTAssertEqual(evidence.structuralFrames, 3)
+        XCTAssertEqual(evidence.longestSeconds, 2)
+        XCTAssertEqual(evidence.flatlineFrames, 1)
+    }
+}

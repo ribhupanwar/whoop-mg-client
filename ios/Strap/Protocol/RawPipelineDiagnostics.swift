@@ -376,6 +376,7 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         var quality = Gen5V20DrainQuality()
         var cleanDriven25HzFrames = 0
         var slotCoverage: SlotCoverage? = nil
+        var acquisitionReadiness: V20AcquisitionReadiness? = nil
     }
     private(set) var liveOpticalEvidence: LiveOpticalEvidence? = nil
 
@@ -391,6 +392,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         coverage.cleanDarkSlots += qualified.darkSlots
         if qualified.drivenBlocks >= 2 { coverage.framesWithTwoDrivenBlocks += 1 }
         evidence.slotCoverage = coverage
+        var readiness = evidence.acquisitionReadiness ?? V20AcquisitionReadiness()
+        readiness.record(record)
+        evidence.acquisitionReadiness = readiness
         liveOpticalEvidence = evidence
         recordDecoded("type43_v20")
     }

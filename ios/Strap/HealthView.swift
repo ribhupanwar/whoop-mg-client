@@ -515,6 +515,11 @@ struct HealthView: View {
                 Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
+                if let readiness = optical.acquisitionReadiness {
+                    Text("Live R20 structural pair support: \(readiness.framesWithSameDetectorPair)/\(readiness.observedFrames) frames · longest stable raw pair \(readiness.longestPairSeconds)s · wavelengths and DC mapping unverified")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
             }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))
@@ -657,6 +662,10 @@ struct HealthView: View {
                 let validFraction = quality.validSampleFraction.map { String(format: "%.1f%% valid", $0 * 100) } ?? "—"
                 Text("V20 sample quality (\(validFraction)) · invalid: \(quality.invalidSamples) · at ADC rails: \(quality.saturatedSamples) · flatline slots: \(quality.flatlineSlots)")
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                let readiness = deep.v20AcquisitionReadiness
+                Text("V20 calibration input evidence: \(readiness.framesWithSameDetectorPair)/\(readiness.observedFrames) raw pair frames · longest \(readiness.longestPairSeconds)s · identical pair observations \(readiness.equalWaveformPairObservations) · calibration unverified")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             if deep.opticalPulseEvidence.attemptedWindows > 0 {
@@ -812,6 +821,10 @@ struct HealthView: View {
                 let suffix = pip.firstAmbiguousIndex.map { " · ambiguous from sample \($0)" } ?? ""
                 Text("Approximate waveform: \(pip.reconstructedCount) codes · \(pip.outOfRangeCount) out of range" + suffix)
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                let readiness = deep.v26AcquisitionReadiness
+                Text("V26 structural waveform: \(readiness.structuralFrames)/\(readiness.observedFrames) frames · longest stable run \(readiness.longestSeconds)s · rails \(readiness.railFrames) · flatlines \(readiness.flatlineFrames) · single waveform, not wavelength pair")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             Hint("Historical research telemetry, not live or calibrated health metrics. Raw optical and motion frames remain separate from R–R and sleep scores.")

@@ -322,6 +322,8 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var ecgSummary: ECGSummary?
     private(set) var opticalQuality = Gen5V20DrainQuality()
     private(set) var opticalPulseEvidence = V20MultiChannelPulseEvidence()
+    private(set) var v20AcquisitionReadiness = V20AcquisitionReadiness()
+    private(set) var v26AcquisitionReadiness = V26AcquisitionReadiness()
     var v20Frames: Int { opticalQuality.frames }
     private(set) var imuFrames = 0
     private(set) var v22Frames = 0
@@ -369,6 +371,7 @@ struct NativeDeepTelemetry: Equatable {
             }
         } else if let record = Gen5V26Record.decode(inner) {
             v26Frames += 1
+            v26AcquisitionReadiness.record(record)
             if record.header.ppgSampleRateHz != 25 {
                 v26Non25HzFrames += 1
             }
@@ -385,6 +388,7 @@ struct NativeDeepTelemetry: Equatable {
             }
         } else if let record = Gen5V20Record.decode(inner) {
             opticalQuality.record(record)
+            v20AcquisitionReadiness.record(record)
             opticalPulseEvidence.ingest(record)
             v20RespiratoryEvidence.ingest(record)
             if optical.map({ record.header.unix >= $0.unix }) ?? true {
