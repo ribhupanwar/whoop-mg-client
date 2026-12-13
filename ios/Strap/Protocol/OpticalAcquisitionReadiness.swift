@@ -90,7 +90,7 @@ struct V20AcquisitionReadiness: Equatable, Codable {
             for (detectorIndex, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slot = blockIndex * 2 + detectorIndex
                 let config = Configuration(afe: record.afePeripheral, collection: record.collectionConfiguration,
-                    flags: block.flags, writerFallbackRouteRaw: blockIndex == 3 ? (header.flags & 1) != 0 : nil,
+                    flags: block.flags, writerFallbackRouteRaw: record.referenceWriterFallbackRouteRaw(blockIndex: blockIndex),
                     sourceA: block.driveA == 0 ? 0 : block.sourceA, driveA: block.driveA,
                     sourceB: block.driveB == 0 ? 0 : block.sourceB, driveB: block.driveB,
                     detector: detector.selector, range: detector.range, offset: detector.offset)

@@ -49,12 +49,20 @@ struct Gen5V20Record: Equatable {
     let collectionConfiguration: UInt8
     let padding: UInt8
 
-    /// Reference documentation associates bit 0 of the fourth block's
-    /// leading marker with alternate routing. This is a raw observation,
-    /// not proof of wavelength, signal quality, or a validated MG enum.
+    /// Legacy accessor for bit 0 of the fourth block's leading flags.
+    /// This is NOT the reference writer's header routing flag. Preserve
+    /// the raw block-local observation separately for compatibility.
     var fourthBlockFallbackMarkerRaw: Bool? {
         guard blocks.count == Self.numBlocks else { return nil }
         return blocks[3].flags & 0x01 != 0
+    }
+
+    /// Pinned R20 writer uses inner header bit 0 to select fourth-block
+    /// sample routing. Block-local leading flags are independent metadata.
+    /// This is a numeric route observation, not physical wavelength identity.
+    func referenceWriterFallbackRouteRaw(blockIndex: Int) -> Bool? {
+        guard blockIndex == 3, blocks.count == Self.numBlocks else { return nil }
+        return header.flags & 1 != 0
     }
 
     /// Zero configured emitter drive is a dark/ambient candidate, not
@@ -209,6 +217,7 @@ struct V20MultiChannelPulseEvidence: Equatable {
         let afePeripheral: UInt8
         let collectionConfiguration: UInt8
         let blockFlagsRaw: UInt8
+        let writerFallbackRouteRaw: Bool?
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -261,6 +270,7 @@ struct V20MultiChannelPulseEvidence: Equatable {
                 }
                 let configuration = Configuration(afePeripheral: record.afePeripheral,
                     collectionConfiguration: record.collectionConfiguration, blockFlagsRaw: block.flags,
+                    writerFallbackRouteRaw: record.referenceWriterFallbackRouteRaw(blockIndex: index),
                     sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
@@ -386,6 +396,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
         let afePeripheral: UInt8
         let collectionConfiguration: UInt8
         let blockFlagsRaw: UInt8
+        let writerFallbackRouteRaw: Bool?
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -471,6 +482,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                     afePeripheral: record.afePeripheral,
                     collectionConfiguration: record.collectionConfiguration,
                     blockFlagsRaw: block.flags,
+                    writerFallbackRouteRaw: record.referenceWriterFallbackRouteRaw(blockIndex: blockIdx),
                     sourceA: block.sourceA,
                     driveA: block.driveA,
                     sourceB: block.sourceB,
