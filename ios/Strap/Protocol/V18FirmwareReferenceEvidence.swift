@@ -1,0 +1,59 @@
+import Foundation
+
+/// Passive observations compared with the statically verified 50.41.1.0 writer.
+/// The connected band's firmware may differ. Neither an oxygen code nor these
+/// comparisons establish validity, freshness, a sleep stage, or calibration.
+/// Keep all existing physiological scoring and frame acceptance unchanged.
+struct V18FirmwareReferenceEvidence: Equatable, Codable {
+    static let referenceFirmware = "50.41.1.0"
+
+    private(set) var frames = 0
+    private(set) var sleepStateWordMatches = 0
+    private(set) var contactWordMatches = 0
+    private(set) var oxygenZero = 0
+    private(set) var oxygen98EstimateOrFallback = 0
+    private(set) var oxygen98WithEitherOpticalByteZero = 0
+    private(set) var oxygen98WithEitherPSNRUnavailable = 0
+    private(set) var oxygenOtherEstimateCodes = 0
+    private(set) var oxygenBelowRangeCode = 0
+    private(set) var oxygenAboveRangeCode = 0
+    private(set) var oxygenDiagnosticFlagCodes = 0
+    private(set) var oxygenDiagnosticBit7 = 0
+    private(set) var oxygenOpaqueCodes = 0
+
+    mutating func observe(_ inner: [UInt8]) {
+        guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return }
+        frames += 1
+        if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {
+            sleepStateWordMatches += 1
+        }
+        if inner[25] & 1 == inner[73] & 1 { contactWordMatches += 1 }
+
+        let raw = inner[74]
+        switch raw {
+        case 0:
+            oxygenZero += 1
+        case 98:
+            // The reference writer can emit 98 from its zero-baseline fallback.
+            // These co-occurrences are not a reliable fallback detector.
+            oxygen98EstimateOrFallback += 1
+            if inner[98] == 0 || inner[99] == 0 { oxygen98WithEitherOpticalByteZero += 1 }
+            if inner[100] == 0x80 || inner[101] == 0x80 { oxygen98WithEitherPSNRUnavailable += 1 }
+        case 70...100:
+            oxygenOtherEstimateCodes += 1
+        case 1:
+            oxygenBelowRangeCode += 1
+        case 2, 3:
+            oxygenAboveRangeCode += 1
+        default:
+            // Reference writer ORs 04/08/10/20/80. Do not label every bit-7
+            // occurrence saturation or treat unknown combinations as valid.
+            if raw & ~UInt8(0xBC) == 0 {
+                oxygenDiagnosticFlagCodes += 1
+                if raw & 0x80 != 0 { oxygenDiagnosticBit7 += 1 }
+            } else {
+                oxygenOpaqueCodes += 1
+            }
+        }
+    }
+}
