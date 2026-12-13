@@ -20,7 +20,8 @@ final class FirmwareInstallCoordinatorTests: XCTestCase {
         var allowClaim = true
 
         init(_ current: FirmwareInstallLinkEvidence) { self.current = current }
-        func acquire(deviceID: String, device: Delivery.Device, targetVersion: String) -> UUID? {
+        func acquire(deviceID: String, device: Delivery.Device, targetVersion: String,
+                     imageSHA256: String) -> UUID? {
             guard allowClaim, !acquired, deviceID == current.deviceID, device == current.device else { return nil }
             acquired = true
             return lease

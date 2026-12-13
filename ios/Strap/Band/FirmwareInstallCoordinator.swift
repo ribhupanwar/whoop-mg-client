@@ -117,14 +117,15 @@ struct FirmwareInstallBackupEvidence {
     }
 }
 
-/// No concrete adapter is shipped. A reviewed implementation must acquire
+/// The gated BandLink adapter must acquire
 /// exclusive ownership only for a manufacturer-authorized, physically
 /// validated model/hardware/source/target combination; exclude history ACKs,
 /// live leases and ordinary writes until release. Each send must be bounded
 /// and return only its correlated final reply, never retry any operation.
 @MainActor
 protocol FirmwareInstallTransport: AnyObject {
-    func acquire(deviceID: String, device: FirmwarePackageDelivery.Device, targetVersion: String) -> UUID?
+    func acquire(deviceID: String, device: FirmwarePackageDelivery.Device,
+                 targetVersion: String, imageSHA256: String) -> UUID?
     func evidence(lease: UUID) -> FirmwareInstallLinkEvidence?
     func send(_ command: FirmwareGen5TransferPlan.Command, lease: UUID) async -> FirmwareInstallReply?
     func release(lease: UUID)
@@ -147,7 +148,7 @@ struct FirmwarePostUpdateEvidence {
 
 /// Production-oriented orchestration over an independently authorized offer
 /// and a future verified transport. The current app deliberately supplies
-/// neither a manufacturer provider nor a BLE adapter. These methods are not
+/// neither a manufacturer provider nor an approved BLE target. These methods are not
 /// wired to Device Settings and cannot flash the current production band.
 /// The default downloader is the existing bounded, signed-offer HTTPS path.
 @MainActor
@@ -232,7 +233,8 @@ final class FirmwareInstallCoordinator {
               let id = expectedDeviceID, let evidence = transport.evidence(lease: lease),
               evidence.deviceID == id, evidence.generation == generation,
               image.offer.matches(evidence.device),
-              evidence.hasFreshIdentity(at: now()), evidence.hasSafeBattery(at: now()) else {
+              evidence.authenticated, evidence.identityObservedAt <= now(),
+              evidence.hasSafeBattery(at: now()) else {
             return false
         }
         return true
@@ -284,10 +286,12 @@ final class FirmwareInstallCoordinator {
         } catch { phase = .needsRecovery; return false }
         let m = image.offer.manifest
         let device = Delivery.Device(model: m.model, hardware: m.hardware, firmware: m.fromVersion)
-        guard let lease = transport.acquire(deviceID: id, device: device, targetVersion: m.toVersion) else { return false }
+        guard let lease = transport.acquire(deviceID: id, device: device, targetVersion: m.toVersion,
+                                            imageSHA256: m.sha256) else { return false }
         self.lease = lease
-        guard let generation = transport.evidence(lease: lease)?.generation,
-              validWrite(image, lease: lease, generation: generation) else { release(); return false }
+        guard let initial = transport.evidence(lease: lease), initial.hasFreshIdentity(at: now()),
+              validWrite(image, lease: lease, generation: initial.generation) else { release(); return false }
+        let generation = initial.generation
         let entry = FirmwareInstallReceipt(operationID: UUID(), deviceID: id, model: m.model,
             hardware: m.hardware, sourceVersion: m.fromVersion, targetVersion: m.toVersion,
             sha256: m.sha256, initialLinkGeneration: generation, backupFrontierUnix: backup.archiveFrontierUnix,
