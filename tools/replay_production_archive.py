@@ -511,6 +511,9 @@ def run_replay(
             if entry and entry[0] == path.stat().st_size and entry[1] != "partial_v18" and (entry[2] == 1 or entry[1] == "isolated_unattributed"):
                 files_skipped_restart += 1
 
+        # Report only the selected source; unattributed captures never
+        # become a zero-quality measurement.
+        v20q = None
         if attributed_source:
             last_hydrated_identity: dict[int, tuple[int, int, int]] = {}
             v20q = V20DrainQuality()
@@ -608,6 +611,9 @@ def run_replay(
             }
             for rev in sorted(set(captured_by_rev) | set(eligible_by_rev))
         },
+        "v20_optical_container_quality": (
+            v20q.diagnostic_summary() if v20q is not None else None
+        ),
         "rejected_by_reason": dict(rejected_by_reason),
     }
 
