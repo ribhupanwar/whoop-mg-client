@@ -320,6 +320,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
 
     // Optional for backward compatibility with existing exported diagnostics.
     private(set) var byteEvidence: RawByteEvidence? = nil
+    // Separate bounded target ledger. Nil in older exported diagnostics
+    // means the observation schema was not available, not zero receipts.
+    private(set) var targetedWireCoverage: TargetedSensorWireCoverage? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -486,6 +489,8 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         parsedPayloadLengthCounts[inner.count, default: 0] += 1
         if byteEvidence == nil { byteEvidence = RawByteEvidence() }
         byteEvidence?.record(characteristic: charKey, inner: inner)
+        if targetedWireCoverage == nil { targetedWireCoverage = TargetedSensorWireCoverage() }
+        targetedWireCoverage?.record(characteristic: charKey, inner: inner, writerAccepted: wroteJSONL)
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {

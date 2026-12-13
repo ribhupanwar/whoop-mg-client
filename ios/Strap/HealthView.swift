@@ -510,6 +510,20 @@ struct HealthView: View {
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             let pipeline = store.band.rawPipelineDiagnostics
+            if let coverage = pipeline.targetedWireCoverage {
+                if coverage.total.observed == 0 {
+                    Text("Targeted sensor wire layouts: none observed among \(coverage.parsedFrames) parsed frames")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                } else {
+                    Text("Targeted sensor wire layouts (writer reported admission / observed): \(coverage.targetSummary)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text("Tracked layouts: \(coverage.layouts.count) · overflow observations: \(coverage.omittedLayouts.observed) · writer admission does not prove disk durability")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
             if let optical = pipeline.liveOpticalEvidence {
                 let quality = optical.quality
                 Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
