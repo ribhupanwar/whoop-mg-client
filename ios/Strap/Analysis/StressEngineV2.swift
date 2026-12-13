@@ -194,10 +194,11 @@ enum StressEngineV2 {
         calendar: Calendar = .current,
         reuseCalibration: Bool = false
     ) -> Result {
+        let calibration = reuseCalibration ? loadCalibration() : nil
         // 1. Deduplicate samples by second, preferring richer RR payloads.
         let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else {
-            return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix)
+            return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix, calibration: calibration)
         }
 
         // 2. Ingest live RR records into source-separated minute buckets.
@@ -216,11 +217,10 @@ enum StressEngineV2 {
             nowUnix: nowUnix
         )
         guard !evidence.isEmpty else {
-            return emptyResult(reason: "no eligible cardiac evidence", nowUnix: nowUnix)
+            return emptyResult(reason: "no eligible cardiac evidence", nowUnix: nowUnix, calibration: calibration)
         }
 
         // 4. Build or recover the personal quiet-awake reference (14-day calibration).
-        let calibration = reuseCalibration ? loadCalibration() : nil
         let freshReference = buildReference(
             from: evidence.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
             priorDays: priorDays,
@@ -282,8 +282,9 @@ enum StressEngineV2 {
         )
 
         // Persist calibration if we have a new reference.
+        let savedReferenceIsValid = calibration?.reference.map { validReference($0, nowUnix: nowUnix) } == true
         if reuseCalibration, let freshReference, validReference(freshReference, nowUnix: nowUnix),
-           calibration?.reference == nil || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
+           !savedReferenceIsValid || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
             persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays)
         }
 
@@ -923,8 +924,9 @@ enum StressEngineV2 {
 
     // MARK: - Empty result
 
-    private static func emptyResult(reason: String, nowUnix: Int) -> Result {
-        Result(
+    private static func emptyResult(reason: String, nowUnix: Int, calibration: CalibrationRecord?) -> Result {
+        let reference = calibration?.reference.flatMap { validReference($0, nowUnix: nowUnix) ? $0 : nil }
+        return Result(
             minutes: [],
             latest: nil,
             live: nil,
@@ -944,14 +946,15 @@ enum StressEngineV2 {
                 measuredDurationSeconds: 0, estimatedDurationSeconds: 0,
                 reason: reason, dateKey: "", coveragePct: 0
             ),
-            reference: nil,
-            calibration: nil,
+            reference: reference,
+            calibration: reference == nil ? nil : calibration,
             reason: reason,
             diagnostics: StressEngineDiagnostics(
-                baselineAdmission: false, rrCoverage: false, motionEligibility: false,
+                baselineAdmission: reference != nil, rrCoverage: false, motionEligibility: false,
                 wristContact: false, historicalSync: false, cachePublished: false,
                 staleTimestamps: false, liveRRConsumer: false,
-                eligibleCalibrationDays: 0, totalCalibrationDays: 0,
+                eligibleCalibrationDays: reference?.calibrationDays ?? 0,
+                totalCalibrationDays: reference?.calibrationDays ?? 0,
                 rejectedMinutes: 0, totalMinutes: 0, sources: [], modelVersion: Self.modelVersion
             )
         )

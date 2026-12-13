@@ -967,6 +967,28 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertTrue(relaunched.nativeDeepTelemetry.hasAnyRecords)
     }
 
+    func testBandLinkEmptyCompletionWaitsForRawFlushAndNeverTrimsHistory() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BandLinkEmpty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.json"))
+        let previousCompletion = band.lastHistorySyncAt
+        var backgroundResult: Bool?
+        band.setBackgroundSyncCompletionForTesting { backgroundResult = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        XCTAssertNil(backgroundResult)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertEqual(band.historySyncPresentation, .validating)
+        XCTAssertTrue(waitUntil { backgroundResult != nil })
+        XCTAssertEqual(backgroundResult, true)
+        XCTAssertNotEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+    }
+
     func testBandLinkRevisionPersistenceFailureWithholdsAckRetainsFramesAcrossNewDrainAndCommitsOnRetry() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevFail-\(UUID().uuidString)")
         let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)

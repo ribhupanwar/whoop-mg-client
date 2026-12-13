@@ -173,6 +173,18 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         XCTAssertNotEqual(mismatch[.respiration].referenceText, "Unrelated night")
     }
 
+    func testInconsistentCachedRateCannotPublishOverItsExactNightRejection() throws {
+        let night = session()
+        let stale = try day(night, reason: "Insufficient RSA consensus", rpm: 18.6, windows: 3)
+        let refused = HealthMonitor.make(days: [stale], session: night)[.respiration]
+        XCTAssertNil(refused.value)
+        XCTAssertEqual(refused.referenceText, "Insufficient RSA consensus")
+
+        let qualified = try day(night, rpm: 18.6, windows: 3)
+        let reconciled = DailyAnalysis.mergeDay(previous: stale, fresh: qualified, replacesSleep: false)
+        XCTAssertEqual(HealthMonitor.make(days: [reconciled], session: night)[.respiration].value, 18.6)
+    }
+
     func testFailureExplanationWinsOverExistingSevenNightReference() throws {
         let night = session()
         let rejected = try day(night, reason: "Missing eligible RR windows")

@@ -389,7 +389,7 @@ enum HealthMonitor {
         case .rhr: return DailyMetricPresentation.qualifiedRHR(day)
         case .hrv: return DailyMetricPresentation.qualifiedHRV(day)
         case .respiration:
-            guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
+            guard (day.respiratoryWindows ?? 0) > 0, day.respiratoryReason == nil else { return nil }
             value = day.respiratoryRate
         case .temperature:
             value = day.qualifiedSkinTemperature

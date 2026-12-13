@@ -1,5 +1,53 @@
 import Foundation
 
+/// One foreground request per activation. Only an actual drain consumes it:
+/// connecting, waiting for clock preflight or saving another pass leaves it queued.
+struct ForegroundHistoryIntent {
+    private(set) var isActive = false
+    private(set) var pendingAt: Date?
+
+    @discardableResult
+    mutating func activate(at now: Date) -> Bool {
+        guard !isActive else { return false }
+        isActive = true
+        pendingAt = now
+        return true
+    }
+
+    mutating func deactivate() {
+        isActive = false
+        pendingAt = nil
+    }
+
+    mutating func beginDrain() -> Date? {
+        defer { pendingAt = nil }
+        return pendingAt
+    }
+}
+
+enum HistorySyncPresentation: Equatable {
+    case idle, preparing, receiving, validating, saving, analyzing, complete, failed
+
+    init(preparing: Bool, receiving: Bool, validating: Bool, saving: Bool,
+         analyzing: Bool, failed: Bool, incomplete: Bool, hasDurableCompletion: Bool) {
+        if validating { self = .validating }
+        else if receiving { self = .receiving }
+        else if preparing { self = .preparing }
+        else if saving { self = .saving }
+        else if analyzing { self = .analyzing }
+        else if failed { self = .failed }
+        else if hasDurableCompletion && !incomplete { self = .complete }
+        else { self = .idle }
+    }
+
+    var isWorking: Bool {
+        switch self {
+        case .preparing, .receiving, .validating, .saving, .analyzing: return true
+        case .idle, .complete, .failed: return false
+        }
+    }
+}
+
 /// Counters describe measured work. Network progress has no invented percentage.
 struct HistoryProgress: Equatable {
     enum Stage: String {

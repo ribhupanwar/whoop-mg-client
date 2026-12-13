@@ -67,12 +67,8 @@ struct HomeView: View {
     private var syncIsActive: Bool {
         if previewsActiveRefresh { return true }
         guard !demo else { return false }
-        return isPullRefreshing || HomeHistoryRefresh.isActive(
-            status: store.band.status,
-            saving: store.band.isSavingHistory,
-            analyzing: store.band.isAnalyzingHistory,
-            failed: store.band.historySyncError != nil
-        )
+        return isPullRefreshing || store.band.historySyncPresentation.isWorking
+            || store.band.status == .authenticating
     }
 
     private var isRefreshingVisible: Bool {
@@ -103,7 +99,8 @@ struct HomeView: View {
                         .padding(.bottom, 5)
                         .accessibilityIdentifier("home.history.scope")
                 }
-                if let completedAt = syncSuccessAt {
+                if let completedAt = syncSuccessAt,
+                   store.band.historySyncPresentation == .complete {
                     syncSuccessBanner(completedAt: completedAt)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -254,6 +251,15 @@ struct HomeView: View {
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeInOut(duration: 0.25)) { syncSuccessAt = nil }
+            }
+        }
+        .onChange(of: store.band.historySyncPresentation) { _, stage in
+            switch stage {
+            case .preparing, .receiving, .validating, .failed:
+                syncSuccessDismissal?.cancel()
+                syncSuccessAt = nil
+            case .idle, .saving, .analyzing, .complete:
+                break
             }
         }
         .onDisappear {

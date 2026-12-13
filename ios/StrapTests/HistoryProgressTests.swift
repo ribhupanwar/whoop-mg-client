@@ -2,6 +2,52 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testForegroundIntentSurvivesStartupUntilTheDrainActuallyBegins() {
+        var intent = ForegroundHistoryIntent()
+        let launch = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(intent.activate(at: launch))
+        // Connection and notification readiness can arrive as separate events.
+        XCTAssertFalse(intent.activate(at: launch.addingTimeInterval(0.1)))
+        XCTAssertEqual(intent.pendingAt, launch)
+        XCTAssertEqual(intent.beginDrain(), launch)
+        XCTAssertNil(intent.beginDrain())
+        XCTAssertFalse(intent.activate(at: launch.addingTimeInterval(1)))
+        XCTAssertNil(intent.pendingAt)
+    }
+
+    func testWarmActivationQueuesOneSyncDuringAnExistingDrainOrSave() {
+        var intent = ForegroundHistoryIntent()
+        let now = Date(timeIntervalSince1970: 1000)
+        intent.activate(at: now)
+        XCTAssertEqual(intent.beginDrain(), now)
+        intent.deactivate()
+        let resumedAt = now.addingTimeInterval(2)
+        XCTAssertTrue(intent.activate(at: resumedAt))
+        XCTAssertFalse(intent.activate(at: resumedAt.addingTimeInterval(0.1)))
+        XCTAssertEqual(intent.pendingAt, resumedAt)
+        XCTAssertEqual(intent.beginDrain(), resumedAt)
+        intent.deactivate()
+        XCTAssertNil(intent.pendingAt)
+    }
+
+    func testDurableCompletionCannotAppearAlongsideNewerWorkOrFailure() {
+        func stage(preparing: Bool = false, receiving: Bool = false, validating: Bool = false,
+                   saving: Bool = false, analyzing: Bool = false, failed: Bool = false,
+                   incomplete: Bool = false) -> HistorySyncPresentation {
+            HistorySyncPresentation(preparing: preparing, receiving: receiving, validating: validating,
+                saving: saving, analyzing: analyzing, failed: failed, incomplete: incomplete,
+                hasDurableCompletion: true)
+        }
+        XCTAssertEqual(stage(), .complete)
+        XCTAssertEqual(stage(preparing: true), .preparing)
+        XCTAssertEqual(stage(receiving: true, failed: true), .receiving)
+        XCTAssertEqual(stage(receiving: true, validating: true), .validating)
+        XCTAssertEqual(stage(saving: true, analyzing: true), .saving)
+        XCTAssertEqual(stage(analyzing: true), .analyzing)
+        XCTAssertEqual(stage(failed: true), .failed)
+        XCTAssertEqual(stage(incomplete: true), .idle)
+    }
+
     func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
         let start = Date(timeIntervalSince1970: 1000)
         func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,

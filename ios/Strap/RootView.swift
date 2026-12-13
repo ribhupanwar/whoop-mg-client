@@ -205,8 +205,9 @@ struct RootView: View {
         .transaction { transaction in
             if StrapMotion.capturingFixture { transaction.disablesAnimations = true }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
+                store.band.historyForegroundDidBecomeActive()
                 // Count app launches even when returning to Health, Train, Plan or More.
                 AppOpenDayTracker.recordOpen()
                 if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
@@ -214,24 +215,11 @@ struct RootView: View {
                         await DailyLocalBackup.shared.runIfDueDeferred()
                     }
                 }
-                store.band.historyForegroundDidBecomeActive()
-                store.band.resumeHistoryProcessing()
-                store.band.autoConnectIfNeeded()
-                store.band.refreshStepsOnForeground()
                 store.refreshHealthWidget()
             }
-            else { store.band.persistLiveRRArchive(force: true) }
+            else if phase == .background { store.band.persistLiveRRArchive(force: true) }
         }
         .onAppear {
-            if scenePhase == .active { store.band.historyForegroundDidBecomeActive() }
-            store.refreshHealthWidget()
-            AppOpenDayTracker.recordOpen()
-            if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
-                Task.detached(priority: .utility) {
-                    await DailyLocalBackup.shared.runIfDueDeferred()
-                }
-            }
-            store.band.autoConnectIfNeeded()
             if fixtureWelcome || (!bandWelcomeComplete && !store.isPreview && store.band.preferredBandID == nil) {
                 showBandWelcome = true
             }
