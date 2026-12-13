@@ -156,6 +156,44 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
     // Optional, preserving legacy exports and an independent denominator.
     private(set) var classifier: ClassifierEvidence? = nil
 
+    /// The pinned reference writer has two paths for inner[28...31].
+    /// Bit 7 is not a validity or source discriminator when set. Never interpret
+    /// bytes 30/31 as an RR interval or a qualified respiration measurement.
+    struct CardiacCandidateEvidence: Equatable, Codable {
+        struct Group: Equatable, Codable {
+            private(set) var frames = 0
+            private(set) var primaryAndCandidateNonzero = 0
+            private(set) var candidateEqualsPrimary = 0
+            private(set) var candidateDiffersFromPrimary = 0
+            private(set) var byte30Nonzero = 0
+            private(set) var byte31Nonzero = 0
+
+            mutating func observe(_ inner: [UInt8]) {
+                frames += 1
+                if inner[14] != 0 && inner[29] != 0 {
+                    primaryAndCandidateNonzero += 1
+                    if inner[14] == inner[29] { candidateEqualsPrimary += 1 }
+                    else { candidateDiffersFromPrimary += 1 }
+                }
+                if inner[30] != 0 { byte30Nonzero += 1 }
+                if inner[31] != 0 { byte31Nonzero += 1 }
+            }
+        }
+
+        private(set) var bit7Clear = Group()
+        private(set) var bit7Set = Group()
+        var frames: Int { bit7Clear.frames + bit7Set.frames }
+
+        mutating func observe(_ inner: [UInt8]) {
+            guard inner.count == 112, inner[0] == 0x2f, inner[1] == 18 else { return }
+            if inner[28] & 0x80 == 0 { bit7Clear.observe(inner) }
+            else { bit7Set.observe(inner) }
+        }
+    }
+
+    // Independent denominator; older exports have no candidate-slot evidence.
+    private(set) var cardiacCandidates: CardiacCandidateEvidence? = nil
+
     // Own denominator: older diagnostic exports did not collect this evidence.
     private(set) var sensorWords: SensorWordEvidence? = nil
 
@@ -171,6 +209,8 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         strapFit?.observe(inner)
         if sensorWords == nil { sensorWords = SensorWordEvidence() }
         sensorWords?.observe(inner)
+        if cardiacCandidates == nil { cardiacCandidates = CardiacCandidateEvidence() }
+        cardiacCandidates?.observe(inner)
         if classifier == nil { classifier = ClassifierEvidence() }
         classifier?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {

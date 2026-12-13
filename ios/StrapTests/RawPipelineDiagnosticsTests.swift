@@ -489,6 +489,55 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(restored.frames, 4)
     }
 
+    func testFirmwareCardiacCandidateSlotsReachNativeDiagnostics() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 85
+        inner[29] = 85
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[14] = 83
+        inner[30] = 15
+        inner[31] = 21
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(decoded.heartRateAlt, 85)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacCandidateSlot0Raw, 15)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacCandidateSlot1Raw, 21)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.packedRRRaw, 0x150F)
+        XCTAssertNil(decoded.nativeRespRateRPM)
+        inner[28] = 0x80
+        inner[14] = 0
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        var reference = try XCTUnwrap(layout.v18FirmwareReference)
+        let evidence = try XCTUnwrap(reference.cardiacCandidates)
+        XCTAssertEqual(evidence.frames, 3)
+        XCTAssertEqual(evidence.bit7Clear.primaryAndCandidateNonzero, 2)
+        XCTAssertEqual(evidence.bit7Clear.candidateEqualsPrimary, 1)
+        XCTAssertEqual(evidence.bit7Clear.candidateDiffersFromPrimary, 1)
+        XCTAssertEqual(evidence.bit7Clear.byte30Nonzero, 1)
+        XCTAssertEqual(evidence.bit7Clear.byte31Nonzero, 1)
+        XCTAssertEqual(evidence.bit7Set.frames, 1)
+        XCTAssertEqual(evidence.bit7Set.primaryAndCandidateNonzero, 0)
+        XCTAssertEqual(evidence.bit7Set.byte30Nonzero, 1)
+        XCTAssertEqual(evidence.bit7Set.byte31Nonzero, 1)
+
+        let before = reference
+        reference.observe(Array(inner.dropLast()))
+        XCTAssertEqual(reference, before)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "cardiacCandidates")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.cardiacCandidates)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.cardiacCandidates?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)

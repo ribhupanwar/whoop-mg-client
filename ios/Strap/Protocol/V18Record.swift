@@ -80,7 +80,11 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
     var unmappedCardiacWordLow13Raw: Int? { packedCardiacStateWordRaw.map { $0 & 0x1FFF } }
     var cardiacWordHighBitRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 15) & 1 } }
     var cardiacByte24Bit6Raw: Int? { rawByte(at: 24).map { ($0 >> 6) & 1 } }
+    // Legacy raw little-endian view only. The 50.41.1.0 normal writer packs
+    // two separately quantized cardiac candidate slots here, not an RR interval.
     var packedRRRaw: Int? { word(at: 30) }
+    var cardiacCandidateSlot0Raw: Int? { rawByte(at: 30) }
+    var cardiacCandidateSlot1Raw: Int? { rawByte(at: 31) }
     var cardiacStatusRaw: Int? { rawByte(at: 32) }
     var alternateStepCounterRaw: Int? { word(at: 53) }
     var stepOverrideRaw: Int? { rawByte(at: 56) }

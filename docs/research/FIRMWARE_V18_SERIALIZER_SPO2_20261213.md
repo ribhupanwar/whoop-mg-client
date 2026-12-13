@@ -123,3 +123,48 @@ physical reference-version validation, complete serializer function
 decompilation, other status-bit semantics and respiratory source
 tracing remain outstanding. Existing production algorithms, decoded
 values, firmware acceptance, BLE and UI are unchanged.
+
+## Cardiac candidate slots, independent of respiration (follow-up)
+
+Pinned file-offset decompilations 0x636ec, 0x60314, 0x58690 and
+direct serializer instructions 0x4f2f8..0x4f316 establish a chain.
+0x636ec writes output parameter 18 as rounded intermediate param_10
+before later branches can update param_10; 0x60314 returns the final
+rounded param_10 as the primary HR byte. Parameter 19 is a separately
+rounded candidate multiplied by the binary32 literal at 0x63e68
+(0x42700000 = 60.0); parameter 20 is a second candidate with the
+same factor, written when the candidate count exceeds one. Parameter
+21 is set when an internal float equals either of two reference
+values. The first three outputs are stored at +0xb4c/d/e; the fourth
+at +0xb4f. The normal 0x58690 path at 0x58d10..0x58d36 packs these
+as inner[29], [30], [31] and a conditional inner[28] bit 7. The other
+path at 0x58c14..0x58c22 uses 0x64514 (positive clamp 30..210, round,
+otherwise zero) for byte 29 and also sets bit 7. Consequently bit 7
+when set does not disambiguate these paths. Do not infer that byte
+29 equals the final primary HR, that bytes 30/31 are a packed RR
+interval, or that either slot is a validated respiratory rate.
+Exact candidate-source semantics and runtime mapping are not proven.
+
+Independent FD4B0005 reassembly, CRC16 and CRC32:
+* Complete post-firmware-research.log, 50.44.1.0: 124 valid frames,
+  46 unique exact V18, all bit7 clear, byte29 92..104, both candidate
+  slots zero. Zero CRC rejects, skipped or trailing bytes.
+* Archive 95D19041 capture-20261117-073348, eight 12000-byte windows
+  at offsets 0,400000,1000000,2000000,4000000,6000000,8000000,10000000:
+  144 valid frames, 109 unique exact V18, no CRC rejects, skipped,
+  trailing or conflicting identities. All bit7 clear, byte29
+  77..93, both slots zero. Primary-minus-byte29 distribution:
+  0:73, +1:5, -1:16, -2:10, -3:5. These overlap previous samples;
+  do not add to a unique full-corpus census. Archive firmware unknown.
+
+Native diagnostics now retain separate bit7 groups, nonzero primary
+and candidate comparisons, and independent slot nonzero counts with
+an optional denominator for old exports. Existing V18 auxiliary
+bytes remain unchanged and separately accessible. The legacy packed
+raw view remains for compatibility, not an RR measurement. A Linux
+Swift 6.2.1 standalone harness of the new counter type passed the
+109-case aggregate reconstruction (synthetic frames matching the
+observed distribution), bit7-set, zero HR, slot, bounds and Codable
+checks. It is not full native replay or iOS CI. No nonzero slot or
+bit7-set physical observation in these samples; no changes to
+physiology, storage, packet acceptance, UI, or firmware security.
