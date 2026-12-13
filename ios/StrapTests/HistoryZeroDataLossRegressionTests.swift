@@ -280,6 +280,29 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertEqual(tracker.sequenceGapCount, 0)
     }
 
+    func testInterleavedFortyIndexOffsetKeepsSeventeenUnprovenIndices() {
+        // Synthetic indices reproduce the alternating 23 V26 / 22 V18 shape
+        // of a fully received 56-frame burst. Never invent missing records.
+        var dedup = HistoryRecordDedupTracker(deviceIdentifier: "synthetic-band")
+        dedup.observeGlobalSequenceHeader(recordIndex: 100, unix: base)
+        _ = dedup.evaluate(sample(unix: base + 40, index: 140))
+        XCTAssertEqual(dedup.sequenceGapCount, 39)
+        for offset in 1...21 {
+            // The lower-index stream is delayed, not a reboot with a newer timestamp.
+            dedup.observeGlobalSequenceHeader(recordIndex: UInt32(100 + offset), unix: base + offset)
+            _ = dedup.evaluate(sample(unix: base + 40 + offset, index: UInt32(140 + offset)))
+        }
+        dedup.observeGlobalSequenceHeader(recordIndex: 122, unix: base + 22)
+        XCTAssertEqual(dedup.recoveredGapCount, 22)
+        XCTAssertEqual(dedup.sequenceGapCount, 17)
+        XCTAssertEqual(Set(dedup.openSequenceGaps.map { $0.recordIndex }), Set((123...139).map { UInt32($0) }))
+        // Only actual evidence of the remaining indices may restore continuity.
+        for index in 123...139 {
+            dedup.observeGlobalSequenceHeader(recordIndex: UInt32(index), unix: base + index - 100)
+        }
+        XCTAssertEqual(dedup.sequenceGapCount, 0)
+    }
+
     func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
         // Precise Double fields (temp 33.400001 vs 33.400002, signalQualityLogVariance) must NOT collide!
         let a = sample(unix: base, index: 1, temp: 33.400001, signalVar: 0.123456789)
