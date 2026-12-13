@@ -497,7 +497,7 @@ extension Gen5V20V22Tests {
             XCTAssertNil(pulse.lastAccepted)
             XCTAssertEqual(respiration.attemptedWindows, 1)
             XCTAssertEqual(respiration.resetCounters.channelOrConfigChangeResets, 1)
-            if field < 2 || field == 4 {
+            if field < 2 {
                 XCTAssertTrue(respiration.acceptedBursts.isEmpty)
             } else {
                 // Only the unchanged first block can still supply a
@@ -538,6 +538,33 @@ extension Gen5V20V22Tests {
         quality.record(dark)
         XCTAssertEqual(quality.darkActiveBlocks, 2)
         XCTAssertEqual(quality.declaredSamples, 100)
+    }
+
+    func testLivePulseVerificationPublishesBoundedSummaryAndClearsOnMalformedInput() throws {
+        var verifier = V20MultiChannelPulseEvidence()
+        var diagnostics = RawPipelineDiagnostics()
+        for i in UInt32(0)..<12 {
+            let frame = opticalFixture(i)
+            verifier.ingest(frame)
+            diagnostics.recordLiveOptical(frame, pulse: verifier)
+        }
+        let pulse = try XCTUnwrap(diagnostics.liveOpticalEvidence?.pulseVerification)
+        XCTAssertEqual(pulse.attemptedWindows, 1)
+        XCTAssertEqual(pulse.acceptedWindows, 1)
+        XCTAssertEqual(pulse.lastAccepted?.endUnix, 1_800_000_011)
+        XCTAssertEqual(pulse.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diagnostics)).liveOpticalEvidence?.pulseVerification, pulse)
+        verifier.interruptLiveStream()
+        diagnostics.recordLiveOpticalInterruption(verifier)
+        XCTAssertNil(diagnostics.liveOpticalEvidence?.pulseVerification?.lastAccepted)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.pulseVerification?.acceptedWindows, 1)
+        for i in UInt32(12)..<23 {
+            verifier.ingest(opticalFixture(i))
+        }
+        XCTAssertNil(verifier.lastAccepted)
+        verifier.ingest(opticalFixture(23))
+        XCTAssertEqual(verifier.acceptedWindows, 2)
     }
 
     func testV20MultiBlockPulseConsensusAndReplay() throws {

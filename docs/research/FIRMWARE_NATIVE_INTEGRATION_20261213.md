@@ -49,3 +49,34 @@ The static map inspector, Python frame length bounds, R22 Python raw
 decoder, format-2 offline inspector and R18 per-cohort CRC archive audit
 from the four preceding PRs are retained. No physiological changes or
 manufacturer security gate changes.
+
+## Direct sensor frame writer follow-up
+
+ARM Thumb frame writer file offsets: R18 0x4f294, R20 0x4f56c,
+R21 0x4f694, R26 0x4f79e, R22 0x4f7e0, R17 0x4f83a, R16 0x4f9c8.
+The static rebased addresses add 0x49000. R22 final writer copies exactly
+0xa3 bytes from the same internal +0x314 body written by the tag builders;
+this resolves the previous missing envelope link. The two tag-3 loops
+0x68920..0x68946 and 0x68950..0x68976 each write 23 signed delta words.
+Swift and Python now reconstruct only the 24-sample written prefix per
+window and preserve inner words 65..66 and 117..118 separately. No raw
+record is modified; no claim that the two extra words are always zero.
+
+R20 writer selects a substitute source for block index 3 when its primary
+count is zero, setting header bit 0 (0x4f67a) and redirecting the two raw
+sample reads (0x4f686..0x4f692). Its leading block marker comes from a
+separate internal metadata byte. Include the header route bit in the
+fourth block's optical continuity identity, preserving other blocks.
+R21 writer independently confirms 100 Hz fields, range codes 3/5,
+separate counts, and six fixed 200-byte array copies; no new physical
+scale is inferred. R26 copies its internal 72-byte record; ECG writers
+confirm R17 100-slot and R16 500-slot storage and independent counts.
+
+Live R20 Type-43 frames now feed a separate connection-local instance
+of the existing bounded pulse verifier, with only aggregate counters and
+last accepted candidate retained in the published diagnostics. Reset on
+link reset or invalid R20 input; no live-to-historical metric mixing.
+An independently reassembled 160,000-byte physical capture prefix yielded
+16 R20 records, all 15 adjacent index/time transitions contiguous and
+one attempted 12-second window with no accepted pulse; no invented value.
+New decoder and live route tests await full CI.

@@ -515,6 +515,20 @@ struct HealthView: View {
                 Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
+                if let pulse = optical.pulseVerification {
+                    Text("Live optical verification: \(pulse.acceptedWindows)/\(pulse.attemptedWindows) accepted windows")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if let candidate = pulse.lastAccepted {
+                        let age = clock.timeIntervalSince1970 - Double(candidate.endUnix)
+                        let recent = store.band.isConnected && age >= 0 && age <= 15
+                        if recent {
+                            Text("Optical pulse cross-check: \(Int(candidate.bpm.rounded())) bpm · \(candidate.agreeingBlocks) blocks · candidate only")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                    }
+                }
             }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))

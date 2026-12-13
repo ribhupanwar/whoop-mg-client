@@ -349,6 +349,7 @@ final class BandLink: NSObject, ObservableObject {
     private var powerStateObserver: NSObjectProtocol?
     @Published private(set) var liveIMUTelemetry: NativeDeepTelemetry.Motion?
     @Published private(set) var liveIMURhythm = IMURhythmWindow()
+    private var liveR20PulseVerifier = V20MultiChannelPulseEvidence()
     @Published private(set) var dedicatedIMURaw: DedicatedIMURawRecord?
     @Published private(set) var gen5R10Candidate: Gen5R10RawCandidate?
     @Published private(set) var oxygenWindowEvidence: OxygenWindowEvidence?
@@ -776,6 +777,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func syncSensorStreamPlan(now: Date = Date(), reason: String) {
+        guard firmwareBLELease == nil else { return }
         let plan = sensorLeaseRegistry.currentPlan(now: now)
         if activeSensorStreamPlan != plan {
             activeSensorStreamPlan = plan
@@ -1055,6 +1057,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func testBuzz() {
+        guard firmwareBLELease == nil else { return }
         guard canTestBuzz else { buzzMessage = "Connect your band before testing vibration."; return }
         guard lastBuzzAt.map({ Date().timeIntervalSince($0) >= 3 }) ?? true else { return }
         lastBuzzAt = Date()
@@ -1081,6 +1084,7 @@ final class BandLink: NSObject, ObservableObject {
     /// iOS timer firing in the background. Reconnect/open the app after waking
     /// to program the following day; the phone notification repeats daily.
     func syncWakeAlarm(force: Bool = false, automatic: Bool = false) {
+        guard firmwareBLELease == nil else { return }
         guard WakeAlarm.hasPreference else {
             deferredPostConnectAlarm = false
             return
@@ -1224,6 +1228,8 @@ final class BandLink: NSObject, ObservableObject {
     private var pickerMode = false
     private var discoveredPeripherals: [String: CBPeripheral] = [:]
 
+    private var firmwareBLELease: FirmwareBLELease?
+    private var firmwareIdentityReads: [CBUUID: (value: String, at: Date)] = [:]
     private var commandQueue: [PendingCommand] = []
     private var commandInFlight = false
     private var commandSeq: UInt8 = 1
@@ -4198,6 +4204,7 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Set verified Broadcast Heart Rate (Command 14 / 0x0E).
     func setBroadcastHeartRate(enabled: Bool) {
+        guard firmwareBLELease == nil else { return }
         isBroadcastingHR = enabled
         UserDefaults.standard.set(enabled, forKey: Keys.broadcastHREnabled)
         guard isConnected, commandCharacteristic != nil else { return }
@@ -4207,6 +4214,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Safely sends REBOOT_STRAP (Command 29 / 0x1D) to restart the WHOOP strap.
     /// Non-destructive: circular flash history buffers in SPI NOR flash survive warm MCU reset.
     func rebootBand() {
+        guard firmwareBLELease == nil else { return }
         guard isConnected, commandCharacteristic != nil else {
             rebootMessage = "WHOOP is not connected"
             return
@@ -4570,6 +4578,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Live HR comes from the standard 0x2A37 profile, so this works while the
     /// strap streams whether or not a history drain is running.
     func startLiveSession() {
+        guard firmwareBLELease == nil else { return }
         guard isConnected else {
             lastMessage = "Connect the strap first."
             return
@@ -4869,6 +4878,7 @@ final class BandLink: NSObject, ObservableObject {
         durationSeconds: TimeInterval = RawIMUCommandSequence.defaultDurationSeconds,
         label: String = "rest"
     ) -> Bool {
+        guard firmwareBLELease == nil else { return false }
         guard rawIMUCaptureFeatureEnabled else {
             rawIMUCaptureStatus = "Enable experimental raw IMU capture first."
             return false
@@ -4966,6 +4976,7 @@ final class BandLink: NSObject, ObservableObject {
 
     func handleApplicationDidEnterBackground() {
         historyForegroundActive = false
+        if let session = firmwareBLELease { retireFirmwareBLE(session) }
         updateHistoryResearchAvailability()
         _ = sensorLeaseRegistry.setForeground(false)
         if let token = foregroundLeaseToken {
@@ -5068,6 +5079,9 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func resetLink() {
+        firmwareBLELease?.finish(nil)
+        firmwareBLELease = nil
+        firmwareIdentityReads.removeAll()
         restoredRearmPeer = nil
         restoredCCCDRearm.reset()
         passiveLiveWireCapture.close()
@@ -5117,6 +5131,7 @@ final class BandLink: NSObject, ObservableObject {
             liveWorkoutSteps = nil
         }
         liveIMURhythm = IMURhythmWindow()
+        liveR20PulseVerifier = V20MultiChannelPulseEvidence()
         dedicatedIMURaw = nil
         gen5R10Candidate = nil
         passiveECG = nil
@@ -5477,6 +5492,7 @@ final class BandLink: NSObject, ObservableObject {
     /// unsupported response permits the existing history clock policy to decide;
     /// neither is evidence that the RTC is synchronized.
     private func beginClockPreflightAndDrain(continuing: Bool, timeoutSeconds: TimeInterval = 2.5) {
+        guard firmwareBLELease == nil else { return }
         guard hrBondConfirmed, let peripheral, peripheral.state == .connected,
               !clockPreflightPendingHistoryStart else { return }
         guard commandCharacteristic != nil else {
@@ -5614,6 +5630,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Pull stored history again on an already-authenticated link. Used for a
     /// second read while the strap stays connected.
     func readHistory() {
+        guard firmwareBLELease == nil else { return }
         guard peripheral?.state == .connected, commandCharacteristic != nil else {
             connect(sex: sex, maxHR: maxHR, needHours: needHours)
             return
@@ -5738,6 +5755,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func startDraining(continuing: Bool = false) {
+        guard firmwareBLELease == nil else { return }
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
               historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
               let peripheral else { return }
@@ -6106,7 +6124,7 @@ final class BandLink: NSObject, ObservableObject {
     private func startHRWatchdog() {
         liveHRWatchdog?.invalidate()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            guard let self, self.isConnected else { return }
+            guard let self, self.isConnected, self.firmwareBLELease == nil else { return }
             self.resumeDeferredHistoryStartupControls()
             self.syncWakeAlarm(automatic: true)
             let now = Date()
@@ -6224,6 +6242,10 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func enqueuePendingCommand(_ command: PendingCommand) {
+        guard firmwareBLELease == nil else {
+            command.onFailure?("Firmware transport owns the link.")
+            return
+        }
         commandEmissionLogForTesting.append((opcode: command.opcode, body: command.body, generation: command.generation))
         if commandEmissionLogForTesting.count > 128 {
             commandEmissionLogForTesting.removeFirst(commandEmissionLogForTesting.count - 128)
@@ -6240,7 +6262,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func pump() {
-        guard !commandInFlight else { return }
+        guard firmwareBLELease == nil, !commandInFlight else { return }
         while let head = commandQueue.first, head.generation != connectionGeneration {
             commandQueue.removeFirst()
             staleCallbackRejections = generationGate.staleCallbackRejections + 1
@@ -7631,12 +7653,15 @@ final class BandLink: NSObject, ObservableObject {
         }
         var handledDataType = false
         // Reference-derived live optical route. The raw capture above has
-        // already received this frame; this is bounded aggregate evidence.
-        // Do not queue it for historical ACKs, archive hydration or scoring.
+        // already received this frame. Use a separate bounded live waveform
+        // verifier; never queue live R20 for historical ACKs or scored metrics.
         if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 20 {
             if let optical = Gen5V20Record.decodeLive(inner) {
-                pendingPipelineDiagnostics.recordLiveOptical(optical)
+                liveR20PulseVerifier.ingest(optical)
+                pendingPipelineDiagnostics.recordLiveOptical(optical, pulse: liveR20PulseVerifier)
             } else {
+                liveR20PulseVerifier.interruptLiveStream()
+                pendingPipelineDiagnostics.recordLiveOpticalInterruption(liveR20PulseVerifier)
                 pendingPipelineDiagnostics.recordRejected("type43_v20_invalid")
             }
             handledDataType = true
@@ -8016,6 +8041,10 @@ final class BandLink: NSObject, ObservableObject {
                 finishCompletedDrainIfReady()
             }
         } else if let cmdResult = BandCommandResult.decode(inner) {
+            if firmwareBLELease != nil {
+                receiveFirmwareBLEReply(inner, uuid: uuid)
+                return
+            }
             pendingPipelineDiagnostics.recordDecoded("command_response")
             lastCommandResponse = cmdResult
             // GET_DATA_RANGE can emit PENDING (0x02) then SUCCESS (0x01)
@@ -9748,6 +9777,7 @@ extension BandLink: CBPeripheralDelegate {
             handleHeartRate(characteristic)
         case BandUUID.firmwareRevision:
             if let version = decodeDISString(characteristic.value) {
+                firmwareIdentityReads[BandUUID.firmwareRevision] = (version, Date())
                 observeFirmwareChange(version, peer: peripheral.identifier)
                 firmwareRevision = version
                 if pendingPairID == nil { UserDefaults.standard.set(version, forKey: Keys.cachedFirmware) }
@@ -9760,6 +9790,7 @@ extension BandLink: CBPeripheralDelegate {
             }
         case BandUUID.hardwareRevision:
             if let hw = decodeDISString(characteristic.value) {
+                firmwareIdentityReads[BandUUID.hardwareRevision] = (hw, Date())
                 hardwareRevision = hw
                 if pendingPairID == nil { UserDefaults.standard.set(hw, forKey: Keys.cachedHardware) }
                 pendingPipelineDiagnostics.updateDeviceMetadata(
@@ -9776,6 +9807,7 @@ extension BandLink: CBPeripheralDelegate {
             }
         case BandUUID.modelNumber:
             if let model = decodeDISString(characteristic.value) {
+                firmwareIdentityReads[BandUUID.modelNumber] = (model, Date())
                 modelNumber = model
                 currentBandModel = model
                 if pendingPairID == nil { UserDefaults.standard.set(model, forKey: Keys.cachedModel) }
@@ -9807,6 +9839,10 @@ extension BandLink: CBPeripheralDelegate {
         guard peripheral === self.peripheral else {
             generationGate.rejectStalePeripheral()
             staleCallbackRejections = generationGate.staleCallbackRejections
+            return
+        }
+        if firmwareBLELease != nil {
+            if characteristic == commandCharacteristic { firmwareBLEWriteCompleted(error: error) }
             return
         }
         guard characteristic == commandCharacteristic,
@@ -9900,6 +9936,150 @@ extension BandLink: CBPeripheralDelegate {
             }
         }
     }
+
+
+    // MARK: - Manufacturer-authorized firmware transport
+
+    /// Refresh only DIS metadata, on the existing authenticated link. Do not
+    /// infer fresh hardware or firmware identity from UserDefaults or HELLO
+    /// cached values. This is not an update request.
+    func refreshFirmwareInstallIdentity() {
+        guard firmwareBLELease == nil, hrBondConfirmed, let peripheral,
+              peripheral.state == .connected, !commandInFlight, commandQueue.isEmpty,
+              drainStartedAt == nil, !isSavingHistory else { return }
+        let required = [BandUUID.firmwareRevision, BandUUID.hardwareRevision, BandUUID.modelNumber]
+        for service in peripheral.services ?? [] {
+            for characteristic in service.characteristics ?? []
+                where required.contains(characteristic.uuid) && characteristic.properties.contains(.read) {
+                peripheral.readValue(for: characteristic)
+            }
+        }
+        if let batteryCharacteristic, batteryCharacteristic.properties.contains(.read) {
+            peripheral.readValue(for: batteryCharacteristic)
+        }
+    }
+
+    private func observedFirmwareBLEIdentity() -> FirmwareInstallLinkEvidence? {
+        guard let peripheral, peripheral.state == .connected,
+              preferredBandID == peripheral.identifier.uuidString, pendingPairID == nil,
+              hrBondConfirmed, isBonded,
+              let fw = firmwareIdentityReads[BandUUID.firmwareRevision],
+              let hw = firmwareIdentityReads[BandUUID.hardwareRevision],
+              let model = firmwareIdentityReads[BandUUID.modelNumber],
+              firmwareRevision == fw.value, hardwareRevision == hw.value, modelNumber == model.value,
+              !fw.value.isEmpty, !hw.value.isEmpty, !model.value.isEmpty else { return nil }
+        return FirmwareInstallLinkEvidence(deviceID: peripheral.identifier.uuidString,
+            device: .init(model: model.value, hardware: hw.value, firmware: fw.value),
+            generation: linkGeneration, authenticated: true,
+            identityObservedAt: min(fw.at, min(hw.at, model.at)),
+            batteryPercent: batteryPercent, batteryObservedAt: batteryObservedAt)
+    }
+
+    func claimFirmwareBLE(deviceID: String, device: FirmwarePackageDelivery.Device,
+                          targetVersion: String, imageSHA256: String) -> UUID? {
+        // This check precedes EVERY claim. There are no shipping approved
+        // targets. Do not replace it with a preference/developer toggle.
+        guard FirmwareBLEReleaseApproval.permits(device: device, targetVersion: targetVersion,
+                                                imageSHA256: imageSHA256),
+              firmwareBLELease == nil, historyForegroundActive, status.isReady,
+              !pickerMode, pendingPairID == nil, !commandInFlight, commandQueue.isEmpty,
+              currentWriteID == nil, !commandWriteTimedOut,
+              drainStartedAt == nil, historyAbortReason == nil, historyRestartWork == nil,
+              !clockPreflightPendingHistoryStart, backgroundSyncCompletion == nil,
+              !isSavingHistory, !isAnalyzingHistory, !historyRecoveryRunning,
+              !historyRecoveryPending, !historyPersistenceStalled, !hasIncompleteHistory,
+              !hasUnsavedArchiveRecords, pendingRevisionEntries.isEmpty, !revisionPersistenceFailed,
+              captureWriter == nil, rawCaptureWriter == nil, !rawIMUCaptureActive,
+              !isLiveSession, !isBroadcastingHR, !alarmWritePending, !testingBuzz, !isRebooting,
+              !sensorLeaseRegistry.currentPlan().activeConsumerKinds.contains(where: { $0.isCriticalUserSession }),
+              let commandCharacteristic, commandCharacteristic.properties.contains(.write),
+              subscribed.contains(BandUUID.commandFrom),
+              notifyCharacteristics.contains(where: { $0.uuid == BandUUID.commandFrom && $0.isNotifying }),
+              let observed = observedFirmwareBLEIdentity(), observed.deviceID == deviceID,
+              observed.device == device, observed.hasFreshIdentity(at: Date()), observed.hasSafeBattery(at: Date())
+        else { return nil }
+        let session = FirmwareBLELease(deviceID: deviceID, generation: linkGeneration, device: device)
+        firmwareBLELease = session
+        lastMessage = "Authorized firmware transport has exclusive ownership."
+        return session.token
+    }
+
+    func firmwareBLEEvidence(lease: UUID) -> FirmwareInstallLinkEvidence? {
+        guard let session = firmwareBLELease, session.token == lease, !session.retiring,
+              session.generation == linkGeneration, historyForegroundActive,
+              !isLiveSession, !isBroadcastingHR, !rawIMUCaptureActive,
+              !sensorLeaseRegistry.currentPlan().activeConsumerKinds.contains(where: { $0.isCriticalUserSession }),
+              drainStartedAt == nil, captureWriter == nil, !commandInFlight, commandQueue.isEmpty,
+              let observed = observedFirmwareBLEIdentity(), observed.deviceID == session.deviceID,
+              observed.device == session.device, observed.hasSafeBattery(at: Date()) else { return nil }
+        return observed
+    }
+
+    /// Only the claimed adapter can reach this write path. Normal command
+    /// scheduling remains suspended through disconnect, even after a timeout.
+    /// No automatic retry (including the ordinary ATT authentication retry).
+    @MainActor
+    func sendFirmwareBLE(_ command: FirmwareGen5TransferPlan.Command,
+                         lease: UUID) async -> FirmwareInstallReply? {
+        do { try await Task.sleep(nanoseconds: UInt64(Self.commandSpacing * 1_000_000_000)) }
+        catch { return nil }
+        guard !Task.isCancelled, firmwareBLEEvidence(lease: lease) != nil,
+              let session = firmwareBLELease, session.exchange == nil, session.continuation == nil,
+              let peripheral, let characteristic = commandCharacteristic else { return nil }
+        let sequence = commandSeq
+        let frame = Data(Gen5Frame.build([BandPacket.command, sequence, command.operation.rawValue] + Array(command.body)))
+        guard frame.count <= peripheral.maximumWriteValueLength(for: .withResponse) else { return nil }
+        commandSeq &+= 1
+        return await withCheckedContinuation { completion in
+            session.exchange = FirmwareBLEReplyExchange(operation: command.operation, sequence: sequence)
+            session.continuation = completion
+            let timeout = DispatchWorkItem { [weak self, weak session] in
+                guard let self, let session, self.firmwareBLELease === session,
+                      session.exchange?.sequence == sequence else { return }
+                self.retireFirmwareBLE(session)
+            }
+            session.timeout = timeout
+            // Bound the whole exchange, not just the ATT callback.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: timeout)
+            peripheral.writeValue(frame, for: characteristic, type: .withResponse)
+        }
+    }
+
+    private func receiveFirmwareBLEReply(_ inner: [UInt8], uuid: CBUUID) {
+        guard let session = firmwareBLELease, !session.retiring,
+              session.generation == linkGeneration,
+              var exchange = session.exchange else { return }
+        guard exchange.receive(inner, onCommandRoute: uuid == BandUUID.commandFrom) else { return }
+        session.exchange = exchange
+        if let reply = exchange.completedReply { session.finish(reply) }
+    }
+
+    private func firmwareBLEWriteCompleted(error: Error?) {
+        guard let session = firmwareBLELease, !session.retiring,
+              session.generation == linkGeneration,
+              var exchange = session.exchange else { return }
+        guard error == nil else { retireFirmwareBLE(session); return }
+        exchange.noteWrite()
+        session.exchange = exchange
+        if let reply = exchange.completedReply { session.finish(reply) }
+    }
+
+    private func retireFirmwareBLE(_ session: FirmwareBLELease) {
+        guard firmwareBLELease === session else { return }
+        session.retiring = true
+        session.finish(nil)
+        // Keep the lease installed until resetLink; a delayed ATT completion
+        // must never settle a newly dispatched normal history command.
+        if let peripheral, peripheral.state == .connected || peripheral.state == .connecting {
+            central.cancelPeripheralConnection(peripheral)
+        }
+    }
+
+    func releaseFirmwareBLE(lease: UUID) {
+        guard let session = firmwareBLELease, session.token == lease else { return }
+        retireFirmwareBLE(session)
+    }
+
 
     /// Read-only query for archived 1 Hz band heart-rate samples overlapping a
     /// time window (e.g. a saved GPS run). Calls `completion` on the main queue.

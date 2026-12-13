@@ -200,7 +200,7 @@ struct Gen5V20DrainQuality: Equatable, Codable {
 struct V20MultiChannelPulseEvidence: Equatable {
     static let seconds = 12
     static let rate = 25
-    struct Candidate: Equatable {
+    struct Candidate: Equatable, Codable {
         let endUnix: UInt32
         let bpm: Double
         let agreeingBlocks: Int
@@ -237,6 +237,14 @@ struct V20MultiChannelPulseEvidence: Equatable {
         secondsInWindow = 0
     }
 
+    /// Used only by the live route on malformed input or transport interruption.
+    /// Keep aggregate totals, but never retain the old candidate or waveform.
+    mutating func interruptLiveStream() {
+        resetWindow()
+        lastHeader = nil
+        lastAccepted = nil
+    }
+
     mutating func ingest(_ record: Gen5V20Record) {
         let header = record.header
         if let previous = lastHeader {
@@ -265,7 +273,7 @@ struct V20MultiChannelPulseEvidence: Equatable {
                 }
                 let configuration = Configuration(afePeripheral: record.afePeripheral,
                     collectionConfiguration: record.collectionConfiguration,
-                    writerFallbackRouteRaw: record.writerFallbackRouteRaw, blockFlagsRaw: block.flags,
+                    writerFallbackRouteRaw: index == 3 && record.writerFallbackRouteRaw, blockFlagsRaw: block.flags,
                     sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
@@ -476,7 +484,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                 let configuration = Configuration(
                     afePeripheral: record.afePeripheral,
                     collectionConfiguration: record.collectionConfiguration,
-                    writerFallbackRouteRaw: record.writerFallbackRouteRaw,
+                    writerFallbackRouteRaw: blockIdx == 3 && record.writerFallbackRouteRaw,
                     blockFlagsRaw: block.flags,
                     sourceA: block.sourceA,
                     driveA: block.driveA,
