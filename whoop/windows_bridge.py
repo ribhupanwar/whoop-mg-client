@@ -473,6 +473,33 @@ def diagnose_type43_rejection(inner: bytes) -> str | None:
     return reason
 
 
+def observe_v21_wire_metadata(inner: bytes) -> dict[str, Any] | None:
+    """Preserve V21 metadata in private capture diagnostics, not score inputs.
+
+    Matches the Swift RawMetadata offsets. The range/flags/bias values are
+    raw observations; they never select a new scale, rate or calibration.
+    Only exact revision 21 on the existing live/historical routes is labeled.
+    """
+    if (len(inner) != 1232 or inner[0] not in (0x2B, 0x2F)
+            or inner[1] != V21 or diagnose_v21_rejection(inner) is not None):
+        return None
+    word = lambda offset: struct.unpack_from("<H", inner, offset)[0]
+    return {
+        "accel_prefix_hex": inner[13:20].hex(),
+        "gyro_prefix_hex": inner[620:632].hex(),
+        "imu_peripheral_raw": inner[13],
+        "accel_odr_raw": word(14),
+        "accel_count_raw": word(16),
+        "accel_range_raw": inner[18],
+        "accel_flags_raw": inner[19],
+        "gyro_odr_raw": word(620),
+        "gyro_count_raw": word(622),
+        "gyro_range_raw": inner[624],
+        "gyro_flags_raw": inner[625],
+        "gyro_bias_raw": list(struct.unpack_from("<hhh", inner, 626)),
+    }
+
+
 def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
     """Verify decoded IMUBuffer values directly against raw <hhh int16 bytes."""
     import math
@@ -532,6 +559,7 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
         "accel0_g": list(imu.accel_g[0]) if imu.accel_count > 0 else None,
         "raw_g0": raw_g0,
         "gyro0_dps": list(imu.gyro_dps[0]) if imu.gyro_count > 0 else None,
+        "v21_wire_metadata": observe_v21_wire_metadata(inner),
     }
 
 
@@ -1022,6 +1050,7 @@ class BridgeState:
                             "strap_unix": imu.header.timestamp,
                             "accel_count": imu.accel_count,
                             "gyro_count": imu.gyro_count,
+                            "v21_wire_metadata": observe_v21_wire_metadata(inner),
                         }
                     )
                 else:
