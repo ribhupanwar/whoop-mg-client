@@ -65,6 +65,55 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         }
     }
 
+    /// Exact bit slices and shapes from the reference sensor-word producer.
+    /// The 0x0c00 pattern is emitted by its disabled path, but is not proof
+    /// of disabled hardware on a captured frame. Upper bits remain raw flags.
+    struct SensorWordEvidence: Equatable, Codable {
+        struct Group: Equatable, Codable {
+            private(set) var selectorMatches = 0
+            private(set) var referencePrefixMatches = 0
+            private(set) var disabledPathPatternFrames = 0
+            private(set) var upperNibbleNonzeroFrames = 0
+            private(set) var bits4To5Counts: [Int: Int] = [:]
+            private(set) var bits6To7Counts: [Int: Int] = [:]
+            private(set) var bits8To11Counts: [Int: Int] = [:]
+            private(set) var bits12To15Counts: [Int: Int] = [:]
+
+            mutating func observe(_ word: UInt16, expectedGroup: Int) {
+                let prefix = Int(word & 0x0f)
+                if Int(word & 3) == expectedGroup { selectorMatches += 1 }
+                if prefix == expectedGroup || (expectedGroup == 2 && prefix == 6) {
+                    referencePrefixMatches += 1
+                }
+                if word & 0xfff0 == 0x0c00 { disabledPathPatternFrames += 1 }
+                if word & 0xf000 != 0 { upperNibbleNonzeroFrames += 1 }
+                bits4To5Counts[Int((word >> 4) & 3), default: 0] += 1
+                bits6To7Counts[Int((word >> 6) & 3), default: 0] += 1
+                bits8To11Counts[Int((word >> 8) & 15), default: 0] += 1
+                bits12To15Counts[Int(word >> 12), default: 0] += 1
+            }
+        }
+
+        private(set) var frames = 0
+        private(set) var group0 = Group()
+        private(set) var group1 = Group()
+        private(set) var group2 = Group()
+
+        mutating func observe(_ inner: [UInt8]) {
+            guard inner.count == 112, inner[0] == 0x2f, inner[1] == 18 else { return }
+            func word(_ offset: Int) -> UInt16 {
+                UInt16(inner[offset]) | (UInt16(inner[offset + 1]) << 8)
+            }
+            frames += 1
+            group0.observe(word(67), expectedGroup: 0)
+            group1.observe(word(69), expectedGroup: 1)
+            group2.observe(word(71), expectedGroup: 2)
+        }
+    }
+
+    // Own denominator: older diagnostic exports did not collect this evidence.
+    private(set) var sensorWords: SensorWordEvidence? = nil
+
     // Independent denominator for older exports, and no acceptance gate.
     private(set) var strapFit: StrapFitEvidence? = nil
 
@@ -75,6 +124,8 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         zeroFill?.observe(inner)
         if strapFit == nil { strapFit = StrapFitEvidence() }
         strapFit?.observe(inner)
+        if sensorWords == nil { sensorWords = SensorWordEvidence() }
+        sensorWords?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {
             sleepStateWordMatches += 1
         }
