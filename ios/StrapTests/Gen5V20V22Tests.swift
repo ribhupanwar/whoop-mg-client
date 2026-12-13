@@ -443,6 +443,49 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(Gen5V22Record.decode(Array(bytes.dropLast())))
     }
 
+    func testFirmwareTag5RawRingCopyAndOpaqueTail() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47; bytes[1] = 22; bytes[7] = 20; bytes[13] = 5
+        func put16(_ offset: Int, _ value: UInt16) {
+            bytes[offset] = UInt8(truncatingIfNeeded: value)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            put16(offset, UInt16(truncatingIfNeeded: value))
+            put16(offset + 2, UInt16(truncatingIfNeeded: value >> 16))
+        }
+        put32(15, 0x12345678); put16(19, 0xABCD); put16(21, 0xBEEF)
+        put32(23, 0xFFFFFFFF)
+        let deltas: [Int16] = [Int16.min, Int16.max] + (0..<22).map { Int16($0) }
+        for (i, delta) in deltas.enumerated() {
+            put16(27 + 2 * i, UInt16(bitPattern: delta))
+        }
+        put32(75, 0x01020304); put16(79, 0xFEDC)
+        bytes[81] = 0xA5; bytes[82] = 0xFE
+        for i in 83..<176 { bytes[i] = UInt8(i - 83) }
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let fields = try XCTUnwrap(record.tag5WireFields)
+        XCTAssertEqual(fields.embeddedWordRaw, 0x12345678)
+        XCTAssertEqual(fields.prefixHalfwordsRaw, [0xABCD, 0xBEEF])
+        XCTAssertEqual(fields.anchorBits, 0xFFFFFFFF)
+        XCTAssertEqual(fields.deltasRaw, deltas)
+        XCTAssertEqual(fields.suffixWordRaw, 0x01020304)
+        XCTAssertEqual(fields.suffixHalfwordRaw, 0xFEDC)
+        XCTAssertEqual(fields.sourceFlagRaw, 0xA5)
+        XCTAssertEqual(fields.sourceProcessingResultRaw, 0xFE)
+        XCTAssertEqual(fields.copiedRingSuffixRaw, Array(bytes[15..<83]))
+        XCTAssertEqual(fields.opaqueTail, Array(bytes[83..<176]))
+        XCTAssertTrue(record.hasKnownLayout)
+        for value in [UInt8(0), 1, 2, 255] {
+            bytes[82] = value
+            XCTAssertEqual(Gen5V22Record.decode(bytes)?.tag5WireFields?.sourceProcessingResultRaw, value)
+        }
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag5WireFields)
+        bytes[14] = 0; bytes[13] = 4
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag5WireFields)
+    }
+
     func testFirmwareTag6RawWordsAndCounters() throws {
         var bytes = [UInt8](repeating: 0, count: 176)
         bytes[0] = 0x2F

@@ -71,6 +71,39 @@ struct Gen5V22Record: Equatable {
             channelRaw: rawBody[120], opaqueTail: Array(rawBody[121..<163]))
     }
 
+    /// Raw tag-5 reference writer view. The writer copies ring bytes 4..<72
+    /// into body bytes 2..<70. No physical freshness or validity claim.
+    struct Tag5WireFields: Equatable {
+        let embeddedWordRaw: UInt32
+        let prefixHalfwordsRaw: [UInt16]
+        let anchorBits: UInt32
+        let deltasRaw: [Int16]
+        let suffixWordRaw: UInt32
+        let suffixHalfwordRaw: UInt16
+        let sourceFlagRaw: UInt8
+        let sourceProcessingResultRaw: UInt8
+        let copiedRingSuffixRaw: [UInt8]
+        let opaqueTail: [UInt8]
+    }
+
+    var tag5WireFields: Tag5WireFields? {
+        guard rawBody.count == 163, tag == 5, rawBody[0] == 5,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        return Tag5WireFields(embeddedWordRaw: u32(2),
+            prefixHalfwordsRaw: [u16(6), u16(8)], anchorBits: u32(10),
+            deltasRaw: (0..<24).map { Int16(bitPattern: u16(14 + 2 * $0)) },
+            suffixWordRaw: u32(62), suffixHalfwordRaw: u16(66),
+            sourceFlagRaw: rawBody[68], sourceProcessingResultRaw: rawBody[69],
+            copiedRingSuffixRaw: Array(rawBody[2..<70]),
+            opaqueTail: Array(rawBody[70..<163]))
+    }
+
     /// Raw tag-6 offsets corroborated by the pinned 50.41.1.0 writer.
     /// No new calibration, timestamps or availability rules are inferred.
     /// The last two body bytes remain opaque, not assumed zero padding.

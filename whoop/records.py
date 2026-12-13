@@ -1086,6 +1086,21 @@ class V22QueuedWireFields:
 
 
 @dataclass(frozen=True)
+class V22Tag5WireFields:
+    """Raw tag-5 reference writer view; no physical freshness or validity claim."""
+    embedded_word_raw: int
+    prefix_halfwords_raw: tuple[int, int]
+    anchor_bits: int
+    deltas_raw: tuple[int, ...]
+    suffix_word_raw: int
+    suffix_halfword_raw: int
+    source_flag_raw: int
+    source_processing_result_raw: int
+    copied_ring_suffix_raw: bytes
+    opaque_tail: bytes
+
+
+@dataclass(frozen=True)
 class V22Tag6WireFields:
     """Raw body fields corroborated by the pinned 50.41.1.0 tag-6 writer.
 
@@ -1158,6 +1173,29 @@ class V22ResearchRecord:
             metadata_words_raw=struct.unpack_from("<3H", body, 126),
             flags_raw=(body[132], body[133]),
             opaque_tail=body[134:163],
+        )
+
+    @property
+    def tag5_wire_fields(self) -> V22Tag5WireFields | None:
+        """Compare tag 5/sub0 with the pinned 50.41.1.0 ring copy.
+
+        Neither copied byte 69 nor the unwritten tail is a validity gate.
+        This additive raw view does not establish installed firmware identity.
+        """
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 5 or body[:2] != b"\x05\x00":
+            return None
+        return V22Tag5WireFields(
+            embedded_word_raw=struct.unpack_from("<I", body, 2)[0],
+            prefix_halfwords_raw=struct.unpack_from("<2H", body, 6),
+            anchor_bits=struct.unpack_from("<I", body, 10)[0],
+            deltas_raw=struct.unpack_from("<24h", body, 14),
+            suffix_word_raw=struct.unpack_from("<I", body, 62)[0],
+            suffix_halfword_raw=struct.unpack_from("<H", body, 66)[0],
+            source_flag_raw=body[68],
+            source_processing_result_raw=body[69],
+            copied_ring_suffix_raw=body[2:70],
+            opaque_tail=body[70:163],
         )
 
     @property
