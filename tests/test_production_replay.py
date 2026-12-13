@@ -279,5 +279,50 @@ class ProductionReplayTests(unittest.TestCase):
             self.assertGreater(res_attr["peak_rss_mib"], 0)
 
 
+    def test_v20_quality_reports_declared_samples_without_counting_empty_slots(self):
+        from whoop.records import V20DrainQuality, decode_v20
+
+        inner = bytearray(2128)
+        inner[:2] = b"\x2f\x14"
+        struct.pack_into("<IIH", inner, 3, 1, 1_769_000_000, 0)
+        inner[13] = 4
+        struct.pack_into("<H", inner, 15, 25)
+        # Two detector slots of three declared samples each; other slots empty.
+        start = 17
+        inner[start + 1] = 3
+        struct.pack_into("<H", inner, start + 3, 200)
+        struct.pack_into("<3i", inner, start + 22, -524288, 524288, 1)
+        struct.pack_into("<3i", inner, start + 222, 7, 7, 7)
+        record = decode_v20(bytes(inner))
+        self.assertIsNotNone(record)
+        quality = V20DrainQuality()
+        self.assertIsNone(quality.valid_sample_fraction)
+        quality.record(record)
+        expected = {
+            "frames": 1, "declared_samples": 6, "valid_samples": 5,
+            "invalid_samples": 1, "valid_sample_fraction": 5 / 6,
+            "saturated_samples": 1, "empty_detector_slots": 8,
+            "flatline_slots": 1, "dark_active_blocks": 0,
+        }
+        self.assertEqual(quality.diagnostic_summary(), expected)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            with closing(sqlite3.connect(str(archive))) as conn:
+                conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+                conn.executescript(SCHEMA_SQL)
+                conn.commit()
+            caps = root / "captures"
+            caps.mkdir()
+            _write_jsonl(caps / "v20.jsonl", [bytes(inner)])
+            strict = run_replay(archive, root / "strict.sqlite", [caps])
+            self.assertIsNone(strict["v20_optical_container_quality"])
+            attributed = run_replay(archive, root / "attributed.sqlite", [caps],
+                                    attributed_source="BAND-TEST")
+            self.assertEqual(attributed["v20_optical_container_quality"], expected)
+            self.assertEqual(attributed["per_revision"]["20"]["hydrated_and_decodable"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
