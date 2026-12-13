@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
 from whoop.v18_spectral_reference import count_v18_spectral_source
+from whoop.v18_spectral_fit_evidence import count_r28_candidate, count_v18_spectral_fit
 
 # Full fixed-layout census; unlabelled bytes remain opaque.
 OFFSETS = tuple(range(112))
@@ -69,6 +70,7 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
         return
     counts["v18_occurrences"] += 1
     count_v18_spectral_source(inner, counts)
+    count_v18_spectral_fit(inner, counts)
     for name, a, b in (
         ("b24_b28_bit6", (inner[24] >> 6) & 1, (inner[28] >> 6) & 1),
         ("b25_b73_bit0", inner[25] & 1, inner[73] & 1),
@@ -179,6 +181,7 @@ class MemberAudit:
             self.reassemblers[route] = FrameReassembler(GEN5_PROFILE)
         for inner in self.reassemblers[route].feed(payload):
             self.counts["wire_crc_verified"] += 1
+            count_r28_candidate(inner, self.counts)
             hs = decode_history_start_wire(inner)
             if hs is not None:
                 self.counts["history_start_wire_frames"] += 1

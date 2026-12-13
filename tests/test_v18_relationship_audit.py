@@ -157,6 +157,38 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["explicit_frame_rows_ignored"], 1)
             self.assertEqual(c["b97_nonzero_trials"], 3)
 
+    def test_spectral_fit_and_r28_candidates_require_crc_verified_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            payload = bytearray(v18())
+            payload[73] = 8
+            payload[25] = 8
+            payload[97] = 33
+            r28 = b"\x2f\x1c" + bytes(14)
+            live = b"\x2b\x1c" + bytes(18)
+            event = b"\x31\x1c" + bytes(14)
+            broken = build_frame(r28)
+            broken = broken[:-1] + bytes([broken[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    raw(build_frame(payload)), raw(build_frame(r28)),
+                    raw(build_frame(live)), raw(build_frame(event)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": r28.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(broken)))
+            report = audit_archive(path)
+            self.assertFalse(report["complete"])
+            c = report["totals"]
+            self.assertEqual(c["spectral_fit_occurrences"], 1)
+            self.assertEqual(c["spectral_fit_state_2_b25_bit3_1"], 1)
+            self.assertEqual(c["spectral_fit_state_2_b97_code_33"], 1)
+            self.assertEqual(c["r28_history_candidate_occurrences"], 1)
+            self.assertEqual(c["r28_history_candidate_inner_len_16"], 1)
+            self.assertEqual(c["r28_live_candidate_occurrences"], 1)
+            self.assertEqual(c["r28_live_candidate_inner_len_20"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+
     def test_route_reset_preserves_prior_wire_errors_and_partial_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"
