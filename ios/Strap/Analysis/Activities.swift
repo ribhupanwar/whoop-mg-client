@@ -126,7 +126,14 @@ enum ActivityDetect {
         maxHR: Double?,
         onDecision: ((ActivityDecision) -> Void)?
     ) -> [ActivitySession] {
-        let rates = (0..<ordered.count).map { StepCounter.rate(ordered, at: $0) }
+        // The reference firmware selects one of two independently produced
+        // step counters (R18 inner[56] == 0 or 0x10). A cross-source delta
+        // cannot establish locomotion. Old archives without this metadata
+        // still form their own continuous legacy run.
+        let sourceStarts = stepCounterSourceStarts(ordered)
+        let rates = ordered.indices.map {
+            stepRate(ordered, at: $0, sourceStart: sourceStarts[$0])
+        }
         let baselines = baselineHRs(ordered)
 
         var flags: [Bool] = []
@@ -160,7 +167,8 @@ enum ActivityDetect {
                 // Require the validated trailing cadence AND immediate motion:
                 // the first prevents shopping/office false positives, the
                 // second prevents the 60-second rate extending cooldown.
-                recentSteps = elapsed > 0 && elapsed <= 5 &&
+                recentSteps = sourceStarts[index] < index &&
+                    elapsed > 0 && elapsed <= 5 &&
                     delta > 0 && delta <= StepCounter.maxStepsPerSecond * elapsed &&
                     (rates[index] ?? 0) >= walkSPM
             } else {
@@ -391,7 +399,34 @@ enum ActivityDetect {
     /// shared accumulator handles wrap and restarts; leaps above the sprint
     /// ceiling are dropped rather than smeared into a fake minute of walking.
     static func stepRate(_ samples: [V18Sample], at index: Int) -> Double? {
-        StepCounter.rate(samples, at: index, windowSeconds: stepWindowS)
+        guard samples.indices.contains(index) else { return nil }
+        let lower = max(0, index - stepWindowS - 1)
+        let source = samples[index].auxiliaryDiagnostics?.stepOverrideCandidate
+        var start = index
+        while start > lower,
+              samples[start - 1].auxiliaryDiagnostics?.stepOverrideCandidate == source {
+            start -= 1
+        }
+        return stepRate(samples, at: index, sourceStart: start)
+    }
+
+    private static func stepCounterSourceStarts(_ samples: [V18Sample]) -> [Int] {
+        var start = 0
+        var previous: Bool?
+        return samples.enumerated().map { index, sample in
+            let source = sample.auxiliaryDiagnostics?.stepOverrideCandidate
+            if index > 0, source != previous { start = index }
+            previous = source
+            return start
+        }
+    }
+
+    private static func stepRate(_ samples: [V18Sample], at index: Int, sourceStart: Int) -> Double? {
+        if sourceStart <= max(0, index - stepWindowS - 1) {
+            return StepCounter.rate(samples, at: index, windowSeconds: stepWindowS)
+        }
+        let segment = Array(samples[sourceStart...index])
+        return StepCounter.rate(segment, at: segment.count - 1, windowSeconds: stepWindowS)
     }
 
     /// Median HR of the 5-15 min old window, one value per sample.

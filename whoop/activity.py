@@ -73,13 +73,39 @@ class ActivityCandidate:
     reason: str
 
 
-def _step_rate(samples: list[V18Sample], i: int) -> float | None:
+def _step_rate(
+    samples: list[V18Sample], i: int, source_start: int | None = None
+) -> float | None:
     """Steps per minute over the trailing minute, via the shared accumulator.
 
     Leaps above the sprint ceiling are dropped rather than smeared across the
     window as a fake minute of walking; see `whoop/steps.py`.
     """
-    return step_rate(samples, i, window_s=STEP_WINDOW_S, continuous_only=True)
+    if not 0 <= i < len(samples):
+        return None
+    lower = max(0, i - STEP_WINDOW_S - 1)
+    if source_start is None:
+        source = samples[i].step_override_candidate
+        source_start = i
+        while source_start > lower and samples[source_start - 1].step_override_candidate == source:
+            source_start -= 1
+    if source_start <= lower:
+        return step_rate(samples, i, window_s=STEP_WINDOW_S, continuous_only=True)
+    return step_rate(samples[source_start:i + 1], i - source_start,
+                     window_s=STEP_WINDOW_S, continuous_only=True)
+
+
+def _step_counter_source_starts(samples: list[V18Sample]) -> list[int]:
+    starts = []
+    previous = None
+    start = 0
+    for i, sample in enumerate(samples):
+        source = sample.step_override_candidate
+        if i and source != previous:
+            start = i
+        previous = source
+        starts.append(start)
+    return starts
 
 
 def _baseline_hrs(samples: list[V18Sample]) -> list[float | None]:
@@ -211,7 +237,10 @@ def detect_activities(
 def _detect_awake_segment(
     ordered: list[V18Sample], minimum_duration_s: int
 ) -> list[ActivitySession]:
-    rates = [_step_rate(ordered, i) for i in range(len(ordered))]
+    # Do not compare the selected counter across known source changes or
+    # mixed known/unknown provenance. All-legacy rows retain their behavior.
+    source_starts = _step_counter_source_starts(ordered)
+    rates = [_step_rate(ordered, i, source_starts[i]) for i in range(len(ordered))]
     baselines = _baseline_hrs(ordered)
 
     flags = []
@@ -236,7 +265,8 @@ def _detect_awake_segment(
                 delta = step_delta(previous.step_motion_counter, sample.step_motion_counter,
                                    count_after_reset=False)
                 recent_steps = (
-                    0 < elapsed <= 5 and 0 < delta <= MAX_STEPS_PER_SECOND * elapsed
+                    source_starts[i] < i and 0 < elapsed <= 5
+                    and 0 < delta <= MAX_STEPS_PER_SECOND * elapsed
                     and rate >= WALK_SPM
                 )
 
