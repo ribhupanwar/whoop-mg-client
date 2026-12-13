@@ -87,6 +87,7 @@ final class HealthKitBridge: ObservableObject {
         var existingSamples: (_ type: HKSampleType, _ predicate: NSPredicate) async -> [ExportSampleRecord]?
         var saveSamples: (_ samples: [HKSample]) async -> Bool
         var deleteRecords: (_ records: [ExportSampleRecord]) async -> Bool
+        var ownedSourcePredicate: () -> NSPredicate = { HKQuery.predicateForObjects(from: HKSource.default()) }
     }
 
     private let store = HKHealthStore()
@@ -97,7 +98,11 @@ final class HealthKitBridge: ObservableObject {
 
     @MainActor
     func configureExportBackendForTesting(_ backend: NightlyExportBackend?, ready: Bool = true) {
-        exportBackendOverride = backend
+        exportBackendOverride = backend.map { backend in
+            var testBackend = backend
+            testBackend.ownedSourcePredicate = { NSPredicate(value: true) }
+            return testBackend
+        }
         if ready { state = .ready }
     }
 
@@ -621,7 +626,7 @@ final class HealthKitBridge: ObservableObject {
             searchEnd = end.addingTimeInterval(6 * 3600)
         }
 
-        let sourcePred = HKQuery.predicateForObjects(from: HKSource.default())
+        let sourcePred = backend.ownedSourcePredicate()
         let tagPred = HKQuery.predicateForObjects(
             withMetadataKey: Self.sourceKey,
             operatorType: .equalTo,
@@ -663,7 +668,7 @@ final class HealthKitBridge: ObservableObject {
         backend: NightlyExportBackend
     ) async -> Bool {
         guard !samples.isEmpty else { return false }
-        let sourcePred = HKQuery.predicateForObjects(from: HKSource.default())
+        let sourcePred = backend.ownedSourcePredicate()
         let idPred = HKQuery.predicateForObjects(
             withMetadataKey: HKMetadataKeyExternalUUID,
             operatorType: .equalTo,
