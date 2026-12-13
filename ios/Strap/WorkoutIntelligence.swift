@@ -8,6 +8,8 @@ struct WorkoutAutoPauseMonitor: Equatable {
     static let stationarySpeedThresholdMPS = 0.45
     static let movingSpeedThresholdMPS = 0.90
     static let stationaryDwellSeconds: TimeInterval = 10.0
+    // Match the existing Watch run recorder's continuity boundary.
+    static let maximumObservationGapSeconds: TimeInterval = 15.0
 
     private(set) var stationarySince: Date?
     private(set) var lastObservedLocationAt: Date?
@@ -31,12 +33,14 @@ struct WorkoutAutoPauseMonitor: Equatable {
         manualPauseActive = true
         autoPaused = false
         stationarySince = nil
+        lastObservedLocationAt = nil
     }
 
     mutating func markManualResume() {
         manualPauseActive = false
         autoPaused = false
         stationarySince = nil
+        lastObservedLocationAt = nil
     }
 
     mutating func observe(
@@ -49,18 +53,30 @@ struct WorkoutAutoPauseMonitor: Equatable {
     ) -> Action {
         guard enabled, !manualPauseActive else {
             stationarySince = nil
+            lastObservedLocationAt = nil
             return .none
         }
+        guard timestamp.timeIntervalSinceReferenceDate.isFinite,
+              distanceDeltaMeters.isFinite, distanceDeltaMeters >= 0 else { return .none }
+        let gap = lastObservedLocationAt.map { timestamp.timeIntervalSince($0) }
+        // A duplicate or out-of-order callback is not new motion evidence.
+        if let gap, gap <= 0 { return .none }
+        let continuous = gap.map { $0 <= Self.maximumObservationGapSeconds } ?? false
+        if !continuous { stationarySince = nil }
         lastObservedLocationAt = timestamp
+        // Never infer stationarity or movement from a displacement spanning
+        // an unobserved GPS outage (or the first fix in a new segment).
+        let qualifiedDelta = continuous ? distanceDeltaMeters : 0
         let effectiveSpeed: Double
         if let speedMPS, speedMPS.isFinite, speedMPS >= 0 {
             effectiveSpeed = speedMPS
         } else {
-            effectiveSpeed = distanceDeltaMeters >= 2.0 ? Self.movingSpeedThresholdMPS : 0.0
+            guard continuous else { return .none }
+            effectiveSpeed = qualifiedDelta >= 2.0 ? Self.movingSpeedThresholdMPS : 0.0
         }
 
         if isRecording && !isPaused {
-            if effectiveSpeed < Self.stationarySpeedThresholdMPS && distanceDeltaMeters < 1.5 {
+            if effectiveSpeed < Self.stationarySpeedThresholdMPS && qualifiedDelta < 1.5 {
                 if let since = stationarySince {
                     if timestamp.timeIntervalSince(since) >= Self.stationaryDwellSeconds {
                         autoPaused = true
@@ -77,7 +93,7 @@ struct WorkoutAutoPauseMonitor: Equatable {
         }
 
         if isPaused && autoPaused {
-            if effectiveSpeed >= Self.movingSpeedThresholdMPS || distanceDeltaMeters >= 5.0 {
+            if effectiveSpeed >= Self.movingSpeedThresholdMPS || qualifiedDelta >= 5.0 {
                 autoPaused = false
                 stationarySince = nil
                 return .autoResume

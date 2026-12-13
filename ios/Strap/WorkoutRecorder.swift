@@ -556,6 +556,10 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             guard fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 30,
                   abs(fix.timestamp.timeIntervalSinceNow) <= 10,
                   fix.coordinate.latitude.isFinite, fix.coordinate.longitude.isFinite else { continue }
+            // Reject buffered fixes from before the current active/pause
+            // segment before they reach the automation state machine.
+            guard let segmentStart = (phase == .recording ? activeSince : exportPauseStarted),
+                  fix.timestamp >= segmentStart else { continue }
             let deltaFromPrev = lastFix.map { fix.distance(from: $0) } ?? 0
             let action = autoPauseMonitor.observe(
                 speedMPS: fix.speed,

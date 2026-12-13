@@ -24,6 +24,33 @@ final class WorkoutAndComparisonFeaturesTests: XCTestCase {
         XCTAssertEqual(monitor.observe(speedMPS: 3.5, distanceDeltaMeters: 20, at: t0.addingTimeInterval(35), enabled: true, isRecording: false, isPaused: true), .none)
     }
 
+    func testAutoPauseDoesNotCountUnobservedTimeOrStaleCallbacks() {
+        var monitor = WorkoutAutoPauseMonitor()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func observe(_ offset: Double, speed: Double? = 0.1,
+                     delta: Double = 0.1, paused: Bool = false) -> WorkoutAutoPauseMonitor.Action {
+            monitor.observe(speedMPS: speed, distanceDeltaMeters: delta,
+                            at: start.addingTimeInterval(offset), enabled: true,
+                            isRecording: !paused, isPaused: paused)
+        }
+
+        XCTAssertEqual(observe(0), .none)
+        // The missing minute is not evidence that the runner stood still.
+        XCTAssertEqual(observe(60), .none)
+        XCTAssertFalse(monitor.autoPaused)
+        XCTAssertEqual(monitor.stationarySince, start.addingTimeInterval(60))
+        XCTAssertEqual(observe(59, speed: 3.0, delta: 20), .none)
+        XCTAssertEqual(observe(60, speed: 3.0, delta: 20), .none)
+        XCTAssertEqual(monitor.stationarySince, start.addingTimeInterval(60))
+        XCTAssertEqual(observe(70), .autoPause)
+        // A large displacement across an outage is not evidence of current
+        // movement. A new measured moving speed can resume the workout.
+        XCTAssertEqual(observe(100, speed: nil, delta: 100, paused: true), .none)
+        XCTAssertTrue(monitor.autoPaused)
+        XCTAssertEqual(observe(105, speed: 2.0, delta: 5, paused: true), .autoResume)
+        XCTAssertFalse(monitor.autoPaused)
+    }
+
     func testStructuredIntervalPlanProgressionAndGhostPacing() throws {
         let plan = WorkoutIntervalPlan(warmupSeconds: 60, workSeconds: 120, restSeconds: 30, repeats: 2, cooldownSeconds: 60)
         XCTAssertEqual(plan.evaluate(elapsedSeconds: 15).phase, .warmup)
