@@ -16,9 +16,10 @@ def frame(revision, *, packet=47, size=None, epoch=1763000000, subsec=0):
     return raw
 
 
-def observation(inner, *, crc_validated=True, crc_verified=True, synthetic=False):
+def observation(inner, *, crc_validated=True, crc_verified=True, synthetic=False,
+                wire_direction="inbound"):
     return SimpleNamespace(inner=bytes(inner), crc_validated=crc_validated,
-                           crc_verified=crc_verified, synthetic=synthetic)
+                           crc_verified=crc_verified, synthetic=synthetic, wire_direction=wire_direction)
 
 
 class RevisionGateAuditTests(unittest.TestCase):
@@ -83,6 +84,21 @@ class RevisionGateAuditTests(unittest.TestCase):
         self.assertEqual(gate(r21), 'v21_gyro_count_gt_100_101')
         struct.pack_into('<H', r21, 622, 99)
         self.assertIsNone(gate(r21))
+
+    def test_noninbound_crc_does_not_become_acquisition_evidence(self):
+        audit = GateAudit()
+        for direction in ("inbound", "outbound", "unknown", None):
+            audit.observe(observation(frame(28), wire_direction=direction))
+            audit.observe(observation(frame(16, packet=43), wire_direction=direction))
+        audit.observe(observation(frame(28), wire_direction="inbound", crc_verified=False))
+        result = audit.summary(files=1, files_read=1)
+        self.assertEqual(result['accepted'], {16: 1})
+        self.assertEqual(result['rejected'], {28: 1})
+        self.assertEqual(result['verified_wire_directions'],
+                         {"inbound": 2, "outbound": 2, "unknown": 2, "unavailable": 2})
+        self.assertEqual(result['excluded_revision_direction'], {
+            rev: {"outbound": 1, "unknown": 1, "unavailable": 1} for rev in (16, 28)})
+        self.assertEqual(result['excluded_revision_provenance'], {28: {'asserted_only': 1}})
 
     def test_crc_provenance_and_nonrevision_selectors(self):
         audit = GateAudit()

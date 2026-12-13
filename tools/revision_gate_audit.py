@@ -1,8 +1,8 @@
 """Audit the native revision write predicate without claiming persistence.
 
 Mirrors HistoryDatabase.validateRevisionFrame (source pinned in the companion
-research report). Only independently CRC-verified, non-synthetic observations
-enter the physical gate totals. Explicit-only mirrors and rejected CRC rows
+research report). Only independently CRC-verified, non-synthetic observations with the
+Gen5 inbound marker enter the primary gate totals. Explicit-only mirrors and rejected CRC rows
 are reported separately. Non-V18 revision-bearing routes are the audit scope;
 non-revision packet types must never be interpreted as revision selectors.
 
@@ -105,6 +105,8 @@ class GateAudit:
         self.provenance = Counter()
         self.excluded_revision_provenance = defaultdict(Counter)
         self.verified_by_route = Counter()
+        self.verified_wire_directions = Counter()
+        self.excluded_revision_direction = defaultdict(Counter)
         self.v18_excluded = 0
         self.missing_revision_selector = 0
 
@@ -119,8 +121,11 @@ class GateAudit:
         else:
             provenance = "independently_crc_verified"
         self.provenance[provenance] += 1
+        direction = getattr(frame, "wire_direction", None) or "unavailable"
+        if provenance == "independently_crc_verified":
+            self.verified_wire_directions[direction] += 1
         if not inner or inner[0] not in (0x2F, 0x2B):
-            if inner and provenance == "independently_crc_verified":
+            if inner and provenance == "independently_crc_verified" and direction == "inbound":
                 self.non_revision_transports[f"0x{inner[0]:02X}"] += 1
             return
         if len(inner) < 2:
@@ -129,6 +134,9 @@ class GateAudit:
         revision = inner[1]
         if provenance != "independently_crc_verified":
             self.excluded_revision_provenance[revision][provenance] += 1
+            return
+        if direction != "inbound":
+            self.excluded_revision_direction[revision][direction] += 1
             return
         if revision == 18:
             self.v18_excluded += 1
@@ -163,6 +171,8 @@ class GateAudit:
             "frame_provenance": dict(self.provenance),
             "excluded_revision_provenance": {k: dict(v) for k, v in self.excluded_revision_provenance.items()},
             "verified_revision_shapes": dict(self.verified_by_route),
+            "verified_wire_directions": dict(self.verified_wire_directions),
+            "excluded_revision_direction": {k: dict(v) for k, v in self.excluded_revision_direction.items()},
             "non_revision_transports": dict(self.non_revision_transports),
             "verified_v18_excluded": self.v18_excluded,
             "missing_revision_selector": self.missing_revision_selector,
@@ -202,7 +212,7 @@ def main(argv=None) -> int:
             audit.observe(frame)
     result = audit.summary(files=len(files), files_read=files_read)
     print(f"files={len(files)} read={files_read} unreadable={len(files) - files_read}")
-    print("CRC-verified native write-predicate results (not persisted rows)")
+    print("CRC-verified inbound native write-predicate results (not persisted rows)")
     print(f"{'rev':>4} {'accepted':>9} {'rejected':>9} {'maxSubsec':>10} {'over':>7}  innerTypes")
     for revision in sorted(set(audit.accepted) | set(audit.rejected)):
         print(f"{revision:>4} {audit.accepted[revision]:>9} {audit.rejected[revision]:>9} "
@@ -213,6 +223,8 @@ def main(argv=None) -> int:
         print(f"  rev {revision}: {dict(audit.reasons[revision])}")
     print(f"\nframe provenance: {result['frame_provenance']}")
     print(f"excluded revision provenance: {result['excluded_revision_provenance']}")
+    print(f"verified wire directions: {result['verified_wire_directions']}")
+    print(f"excluded revision direction: {result['excluded_revision_direction']}")
     print(f"non-revision-bearing transports (excluded): {result['non_revision_transports']}")
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=2), encoding="utf-8")

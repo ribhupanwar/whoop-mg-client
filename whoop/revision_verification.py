@@ -112,6 +112,8 @@ class CapturedFrame:
     or explicit capture CRC OK). ``crc_verified`` is true only after raw-wire
     CRC was independently verified via frame reassembly.
     ``synthetic`` fixtures exercise decoders but never become hardware evidence.
+    ``wire_direction`` is observed only from a CRC-verified Gen5 envelope;
+    explicit inner-only rows have no direction evidence.
     """
 
     characteristic: str
@@ -120,6 +122,7 @@ class CapturedFrame:
     synthetic: bool = False
     crc_validated: bool = True
     crc_verified: bool = True
+    wire_direction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -477,9 +480,10 @@ class CaptureReplay:
         if characteristic == "fd4b0007_memfault":
             return
         reassembler = self._reassemblers.setdefault(characteristic, FrameReassembler(GEN5_PROFILE))
-        for inner in reassembler.feed(raw):
-            self._frames.append(CapturedFrame(characteristic, inner, source=source, crc_verified=True))
-            self._mirror_pending[characteristic].append(inner)
+        for frame in reassembler.feed_with_metadata(raw):
+            self._frames.append(CapturedFrame(characteristic, frame.inner, source=source,
+                                              crc_verified=True, wire_direction=frame.wire_direction))
+            self._mirror_pending[characteristic].append(frame.inner)
             self.source_counts[source] += 1
 
     def _feed_explicit(

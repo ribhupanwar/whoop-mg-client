@@ -101,6 +101,26 @@ def parse_frame(frame: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes | No
     return inner
 
 
+@dataclass(frozen=True)
+class ReassembledFrame:
+    """CRC-valid inner plus the original Gen5 direction marker.
+
+    The marker is transport evidence, not device authentication. Gen4 has no
+    direction field; unknown markers are retained for forensic compatibility.
+    """
+
+    inner: bytes
+    direction_marker: bytes | None
+
+    @property
+    def wire_direction(self) -> str:
+        if self.direction_marker == INBOUND_MARKER:
+            return "inbound"
+        if self.direction_marker == OUTBOUND_MARKER:
+            return "outbound"
+        return "not_applicable" if self.direction_marker is None else "unknown"
+
+
 class FrameReassembler:
     """Accumulates BLE notification chunks and yields complete frames.
 
@@ -117,8 +137,13 @@ class FrameReassembler:
         self.unsupported_format_headers = 0
 
     def feed(self, chunk: bytes) -> list[bytes]:
+        """Compatibility API; retain existing payload and acceptance semantics."""
+        return [frame.inner for frame in self.feed_with_metadata(chunk)]
+
+    def feed_with_metadata(self, chunk: bytes) -> list[ReassembledFrame]:
+        """Preserve CRC-checked direction without changing the legacy gate."""
         self._buffer.extend(chunk)
-        frames: list[bytes] = []
+        frames: list[ReassembledFrame] = []
         while True:
             if len(self._buffer) < self.profile.header_len:
                 break
@@ -158,7 +183,8 @@ class FrameReassembler:
                 self.bad_frames += 1
                 continue
             del self._buffer[:total]
-            frames.append(inner)
+            marker = candidate[4:6] if self.profile.name == "gen5" else None
+            frames.append(ReassembledFrame(inner, marker))
         return frames
 
     @property
