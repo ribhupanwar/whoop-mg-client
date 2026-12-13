@@ -24,6 +24,7 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
 
     case tag3([OpticalWindow])
     case tag6(Tag6)
+    case optical1245(V22ReferenceWireFields)
 
     var diagnosticSummary: String {
         switch self {
@@ -31,6 +32,20 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
             let counts = windows.map { String($0.deltasRaw.count) }.joined(separator: "+")
             let words = windows.map { String(format: "0x%04X", Int($0.unassignedWordRaw)) }.joined(separator: "/")
             return "Firmware reference: \(counts) signed deltas; additional words \(words)"
+        case .optical1245(let reference):
+            switch reference {
+            case .wide(let fields):
+                var summary = "Firmware reference tag \(fields.tag): \(fields.deltasRaw.count) signed deltas; \(fields.signalWordsRaw.count) raw signal words"
+                if let extra = fields.extra {
+                    summary += " · 4 converted words · zero writes " + (extra.zeroWritesMatch ? "match" : "differ")
+                }
+                if let tag4 = fields.tag4 {
+                    summary += " · repeated word " + (tag4.repeatedWordsMatch ? "matches" : "differs")
+                }
+                return summary + " · \(fields.unwrittenTail.count) opaque tail bytes"
+            case .embedded(let fields):
+                return "Firmware reference tag 5: \(fields.deltasRaw.count) copied delta positions · \(fields.unwrittenTail.count) opaque tail bytes"
+            }
         case .tag6(let fields):
             let counts = fields.axesRaw.map { String($0.count) }.joined(separator: "/")
             let counters = fields.axisCounterBytesRaw.map { String($0) }.joined(separator: "/")
@@ -58,6 +73,9 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
         }
         func i16(_ offset: Int) -> Int16 { Int16(bitPattern: u16(offset)) }
         switch body[0] {
+        case 1, 2, 4, 5:
+            guard let fields = V22ReferenceWireFields.inspectBody(body, tag: body[0]) else { return nil }
+            return .optical1245(fields)
         case 3:
             let windows = [2, 54].map { offset in
                 OpticalWindow(anchorBits: u32(offset),
