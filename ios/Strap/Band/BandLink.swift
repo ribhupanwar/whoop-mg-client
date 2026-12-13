@@ -3731,7 +3731,9 @@ final class BandLink: NSObject, ObservableObject {
                     } else if self.lastSleepAnalysis == nil, let score = report?.performancePct, score.isFinite {
                         self.estimatedSleepPerformance = score
                     }
-                    if DailyAnalysis.recoveryDay(for: session, in: self.days, calendar: wakeCal) == nil {
+                    let canonicalDay = DailyAnalysis.recoveryDay(for: session, in: self.days, calendar: wakeCal)
+                    if canonicalDay == nil || (canonicalDay?.qualifiedRespiratoryRate == nil &&
+                                               completedDay?.qualifiedRespiratoryRate != nil) {
                         self.immediateRecoveryDay = completedDay
                     }
                     // Persist the bounded summary and its matching score together.

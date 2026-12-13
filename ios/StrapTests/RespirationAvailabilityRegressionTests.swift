@@ -185,6 +185,27 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         XCTAssertEqual(HealthMonitor.make(days: [reconciled], session: night)[.respiration].value, 18.6)
     }
 
+    func testDurableMorningRespirationFillsOnlyTheExactNightWhileCanonicalAnalysisRuns() throws {
+        let night = session()
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [night]
+        summary.confirmedWakeSessionID = night.lifecycleID
+        summary.confirmedOnsetSessionID = night.lifecycleID
+        let refused = try day(night, reason: "Insufficient RSA consensus")
+        let qualified = try day(night, rpm: 18.6, windows: 3)
+        let priorQualified = try day(night, rpm: 16.5, windows: 3)
+        let otherWindow = try day(night, rpm: 19.6, windows: 3, offset: 60)
+
+        func rate(_ canonical: DayMetrics, _ morning: DayMetrics?) -> Double? {
+            AppStore.healthMonitorSnapshot(days: [canonical], summary: summary, analyzing: true,
+                                           immediateRecoveryDay: morning)[.respiration].value
+        }
+        XCTAssertEqual(rate(refused, qualified), 18.6)
+        XCTAssertEqual(rate(priorQualified, qualified), 16.5)
+        XCTAssertNil(rate(refused, otherWindow))
+        XCTAssertNil(rate(refused, nil))
+    }
+
     func testFailureExplanationWinsOverExistingSevenNightReference() throws {
         let night = session()
         let rejected = try day(night, reason: "Missing eligible RR windows")

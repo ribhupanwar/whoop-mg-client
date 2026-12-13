@@ -388,9 +388,7 @@ enum HealthMonitor {
         switch vital {
         case .rhr: return DailyMetricPresentation.qualifiedRHR(day)
         case .hrv: return DailyMetricPresentation.qualifiedHRV(day)
-        case .respiration:
-            guard (day.respiratoryWindows ?? 0) > 0, day.respiratoryReason == nil else { return nil }
-            value = day.respiratoryRate
+        case .respiration: return day.qualifiedRespiratoryRate
         case .temperature:
             value = day.qualifiedSkinTemperature
         case .oxygen: value = day.qualifiedOxygenCandidate
@@ -398,7 +396,7 @@ enum HealthMonitor {
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {
         case .rhr, .hrv: return value
-        case .respiration: return (8...25).contains(value) ? value : nil
+        case .respiration: return value
         case .temperature: return (20...43).contains(value) ? value : nil
         case .oxygen: return (70...100).contains(value) ? value : nil
         }
