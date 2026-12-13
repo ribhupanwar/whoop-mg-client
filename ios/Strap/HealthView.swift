@@ -744,9 +744,19 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let oxyAssessment = store.band.oxygenPipelineAssessment {
-                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitters \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
+                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitter configurations \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
+                if let evidence = oxyAssessment.evidenceCounts {
+                    Text("Oxygen evidence: V18 \(evidence.v18AcceptedWindows)/\(evidence.v18ObservedWindows) accepted bursts · \(oxyAssessment.v18QualifiedSeconds)s in qualified bursts · V20 \(evidence.v20QualifiedSeconds)/\(oxyAssessment.v20ActiveSeconds)s qualified · quiet multi-config \(evidence.quietMultiConfigSeconds)s · V26 structural 25 Hz \(evidence.v26Structural25HzSeconds)s")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if evidence.v18ObservedRaw98Seconds > 0 {
+                        Text("Raw oxygen code 98 observed in \(evidence.v18ObservedRaw98Seconds)s; wire code alone cannot distinguish the reference firmware fallback from a computed estimate.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                }
             }
             if let respSummary = store.band.respiratoryEvidenceSummary {
                 let rrLabel = respSummary.v18ProductionRPM.map { String(format: "%.1f", $0) } ?? "—"
