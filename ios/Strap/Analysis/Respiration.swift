@@ -83,8 +83,18 @@ enum Respiration {
             let center = Stats.median(activeRates)
             let agreeing = activeRates.filter { abs($0 - center) <= rateAgreementRPM }.count
             let corroborated = !rates.isEmpty && abs(Stats.median(rates) - center) <= rateAgreementRPM
-            guard agreeing * 2 >= attemptedWindows,
-                  activeRates.count >= 3 || corroborated else {
+            let majorityConsensus = agreeing * 2 >= attemptedWindows
+                && (activeRates.count >= 3 || corroborated)
+            // Long overnight sleeps include REM/light/movement windows where RSA
+            // amplitude drops below spectral prominence. Accept a strong corroborated
+            // multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
+            // attempted windows, >= 50% of active spectral windows, and time-domain
+            // peak-train corroboration within 2.0 rpm).
+            let corroboratedMultiWindow = corroborated
+                && agreeing >= 15
+                && agreeing * 5 >= attemptedWindows * 2
+                && agreeing * 2 >= activeRates.count
+            guard majorityConsensus || corroboratedMultiWindow else {
                 return RespRate(breathsPerMinute: nil, reason: "Insufficient RSA consensus: \(agreeing)/\(attemptedWindows) eligible windows agree; or thin evidence lacks peak-train corroboration",
                                 beats: totalBeats, windows: activeRates.count)
             }

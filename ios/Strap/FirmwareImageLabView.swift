@@ -8,7 +8,14 @@ struct FirmwareImageLabView: View {
     @State private var loading = false
     @State private var image: FirmwareImageInspection?
     @State private var error: String?
+    @State private var expectedChecksum = ""
     @State private var simulationResult: String?
+
+    private enum Scenario: String, CaseIterable {
+        case complete = "Complete with reconnect"
+        case interrupted = "Interrupt staging"
+        case lostReply = "Lose the commit reply"
+    }
 
     var body: some View {
         Screen {
@@ -74,12 +81,23 @@ struct FirmwareImageLabView: View {
                                 .foregroundStyle(Color.appFG)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Hint("Fingerprint only. Signature, hardware target and downgrade compatibility are unverified.")
+                            TextField("Expected SHA-256", text: $expectedChecksum)
+                                .keyboardType(.asciiCapable)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .accessibilityIdentifier("firmwareLab.expectedChecksum")
+                            if !expectedChecksum.isEmpty {
+                                Hint(checksumDescription(image.compareSHA256(expectedChecksum)))
+                            }
+                            Hint(containerDescription(image.container))
+                            Hint("Publisher signature and hardware compatibility are unverified.")
                         }
                         .padding(.vertical, 12)
                         Divider().overlay(Color.appLine)
-                        Button {
-                            simulate(image)
+                        Menu {
+                            ForEach(Scenario.allCases, id: \.self) { scenario in
+                                Button(scenario.rawValue) { simulate(image, scenario: scenario) }
+                            }
                         } label: {
                             MoreSettingsDetailRow(title: "RUN LOCAL SIMULATION",
                                 subtitle: "Simulate staging locally. No data is written to the band.",
@@ -111,6 +129,7 @@ struct FirmwareImageLabView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             image = nil
+            expectedChecksum = ""
             simulationResult = nil
             error = nil
             switch result {
@@ -147,9 +166,34 @@ struct FirmwareImageLabView: View {
         }
     }
 
-    private func simulate(_ image: FirmwareImageInspection) {
+    private func checksumDescription(_ result: FirmwareImageInspection.ChecksumMatch) -> String {
+        switch result {
+        case .invalid: return "Enter a SHA-256 digest with 64 hexadecimal characters."
+        case .different: return "The file fingerprint differs from the expected digest."
+        case .matching: return "The file fingerprint matches the expected digest."
+        }
+    }
+
+    private func containerDescription(_ result: FirmwareImageInspection.ContainerCheck) -> String {
+        switch result {
+        case .unrecognized: return "The documented Gen5 container layout was not recognized."
+        case .checksumMismatch: return "At least one Gen5 container CRC-32 check failed."
+        case .checksumsMatch(let imageType): return "Gen5 container type \(imageType). Header and payload CRC-32 match."
+        }
+    }
+
+    private func simulate(_ image: FirmwareImageInspection, scenario: Scenario) {
         var run = FirmwareDryRun(image: image)
         guard run.start(simulatedBattery: 100, simulatedReady: true) else { return }
+        if scenario == .interrupted {
+            run.cancel()
+            let lateChunk = run.acknowledgeChunk(offset: 0, count: min(image.byteCount,
+                FirmwareImageInspection.plannedChunkBytes), accepted: true)
+            simulationResult = run.phase == .failed && !lateChunk
+                ? "Simulated staging stopped. A late acknowledgement was ignored."
+                : "Local simulation failed."
+            return
+        }
         while run.acknowledgedBytes < image.byteCount {
             let offset = run.acknowledgedBytes
             let count = min(FirmwareImageInspection.plannedChunkBytes, image.byteCount - offset)
@@ -159,8 +203,17 @@ struct FirmwareImageLabView: View {
             }
         }
         run.verify(simulatedAcceptance: true)
-        simulationResult = run.phase == .verified
-            ? "Synthetic staging completed. No real verification or installation occurred."
+        run.commit(confirmed: true, reply: scenario == .lostReply ? .unknown : .accepted)
+        if scenario == .lostReply {
+            simulationResult = run.phase == .commitUnknown
+                ? "Simulated commit outcome is unknown. A fresh firmware read and durable history transfer are required."
+                : "Local simulation failed."
+            return
+        }
+        let verified = run.verifyAfterRestart(expectedFirmware: "simulated-target",
+            observedFirmware: "simulated-target", sameBand: true, authenticatedLink: true, newDurableHistoryRecords: 1)
+        simulationResult = verified
+            ? "Simulated firmware read, Bluetooth reconnection and durable history transfer passed."
             : "Local simulation failed."
     }
 }

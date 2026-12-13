@@ -37,6 +37,49 @@ final class MoreSettingsLayoutTests: XCTestCase {
         check.name = "Firmware check — optional public lookup, never device eligibility"
         check.lifetime = .keepAlways
         add(check)
+
+        let preview = app.buttons["firmwareUpdate.preview"]
+        for _ in 0..<6 where !preview.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(preview.isHittable)
+        preview.tap()
+        let previewPage = app.navigationBars["UPDATE PREVIEW"]
+        XCTAssertTrue(previewPage.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["firmwarePreview.disclaimer"].exists)
+        let phase = app.staticTexts["firmwarePreview.phase"]
+        XCTAssertEqual(phase.label, "PREPARE UPDATE")
+        func tapPreview(_ identifier: String) {
+            let button = app.buttons[identifier]
+            for _ in 0..<4 where !button.isHittable { app.scrollViews.firstMatch.swipeUp() }
+            XCTAssertTrue(button.isHittable, identifier)
+            button.tap()
+        }
+        tapPreview("firmwarePreview.next")
+        XCTAssertEqual(phase.label, "DOWNLOADING FIRMWARE")
+        tapPreview("firmwarePreview.interruption")
+        XCTAssertEqual(phase.label, "UPDATE INTERRUPTED")
+        XCTAssertFalse(app.buttons["firmwarePreview.next"].exists)
+        tapPreview("firmwarePreview.reset")
+        for _ in 0..<3 { tapPreview("firmwarePreview.next") }
+        XCTAssertEqual(phase.label, "UPDATING DEVICE")
+        let transfer = XCTAttachment(screenshot: app.screenshot())
+        transfer.name = "Firmware layout preview — transfer (not live)"
+        transfer.lifetime = .keepAlways
+        add(transfer)
+        tapPreview("firmwarePreview.unknown")
+        XCTAssertEqual(phase.label, "INSTALLATION OUTCOME UNKNOWN")
+        XCTAssertFalse(app.buttons["firmwarePreview.next"].exists)
+        tapPreview("firmwarePreview.reset")
+        for _ in 0..<5 { tapPreview("firmwarePreview.next") }
+        XCTAssertEqual(phase.label, "UPDATE COMPLETE")
+        XCTAssertTrue(app.staticTexts["firmwarePreview.disclaimer"].exists)
+        XCTAssertFalse(app.buttons["firmwarePreview.next"].exists)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "INSTALL FIRMWARE")).firstMatch.exists)
+        let completion = XCTAttachment(screenshot: app.screenshot())
+        completion.name = "Firmware layout preview — completion (not live)"
+        completion.lifetime = .keepAlways
+        add(completion)
+        previewPage.buttons.firstMatch.tap()
+        XCTAssertTrue(firmwarePage.waitForExistence(timeout: 10))
         firmwarePage.buttons.firstMatch.tap()
         XCTAssertTrue(advanced.waitForExistence(timeout: 10))
 
