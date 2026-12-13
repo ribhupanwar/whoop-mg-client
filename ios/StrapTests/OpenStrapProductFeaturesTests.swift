@@ -4,57 +4,180 @@ import XCTest
 
 final class OpenStrapProductFeaturesTests: XCTestCase {
 
-    func testBatteryIntelligenceMedianDrainRateAndChargingSuppression() throws {
-        let base = 1_796_000_000
-        let obs: [BatteryIntelligenceStore.Observation] = [
-            .init(unix: base, percent: 90, isCharging: false),
-            .init(unix: base + 3600, percent: 89, isCharging: false), // 1.0 %/h
-            .init(unix: base + 7200, percent: 88, isCharging: false), // 1.0 %/h
-            .init(unix: base + 10_800, percent: 84, isCharging: false) // 4.0 %/h outlier
-        ]
-        // Median of [1.0, 1.0, 4.0] == 1.0 %/h -> 84h remaining at 84%.
-        let forecast = try XCTUnwrap(BatteryIntelligenceStore.forecast(from: obs, currentPercent: 84, isCharging: false))
+    func testBatteryIntelligenceRejectsOutOfOrderStaleMissingAndIsolatesDevices() throws {
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let store = BatteryIntelligenceStore(defaults: suite)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Missing timestamp must never be fabricated or stored.
+        store.record(percent: 90, isCharging: false, observedAt: nil, deviceID: "band-A", now: now)
+        XCTAssertTrue(store.observations(for: "band-A").isEmpty)
+
+        // Chronological valid drain points on band-A: 1.0 %/h, 1.0 %/h, 4.0 %/h (median = 1.0).
+        store.record(percent: 90, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600), deviceID: "band-A", now: now)
+        store.record(percent: 89, isCharging: false, observedAt: now.addingTimeInterval(-2 * 3600), deviceID: "band-A", now: now)
+        // Out-of-order timestamp must be rejected so discharge segments stay monotonic.
+        store.record(percent: 95, isCharging: false, observedAt: now.addingTimeInterval(-2.5 * 3600), deviceID: "band-A", now: now)
+        XCTAssertEqual(store.observations(for: "band-A").count, 2)
+
+        store.record(percent: 88, isCharging: false, observedAt: now.addingTimeInterval(-3600), deviceID: "band-A", now: now)
+        store.record(percent: 84, isCharging: false, observedAt: now, deviceID: "band-A", now: now)
+
+        // band-B must stay isolated from band-A history.
+        store.record(percent: 70, isCharging: false, observedAt: now, deviceID: "band-B", now: now)
+        XCTAssertEqual(store.observations(for: "band-B").count, 1)
+
+        let res = store.currentForecast(percent: 84, isCharging: false, observedAt: now, deviceID: "band-A", now: now)
+        let forecast = try XCTUnwrap(res.forecast)
+        XCTAssertFalse(res.isStale)
         XCTAssertEqual(forecast.drainPctPerHour, 1.0, accuracy: 1e-6)
         XCTAssertEqual(forecast.remainingHours, 84.0, accuracy: 1e-6)
-        XCTAssertEqual(forecast.segmentCount, 3)
 
-        // While charging, discharge forecast must be suppressed.
-        XCTAssertNil(BatteryIntelligenceStore.forecast(from: obs, currentPercent: 84, isCharging: true))
+        // Stale or missing observedAt must refuse to emit an active forecast.
+        let stale = store.currentForecast(
+            percent: 84,
+            isCharging: false,
+            observedAt: now.addingTimeInterval(-5 * 3600),
+            deviceID: "band-A",
+            now: now
+        )
+        XCTAssertTrue(stale.isStale)
+        XCTAssertNil(stale.forecast)
+
+        let missing = store.currentForecast(percent: 84, isCharging: false, observedAt: nil, deviceID: "band-A", now: now)
+        XCTAssertTrue(missing.isStale)
+        XCTAssertNil(missing.forecast)
+
+        // Charging suppresses forecast even with valid history.
+        let charging = store.currentForecast(percent: 84, isCharging: true, observedAt: now, deviceID: "band-A", now: now)
+        XCTAssertNil(charging.forecast)
     }
 
-    func testLiveSleepPolicyVerdictsAndOneTimeAlarmPriority() throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        let start = 1_796_250_000
-
-        let mistap = LiveSleepPolicy.resolve(startUnix: start, wakeUnix: start + 300, calendar: calendar)
-        XCTAssertEqual(mistap.verdict, .tooShort)
-
-        let overnight = LiveSleepPolicy.resolve(startUnix: start, wakeUnix: start + 7 * 3600, calendar: calendar)
-        XCTAssertEqual(overnight.verdict, .ok)
-
-        let unclosed = LiveSleepPolicy.resolve(startUnix: start, wakeUnix: start + 20 * 3600, calendar: calendar)
-        XCTAssertEqual(unclosed.verdict, .tooLong)
-
-        // One-time alarm supersedes later weekly occurrence and respects clean Budget cap (< 64 notifications).
+    func testWakeAlarmOneTimeLifecycleIndependentOfWeeklyToggle() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
         let suite = UserDefaults(suiteName: UUID().uuidString)!
-        let soon = Date().addingTimeInterval(3600)
-        WakeAlarm.setOneTimeAlarm(soon, defaults: suite)
-        let savedUnix = suite.integer(forKey: "strap.wake.alarm.oneTimeUnix.v1")
-        XCTAssertGreaterThan(savedUnix, 0)
+        let oneTimeSoon = now.addingTimeInterval(3600)
+        let oneTimeLater = now.addingTimeInterval(7200)
+        let weeklyLater = now.addingTimeInterval(6 * 3600)
 
-        let many = (0..<60).map { HabitMedicationReminder(title: "Reminder \($0)", category: .medication, hour: 9, minute: 0) }
-        XCTAssertEqual(HabitReminderStore.budgetedReminders(many).count, HabitReminderStore.maxScheduledReminders)
-        XCTAssertLessThanOrEqual(HabitReminderStore.maxScheduledReminders, 48)
+        // 1. One-time set with weekly OFF still arms the band and ignores synced weekly state.
+        WakeAlarm.setOneTimeAlarm(oneTimeSoon, now: now, defaults: suite)
+        XCTAssertEqual(WakeAlarm.oneTimeAlarmDate(after: now, defaults: suite), oneTimeSoon)
+        let initialPlan = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: false,
+            weeklyNextDate: weeklyLater,
+            oneTimeDate: WakeAlarm.oneTimeAlarmDate(after: now, defaults: suite),
+            syncedEpoch: nil,
+            alarmWasDisabled: true,
+            bandConfirmedEpoch: nil,
+            force: false,
+            now: now
+        )
+        XCTAssertTrue(initialPlan.isArmed)
+        XCTAssertEqual(initialPlan.targetEpoch, Int(oneTimeSoon.timeIntervalSince1970))
+        XCTAssertTrue(initialPlan.shouldSendCommand)
+
+        // 2. Reconnect with identical confirmed epoch skips redundant write.
+        let syncedEpoch = initialPlan.targetEpoch
+        let reconnectSame = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: false,
+            weeklyNextDate: weeklyLater,
+            oneTimeDate: oneTimeSoon,
+            syncedEpoch: syncedEpoch,
+            alarmWasDisabled: false,
+            bandConfirmedEpoch: syncedEpoch,
+            force: false,
+            now: now
+        )
+        XCTAssertTrue(reconnectSame.isArmed)
+        XCTAssertFalse(reconnectSame.shouldSendCommand)
+
+        // 3. Changing one-time wake triggers reprogram even without force.
+        WakeAlarm.setOneTimeAlarm(oneTimeLater, now: now, defaults: suite)
+        let changedPlan = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: false,
+            weeklyNextDate: weeklyLater,
+            oneTimeDate: WakeAlarm.oneTimeAlarmDate(after: now, defaults: suite),
+            syncedEpoch: syncedEpoch,
+            alarmWasDisabled: false,
+            bandConfirmedEpoch: syncedEpoch,
+            force: false,
+            now: now
+        )
+        XCTAssertTrue(changedPlan.isArmed)
+        XCTAssertEqual(changedPlan.targetEpoch, Int(oneTimeLater.timeIntervalSince1970))
+        XCTAssertTrue(changedPlan.shouldSendCommand)
+
+        // 4. Expiration auto-clears one-time override and cancels band when weekly is OFF,
+        //    or reprograms weekly wake when weekly is ON.
+        let afterExpiry = oneTimeLater.addingTimeInterval(10)
+        XCTAssertNil(WakeAlarm.oneTimeAlarmDate(after: afterExpiry, defaults: suite))
+        let expiredCancel = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: false,
+            weeklyNextDate: weeklyLater,
+            oneTimeDate: WakeAlarm.oneTimeAlarmDate(after: afterExpiry, defaults: suite),
+            syncedEpoch: Int(oneTimeLater.timeIntervalSince1970),
+            alarmWasDisabled: false,
+            bandConfirmedEpoch: Int(oneTimeLater.timeIntervalSince1970),
+            force: false,
+            now: afterExpiry
+        )
+        XCTAssertFalse(expiredCancel.isArmed)
+        XCTAssertTrue(expiredCancel.shouldSendCommand)
+
+        let expiredFallbackWeekly = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: true,
+            weeklyNextDate: weeklyLater,
+            oneTimeDate: nil,
+            syncedEpoch: Int(oneTimeLater.timeIntervalSince1970),
+            alarmWasDisabled: false,
+            bandConfirmedEpoch: Int(oneTimeLater.timeIntervalSince1970),
+            force: false,
+            now: afterExpiry
+        )
+        XCTAssertTrue(expiredFallbackWeekly.isArmed)
+        XCTAssertEqual(expiredFallbackWeekly.targetEpoch, Int(weeklyLater.timeIntervalSince1970))
+        XCTAssertTrue(expiredFallbackWeekly.shouldSendCommand)
+
+        // 5. Explicit cancellation disarms cleanly when weekly is OFF.
+        WakeAlarm.setOneTimeAlarm(oneTimeSoon, now: now, defaults: suite)
+        WakeAlarm.setOneTimeAlarm(nil, now: now, defaults: suite)
+        XCTAssertNil(WakeAlarm.oneTimeAlarmDate(after: now, defaults: suite))
     }
 
-    func testHealthKitRMSSDIdentifierAndNapNeverFabricatesStages() throws {
+    func testLiveSleepModesHoldAutomaticPromptsAndResolveBounds() throws {
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let start = Date(timeIntervalSince1970: 1_796_250_000)
+
+        SleepQuickModeStore.setStayAwake(minutes: 120, now: start, defaults: suite)
+        XCTAssertTrue(SleepQuickModeStore.shouldHoldAutomaticWakePrompt(at: start.addingTimeInterval(600), defaults: suite))
+        XCTAssertFalse(SleepQuickModeStore.shouldHoldAutomaticWakePrompt(at: start.addingTimeInterval(3 * 3600), defaults: suite))
+
+        // Marking Going to Bed automatically clears Stay Awake and tracks bedtime.
+        SleepQuickModeStore.setStayAwake(minutes: 120, now: start, defaults: suite)
+        SleepQuickModeStore.markGoingToBed(at: start, defaults: suite)
+        XCTAssertFalse(SleepQuickModeStore.isStayAwakeActive(at: start, defaults: suite))
+        XCTAssertEqual(SleepQuickModeStore.goingToBedDate(defaults: suite), start)
+
+        let ok = try XCTUnwrap(SleepQuickModeStore.markAwake(at: start.addingTimeInterval(7 * 3600), defaults: suite))
+        XCTAssertEqual(ok.verdict, .ok)
+        XCTAssertNil(SleepQuickModeStore.goingToBedDate(defaults: suite))
+
+        let mistap = LiveSleepPolicy.resolve(startUnix: Int(start.timeIntervalSince1970), wakeUnix: Int(start.timeIntervalSince1970) + 300)
+        XCTAssertEqual(mistap.verdict, .tooShort)
+        let tooLong = LiveSleepPolicy.resolve(startUnix: Int(start.timeIntervalSince1970), wakeUnix: Int(start.timeIntervalSince1970) + 20 * 3600)
+        XCTAssertEqual(tooLong.verdict, .tooLong)
+    }
+
+    func testHealthKitExternalUUIDIsolationNoonToNoonAndQualificationGates() throws {
         XCTAssertEqual(
             HealthKitBridge.rmssdIdentifier.rawValue,
             "HKQuantityTypeIdentifierHeartRateVariabilityRMSSD"
         )
         let sleepType = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        let napStart = 1_796_302_800 // noon+ UTC
+        let napStart = 1_796_302_800 // daytime UTC -> nap
+        let nightStart = 1_796_256_000 // night UTC -> overnight
+
         let nap = SleepSession(
             version: SleepSession.algorithmVersion,
             sourceStartUnix: napStart,
@@ -71,22 +194,95 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
             bandSleepConfirmed: true,
             timezoneIdentifier: "UTC"
         )
+        let overnight = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: nightStart,
+            startUnix: nightStart,
+            endUnix: nightStart + 8 * 3600,
+            staging: SleepStaging(
+                segments: [SleepStageSegment(startUnix: nightStart, endUnix: nightStart + 8 * 3600, stage: .light)],
+                deepMinutes: 0, lightMinutes: 480, remMinutes: 0, wakeMinutes: 0,
+                epochs: 960, hrCoverage: 1.0, reason: nil
+            ),
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            bandSleepConfirmed: true,
+            timezoneIdentifier: "UTC"
+        )
+
+        // Overnight and nap external UUIDs must remain disjoint so neither deletes the other.
+        XCTAssertNotEqual(HealthKitBridge.sleepExternalUUID(for: overnight), HealthKitBridge.sleepExternalUUID(for: nap))
+        XCTAssertTrue(HealthKitBridge.sleepExternalUUID(for: nap).hasPrefix("strap-sleep-nap-"))
+        XCTAssertTrue(HealthKitBridge.sleepExternalUUID(for: overnight).hasPrefix("strap-sleep-overnight-"))
+
         let napSamples = HealthKitBridge.sleepSamples(for: nap, sleepType: sleepType)
-        XCTAssertEqual(napSamples.count, 2) // Only inBed + asleepUnspecified, never fabricated stages.
+        XCTAssertEqual(napSamples.count, 2)
         XCTAssertEqual(napSamples[0].value, HKCategoryValueSleepAnalysis.inBed.rawValue)
         XCTAssertEqual(napSamples[1].value, HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue)
+        XCTAssertEqual(napSamples[0].metadata?[HKMetadataKeyExternalUUID] as? String, HealthKitBridge.sleepExternalUUID(for: nap))
+
+        // Unqualified days must never produce RMSSD export values.
+        let unreliable = DayMetrics(
+            dateKey: "2026-12-10", state: "sleep", restingHR: 54, lnRMSSD: log(65),
+            hrvWindowSeconds: 600, sleepHours: 6, sleepStartUnix: nightStart, sleepEndUnix: nightStart + 6 * 3600,
+            strain: nil, steps: nil, sleepDurationReliable: false
+        )
+        XCTAssertNil(HealthKitBridge.qualifiedRmssdMilliseconds(for: unreliable))
+
+        let shortHRV = DayMetrics(
+            dateKey: "2026-12-10", state: "sleep", restingHR: 54, lnRMSSD: log(65),
+            hrvWindowSeconds: 180, sleepHours: 6, sleepStartUnix: nightStart, sleepEndUnix: nightStart + 6 * 3600,
+            strain: nil, steps: nil, sleepDurationReliable: true
+        )
+        XCTAssertNil(HealthKitBridge.qualifiedRmssdMilliseconds(for: shortHRV))
+
+        let qualified = DayMetrics(
+            dateKey: "2026-12-10", state: "sleep", restingHR: 54, lnRMSSD: log(65),
+            hrvWindowSeconds: 600, sleepHours: 8, sleepStartUnix: nightStart, sleepEndUnix: nightStart + 8 * 3600,
+            strain: nil, steps: nil, sleepDurationReliable: true
+        )
+        XCTAssertEqual(try XCTUnwrap(HealthKitBridge.qualifiedRmssdMilliseconds(for: qualified)), 65.0, accuracy: 1e-6)
+
+        // Noon-to-noon window respects inclusive endUnix - 1.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let noonPlusZero = utc.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12, minute: 0, second: 0))!
+        let w = try XCTUnwrap(HealthKitBridge.noonToNoonWindow(endingAtUnix: Int(noonPlusZero.timeIntervalSince1970), timezoneIdentifier: "UTC", calendar: utc))
+        XCTAssertEqual(w.end, noonPlusZero)
     }
 
     @MainActor
-    func testBiometricLockDefaultsOffForSafety() {
+    func testBiometricLockPreventsConcurrentAuthStaleCompletionAndSnapshotExposure() async {
         let suite = UserDefaults(suiteName: UUID().uuidString)!
         let lock = AppBiometricLock(defaults: suite)
         XCTAssertFalse(lock.isEnabled)
-        XCTAssertTrue(lock.isUnlocked)
+        XCTAssertFalse(lock.shouldShieldContent)
+
         lock.isEnabled = true
-        lock.lockIfEnabled()
+        lock.handleSceneTransition(to: .inactive)
+        XCTAssertTrue(lock.isPrivacyObscured)
+        XCTAssertTrue(lock.shouldShieldContent)
+
+        lock.handleSceneTransition(to: .background)
         XCTAssertFalse(lock.isUnlocked)
-        lock.isEnabled = false
+        XCTAssertTrue(lock.shouldShieldContent)
+
+        // Stale completion captured before background re-lock must be rejected.
+        var evalCount = 0
+        await lock.unlockWithDeviceAuth { _ in
+            evalCount += 1
+            lock.lockIfEnabled() // simulates background relock mid-FaceID prompt
+            return true
+        }
+        XCTAssertEqual(evalCount, 1)
+        XCTAssertFalse(lock.isUnlocked)
+        XCTAssertTrue(lock.shouldShieldContent)
+
+        // Current generation unlock succeeds cleanly and clears privacy shield.
+        await lock.unlockWithDeviceAuth { _ in true }
         XCTAssertTrue(lock.isUnlocked)
+        XCTAssertFalse(lock.isPrivacyObscured)
+        XCTAssertFalse(lock.shouldShieldContent)
     }
 }

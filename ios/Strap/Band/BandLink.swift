@@ -1044,6 +1044,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var testingBuzz = false
     private var nextBandAlarm: Date?
     private var syncedAlarmMinutes: Int?
+    private var syncedAlarmEpoch: Int?
     private var alarmWasDisabled = false
     private var alarmWritePending = false
     private var lastBuzzAt: Date?
@@ -1080,7 +1081,18 @@ final class BandLink: NSObject, ObservableObject {
     /// iOS timer firing in the background. Reconnect/open the app after waking
     /// to program the following day; the phone notification repeats daily.
     func syncWakeAlarm(force: Bool = false, automatic: Bool = false) {
-        guard WakeAlarm.hasPreference else {
+        let now = Date()
+        let plan = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: WakeAlarm.isEnabled,
+            weeklyNextDate: WakeAlarm.nextWakeDate(after: now),
+            oneTimeDate: WakeAlarm.oneTimeAlarmDate(after: now),
+            syncedEpoch: syncedAlarmEpoch,
+            alarmWasDisabled: alarmWasDisabled,
+            bandConfirmedEpoch: WakeAlarm.bandConfirmedEpoch,
+            force: force,
+            now: now
+        )
+        guard WakeAlarm.hasPreference || plan.isArmed || syncedAlarmEpoch != nil else {
             deferredPostConnectAlarm = false
             return
         }
@@ -1091,25 +1103,23 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         guard peripheral?.state == .connected, commandCharacteristic != nil, hrBondConfirmed else {
-            bandAlarmMessage = WakeAlarm.isEnabled ? "Reconnect strap to arm the next wake alarm on your band." : "Alarm off. Reconnect to cancel any previously sent band alarm."
+            bandAlarmMessage = plan.isArmed ? "Reconnect strap to arm the next wake alarm on your band." : "Alarm off. Reconnect to cancel any previously sent band alarm."
             return
         }
         guard !alarmWritePending else { return }
-        if !force, let lastAlarmAttempt, Date().timeIntervalSince(lastAlarmAttempt) < 30 { return }
-        let on = WakeAlarm.isEnabled
-        let minutes = WakeAlarm.wakeMinutes
-        let next = on ? WakeAlarm.nextWakeDate() : nil
-        if !force {
-            if on, syncedAlarmMinutes == minutes, let nextBandAlarm, nextBandAlarm > Date(), WakeAlarm.isBandConfirmed(for: next) { return }
-            if !on && alarmWasDisabled { return }
+        if !force, let lastAlarmAttempt, now.timeIntervalSince(lastAlarmAttempt) < 30 { return }
+        guard plan.shouldSendCommand else { return }
+        if WakeAlarm.isEnabled && !plan.isArmed && WakeAlarm.oneTimeAlarmDate(after: now) == nil && WakeAlarm.schedule.contains(where: \.isEnabled) {
+            bandAlarmMessage = "Could not calculate the next wake time."
+            return
         }
-        guard !on || next != nil else { bandAlarmMessage = "Could not calculate the next wake time."; return }
-        let body = next.flatMap(BandHaptics.alarmBody) ?? BandHaptics.disableBody
-        let opcode = on ? BandHaptics.alarmOpcode : BandHaptics.disableOpcode
+        let body = plan.targetDate.flatMap(BandHaptics.alarmBody) ?? BandHaptics.disableBody
+        let opcode = plan.isArmed ? BandHaptics.alarmOpcode : BandHaptics.disableOpcode
+        let targetEpoch = plan.targetEpoch
         deferredPostConnectAlarm = false
         alarmWritePending = true
-        lastAlarmAttempt = Date()
-        bandAlarmMessage = on ? "Sending the next wake alarm to your band…" : "Cancelling the band alarm…"
+        lastAlarmAttempt = now
+        bandAlarmMessage = plan.isArmed ? "Sending the next wake alarm to your band…" : "Cancelling the band alarm…"
         enqueuePendingCommand(PendingCommand(
             opcode: opcode,
             body: body,
@@ -1119,15 +1129,18 @@ final class BandLink: NSObject, ObservableObject {
             onWrite: { [weak self] in
                 guard let self else { return }
                 self.alarmWritePending = false
-                self.nextBandAlarm = next
-                self.syncedAlarmMinutes = on ? minutes : nil
-                self.alarmWasDisabled = !on
-                WakeAlarm.bandConfirmedEpoch = next.map { Int($0.timeIntervalSince1970) }
-                self.bandAlarmMessage = next.map {
+                self.nextBandAlarm = plan.targetDate
+                self.syncedAlarmMinutes = WakeAlarm.isEnabled ? WakeAlarm.wakeMinutes : nil
+                self.syncedAlarmEpoch = targetEpoch
+                self.alarmWasDisabled = !plan.isArmed
+                WakeAlarm.bandConfirmedEpoch = targetEpoch
+                self.bandAlarmMessage = plan.targetDate.map {
                     "Alarm armed on band for " + $0.formatted(date: .abbreviated, time: .shortened) + "."
                 } ?? "Band alarm cancellation delivered."
-                // A preference may have changed while this write was queued.
-                if WakeAlarm.isEnabled != on || WakeAlarm.wakeMinutes != minutes { self.syncWakeAlarm(force: true) }
+                // A preference (weekly or one-time) may have changed or expired while this write was queued.
+                let updatedNext = WakeAlarm.nextEffectiveWakeDate()
+                let updatedEpoch = updatedNext.map { Int($0.timeIntervalSince1970) }
+                if updatedEpoch != targetEpoch { self.syncWakeAlarm(force: true) }
             },
             onFailure: { [weak self] error in
                 self?.alarmWritePending = false
@@ -5138,6 +5151,7 @@ final class BandLink: NSObject, ObservableObject {
         testingBuzz = false
         nextBandAlarm = nil
         syncedAlarmMinutes = nil
+        syncedAlarmEpoch = nil
         alarmWasDisabled = false
         lastAlarmAttempt = nil
         commandSeq = 1

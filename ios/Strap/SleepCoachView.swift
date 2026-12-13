@@ -178,6 +178,7 @@ struct SleepCoachView: View {
                 .tint(Color.appAccent)
                 .onChange(of: oneTimeEnabled) { _, on in
                     WakeAlarm.setOneTimeAlarm(on ? oneTimeAlarm : nil)
+                    store.band.syncWakeAlarm(force: true)
                     refreshAlarm()
                 }
             if oneTimeEnabled {
@@ -185,6 +186,7 @@ struct SleepCoachView: View {
                     .font(StrapTypography.body(12))
                     .onChange(of: oneTimeAlarm) { _, newDate in
                         WakeAlarm.setOneTimeAlarm(newDate)
+                        store.band.syncWakeAlarm(force: true)
                         refreshAlarm()
                     }
             }
@@ -200,16 +202,25 @@ struct SleepCoachView: View {
                     if goingToBedAt == nil {
                         SleepQuickModeStore.markGoingToBed()
                         goingToBedAt = SleepQuickModeStore.goingToBedDate()
-                        sleepModeMessage = "Bedtime marked at \(goingToBedAt?.formatted(date: .omitted, time: .shortened) ?? "")."
+                        stayAwakeActive = SleepQuickModeStore.isStayAwakeActive()
+                        sleepModeMessage = "Bedtime marked at \(goingToBedAt?.formatted(date: .omitted, time: .shortened) ?? ""). Stay Awake cleared."
                     } else {
                         let res = SleepQuickModeStore.markAwake()
                         goingToBedAt = nil
                         switch res?.verdict {
                         case .ok:
-                            sleepModeMessage = "Wake confirmed for day \(res?.dayKey ?? ""); sync will reconcile exact boundaries."
+                            if let session = store.band.summary?.latestSleepSession, !session.isEdited {
+                                store.band.confirmManualSleepEnd(sessionID: session.lifecycleID)
+                            } else if !store.isPreview {
+                                store.band.resumeHistoryProcessing()
+                            }
+                            sleepModeMessage = "Wake confirmed for day \(res?.dayKey ?? ""); sleep lifecycle & morning metrics updated."
                         case .tooShort:
                             sleepModeMessage = "Under 10 minutes — treated as a mistap without saving."
                         case .tooLong:
+                            if let session = store.band.summary?.latestSleepSession, !session.isEdited {
+                                store.band.confirmManualSleepEnd(sessionID: session.lifecycleID)
+                            }
                             sleepModeMessage = "Over 16 hours — adjust exact bedtime/wake times if needed."
                         case .none:
                             sleepModeMessage = nil
@@ -231,6 +242,7 @@ struct SleepCoachView: View {
                 .font(StrapTypography.body(12))
                 .tint(Color.appAccent)
                 .onChange(of: bedtimeGuardOn) { _, on in
+                    SleepQuickModeStore.bedtimeGuardMinutes = store.sleepCoach.bedtimeMinutes
                     SleepQuickModeStore.bedtimeGuardEnabled = on
                 }
             if let sleepModeMessage {

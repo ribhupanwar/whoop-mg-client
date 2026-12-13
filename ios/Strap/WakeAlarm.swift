@@ -65,7 +65,9 @@ public enum WakeAlarm {
         }
     }
 
-    public static var hasPreference: Bool { UserDefaults.standard.object(forKey: enabledKey) != nil }
+    public static var hasPreference: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) != nil || oneTimeAlarmDate != nil
+    }
 
     /// Preserve the pre-haptics wake time when upgrading an existing install.
     public static func restoreWakeTimeIfNeeded(_ minutes: Int, defaults: UserDefaults = .standard) {
@@ -178,37 +180,60 @@ public enum WakeAlarm {
         isEnabled = on
     }
 
-    /// Re-evaluates and schedules local notifications across all enabled weekdays.
+    /// Re-evaluates and schedules local notifications across weekly weekdays,
+    /// one-time alarm overrides, Bedtime Guard, and habit reminders independently
+    /// of whether weekly alarms are enabled.
     public static func rescheduleNotifications() {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        center.removePendingNotificationRequests(withIdentifiers: [identifier, "\(identifier).bedtimeGuard"])
         for i in 1...7 {
             center.removePendingNotificationRequests(withIdentifiers: ["\(identifier).day\(i)"])
         }
 
-        guard isEnabled else { return }
+        let hasWeekly = isEnabled && schedule.contains(where: \.isEnabled)
+        let hasOneTime = oneTimeAlarmDate != nil
+        let hasBedtimeGuard = SleepQuickModeStore.bedtimeGuardEnabled && SleepQuickModeStore.bedtimeGuardMinutes != nil
+        let hasReminders = !HabitReminderStore.budgetedReminders(HabitReminderStore.load()).isEmpty
+
+        scheduleOneTimeIfNeeded(center: center)
+        HabitReminderStore.rescheduleAll(center: center)
+
+        guard hasWeekly || hasOneTime || hasBedtimeGuard || hasReminders else { return }
 
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
 
-            let currentSchedule = schedule
-            for entry in currentSchedule where entry.isEnabled {
-                var when = DateComponents()
-                when.weekday = entry.weekday
-                when.hour = (entry.wakeMinutes / 60) % 24
-                when.minute = entry.wakeMinutes % 60
+            if isEnabled {
+                let currentSchedule = schedule
+                for entry in currentSchedule where entry.isEnabled {
+                    var when = DateComponents()
+                    when.weekday = entry.weekday
+                    when.hour = (entry.wakeMinutes / 60) % 24
+                    when.minute = entry.wakeMinutes % 60
 
-                let content = UNMutableNotificationContent()
-                content.title = "Time to wake"
-                content.body = "Your sleep coach target wake time — get up and start the day."
-                content.sound = .default
+                    let content = UNMutableNotificationContent()
+                    content.title = "Time to wake"
+                    content.body = "Your sleep coach target wake time — get up and start the day."
+                    content.sound = .default
 
-                let trigger = UNCalendarNotificationTrigger(dateMatching: when, repeats: true)
-                let reqId = "\(identifier).day\(entry.weekday)"
-                center.add(UNNotificationRequest(identifier: reqId, content: content, trigger: trigger))
+                    let trigger = UNCalendarNotificationTrigger(dateMatching: when, repeats: true)
+                    let reqId = "\(identifier).day\(entry.weekday)"
+                    center.add(UNNotificationRequest(identifier: reqId, content: content, trigger: trigger))
+                }
             }
-            scheduleOneTimeIfNeeded(center: center)
-            HabitReminderStore.rescheduleAll(center: center)
+            if SleepQuickModeStore.bedtimeGuardEnabled,
+               let bedtimeMins = SleepQuickModeStore.bedtimeGuardMinutes {
+                let targetMins = (bedtimeMins - 30 + 1440) % 1440
+                var comps = DateComponents()
+                comps.hour = targetMins / 60
+                comps.minute = targetMins % 60
+                let content = UNMutableNotificationContent()
+                content.title = "Bedtime Guard"
+                content.body = "30 minutes to your target Sleep Coach bedtime — begin winding down."
+                content.sound = .default
+                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+                center.add(UNNotificationRequest(identifier: "\(identifier).bedtimeGuard", content: content, trigger: trigger))
+            }
         }
     }
 
@@ -216,46 +241,104 @@ public enum WakeAlarm {
 
     private static let oneTimeUnixKey = "strap.wake.alarm.oneTimeUnix.v1"
 
-    public static var oneTimeAlarmDate: Date? {
-        let unix = UserDefaults.standard.integer(forKey: oneTimeUnixKey)
+    public static func oneTimeAlarmDate(after now: Date = Date(), defaults: UserDefaults = .standard) -> Date? {
+        let unix = defaults.integer(forKey: oneTimeUnixKey)
         guard unix > 0 else { return nil }
         let date = Date(timeIntervalSince1970: TimeInterval(unix))
-        if date <= Date() {
-            UserDefaults.standard.removeObject(forKey: oneTimeUnixKey)
+        if date <= now {
+            defaults.removeObject(forKey: oneTimeUnixKey)
             return nil
         }
         return date
     }
 
-    public static func setOneTimeAlarm(_ date: Date?, defaults: UserDefaults = .standard) {
-        if let date, date > Date() {
+    public static var oneTimeAlarmDate: Date? {
+        oneTimeAlarmDate(after: Date(), defaults: .standard)
+    }
+
+    public static func setOneTimeAlarm(_ date: Date?, now: Date = Date(), defaults: UserDefaults = .standard) {
+        if let date, date > now {
             defaults.set(Int(date.timeIntervalSince1970.rounded()), forKey: oneTimeUnixKey)
         } else {
             defaults.removeObject(forKey: oneTimeUnixKey)
         }
-        rescheduleNotifications()
+        if defaults === UserDefaults.standard {
+            bandConfirmedEpoch = nil
+            rescheduleNotifications()
+        }
     }
 
-    public static func nextEffectiveWakeDate(after now: Date = Date(), calendar: Calendar = .current) -> Date? {
-        let weekly = nextWakeDate(after: now, calendar: calendar)
-        if let oneTime = oneTimeAlarmDate, oneTime > now {
+    public static func nextEffectiveWakeDate(
+        after now: Date = Date(),
+        calendar: Calendar = .current,
+        defaults: UserDefaults = .standard
+    ) -> Date? {
+        let weekly = defaults === UserDefaults.standard ? nextWakeDate(after: now, calendar: calendar) : nil
+        if let oneTime = oneTimeAlarmDate(after: now, defaults: defaults), oneTime > now {
             if let weekly { return min(weekly, oneTime) }
             return oneTime
         }
         return weekly
     }
 
+    /// Pure deterministic physical-band sync planner used by `BandLink.syncWakeAlarm`
+    /// so weekly + one-time arming, expiry, replacement, reconnect, and cancellation
+    /// are unit-testable independently of CoreBluetooth.
+    public struct BandSyncPlan: Equatable {
+        public let isArmed: Bool
+        public let targetDate: Date?
+        public let targetEpoch: Int?
+        public let shouldSendCommand: Bool
+    }
+
+    public static func bandSyncPlan(
+        weeklyEnabled: Bool,
+        weeklyNextDate: Date?,
+        oneTimeDate: Date?,
+        syncedEpoch: Int?,
+        alarmWasDisabled: Bool,
+        bandConfirmedEpoch: Int?,
+        force: Bool,
+        now: Date = Date()
+    ) -> BandSyncPlan {
+        let validWeekly = weeklyEnabled ? weeklyNextDate.flatMap { $0 > now ? $0 : nil } : nil
+        let validOneTime = oneTimeDate.flatMap { $0 > now ? $0 : nil }
+        let target: Date?
+        if let validWeekly, let validOneTime {
+            target = min(validWeekly, validOneTime)
+        } else {
+            target = validOneTime ?? validWeekly
+        }
+        let armed = target != nil
+        let targetEpoch = target.map { Int($0.timeIntervalSince1970) }
+        if !force {
+            if armed, let targetEpoch, let syncedEpoch,
+               abs(syncedEpoch - targetEpoch) <= 60,
+               let confirmed = bandConfirmedEpoch,
+               abs(confirmed - targetEpoch) <= 60 {
+                return BandSyncPlan(isArmed: true, targetDate: target, targetEpoch: targetEpoch, shouldSendCommand: false)
+            }
+            if !armed && alarmWasDisabled {
+                return BandSyncPlan(isArmed: false, targetDate: nil, targetEpoch: nil, shouldSendCommand: false)
+            }
+        }
+        return BandSyncPlan(isArmed: armed, targetDate: target, targetEpoch: targetEpoch, shouldSendCommand: true)
+    }
+
     private static func scheduleOneTimeIfNeeded(center: UNUserNotificationCenter) {
         let reqId = "\(identifier).oneTime"
         center.removePendingNotificationRequests(withIdentifiers: [reqId])
         guard let oneTime = oneTimeAlarmDate else { return }
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: oneTime)
-        let content = UNMutableNotificationContent()
-        content.title = "One-time wake alarm"
-        content.body = "Your scheduled one-time alarm is ringing."
-        content.sound = .default
-        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-        center.add(UNNotificationRequest(identifier: reqId, content: content, trigger: trigger))
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: oneTime)
+            let content = UNMutableNotificationContent()
+            content.title = "One-time wake alarm"
+            content.body = "Your scheduled one-time alarm is ringing."
+            content.sound = .default
+            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+            center.add(UNNotificationRequest(identifier: reqId, content: content, trigger: trigger))
+        }
     }
 }
 
@@ -300,9 +383,11 @@ public enum SleepQuickModeStore {
     private static let goingToBedUnixKey = "strap.sleep.goingToBedUnix.v1"
     private static let stayAwakeUntilUnixKey = "strap.sleep.stayAwakeUntilUnix.v1"
     private static let bedtimeGuardKey = "strap.sleep.bedtimeGuardEnabled.v1"
+    private static let bedtimeGuardMinutesKey = "strap.sleep.bedtimeGuardMinutes.v1"
 
     public static func markGoingToBed(at date: Date = Date(), defaults: UserDefaults = .standard) {
         defaults.set(Int(date.timeIntervalSince1970), forKey: goingToBedUnixKey)
+        defaults.removeObject(forKey: stayAwakeUntilUnixKey)
     }
 
     public static func goingToBedDate(defaults: UserDefaults = .standard) -> Date? {
@@ -329,9 +414,34 @@ public enum SleepQuickModeStore {
         defaults.removeObject(forKey: stayAwakeUntilUnixKey)
     }
 
+    public static var bedtimeGuardMinutes: Int? {
+        get {
+            let obj = UserDefaults.standard.object(forKey: bedtimeGuardMinutesKey) as? Int
+            return obj.flatMap { (0..<1440).contains($0) ? $0 : nil }
+        }
+        set {
+            if let newValue, (0..<1440).contains(newValue) {
+                UserDefaults.standard.set(newValue, forKey: bedtimeGuardMinutesKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: bedtimeGuardMinutesKey)
+            }
+            WakeAlarm.rescheduleNotifications()
+        }
+    }
+
     public static var bedtimeGuardEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: bedtimeGuardKey) }
-        set { UserDefaults.standard.set(newValue, forKey: bedtimeGuardKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: bedtimeGuardKey)
+            WakeAlarm.rescheduleNotifications()
+        }
+    }
+
+    /// Evaluates whether active automatic sleep confirmation alerts should be held
+    /// because the user explicitly marked Stay Awake, without altering retrospective
+    /// Sleep V1 historical staging or manual boundary edits.
+    public static func shouldHoldAutomaticWakePrompt(at now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
+        isStayAwakeActive(at: now, defaults: defaults)
     }
 }
 

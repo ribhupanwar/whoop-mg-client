@@ -42,6 +42,10 @@ struct StrapApp: App {
             } else {
                 ZStack {
                     RootView()
+                        .blur(radius: biometricLock.shouldShieldContent ? 16 : 0)
+                        .allowsHitTesting(!biometricLock.shouldShieldContent)
+                        .disabled(biometricLock.shouldShieldContent)
+                        .accessibilityHidden(biometricLock.shouldShieldContent)
                         .task {
                             WatchRunLink.shared.activate()
                             if biometricLock.isEnabled && !biometricLock.isUnlocked {
@@ -49,16 +53,22 @@ struct StrapApp: App {
                             }
                         }
                         .onChange(of: scenePhase) { _, phase in
-                            if phase == .active {
+                            switch phase {
+                            case .active:
                                 WatchRunLink.shared.flush()
+                                biometricLock.handleSceneTransition(to: .active)
                                 if biometricLock.isEnabled && !biometricLock.isUnlocked {
                                     Task { await biometricLock.unlockWithDeviceAuth() }
                                 }
-                            } else if phase == .background {
-                                biometricLock.lockIfEnabled()
+                            case .inactive:
+                                biometricLock.handleSceneTransition(to: .inactive)
+                            case .background:
+                                biometricLock.handleSceneTransition(to: .background)
+                            @unknown default:
+                                break
                             }
                         }
-                    if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                    if biometricLock.shouldShieldContent {
                         VStack(spacing: 16) {
                             Image(systemName: "lock.shield.fill")
                                 .font(.system(size: 42))
@@ -72,15 +82,20 @@ struct StrapApp: App {
                                     .foregroundStyle(Color.appMuted)
                                     .multilineTextAlignment(.center)
                             }
-                            Button("Unlock with Face ID / Passcode") {
-                                Task { await biometricLock.unlockWithDeviceAuth() }
+                            if !biometricLock.isUnlocked {
+                                Button("Unlock with Face ID / Passcode") {
+                                    Task { await biometricLock.unlockWithDeviceAuth() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.appAccent)
+                                .disabled(biometricLock.isAuthenticating)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(Color.appAccent)
                         }
                         .padding(32)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.appBG.ignoresSafeArea())
+                        .accessibilityAddTraits(.isModal)
+                        .accessibilityIdentifier("securityLock.overlay")
                     }
                 }
             }

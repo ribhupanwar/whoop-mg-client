@@ -408,18 +408,20 @@ struct DeviceSettingsView: View {
                 infoRow(label: "Battery forecast", value: batteryForecastValue(
                     percent: reading.percent,
                     isCharging: band.chargingPresentation,
-                    observedAt: reading.observedAt
+                    observedAt: reading.observedAt,
+                    deviceID: band.preferredBandID?.uuidString ?? band.serialNumber ?? "default-band"
                 ))
             }
         }
     }
 
-    private func batteryForecastValue(percent: Int?, isCharging: Bool?, observedAt: Date?) -> String {
+    private func batteryForecastValue(percent: Int?, isCharging: Bool?, observedAt: Date?, deviceID: String) -> String {
         if isCharging == true { return "Charging" }
         let res = BatteryIntelligenceStore.shared.currentForecast(
             percent: percent,
             isCharging: isCharging,
-            observedAt: observedAt
+            observedAt: observedAt,
+            deviceID: deviceID
         )
         if let forecast = res.forecast {
             return res.isStale ? "\(forecast.text) (stale reading)" : forecast.text

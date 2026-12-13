@@ -44,6 +44,7 @@ final class AppStore: ObservableObject {
     private var monitorCancellable: AnyCancellable?
     private var healthWidgetCancellable: AnyCancellable?
     private var batteryNoticeCancellable: AnyCancellable?
+    private var healthNightlyExportCancellable: AnyCancellable?
     private var workoutCoordinator: WorkoutLiveActivityCoordinator?
     private var recordedRunRelayCancellable: AnyCancellable?
     private let healthWidgetCoalescer = WidgetReloadCoalescer(minimumInterval: 60)
@@ -174,11 +175,13 @@ final class AppStore: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] fresh in
                 guard let self else { return }
-                if !self.isPreview {
+                if !self.isPreview, let observedAt = self.band.batteryObservedAt {
+                    let deviceID = self.band.preferredBandID?.uuidString ?? self.band.serialNumber ?? "default-band"
                     BatteryIntelligenceStore.shared.record(
                         percent: fresh,
                         isCharging: self.band.isCharging,
-                        at: self.band.batteryObservedAt ?? Date()
+                        observedAt: observedAt,
+                        deviceID: deviceID
                     )
                 }
                 guard let fresh, self.band.isConnected,
@@ -229,6 +232,18 @@ final class AppStore: ObservableObject {
                 await self?.activateHealthKit(exportBacklog: true)
             }
         }
+        healthNightlyExportCancellable = Publishers.CombineLatest(band.$days, band.$summary)
+            .dropFirst()
+            .debounce(for: .seconds(5), scheduler: RunLoop.main)
+            .sink { [weak self] days, summary in
+                guard let self, !self.isPreview, self.settings.healthKitEnabled, self.health.state.isOn,
+                      !self.band.isAnalyzingHistory else { return }
+                let sessions = summary?.sleepSessions ?? []
+                Task { [weak self] in
+                    await self?.health.exportNightlyMetrics(days: days, sessions: sessions)
+                }
+            }
+        HabitReminderStore.rescheduleAll()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.workoutCoordinator = WorkoutLiveActivityCoordinator(
@@ -402,10 +417,9 @@ final class AppStore: ObservableObject {
             }
             if fresh.latestSleepWakePending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
-                if isOngoing {
-                    // Ongoing sleep stays in .detected (CONFIRMED_SLEEP); do not
-                    // advance to .provisionalWake (PENDING_WAKE) while the night
-                    // is still in progress. resume() is idempotent from .detected.
+                if isOngoing || SleepQuickModeStore.shouldHoldAutomaticWakePrompt() {
+                    // Ongoing sleep — or an active user Stay Awake hold — stays in
+                    // .detected without advancing to automatic provisionalWake prompts.
                     self.sleepLifecycle.resume(sessionID: sessionID)
                 } else {
                     self.sleepLifecycle.observeProvisionalWake(sessionID: sessionID)
