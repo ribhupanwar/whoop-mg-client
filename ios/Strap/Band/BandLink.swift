@@ -6647,7 +6647,8 @@ final class BandLink: NSObject, ObservableObject {
                                        reconnectAfterAbort: timeout.reconnectAfterConfirmedAbort)
             }
         } else if historicalRecordFrames > 0 && pendingHistoryFlushes == 0 && idle >= Self.drainIdleSeconds {
-            if historyPersistenceStalled || historyBurstAccounting.hasOpenBurst || drainAcks == 0 {
+            if historyPersistenceStalled || historyBurstAccounting.hasUnsealedEvidence ||
+                transferIntegrityTracker.hasUnacknowledgedTokens || drainAcks == 0 {
                 recoverHistoryTransfer(reason: "history stopped before a durable burst completed")
             } else {
                 finishDrain(reason: "idle timeout after \(Int(idle))s")
@@ -6661,8 +6662,10 @@ final class BandLink: NSObject, ObservableObject {
         guard historyAbortReason == nil, historyCompletionReceived, pendingHistoryFlushes == 0,
               peripheral == nil || historyRequestExchange?.isConfirmed == true else { return }
         if peripheral != nil {
-            if historyPersistenceStalled || transferIntegrityTracker.hasUnrecoverableMissing || sequenceGapCount > 0 {
-                recoverHistoryTransfer(reason: "completion arrived with incomplete history")
+            if historyPersistenceStalled || transferIntegrityTracker.hasUnrecoverableMissing ||
+                transferIntegrityTracker.hasUnacknowledgedTokens ||
+                historyBurstAccounting.hasUnsealedEvidence || sequenceGapCount > 0 {
+                recoverHistoryTransfer(reason: "completion arrived with incomplete or unacknowledged history")
                 return
             }
             if let incident = HistorySyncPolicy.emptyCompletionIncident(
@@ -6805,16 +6808,17 @@ final class BandLink: NSObject, ObservableObject {
             let report = "Research only · \(samples.count) v18 records · \(candidateCount) candidate readings · mean \(average) · \(sentinelCount) sentinels · \(diagnosticCount) diagnostic codes. Not calibrated SpO₂."
             UserDefaults.standard.set(report, forKey: "strap.spo2ResearchReport")
         }
+        let unsettledTokens = transferIntegrityTracker.hasUnacknowledgedTokens
+        let unsealedEvidence = historyBurstAccounting.hasUnsealedEvidence
         let integrityClean = !transferIntegrityTracker.hasUnrecoverableMissing
+            && !unsettledTokens && !unsealedEvidence
             && missingPacketCount == 0
             && sequenceGapCount == 0
         let completed = reason == "explicit completion" && !historyPersistenceStalled
-            && !historyBurstAccounting.hasOpenBurst
             && historyUndecodableFrames == 0 && lastChunkCount == totalSamples
             && integrityClean
         let timedOut = reason.hasPrefix("idle timeout")
         let sealedAndAcknowledged = !historyPersistenceStalled && pendingHistoryFlushes == 0
-            && !historyBurstAccounting.hasOpenBurst
             && historyUndecodableFrames == 0 && lastChunkCount == totalSamples
             && integrityClean && drainAcks > 0
         if !integrityClean {
@@ -6822,7 +6826,9 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
             if incompleteHistoryReason == nil {
                 incompleteHistoryReason = transferIntegrityTracker.incompleteReason
-                    ?? "Missing packets (\(missingPacketCount)) or gaps (\(sequenceGapCount)) remain unrecovered"
+                    ?? (unsettledTokens || unsealedEvidence
+                        ? "History has an unsealed burst or an unconfirmed firmware acknowledgement"
+                        : "Missing packets (\(missingPacketCount)) or gaps (\(sequenceGapCount)) remain unrecovered")
             }
         }
         emptySyncStreak = totalSamples == 0 ? min(10, emptySyncStreak + 1) : 0
@@ -7135,6 +7141,13 @@ final class BandLink: NSObject, ObservableObject {
             guard allowHardwareAck, !self.revisionPersistenceFailed else {
                 // Critical invariant: incomplete or unvalidated bursts persist locally
                 // WITHOUT issuing destructive hardware trim ACK (0x17).
+                // If an otherwise eligible ACK is suppressed, retire its in-flight
+                // token explicitly. A later tail save is not a firmware ACK.
+                if allowHardwareAck {
+                    self.historyPersistenceStalled = true
+                    self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(
+                        token, reason: "Revision persistence failed before ACK")
+                }
                 publishDurableChunk()
                 self.pendingHistoryFlushes -= 1
                 self.finishCompletedDrainIfReady()
@@ -8069,7 +8082,13 @@ final class BandLink: NSObject, ObservableObject {
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
-                    guard let writer = captureWriter else { return }
+                    guard let writer = captureWriter else {
+                        historyPersistenceStalled = true
+                        transferIntegrityTracker.markTokenPersistenceOrAckFailed(
+                            token, reason: "Capture writer unavailable before ACK")
+                        finishCompletedDrainIfReady()
+                        return
+                    }
                     let continuityVerified = recordDedupTracker.sequenceGapCount == 0 &&
                         !transferIntegrityTracker.hasUnrecoverableMissing
                     persistHistoryChunk(token: token, writer: writer,
