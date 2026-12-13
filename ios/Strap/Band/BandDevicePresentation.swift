@@ -187,6 +187,20 @@ struct BandBatteryPresentation: Equatable {
     }
 }
 
+/// Wires the persisted telemetry stores (firmware change notice, last battery
+/// reading) to the band link once. Every battery presentation read calls this, so
+/// it is in place from the first screen render, before the band connects.
+enum BandTelemetryPersistence {
+    private static weak var attachedBand: BandLink?
+
+    static func start(for band: BandLink) {
+        guard Thread.isMainThread, attachedBand !== band else { return }
+        attachedBand = band
+        FirmwareChangeNoticeStore.shared.attach(to: band)
+        BandBatteryReadingCache.shared.attach(to: band)
+    }
+}
+
 extension BandLink {
     var connectionPresentation: BandConnectionPresentation {
         BandConnectionPresentation(
@@ -200,7 +214,8 @@ extension BandLink {
     var batteryPresentation: BandBatteryPresentation { batteryPresentation(at: Date()) }
 
     func batteryPresentation(at now: Date) -> BandBatteryPresentation {
-        BandBatteryPresentationResolver.resolve(
+        BandTelemetryPersistence.start(for: self)
+        return BandBatteryPresentationResolver.resolve(
             livePercent: batteryPercent, liveObservedAt: batteryObservedAt, liveSource: batterySource,
             cached: BandBatteryReadingCache.shared.lastReading(for: preferredBandID),
             hasBand: preferredBandID != nil || isConnected, connected: isConnected, now: now)
