@@ -4,7 +4,7 @@ import UIKit
 
 struct GPSRunView: View {
     private enum ActivitySheet: String, Identifiable {
-        case history, strainTarget
+        case history, strainTarget, workoutOptions
         var id: String { rawValue }
     }
 
@@ -124,6 +124,7 @@ struct GPSRunView: View {
             switch sheet {
             case .history: savedActivities
             case .strainTarget: strainTargetSheet
+            case .workoutOptions: workoutCoachingSheet
             }
         }
         .task(id: request) {
@@ -406,6 +407,17 @@ struct GPSRunView: View {
                 .contentShape(Rectangle())
             }
             .accessibilityIdentifier("running.activityPicker")
+            if !StrapMotion.capturingFixture {
+                Button {
+                    activitySheet = .workoutOptions
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 18, weight: .medium))
+                        .frame(width: 36, height: 48)
+                }
+                .accessibilityLabel("Workout coaching options")
+                .accessibilityIdentifier("running.coachingOptions")
+            }
             savedActivitiesButton
         }
         .buttonStyle(.plain)
@@ -736,6 +748,34 @@ struct GPSRunView: View {
                     .padding(4)
             }
 
+            if !visualFixture && (recorder.isAutoPaused || recorder.intervalProgress != nil || recorder.ghostEvaluation != nil) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if recorder.isAutoPaused {
+                        Label("Auto-paused (stationary)", systemImage: "pause.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.yellow)
+                    }
+                    if let interval = recorder.intervalProgress {
+                        Text("\(interval.phase.rawValue) \(interval.round > 0 ? "R\(interval.round)/\(interval.totalRounds)" : "") · \(interval.remainingSeconds)s")
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                    if let ghost = recorder.ghostEvaluation {
+                        Text(ghost.text)
+                            .font(.caption.weight(.medium))
+                    }
+                    HStack {
+                        Button("Lap (\(recorder.manualLapSeconds.count))") {
+                            recorder.recordManualLap()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
             TabView(selection: $workoutPage) {
                 HeartRatePage(currentHR: heartRate, zone: zone,
                               summary: recorder.liveHeartRateSummary,
@@ -763,6 +803,35 @@ struct GPSRunView: View {
             Button("Discard", role: .destructive) { recorder.discard() }
         } message: {
             Text("Your route and workout measurements will be deleted.")
+        }
+    }
+
+    private var workoutCoachingSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Automation & Voice") {
+                    Toggle("Auto-pause when stationary", isOn: $recorder.autoPauseEnabled)
+                    Toggle("Voice split & HR zone cues", isOn: $recorder.voiceCuesEnabled)
+                }
+                Section("Intervals") {
+                    Toggle("4 x 3m / 90s Intervals", isOn: Binding(
+                        get: { recorder.intervalPlan != nil },
+                        set: { recorder.intervalPlan = $0 ? .standard4x3 : nil }
+                    ))
+                }
+                Section("Ghost Pacer") {
+                    Toggle("5:00 /km Target Pace", isOn: Binding(
+                        get: { recorder.ghostTargetPaceSecondsPerKm != nil },
+                        set: { recorder.ghostTargetPaceSecondsPerKm = $0 ? 300 : nil }
+                    ))
+                }
+            }
+            .navigationTitle("Workout Coaching")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { activitySheet = nil }
+                }
+            }
         }
     }
 
