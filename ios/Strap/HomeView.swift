@@ -349,14 +349,9 @@ struct HomeView: View {
                     .environmentObject(store)
             }
         }
-        .sheet(isPresented: $showDeviceSettings) {
+        .fullScreenCover(isPresented: $showDeviceSettings) {
             NavigationStack {
                 DeviceSettingsView()
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { showDeviceSettings = false }
-                        }
-                    }
             }
         }
         .sheet(isPresented: $showDashboardCustomize) {

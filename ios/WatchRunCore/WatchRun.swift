@@ -54,6 +54,9 @@ struct WatchRun: Codable, Identifiable {
     var splits: [Int] = []
     var currentPace: Double?
     var heartRate: Double?
+    var meanHeartRate: Double?
+    var heartRateSampleCount: Int?
+    var heartRateCoverageSeconds: Double?
     var calories: Double?
     var cadenceSpm: Double?
     var qualifiedStrain: Double?
