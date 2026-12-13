@@ -899,6 +899,27 @@ class V22QueuedWireFields:
     opaque_tail: bytes
 
 
+@dataclass(frozen=True)
+class V22Tag6WireFields:
+    """Raw body fields corroborated by the pinned 50.41.1.0 tag-6 writer.
+
+    No calibration, units, timing or freshness is inferred from metadata.
+    The final two bytes were not written by this routine and remain opaque.
+    """
+    prefix_halfword_raw: int
+    prefix_byte_raw: int
+    acceleration_axes_raw: tuple[tuple[int, ...], ...]
+    axis_activity_counters_raw: tuple[int, int, int]
+    suffix_byte_raw: int
+    suffix_halfword_raw: int
+    opaque_tail: bytes
+
+    @property
+    def suffix_high_byte_zero(self) -> bool:
+        """The observed writer zero-extends an input byte; diagnostic only."""
+        return self.suffix_halfword_raw <= 0xFF
+
+
 @dataclass
 class V22ResearchRecord:
     header: RecordHeader
@@ -908,6 +929,23 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def tag6_wire_fields(self) -> V22Tag6WireFields | None:
+        """Expose exact raw tag-6 offsets without changing the existing decoder."""
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 6 or body[:2] != b"\x06\x00":
+            return None
+        return V22Tag6WireFields(
+            prefix_halfword_raw=struct.unpack_from("<H", body, 2)[0],
+            prefix_byte_raw=body[4],
+            acceleration_axes_raw=tuple(struct.unpack_from("<25h", body, start)
+                                        for start in (5, 55, 105)),
+            axis_activity_counters_raw=(body[155], body[156], body[157]),
+            suffix_byte_raw=body[158],
+            suffix_halfword_raw=struct.unpack_from("<H", body, 159)[0],
+            opaque_tail=body[161:163],
+        )
 
     @property
     def queued_wire_fields(self) -> V22QueuedWireFields | None:
