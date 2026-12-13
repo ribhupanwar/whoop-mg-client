@@ -71,6 +71,35 @@ class IPAActivityIndexTests(unittest.TestCase):
         self.assertEqual(row["field_identifiers"], ["prediction"])
         self.assertIsNone(row["accessor_candidate_va"])
 
+    def test_reflection_field_owner_can_have_unrelated_type_name(self):
+        data = bytearray(fixture())
+        name = b"UnrelatedEnvelope\0"
+        data[0x740:0x740+len(name)] = name
+        field = b"autoActivityRecs\0"
+        data[0x790:0x790+len(field)] = field
+        result = type_index(Image(bytes(data)))
+        self.assertEqual(result["matched"], 0)
+        self.assertEqual(result["field_records_examined"], 1)
+        self.assertEqual(result["field_owners_matched"], 1)
+        row = result["field_owner_candidates"][0]
+        self.assertEqual(row["type_name"], "UnrelatedEnvelope")
+        self.assertEqual(row["descriptor_va"], "0x100004000")
+        self.assertEqual(row["field_descriptor_va"], "0x100004060")
+        self.assertEqual(row["matched_fields"], [{
+            "field": "autoActivityRecs",
+            "field_record_va": "0x100004070",
+            "name_reference_va": "0x100004078",
+            "name_va": "0x100004090",
+        }])
+
+    def test_invalid_field_record_span_is_reported_incomplete(self):
+        data = bytearray(fixture())
+        struct.pack_into("<I", data, 0x76c, 4096)
+        result = type_index(Image(bytes(data)))
+        self.assertEqual(result["field_descriptors_incomplete"], 1)
+        self.assertEqual(result["field_records_examined"], 0)
+        self.assertEqual(result["field_owners_matched"], 0)
+
     def test_reject_malformed_header(self):
         with self.assertRaisesRegex(ValueError, "Mach-O"):
             Image(b"not a binary")
