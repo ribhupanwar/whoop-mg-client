@@ -400,6 +400,19 @@ class ProductionReplayTests(unittest.TestCase):
             "ambiguous_frames": 1, "ambiguous_suffix_samples": 23,
             "approximate_out_of_range_codes": 23, "approximate_adc_rail_codes": 1,
             "rates_hz": {25: 1},
+            # The retained prefix must never qualify an ambiguous/railed frame.
+            "qualification_comparison": {
+                "legacy_structural_gate_frames": 0,
+                "previous_combined_gate_frames": 0,
+                "structural_qualified_frames": 0,
+                "morphology_eligible_frames": 0,
+                "morphology_only_excluded_frames": 0,
+                "raw_morphology_codes": {0: 1},
+                "structural_by_raw_morphology": {},
+                "structural_rejections_nonexclusive": {
+                    "adc_rail": 1, "ambiguous_delta": 1, "out_of_range": 1,
+                },
+            },
         })
         self.assertEqual(wave.samples, [524280, 524287])
         self.assertTrue(wave.saturated)
@@ -469,6 +482,17 @@ class ProductionReplayTests(unittest.TestCase):
             "tag3_firmware_layout_candidate": {
                 "frames": 1, "writer_candidate_samples": 48,
                 "unwritten_nonzero_words": 0, "unwritten_rail_words": 0,
+            },
+            # Only tag 3/subversion 0 matches the pinned reference writer;
+            # both synthetic windows rail at their first written delta.
+            "reference_writer_optical_coverage": {
+                "reference_firmware": "50.41.1.0",
+                "capture_firmware_equivalence_verified": False,
+                "by_tag": {3: {
+                    "observations": 1, "written_positions": 48,
+                    "unambiguous_prefix_positions": 2, "ambiguous_windows": 2,
+                    "status_code_counts": {0: 1},
+                }},
             },
         })
         with tempfile.TemporaryDirectory() as tmp:
