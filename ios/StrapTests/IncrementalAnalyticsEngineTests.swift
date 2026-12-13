@@ -210,4 +210,151 @@ final class IncrementalAnalyticsEngineTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(queried.immobileFraction), 0.5, accuracy: 1e-12)
         XCTAssertEqual(try XCTUnwrap(queried.meanEnmoG), 0.049, accuracy: 1e-12)
     }
+
+    func testEndToEndArchiveHydrationAndDailyAnalysisReusesCheckpointsOnRelaunchAndAppend() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ArchiveHydrationBench-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: dbURL)
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let baseUnix = 1_767_225_600 // 2026-01-01 00:00:00 UTC
+
+        func buildDayData(dayIndex: Int) -> ([V18Sample], SleepSession) {
+            let dayStart = baseUnix + dayIndex * 86_400
+            let rows: [V18Sample] = (0..<600).map { s in
+                let asleep = s < 420
+                return V18Sample(
+                    header: BandRecordHeader(version: 18, flags: 128,
+                                             recordIndex: UInt32(dayIndex * 10_000 + s + 1),
+                                             unix: UInt32(dayStart + s), subsecQ15: 0),
+                    heartRate: asleep ? (54 + (s % 4)) : (72 + (s % 8)),
+                    wearing: true,
+                    rrIntervalsMS: [880 + (s % 7) * 14],
+                    dynamicAccelG: asleep ? 0.008 : 0.095,
+                    stepCounter: asleep ? 0 : (s - 420),
+                    stepCadence: nil,
+                    activityClass: 0,
+                    skinTempC: 33.2,
+                    tempAux1C: nil,
+                    tempAux2C: nil,
+                    sleepStateByte: nil,
+                    sleepState: asleep ? 2 : 0,
+                    cardiacFlags: nil,
+                    hrQualityFlags: 5,
+                    spo2CandidateRaw: nil,
+                    spo2CandidatePct: nil,
+                    spo2CandidateKind: .absent,
+                    signalQualityLogVariance: nil,
+                    psnrB: nil,
+                    psnrA: nil
+                )
+            }
+            let session = SleepSession(
+                version: SleepSession.algorithmVersion,
+                sourceStartUnix: dayStart,
+                startUnix: dayStart,
+                endUnix: dayStart + 420,
+                staging: .unavailable,
+                heartRate: [],
+                movementBouts: 0,
+                isEdited: false,
+                sourceEndUnix: dayStart + 420,
+                bandSleepConfirmed: true
+            )
+            return (rows, session)
+        }
+
+        // Seed 7 days into SQLite durable archive.
+        var initialSessions: [SleepSession] = []
+        for day in 0..<7 {
+            let (rows, session) = buildDayData(dayIndex: day)
+            XCTAssertEqual(try db.commit(rows, token: "day-\(day)"), rows.count)
+            initialSessions.append(session)
+        }
+
+        // 1. Cold full archive hydration + DailyAnalysis execution.
+        let hydrated1 = try db.samples(from: baseUnix, through: baseUnix + 7 * 86_400)
+        XCTAssertEqual(hydrated1.count, 7 * 600)
+        let cache1 = try HistoryAnalysisCache(url: dbURL)
+        var checkpoints1: [HistoryAnalysisCache.DailyIncrementalCheckpoint] = []
+        var reused1 = 0
+        var built1 = 0
+        let days1 = DailyAnalysis.metrics(
+            from: hydrated1, sex: .male, maxHR: 190, calendar: cal,
+            analyzedSleepSessions: initialSessions, analysisCache: cache1,
+            checkpointObserver: { cp, reused in
+                checkpoints1.append(cp)
+                if reused { reused1 += 1 } else { built1 += 1 }
+            }
+        )
+        XCTAssertEqual(days1.count, 7)
+        XCTAssertEqual(reused1, 0)
+        XCTAssertEqual(built1, 7)
+        XCTAssertEqual(checkpoints1.count, 7)
+
+        // 2. Simulated cold app relaunch (fresh HistoryAnalysisCache with empty L1) must reuse
+        //    both DayMetrics and DailyIncrementalCheckpoint directly from SQLite L2 cache.
+        let hydrated2 = try db.samples(from: baseUnix, through: baseUnix + 7 * 86_400)
+        let cache2 = try HistoryAnalysisCache(url: dbURL)
+        var checkpoints2: [HistoryAnalysisCache.DailyIncrementalCheckpoint] = []
+        var reused2 = 0
+        var built2 = 0
+        let days2 = DailyAnalysis.metrics(
+            from: hydrated2, sex: .male, maxHR: 190, calendar: cal,
+            analyzedSleepSessions: initialSessions, analysisCache: cache2,
+            checkpointObserver: { cp, reused in
+                checkpoints2.append(cp)
+                if reused { reused2 += 1 } else { built2 += 1 }
+            }
+        )
+        XCTAssertEqual(days2, days1)
+        XCTAssertEqual(reused2, 7)
+        XCTAssertEqual(built2, 0)
+        XCTAssertEqual(checkpoints2, checkpoints1)
+        let l2Telemetry = cache2.telemetrySnapshot()
+        XCTAssertGreaterThanOrEqual(l2Telemetry.l2Hits, 14)
+
+        // 3. Append 1 new day into SQLite; prior 7 days reuse checkpoints and ONLY day 8 computes.
+        let (day8Rows, day8Session) = buildDayData(dayIndex: 7)
+        XCTAssertEqual(try db.commit(day8Rows, token: "day-7"), day8Rows.count)
+        let allSessions = initialSessions + [day8Session]
+        let hydrated3 = try db.samples(from: baseUnix, through: baseUnix + 8 * 86_400)
+        XCTAssertEqual(hydrated3.count, 8 * 600)
+
+        var checkpoints3: [HistoryAnalysisCache.DailyIncrementalCheckpoint] = []
+        var reused3 = 0
+        var built3 = 0
+        let incrementalDays = DailyAnalysis.metrics(
+            from: hydrated3, sex: .male, maxHR: 190, calendar: cal,
+            analyzedSleepSessions: allSessions, analysisCache: cache2,
+            checkpointObserver: { cp, reused in
+                checkpoints3.append(cp)
+                if reused { reused3 += 1 } else { built3 += 1 }
+            }
+        )
+        XCTAssertEqual(reused3, 7)
+        XCTAssertEqual(built3, 1)
+
+        // Verify exact bit-for-bit equality against an uncached full cold batch run.
+        let coldBatchDays = DailyAnalysis.metrics(
+            from: hydrated3, sex: .male, maxHR: 190, calendar: cal,
+            analyzedSleepSessions: allSessions, analysisCache: nil
+        )
+        XCTAssertEqual(incrementalDays, coldBatchDays)
+
+        let summary = DailyAnalysis.summarizeIncrementalCheckpoints(
+            checkpoints3, reusedCount: reused3, builtCount: built3
+        )
+        XCTAssertEqual(summary.dayCount, 8)
+        XCTAssertEqual(summary.checkpointReusedCount, 7)
+        XCTAssertEqual(summary.checkpointBuiltCount, 1)
+        XCTAssertEqual(summary.sampleCount, 8 * 600)
+        XCTAssertEqual(summary.pooledHRMoments.count, 8 * 600)
+        XCTAssertGreaterThan(summary.totalSleepBeats, 0)
+    }
 }

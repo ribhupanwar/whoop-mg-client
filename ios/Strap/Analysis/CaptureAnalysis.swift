@@ -117,6 +117,7 @@ struct CaptureSummary: Codable, Equatable {
     /// Versioned research report; optional so older snapshots still decode.
     var stressEngineV3: StressEngineV3.Report? = nil
     var stressCalibration: Baseline? = nil
+    var incrementalHydrationSummary: DailyAnalysis.IncrementalArchiveSummary? = nil
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
@@ -415,7 +416,8 @@ enum DailyAnalysis {
         analysisCache: HistoryAnalysisCache? = nil,
         shouldContinue: () -> Bool = { true },
         diagnostic: ((String, String, Int) -> Void)? = nil,
-        progress: ((Int, Int, Bool) -> Void)? = nil
+        progress: ((Int, Int, Bool) -> Void)? = nil,
+        checkpointObserver: ((HistoryAnalysisCache.DailyIncrementalCheckpoint, Bool) -> Void)? = nil
     ) -> [DayMetrics] {
         let ordered = CaptureSummary.chronological(samples)
         guard !ordered.isEmpty, shouldContinue() else { return [] }
@@ -457,11 +459,19 @@ enum DailyAnalysis {
             if byDay[key] == nil { byDay[key] = [] }
         }
 
-        var enmoAccumulator = IncrementalEnmoAccumulator()
-        for sample in ordered {
-            if let accel = sample.dynamicAccelG, accel.isFinite, accel >= 0 {
-                enmoAccumulator.append(unix: sample.unix, enmoG: accel)
+        // Lazy ENMO accumulator: skipped completely when all unchanged days hit checkpoints.
+        var lazyEnmoAccumulator: IncrementalEnmoAccumulator?
+        func enmoSummary(from startUnix: Int, through endUnix: Int) -> (count: Int, meanEnmoG: Double?, immobileFraction: Double?) {
+            if lazyEnmoAccumulator == nil {
+                var built = IncrementalEnmoAccumulator()
+                for sample in ordered {
+                    if let accel = sample.dynamicAccelG, accel.isFinite, accel >= 0 {
+                        built.append(unix: sample.unix, enmoG: accel)
+                    }
+                }
+                lazyEnmoAccumulator = built
             }
+            return lazyEnmoAccumulator!.summary(from: startUnix, through: endUnix)
         }
 
         var result: [DayMetrics] = []
@@ -536,8 +546,10 @@ enum DailyAnalysis {
             }
             if let saved = analysisCache?.load(DayMetrics.self, ticket: ticket) {
                 if let incrementalTicket,
-                   analysisCache?.load(HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket) == nil {
-                    let enmo = daySamples.isEmpty ? (0, nil, nil) : enmoAccumulator.summary(from: first, through: last)
+                   let reusedCheckpoint = analysisCache?.load(HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket) {
+                    checkpointObserver?(reusedCheckpoint, true)
+                } else {
+                    let enmo = daySamples.isEmpty ? (0, nil, nil) : enmoSummary(from: first, through: last)
                     let daySleep = scoredSessions.filter {
                         JournalStore.dayKey(
                             for: Date(timeIntervalSince1970: TimeInterval($0.endUnix - 1)),
@@ -551,7 +563,10 @@ enum DailyAnalysis {
                         key: key, daySamples: daySamples, sleepRows: sleepRows,
                         relatedSessions: related, enmoSummary: enmo
                     )
-                    analysisCache?.save(checkpoint, ticket: incrementalTicket)
+                    if let incrementalTicket {
+                        analysisCache?.save(checkpoint, ticket: incrementalTicket)
+                    }
+                    checkpointObserver?(checkpoint, false)
                 }
                 mark("cache hit")
                 result.append(saved)
@@ -657,14 +672,15 @@ enum DailyAnalysis {
             mark("daily metrics; saving checkpoint")
             if let day = result.last {
                 analysisCache?.save(day, ticket: ticket)
+                let enmo = daySamples.isEmpty ? (0, nil, nil) : enmoSummary(from: first, through: last)
+                let checkpoint = Self.buildIncrementalCheckpoint(
+                    key: key, daySamples: daySamples, sleepRows: primaryRows,
+                    relatedSessions: related, enmoSummary: enmo
+                )
                 if let incrementalTicket {
-                    let enmo = daySamples.isEmpty ? (0, nil, nil) : enmoAccumulator.summary(from: first, through: last)
-                    let checkpoint = Self.buildIncrementalCheckpoint(
-                        key: key, daySamples: daySamples, sleepRows: primaryRows,
-                        relatedSessions: related, enmoSummary: enmo
-                    )
                     analysisCache?.save(checkpoint, ticket: incrementalTicket)
                 }
+                checkpointObserver?(checkpoint, false)
             }
             mark("checkpoint complete")
             progress?(result.count, byDay.count, false)
@@ -925,6 +941,70 @@ enum DailyAnalysis {
             )
         merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
         return merged
+    }
+
+    struct IncrementalArchiveSummary: Codable, Equatable {
+        let dayCount: Int
+        let checkpointReusedCount: Int
+        let checkpointBuiltCount: Int
+        let sampleCount: Int
+        let totalSleepBeats: Int
+        let pooledSleepPairs: Int
+        let pooledRMSSDMS: Double?
+        let pooledHRMoments: RunningMoments
+        let enmoSampleCount: Int
+        let meanEnmoG: Double?
+        let immobileFraction: Double?
+    }
+
+    static func summarizeIncrementalCheckpoints(
+        _ checkpoints: [HistoryAnalysisCache.DailyIncrementalCheckpoint],
+        reusedCount: Int = 0,
+        builtCount: Int = 0
+    ) -> IncrementalArchiveSummary {
+        var hrMoments = RunningMoments()
+        var totalSamples = 0
+        var totalBeats = 0
+        var totalPairs = 0
+        var sumSqDiffs = 0.0
+        var enmoCount = 0
+        var enmoWeightedSum = 0.0
+        var immobileWeightedSum = 0.0
+        var immobileCount = 0
+
+        for cp in checkpoints {
+            totalSamples += cp.sampleCount
+            hrMoments.merge(cp.hrMoments)
+            totalBeats += cp.nightlyHRV.beats
+            totalPairs += cp.nightlyHRV.pairs
+            if cp.nightlyHRV.pairs > 0, let rmssd = cp.nightlyHRV.rmssdMS, rmssd.isFinite {
+                sumSqDiffs += rmssd * rmssd * Double(cp.nightlyHRV.pairs)
+            }
+            if cp.enmoSampleCount > 0 {
+                if let meanEnmo = cp.enmoMeanG, meanEnmo.isFinite {
+                    enmoWeightedSum += meanEnmo * Double(cp.enmoSampleCount)
+                    enmoCount += cp.enmoSampleCount
+                }
+                if let immobile = cp.immobileFraction, immobile.isFinite {
+                    immobileWeightedSum += immobile * Double(cp.enmoSampleCount)
+                    immobileCount += cp.enmoSampleCount
+                }
+            }
+        }
+        let pooledRMSSD: Double? = totalPairs > 0 ? sqrt(sumSqDiffs / Double(totalPairs)) : nil
+        return IncrementalArchiveSummary(
+            dayCount: checkpoints.count,
+            checkpointReusedCount: reusedCount,
+            checkpointBuiltCount: builtCount,
+            sampleCount: totalSamples,
+            totalSleepBeats: totalBeats,
+            pooledSleepPairs: totalPairs,
+            pooledRMSSDMS: pooledRMSSD,
+            pooledHRMoments: hrMoments,
+            enmoSampleCount: enmoCount,
+            meanEnmoG: enmoCount > 0 ? (enmoWeightedSum / Double(enmoCount)) : nil,
+            immobileFraction: immobileCount > 0 ? (immobileWeightedSum / Double(immobileCount)) : nil
+        )
     }
 
     private static func buildIncrementalCheckpoint(
