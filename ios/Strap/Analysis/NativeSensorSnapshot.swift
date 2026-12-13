@@ -216,6 +216,7 @@ struct NativeDeepTelemetry: Equatable {
     struct V22WriterCoverage: Equatable {
         struct Tag6Observation: Equatable {
             let unix: UInt32
+            let subsecQ15: Int
             let recordIndex: UInt32
             let fields: Gen5V22Record.Tag6WireFields
         }
@@ -233,10 +234,11 @@ struct NativeDeepTelemetry: Equatable {
                 tag6Frames += 1
                 if !fields.suffixHighByteZero { tag6SuffixHighByteNonzeroFrames += 1 }
                 let unix = record.header.unix
+                let subsec = record.header.subsecQ15
                 let index = record.header.recordIndex
-                if latestTag6.map({ unix > $0.unix ||
-                    (unix == $0.unix && index >= $0.recordIndex) }) ?? true {
-                    latestTag6 = Tag6Observation(unix: unix, recordIndex: index, fields: fields)
+                if latestTag6.map({ (unix, subsec, index) > ($0.unix, $0.subsecQ15, $0.recordIndex) }) ?? true {
+                    latestTag6 = Tag6Observation(unix: unix, subsecQ15: subsec,
+                                                 recordIndex: index, fields: fields)
                 }
             }
             if let layout = record.tag3FirmwareLayout {
