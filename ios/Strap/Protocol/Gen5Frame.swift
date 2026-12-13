@@ -154,10 +154,15 @@ final class FrameReassembler {
     /// Bounded memory & scanning limits (WHOOP PacketStitcher hardening).
     let maxBufferBytes: Int
     let partialFrameTimeoutSeconds: TimeInterval
+    /// Minimum dwell time before giving up on a waiting incomplete header via
+    /// phantom-header resync. Prevents an intact multi-notification fragmented
+    /// frame that happens to contain an embedded CRC-valid payload slice from
+    /// being prematurely split before trailing fragments arrive.
+    let phantomGiveUpDelaySeconds: TimeInterval
     let maxScanStepsPerChunk: Int
     /// OpenStrap/protocol#110: opt-in phantom-header give-up resync. When enabled, a
     /// complete CRC-verified frame buffered behind an incomplete/phantom header is
-    /// recovered instead of waiting for partial timeout, and `truncatedFramesLost`
+    /// recovered once the header stalls or flushes, and `truncatedFramesLost`
     /// increments so callers refuse to trim the affected burst.
     let giveUpTruncatedFrames: Bool
 
@@ -172,11 +177,13 @@ final class FrameReassembler {
     init(
         maxBufferBytes: Int = 262_144,
         partialFrameTimeoutSeconds: TimeInterval = 12.0,
+        phantomGiveUpDelaySeconds: TimeInterval = 2.0,
         maxScanStepsPerChunk: Int = 8_192,
         giveUpTruncatedFrames: Bool = false
     ) {
         self.maxBufferBytes = max(16_384, maxBufferBytes)
         self.partialFrameTimeoutSeconds = max(1.0, partialFrameTimeoutSeconds)
+        self.phantomGiveUpDelaySeconds = min(self.partialFrameTimeoutSeconds, max(0.2, phantomGiveUpDelaySeconds))
         self.maxScanStepsPerChunk = max(128, maxScanStepsPerChunk)
         self.giveUpTruncatedFrames = giveUpTruncatedFrames
     }
@@ -190,15 +197,21 @@ final class FrameReassembler {
     }
 
     func feed<Bytes: Collection>(_ chunk: Bytes, now: Date = Date()) -> [[UInt8]] where Bytes.Element == UInt8 {
+        var rescuedBeforeTimeout: [[UInt8]] = []
         // Recover from stalled truncated tail across a quiet gap so a malformed
         // partial header never blocks subsequent valid packets forever.
-        let previouslyPending = pending
-        if previouslyPending > 0, let started = pendingStartedAt,
+        if pending > 0, let started = pendingStartedAt,
            now.timeIntervalSince(started) >= partialFrameTimeoutSeconds {
-            diagnostics.droppedBytes += previouslyPending
-            droppedBytes += previouslyPending
-            diagnostics.partialTimeouts += 1
-            reset()
+            if giveUpTruncatedFrames {
+                rescuedBeforeTimeout = drainFrames(now: now, allowPhantomGiveUp: true)
+            }
+            let remainingPending = pending
+            if remainingPending > 0 {
+                diagnostics.droppedBytes += remainingPending
+                droppedBytes += remainingPending
+                diagnostics.partialTimeouts += 1
+                reset()
+            }
         }
 
         let currentPending = pending
@@ -218,7 +231,7 @@ final class FrameReassembler {
                 diagnostics.droppedBytes += chunk.count
                 droppedBytes += chunk.count
                 diagnostics.bufferOverflows += 1
-                return []
+                return rescuedBeforeTimeout
             }
         }
 
@@ -227,6 +240,19 @@ final class FrameReassembler {
         }
         buffer.append(contentsOf: chunk)
 
+        let allowGiveUp = giveUpTruncatedFrames && (pendingStartedAt.map {
+            now.timeIntervalSince($0) >= phantomGiveUpDelaySeconds
+        } ?? false)
+        let decoded = drainFrames(now: now, allowPhantomGiveUp: allowGiveUp)
+        return rescuedBeforeTimeout.isEmpty ? decoded : (rescuedBeforeTimeout + decoded)
+    }
+
+    /// Explicitly drain stalled truncated prefixes at end-of-burst or idle.
+    func flushTruncatedFrames(now: Date = Date()) -> [[UInt8]] {
+        drainFrames(now: now, allowPhantomGiveUp: giveUpTruncatedFrames)
+    }
+
+    private func drainFrames(now: Date, allowPhantomGiveUp: Bool) -> [[UInt8]] {
         var frames: [[UInt8]] = []
         var scanSteps = 0
 
@@ -280,7 +306,7 @@ final class FrameReassembler {
                 continue
             }
             if buffer.count - cursor < total {
-                if giveUpTruncatedFrames, let nextOffset = completeFrameOffsetWithinPending() {
+                if allowPhantomGiveUp, let nextOffset = completeFrameOffsetWithinPending() {
                     cursor += nextOffset
                     droppedBytes += nextOffset
                     badFrames += 1
@@ -288,6 +314,7 @@ final class FrameReassembler {
                     diagnostics.droppedBytes += nextOffset
                     diagnostics.badFrames += 1
                     diagnostics.truncatedFramesLost += 1
+                    pendingStartedAt = (buffer.count - cursor) > 0 ? now : nil
                     continue
                 }
                 break

@@ -48,14 +48,53 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         XCTAssertTrue(strict.feed(phantomHeader + validFrame).isEmpty)
         XCTAssertEqual(strict.truncatedFramesLost, 0)
 
-        // Opt-in OpenStrap phantom-header recovery rescues the trailing valid frame and
-        // records truncatedFramesLost so upstream refuses to ACK trim.
-        let recoverable = FrameReassembler(giveUpTruncatedFrames: true)
-        let recovered = recoverable.feed(phantomHeader + validFrame)
+        // Opt-in phantom-header recovery holds during normal BLE chunk intervals (< dwell window),
+        // then rescues the trailing valid frame and accounts `truncatedFramesLost` once stalled or flushed.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let recoverable = FrameReassembler(phantomGiveUpDelaySeconds: 2.0, giveUpTruncatedFrames: true)
+        XCTAssertTrue(recoverable.feed(phantomHeader + validFrame, now: t0).isEmpty)
+        XCTAssertEqual(recoverable.truncatedFramesLost, 0)
+
+        let recovered = recoverable.feed([], now: t0.addingTimeInterval(2.5))
         XCTAssertEqual(recovered.count, 1)
         XCTAssertEqual(recovered.first, Gen5Frame.padded(validInner))
         XCTAssertEqual(recoverable.truncatedFramesLost, 1)
         XCTAssertEqual(recoverable.diagnostics.truncatedFramesLost, 1)
+    }
+
+    func testAdversarialFragmentedFrameWithEmbeddedCRCValidFrameNeverSplitsOrDrops() {
+        // Construct a valid embedded CRC16+CRC32 Gen5 frame inside an outer frame's payload.
+        let embeddedInner: [UInt8] = [0x2F, 0x12, 0x80, 0x11, 0x22, 0x33, 0x44]
+        let embeddedFrame = Gen5Frame.build(embeddedInner)
+
+        let outerInner = [UInt8]([0x31, 0x01, 0x00, 0x00])
+            + [UInt8](repeating: 0xAA, count: 12)
+            + embeddedFrame
+            + [UInt8](repeating: 0x55, count: 96)
+        let outerFrame = Gen5Frame.build(outerInner)
+
+        // Chunk 1 ends past the embedded frame while still smaller than the outer frame total length.
+        let split1 = min(outerFrame.count - 20, 8 + 16 + embeddedFrame.count + 4)
+        let split2 = min(outerFrame.count - 8, split1 + 40)
+        XCTAssertLessThan(split1, outerFrame.count)
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_100)
+        let reassembler = FrameReassembler(phantomGiveUpDelaySeconds: 2.0, giveUpTruncatedFrames: true)
+
+        XCTAssertTrue(reassembler.feed(outerFrame[0..<split1], now: t0).isEmpty)
+        XCTAssertEqual(reassembler.droppedBytes, 0)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+
+        XCTAssertTrue(reassembler.feed(outerFrame[split1..<split2], now: t0.addingTimeInterval(0.02)).isEmpty)
+        XCTAssertEqual(reassembler.droppedBytes, 0)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+
+        let decoded = reassembler.feed(outerFrame[split2..<outerFrame.count], now: t0.addingTimeInterval(0.05))
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first, Gen5Frame.padded(outerInner))
+        XCTAssertEqual(reassembler.droppedBytes, 0)
+        XCTAssertEqual(reassembler.badFrames, 0)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
     }
 
     func testProtocolGatesRejectNonHistoricalAndUndersizedRealtimePackets() {
@@ -102,17 +141,27 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         phantomHeader[6] = UInt8(hCRC & 0xFF)
         phantomHeader[7] = UInt8(hCRC >> 8)
 
-        let exp = expectation(description: "decode phantom")
-        var observed: HistoryNotificationDecoder.Result?
-        decoder.submit(Data(phantomHeader + validFrame), at: Date()) { result in
-            observed = result
-            exp.fulfill()
+        let submitExp = expectation(description: "submit phantom")
+        decoder.submit(Data(phantomHeader + validFrame), at: Date()) { initial in
+            XCTAssertTrue(initial.frames.isEmpty)
+            XCTAssertEqual(initial.truncatedFrames, 0)
+            XCTAssertTrue(decoder.hasTrailingBufferBytes)
+            submitExp.fulfill()
         }
-        wait(for: [exp], timeout: 5)
+        wait(for: [submitExp], timeout: 5)
+
+        let flushExp = expectation(description: "flush phantom")
+        var observed: HistoryNotificationDecoder.Result?
+        decoder.flushTruncated { result in
+            observed = result
+            flushExp.fulfill()
+        }
+        wait(for: [flushExp], timeout: 5)
         XCTAssertEqual(observed?.frames.count, 1)
         XCTAssertGreaterThan(observed?.dropped ?? 0, 0)
         XCTAssertGreaterThan(observed?.bad ?? 0, 0)
         XCTAssertEqual(observed?.truncatedFrames, 1)
+        XCTAssertFalse(decoder.hasTrailingBufferBytes)
     }
 
     func testBoundedPhantomScanDoesNotRescuePastScanStepCap() {
@@ -125,7 +174,82 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         // Place valid frame beyond the 128-byte bounded scan offset inside a single chunk.
         let spacer = [UInt8](repeating: 0x00, count: 200)
         let validFrame = Gen5Frame.build([0x2F, 0x12, 0x80, 0x01])
-        XCTAssertTrue(reassembler.feed(phantomHeader + spacer + validFrame).isEmpty)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_200)
+        XCTAssertTrue(reassembler.feed(phantomHeader + spacer + validFrame, now: t0).isEmpty)
+        XCTAssertTrue(reassembler.flushTruncatedFrames(now: t0.addingTimeInterval(3)).isEmpty)
         XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+    }
+
+    func testAmbiguousPhantomFramingPreservesRawCaptureWithholdsAckAndRecoversOnReplay() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhantomReplay-\(UUID().uuidString)", isDirectory: true)
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        band.setPreferredBandIDForTesting("PHANTOM-TEST-BAND")
+
+        var v18Inner = [UInt8](repeating: 0, count: 112)
+        v18Inner[0] = 0x2F
+        v18Inner[1] = 18
+        v18Inner[2] = 0x80
+        let unix: UInt32 = 1_768_100_000
+        v18Inner[3] = UInt8(unix & 0xFF)
+        v18Inner[4] = UInt8((unix >> 8) & 0xFF)
+        v18Inner[5] = UInt8((unix >> 16) & 0xFF)
+        v18Inner[6] = UInt8((unix >> 24) & 0xFF)
+        v18Inner[14] = 62
+        let v18Frame = Gen5Frame.build(v18Inner)
+
+        var phantomHeader: [UInt8] = [0xAA, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]
+        let hCRC = BandChecksums.crc16Modbus(Array(phantomHeader[0..<6]))
+        phantomHeader[6] = UInt8(hCRC & 0xFF)
+        phantomHeader[7] = UInt8(hCRC >> 8)
+
+        let historyStart = Gen5Frame.build([BandPacket.metadata, 0, BandPacket.historyStart, 0])
+        var historyEndInner = [UInt8](repeating: 0, count: 21)
+        historyEndInner[0] = BandPacket.metadata
+        historyEndInner[2] = BandPacket.historyEnd
+        historyEndInner[9] = 1
+        let historyEnd = Gen5Frame.build(historyEndInner)
+
+        var firstBgResult: Bool?
+        band.setBackgroundSyncCompletionForTesting { firstBgResult = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalDataChunkForTesting(Data(historyStart + phantomHeader + v18Frame + historyEnd))
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyComplete, 0])
+
+        let deadline = Date().addingTimeInterval(5)
+        while firstBgResult == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertNotNil(firstBgResult)
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Ambiguous phantom framing must NEVER emit destructive 0x17 trim ACK"
+        )
+        XCTAssertTrue(band.hasIncompleteHistory)
+        XCTAssertGreaterThan(band.corruptFrameCountForContract, 0)
+
+        let captureFiles = try FileManager.default.contentsOfDirectory(at: captures, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { !$0.lastPathComponent.hasPrefix(".") }
+        XCTAssertFalse(captureFiles.isEmpty)
+        let totalRawBytes = try captureFiles.reduce(0) { acc, url in
+            acc + ((try url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        XCTAssertGreaterThanOrEqual(totalRawBytes, phantomHeader.count + v18Frame.count)
+
+        // Clean replay pass recovers cleanly without frame drops and persists the sample.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalDataChunkForTesting(Data(historyStart + v18Frame + historyEnd))
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyComplete, 0])
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        let replayDeadline = Date().addingTimeInterval(5)
+        while ((try? db.samples(from: Int(unix), through: Int(unix)).count) ?? 0) == 0 && Date() < replayDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(try db.samples(from: Int(unix), through: Int(unix)).count, 1)
     }
 }

@@ -39,6 +39,7 @@ final class HistoryNotificationDecoder {
     private var pendingBytes = 0
     private var pendingNotifications = 0
     private(set) var peakPendingBytes = 0
+    private(set) var hasTrailingBufferBytes = false
 
     var hasPendingNotifications: Bool { pendingNotifications != 0 }
     var isUnderPressure: Bool {
@@ -67,6 +68,7 @@ final class HistoryNotificationDecoder {
                     : nil
                 return Frame(bytes: bytes, sample: sample)
             }
+            let remainingPending = self.reassembler.pending
             let output = Result(
                 frames: frames,
                 dropped: self.reassembler.droppedBytes - dropped,
@@ -78,9 +80,43 @@ final class HistoryNotificationDecoder {
                 guard let self else { return }
                 self.pendingBytes -= count
                 self.pendingNotifications -= 1
+                self.hasTrailingBufferBytes = remainingPending > 0
                 completion(output)
             }
         }
         return true
+    }
+
+    /// Explicitly drain stalled ambiguous/phantom prefixes once a burst completes
+    /// or idles, keeping `truncatedFrames` accounting intact so upstream refuses
+    /// to emit a destructive trim ACK.
+    func flushTruncated(at arrival: Date = Date(), completion: @escaping (Result) -> Void) {
+        pendingNotifications += 1
+        queue.async { [weak self] in
+            guard let self else { return }
+            let dropped = self.reassembler.droppedBytes
+            let bad = self.reassembler.badFrames
+            let unsupported = self.reassembler.unsupportedFormatHeaders
+            let truncated = self.reassembler.truncatedFramesLost
+            let frames = self.reassembler.flushTruncatedFrames(now: arrival).map { bytes in
+                let sample = Gen5ProtocolGates.isHistoricalPacket(bytes)
+                    ? V18Decoder.decode(bytes)
+                    : nil
+                return Frame(bytes: bytes, sample: sample)
+            }
+            let output = Result(
+                frames: frames,
+                dropped: self.reassembler.droppedBytes - dropped,
+                bad: self.reassembler.badFrames - bad,
+                unsupportedHeaders: self.reassembler.unsupportedFormatHeaders - unsupported,
+                truncatedFrames: self.reassembler.truncatedFramesLost - truncated
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingNotifications -= 1
+                self.hasTrailingBufferBytes = false
+                completion(output)
+            }
+        }
     }
 }

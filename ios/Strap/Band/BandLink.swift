@@ -6486,7 +6486,27 @@ final class BandLink: NSObject, ObservableObject {
 
     private func finishCompletedDrainIfReady() {
         guard historyAbortReason == nil, historyCompletionReceived, pendingHistoryFlushes == 0,
+              historyDecoder?.hasPendingNotifications != true,
               peripheral == nil || historyRequestExchange?.isConfirmed == true else { return }
+        if let decoder = historyDecoder, decoder.hasTrailingBufferBytes, let writer = captureWriter {
+            let generation = historySyncGeneration
+            let link = connectionGeneration
+            let charID = BandUUID.data.uuidString.lowercased()
+            decoder.flushTruncated { [weak self, weak decoder, weak writer] result in
+                guard let self, let decoder, let writer, self.historyDecoder === decoder,
+                      self.captureWriter === writer, self.historySyncGeneration == generation,
+                      self.connectionGeneration == link else { return }
+                self.recordReassembly(result, channel: BandUUID.data, characteristicID: charID)
+                for frame in result.frames {
+                    guard self.historyDecoder === decoder else { break }
+                    self.handleFrame(frame.bytes, uuid: BandUUID.data, captureNotificationTime: nil,
+                                     rawNotificationTime: nil, decodedHistory: frame)
+                }
+                self.publishPipelineDiagnostics()
+                self.finishCompletedDrainIfReady()
+            }
+            return
+        }
         if peripheral != nil {
             if historyPersistenceStalled || transferIntegrityTracker.hasUnrecoverableMissing || sequenceGapCount > 0 {
                 recoverHistoryTransfer(reason: "completion arrived with incomplete history")
@@ -8683,6 +8703,10 @@ final class BandLink: NSObject, ObservableObject {
 
     func feedHistoricalInnerForTesting(_ inner: [UInt8]) {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
+    }
+
+    func feedHistoricalDataChunkForTesting(_ data: Data) {
+        handleChunk(data, uuid: BandUUID.data)
     }
 
     /// Test seam for the real range-reply handler without a CoreBluetooth radio.
