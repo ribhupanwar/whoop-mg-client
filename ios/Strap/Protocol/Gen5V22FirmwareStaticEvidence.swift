@@ -20,6 +20,25 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
         let suffixByteRaw: UInt8
         let suffixWordRaw: UInt16
         let opaqueTail: [UInt8]
+
+        // The pinned writer reads the hardware pedometer tuple from
+        // context +0x1A12/+0x1A14/+0x1A15. These are reference labels,
+        // not a claim about the emitting firmware or a calibrated rate.
+        var hardwareStepCountRaw: UInt16 { prefixWordRaw }
+        var activityClassRaw: UInt8 { prefixByteRaw }
+        var cadenceRegisterRaw: UInt8? {
+            // The reference zero-extends the register byte into a word.
+            // Keep mismatching words intact without masking the upper byte.
+            UInt8(exactly: suffixWordRaw)
+        }
+        var activityClassReferenceLabel: String {
+            switch activityClassRaw {
+            case 0: return "unknown"
+            case 1: return "walk"
+            case 2: return "run"
+            default: return "reserved"
+            }
+        }
     }
 
     case tag3([OpticalWindow])
@@ -49,7 +68,8 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
         case .tag6(let fields):
             let counts = fields.axesRaw.map { String($0.count) }.joined(separator: "/")
             let counters = fields.axisCounterBytesRaw.map { String($0) }.joined(separator: "/")
-            return "Firmware reference: \(counts) raw axis samples; counter bytes \(counters)"
+            let cadence = fields.cadenceRegisterRaw.map { String($0) } ?? "word mismatch"
+            return "Firmware reference: \(counts) raw axis samples; counter bytes \(counters) · pedometer count \(fields.hardwareStepCountRaw) · gait \(fields.activityClassReferenceLabel) (\(fields.activityClassRaw)) · cadence register \(cadence)"
         }
     }
 
