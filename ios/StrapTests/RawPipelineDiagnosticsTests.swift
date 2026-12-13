@@ -398,6 +398,57 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(restored.strapFit?.countsByCode, [3: 1])
     }
 
+    func testFirmwareSensorWordsFlowThroughNativeDiagnostics() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        // Physically observed words, with synthetic frame envelopes.
+        inner.replaceSubrange(67..<73, with: [0x50, 0x0b, 0x01, 0x0c, 0x06, 0x0c])
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(decoded.statusWord, 0x0b50)
+        XCTAssertEqual(decoded.statusWord1, 0x0c01)
+        XCTAssertEqual(decoded.statusWord2, 0x0c06)
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner.replaceSubrange(67..<69, with: [0x60, 0x49])
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        // Preserve contrary words without relabeling or rejecting the packet.
+        inner.replaceSubrange(67..<73, with: [0x03, 0xf0, 0x05, 0x0c, 0x02, 0x0c])
+        XCTAssertNotNil(V18Decoder.decode(inner))
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        var reference = try XCTUnwrap(layout.v18FirmwareReference)
+        let words = try XCTUnwrap(reference.sensorWords)
+        XCTAssertEqual(words.frames, 3)
+        XCTAssertEqual(words.group0.selectorMatches, 2)
+        XCTAssertEqual(words.group0.referencePrefixMatches, 2)
+        XCTAssertEqual(words.group1.selectorMatches, 3)
+        XCTAssertEqual(words.group1.referencePrefixMatches, 2)
+        XCTAssertEqual(words.group2.referencePrefixMatches, 3)
+        XCTAssertEqual(words.group0.disabledPathPatternFrames, 0)
+        XCTAssertEqual(words.group1.disabledPathPatternFrames, 3)
+        XCTAssertEqual(words.group2.disabledPathPatternFrames, 3)
+        XCTAssertEqual(words.group0.upperNibbleNonzeroFrames, 2)
+        XCTAssertEqual(words.group0.bits4To5Counts, [0: 1, 1: 1, 2: 1])
+        XCTAssertEqual(words.group0.bits6To7Counts, [0: 1, 1: 2])
+        XCTAssertEqual(words.group0.bits8To11Counts, [0: 1, 9: 1, 11: 1])
+        XCTAssertEqual(words.group0.bits12To15Counts, [0: 1, 4: 1, 15: 1])
+
+        let before = reference
+        reference.observe(Array(inner.dropLast()))
+        XCTAssertEqual(reference, before)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "sensorWords")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.sensorWords)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.sensorWords?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
