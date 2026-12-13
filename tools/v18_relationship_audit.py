@@ -24,6 +24,7 @@ from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
 from whoop.v18_spectral_reference import count_v18_spectral_source
 from whoop.v18_spectral_fit_evidence import count_r28_candidate, count_v18_spectral_fit
+from whoop.reference_motion_source import count_reference_motion_source
 from whoop.accuracy.v18_writer_evidence import SOURCE_IMAGE_SHA256, accumulate_writer_evidence
 
 # Full fixed-layout census; unlabelled bytes remain opaque.
@@ -184,6 +185,7 @@ class MemberAudit:
         for inner in self.reassemblers[route].feed(payload):
             self.counts["wire_crc_verified"] += 1
             count_r28_candidate(inner, self.counts)
+            count_reference_motion_source(inner, self.counts)
             hs = decode_history_start_wire(inner)
             if hs is not None:
                 self.counts["history_start_wire_frames"] += 1

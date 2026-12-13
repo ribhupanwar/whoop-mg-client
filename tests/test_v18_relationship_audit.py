@@ -189,6 +189,38 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["explicit_frame_rows_ignored"], 1)
             self.assertGreater(c["bad_wire_frames"], 0)
 
+    def test_reference_motion_census_uses_wire_only_and_separates_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            history = bytearray(1232)
+            history[:2] = b"\x2f\x15"
+            history[16:18] = (99).to_bytes(2, "little")
+            history[622:624] = (99).to_bytes(2, "little")
+            live = bytearray(history)
+            live[0] = 0x2B
+            live[16:18] = (100).to_bytes(2, "little")
+            broken = build_frame(history)
+            broken = broken[:-1] + bytes([broken[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/motion.jsonl", jsonl(
+                    raw(build_frame(history)), raw(build_frame(live)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": history.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(broken)))
+            result = audit_archive(path)
+            self.assertFalse(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["r21_reference_motion_history_occurrences"], 1)
+            self.assertEqual(c["r21_reference_motion_history_short_accel"], 1)
+            self.assertEqual(c["r21_reference_motion_history_declared_positions"], 99)
+            self.assertEqual(c["r21_reference_motion_history_reference_hold_positions"], 1)
+            self.assertEqual(c["r21_reference_motion_live_occurrences"], 1)
+            self.assertEqual(c["r21_reference_motion_live_full_accel"], 1)
+            self.assertEqual(c["r21_reference_motion_live_declared_positions"], 100)
+            self.assertEqual(c["r21_reference_motion_live_reference_hold_positions"], 0)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+
     def test_route_reset_preserves_prior_wire_errors_and_partial_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"
