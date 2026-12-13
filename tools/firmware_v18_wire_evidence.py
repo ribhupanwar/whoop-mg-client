@@ -76,6 +76,16 @@ class V18WriterEvidence:
         return ((self.status_word_raw >> 8) & 1) == (self.state_byte_raw & 1)
 
     @property
+    def writer_zero_fill_conflicts(self) -> tuple[int, ...]:
+        """Nonzero offsets in the pinned writer's explicit zero stores.
+
+        Diagnostic only: a different firmware may populate these bytes.
+        Retain the complete frame and never reject or overwrite these values.
+        """
+        offsets = (*range(75, 96), 102, 103, 104, 109, 110, 111)
+        return tuple(i for i in offsets if self.raw_inner[i] != 0)
+
+    @property
     def psnr_b_available(self) -> int | None:
         return None if self.psnr_b_raw == -128 else self.psnr_b_raw
 
