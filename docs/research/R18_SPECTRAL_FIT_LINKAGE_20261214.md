@@ -107,3 +107,26 @@ An additional archive/CRC integration regression is included; full
 repository/native CI has not been run locally. No private raw captures,
 firmware binary, decoder acceptance, physiological algorithms,
 history storage or firmware security gates changed.
+
+## Exact internal conversion follow-up
+
+Direct Thumb 0x6601e..0x66030 converts the integer passed in r0 to
+float32. At 0x66038..0x66046 the literal 0x660c0 (bytes 00 80 3b 3f,
+float32 0.732421875) multiplies that value before passing it into
+the five-position shift helper 0x5fd5e. Its 0x5fd82..0x5fd8e shifts
+the existing values and writes the new one at index 0.
+0x6604a..0x66058 invokes 0x5fc0c, whose decompilation and direct
+Thumb 0x5fc28..0x5fc46 confirm it excludes zeros before finding a
+median. The empty-result literal at 0x5fd08 is zero; the even
+nonzero-count path averages the central two values. The result
+is stored at the classifier context +0x24 and compared with the
+strict 42.0 < value < 90.0 range at 0x66206..0x66222.
+This is the first independently confirmed downstream numeric
+conversion of the output+0x448 code. It is an internal reference
+quantity, not proof of BPM, SPM, Hz or instantaneous R18 validity.
+A separate 15-entry flag history is reduced at 0x66072..0x6608a;
+the count must exceed 11. In the mode-1 branch a separate incoming
+float is compared to 0.45 (literal 0x660c4); otherwise the history
+statistic is checked against the 42..90 range. The later r2
+zero gate remains independent of the byte argument in r1.
+No numerical conversion is promoted to the production decoder.
