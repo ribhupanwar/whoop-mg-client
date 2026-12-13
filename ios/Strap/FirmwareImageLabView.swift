@@ -26,7 +26,9 @@ struct FirmwareImageLabView: View {
                         Divider().overlay(Color.appLine)
                         informationRow("Model", value: store.band.modelNumber ?? "Unavailable")
                         Divider().overlay(Color.appLine)
-                        informationRow("Battery", value: store.band.batteryPercent.map { "\($0)%" } ?? "Unavailable")
+                        BandBatteryReading(band: store.band) { reading in
+                            informationRow("Battery", value: reading.settingsText)
+                        }
                     }
                     Hint("These values may be cached. No online update or compatibility check is performed.")
                 }
