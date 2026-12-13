@@ -24,6 +24,10 @@ final class FirmwareNativePipelineTests: XCTestCase {
         XCTAssertEqual(raw.signed101Raw, 127)
         XCTAssertEqual(raw.statusWordsRaw, [0x1234, 0xABCD, 0xFFFF])
         XCTAssertEqual(raw.stateGroupsRaw, [0, 1, 2, 3])
+        XCTAssertEqual(raw.opticalMeanQuantizations[0]?.sourceLowerInclusive, 31.75)
+        XCTAssertEqual(raw.opticalMeanQuantizations[1]?.sourceLowerInclusive, 31.875)
+        XCTAssertNil(raw.opticalMeanQuantizations[1]?.sourceUpperExclusive)
+        XCTAssertEqual(raw.opticalSaturationAssessment, true)
         XCTAssertNil(snapshot.psnrB)
         XCTAssertEqual(snapshot.psnrA, 127)
         XCTAssertFalse(snapshot.isSampleFresh(at: now))
@@ -34,6 +38,20 @@ final class FirmwareNativePipelineTests: XCTestCase {
         legacy.removeValue(forKey: "writerFields")
         let previous = try JSONSerialization.data(withJSONObject: legacy)
         XCTAssertNil(try JSONDecoder().decode(NativeSensorSnapshot.self, from: previous).writerFields)
+    }
+
+    func testR18SnapshotDoesNotClaimClearOpticalStatusForNonReportingWords() throws {
+        var bytes = [UInt8](repeating: 0, count: 112)
+        bytes[0] = 0x2F; bytes[1] = 18; bytes[14] = 70
+        bytes.replaceSubrange(67..<73, with: [0x40, 0x0B, 0x01, 0x0C, 0x06, 0x0C])
+        let sample = try XCTUnwrap(V18Decoder.decode(bytes))
+        let snapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+            latestSample: sample, statusPacket: nil, statusObservedAt: nil,
+            fallbackWristState: .onWrist, fallbackWristObservedAt: Date()))
+        let raw = try XCTUnwrap(snapshot.writerFields)
+        XCTAssertEqual(raw.nonReportingCompatibleWordCount, 2)
+        XCTAssertNil(raw.opticalSaturationAssessment)
+        XCTAssertNil(sample.opticalSaturated)
     }
 
     func testR22NativeDrainUsesWriterBoundedWindows() throws {

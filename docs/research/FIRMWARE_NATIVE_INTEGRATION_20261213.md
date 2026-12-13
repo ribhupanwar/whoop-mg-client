@@ -80,3 +80,54 @@ An independently reassembled 160,000-byte physical capture prefix yielded
 16 R20 records, all 15 adjacent index/time transitions contiguous and
 one attempted 12-second window with no accepted pulse; no invented value.
 New decoder and live route tests await full CI.
+
+## R18 optical status and quantizer correction
+
+Direct writer packing at file 0x58038..0x580a4 (rebased 0xa1038)
+constructs the status words later written at R18 inner 67/69/71. Bits
+4..5 and 6..7 originate in independent two-bit fields (+0x20 and +0x24
+of the per-channel structure). Bits 8..11 come from +0x1c; four high
+bits are assembled from separate bytes +0x21c..0x21f. Do not assign new
+physical meanings. The non-reporting branch returns 0x0c00 | channel,
+with possible bit 2 for channel 2 (0x0c06). These exact patterns can
+collide with an active word, so they prove neither absence nor clean
+status. Swift/Python retain positive qualified saturation flags and
+return unknown rather than false for incomplete/ambiguous status.
+Existing SpO2 admission guards use != true and remain unchanged; the
+more conservative tri-state can distinguish duplicate diagnostics.
+The old combined nibble accessor is retained for compatibility.
+
+The unsigned optical producer 0x5a116..0x5a14e multiplies the selected
+source float by literal 0.03125 (0x5a37c) then calls the unsigned
+quantizer with shift 8 at 0x5fb3c. Net scale = 8; the writer clamps
+and truncates to 0..255 before swapping A/B wire order. Finite source
+bounds are [code/8,(code+1)/8) for interior codes, below 0.125 for code
+0, and >=31.875 for 255. Endpoints are censored, never interpreted as
+exact values. Physical units not established. The signed producer
+0x5f9d0 computes 20 * log10(abs(source)+~1e-10), supported by direct
+math routine at 0xac018/0xac574 and constants at 0xac61c..0xac627
+(log10(e), split log10(2)). Preserve the existing signed raw codes
+and explicit paired 0x80 sentinel; no new clinical quality threshold.
+
+R18 step writer directly establishes normal/override branches at
+0x4f34c..0x4f49e. RR producer at 0x58690 caps at four declared words,
+scales by 1000 and adds 0.5 before unsigned conversion. Current RR
+range checks and interpretation remain unchanged. Inner 28..31 come
+from the auxiliary status word; producer 0x58c10..0x58c22 can OR bit 7,
+so its absence in earlier captures must not be a universal requirement.
+Keep legacy packedRRRaw name as an alias, not an interval decoder.
+
+Independent reassembly of post-firmware-research.log: 133 CRC-valid
+frames, including 46 exact R18; zero header/payload failures, 94
+resync-discarded bytes and seven pending bytes. 46/46 had the
+non-reporting-compatible pattern in slots 1 and 2; all 46 had previously
+been classified negative. All become unknown, no positive flags were
+present in this bounded capture. Zero contact/state mirror mismatches,
+no unexpected step override or nonzero alternate counter with override
+off, and zero nonzero upper cadence byte. No archive-wide extrapolation.
+
+12 isolated Swift checks and four isolated Python unittest cases for
+the status/quantizer definitions passed, including all 254 interior
+codes and ambiguous words. Added full decoder and native snapshot
+regressions await current-head CI. No new measurement, archive rewrite,
+physiology formula change, or firmware security modification.

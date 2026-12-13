@@ -155,12 +155,26 @@ class V18OpticalStatusWord:
         return (self.raw >> 4) & 15
 
     @property
+    def writer_bits_4_to_5_raw(self) -> int:
+        return (self.raw >> 4) & 3
+
+    @property
+    def writer_bits_6_to_7_raw(self) -> int:
+        return (self.raw >> 6) & 3
+
+    @property
     def led_current_index_raw(self) -> int:
         return (self.raw >> 8) & 15
 
     @property
     def saturation_bits_raw(self) -> int:
         return (self.raw >> 12) & 15
+
+    @property
+    def writer_non_reporting_pattern_compatible(self) -> bool:
+        return self.channel_index <= 2 and (
+            self.raw == (0x0C00 | self.channel_index) or self.raw == 0x0C06
+        )
 
 
 def _v18_optical_status_words(*words: int | None) -> tuple[V18OpticalStatusWord | None, ...]:
@@ -169,10 +183,35 @@ def _v18_optical_status_words(*words: int | None) -> tuple[V18OpticalStatusWord 
 
 
 def _v18_optical_saturated(words: tuple[V18OpticalStatusWord | None, ...]) -> bool | None:
-    qualified = [w for index, w in enumerate(words) if w is not None and w.channel_index == index]
+    qualified = [w for index, w in enumerate(words)
+                 if w is not None and index < 3 and w.channel_index == index]
     if any(w.saturation_bits_raw != 0 for w in qualified):
         return True
-    return False if len(words) == 3 and len(qualified) == 3 else None
+    if (len(words) == 3 and len(qualified) == 3
+            and not any(w.writer_non_reporting_pattern_compatible for w in qualified)):
+        return False
+    return None
+
+
+@dataclass(frozen=True)
+class V18OpticalMeanQuantization:
+    """Finite source bounds for truncate(clamp(source * 8, 0, 255)).
+
+    Endpoints are censored; source units and calibration are unverified.
+    """
+    raw_code: int
+
+    def __post_init__(self):
+        if type(self.raw_code) is not int or not 0 <= self.raw_code <= 255:
+            raise ValueError("invalid unsigned optical code")
+
+    @property
+    def source_lower_inclusive(self) -> float | None:
+        return None if self.raw_code == 0 else self.raw_code / 8
+
+    @property
+    def source_upper_exclusive(self) -> float | None:
+        return None if self.raw_code == 255 else (self.raw_code + 1) / 8
 
 
 @dataclass
@@ -256,8 +295,13 @@ class V18Sample:
         return None if value is None else (value >> 6) & 1
 
     @property
-    def packed_rr_raw(self) -> int | None:
+    def packed_auxiliary_status_word_raw(self) -> int | None:
         return self._auxiliary_word(30)
+
+    @property
+    def packed_rr_raw(self) -> int | None:
+        """Legacy name; bytes 30/31 are not an RR interval."""
+        return self.packed_auxiliary_status_word_raw
 
     @property
     def cardiac_status_raw(self) -> int | None:
@@ -279,6 +323,16 @@ class V18Sample:
     @property
     def photodiode_mean_a_raw(self) -> int | None:
         return self.auxiliary_byte(99)
+
+    @property
+    def writer_mean_a_quantization(self) -> V18OpticalMeanQuantization | None:
+        raw = self.photodiode_mean_a_raw
+        return V18OpticalMeanQuantization(raw) if raw is not None else None
+
+    @property
+    def writer_mean_b_quantization(self) -> V18OpticalMeanQuantization | None:
+        raw = self.photodiode_mean_b_raw
+        return V18OpticalMeanQuantization(raw) if raw is not None else None
 
     @property
     def available_psnr_b(self) -> int | None:
@@ -345,7 +399,7 @@ class V18Sample:
 
     @property
     def optical_saturated(self) -> bool | None:
-        """Reference-described upper-nibble flag in any qualified channel word."""
+        """Positive reference flags; incomplete/non-reporting-compatible status is unknown."""
         return _v18_optical_saturated(self.optical_status_words)
 
     @property

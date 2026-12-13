@@ -614,6 +614,10 @@ struct HealthView: View {
                     Text("R18 raw writer bytes 97–101 · \(raw.byte97Raw) · \(raw.unsigned98Raw)/\(raw.unsigned99Raw) · \(raw.signed100Raw.map(String.init) ?? "—")/\(raw.signed101Raw.map(String.init) ?? "—") · \(qualityFresh)")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
+                    let status = raw.opticalSaturationAssessment.map { $0 ? "flagged" : "no flags" } ?? "indeterminate"
+                    Text("Optical status: \(status) · \(raw.nonReportingCompatibleWordCount)/3 non-reporting-compatible words")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
                 }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
                     Text("Native cadence: \(cadence) spm · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")

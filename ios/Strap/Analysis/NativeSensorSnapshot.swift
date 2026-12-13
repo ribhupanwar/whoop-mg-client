@@ -38,6 +38,22 @@ struct NativeSensorSnapshot: Equatable, Codable {
         let statusWordsRaw: [Int?]
         let stateGroupsRaw: [Int]?
 
+        var opticalStatusWords: [V18OpticalStatusWord?] {
+            statusWordsRaw.map { V18OpticalStatusWord($0) }
+        }
+        var opticalSaturationAssessment: Bool? {
+            V18OpticalStatusWord.saturationAssessment(opticalStatusWords)
+        }
+        var nonReportingCompatibleWordCount: Int {
+            opticalStatusWords.enumerated().filter { index, word in
+                guard let word, word.channelIndex == index else { return false }
+                return word.writerNonReportingPatternCompatible
+            }.count
+        }
+        var opticalMeanQuantizations: [V18OpticalMeanQuantization?] {
+            [unsigned98Raw, unsigned99Raw].map { V18OpticalMeanQuantization($0) }
+        }
+
         init?(sample: V18Sample) {
             guard let aux = sample.auxiliaryDiagnostics,
                   let b97 = aux.rawByte(at: 97),
