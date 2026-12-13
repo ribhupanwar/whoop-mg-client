@@ -211,6 +211,45 @@ struct NativeDeepTelemetry: Equatable {
         let ambiguousWindowCount: Int?
     }
 
+    /// Bounded telemetry consumed by every validated V22 history route.
+    /// Writer comparisons are diagnostics, not new packet acceptance or metrics.
+    struct V22WriterCoverage: Equatable {
+        struct Tag6Observation: Equatable {
+            let unix: UInt32
+            let recordIndex: UInt32
+            let fields: Gen5V22Record.Tag6WireFields
+        }
+
+        private(set) var tag6Frames = 0
+        private(set) var tag6SuffixHighByteNonzeroFrames = 0
+        private(set) var latestTag6: Tag6Observation?
+        private(set) var tag3Frames = 0
+        private(set) var tag3WriterCandidateSamples = 0
+        private(set) var tag3UnwrittenNonzeroWords = 0
+        private(set) var tag3UnwrittenRailWords = 0
+
+        mutating func record(_ record: Gen5V22Record) {
+            if let fields = record.tag6WireFields {
+                tag6Frames += 1
+                if !fields.suffixHighByteZero { tag6SuffixHighByteNonzeroFrames += 1 }
+                let unix = record.header.unix
+                let index = record.header.recordIndex
+                if latestTag6.map({ unix > $0.unix ||
+                    (unix == $0.unix && index >= $0.recordIndex) }) ?? true {
+                    latestTag6 = Tag6Observation(unix: unix, recordIndex: index, fields: fields)
+                }
+            }
+            if let layout = record.tag3FirmwareLayout {
+                tag3Frames += 1
+                tag3WriterCandidateSamples += layout.windows.reduce(0) { $0 + 1 + $1.deltas.count }
+                tag3UnwrittenNonzeroWords += layout.unwrittenWordsRaw.filter { $0 != 0 }.count
+                tag3UnwrittenRailWords += layout.unwrittenWordsRaw.filter {
+                    $0 == 0x8000 || $0 == 0x7FFF
+                }.count
+            }
+        }
+    }
+
     struct PIP: Equatable {
         let unix: UInt32
         let sampleRateHz: Int
@@ -312,6 +351,7 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var imuFrames = 0
     private(set) var v22Frames = 0
     private(set) var unknownV22Frames = 0
+    private(set) var v22WriterCoverage = V22WriterCoverage()
     private(set) var v26Frames = 0
     private(set) var v26Non25HzFrames = 0
     var hasAnyRecords: Bool {
@@ -390,6 +430,7 @@ struct NativeDeepTelemetry: Equatable {
             }
         } else if let record = Gen5V22Record.decode(inner) {
             v22Frames += 1
+            v22WriterCoverage.record(record)
             if !record.hasKnownLayout { unknownV22Frames += 1 }
             if tagged.map({ record.header.unix >= $0.unix }) ?? true {
                 let queued = record.queuedOptical
