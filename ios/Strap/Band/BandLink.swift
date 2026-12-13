@@ -91,7 +91,7 @@ struct BandHelloExchange {
 /// standard GATT is an explicitly identified fallback, not proof of calibration.
 /// The 15-minute freshness window is provisional pending paired hardware testing.
 struct BandBatteryEvidence {
-    enum Source: String, Equatable, CaseIterable {
+    enum Source: String, Codable, Equatable, CaseIterable {
         case hello, statusPacket, standardGATT
     }
     struct Reading: Equatable {
@@ -827,6 +827,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var batteryPercent: Int?
     @Published private(set) var batteryObservedAt: Date?
     @Published private(set) var batterySource: BandBatteryEvidence.Source?
+    @Published private(set) var lastBandBatteryReading: LastBandBatteryReading?
     private var batteryEvidence = BandBatteryEvidence()
     private var lastBatteryConflictAt: Date?
     @Published private(set) var firmwareChangeNotice: String?
@@ -1890,6 +1891,11 @@ final class BandLink: NSObject, ObservableObject {
         rawIMUCaptureFeatureEnabled = UserDefaults.standard.bool(forKey: Keys.rawIMUCaptureFeatureEnabled)
         lastHistorySyncAt = UserDefaults.standard.object(forKey: "strap.history.lastComplete.v1") as? Date
         preferredBandID = UserDefaults.standard.string(forKey: Keys.preferredBandID)
+        if let data = UserDefaults.standard.data(forKey: LastBandBatteryReading.storageKey),
+           let saved = try? JSONDecoder().decode(LastBandBatteryReading.self, from: data),
+           saved.belongs(to: preferredBandID, at: Date()) {
+            lastBandBatteryReading = saved
+        }
         if customCaptureDirectory == nil, customArchiveURL == nil,
            let data = UserDefaults.standard.data(forKey: Keys.historyOffloadIncident),
            let incident = try? JSONDecoder().decode(HistoryOffloadIncident.self, from: data),
@@ -4162,6 +4168,8 @@ final class BandLink: NSObject, ObservableObject {
     func forgetPreferredBand() {
         clearHistoryOffloadIncident()
         preferredBandID = nil
+        lastBandBatteryReading = nil
+        UserDefaults.standard.removeObject(forKey: LastBandBatteryReading.storageKey)
         preferredBandName = nil
         firmwareRevision = nil
         hardwareRevision = nil
@@ -8672,6 +8680,18 @@ final class BandLink: NSObject, ObservableObject {
 
     private func publishBattery(at now: Date) {
         let reading = batteryEvidence.best(at: now, authenticated: hrBondConfirmed)
+        if let reading, let deviceID = preferredBandID, peripheral?.identifier.uuidString == deviceID,
+           lastBandBatteryReading?.deviceID != deviceID
+               || reading.observedAt >= (lastBandBatteryReading?.observedAt ?? .distantPast) {
+            let next = LastBandBatteryReading(deviceID: deviceID, percent: reading.percent,
+                                              observedAt: reading.observedAt, source: reading.source)
+            if lastBandBatteryReading != next {
+                lastBandBatteryReading = next
+                if let bytes = try? JSONEncoder().encode(next) {
+                    UserDefaults.standard.set(bytes, forKey: LastBandBatteryReading.storageKey)
+                }
+            }
+        }
         if batteryPercent != reading?.percent { batteryPercent = reading?.percent }
         if batteryObservedAt != reading?.observedAt { batteryObservedAt = reading?.observedAt }
         if batterySource != reading?.source { batterySource = reading?.source }
