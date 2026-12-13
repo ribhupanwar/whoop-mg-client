@@ -442,7 +442,7 @@ final class HistoryDatabase {
                 let status = sqlite3_step(lookup)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
-                let payload = blob(lookup, column: 0)
+                let payload = try blob(lookup, column: 0)
                 if let sample = try matchingStoredSample(payload),
                    window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
                     matches[index, default: []].insert(payload)
