@@ -68,6 +68,9 @@ class V22LayoutCoverage:
     known_tags: Counter[int] = field(default_factory=Counter)
     opaque_reasons: Counter[str] = field(default_factory=Counter)
     ambiguous_optical_windows: int = 0
+    tag6_frames: int = 0
+    tag6_raw_axis_samples: int = 0
+    tag6_suffix_high_byte_nonzero_frames: int = 0
     tag3_writer_candidate_frames: int = 0
     tag3_writer_candidate_samples: int = 0
     tag3_unwritten_nonzero_words: int = 0
@@ -75,6 +78,11 @@ class V22LayoutCoverage:
 
     def record(self, record: V22ResearchRecord) -> None:
         self.frames += 1
+        tag6 = record.tag6_wire_fields
+        if tag6 is not None:
+            self.tag6_frames += 1
+            self.tag6_raw_axis_samples += sum(len(axis) for axis in tag6.acceleration_axes_raw)
+            self.tag6_suffix_high_byte_nonzero_frames += int(not tag6.suffix_high_byte_zero)
         candidate = record.tag3_firmware_layout
         if candidate is not None:
             self.tag3_writer_candidate_frames += 1
@@ -113,6 +121,11 @@ class V22LayoutCoverage:
             "known_tags": dict(sorted(self.known_tags.items())),
             "opaque_reasons": dict(sorted(self.opaque_reasons.items())),
             "ambiguous_optical_windows": self.ambiguous_optical_windows,
+            "tag6_raw_layout": {
+                "frames": self.tag6_frames,
+                "raw_axis_samples": self.tag6_raw_axis_samples,
+                "suffix_high_byte_nonzero_frames": self.tag6_suffix_high_byte_nonzero_frames,
+            },
             "tag3_firmware_layout_candidate": {
                 "frames": self.tag3_writer_candidate_frames,
                 "writer_candidate_samples": self.tag3_writer_candidate_samples,
