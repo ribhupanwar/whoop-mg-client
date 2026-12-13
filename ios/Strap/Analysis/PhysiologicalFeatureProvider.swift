@@ -192,6 +192,156 @@ enum PhysiologicalFeatureProvider {
         let motionDeltaRaw: Double?
         let channelStateRaw: UInt16?
         let primaryFlagsRaw: UInt8?
+        var recordIndex: UInt32 = 0
+        var subsecQ15: Int = 0
+        var embeddedUnixRaw: UInt32? = nil
+        var queuedChannelRaw: UInt8? = nil
+        var queuedRetainedChannelRaw: Bool? = nil
+        var hasConflictingFrames: Bool = false
+    }
+
+    // Tag/subversion/channel are numeric wire identities, not wavelengths
+    // or claims of effective configuration, sample freshness, or calibration.
+    struct V22LayoutKey: Hashable {
+        let tag: UInt8
+        let subversion: UInt8
+        let queuedChannel: UInt8?
+
+        init(_ record: Gen5V22Record) {
+            tag = record.tag
+            subversion = record.rawBody[1]
+            queuedChannel = record.queuedOptical?.channel
+        }
+
+        fileprivate var sortKey: (Int, Int, Int) {
+            (Int(tag), Int(subversion), queuedChannel.map(Int.init) ?? 256)
+        }
+    }
+
+    struct V22LayoutEvidence: Equatable {
+        var observedIdentities = 0
+        var conflictingIdentities = 0
+        var latestUnconflicted: V22SecondSummary?
+        var strongestMotion: V22SecondSummary?
+    }
+
+    // Transient build-only deduplication using the archive's per-revision
+    // record identity. Different layouts in distinct records at the same
+    // second are expected; different bytes under one identity are not.
+    private struct V22EvidenceAccumulator {
+        struct Identity: Hashable {
+            let unix: Int
+            let subsecQ15: Int
+            let index: UInt32
+        }
+        struct Observation {
+            let record: Gen5V22Record
+            var layouts: Set<V22LayoutKey>
+            var conflicting = false
+        }
+        var observations: [Identity: Observation] = [:]
+
+        mutating func ingest(_ record: Gen5V22Record) {
+            let id = Identity(unix: Int(record.header.unix),
+                              subsecQ15: record.header.subsecQ15,
+                              index: record.header.recordIndex)
+            let layout = V22LayoutKey(record)
+            if var existing = observations[id] {
+                if existing.record != record { existing.conflicting = true }
+                existing.layouts.insert(layout)
+                observations[id] = existing
+            } else {
+                observations[id] = Observation(record: record, layouts: [layout])
+            }
+        }
+
+        private static func summary(_ record: Gen5V22Record) -> V22SecondSummary {
+            let fields = record.taggedFields
+            let queued = record.queuedOptical
+            let motion = fields.flatMap { field -> Double? in
+                guard field.accelerationAxesG.count == 3,
+                      let count = field.accelerationAxesG.first?.count, count > 1,
+                      field.accelerationAxesG.allSatisfy({ $0.count == count }) else { return nil }
+                return NativeDeepTelemetry.Motion.vectorRMS(field.accelerationAxesG, centered: true)
+            }
+            let ambiguous = (fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0)
+                + (queued?.firstAmbiguousIndex != nil ? 1 : 0)
+            return V22SecondSummary(
+                unix: Int(record.header.unix), tag: record.tag,
+                hasKnownLayout: record.hasKnownLayout,
+                hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || queued != nil,
+                ambiguousOpticalWindows: ambiguous, accelCenteredRMSG: motion,
+                motionDeltaRaw: fields?.motionDeltaRaw, channelStateRaw: fields?.channelStateRaw,
+                primaryFlagsRaw: fields?.primaryFlagsRaw,
+                recordIndex: record.header.recordIndex, subsecQ15: record.header.subsecQ15,
+                embeddedUnixRaw: fields?.embeddedUnix,
+                queuedChannelRaw: queued?.channel, queuedRetainedChannelRaw: queued?.isRetainedChannel
+            )
+        }
+
+        func finalize() -> (representatives: [Int: V22SecondSummary],
+                            layouts: [Int: [V22LayoutKey: V22LayoutEvidence]]) {
+            var layouts: [Int: [V22LayoutKey: V22LayoutEvidence]] = [:]
+            // Stable order for out-of-order replays, including equal-motion ties.
+            let ordered = observations.keys.sorted {
+                ($0.unix, $0.subsecQ15, $0.index) < ($1.unix, $1.subsecQ15, $1.index)
+            }
+            for id in ordered {
+                guard let observation = observations[id] else { continue }
+                for key in observation.layouts {
+                    var evidence = layouts[id.unix]?[key] ?? V22LayoutEvidence()
+                    evidence.observedIdentities += 1
+                    if observation.conflicting {
+                        evidence.conflictingIdentities += 1
+                    } else {
+                        let row = Self.summary(observation.record)
+                        evidence.latestUnconflicted = row
+                        if let motion = row.accelCenteredRMSG,
+                           motion >= (evidence.strongestMotion?.accelCenteredRMSG ?? -1) {
+                            evidence.strongestMotion = row
+                        }
+                    }
+                    layouts[id.unix, default: [:]][key] = evidence
+                }
+            }
+
+            var representatives: [Int: V22SecondSummary] = [:]
+            for (unix, seconds) in layouts {
+                let keys = seconds.keys.sorted { $0.sortKey < $1.sortKey }
+                let accepted = keys.compactMap { key -> V22LayoutEvidence? in
+                    guard let evidence = seconds[key], evidence.conflictingIdentities == 0 else { return nil }
+                    return evidence
+                }
+                // Preserve a measured tag-6 block even if optical or opaque
+                // tags arrive later. If several distinct valid tag-6 blocks
+                // occur in one second, use the largest observed motion so a
+                // quiet block cannot erase measured movement.
+                if let peak = accepted.compactMap(\.strongestMotion).max(by: {
+                    let left = $0.accelCenteredRMSG ?? -1
+                    let right = $1.accelCenteredRMSG ?? -1
+                    if left != right { return left < right }
+                    return ($0.subsecQ15, $0.recordIndex) < ($1.subsecQ15, $1.recordIndex)
+                }) {
+                    representatives[unix] = peak
+                } else if let latest = accepted.compactMap(\.latestUnconflicted).max(by: {
+                    if $0.hasKnownLayout != $1.hasKnownLayout { return !$0.hasKnownLayout }
+                    return ($0.subsecQ15, $0.recordIndex) < ($1.subsecQ15, $1.recordIndex)
+                }) {
+                    representatives[unix] = latest
+                } else if let key = keys.first {
+                    // Received coverage is retained without exposing a
+                    // conflicting payload as valid motion or optical evidence.
+                    representatives[unix] = V22SecondSummary(
+                        unix: unix, tag: key.tag, hasKnownLayout: false,
+                        hasOpticalWindow: false, ambiguousOpticalWindows: 0,
+                        accelCenteredRMSG: nil, motionDeltaRaw: nil,
+                        channelStateRaw: nil, primaryFlagsRaw: nil,
+                        hasConflictingFrames: true
+                    )
+                }
+            }
+            return (representatives, layouts)
+        }
     }
 
     struct V26SecondSummary: Equatable {
@@ -333,6 +483,9 @@ enum PhysiologicalFeatureProvider {
         let ecgByUnix: [Int: ECGSecondSummary]
         let v20RespiratoryBursts: [V20OpticalRespiratoryEvidence.Candidate]
         let v26RespiratoryBursts: [V26RespiratoryEvidence.Candidate]
+        // Retained layout observations; the legacy v22ByUnix index is only
+        // the conservative one-second projection used by existing consumers.
+        var v22LayoutEvidenceByUnix: [Int: [V22LayoutKey: V22LayoutEvidence]] = [:]
 
         func isAuthorized(
             expectedDeviceID: String,
@@ -1128,7 +1281,7 @@ enum PhysiologicalFeatureProvider {
             }
             var v20ByUnix: [Int: V20SecondSummary] = [:]
             var v20RecordsByUnix: [Int: Gen5V20Record] = [:]
-            var v22ByUnix: [Int: V22SecondSummary] = [:]
+            var v22Evidence = V22EvidenceAccumulator()
             var v26ByUnix: [Int: V26SecondSummary] = [:]
             var v26RecordsByUnix: [Int: Gen5V26Record] = [:]
             var ecgByUnix: [Int: ECGSecondSummary] = [:]
@@ -1189,23 +1342,7 @@ enum PhysiologicalFeatureProvider {
                 } else if let v22 = Gen5V22Record.decode(frame) {
                     let unix = Int(v22.header.unix)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
-                    let fields = v22.taggedFields
-                    let accelRMS = fields.flatMap { f -> Double? in
-                        guard f.accelerationAxesG.count == 3, let n = f.accelerationAxesG.first?.count, n > 0 else { return nil }
-                        return NativeDeepTelemetry.Motion.vectorRMS(f.accelerationAxesG, centered: true)
-                    }
-                    let ambigCount = fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0
-                    v22ByUnix[unix] = V22SecondSummary(
-                        unix: unix,
-                        tag: v22.tag,
-                        hasKnownLayout: v22.hasKnownLayout,
-                        hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || v22.queuedOptical != nil,
-                        ambiguousOpticalWindows: ambigCount,
-                        accelCenteredRMSG: accelRMS,
-                        motionDeltaRaw: fields?.motionDeltaRaw,
-                        channelStateRaw: fields?.channelStateRaw,
-                        primaryFlagsRaw: fields?.primaryFlagsRaw
-                    )
+                    v22Evidence.ingest(v22)
                 } else if let v26 = Gen5V26Record.decode(frame) {
                     let unix = Int(v26.header.unix)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
@@ -1294,6 +1431,8 @@ enum PhysiologicalFeatureProvider {
                 }
             }
 
+            let v22Snapshot = v22Evidence.finalize()
+
             // Replay canonical winning optical records in strict chronological order so
             // duplicate/out-of-order frames produce deterministic burst candidates.
             var v20Resp = V20OpticalRespiratoryEvidence()
@@ -1357,11 +1496,12 @@ enum PhysiologicalFeatureProvider {
                 v18ByUnix: canonicalV18,
                 imuByUnix: imuByUnix,
                 v20ByUnix: v20ByUnix,
-                v22ByUnix: v22ByUnix,
+                v22ByUnix: v22Snapshot.representatives,
                 v26ByUnix: v26ByUnix,
                 ecgByUnix: ecgByUnix,
                 v20RespiratoryBursts: v20BurstMap.values.sorted { $0.endUnix < $1.endUnix },
-                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix }
+                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix },
+                v22LayoutEvidenceByUnix: v22Snapshot.layouts
             )
         }
     }
