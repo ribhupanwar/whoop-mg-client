@@ -242,7 +242,7 @@ struct SleepCoachView: View {
                 .font(StrapTypography.body(12))
                 .tint(Color.appAccent)
                 .onChange(of: bedtimeGuardOn) { _, on in
-                    SleepQuickModeStore.bedtimeGuardMinutes = store.sleepCoach.bedtimeMinutes
+                    SleepQuickModeStore.bedtimeGuardMinutes = recommendation.bedtimeMinutes
                     SleepQuickModeStore.bedtimeGuardEnabled = on
                 }
             if let sleepModeMessage {

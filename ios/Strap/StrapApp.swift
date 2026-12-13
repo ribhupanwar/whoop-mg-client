@@ -74,7 +74,7 @@ struct StrapApp: App {
                                 .font(.system(size: 42))
                                 .foregroundStyle(Color.appAccent)
                             Text("STRAP Locked")
-                                .font(StrapTypography.section(18, weight: .bold))
+                                .font(StrapTypography.body(18, weight: .bold))
                                 .foregroundStyle(Color.appFG)
                             if let err = biometricLock.lastError {
                                 Text(err)
