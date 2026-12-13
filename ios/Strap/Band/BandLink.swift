@@ -7671,9 +7671,8 @@ final class BandLink: NSObject, ObservableObject {
         if uuid == BandUUID.data, (type == BandPacket.realtimeImuStream || type == BandPacket.historicalImuStream) {
             if let raw = DedicatedIMURawRecord.decodeVerifiedInner(inner) {
                 dedicatedIMURaw = raw
-                pendingPipelineDiagnostics.recordDecoded(
-                    type == BandPacket.realtimeImuStream ? "type51_raw" : "type52_raw",
-                    rawIMUUnix: Int(Date().timeIntervalSince1970)
+                pendingPipelineDiagnostics.recordDedicatedIMUAccepted(
+                    packetType: type, receivedAtUnix: Int(Date().timeIntervalSince1970)
                 )
             } else {
                 pendingPipelineDiagnostics.recordRejected(

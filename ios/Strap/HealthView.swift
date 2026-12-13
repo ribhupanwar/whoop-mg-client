@@ -530,6 +530,27 @@ struct HealthView: View {
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
+            if let dedicated = pipeline.dedicatedIMUWireEvidence {
+                Text("Type 51 count-span hypotheses: \(dedicated.type51.summary)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("Type 52 count-span hypotheses: \(dedicated.type52.summary)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("Exact spans only · band timestamps and physical scale unverified")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                if let received = dedicated.type51.lastAcceptedPhoneUnix {
+                    Text("Type 51 last candidate receipt (phone): \(Date(timeIntervalSince1970: Double(received)).formatted())")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let received = dedicated.type52.lastAcceptedPhoneUnix {
+                    Text("Type 52 last candidate receipt (phone): \(Date(timeIntervalSince1970: Double(received)).formatted())")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)

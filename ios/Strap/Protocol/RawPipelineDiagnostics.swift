@@ -323,6 +323,9 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     // Separate bounded target ledger. Nil in older exported diagnostics
     // means the observation schema was not available, not zero receipts.
     private(set) var targetedWireCoverage: TargetedSensorWireCoverage? = nil
+    // Dedicated IMU count-layout hypotheses and phone receipt provenance.
+    // Missing in older exports; neither hypothesis proves sensor timing.
+    private(set) var dedicatedIMUWireEvidence: DedicatedIMUWireEvidence? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -491,6 +494,10 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         byteEvidence?.record(characteristic: charKey, inner: inner)
         if targetedWireCoverage == nil { targetedWireCoverage = TargetedSensorWireCoverage() }
         targetedWireCoverage?.record(characteristic: charKey, inner: inner, writerAccepted: wroteJSONL)
+        if charKey == "fd4b0005_data", type == 51 || type == 52 {
+            if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
+            dedicatedIMUWireEvidence?.record(inner)
+        }
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {
@@ -507,6 +514,15 @@ struct RawPipelineDiagnostics: Equatable, Codable {
                 lastObservedRawIMUUnix = rawIMUUnix
             }
         }
+    }
+
+    /// Preserve raw candidate receipt without assigning the phone clock to
+    /// the unverified dedicated-IMU band acquisition timestamp.
+    mutating func recordDedicatedIMUAccepted(packetType: UInt8, receivedAtUnix: Int) {
+        guard packetType == 51 || packetType == 52 else { return }
+        if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
+        dedicatedIMUWireEvidence?.noteAccepted(packetType: packetType, receivedAtUnix: receivedAtUnix)
+        recordDecoded(packetType == 51 ? "type51_raw" : "type52_raw")
     }
 
     mutating func recordRejected(_ reason: String) {
