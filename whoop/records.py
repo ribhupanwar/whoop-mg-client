@@ -194,6 +194,49 @@ class V18Sample:
         lo, hi = self.auxiliary_byte(offset), self.auxiliary_byte(offset + 1)
         return None if lo is None or hi is None else lo | (hi << 8)
 
+    @staticmethod
+    def _reference_word(*values: int | None) -> int | None:
+        if len(values) != 4 or any(type(v) is not int or not 0 <= v <= 255 for v in values):
+            return None
+        return int.from_bytes(bytes(values), "little")
+
+    @property
+    def sigproc_status_word_raw(self) -> int | None:
+        """Pinned reference serializer's inner[24:28], not inner[67:69]."""
+        if self.auxiliary_diagnostic_bytes is None or len(self.auxiliary_diagnostic_bytes) != 12:
+            return None
+        return self._reference_word(self.auxiliary_byte(24), self.cardiac_flags,
+                                    self.auxiliary_byte(26), self.auxiliary_byte(27))
+
+    @property
+    def sigproc_second_status_word_raw(self) -> int | None:
+        if self.auxiliary_diagnostic_bytes is None or len(self.auxiliary_diagnostic_bytes) != 12:
+            return None
+        return self._reference_word(self.hr_quality_flags, self.heart_rate_alt,
+                                    self.auxiliary_byte(30), self.auxiliary_byte(31))
+
+    @property
+    def sigproc_sleep_code_raw(self) -> int | None:
+        word = self.sigproc_status_word_raw
+        return None if word is None else (word >> 29) & 3
+
+    @property
+    def sigproc_signal_byte_raw(self) -> int | None:
+        return self.auxiliary_byte(97) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def quantized_optical_b_raw(self) -> int | None:
+        return self.auxiliary_byte(98) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def quantized_optical_a_raw(self) -> int | None:
+        return self.auxiliary_byte(99) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def spo2_reference_98_ambiguous(self) -> bool | None:
+        """98 may be an estimate or fallback in 50.41.1.0; not a validity gate."""
+        return None if self.spo2_candidate_raw is None else self.spo2_candidate_raw == 98
+
     @property
     def packed_rr_raw(self) -> int | None:
         return self._auxiliary_word(30)
