@@ -247,6 +247,21 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 2)
         XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
 
+        // Equal-key contradictory replay is not a newer observation.
+        older[3] = 2
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Band fractional time wins over a lower record index in the same second.
+        var later = accel
+        later[11] = 1
+        later[3] = 1
+        later[168] = 42
+        XCTAssertTrue(deep.ingest(later))
+        let latest = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(latest.subsecQ15, 1)
+        XCTAssertEqual(latest.fields.axisActivityCountersRaw, [42, 9, 21])
+
         // A newer optical tag must not erase the independent tag-6 observation.
         var optical = frame(3, 101)
         optical[65] = 0xFF
@@ -254,7 +269,7 @@ final class NativeBandUtilizationTests: XCTestCase {
         optical[117] = 0x01
         XCTAssertTrue(deep.ingest(optical))
         XCTAssertEqual(deep.tagged?.tag, 3)
-        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, latest)
         XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
         XCTAssertEqual(deep.v22WriterCoverage.tag3WriterCandidateSamples, 48)
         XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenNonzeroWords, 2)
@@ -266,8 +281,9 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(deep.unknownV22Frames, 1)
         XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
         XCTAssertFalse(deep.ingest(Array(accel.dropLast())))
-        XCTAssertEqual(deep.v22Frames, 5)
-        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 3)
+        XCTAssertEqual(deep.v22Frames, 7)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 5)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 3)
         XCTAssertNil(V18Decoder.decode(accel))
     }
 
