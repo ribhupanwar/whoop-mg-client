@@ -194,6 +194,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
 
         var v20Active = 0
         var maxEmitterConfigs = 0
+        var maxQuietEmitterConfigs = 0
         var v20ArtifactSeconds = 0
         var quietConfirmed = 0
 
@@ -212,15 +213,20 @@ struct OxygenPipelineAssessment: Equatable, Codable {
                         }
                         // Never treat missing wear or missing motion as proof of a motion-free optical window.
                         guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
-                        let hasMeasuredMotion = v18.dynamicAccelG != nil
-                            || provider.imuByUnix[unix] != nil
-                            || provider.v22ByUnix[unix]?.accelCenteredRMSG != nil
-                        guard hasMeasuredMotion else { continue }
-                        let quietV18 = v18.dynamicAccelG.map { $0 <= 0.02 } ?? true
-                        let quietIMU = provider.imuByUnix[unix].map { $0.centeredAccelerationRMSG <= 0.025 } ?? true
-                        let quietV22 = provider.v22ByUnix[unix]?.accelCenteredRMSG.map { $0 <= 0.025 } ?? true
-                        if quietV18 && quietIMU && quietV22 && v20.saturatedSamples == 0 && v20.flatlineSlots == 0 && !v20.hasConflictingFrames {
+                        let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
+                        let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
+                        let v18G = v18.dynamicAccelG
+                        // A gyro-only block, an ambiguous IMU second, or a
+                        // single acceleration sample cannot prove stillness.
+                        guard imuG != nil || v22G != nil || v18G != nil else { continue }
+                        let quietV18 = v18G.map { $0.isFinite && (0...0.02).contains($0) } ?? true
+                        let quietIMU = imuG.map { $0 <= 0.025 } ?? true
+                        let quietV22 = v22G.map { $0.isFinite && (0...0.025).contains($0) } ?? true
+                        if quietV18 && quietIMU && quietV22 && v20.isConflictFreeClean25Hz {
                             quietConfirmed += 1
+                            // The quiet/worn condition and multiple qualified
+                            // configurations must occur in the SAME second.
+                            maxQuietEmitterConfigs = max(maxQuietEmitterConfigs, v20.distinctEmitterConfigs)
                         }
                     }
                 }
@@ -240,7 +246,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             provenance = .blockedNoQualifiedOpticalSignal
             confidence = .unavailable
             blocker = "Band clock unreliable during capture; oxygen candidate assessment blocked"
-        } else if maxEmitterConfigs >= 2 && quietConfirmed > 0 {
+        } else if maxQuietEmitterConfigs >= 2 {
             provenance = .multipleEmitterConfigsUnverifiedWavelengths
             confidence = .low
             blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
@@ -248,7 +254,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             provenance = .hardwareDerivedCandidate
             confidence = .low
             blocker = "V18 byte-74 candidate present without independent optical wavelength/calibration proof"
-        } else if v20Active > 0 && maxEmitterConfigs < 2 {
+        } else if v20Active > 0 && maxEmitterConfigs == 1 {
             provenance = .singleEmitterConfigInsufficient
             confidence = .unavailable
             blocker = "Single V20 emitter config observed; calibrated SpO2 requires verified dual-wavelength red/IR channels"

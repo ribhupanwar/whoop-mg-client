@@ -145,11 +145,25 @@ struct NativeDeepTelemetry: Equatable {
         let gyroSamples: Int
         let centeredAccelerationRMSG: Double
         let angularVelocityRMSDPS: Double
+        let gyroRailSampleCount: Int?
+        // Keep the raw zero placeholder for compatibility; a missing or
+        // single-sample acceleration block is not measured centered motion.
+        var qualifiedCenteredAccelerationRMSG: Double? {
+            guard accelerationSamples > 1, centeredAccelerationRMSG.isFinite,
+                  centeredAccelerationRMSG >= 0 else { return nil }
+            return centeredAccelerationRMSG
+        }
+        var qualifiedAngularVelocityRMSDPS: Double? {
+            guard gyroSamples > 0, gyroRailSampleCount == 0,
+                  angularVelocityRMSDPS.isFinite else { return nil }
+            return angularVelocityRMSDPS
+        }
         let features: Gen5IMUBuffer.BlockFeatures?
         let rawMetadata: Gen5IMUBuffer.RawMetadata?
 
         init(_ record: Gen5IMUBuffer) {
-            features = record.blockFeatures
+            gyroRailSampleCount = record.gyroRailSampleCount
+            features = record.gyroRailSampleCount == 0 ? record.blockFeatures : nil
             rawMetadata = record.rawMetadata
             version = record.version
             unix = record.unix
@@ -209,6 +223,8 @@ struct NativeDeepTelemetry: Equatable {
         let channelStateRaw: UInt16?
         let primaryFlagsRaw: UInt8?
         let ambiguousWindowCount: Int?
+        // Latest raw writer comparison only; no metric or scale uses this.
+        let firmwareReferenceEvidence: Gen5V22FirmwareStaticEvidence?
     }
 
     struct PIP: Equatable {
@@ -414,7 +430,8 @@ struct NativeDeepTelemetry: Equatable {
                     motionDeltaRaw: fields?.motionDeltaRaw,
                     channelStateRaw: fields?.channelStateRaw,
                     primaryFlagsRaw: fields?.primaryFlagsRaw,
-                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count
+                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count,
+                    firmwareReferenceEvidence: Gen5V22FirmwareStaticEvidence.compareToReference(inner)
                 )
             }
         } else {

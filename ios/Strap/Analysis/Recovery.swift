@@ -296,7 +296,8 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
     // per-second mean remains available for diagnostics, never as a fallback.
     static let recipeV2 = "v18-byte74-low-motion-psnr-a-burst-median-v2"
     static let recipeV3 = "v18-byte74-low-motion-psnr-a-burst-median-status-v3"
-    static let recipe = recipeV2
+    // Candidate V3 is evaluated on this draft; retained V2 provenance remains valid.
+    static let recipe = recipeV3
     /// All historically qualified recipes accepted for display/migration.
     /// Original provenance on persisted rows is always preserved intact.
     static let qualifiedRecipes: Set<String> = [recipeV2, recipeV3]
@@ -317,6 +318,7 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
                     old.spo2CandidatePct != row.spo2CandidatePct ||
                     old.spo2CandidateKind != row.spo2CandidateKind ||
                     old.psnrA != row.psnrA || old.dynamicAccelG != row.dynamicAccelG ||
+                    old.opticalSaturated != row.opticalSaturated ||
                     old.wearing != row.wearing {
                     conflicts.insert(row.unix)
                 }
@@ -352,7 +354,11 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
                   let value = row.spo2CandidatePct, (70...100).contains(value),
                   raw == value else { continue }
             eligible += 1
-            guard let psnr = row.psnrA, psnr >= 35,
+            // A positive reference-derived saturation flag disqualifies this
+            // research candidate. Missing legacy status is not labelled clean
+            // and retains the pre-existing PSNR/motion qualification policy.
+            guard row.opticalSaturated != true,
+                  let psnr = row.psnrA, psnr >= 35,
                   let motion = row.dynamicAccelG, motion.isFinite, (0...0.02).contains(motion)
             else { continue }
             accepted.append(Double(value))

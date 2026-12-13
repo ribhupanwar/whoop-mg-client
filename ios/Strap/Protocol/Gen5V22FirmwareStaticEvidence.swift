@@ -1,8 +1,8 @@
 import Foundation
 
-/// Explicit research-only layout candidates from the pinned Maverick 50.41.1.0
-/// image. A caller-supplied digest is not proof of a record's provenance.
-/// No production decoder, calibrated signal, or metric consumes this view.
+/// Raw comparison to the pinned Maverick 50.41.1.0 writer. The reference
+/// identity is not a claim about the firmware that emitted a record.
+/// Kept separate from calibrated waveforms and physiological metrics.
 enum Gen5V22FirmwareStaticEvidence: Equatable {
     static let pinnedSHA256 = "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80"
 
@@ -25,9 +25,30 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
     case tag3([OpticalWindow])
     case tag6(Tag6)
 
+    var diagnosticSummary: String {
+        switch self {
+        case .tag3(let windows):
+            let counts = windows.map { String($0.deltasRaw.count) }.joined(separator: "+")
+            let words = windows.map { String(format: "0x%04X", Int($0.unassignedWordRaw)) }.joined(separator: "/")
+            return "Firmware reference: \(counts) signed deltas; additional words \(words)"
+        case .tag6(let fields):
+            let counts = fields.axesRaw.map { String($0.count) }.joined(separator: "/")
+            let counters = fields.axisCounterBytesRaw.map { String($0) }.joined(separator: "/")
+            return "Firmware reference: \(counts) raw axis samples; counter bytes \(counters)"
+        }
+    }
+
     static func decode(_ inner: [UInt8], firmwareSHA256: String) -> Self? {
-        guard firmwareSHA256 == pinnedSHA256, inner.count == 176,
-              inner[0] == 0x2F, inner[1] == 22, inner[14] == 0 else { return nil }
+        guard firmwareSHA256 == pinnedSHA256 else { return nil }
+        return compareToReference(inner)
+    }
+
+    /// Accept only the exact structural family. This does not require a
+    /// device firmware version because it compares bytes to a reference,
+    /// not because the emitting firmware's behavior is established.
+    static func compareToReference(_ inner: [UInt8]) -> Self? {
+        guard inner.count == 176, inner[0] == 0x2F, inner[1] == 22,
+              inner[14] == 0 else { return nil }
         let body = Array(inner[13...])
         func u16(_ offset: Int) -> UInt16 {
             UInt16(body[offset]) | (UInt16(body[offset + 1]) << 8)

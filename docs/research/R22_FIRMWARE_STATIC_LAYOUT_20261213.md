@@ -73,3 +73,15 @@ Five Python tests and three Swift XCTests passed in an isolated local
 Linux build of the new files using synthetic fixtures. Full native iOS
 CI, capture replay and matching IPA reader verification remain pending.
 No firmware binary or private capture is included.
+
+## Native integration follow-up
+
+The exact-shape comparison is now consumed by NativeDeepTelemetry for the
+latest decoded R22 record, with a separate raw summary in the existing
+native diagnostics section. This compares any exact tag-3/tag-6 subversion-0
+record against the pinned reference writer without pretending that the
+record came from that firmware. The original generic windows and physical
+scales are unchanged. Unsupported subversions clear the comparison on a
+newer observation; older observations cannot overwrite the latest record.
+Two new native ingestion regressions exercise these boundaries. The newer
+integration still requires native CI and an actual captured R22 specimen.

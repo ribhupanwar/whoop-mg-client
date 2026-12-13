@@ -55,6 +55,49 @@ final class V22FirmwareStaticEvidenceTests: XCTestCase {
         XCTAssertEqual(fields.opaqueTail, [0xBE, 0xEF])
     }
 
+    func testNativeIngestionPreservesBothTag3InterpretationsAndClearsUnknownLayout() throws {
+        var bytes = fixture(3)
+        set16(0x7FFF, at: 65, in: &bytes)
+        set16(0x8000, at: 117, in: &bytes)
+        bytes[7] = 2
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(bytes))
+        let generic = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
+        XCTAssertEqual(generic.windows.map { $0.deltas.count }, [24, 24])
+        let evidence = try XCTUnwrap(deep.tagged?.firmwareReferenceEvidence)
+        guard case .tag3(let windows) = evidence else { return XCTFail("Missing native tag 3 evidence") }
+        XCTAssertEqual(windows.map { $0.deltasRaw.count }, [23, 23])
+        XCTAssertEqual(windows.map(\.unassignedWordRaw), [0x7FFF, 0x8000])
+        XCTAssertTrue(evidence.diagnosticSummary.contains("23+23"))
+        XCTAssertEqual(deep.v22Frames, 1)
+
+        var older = fixture(6)
+        older[7] = 1
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.tagged?.firmwareReferenceEvidence, evidence)
+        bytes[7] = 3; bytes[14] = 1
+        XCTAssertTrue(deep.ingest(bytes))
+        XCTAssertNil(deep.tagged?.firmwareReferenceEvidence)
+        XCTAssertEqual(deep.unknownV22Frames, 1)
+    }
+
+    func testNativeTag6ComparisonUsesRawSamplesWithoutReplacingMotionScale() throws {
+        var bytes = fixture(6)
+        set16(0xFFFC, at: 18, in: &bytes)
+        bytes.replaceSubrange(168..<176, with: [4, 5, 6, 7, 8, 9, 10, 11])
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(bytes))
+        let evidence = try XCTUnwrap(deep.tagged?.firmwareReferenceEvidence)
+        guard case .tag6(let fields) = evidence else { return XCTFail("Missing native tag 6 evidence") }
+        XCTAssertEqual(fields.axesRaw.map(\.count), [25, 25, 25])
+        XCTAssertEqual(fields.axesRaw[0][0], -4)
+        XCTAssertEqual(fields.axisCounterBytesRaw, [4, 5, 6])
+        XCTAssertEqual(fields.opaqueTail, [10, 11])
+        XCTAssertEqual(deep.tagged?.accelSamplesPerAxis, 25)
+        XCTAssertTrue(evidence.diagnosticSummary.contains("4/5/6"))
+        XCTAssertEqual(deep.v22Frames, 1)
+    }
+
     func testRejectsUnknownProvenanceAndLayout() {
         for tag: UInt8 in [3, 6] {
             var bytes = fixture(tag)

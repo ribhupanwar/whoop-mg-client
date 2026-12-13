@@ -25,6 +25,7 @@ class TestV21GyroRailDiagnostics(unittest.TestCase):
 
         valid = bytearray(1232)
         valid[0] = 0x2F
+        valid[1] = 21
         struct.pack_into("<H", valid, 16, 100)
         struct.pack_into("<H", valid, 622, 99)
         self.assertIsNone(diagnose_v21_rejection(valid))
