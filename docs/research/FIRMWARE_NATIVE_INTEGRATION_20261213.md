@@ -236,3 +236,17 @@ bytewise and consecutive envelopes, corrupt CRCs, incompatible formats,
 invalid and maximum length, explicit timeout, deterministic offline
 pending tails, and unchanged Gen4/AA01 behavior. Windows and capture
 audit integration regression cases are added for full CI.
+
+## CI compatibility repair: gyro rail counter
+
+The first complete six-platform Python matrix on 70954927 reported a
+failure in test_positive_rail_not_counted. Ubuntu 3.11 and Windows 3.11
+logs both show exactly one unexpected failure among 1129 tests (two skips,
+six expected failures). The old gyro_rail_samples API reports only the
+negative startup rail. Preserve that contract, expose gyro_any_rail_samples
+as the union of both signed endpoints, and expose both positive/negative
+counts. The raw decoder's gyro_rail_sample_count still counts both rails.
+The live Windows aggregate now publishes legacy negative, positive and
+any-endpoint counts separately. Regression assertions preserve the original
+negative-only behavior and cover a mixed-endpoint vector without double
+counting. No scale or physiological formula change. New head CI required.

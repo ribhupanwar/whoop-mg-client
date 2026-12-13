@@ -521,7 +521,7 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
         if decoded_triple != expected:
             mismatches += 1
 
-    gyro_rail_samples = 0
+    gyro_any_rail_samples = 0
     gyro_negative_rail_samples = 0
     gyro_positive_rail_samples = 0
     for idx, decoded_triple in enumerate(imu.gyro_dps):
@@ -532,7 +532,7 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
             for axis in range(3)
         ]
         if any(val in (-32768, 32767) for val in raw_axes):
-            gyro_rail_samples += 1
+            gyro_any_rail_samples += 1
         if -32768 in raw_axes:
             gyro_negative_rail_samples += 1
         if 32767 in raw_axes:
@@ -560,7 +560,9 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
     )
     return {
         "raw_verify_mismatches": mismatches,
-        "gyro_rail_samples": gyro_rail_samples,
+        # Keep the legacy startup-negative vector counter stable.
+        "gyro_rail_samples": gyro_negative_rail_samples,
+        "gyro_any_rail_samples": gyro_any_rail_samples,
         "gyro_negative_rail_samples": gyro_negative_rail_samples,
         "gyro_positive_rail_samples": gyro_positive_rail_samples,
         "accel_rail_sample_count": imu.accel_rail_sample_count,
@@ -754,7 +756,9 @@ class BridgeState:
     imu_type43_legacy_partial_frames: int = 0
     imu_type43_samples: int = 0
     imu_type43_gyro_samples: int = 0
-    imu_type43_gyro_rail_samples: int = 0
+    imu_type43_gyro_rail_samples: int = 0  # legacy negative-rail count
+    imu_type43_gyro_any_rail_samples: int = 0
+    imu_type43_gyro_positive_rail_samples: int = 0
     imu_type43_raw_verify_mismatches: int = 0
     imu_type43_accel_mag_min_g: float | None = None
     imu_type43_accel_mag_max_g: float | None = None
@@ -1054,6 +1058,8 @@ class BridgeState:
                 raw_check = verify_v21_raw_bytes(inner, imu)
                 self.imu_type43_raw_verify_mismatches += raw_check["raw_verify_mismatches"]
                 self.imu_type43_gyro_rail_samples += raw_check["gyro_rail_samples"]
+                self.imu_type43_gyro_any_rail_samples += raw_check["gyro_any_rail_samples"]
+                self.imu_type43_gyro_positive_rail_samples += raw_check["gyro_positive_rail_samples"]
                 mag_min = raw_check["accel_mag_min_g"]
                 mag_max = raw_check["accel_mag_max_g"]
                 if mag_min is not None:
@@ -1281,6 +1287,8 @@ class BridgeState:
             "imu_type43_samples": self.imu_type43_samples,
             "imu_type43_gyro_samples": self.imu_type43_gyro_samples,
             "imu_type43_gyro_rail_samples": self.imu_type43_gyro_rail_samples,
+            "imu_type43_gyro_any_rail_samples": self.imu_type43_gyro_any_rail_samples,
+            "imu_type43_gyro_positive_rail_samples": self.imu_type43_gyro_positive_rail_samples,
             "imu_type43_raw_verify_mismatches": self.imu_type43_raw_verify_mismatches,
             "imu_type43_accel_mag_min_g": self.imu_type43_accel_mag_min_g,
             "imu_type43_accel_mag_max_g": self.imu_type43_accel_mag_max_g,
@@ -1718,7 +1726,9 @@ class WhoopWindowsBridgeSession:
                     f"rej43={self.state.imu_type43_rejected_frames} "
                     f"accel_only={self.state.imu_type43_accel_only_frames} "
                     f"(accel={self.state.imu_type43_samples}, gyro={self.state.imu_type43_gyro_samples}, "
-                    f"rail={self.state.imu_type43_gyro_rail_samples}, mismatches={self.state.imu_type43_raw_verify_mismatches}) "
+                    f"negative_rail={self.state.imu_type43_gyro_rail_samples}, "
+                    f"any_rail={self.state.imu_type43_gyro_any_rail_samples}, "
+                    f"mismatches={self.state.imu_type43_raw_verify_mismatches}) "
                     f"type51={self.state.imu_type51_frames} type52={self.state.imu_type52_frames} "
                     f"v21_hist={self.state.imu_v21_hist_frames}"
                 )

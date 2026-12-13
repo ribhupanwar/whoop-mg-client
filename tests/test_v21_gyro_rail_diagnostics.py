@@ -66,7 +66,8 @@ class TestV21GyroRailDiagnostics(unittest.TestCase):
         self.assertEqual(decoded.gyro_rail_sample_count, 2)
         self.assertTrue(decoded.raw_metadata.writer_fixed_fields_match)
         result = verify_v21_raw_bytes(bytes(raw), decoded)
-        self.assertEqual(result["gyro_rail_samples"], 2)
+        self.assertEqual(result["gyro_rail_samples"], 2)  # legacy negative-only
+        self.assertEqual(result["gyro_any_rail_samples"], 2)
         self.assertEqual(result["gyro_negative_rail_samples"], 2)
         self.assertEqual(result["gyro_positive_rail_samples"], 1)
         raw[626] = 1
