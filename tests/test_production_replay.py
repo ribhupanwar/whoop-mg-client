@@ -446,8 +446,10 @@ class ProductionReplayTests(unittest.TestCase):
         struct.pack_into("<h", tag3, 71, 32767)
         known9 = r22(9, 0, 5, 2)
         struct.pack_into("<h", known9, 27, 32767)
+        known6 = r22(6, 0, 0, 6)
+        known6[173] = 0xAB  # retain unexpected high byte, do not reject
         frames = [tag3, known9, r22(8, 0, 0, 3),
-                  r22(3, 1, 0, 4), r22(9, 0, 6, 5), r22(6, 0, 0, 6)]
+                  r22(3, 1, 0, 4), r22(9, 0, 6, 5), known6]
         coverage = V22LayoutCoverage()
         for frame in frames:
             record = decode_v22(bytes(frame))
@@ -460,6 +462,10 @@ class ProductionReplayTests(unittest.TestCase):
             "opaque_reasons": {"unsupported_queued_channel": 1,
                                "unsupported_subversion": 1, "unsupported_tag": 1},
             "ambiguous_optical_windows": 3,
+            "tag6_raw_layout": {
+                "frames": 1, "raw_axis_samples": 75,
+                "suffix_high_byte_nonzero_frames": 1,
+            },
             "tag3_firmware_layout_candidate": {
                 "frames": 1, "writer_candidate_samples": 48,
                 "unwritten_nonzero_words": 0, "unwritten_rail_words": 0,
