@@ -449,6 +449,46 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(restored.frames, 4)
     }
 
+    func testFirmwareClassifierEvidenceTracksRRWithoutGatingDecoder() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[32] = 239
+        inner[15] = 1
+        inner[16] = 0xE8; inner[17] = 0x03
+        inner[100] = 35; inner[101] = 34
+        let original = V18Decoder.decode(inner)
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[32] = 240
+        inner[15] = 0
+        inner[100] = 0x80
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[32] = 255
+        inner[15] = 1
+        inner[100] = 35
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let reference = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"]?.v18FirmwareReference)
+        let classifier = try XCTUnwrap(reference.classifier)
+        XCTAssertEqual(classifier.frames, 3)
+        XCTAssertEqual(classifier.countsByCode, [239: 1, 240: 1, 255: 1])
+        XCTAssertEqual(classifier.below240.framesWithDeclaredRRInRange, 1)
+        XCTAssertEqual(classifier.atLeast240.framesWithDeclaredRRInRange, 1)
+        XCTAssertEqual(classifier.atLeast240.framesWithBothPSNRAvailable, 1)
+        XCTAssertEqual(V18Decoder.decode(inner)?.rrIntervalsMS, original?.rrIntervalsMS)
+
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "classifier")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.classifier)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.classifier?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
