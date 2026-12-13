@@ -162,6 +162,51 @@ OWNER_FIELDS = {
 }
 
 
+
+def parent_context_index(image, desc, limit=12):
+    """Resolve direct named context parents, not chained-fixup pointers.
+
+    A qualified name is useful for distinguishing generated response models
+    from actual local inference types. An unresolved/indirect parent must
+    not be guessed from the nearest module name.
+    """
+    chain, seen = [], {desc}
+    current = desc
+    for _ in range(limit):
+        p = image.locate(current + 4, 4)
+        if p is None:
+            return {"parents": chain, "status": "unmapped_parent_field"}
+        rel = i32(image.data, p)
+        if rel == 0:
+            return {"parents": chain, "status": "complete" if chain and chain[-1]["kind"] == 0 else "no_module"}
+        if rel & 1:
+            return {"parents": chain, "status": "indirect_parent_unresolved"}
+        parent = current + 4 + rel
+        if parent in seen:
+            return {"parents": chain, "status": "parent_cycle"}
+        q = image.locate(parent, 12)
+        if q is None:
+            return {"parents": chain, "status": "unmapped_parent"}
+        kind = u32(image.data, q) & 31
+        # Module, protocol, class, struct and enum share this name slot.
+        # Extensions/anonymous contexts have different layouts.
+        if kind not in (0, 3, 16, 17, 18):
+            return {"parents": chain, "status": "unsupported_parent_kind"}
+        name_va = image.relative(parent + 8)
+        name = image.identifier(name_va) if name_va is not None else None
+        if not name:
+            return {"parents": chain, "status": "unresolved_parent_name"}
+        chain.append({"name": name, "kind": kind, "descriptor_va": hex(parent)})
+        seen.add(parent)
+        current = parent
+        if kind == 0:
+            # A Swift module context must terminate the chain.
+            if i32(image.data, q + 4) != 0:
+                return {"parents": chain, "status": "nonterminal_module"}
+            return {"parents": chain, "status": "complete"}
+    return {"parents": chain, "status": "parent_depth_limit"}
+
+
 def type_index(image):
     rows, owner_rows = [], []
     records = unresolved = matched = owners_matched = field_records_examined = 0
@@ -227,7 +272,11 @@ def type_index(image):
             executable = accessor is not None and any(
                 sec2 == "__text" and start <= accessor < start + length
                 for _, sec2, start, length, _ in image.sections)
+            context = parent_context_index(image, desc)
+            qualified = (".".join([p["name"] for p in reversed(context["parents"])] + [name])
+                         if context["status"] == "complete" else None)
             row = {"type_name": name, "kind": kind, "descriptor_va": hex(desc),
+                   "parent_context": context, "qualified_type_name": qualified,
                    "accessor_candidate_va": hex(accessor) if executable else None,
                    "field_descriptor_va": hex(fields) if fields is not None else None,
                    "field_count": field_total, "field_identifiers": field_names}
@@ -313,7 +362,7 @@ def audit(path, field_owners_only=False):
         models = model_inventory(z)
     types = type_index(image)
     if field_owners_only:
-        return {"format": "STRAP_IPA_ACTIVITY_FIELD_OWNERS_V1",
+        return {"format": "STRAP_IPA_ACTIVITY_FIELD_OWNERS_V2",
                 "program_sha256": digest, "binary_uuid": image.uuid,
                 "swift_types": {k: v for k, v in types.items() if k != "candidates"},
                 "call_chain_verified": False,
@@ -321,7 +370,7 @@ def audit(path, field_owners_only=False):
     strings = string_index(image)
     targets = {int(row["string_va"], 16) for group in strings.values()
                for row in group["candidates"]}
-    return {"format": "STRAP_IPA_ACTIVITY_INDEX_V2", "program_sha256": digest,
+    return {"format": "STRAP_IPA_ACTIVITY_INDEX_V3", "program_sha256": digest,
             "binary_uuid": image.uuid, "binary_bytes": len(data), "cryptid": image.cryptid,
             "model_assets": models, "strings": strings, "swift_types": types,
             "direct_reference_candidates": adjacent_reference_index(image, targets),
