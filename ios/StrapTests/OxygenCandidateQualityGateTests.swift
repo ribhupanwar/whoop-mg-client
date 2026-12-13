@@ -10,7 +10,9 @@ final class OxygenCandidateQualityGateTests: XCTestCase {
 
     /// A worn record at `second` with an optional in-band candidate and signed PSNR.
     private func record(_ second: Int, pct: Int? = nil, kind: Spo2CandidateKind? = nil,
-                        raw: Int? = nil, psnrA: Int? = 40, motion: Double? = 0.01) -> V18Sample {
+                        raw: Int? = nil, psnrA: Int? = 40, motion: Double? = 0.01,
+                        statusWord: Int? = nil, statusWord1: Int? = nil,
+                        statusWord2: Int? = nil) -> V18Sample {
         let resolvedKind = kind ?? (pct == nil ? .absent : .pct)
         return V18Sample(
             header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(second),
@@ -21,7 +23,8 @@ final class OxygenCandidateQualityGateTests: XCTestCase {
             spo2CandidateRaw: raw ?? pct,
             spo2CandidatePct: pct,
             spo2CandidateKind: resolvedKind,
-            psnrA: psnrA
+            psnrA: psnrA,
+            statusWord: statusWord, statusWord1: statusWord1, statusWord2: statusWord2
         )
     }
 
@@ -36,6 +39,21 @@ final class OxygenCandidateQualityGateTests: XCTestCase {
         XCTAssertEqual(candidate, 90.0, accuracy: 1e-9)
         XCTAssertEqual(evidence.candidateMedian, 90.0)
         XCTAssertEqual(evidence.acceptedWindowSeconds, 10)
+    }
+
+    func testAllChannelSaturationDisqualifiesCandidateAndConflictingReplay() {
+        let clear = (0..<5).map { record($0, pct: 94,
+            statusWord: 0x0B40, statusWord1: 0x0C01, statusWord2: 0x0C06) }
+        XCTAssertEqual(OxygenHighSignalEvidence.calculate(clear).candidateMedian, 94)
+        let clipped = (5..<10).map { record($0, pct: 99,
+            statusWord: 0x2B40, statusWord1: 0x0C01, statusWord2: 0x0C06) }
+        let report = OxygenHighSignalEvidence.calculate(clear + clipped)
+        XCTAssertEqual(report.candidateMedian, 94)
+        XCTAssertEqual(report.acceptedSeconds, 5)
+        let conflict = record(2, pct: 94, statusWord: 0x2B40,
+            statusWord1: 0x0C01, statusWord2: 0x0C06)
+        XCTAssertNil(OxygenHighSignalEvidence.calculate(clear + [conflict]).candidateMedian)
+        XCTAssertEqual(OxygenHighSignalEvidence.calculate(clear + [conflict]).acceptedSeconds, 4)
     }
 
     func testNegativeSignedPSNRIsRejectedNotReinterpretedAsHighQuality() {
