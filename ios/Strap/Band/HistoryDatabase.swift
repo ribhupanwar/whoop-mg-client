@@ -529,8 +529,26 @@ final class HistoryDatabase {
     }
 
     static func quickCheckIntegrity(at databaseURL: URL) -> (ok: Bool, isCorruption: Bool, errorCode: Int32) {
+        let fm = FileManager.default
+        let hasWAL = fm.fileExists(atPath: databaseURL.path + "-wal")
+        let hasSHM = fm.fileExists(atPath: databaseURL.path + "-shm")
         var handle: OpaquePointer?
-        let openRC = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        let openRC: Int32
+        if !hasWAL && !hasSHM {
+            // A cleanly checkpointed WAL database without -wal/-shm sidecars cannot
+            // allocate -shm under SQLITE_OPEN_READONLY; inspect the main file immutably.
+            var escaped = databaseURL.path.replacingOccurrences(of: "%", with: "%25")
+            escaped = escaped.replacingOccurrences(of: "?", with: "%3F")
+            escaped = escaped.replacingOccurrences(of: "#", with: "%23")
+            openRC = sqlite3_open_v2(
+                "file:\(escaped)?immutable=1",
+                &handle,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+                nil
+            )
+        } else {
+            openRC = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        }
         defer { if let handle { sqlite3_close(handle) } }
         guard openRC == SQLITE_OK, let handle else {
             return (false, openRC == SQLITE_CORRUPT || openRC == SQLITE_NOTADB, openRC)

@@ -67,7 +67,8 @@ final class SyncThroughputBenchmarkTests: XCTestCase {
         if let output = env["STRAP_BENCH_OUTPUT"], !output.isEmpty {
             let folder = URL(fileURLWithPath: output, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let file = folder.appendingPathComponent("\(name)-\(metrics["records"] ?? 0).json")
+            let recordsLabel = (metrics["records"] as? Int).map(String.init) ?? "0"
+            let file = folder.appendingPathComponent("\(name)-\(recordsLabel).json")
             try data.write(to: file, options: .atomic)
         }
     }
@@ -158,15 +159,17 @@ final class SyncThroughputBenchmarkTests: XCTestCase {
                 }
                 let fileSizes = HistoryDatabase.databaseFileSizes(at: url)
                 latencies.sort()
+                let persistedPerSecond: Double = timed > 0 ? Double(written) / timed : 0
+                let txLatencyMsMax: Double = latencies.last ?? 0
                 try record("durable_persistence", [
                     "records": records, "written": written, "stored": stored,
                     "completed": written == records, "stopReason": stopReason,
                     "batchSize": batchSize,
-                    "persistedPerSecond": timed > 0 ? Double(written) / timed : 0,
+                    "persistedPerSecond": persistedPerSecond,
                     "wallSeconds": wallSeconds, "cpuSeconds": after.cpuSeconds - before.cpuSeconds,
                     "txLatencyMsP50": percentile(latencies, 0.50),
                     "txLatencyMsP95": percentile(latencies, 0.95),
-                    "txLatencyMsMax": latencies.last ?? 0,
+                    "txLatencyMsMax": txLatencyMsMax,
                     "processPeakResidentMB": Double(after.peakResidentBytes) / 1_048_576,
                     "databaseMB": Double(fileSizes.databaseBytes) / 1_048_576,
                     "walMB": Double(fileSizes.walBytes) / 1_048_576

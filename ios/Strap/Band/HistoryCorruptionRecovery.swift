@@ -174,6 +174,15 @@ enum HistoryCorruptionRecovery {
             guard step == SQLITE_ROW,
                   sqlite3_wal_checkpoint_v2(handle, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil) == SQLITE_OK
             else { throw failed }
+            // Reset staged header out of WAL before atomic rename so read-only
+            // validators never fail looking for unpromoted sidecars; HistoryDatabase
+            // re-enables WAL on next open.
+            var modeStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "PRAGMA journal_mode=DELETE;", -1, &modeStmt, nil) == SQLITE_OK,
+               let modeStmt {
+                _ = sqlite3_step(modeStmt)
+                sqlite3_finalize(modeStmt)
+            }
         }
         let log = URL(fileURLWithPath: staged.path + "-wal")
         if FileManager.default.fileExists(atPath: log.path) {
