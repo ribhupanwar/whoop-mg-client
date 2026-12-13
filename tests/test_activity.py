@@ -1,6 +1,7 @@
 """Tests for automatic run/walk/workout session detection."""
 
 import unittest
+from types import SimpleNamespace
 
 from whoop.activity import (
     COMPARISON_MIN_SESSION_S,
@@ -108,6 +109,26 @@ class TestDetectActivities(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertAlmostEqual(sessions[0].minutes, 22.0, places=6)
         self.assertEqual(sessions[0].kind, "run")
+
+    def test_confirmed_sleep_is_a_hard_activity_boundary_even_for_short_gap(self):
+        first = stream(0, 360, 145, accel=0.4, spm=180)
+        second = stream(420, 360, 145, accel=0.4, spm=180, step0=1080)
+        sleep = SimpleNamespace(start_unix=360, end_unix=419)
+        separate = detect_activities(first) + detect_activities(second)
+        self.assertEqual(len(separate), 2)
+        self.assertEqual(
+            detect_activities(first + second, sleep_periods=[sleep]), separate
+        )
+        self.assertTrue(all(
+            s.end_unix < sleep.start_unix or s.start_unix > sleep.end_unix
+            for s in separate
+        ))
+
+    def test_short_bouts_cannot_borrow_confirmation_across_confirmed_sleep(self):
+        first = stream(0, 210, 145, accel=0.4, spm=180)
+        second = stream(240, 210, 145, accel=0.4, spm=180, step0=630)
+        sleep = SimpleNamespace(start_unix=210, end_unix=239)
+        self.assertEqual(detect_activities(first + second, sleep_periods=[sleep]), [])
 
     def test_resting_cadence_byte_does_not_create_a_session(self):
         rows = stream(0, 1800, 70, accel=0.02, cadence=106)

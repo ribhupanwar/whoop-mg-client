@@ -88,6 +88,44 @@ enum ActivityDetect {
         let ordered = bySecond.values.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else { return [] }
 
+        // A confirmed sleep interval is a hard activity boundary, not a
+        // traffic-light/rest-set pause. Removing sleep samples alone leaves
+        // adjacent awake records that gap closing can stitch across sleep.
+        // Analyze each awake segment independently, including cadence,
+        // baseline latching and sustained-evidence confirmation.
+        var segmentStarts = [0]
+        if !sleepPeriods.isEmpty {
+            for index in ordered.indices.dropFirst() {
+                let previous = ordered[index - 1].unix
+                let current = ordered[index].unix
+                if sleepPeriods.contains(where: {
+                    $0.startUnix <= $0.endUnix &&
+                    $0.startUnix <= current && $0.endUnix >= previous
+                }) {
+                    segmentStarts.append(index)
+                }
+            }
+        }
+        func analyze(_ rows: [V18Sample]) -> [ActivitySession] {
+            detectAwakeSegment(rows, minimumDurationS: minimumDurationS,
+                               restingHR: restingHR, maxHR: maxHR, onDecision: onDecision)
+        }
+        guard segmentStarts.count > 1 else { return analyze(ordered) }
+        var sessions: [ActivitySession] = []
+        segmentStarts.append(ordered.count)
+        for (start, end) in zip(segmentStarts, segmentStarts.dropFirst()) {
+            sessions.append(contentsOf: analyze(Array(ordered[start..<end])))
+        }
+        return suppressDuplicates(sessions)
+    }
+
+    private static func detectAwakeSegment(
+        _ ordered: [V18Sample],
+        minimumDurationS: Int,
+        restingHR: Double?,
+        maxHR: Double?,
+        onDecision: ((ActivityDecision) -> Void)?
+    ) -> [ActivitySession] {
         let rates = (0..<ordered.count).map { StepCounter.rate(ordered, at: $0) }
         let baselines = baselineHRs(ordered)
 

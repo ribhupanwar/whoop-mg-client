@@ -346,6 +346,29 @@ final class StepDrivenDetectTests: XCTestCase {
         XCTAssertEqual(sessions[1].startUnix, 4_260)
     }
 
+    func testConfirmedSleepIsAHardActivityBoundaryEvenForShortGap() {
+        let first = (0..<360).map { sample($0, hr: 145, steps: $0 * 3, gait: nil) }
+        let second = (0..<360).map {
+            sample(420 + $0, hr: 145, steps: 1080 + $0 * 3, gait: nil)
+        }
+        let sleep = SleepPeriod(startUnix: 360, endUnix: 419,
+                                quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        let separate = ActivityDetect.detect(first) + ActivityDetect.detect(second)
+        XCTAssertEqual(separate.count, 2)
+        XCTAssertEqual(ActivityDetect.detect(first + second, sleepPeriods: [sleep]), separate)
+        XCTAssertTrue(separate.allSatisfy { $0.endUnix < sleep.startUnix || $0.startUnix > sleep.endUnix })
+    }
+
+    func testShortBoutsCannotBorrowConfirmationAcrossConfirmedSleep() {
+        let first = (0..<210).map { sample($0, hr: 145, steps: $0 * 3, gait: nil) }
+        let second = (0..<210).map {
+            sample(240 + $0, hr: 145, steps: 630 + $0 * 3, gait: nil)
+        }
+        let sleep = SleepPeriod(startUnix: 210, endUnix: 239,
+                                quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        XCTAssertTrue(ActivityDetect.detect(first + second, sleepPeriods: [sleep]).isEmpty)
+    }
+
     func testMissingHourDoesNotJoinTwoShortWalksIntoOneWorkout() {
         var samples = walk(seconds: 120)
         samples += (0..<120).map { sample(3600 + $0, hr: 135, steps: 240 + $0 * 2, gait: nil) }

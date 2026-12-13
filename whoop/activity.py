@@ -157,6 +157,9 @@ def detect_activities(
     if minimum_duration_s <= 0:
         return []
 
+    # Materialize once so both filtering and boundary checks see the same
+    # confirmed intervals, even when the caller passes an iterator.
+    sleep_periods = tuple(sleep_periods)
     # Choose one record per timestamp (deduplicate)
     by_second: dict[int, V18Sample] = {}
     for sample in samples:
@@ -184,6 +187,30 @@ def detect_activities(
     if not ordered:
         return []
 
+    # Confirmed sleep is a hard boundary, not an ordinary workout pause.
+    # Do not share cadence, baseline latching or sustained evidence across it.
+    starts = [0]
+    if sleep_periods:
+        for i in range(1, len(ordered)):
+            previous, current = ordered[i - 1].unix, ordered[i].unix
+            if any(
+                p.start_unix <= p.end_unix
+                and p.start_unix <= current and p.end_unix >= previous
+                for p in sleep_periods
+            ):
+                starts.append(i)
+    if len(starts) == 1:
+        return _detect_awake_segment(ordered, minimum_duration_s)
+    starts.append(len(ordered))
+    sessions = []
+    for start, end in zip(starts, starts[1:]):
+        sessions.extend(_detect_awake_segment(ordered[start:end], minimum_duration_s))
+    return suppress_duplicates(sessions)
+
+
+def _detect_awake_segment(
+    ordered: list[V18Sample], minimum_duration_s: int
+) -> list[ActivitySession]:
     rates = [_step_rate(ordered, i) for i in range(len(ordered))]
     baselines = _baseline_hrs(ordered)
 
