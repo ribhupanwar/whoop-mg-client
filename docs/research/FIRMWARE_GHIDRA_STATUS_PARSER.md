@@ -28,3 +28,17 @@ landed on implausible reset/exception instructions; the runtime mapping is
 unverified. The installed firmware function/xref calls returned busy.
 No packet-field semantics, firmware URLs, download authority, production
 decoder changes, or authorization to install have been established.
+
+## Xref follow-up
+
+A complete refs query later returned query_failed despite exit 0 and two
+Ghidra UNCONDITIONAL_CALL records. The project opened by this query is
+Maverick 50.41.1.0, not the owner's restored 50.44.1.0 firmware. The
+companion parse_references function in tools/firmware_ghidra_refs.py
+accepts only complete hash-matched frames bound to the queried address;
+it identifies addresses as Ghidra import addresses, not runtime addresses.
+Use the actual process stdout and pinned digest. Keep raw pointer candidates
+separate. The function-query diagnostic was truncated, so no function
+output parser or serializer mapping is asserted.
+
+Local exact-file regression: python -m unittest tests.test_firmware_ghidra_status tests.test_firmware_ghidra_refs
