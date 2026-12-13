@@ -76,3 +76,56 @@ physiological score logic without the serializer and matching physical evidence.
 Further work: trace the complete output structure consumers in the rebased
 project, then verify packet wrapper and actual captures. No calibrated SpO2,
 respiration, sleep-stage or motion estimate is newly claimed.
+
+## Follow-up: tag 3 candidate sample-count discrepancy
+
+Complete decompilation of file 0x688dc (static mapped address 0xb18dc)
+sets tag 3/subversion 0, writes anchors at body +2 and +0x36, and uses two
+23-iteration signed-difference loops. Independent Thumb checks:
+
+- 0x68920..0x68946: subtract adjacent selected signed 32-bit inputs,
+  clamp, store a halfword at body +6 + 2*i; compare loop counter with
+  0x17 (23), advance source by eight bytes.
+- 0x68950..0x68976: same 23-iteration pattern, second array at body +0x3a.
+- 0x68978..0x68992: copy five 32-bit words at body +0x6a,
+  +0x6e, +0x72, +0x76, +0x7a.
+- 0x68996..0x689ba: copy three 16-bit metadata words at body +0x7e,
+  +0x80, +0x82 and two bytes at +0x84/+0x85.
+
+The existing reference-based tag-3 decoder uses 24 deltas per anchor.
+For this writer's layout the 24th read would consume body +52/+104
+(inner +65/+117), neither written by the inspected routine. Those two
+halfwords must remain independent raw evidence, not presumed zero,
+fresh or valid samples. A rail in such a word would otherwise appear as
+an ambiguous final delta. The writer may use a preexisting buffer;
+we have not demonstrated the outer record dispatch or equivalence across
+firmware 50.41.1.0 and the physical band's 50.44.1.0.
+
+| Candidate field | Inner offsets | Width |
+| --- | --- | --- |
+| Window A anchor | 15..18 | i32 LE |
+| Window A deltas | 19..64 | 23 i16 LE |
+| Unwritten word A | 65..66 | u16 LE, raw |
+| Window B anchor | 67..70 | i32 LE |
+| Window B deltas | 71..116 | 23 i16 LE |
+| Unwritten word B | 117..118 | u16 LE, raw |
+| Signal words | 119..138 | 5 u32 LE, raw |
+| Metadata words | 139..144 | 3 u16 LE, raw |
+| Flags | 145..146 | 2 u8, raw |
+| Unwritten tail | 147..175 | 29 opaque bytes |
+
+Implementation: add an independent firmware-layout candidate to Python
+and Swift record readers. Existing tagged_fields / taggedFields stays
+unchanged, including all legacy consumer behavior. Attributed archive-copy
+coverage now counts writer-candidate frames/samples and nonzero/rail-valued
+unwritten words separately; the legacy ambiguous-window statistic retains
+its original meaning. No changes to score recipes, wire acceptance or raw
+storage. The candidate is not a version-negotiated production decoder.
+
+Validation: all three new Python synthetic tests ran successfully in an
+isolated wrapper containing the new property and coverage logic; the
+test file blob hash was independently matched to the pushed repository
+(320abc9d7187a03981b01ce6f2844a5d70718c7b). An isolated Swift compile and
+15 assertions also passed. Neither constitutes a complete repository
+test run or native iOS build. Full CI and matching-version physical
+validation are pending.
