@@ -219,7 +219,7 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         band.setBackgroundSyncCompletionForTesting { firstBgResult = $0 }
         band.beginAuthenticatedHistoricalDrainForTesting()
         band.feedHistoricalDataChunkForTesting(Data(historyStart + phantomHeader + v18Frame + historyEnd))
-        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyComplete, 0])
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, 0x03, 0])
 
         let deadline = Date().addingTimeInterval(5)
         while firstBgResult == nil && Date() < deadline {
@@ -230,7 +230,7 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
             band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
             "Ambiguous phantom framing must NEVER emit destructive 0x17 trim ACK"
         )
-        XCTAssertTrue(band.hasIncompleteHistory)
+        XCTAssertTrue(band.hasIncompleteHistoryForContract)
         XCTAssertGreaterThan(band.corruptFrameCountForContract, 0)
 
         let captureFiles = try FileManager.default.contentsOfDirectory(at: captures, includingPropertiesForKeys: [.fileSizeKey])
@@ -244,7 +244,7 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         // Clean replay pass recovers cleanly without frame drops and persists the sample.
         band.beginAuthenticatedHistoricalDrainForTesting()
         band.feedHistoricalDataChunkForTesting(Data(historyStart + v18Frame + historyEnd))
-        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyComplete, 0])
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, 0x03, 0])
         let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
         let replayDeadline = Date().addingTimeInterval(5)
         while ((try? db.samples(from: Int(unix), through: Int(unix)).count) ?? 0) == 0 && Date() < replayDeadline {
