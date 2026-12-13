@@ -168,3 +168,31 @@ unrelated owner names and invalid record spans. The focused owner scan
 and updated test suite have not yet been executed on the PC. Existing
 V1 PR algorithm-freeze passed; tests were queued. No production model,
 metrics or historical storage changed.
+
+
+### Follow-up: owner provenance and remaining source boundary
+
+The owner-run V1 index and complete decompilation of 0x106ac0640 were
+independently reread. The Ghidra cross-reference result returned two
+UNCONDITIONAL_CALL instructions, 0x106ac0564 and 0x106ac0614, plus one
+imported data reference. Neither caller has an indexed containing function
+in the returned xrefs. Subsequent caller lookup failed because the PC
+tunnel did not poll. No new executable general-sport classifier claim
+is supported.
+
+As a sizing hypothesis only, 9,800 bytes of centroid class data could
+hold 2,450 four-byte labels, and 2,508,800 centroid bytes would then
+hold 2,450 rows of 256 Float32 values. The exact dimensions and encoding
+must be validated from the loader; file-size arithmetic is not model
+metadata.
+
+The field-owner index now includes the validated direct Swift parent
+context chain and a qualified type name only when that chain terminates
+at a module. Unmapped, unsupported, cyclic or indirect parents are
+explicitly unresolved. This helps distinguish generated API response
+types from exercise model types without interpreting reflection field
+names as callable methods. Two additional synthetic regression methods
+were added. The new report format is STRAP_IPA_ACTIVITY_FIELD_OWNERS_V2
+(focused scan) or STRAP_IPA_ACTIVITY_INDEX_V3 (full scan). Updated tests
+and focused PC scan remain pending. No model files or production scoring
+changes.
