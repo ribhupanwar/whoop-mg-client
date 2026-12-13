@@ -64,6 +64,33 @@ class TestFraming(unittest.TestCase):
         self.assertTrue(GEN5_PROFILE.header_valid(bytes(frame)))
         self.assertIsNotNone(parse_frame(bytes(frame), GEN5_PROFILE))
 
+    def test_maximum_valid_envelope_matches_streaming_parser(self):
+        for profile in (GEN4_PROFILE, GEN5_PROFILE):
+            with self.subTest(profile=profile.name):
+                inner = bytes(65532 - profile.header_len - 4)
+                frame = build_frame(inner, profile)
+                self.assertEqual(len(frame), 65532)
+                self.assertEqual(parse_frame(frame, profile), inner)
+                self.assertEqual(FrameReassembler(profile).feed(frame), [inner])
+                with self.assertRaises(ValueError):
+                    build_frame(inner + b"\x00", profile)
+
+    def test_crc_valid_oversized_frame_rejected_by_direct_and_streaming_parsers(self):
+        for profile in (GEN4_PROFILE, GEN5_PROFILE):
+            with self.subTest(profile=profile.name):
+                inner = bytes(65536 - profile.header_len - 4)
+                # Construct invalid wire input without going through the guarded builder.
+                frame = profile.build_header(len(inner) + 4) + inner + crc32(inner).to_bytes(4, "little")
+                self.assertEqual(len(frame), 65536)
+                self.assertIsNone(parse_frame(frame, profile))
+                good = build_frame(b"next", profile)
+                self.assertEqual(FrameReassembler(profile).feed(frame + good), [b"next"])
+
+    def test_empty_gen5_builder_rejected_gen4_unchanged(self):
+        with self.assertRaises(ValueError):
+            build_frame(b"", GEN5_PROFILE)
+        self.assertEqual(parse_frame(build_frame(b"", GEN4_PROFILE), GEN4_PROFILE), b"")
+
     def test_corrupt_payload_is_rejected(self):
         frame = bytearray(build_frame(b"\x28\x00\x01\x02\x03", GEN5_PROFILE))
         frame[-1] ^= 0xFF
