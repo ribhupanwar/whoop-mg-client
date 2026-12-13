@@ -46,7 +46,10 @@ final class HistoryNotificationDecoder {
             let bad = self.reassembler.badFrames
             let unsupported = self.reassembler.unsupportedFormatHeaders
             let frames = self.reassembler.feed(data, now: arrival).map { bytes in
-                Frame(bytes: bytes, sample: V18Decoder.decode(bytes))
+                let sample = Gen5ProtocolGates.isHistoricalPacket(bytes)
+                    ? V18Decoder.decode(bytes)
+                    : nil
+                return Frame(bytes: bytes, sample: sample)
             }
             let output = Result(frames: frames, dropped: self.reassembler.droppedBytes - dropped,
                 bad: self.reassembler.badFrames - bad, unsupportedHeaders: self.reassembler.unsupportedFormatHeaders - unsupported)

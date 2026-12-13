@@ -128,6 +128,22 @@ struct FrameReassemblerDiagnostics: Equatable {
     var bufferOverflows: Int = 0
     var fragmentedHeadersRecovered: Int = 0
     var scanStepLimitHits: Int = 0
+    var truncatedFramesLost: Int = 0
+}
+
+enum Gen5ProtocolGates {
+    /// OpenStrap/protocol#109: reject non-historical (non-0x2F) packet types inside
+    /// a historical stream before revision-specific field decoders touch them.
+    static func isHistoricalPacket(_ inner: [UInt8]) -> Bool {
+        guard let first = inner.first else { return false }
+        return first == 0x2F
+    }
+
+    /// OpenStrap/protocol#103: Type 0x2B (43) realtime payload is not a valid 1 Hz HR
+    /// carrier; reject undersized (< 4 bytes) or non-0x2B frames from research decoders.
+    static func isValidRealtime43Packet(_ inner: [UInt8]) -> Bool {
+        inner.count >= 4 && inner[0] == 0x2B
+    }
 }
 
 final class FrameReassembler {
@@ -139,9 +155,15 @@ final class FrameReassembler {
     let maxBufferBytes: Int
     let partialFrameTimeoutSeconds: TimeInterval
     let maxScanStepsPerChunk: Int
+    /// OpenStrap/protocol#110: opt-in phantom-header give-up resync. When enabled, a
+    /// complete CRC-verified frame buffered behind an incomplete/phantom header is
+    /// recovered instead of waiting for partial timeout, and `truncatedFramesLost`
+    /// increments so callers refuse to trim the affected burst.
+    let giveUpTruncatedFrames: Bool
 
     private(set) var droppedBytes = 0
     private(set) var badFrames = 0
+    private(set) var truncatedFramesLost = 0
     // Header-CRC-valid unknown format observations only. Their length and
     // payload semantics are deliberately not interpreted as format 1.
     private(set) var unsupportedFormatHeaders = 0
@@ -150,11 +172,13 @@ final class FrameReassembler {
     init(
         maxBufferBytes: Int = 262_144,
         partialFrameTimeoutSeconds: TimeInterval = 12.0,
-        maxScanStepsPerChunk: Int = 8_192
+        maxScanStepsPerChunk: Int = 8_192,
+        giveUpTruncatedFrames: Bool = false
     ) {
         self.maxBufferBytes = max(16_384, maxBufferBytes)
         self.partialFrameTimeoutSeconds = max(1.0, partialFrameTimeoutSeconds)
         self.maxScanStepsPerChunk = max(128, maxScanStepsPerChunk)
+        self.giveUpTruncatedFrames = giveUpTruncatedFrames
     }
 
     var pending: Int { buffer.count - cursor }
@@ -255,7 +279,19 @@ final class FrameReassembler {
                 diagnostics.badFrames += 1
                 continue
             }
-            if buffer.count - cursor < total { break }
+            if buffer.count - cursor < total {
+                if giveUpTruncatedFrames, let nextOffset = completeFrameOffsetWithinPending() {
+                    cursor += nextOffset
+                    droppedBytes += nextOffset
+                    badFrames += 1
+                    truncatedFramesLost += 1
+                    diagnostics.droppedBytes += nextOffset
+                    diagnostics.badFrames += 1
+                    diagnostics.truncatedFramesLost += 1
+                    continue
+                }
+                break
+            }
             let candidate = buffer[cursor..<(cursor + total)]
             switch Gen5Frame.parseChecked(candidate) {
             case .success(let inner):
@@ -275,7 +311,11 @@ final class FrameReassembler {
         }
 
         if cursor == buffer.count {
-            buffer.removeAll(keepingCapacity: true)
+            if buffer.capacity > 16_384 {
+                buffer = []
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
             cursor = 0
             pendingStartedAt = nil
         } else if cursor >= 4096 || (cursor >= 512 && cursor > buffer.count / 2) {
@@ -283,5 +323,29 @@ final class FrameReassembler {
             cursor = 0
         }
         return frames
+    }
+
+    /// Scans starting at `k = 1` inside the pending span for a complete valid
+    /// Gen5 frame (passing both CRC-16-MODBUS header and CRC-32 payload), allowing
+    /// recovery even when `cursor` sits on a phantom or truncated header.
+    private func completeFrameOffsetWithinPending() -> Int? {
+        let count = buffer.count - cursor
+        guard count > Gen5Frame.headerLength + 4 else { return nil }
+        for k in 1...(count - Gen5Frame.headerLength - 4) {
+            let idx = cursor + k
+            guard buffer[idx] == Gen5Frame.startOfFrame,
+                  buffer[idx + 1] == Gen5Frame.format else { continue }
+            let headerEnd = idx + Gen5Frame.headerLength
+            let storedCRC = UInt16(buffer[idx + 6]) | (UInt16(buffer[idx + 7]) << 8)
+            guard BandChecksums.crc16Modbus(buffer[idx..<(idx + 6)]) == storedCRC,
+                  let declared = Gen5Frame.declaredLength(buffer[idx..<headerEnd]),
+                  Gen5Frame.isValidDeclaredLength(declared) else { continue }
+            let total = Gen5Frame.headerLength + declared
+            guard k + total <= count else { continue }
+            if case .success = Gen5Frame.parseChecked(buffer[idx..<(idx + total)]) {
+                return k
+            }
+        }
+        return nil
     }
 }
