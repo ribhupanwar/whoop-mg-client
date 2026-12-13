@@ -66,3 +66,11 @@ def accumulate_writer_evidence(inner: bytes, counts: Counter) -> None:
     # Preserve the 0xff quantizer endpoint independently for each unsigned byte.
     counts[prefix + "byte98_ff"] += int(inner[98] == 255)
     counts[prefix + "byte99_ff"] += int(inner[99] == 255)
+    # The first status word can be set after bit 6 is copied into the
+    # second word. Equality is not required by the pinned writer.
+    first, second = bool(inner[24] & 0x40), bool(inner[28] & 0x40)
+    relation = ("both_set" if second else "first_only") if first else (
+        "second_only" if second else "both_clear")
+    counts[prefix + "cardiac_bit6_trials"] += 1
+    counts[prefix + "cardiac_bit6_" + relation] += 1
+    counts[prefix + "cardiac_bit6_reference_compatible"] += int(relation != "second_only")

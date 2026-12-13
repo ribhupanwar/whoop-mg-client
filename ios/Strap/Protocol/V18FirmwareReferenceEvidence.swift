@@ -226,6 +226,10 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
 
     private(set) var cardiacSideband: CardiacSidebandEvidence? = nil
 
+    // The reference writer copies bit 6 before a later conditional set.
+    // This optional census has an independent denominator for legacy exports.
+    private(set) var cardiacBit6: V18ReferenceCardiacBit6Evidence? = nil
+
     // Own denominator: older diagnostic exports did not collect this evidence.
     private(set) var sensorWords: SensorWordEvidence? = nil
 
@@ -245,6 +249,8 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         cardiacCandidates?.observe(inner)
         if cardiacSideband == nil { cardiacSideband = CardiacSidebandEvidence() }
         cardiacSideband?.observe(inner)
+        if cardiacBit6 == nil { cardiacBit6 = V18ReferenceCardiacBit6Evidence() }
+        cardiacBit6?.observe(inner)
         if classifier == nil { classifier = ClassifierEvidence() }
         classifier?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {

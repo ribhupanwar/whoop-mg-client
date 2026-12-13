@@ -87,9 +87,14 @@ struct NativeSensorSnapshot: Equatable, Codable {
             return String(format: "0x%02X", value) + (value == 0x80 ? " (unavailable)" : "")
         }
 
+        var cardiacBit6ReferenceComparison: V18ReferenceCardiacBit6? {
+            V18ReferenceCardiacBit6.classify(firstWord: cardiacWordRaw, secondWord: secondCardiacWordRaw)
+        }
+
         var cardiacSummary: String {
             "Cardiac words 24–27 / 28–31: " + hex(cardiacWordRaw) + " / " + hex(secondCardiacWordRaw)
                 + " · byte 32: " + code(cardiacStatusRaw)
+                + " · bit 6 (50.41.1.0 reference): " + (cardiacBit6ReferenceComparison?.diagnosticLabel ?? "unavailable")
         }
 
         var opticalSummary: String {
