@@ -428,6 +428,35 @@ enum PhysiologicalFeatureProvider {
         var hasConflictingFrames: Bool = false
         var wireSignalShape: ECGWireSignalShape? = nil
         var unreadableFlagsRaw: UInt8? = nil
+
+        // The whole record must be an eligible waveform observation; never
+        // borrow contact or status bits from the other revision.
+        private var isWaveformObservationEligible: Bool {
+            !hasConflictingFrames && electrodePresent && wireSignalShape == .varying
+                && unreadableFlagsRaw == 0 && progressRaw != 255
+        }
+
+        static func representative(raw: Self?, filtered: Self?, rawPayload: [UInt8]?,
+                                   filteredPayload: [UInt8]?) -> Self? {
+            if let filtered, !filtered.hasConflictingFrames {
+                if let raw, raw.isWaveformObservationEligible,
+                   raw.revision == 16, filtered.revision == 17,
+                   raw.unix == filtered.unix,
+                   filtered.wireSignalShape == .flatline || filtered.wireSignalShape == .empty,
+                   let rawPayload, let filteredPayload,
+                   rawPayload.count == 1572, filteredPayload.count == 228,
+                   rawPayload[1] == 16, filteredPayload[1] == 17,
+                   rawPayload[3..<24].elementsEqual(filteredPayload[3..<24]) {
+                    // Matching record identity and all eleven raw status
+                    // bytes. A filtered placeholder cannot hide the paired
+                    // varying raw waveform. This is not clinical readability.
+                    return raw
+                }
+                return filtered
+            }
+            if let raw, !raw.hasConflictingFrames { return raw }
+            return filtered ?? raw
+        }
     }
 
     /// Scoped query return for a single sleep epoch (e.g. 30-second window).
@@ -1514,19 +1543,13 @@ enum PhysiologicalFeatureProvider {
                 }
             }
 
-            // R16 and R17 at the same second are expected, complementary
-            // streams. Prefer clean filtered evidence for the legacy status
-            // index; retain both independent summaries including conflicts.
+            // Preserve independent raw and filtered streams. Only an exact
+            // same-identity, same-status pair can prefer a varying R16 over a
+            // flatline/status-only R17 for the diagnostic projection.
             for unix in Set(rawECGByUnix.keys).union(filteredECGByUnix.keys) {
-                let raw = rawECGByUnix[unix]
-                let filtered = filteredECGByUnix[unix]
-                if let filtered, !filtered.hasConflictingFrames {
-                    ecgByUnix[unix] = filtered
-                } else if let raw, !raw.hasConflictingFrames {
-                    ecgByUnix[unix] = raw
-                } else {
-                    ecgByUnix[unix] = filtered ?? raw
-                }
+                ecgByUnix[unix] = ECGSecondSummary.representative(
+                    raw: rawECGByUnix[unix], filtered: filteredECGByUnix[unix],
+                    rawPayload: rawECGPayloads[unix], filteredPayload: filteredECGPayloads[unix])
             }
 
             let v22Snapshot = v22Evidence.finalize()

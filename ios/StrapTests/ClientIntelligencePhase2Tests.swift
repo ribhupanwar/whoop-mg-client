@@ -91,6 +91,46 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertNil(deep.latestFilteredECGSummary?.variabilityCandidateMatches)
     }
 
+    func testExactPairedECGDoesNotHideVaryingRawBehindFilteredFlatline() throws {
+        let start = 1_769_800_000
+        var raw = [UInt8](repeating: 0, count: 1572)
+        raw[0] = 43; raw[1] = 16; raw[13] = 80; raw[14] = 8
+        raw[21] = 255; raw[22] = 255
+        writeU32(1, into: &raw, offset: 3)
+        writeU32(UInt32(start), into: &raw, offset: 7)
+        writeU16(2, into: &raw, offset: 24)
+        raw[31] = 1
+        var filtered = [UInt8](repeating: 0, count: 228)
+        filtered[0] = 43; filtered[1] = 17
+        filtered.replaceSubrange(3..<24, with: raw[3..<24])
+        writeU16(2, into: &filtered, offset: 24)
+        func snapshot(_ frames: [[UInt8]]) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG",
+                archiveRevision: 1, hydrationGeneration: 1, samples: [], deepFrames: frames,
+                now: Date(timeIntervalSince1970: Double(start + 2)))
+        }
+        let a = snapshot([raw, filtered])
+        XCTAssertEqual(a.ecgByUnix, snapshot([filtered, raw]).ecgByUnix)
+        XCTAssertEqual(a.rawECGByUnix[start]?.wireSignalShape, .varying)
+        XCTAssertEqual(a.filteredECGByUnix[start]?.wireSignalShape, .flatline)
+        XCTAssertEqual(a.ecgByUnix[start]?.revision, 16)
+        let query = a.querySleepEpoch(expectedDeviceID: "BAND-ECG",
+            sleepSessionID: "paired", epochStartUnix: start, epochEndUnixExclusive: start + 1)
+        XCTAssertEqual(query.ecgQualityCode.revision, .v16RawECG)
+        XCTAssertEqual(query.ecgQualityCode.artifactStatus, .clean)
+        XCTAssertNil(query.ecgQualityCode.signalQuality)
+        var varying = filtered; varying[28] = 1
+        XCTAssertEqual(snapshot([raw, varying]).ecgByUnix[start]?.revision, 17)
+        var otherIdentity = filtered; otherIdentity[3] = 2
+        XCTAssertEqual(snapshot([raw, otherIdentity]).ecgByUnix[start]?.revision, 17)
+        var otherStatus = filtered; otherStatus[14] = 0
+        XCTAssertEqual(snapshot([raw, otherStatus]).ecgByUnix[start]?.revision, 17)
+        var conflictingRaw = raw; conflictingRaw[31] = 2
+        XCTAssertEqual(snapshot([raw, conflictingRaw, filtered]).ecgByUnix[start]?.revision, 17)
+        var empty = filtered; empty[24] = 0
+        XCTAssertEqual(snapshot([raw, empty]).ecgByUnix[start]?.revision, 16)
+    }
+
     func testECGLiveEvidenceRejectsHistoricalStaleFutureAndUnreliableClock() throws {
         let start = 1_769_800_000
         var frame = [UInt8](repeating: 0, count: 228)

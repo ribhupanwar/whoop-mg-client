@@ -53,7 +53,14 @@ def inspect_writer_layout(inner: bytes, *, reference_image_sha256: str) -> Write
         return None
     if len(inner) != 176 or inner[:2] != b"\x2f\x16":
         return None
-    body = bytes(inner[13:])
+    return compare_writer_body(inner[13:])
+
+
+def compare_writer_body(body: bytes) -> WriterObservation | None:
+    """Compare an already decoded R22 body, without claiming its firmware origin."""
+    if len(body) != 163:
+        return None
+    body = bytes(body)
     tag, subversion = body[:2]
     if tag not in (1, 2, 3, 4) or subversion != 0:
         return None
