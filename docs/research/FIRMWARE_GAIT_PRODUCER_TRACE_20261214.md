@@ -110,3 +110,80 @@ environment. The firmware function-read bridge returned busy for
 The PC source-image path was independently confirmed in the saved
 rebased import log as C:\STRAP-MCP\firmware\maverick-50.41.1.0.bin.
 No physical band interaction is required for the read-only candidate scan.
+
+
+## Physical PC scan and hardware-source resolution
+
+The owner ran the pinned-image scanner and the read-only bridge retrieved
+firmware-gait-writers.log (7,447 bytes, image SHA-256 above). The report
+contains 0 direct class-overlap store candidates, 1 neighboring tuple-store
+candidate, 11 tuple loads, 2 pointer literals and 2 pointer loads, with no
+reported truncation. The lone raw store encoding at 0x5a29c overlaps the
+second halfword of the BL instruction starting at 0x5a29a. It is not an
+instruction-level writer. The lack of direct +0xa15 writes was explained
+by the alternate substructure base below, not by absence of a producer.
+
+Direct Thumb evidence resolves the normal hardware tuple acquisition:
+
+| File offset | Verified operation |
+| --- | --- |
+| 0x4c05c–0x4c066 | load acquisition context, add 0x1540 and 0x14, call 0x4ec24 |
+| 0x4ec3c | call 0x1bf3c with a local destination |
+| 0x1bf3c | branch to 0x1c59c |
+| 0x1c5b4/0x1c5be/0x1c60c | repeated step-count reads via 0x79b0c |
+| 0x1c5e0 | call cadence read 0x79b44 |
+| 0x1c5ea | call activity read 0x79b4c |
+| 0x1c5f4/0x1c5fa/0x1c600 | pack count at +0, cadence at +2, class at +3 |
+| 0x4ec48/0x4ec4e | copy the packed 32-bit word into substructure +0x4be = context +0x1a12 |
+| 0x79b16/0x79b2a | select indirect registers 0x9d and 0x9c; assemble 16-bit count |
+| 0x79b46 | select indirect register 0x9f |
+| 0x79b4e | select indirect register 0xa0 |
+| 0x1c1ee–0x1c212 | write 16-bit indirect address via register 0x7c, then read one byte from 0x7e |
+| 0x47482–0x47486 | store incoming message's +4 pointer into the acquisition context slot |
+
+The full packed copy places the activity byte at 0x1554 + 0x4be + 3 =
+0x1a15. This is the same offset read by the R18 and R22 tag-6 serializers.
+The branch checks and repeated count reads are acquisition/coherency
+logic, not sport classification thresholds.
+
+## Manufacturer register corroboration
+
+TDK InvenSense AN-000478, sections 4.1, 4.2.4 (p. 23), and 4.3.1
+(https://invensense.tdk.com/wp-content/uploads/2024/07/AN-000478_ICM-45605-ICM-45686-User-Guide.pdf)
+describes ICM-45605/ICM-45686 on-chip APEX algorithms in the embedded eDMP ROM:
+0x9c/0x9d = second hardware step-count buffer, 0x9f = cadence register,
+0xa0 = POWER_ACTIVITY_CLASS. The documented vocabulary is 0 unknown,
+1 walking, 2 running, remaining codes reserved. Correct the earlier
+interpretation of 0 as definitely still. The reference firmware's
+WHO_AM_I read at 0x1c27c selects 0x72; 0x1c2ac/0x1c2b0 accepts IDs 0xe9
+and 0xee. The exact SKU on the installed device is not established.
+
+These independent register-address and vocabulary matches establish the
+reference normal hardware gait acquisition route. They do NOT recover the
+internal proprietary eDMP ROM implementation or prove all alternate context
+paths, current 50.44.1.0 behavior, cycling/elliptical classification, or
+daily step-total accuracy. General workout/sport recognition is a separate
+pipeline.
+
+The manufacturer Arduino driver at pinned commit
+9abfe2e112f0d219c293e8960e76ece882bbaebf,
+https://github.com/tdk-invn-oss/motion.arduino.ICM45686/blob/9abfe2e112f0d219c293e8960e76ece882bbaebf/src/ICM45686.cpp
+uses step_cadence = 200 / raw for a nonzero raw cadence, i.e. the reciprocal
+period conversion at 50 Hz. AN-000478's prose describes four times the
+number of samples between steps; its printed rate expression is
+dimensionally a duration. Do not directly label raw codes as SPM. The
+active WHOOP pedometer ODR, timing/state validity and matched real cadence
+remain unverified, so no rate conversion is promoted.
+
+## Native integration
+
+Tag-6 firmware-reference diagnostics now expose raw hardware step count,
+class byte and zero-extended cadence register, explicitly label unknown,
+walk, run and reserved, and preserve mismatching high-byte words rather
+than masking them. The native Health diagnostic line no longer displays
+the legacy raw cadence field as SPM. The existing freshness/quality gate
+and historical record remain unchanged. One new native regression method
+covers all four label categories, reserved byte retention, and malformed
+zero extension. This is not a new measurement or workout algorithm.
+Full native CI pending. The legacy cadence property and other possible
+SPM consumers require a dedicated audited migration after ODR validation.
