@@ -47,35 +47,14 @@ class TestGenieMaxAccuracyIntegration(unittest.TestCase):
 
     # MARK: - Native Sensor Research (V18 byte 35)
 
-    def test_native_resp_rate_rpm_in_range(self):
-        """Byte 35 is decoded as nativeRespRateRPM when in 8..50 breaths per min."""
-        frame = bytearray(REAL_V18)
-        frame[35] = 16
-        sample = decode_v18(bytes(frame))
-        self.assertIsNotNone(sample)
-        self.assertEqual(sample.native_resp_rate_rpm, 16)
-
-    def test_native_resp_rate_rpm_boundaries(self):
-        """Boundary values 8 and 50 are accepted; 7 and 51 are rejected."""
-        frame = bytearray(REAL_V18)
-
-        frame[35] = 8
-        self.assertEqual(decode_v18(bytes(frame)).native_resp_rate_rpm, 8)
-
-        frame[35] = 50
-        self.assertEqual(decode_v18(bytes(frame)).native_resp_rate_rpm, 50)
-
-        frame[35] = 7
-        self.assertIsNone(decode_v18(bytes(frame)).native_resp_rate_rpm)
-
-        frame[35] = 51
-        self.assertIsNone(decode_v18(bytes(frame)).native_resp_rate_rpm)
-
-    def test_native_resp_rate_rpm_none_for_default_capture(self):
-        """REAL_V18 default byte 35 is 0xF1 (241), which is out of range and decoded as None."""
-        sample = decode_v18(REAL_V18)
-        self.assertIsNotNone(sample)
-        self.assertIsNone(sample.native_resp_rate_rpm)
+    def test_native_resp_rate_rpm_never_reads_dynamic_accel_byte35(self):
+        """Byte 35 is byte 2 of f32 dynamic_accel_g (inner[33:37]) and must stay None."""
+        for candidate in (7, 8, 16, 50, 51, 241):
+            frame = bytearray(REAL_V18)
+            frame[35] = candidate
+            sample = decode_v18(bytes(frame))
+            self.assertIsNotNone(sample)
+            self.assertIsNone(sample.native_resp_rate_rpm)
 
     # MARK: - Sleep Engine Asymmetric Merge & Protections
 

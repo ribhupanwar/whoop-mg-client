@@ -113,13 +113,18 @@ public struct DataRangeCrcGate: Equatable {
             }
         }
         let computed = ~crc
+        return computed == expectedCrc ? recordSuccess() : recordFailure()
+    }
 
-        if computed == expectedCrc {
-            consecutiveFailures = 0
-            isStoodDown = false
-            return (isValid: true, isStoodDown: false)
-        }
+    @discardableResult
+    public mutating func recordSuccess() -> (isValid: Bool, isStoodDown: Bool) {
+        consecutiveFailures = 0
+        isStoodDown = false
+        return (isValid: true, isStoodDown: false)
+    }
 
+    @discardableResult
+    public mutating func recordFailure() -> (isValid: Bool, isStoodDown: Bool) {
         consecutiveFailures += 1
         if consecutiveFailures >= maxConsecutiveFailures {
             isStoodDown = true

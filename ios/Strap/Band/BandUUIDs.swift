@@ -45,8 +45,14 @@ enum BandUUID {
 /// FORGET_BONDS (0x0F), FORCE_TRIM (0x19), and POWER_CYCLE_STRAP (0x20) are
 /// destructive/quarantined.
 /// REBOOT_STRAP (0x1D / 29) is the verified warm MCU reboot that preserves flash history.
+///
+/// WHOOP 4-only opcodes — NOT USABLE FOR WHOOP 5.0/MG (silently no-op or unsupported on Gen5):
+/// - `0x02` (`GET_MAX_PROTOCOL_VERSION`)
+/// - `0x07` (`REPORT_VERSION_INFO`)
+/// - `0x23` (`GET_HELLO_HARVARD`)
 enum BandCommand: UInt8 {
     case realtimeHROn = 0x03
+    case getClock = 0x0B
     case setGenericHRProfile = 0x0E
     case abortHistoricalTransmits = 0x14
     case sendHistoricalData = 0x16
@@ -55,26 +61,56 @@ enum BandCommand: UInt8 {
     case rebootStrap = 0x1D            // 29: Verified warm MCU reboot
     case powerCycleStrap = 0x20        // 32: Quarantined cold power cycle
     case getDataRange = 0x22
-    case setIMUStream = 0x6A
+    case startRawData = 0x51           // 81: volatile raw-producer enable (must precede 0x6A [1,1] on WHOOP 5/MG)
+    case stopRawData = 0x52            // 82: volatile raw-producer disable (paired with 0x6A [1,0])
+    case setIMUStream = 0x6A           // 106: TOGGLE_IMU_MODE (Gen5 selector: [0x01, 0x01/0x00])
     case clientHello = 0x91
+    case getClockGen5 = 0x93
 }
 
 /// Hardware event notification codes notified asynchronously on fd4b0004.
 enum BandHardwareEvent: UInt8 {
-    case wristOn = 0x09               // 9: Optical PPG / capacitive on-wrist (green LEDs on)
-    case wristOff = 0x0A              // 10: Optical PPG off-wrist (green LEDs off)
-    case bleConnectionUp = 0x0B       // 11: BLE connected
-    case bleConnectionDown = 0x0C     // 12: BLE disconnected
-    case rtcLost = 0x0D               // 13: RTC desynchronized
-    case doubleTap = 0x0E             // 14: Accelerometer double-tap detected
-    case boot = 0x0F                  // 15: Power-on / reboot
-    case setRTC = 0x10                // 16: Time synchronized
-    case temperatureLevel = 0x11      // 17: Skin temperature update
-    case pairingMode = 0x12           // 18: Pairing mode activated (pulsing blue LED)
-    case batteryPackConnected = 0x15  // 21: Charger attached
-    case batteryPackRemoved = 0x16    // 22: Charger detached
-    case bleBonded = 0x17             // 23: BLE pairing/bonding completed
-    case bleHRProfileEnable = 0x18    // 24: Standard 0x180D HR broadcast active
+    case chargingOn = 0x07                 // 7: Charger / battery pack charging active
+    case chargingOff = 0x08                // 8: Charger / battery pack charging stopped
+    case wristOn = 0x09                    // 9: Optical PPG / capacitive on-wrist (green LEDs on)
+    case wristOff = 0x0A                   // 10: Optical PPG off-wrist (green LEDs off)
+    case bleConnectionUp = 0x0B            // 11: BLE connected
+    case bleConnectionDown = 0x0C          // 12: BLE disconnected
+    case rtcLost = 0x0D                    // 13: RTC desynchronized
+    case doubleTap = 0x0E                  // 14: Accelerometer double-tap detected
+    case boot = 0x0F                       // 15: Power-on / reboot
+    case setRTC = 0x10                     // 16: Time synchronized
+    case pairingMode = 0x12                // 18: Pairing mode activated (pulsing blue LED)
+    case batteryPackConnected = 0x15       // 21: Charger attached
+    case batteryPackRemoved = 0x16         // 22: Charger detached
+    case flashInitComplete = 0x1C          // 28: Flash init complete
+    case strapConditionReport = 0x1D       // 29: Live backlog / battery / wear condition
+    case bleBonded = 0x1F                  // 31: BLE pairing/bonding completed (Gen5; not 23)
+    case bleRealtimeHROn = 0x21            // 33: Realtime HR stream enabled
+    case bleRealtimeHROff = 0x22           // 34: Realtime HR stream disabled
+    // WHOOP 5.83.0 binary-reported event IDs; passive framed diagnostics only.
+    case afeReset = 0x24
+    case ch1SaturationDetected = 0x28
+    case ch2SaturationDetected = 0x29
+    case accelerometerSaturationDetected = 0x2A
+    case bleHRProfileEnable = 0x18         // 24: Standard 0x180D HR broadcast active
+    case hapticsFired = 0x3C               // 60: Haptics pattern fired
+    case extendedBatteryInformation = 0x3F // 63: Extended battery telemetry
+    case hapticsTerminated = 0x64          // 100: Haptics pattern terminated
+    case batteryPackInfo = 0x6D            // 109: Puffin battery pack info event
+    case temperatureLevel = 0x6F           // 111: Skin temperature level update (Gen5; not 17)
+    case genericFirmwareEvent = 0x7B       // 123: Generic firmware event (u16 sub-id at body[1])
+    case genericFirmwareEvent0x7C = 0x7C // 124: Generic firmware event 0x7C (opaque; do not assign semantic meaning)
+
+    var sensorIntegrityDiagnostic: String? {
+        switch self {
+        case .afeReset: return "afe_reset"
+        case .ch1SaturationDetected: return "ch1_saturation"
+        case .ch2SaturationDetected: return "ch2_saturation"
+        case .accelerometerSaturationDetected: return "accelerometer_saturation"
+        default: return nil
+        }
+    }
 }
 
 enum BandPacket {
@@ -82,7 +118,14 @@ enum BandPacket {
     static let commandResponse: UInt8 = 0x24
     static let puffinCommandResponse: UInt8 = 0x26
     static let realtimeData: UInt8 = 0x28
+    static let realtimeRawData: UInt8 = 0x2B
     static let historicalData: UInt8 = 0x2F
+    static let hardwareEvent: UInt8 = 0x30
     static let metadata: UInt8 = 0x31
+    static let consoleLog: UInt8 = 0x32
+    static let realtimeImuStream: UInt8 = 0x33
+    static let historicalImuStream: UInt8 = 0x34
+    static let puffinEventsFromStrap: UInt8 = 0x36
+    static let historyStart: UInt8 = 0x01
     static let historyEnd: UInt8 = 0x02
 }

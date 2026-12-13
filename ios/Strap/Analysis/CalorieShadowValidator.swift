@@ -318,8 +318,8 @@ enum CalorieShadowValidator {
         guard !sorted.isEmpty else {
             return failed(name: "recovered", reason: "empty HR stream")
         }
-        guard let refRate = try? WhoopRecoveredCalories.workoutKcalPerSecond(
-            hr: context.maxHR, maxHR: context.maxHR, profile: recProfile
+        guard let refRate = try? WhoopRecoveredCalories.continuousReferenceRate(
+            maxHR: context.maxHR, profile: recProfile
         ) else {
             return failed(name: "recovered", reason: "invalid reference rate at maxHR")
         }

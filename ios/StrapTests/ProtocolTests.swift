@@ -129,6 +129,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(reassembler.feed(Array(unsupported.prefix(7))).isEmpty)
         XCTAssertEqual(reassembler.feed(Array(unsupported.dropFirst(7)) + valid), [inner])
         XCTAssertEqual(reassembler.pending, 0)
+        XCTAssertEqual(reassembler.unsupportedFormatHeaders, 1)
     }
 
     func testUnalignedLengthWithValidHeaderCRCDoesNotStallReassembly() {
@@ -535,30 +536,30 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNotNil(sample)
         XCTAssertEqual(sample?.psnrB, -128)
         XCTAssertEqual(sample?.psnrA, -128)
+        XCTAssertEqual(sample?.opticalRawB, 128)
+        XCTAssertEqual(sample?.opticalRawA, 128)
         XCTAssertEqual(sample?.rrIntervalsMS, [800])
+
+        inner[100] = 0x1E
+        inner[101] = 0xF6
+        let distinct = V18Decoder.decode(inner)
+        XCTAssertEqual(distinct?.psnrB, 30)
+        XCTAssertEqual(distinct?.psnrA, -10)
+        XCTAssertEqual(distinct?.opticalRawB, 30)
+        XCTAssertEqual(distinct?.opticalRawA, 246)
+        XCTAssertEqual(distinct?.rrIntervalsMS, [800])
+
         XCTAssertEqual(sample?.heartRate, 94)
     }
 
     func testNativeRespiratoryRateDecoding() {
         var inner = bytes(realV18Hex)
-        // Default in realV18Hex is 241 (out of range 8...50), so nativeRespRateRPM is nil
+        // Byte 35 belongs to f32 dynamicAccelG (inner[33..<37]); must stay nil regardless of byte value.
         XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
-
-        // Valid physiological respiratory rate: 14 rpm
-        inner[35] = 14
-        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 14)
-
-        // Boundary checks
-        inner[35] = 8
-        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 8)
-        inner[35] = 50
-        XCTAssertEqual(V18Decoder.decode(inner)?.nativeRespRateRPM, 50)
-
-        // Out of bounds
-        inner[35] = 7
-        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
-        inner[35] = 51
-        XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        for candidate: UInt8 in [7, 8, 14, 50, 51] {
+            inner[35] = candidate
+            XCTAssertNil(V18Decoder.decode(inner)?.nativeRespRateRPM)
+        }
     }
 
     func testHistoricalRecordSelectionPrefersValidHR() {
@@ -617,6 +618,45 @@ final class ProtocolTests: XCTestCase {
         // Valid resting bradycardia HR (28 bpm) is preferred over zero HR
         XCTAssertTrue(HistoricalRecordSelection.prefers(sampleBradycardia, over: sampleZeroHR))
         XCTAssertFalse(HistoricalRecordSelection.prefers(sampleZeroHR, over: sampleBradycardia))
+    }
+
+    private func oxygenReplaySample(_ index: UInt32, hr: Int = 60, rr: [Int] = [800],
+                                    motion: Double? = 0.01, temp: Double? = nil,
+                                    spo2: Int? = nil) -> V18Sample {
+        let oxygen = V18Decoder.spo2Candidate(raw: spo2)
+        return V18Sample(
+            header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: index,
+                                     unix: 1_700_000_000, subsecQ15: 0),
+            heartRate: hr, rrIntervalsMS: rr, dynamicAccelG: motion, skinTempC: temp,
+            spo2CandidateRaw: spo2, spo2CandidatePct: oxygen.pct, spo2CandidateKind: oxygen.kind)
+    }
+
+    func testHistoricalRecordSelectionPreservesOxygenOnlyAfterGenericPrioritiesTie() {
+        let absent = oxygenReplaySample(1)
+        let valid = oxygenReplaySample(2, spo2: 96)
+        XCTAssertTrue(HistoricalRecordSelection.prefers(valid, over: absent))
+        XCTAssertFalse(HistoricalRecordSelection.prefers(absent, over: valid))
+        for rows in [[absent, valid], [valid, absent]] {
+            XCTAssertEqual(HistoricalCaptureRecovery.merged(rows)[valid.unix]?.spo2CandidatePct, 96)
+        }
+
+        for raw in [0, 1, 69, 101, 128] {
+            let invalid = oxygenReplaySample(0, spo2: raw)
+            XCTAssertFalse(HistoricalRecordSelection.prefers(invalid, over: valid),
+                           "Absent/diagnostic raw \(raw) must not displace a valid candidate")
+        }
+        let offWrist = oxygenReplaySample(0, motion: 0, temp: 20, spo2: 96)
+        XCTAssertFalse(HistoricalRecordSelection.prefers(offWrist, over: valid))
+    }
+
+    func testHistoricalRecordSelectionNeverTradesValidHRorRRforOxygen() {
+        let valid = oxygenReplaySample(2, spo2: 96)
+        let absentHR = oxygenReplaySample(0, hr: 0, spo2: 96)
+        XCTAssertFalse(HistoricalRecordSelection.prefers(absentHR, over: valid))
+
+        let richerRR = oxygenReplaySample(3, rr: [800, 810])
+        XCTAssertTrue(HistoricalRecordSelection.prefers(richerRR, over: valid))
+        XCTAssertFalse(HistoricalRecordSelection.prefers(valid, over: richerRR))
     }
 }
 
@@ -685,52 +725,61 @@ final class StandardHeartRateTests: XCTestCase {
 }
 
 
-final class HistoricalOpticalK21DecoderTests: XCTestCase {
-    func testRejectsTruncatedOrOversizedBodies() {
-        XCTAssertNil(HistoricalOpticalK21Decoder.decode(body: []))
-        XCTAssertNil(HistoricalOpticalK21Decoder.decode(body: [UInt8](repeating: 0, count: 1243)))
-        XCTAssertNil(HistoricalOpticalK21Decoder.decode(body: [UInt8](repeating: 0, count: 1245)))
-    }
-
-    func testRawOpticalSignalValidityNeverImpliesCalibratedSpo2() {
-        let flat = HistoricalOpticalK21(
-            green: Array(repeating: Array(repeating: Int16(500), count: 100), count: 3),
-            infrared: Array(repeating: Array(repeating: Int16(600), count: 100), count: 3))
-        XCTAssertEqual(flat.signalValidity, .flatline)
-        var variable = flat
-        var green = variable.green
-        green[0][5] = 501
-        variable = HistoricalOpticalK21(green: green, infrared: variable.infrared)
-        XCTAssertEqual(variable.signalValidity, .variable)
-        green[0][5] = Int16.max
-        XCTAssertEqual(HistoricalOpticalK21(green: green, infrared: flat.infrared).signalValidity, .clipped)
-        XCTAssertEqual(HistoricalOpticalK21(green: [], infrared: []).signalValidity, .missing)
-    }
-
-    func testSixChannelsDecodeIndependentlyWithSignedLittleEndian() {
-        var body = [UInt8](repeating: 0, count: 1244)
-        let offsets = [20, 220, 420, 632, 832, 1032]
-        for (channel, offset) in offsets.enumerated() {
-            let value = Int16(channel % 2 == 0 ? -(channel + 1) : channel + 1)
-            let bits = UInt16(bitPattern: value)
-            body[offset] = UInt8(truncatingIfNeeded: bits)
-            body[offset + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+final class HistoricalR21MotionLayoutTests: XCTestCase {
+    func testVerifiedWireR21ContainsCountBoundedIMUNotOpticalChannels() throws {
+        var inner = [UInt8](repeating: 0, count: 1232)
+        inner[0] = 0x2F
+        inner[1] = 21
+        inner[2] = 0x80
+        func put(_ raw: Int16, _ offset: Int) {
+            let bits = UInt16(bitPattern: raw)
+            inner[offset] = UInt8(truncatingIfNeeded: bits)
+            inner[offset + 1] = UInt8(truncatingIfNeeded: bits >> 8)
         }
-        let decoded = HistoricalOpticalK21Decoder.decode(body: body)
-        XCTAssertEqual(decoded?.green.count, 3)
-        XCTAssertEqual(decoded?.infrared.count, 3)
-        XCTAssertEqual(decoded?.green[0][0], -1)
-        XCTAssertEqual(decoded?.green[1][0], 2)
-        XCTAssertEqual(decoded?.green[2][0], -3)
-        XCTAssertEqual(decoded?.infrared[0][0], 4)
-        XCTAssertEqual(decoded?.infrared[1][0], -5)
-        XCTAssertEqual(decoded?.infrared[2][0], 6)
-        XCTAssertEqual(decoded?.infrared[2][99], 0)
+        put(100, 14)
+        put(2, 16)
+        put(100, 620)
+        put(1, 622)
+        put(-4096, 20); put(2048, 22); put(Int16.max, 24)
+        put(4096, 220); put(0, 222)
+        put(4096, 420); put(4096, 422)
+        put(16384, 632); put(Int16.min, 634)
+        let wire = Gen5Frame.build(inner)
+        XCTAssertEqual(wire.count, 1244)
+        XCTAssertNil(Gen5IMUBuffer.decode(wire))
+        let verified = try XCTUnwrap(Gen5Frame.parse(wire))
+        let record = try XCTUnwrap(Gen5IMUBuffer.decode(verified))
+        XCTAssertEqual(record.accelerationG[0], [-1, 0.5])
+        XCTAssertEqual(record.accelerationG[1], [1, 0])
+        XCTAssertEqual(record.accelerationG[2], [1, 1])
+        XCTAssertEqual(record.angularVelocityDPS[0], [1000])
+        XCTAssertEqual(record.angularVelocityDPS[1], [0])
+        XCTAssertEqual(record.angularVelocityDPS[2], [0])
+        var corrupt = wire
+        corrupt[28] ^= 1
+        XCTAssertNil(Gen5Frame.parse(corrupt))
     }
 }
 
 
 final class RemainingNativeRoutesTests: XCTestCase {
+    func testSensorIntegrityEventsAreFramedDiagnosticsOnly() throws {
+        let expected: [(UInt8, BandHardwareEvent, String)] = [
+            (0x24, .afeReset, "afe_reset"),
+            (0x28, .ch1SaturationDetected, "ch1_saturation"),
+            (0x29, .ch2SaturationDetected, "ch2_saturation"),
+            (0x2A, .accelerometerSaturationDetected, "accelerometer_saturation")
+        ]
+        for (id, event, diagnostic) in expected {
+            let packet = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, id, 0]))
+            XCTAssertEqual(packet.event, event)
+            XCTAssertEqual(packet.event?.sensorIntegrityDiagnostic, diagnostic)
+            XCTAssertEqual(packet.rawEventID, UInt16(id))
+            XCTAssertNil(BandHardwareEventPacket.decode([id, 0])?.event)
+            XCTAssertNil(BandHardwareEventPacket.decode([0x30, 0, id, 1])?.event)
+        }
+    }
+
     func testOpaqueRoutesAreCountedWithoutInventingECGOrBiometrics() throws {
         var routes = RemainingNativeRoutes()
         routes.recordMemfaultChunk(bytes: 20)
@@ -750,8 +799,8 @@ final class RemainingNativeRoutesTests: XCTestCase {
         XCTAssertTrue(routes.advertised08)
         XCTAssertFalse(routes.advertised09)
         let date = Date(timeIntervalSince1970: 100)
-        let known = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0x11]))
-        let unknown = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0xFF]))
+        let known = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0x6F, 0]))
+        let unknown = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0, 0xFF, 0]))
         routes.recordEvent(known, at: date)
         routes.recordEvent(unknown, at: date)
         XCTAssertEqual(routes.hardwareEvents, 2)

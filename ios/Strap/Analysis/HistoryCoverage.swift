@@ -11,45 +11,62 @@ struct HistoryCoverage: Equatable {
     let repeatedSecondRecords: Int
     let backwardsTransitions: Int
 
-    init(_ samples: [V18Sample]) {
-        var channelsBySecond: [Int: UInt8] = [:]
-        var earliest: Int?
-        var latest: Int?
-        var previous: Int?
-        var backwards = 0
-        for sample in samples {
+    /// Incremental exact coverage, independent of released sample buffers.
+    /// The drain caller limits the number of distinct admitted records.
+    struct Accumulator {
+        private var channelsBySecond: [Int: UInt8] = [:]
+        private var earliest: Int?
+        private var latest: Int?
+        private var previous: Int?
+        private var backwards = 0
+        private var records = 0
+
+        mutating func ingest(_ sample: V18Sample) {
             let second = sample.unix
             earliest = min(earliest ?? second, second)
             latest = max(latest ?? second, second)
             if let previous, second < previous { backwards += 1 }
             previous = second
-
+            records += 1
             var channels: UInt8 = 0
             if (35...220).contains(sample.heartRate) { channels |= 1 }
             if !sample.rrIntervalsMS.isEmpty { channels |= 2 }
             if let motion = sample.dynamicAccelG, motion.isFinite, motion >= 0 { channels |= 4 }
             channelsBySecond[second, default: 0] |= channels
         }
-        var hr = 0
-        var rr = 0
-        var motion = 0
-        for channels in channelsBySecond.values {
-            if channels & 1 != 0 { hr += 1 }
-            if channels & 2 != 0 { rr += 1 }
-            if channels & 4 != 0 { motion += 1 }
-        }
 
-        observedSeconds = channelsBySecond.count
-        heartRateSeconds = hr
-        rrSeconds = rr
-        motionSeconds = motion
-        if let earliest, let latest {
-            missingSeconds = latest - earliest + 1 - observedSeconds
-        } else {
-            missingSeconds = 0
+        var snapshot: HistoryCoverage {
+            var hr = 0, rr = 0, motion = 0
+            for channels in channelsBySecond.values {
+                if channels & 1 != 0 { hr += 1 }
+                if channels & 2 != 0 { rr += 1 }
+                if channels & 4 != 0 { motion += 1 }
+            }
+            let observed = channelsBySecond.count
+            let missing: Int
+            if let earliest, let latest { missing = latest - earliest + 1 - observed }
+            else { missing = 0 }
+            return HistoryCoverage(observedSeconds: observed, heartRateSeconds: hr,
+                                   rrSeconds: rr, motionSeconds: motion, missingSeconds: missing,
+                                   repeatedSecondRecords: records - observed, backwardsTransitions: backwards)
         }
-        repeatedSecondRecords = samples.count - observedSeconds
-        backwardsTransitions = backwards
+    }
+
+    private init(observedSeconds: Int, heartRateSeconds: Int, rrSeconds: Int, motionSeconds: Int,
+                 missingSeconds: Int, repeatedSecondRecords: Int, backwardsTransitions: Int) {
+        self.observedSeconds = observedSeconds
+        self.heartRateSeconds = heartRateSeconds
+        self.rrSeconds = rrSeconds
+        self.motionSeconds = motionSeconds
+        self.missingSeconds = missingSeconds
+        self.repeatedSecondRecords = repeatedSecondRecords
+        self.backwardsTransitions = backwardsTransitions
+    }
+
+    init(_ samples: [V18Sample]) {
+        var accumulator = Accumulator()
+        for sample in samples { accumulator.ingest(sample) }
+        self = accumulator.snapshot
     }
 
     /// RR totals are computed once per observed second, not by blindly

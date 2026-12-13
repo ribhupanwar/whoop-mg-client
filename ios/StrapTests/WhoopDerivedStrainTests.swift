@@ -2,10 +2,10 @@ import XCTest
 @testable import Strap
 
 final class WhoopDerivedStrainTests: XCTestCase {
-    private func sample(_ second: Int, hr: Int, wearing: Bool = true) -> V18Sample {
+    private func sample(_ second: Int, hr: Int, wearing: Bool = true, subsec: Int = 0) -> V18Sample {
         V18Sample(
             header: BandRecordHeader(version: 18, flags: wearing ? 0x80 : 0,
-                recordIndex: UInt32(second), unix: UInt32(second), subsecQ15: 0),
+                recordIndex: UInt32(second), unix: UInt32(second), subsecQ15: subsec),
             heartRate: wearing ? hr : 0, rrIntervalsMS: [], dynamicAccelG: 0.2,
             gravityXG: nil, gravityYG: nil, gravityZG: nil,
             stepCounter: nil, stepCadence: nil, activityClass: nil,
@@ -95,5 +95,54 @@ final class WhoopDerivedStrainTests: XCTestCase {
             currentRaw: baseRaw, hr: 150, deltaSeconds: 60.0, restingHR: resting, maxHR: maxHR
         )
         XCTAssertEqual(largeGap, capped3s, accuracy: 1e-12)
+    }
+
+    func testSubsecondCandidateTimingAndCap() throws {
+        let a = sample(100, hr: 150, subsec: 16384)
+        let b = sample(101, hr: 150, subsec: 8192)
+        let w = try XCTUnwrap(WhoopDerivedStrain.intensity(hr: 150, restingHR: 60, maxHR: 180))
+        let actual = try XCTUnwrap(WhoopDerivedStrain.rawSubsecondCandidate([b, a, a], restingHR: 60, maxHR: 180))
+        XCTAssertEqual(actual, w * 0.75 / 691200.0, accuracy: 1e-12)
+        let c = sample(101, hr: 150, subsec: 8193)
+        XCTAssertEqual(try XCTUnwrap(WhoopDerivedStrain.rawSubsecondCandidate([a, c], restingHR: 60, maxHR: 180)), actual, accuracy: 1e-12)
+        let far = sample(120, hr: 150)
+        XCTAssertEqual(try XCTUnwrap(WhoopDerivedStrain.rawSubsecondCandidate([a, far], restingHR: 60, maxHR: 180)), w * 3 / 691200.0, accuracy: 1e-12)
+    }
+
+    func testSubsecondCandidateConflictsBreakContinuity() throws {
+        let a = sample(100, hr: 150)
+        let b = sample(101, hr: 150)
+        let conflicting = sample(101, hr: 170)
+        let c = sample(102, hr: 150)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([a, b, conflicting, c], restingHR: 60, maxHR: 180), 0)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([c, conflicting, b, a], restingHR: 60, maxHR: 180), 0)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([a, sample(101, hr: 150, subsec: 32768), c], restingHR: 60, maxHR: 180), 0)
+        XCTAssertEqual(WhoopDerivedStrain.rawSubsecondCandidate([a], restingHR: 60, maxHR: 180), 0)
+        XCTAssertNil(WhoopDerivedStrain.rawSubsecondCandidate([], restingHR: 60, maxHR: 180))
+    }
+}
+
+extension WhoopDerivedStrainTests {
+    func testPhase4CenteredSmoothingAndStartup() throws {
+        let hr = (0..<31).map { Double(60 + $0 % 10) }
+        let ts = (0..<31).map { Double($0) }
+        XCTAssertEqual(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: Array(ts.prefix(30)), heartRates: Array(hr.prefix(30))), [])
+        XCTAssertEqual(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: ts, heartRates: hr), [62])
+        XCTAssertEqual(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: [0,1,2,3,4], heartRates: [80,60,70,90,100], progressive: true), [70,70])
+        XCTAssertNil(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: [0,0], heartRates: [60,70]))
+        XCTAssertNil(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: [0,1], heartRates: [.nan,70]))
+    }
+
+    func testPhase4SmoothingNeverBorrowsAcrossGap() throws {
+        let ts = (0..<20).map(Double.init) + (0..<45).map { Double(65 + $0) }
+        let hr = Array(repeating: 60.0, count: 20) + Array(repeating: 150.0, count: 45)
+        let smoothed = try XCTUnwrap(WhoopDerivedStrain.smoothedHeartRatesCandidate(timestamps: ts, heartRates: hr))
+        XCTAssertEqual(smoothed[0], 60)
+        XCTAssertEqual(smoothed[19], 60)
+        XCTAssertEqual(smoothed[20], 150)
+        let constant = Array(repeating: 150.0, count: 31)
+        let raw = try XCTUnwrap(WhoopDerivedStrain.smoothedRawCandidate(timestamps: (0..<31).map(Double.init), heartRates: constant, restingHR: 60, maxHR: 180))
+        let weight = try XCTUnwrap(WhoopDerivedStrain.intensity(hr: 150, restingHR: 60, maxHR: 180))
+        XCTAssertEqual(raw, weight / 691200, accuracy: 1e-14)
     }
 }

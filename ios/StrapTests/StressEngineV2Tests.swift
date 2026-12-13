@@ -114,6 +114,26 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(result.reference?.calibrationDays, 14)
     }
 
+    func testReconciledPriorDaysUnlockStressWithoutASecondEarlyScoringPass() {
+        let start = 1_700_049_600
+        let rows = quietMinute(unix: start)
+        let now = start + 59
+        let early = CaptureSummary.make(samples: rows, sex: .male, maxHR: 180,
+            deferStressV2: true)
+        XCTAssertNil(early.stressEngineV2)
+        XCTAssertNil(StressEngineV2.build(samples: rows, nowUnix: now, calendar: utc).reference)
+        let days = (1...3).map { offset in
+            let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(start - offset * 86400)),
+                                          calendar: utc)
+            return DayMetrics(dateKey: key, state: "awake", restingHR: nil, lnRMSSD: nil,
+                hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+                strain: nil, steps: nil, awakeLnRMSSD: log(40), awakeRestingHR: 65)
+        }
+        let result = StressEngineV2.build(samples: rows, priorDays: days, nowUnix: now, calendar: utc)
+        XCTAssertEqual(result.reference?.calibrationDays, 3)
+        XCTAssertNotNil(result.live)
+    }
+
     // MARK: - HR-only fallback
 
     func testHROnlyFallbackWhenRRMissing() {
@@ -156,6 +176,62 @@ final class StressEngineV2Tests: XCTestCase {
             XCTAssertEqual(m.rrBeats, 0)
             XCTAssertEqual(m.source, .none)
         }
+    }
+
+    func testSparseHRMinuteDoesNotClaimFullMinuteCoverageOrLoseLastMeasured() throws {
+        let start = 1_700_049_600
+        let sparseStart = start + 3 * 86_400
+        var samples = quietAwakeDays(dayCount: 3)
+        samples += [0, 2, 10].map { offset in
+            V18Sample(header: makeHeader(unix: sparseStart + offset), heartRate: 75,
+                rrIntervalsMS: [], dynamicAccelG: 0.01, gravityXG: nil, gravityYG: nil,
+                gravityZG: nil, stepCounter: nil, stepCadence: nil, activityClass: 0,
+                skinTempC: nil, tempAux1C: nil, tempAux2C: nil, sleepStateByte: nil,
+                sleepState: nil, cardiacFlags: nil, hrQualityFlags: nil, spo2CandidateRaw: nil,
+                spo2CandidatePct: nil, spo2CandidateKind: .absent, signalQualityLogVariance: nil,
+                psnrB: nil, psnrA: nil, rrPaddingValid: true)
+        }
+        let result = StressEngineV2.build(samples: samples, nowUnix: sparseStart + 59, calendar: utc)
+        let minute = try XCTUnwrap(result.minutes.last)
+        XCTAssertEqual(minute.method, .hrOnly)
+        XCTAssertEqual(minute.measuredDurationSeconds, 3)
+        XCTAssertEqual(result.awakeSplit.measuredDurationSeconds, 3)
+        XCTAssertEqual(result.awakeSplit.estimatedDurationSeconds, 0)
+        XCTAssertEqual(result.awakeSplit.coveragePct, 5, accuracy: 0.1)
+        XCTAssertEqual(result.lastMeasured?.unix, sparseStart)
+    }
+
+    func testLiveRRRetransmissionsDoNotBecomeCleanBeatsOrBridgeMissingSeconds() throws {
+        let start = 1_700_049_600
+        let current = start + 3 * 86_400
+        let historical = quietAwakeDays(dayCount: 3) + quietMinute(unix: current)
+        let a = LiveRRRecord.received(LiveSample(unix: current, heartRate: 60,
+            rrIntervalsMS: [980, 1020]), source: "WHOOP Type-40")
+        let b = LiveRRRecord.received(LiveSample(unix: current + 40, heartRate: 60,
+            rrIntervalsMS: [990, 1010]), source: "WHOOP Type-40")
+        let repeated = Array(repeating: a, count: 20) + [b]
+        let result = StressEngineV2.build(samples: historical, liveRecords: repeated,
+            nowUnix: current + 59, calendar: utc)
+        let minute = try XCTUnwrap(result.minutes.last)
+        XCTAssertEqual(minute.source, .type40)
+        XCTAssertEqual(minute.rrBeats, 4)
+        XCTAssertNotEqual(minute.method, .hrv)
+    }
+
+    func testSameDayCachedAggregatesCannotCalibrateEarlierReplay() {
+        let start = 1_700_049_600
+        let rows = quietAwakeDays(dayCount: 1, quietMinutesPerDay: 30)
+        let keys = [-1, 0, 1].map { offset in
+            utc.dateKey(for: Date(timeIntervalSince1970: Double(start + offset * 86_400)))
+        }
+        let days = keys.map { key in
+            DayMetrics(dateKey: key, state: "awake", restingHR: nil, lnRMSSD: nil,
+                hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+                strain: nil, steps: nil, awakeLnRMSSD: log(40), awakeRestingHR: 65)
+        }
+        let result = StressEngineV2.build(samples: rows, priorDays: days,
+            nowUnix: start + 1800, calendar: utc)
+        XCTAssertNil(result.reference)
     }
 
     // MARK: - Motion gating

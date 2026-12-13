@@ -971,16 +971,11 @@ extension Hrv {
                        ((300...2400).contains(first) ? first : 0)) / 1000.0
         guard spanSec >= 600 else { return nil }
         var sum = 0.0
-        var seen = Set<Int>()
-        for i in 0..<rrMS.count {
-            let v = rrMS[i]
-            if (300...2400).contains(v) {
-                sum += v
-            }
-            if !seen.insert(timestamps[i]).inserted {
-                // duplicate timestamp - counted but not summed
-            }
-        }
+        // Multiple genuine beats can share a packet-second timestamp.
+        // The caller must deduplicate whole packets before flattening beats;
+        // this diagnostic deliberately counts all supplied intervals to expose
+        // overcoverage, never discards beats based on second alone.
+        for v in rrMS where (300...2400).contains(v) { sum += v }
         return (sum / 1000.0) / spanSec
     }
 
@@ -1059,36 +1054,40 @@ extension Hrv {
             var previous: Double?
             var recent: [Double] = []
             var seedCandidate: Double?
+            var seedTimestamp: Int?
             for sample in run {
                 let rr = sample.rrIntervalsMS.map(Double.init)
                 rawBeats += rr.count
                 if rr.isEmpty {
-                    previous = nil; recent.removeAll(); seedCandidate = nil
+                    previous = nil; recent.removeAll(); seedCandidate = nil; seedTimestamp = nil
                     continue
                 }
                 for (_, value) in rr.enumerated() {
                     guard value >= Double(V18Decoder.minRRMS),
                           value <= Double(V18Decoder.maxRRMS) else {
                         rejectionReasons["outOfPlausibleRange", default: 0] += 1
-                        previous = nil; recent.removeAll(); seedCandidate = nil
+                        previous = nil; recent.removeAll(); seedCandidate = nil; seedTimestamp = nil
                         continue
                     }
                     if recent.isEmpty {
                         guard let pending = seedCandidate else {
                             seedCandidate = value
+                            seedTimestamp = sample.unix * 1_000
                             continue
                         }
                         let midpoint = Stats.median([pending, value])
                         guard abs(value - pending) <= nnMaxDeviation * midpoint else {
                             rejectionReasons["seedMismatch", default: 0] += 1
                             seedCandidate = value
+                            seedTimestamp = sample.unix * 1_000
                             continue
                         }
                         allNN.append(pending)
-                        allNNTimestamps.append(sample.unix * 1_000)
+                        allNNTimestamps.append(seedTimestamp ?? sample.unix * 1_000)
                         recent.append(pending)
                         previous = pending
                         seedCandidate = nil
+                        seedTimestamp = nil
                     } else {
                         let reference = Stats.median(recent)
                         if abs(value - reference) > nnMaxDeviation * reference {
@@ -1096,6 +1095,7 @@ extension Hrv {
                             previous = nil
                             recent.removeAll()
                             seedCandidate = nil
+                            seedTimestamp = nil
                             continue
                         }
                     }

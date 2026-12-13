@@ -286,3 +286,89 @@ struct OxygenWindowEvidence: Equatable {
                     observedWindows: observed, acceptedWindows: medians.count, acceptedSeconds: seconds)
     }
 }
+
+
+/// Phase 5 signal-quality gate, uncalibrated V18 byte-74 candidate only.
+/// Missing motion/PSNR and conflicting replays are NOT quality evidence.
+/// No fallback to an unfiltered mean and no clinical SpO2 promotion.
+struct OxygenHighSignalEvidence: Equatable, Encodable {
+    // V2 publishes the median of quality-gated burst medians. The V1
+    // per-second mean remains available for diagnostics, never as a fallback.
+    static let recipeV2 = "v18-byte74-low-motion-psnr-a-burst-median-v2"
+    static let recipeV3 = "v18-byte74-low-motion-psnr-a-burst-median-status-v3"
+    // Candidate V3 is evaluated on this draft; retained V2 provenance remains valid.
+    static let recipe = recipeV3
+    /// All historically qualified recipes accepted for display/migration.
+    /// Original provenance on persisted rows is always preserved intact.
+    static let qualifiedRecipes: Set<String> = [recipeV2, recipeV3]
+    let candidateMean: Double?
+    let candidateMedian: Double?
+    let acceptedSeconds: Int
+    let eligibleSeconds: Int
+    let observedWindows: Int
+    let acceptedWindows: Int
+    let acceptedWindowSeconds: Int
+
+    static func calculate(_ samples: [V18Sample]) -> Self {
+        var observations: [Int: V18Sample] = [:]
+        var conflicts = Set<Int>()
+        for row in samples {
+            if let old = observations[row.unix] {
+                if old.spo2CandidateRaw != row.spo2CandidateRaw ||
+                    old.spo2CandidatePct != row.spo2CandidatePct ||
+                    old.spo2CandidateKind != row.spo2CandidateKind ||
+                    old.psnrA != row.psnrA || old.dynamicAccelG != row.dynamicAccelG ||
+                    old.opticalSaturated != row.opticalSaturated ||
+                    old.wearing != row.wearing {
+                    conflicts.insert(row.unix)
+                }
+            } else { observations[row.unix] = row }
+        }
+        var accepted: [Double] = []
+        var eligible = 0
+        var current: [Double] = []
+        var last: Int?
+        var medians: [Double] = []
+        var observed = 0
+        var windowSeconds = 0
+        func finishWindow() {
+            guard last != nil else { return }
+            observed += 1
+            if current.count >= 5 {
+                medians.append(Stats.median(current))
+                windowSeconds += current.count
+            }
+            current.removeAll()
+            last = nil
+        }
+        // Nonzero wire bytes (including rejected diagnostic/saturation values)
+        // establish burst boundaries, not the distribution of accepted values.
+        // Never merge separate scheduled measurements just to reach five seconds.
+        for unix in observations.keys.sorted() {
+            guard !conflicts.contains(unix), let row = observations[unix] else { continue }
+            guard row.wearing else { finishWindow(); continue }
+            guard let raw = row.spo2CandidateRaw, raw != 0 else { continue }
+            if let previous = last, unix - previous > 2 { finishWindow() }
+            last = unix
+            guard row.spo2CandidateKind == .pct,
+                  let value = row.spo2CandidatePct, (70...100).contains(value),
+                  raw == value else { continue }
+            eligible += 1
+            // A positive reference-derived saturation flag disqualifies this
+            // research candidate. Missing legacy status is not labelled clean
+            // and retains the pre-existing PSNR/motion qualification policy.
+            guard row.opticalSaturated != true,
+                  let psnr = row.psnrA, psnr >= 35,
+                  let motion = row.dynamicAccelG, motion.isFinite, (0...0.02).contains(motion)
+            else { continue }
+            accepted.append(Double(value))
+            current.append(Double(value))
+        }
+        finishWindow()
+        return Self(candidateMean: accepted.count >= 5 ? Stats.rounded(Stats.mean(accepted), 1) : nil,
+                    candidateMedian: medians.isEmpty ? nil : Stats.rounded(Stats.median(medians), 1),
+                    acceptedSeconds: accepted.count, eligibleSeconds: eligible,
+                    observedWindows: observed, acceptedWindows: medians.count,
+                    acceptedWindowSeconds: windowSeconds)
+    }
+}

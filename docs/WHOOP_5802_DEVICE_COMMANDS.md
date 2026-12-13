@@ -151,6 +151,8 @@ To safeguard user hardware against data loss, flash corruption, or bricking, the
 
 ---
 
+> **Safety reconciliation (2026-12-03):** This reflection-derived inventory identifies `0x20` as reboot and `0x21` as power-cycle, whereas `whoop/constants.py` currently identifies `0x1D` as warm reboot and `0x20` as power-cycle. Enum positions and cross-firmware command names are not wire-level proof. Both `0x20` and `0x21` are explicitly denied in the Python generic command builder. Do not use either opcode, or infer a live optical enable command, until firmware-specific paired request/response evidence is independently verified. The guard does not cover every possible direct BLE writer; callers must not bypass the command builder.
+
 ## 5. Device Information Service (DIS 0x180A) Specification
 
 Hardware telemetry is read exclusively via standard Bluetooth SIG DIS characteristics:

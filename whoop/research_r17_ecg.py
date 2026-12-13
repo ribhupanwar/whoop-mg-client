@@ -162,6 +162,38 @@ def parse_r17(inner: bytes, *, allow_stored: bool = False) -> R17Packet | None:
     )
 
 
+def r17_ecg_quality(packet: R17Packet) -> dict:
+    """Research-only ECG signal availability; never a clinical ECG/HRV verdict.
+
+    A CRC-valid packet can contain only a header and zero samples. Such packets
+    must not be treated as measured ECG or as zero-millisecond HRV. Native
+    variability has unknown units even when present.
+    """
+    if packet.sample_count == 0:
+        reason = "no_ecg_samples"
+    elif packet.status.is_invalid:
+        reason = "invalid_ecg_status"
+    elif packet.status.unreadable_raw:
+        reason = "unreadable_ecg_status"
+    elif all(value == packet.samples[0] for value in packet.samples):
+        # A nonzero constant ADC level is also flatline; one sample
+        # cannot establish variation. Preserve every declared sample.
+        reason = "flatline_ecg_samples"
+    else:
+        reason = "signal_present_unvalidated"
+    return {
+        "has_usable_waveform_candidate": reason == "signal_present_unvalidated",
+        "reason": reason,
+        "sample_count": packet.sample_count,
+        "quality_raw": packet.status.quality,
+        "progress": packet.status.progress,
+        "unreadable_reasons": packet.status.unreadable_reasons,
+        "native_variability_raw": packet.status.variability_raw,
+        "native_variability_unit_verified": False,
+        "hrv_rmssd_ms": None,
+    }
+
+
 def rms_successive_difference(samples: list[int] | tuple[int, ...]) -> float | None:
     """RMS of successive sample differences (the OpenStrap candidate basis).
 
@@ -205,14 +237,27 @@ class VariabilityCandidate:
     note: str = "unresolved unit; not a validated WHOOP HRV value"
 
 
-def variability_candidate(packet: R17Packet) -> VariabilityCandidate:
+def variability_candidate(
+    packet: R17Packet, *, window: int = CANDIDATE_WINDOW,
+    scale: float = CANDIDATE_SCALE,
+) -> VariabilityCandidate:
+    """Match the native research comparator, not a physiological HRV formula."""
     raw = packet.status.variability_raw
-    window = packet.samples[-CANDIDATE_WINDOW:]
-    rsd = rms_successive_difference(window)
-    if raw is None or len(window) != CANDIDATE_WINDOW or rsd is None:
-        return VariabilityCandidate(raw, len(window), None, False)
-    candidate = CANDIDATE_SCALE * rsd
-    return VariabilityCandidate(raw, len(window), candidate, round(candidate) == raw)
+    if window < 2 or not math.isfinite(scale) or scale <= 0:
+        return VariabilityCandidate(raw, 0, None, False)
+    tail = packet.samples[-window:]
+    rsd = rms_successive_difference(tail)
+    if raw is None or len(tail) != window or rsd is None:
+        return VariabilityCandidate(raw, len(tail), None, False)
+    candidate = scale * rsd
+    # Swift rounds to nearest, ties away from zero. Python round() is
+    # ties-to-even. Candidate is nonnegative; avoid adding 0.5 before floor
+    # because that can round an adjacent representable value to the tie.
+    if not math.isfinite(candidate):
+        return VariabilityCandidate(raw, len(tail), None, False)
+    whole = math.floor(candidate)
+    rounded = whole + int(candidate - whole >= 0.5)
+    return VariabilityCandidate(raw, len(tail), candidate, rounded == raw)
 
 
 def build_r17_inner(

@@ -1,0 +1,91 @@
+{
+  "compiler_version": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "runner_sha256": "dde125d7275ddcd4cb3220d68aaa30d4223d26ab478b5ac8d92aac501ab9451b",
+  "test_source": "/workspace/scratch/cbff655a086e/strap-reliability/ios/StrapTests/RecoveryNightBindingRegressionTests.swift",
+  "test_sha256": "54a00248b00d5b308e26713280cdee5165d6e62c669987d358ea47b93dbc241b",
+  "test_methods": [
+    "testExistingSuccessfulNightKeepsItsScore",
+    "testRecordedNightStillScoresAfterTravel",
+    "testLegacyCurrentCalendarRowRemainsAccepted",
+    "testRecordedRowPreferredWhenLegacyAliasAlsoExists",
+    "testCurrentNightAliasCannotUnlockSixDayBaseline",
+    "testCurrentNightAliasCannotChangeReadyBaseline",
+    "testMissingOrInvalidZonePreservesLegacyCalendar",
+    "testDifferentNightBoundsCannotSupplyCurrentValues",
+    "testImmediateExactNightUsesSameRecordedCalendar",
+    "testOldPairedDaysSurviveRoundTripAndRecentMissingRows",
+    "testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline",
+    "testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess",
+    "testExclusiveMidnightWakeUsesTheLastObservedDay",
+    "testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias",
+    "testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline",
+    "testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline",
+    "testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory"
+  ],
+  "scope": "Native Linux XCTest of exact source slices and composed recovery selection/scoring; not an iOS app or hardware run.",
+  "adapters": [
+    "BandLinkAdapter supplies three fields and includes the exact private recoveryAssessment method from each revision.",
+    "The private test assessment gateway is redirected to BandLinkAdapter; test methods/assertions and full SleepSession constructors stay unchanged.",
+    "SleepSession is its exact prefix through lifecycleID, with closing brace appended; CoachFormat and required AnalysisTypes are exact source slices.",
+    "Remove @testable import Strap because test and source slices share the executable module.",
+    "Actual UserDefaults files, UI/Combine, BLE, detector/stager physiology and PSG are not exercised."
+  ],
+  "runs": {
+    "before": {
+      "ref": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+      "git_commit": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+      "source_sha256": {
+        "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+        "ios/Strap/Analysis/CaptureAnalysis.swift": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab",
+        "ios/Strap/Analysis/Recovery.swift": "1f55f33660354cf1e0f8537affe9fd9d7cd6bfbbd4ae721bfc67b6bee45ba3d0",
+        "ios/Strap/Analysis/RecoveryDiagnostics.swift": "9ccd1ef129c81fa8ad97443fe7a8446cf85cabd33875bd6874299a7a4187673e",
+        "ios/Strap/Band/BandLink.swift": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff",
+        "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8",
+        "ios/Strap/JournalStore.swift": "bd2b1d1500786b4aec3fd6fb0a1b8218c0a9e09bfc150e19b864de2d5a05b74b",
+        "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+        "ios/Strap/SleepCoach.swift": "02a47a02adc39a6570330972ed36e5f61c02d7e3928331af641846ff27d7a94c"
+      },
+      "generated_sha256": "d46027a4285c4a891b7a1fdcfd85ab56f845c69a3d31ee4c5b8adb978433fbd4",
+      "compile_returncode": 0,
+      "run_returncode": 1,
+      "executed": 17,
+      "assertion_failures": 22,
+      "failed_methods": [
+        "testRecordedNightStillScoresAfterTravel",
+        "testRecordedRowPreferredWhenLegacyAliasAlsoExists",
+        "testCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testCurrentNightAliasCannotChangeReadyBaseline",
+        "testImmediateExactNightUsesSameRecordedCalendar",
+        "testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias",
+        "testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline"
+      ]
+    },
+    "candidate": {
+      "ref": "WORKTREE",
+      "git_commit": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+      "source_sha256": {
+        "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+        "ios/Strap/Analysis/CaptureAnalysis.swift": "42edbee443567d48e5767de6eb44a46e62d32673be1073dfd284865b0c2aa0ef",
+        "ios/Strap/Analysis/Recovery.swift": "1f55f33660354cf1e0f8537affe9fd9d7cd6bfbbd4ae721bfc67b6bee45ba3d0",
+        "ios/Strap/Analysis/RecoveryDiagnostics.swift": "0c6e582dea5ec61f947b5ae0568a4c7acd71314f1d98b537065a3105daa50970",
+        "ios/Strap/Band/BandLink.swift": "d30daf48fcd6609307dc5c06a64e0820ff66f57789611fefd6428e07873abfb8",
+        "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8",
+        "ios/Strap/JournalStore.swift": "bd2b1d1500786b4aec3fd6fb0a1b8218c0a9e09bfc150e19b864de2d5a05b74b",
+        "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+        "ios/Strap/SleepCoach.swift": "02a47a02adc39a6570330972ed36e5f61c02d7e3928331af641846ff27d7a94c"
+      },
+      "generated_sha256": "c3c58ccca8fe46aee53cacdf4a28a1722a79412e3091b5cf317bbc25d7e7cae7",
+      "compile_returncode": 0,
+      "run_returncode": 0,
+      "executed": 17,
+      "assertion_failures": 0,
+      "failed_methods": [],
+      "worktree_sources_changed_during_run": []
+    }
+  },
+  "unchanged_protected_inputs": {
+    "ios/Strap/Analysis/Recovery.swift": true,
+    "ios/Strap/Analysis/AnalysisTypes.swift": true
+  }
+}

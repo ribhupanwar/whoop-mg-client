@@ -940,4 +940,28 @@ final class SleepStageTests: XCTestCase {
             XCTAssertEqual(staging.minutes(for: stage) * 60, Double(seconds), accuracy: 1e-9, file: file, line: line)
         }
     }
+
+    func testSparseHRWindowMomentsMatchesMeasuredSecondScan() {
+        let seconds: [Int: Double] = Dictionary(uniqueKeysWithValues:
+            (1000..<2200).filter { $0 % 7 != 0 }.map { ($0, Double(45 + $0 % 90)) })
+        let moments = SleepStager.HRWindowMoments(seconds: seconds)
+        for lo in stride(from: 900, through: 2300, by: 30) {
+            for width in [1, 30, 330, 720] {
+                let hi = lo + width
+                let values = (lo..<hi).compactMap { seconds[$0] }
+                let actual = moments.standardDeviation(lo: lo, hi: hi)
+                if values.count < 2 {
+                    XCTAssertNil(actual)
+                } else {
+                    let count = Double(values.count)
+                    let mean = values.reduce(0, +) / count
+                    let meanSquare = values.reduce(0) { $0 + $1 * $1 } / count
+                    let expected = sqrt(max(0, meanSquare - mean * mean))
+                    XCTAssertEqual(actual ?? -1, expected, accuracy: 1e-12)
+                }
+            }
+        }
+        XCTAssertNil(moments.standardDeviation(lo: 1100, hi: 1000))
+        XCTAssertNil(SleepStager.HRWindowMoments(seconds: [:]).standardDeviation(lo: 0, hi: 100))
+    }
 }

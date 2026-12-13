@@ -3,6 +3,17 @@ import ZIPFoundation
 @testable import Strap
 
 final class StrapBackupTests: XCTestCase {
+    private func opticalFrame(unix: UInt32, value: UInt8 = 0) -> [UInt8] {
+        var frame = [UInt8](repeating: 0, count: 76)
+        frame[0] = 0x2F
+        frame[1] = 26
+        for offset in 0..<4 {
+            frame[7 + offset] = UInt8(truncatingIfNeeded: unix >> (offset * 8))
+        }
+        frame[20] = value
+        return frame
+    }
+
     private func sample(_ unix: Int, hr: Int = 63) -> V18Sample {
         V18Sample(header: BandRecordHeader(version: 18, flags: 0, recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
             heartRate: hr, rrIntervalsMS: [943, 951], dynamicAccelG: 0.02,
@@ -26,6 +37,13 @@ final class StrapBackupTests: XCTestCase {
         let rows = [sample(100), sample(200)]
         let database = try HistoryDatabase(url: source.appendingPathComponent("strap-history-v18.sqlite"))
         try database.commit(rows)
+        let owner = "recorded-source"
+        let other = "other-recorded-source"
+        let optical = opticalFrame(unix: 110)
+        let conflict = opticalFrame(unix: 110, value: 1)
+        let otherFrame = opticalFrame(unix: 120)
+        try database.commitRevisionEvidence(source: owner, frames: [optical, conflict])
+        try database.commitRevisionEvidence(source: other, frames: [otherFrame])
         try JSONEncoder().encode([sample(50), sample(100, hr: 90)])
             .write(to: source.appendingPathComponent("strap-history-v18.json"))
         let captured = Data("{\"fixture\":true}\n".utf8)
@@ -46,6 +64,12 @@ final class StrapBackupTests: XCTestCase {
         try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
         let restored = try HistoryDatabase(url: destination.appendingPathComponent("strap-history-v18.sqlite"))
         XCTAssertEqual(try restored.samples(from: 0, through: 300), [sample(50)] + rows)
+        XCTAssertEqual(try restored.revisionFramesInWindow(source: owner, revisions: [26],
+            startUnix: 100, endUnixExclusive: 200), [optical])
+        XCTAssertEqual(try restored.latestRevisionFrames(source: other, revisions: [26]), [otherFrame])
+        XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: owner), 1)
+        XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: other), 0)
+        XCTAssertNotNil(try restored.opticalRespiratoryBurstDirtyState(source: owner))
         XCTAssertFalse(fm.fileExists(atPath: destination.appendingPathComponent("strap-history-v18.json").path),
             "Older backup packets must not enter the live migration path")
         XCTAssertEqual(defaults.data(forKey: "strap.days.v1"), preferences["strap.days.v1"] as? Data)
@@ -58,6 +82,8 @@ final class StrapBackupTests: XCTestCase {
         try StrapBackup.stage(preview, support: destination)
         try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
         XCTAssertEqual(try restored.samples(from: 0, through: 300).count, 4)
+        XCTAssertEqual(try restored.revisionEvidenceCounts(source: owner)[26], 1)
+        XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: owner), 1)
         XCTAssertEqual(defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]], ["100": [110, 190]])
     }
 
@@ -102,9 +128,15 @@ final class StrapBackupTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
         try database.commit([sample(100)])
+        let archiveURL = root.appendingPathComponent("backup.sqlite")
+        let archive = try HistoryDatabase(url: archiveURL)
+        try archive.commitRevisionEvidence(source: "recorded-source", frames: [opticalFrame(unix: 200)])
         enum Injected: Error { case diskFailure }
-        XCTAssertThrowsError(try database.restoreMissing([sample(200)], token: "test") { throw Injected.diskFailure })
+        XCTAssertThrowsError(try database.restoreMissing(token: "test", stream: { try $0([sample(200)]) },
+            revisionArchive: archiveURL) { throw Injected.diskFailure })
         XCTAssertEqual(try database.samples(from: 0, through: 300), [sample(100)])
+        XCTAssertTrue(try database.revisionEvidenceCounts(source: "recorded-source").isEmpty)
+        XCTAssertNil(try database.opticalRespiratoryBurstDirtyState(source: "recorded-source"))
         XCTAssertNil(try database.metadata("restore:test"))
     }
 

@@ -127,3 +127,20 @@ final class WhoopRecoveredCaloriesTests: XCTestCase {
         XCTAssertEqual(try WhoopRecoveredCalories.restingKcalPerSecond(profile()) * 86400, 1695.667, accuracy: 1e-10)
     }
 }
+
+extension WhoopRecoveredCaloriesTests {
+    func testPhase4FullKeytelReferenceAndCappedIntegration() throws {
+        let p = WhoopRecoveredCalories.Profile(weightKg: 75, heightMeters: 1.8, ageYears: 30, baseline: .raw0)
+        let resting = try WhoopRecoveredCalories.restingKcalPerSecond(p)
+        let anchor = try WhoopRecoveredCalories.continuousReferenceRate(maxHR: 190, profile: p)
+        XCTAssertEqual(resting, 0.02067878472222222, accuracy: 1e-14)
+        XCTAssertEqual(anchor, 0.34151967813894196, accuracy: 1e-14)
+        let line = try WhoopRecoveredCalories.interpolation(restingRate: resting, referenceRate: anchor, restingHR: 50, maxHR: 190)
+        let total = try [85.0,140.0,190.0].map { try line.rate(hr: $0) * 10 }.reduce(0,+)
+        XCTAssertEqual(total, 5.400238076242287, accuracy: 1e-12)
+        let result = try WhoopRecoveredCalories.integrate(heartRates: [85,140,190,190], timestamps: [0,10,20,30], profile: p, restingHR: 50, maxHR: 190, referenceRate: anchor, tailPolicy: .observedIntervalsOnly)
+        XCTAssertEqual(result.integratedKcal, 1.6200714228726862, accuracy: 1e-12)
+        XCTAssertEqual(result.coveredSeconds, 9)
+        XCTAssertThrowsError(try WhoopRecoveredCalories.continuousReferenceRate(maxHR: .nan, profile: p))
+    }
+}

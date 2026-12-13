@@ -28,6 +28,45 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertTrue(link.isWearing)
     }
 
+    func testExplicitOffBodyCannotBeOverriddenByUnconfirmedHR() {
+        let link = BandLink(restoreIdentifier: nil)
+        link.applyWearingStateTransition(.onWrist, source: "hardware on", explicit: true)
+        link.applyWearingStateTransition(.offWrist, source: "hardware off", explicit: true)
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+        link.applyWearingStateTransition(.onWrist, source: "unconfirmed HR")
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertFalse(link.isWearing)
+        link.applyWearingStateTransition(.onWrist, source: "hardware on", explicit: true)
+        XCTAssertTrue(link.acceptsUnconfirmedWearHR)
+        XCTAssertTrue(link.isWearing)
+    }
+
+    func testChargingTransitionUpdatesPublishedState() {
+        let link = BandLink(restoreIdentifier: nil)
+        XCTAssertFalse(link.isCharging)
+        link.applyChargingState(true, source: "test charging event")
+        XCTAssertTrue(link.isCharging)
+        link.applyChargingState(true, source: "duplicate charging event")
+        XCTAssertTrue(link.isCharging)
+        link.applyChargingState(false, source: "test disconnect")
+        XCTAssertFalse(link.isCharging)
+    }
+
+    func testBatteryPackAttachmentDoesNotImplyCharging() {
+        let link = BandLink(restoreIdentifier: nil)
+        XCTAssertNil(link.batteryPackAttached)
+        link.applyBatteryPackAttachment(true)
+        XCTAssertEqual(link.batteryPackAttached, true)
+        XCTAssertFalse(link.isCharging)
+        link.applyChargingState(true, source: "explicit charging")
+        XCTAssertTrue(link.isCharging)
+        link.applyBatteryPackAttachment(false)
+        XCTAssertEqual(link.batteryPackAttached, false)
+        XCTAssertTrue(link.isCharging)
+        link.applyChargingState(false, source: "explicit charging off")
+        XCTAssertFalse(link.isCharging)
+    }
+
     // MARK: - Fixture 2: Brief HR signal loss while wearing (uncertain debounce)
 
     func testBriefHRSignalLossWhileWearingEntersUncertainState() {
@@ -49,7 +88,7 @@ final class SensorReliabilityTests: XCTestCase {
 
     func testBatteryPackConnectionAndRemoval() {
         // Format-1 battery pack connected (0x15)
-        let chargerOnInner: [UInt8] = [0x30, 0x03, 0x15, 0x01, 0x80, 0x3B, 0xB1, 0x6A]
+        let chargerOnInner: [UInt8] = [0x30, 0x03, 0x15, 0x00, 0x80, 0x3B, 0xB1, 0x6A]
         let pOn = BandHardwareEventPacket.decode(chargerOnInner)
         XCTAssertNotNil(pOn)
         XCTAssertEqual(pOn?.rawOpcode, 0x15)
@@ -57,7 +96,7 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertTrue(pOn?.isKnown ?? false)
 
         // Format-1 battery pack removed (0x16)
-        let chargerOffInner: [UInt8] = [0x30, 0x03, 0x16, 0x01, 0x80, 0x3B, 0xB1, 0x6A]
+        let chargerOffInner: [UInt8] = [0x30, 0x03, 0x16, 0x00, 0x80, 0x3B, 0xB1, 0x6A]
         let pOff = BandHardwareEventPacket.decode(chargerOffInner)
         XCTAssertNotNil(pOff)
         XCTAssertEqual(pOff?.rawOpcode, 0x16)
@@ -99,50 +138,61 @@ final class SensorReliabilityTests: XCTestCase {
         // Non-status event
         XCTAssertNil(WhoopStatusPacket.decode([0x30, 0x01, 0x09]))
 
-        // Valid SoC (854 = 85.4%), charging=1, contact on-wrist (0x0001)
-        var validStatus: [UInt8] = [0x30, 0x01, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        // Bytes 13..14: SoC = 854 (0x0356)
-        validStatus.append(0x56)
-        validStatus.append(0x03)
-        // Byte 15: charging = 1
-        validStatus.append(0x01)
-        // Bytes 16..17: wristState = 0x0001
-        validStatus.append(0x01)
-        validStatus.append(0x00)
+        // Real hardware BATTERY_LEVEL (eid=3) 32-byte layout:
+        // inner[12]=2, inner[13..16]=SoC tenths u32 LE (337 = 33.7%),
+        // inner[17..20]=voltage mV u32 LE (3776 = 0x0EC0), inner[21]=charging (0 or 1).
+        let hexRealBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let validStatus = stride(from: 0, to: hexRealBattery.count, by: 2).map {
+            UInt8(hexRealBattery[hexRealBattery.index(hexRealBattery.startIndex, offsetBy: $0)..<hexRealBattery.index(hexRealBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
 
         let status = WhoopStatusPacket.decode(validStatus)
         XCTAssertNotNil(status)
-        XCTAssertEqual(status?.rawBatteryTenths, 854)
-        XCTAssertEqual(status?.batteryPercent, 85.4)
-        XCTAssertEqual(status?.isCharging, true)
-        XCTAssertEqual(status?.wristStateRaw, 0x0001)
-        XCTAssertEqual(status?.contactState, .onWrist)
+        XCTAssertEqual(status?.rawBatteryTenths, 337)
+        XCTAssertEqual(status?.batteryPercent, 33.7)
+        XCTAssertEqual(status?.batteryMV, 3776)
+        XCTAssertEqual(status?.isCharging, false)
+        // Must NEVER synthesize wristState from battery voltage LSB (0xC0) or SoC high bytes.
+        XCTAssertNil(status?.wristStateRaw)
+        XCTAssertEqual(status?.contactState, .unknown)
 
-        // Off-wrist status packet (wristState = 0x0000)
-        var offWristStatus = validStatus
-        offWristStatus[16] = 0x00
-        offWristStatus[17] = 0x00
-        let statusOff = WhoopStatusPacket.decode(offWristStatus)
-        XCTAssertNotNil(statusOff)
-        XCTAssertEqual(statusOff?.wristStateRaw, 0x0000)
-        XCTAssertEqual(statusOff?.contactState, .offWrist)
+        var chargingStatus = validStatus
+        chargingStatus[21] = 0x01
+        let statusCharging = WhoopStatusPacket.decode(chargingStatus)
+        XCTAssertEqual(statusCharging?.isCharging, true)
 
-        // Truncated at byte 15 (valid battery but missing wristState)
-        let truncated = Array(validStatus.prefix(15))
+        // Truncated before voltage & charging fields (valid SoC u32 still decodes)
+        let truncated = Array(validStatus.prefix(17))
         let statusTruncated = WhoopStatusPacket.decode(truncated)
         XCTAssertNotNil(statusTruncated)
-        XCTAssertEqual(statusTruncated?.batteryPercent, 85.4)
+        XCTAssertEqual(statusTruncated?.batteryPercent, 33.7)
+        XCTAssertNil(statusTruncated?.isCharging)
         XCTAssertEqual(statusTruncated?.contactState, .unknown)
     }
 
     // MARK: - Fixture 6: Reconnection during history sync preserves cursors
 
     func testReconnectionPreservesHistoryContinuationFrontier() {
+        // BandLink restores this timestamp from persistent defaults. Isolate the
+        // fixture from earlier tests that completed a history drain, then verify
+        // both a genuinely clean launch and restoration of a known checkpoint.
+        let defaults = UserDefaults.standard
+        let key = "strap.history.lastComplete.v1"
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        defaults.removeObject(forKey: key)
         let link = BandLink(restoreIdentifier: nil)
-
-        // Verify clean initial state
         XCTAssertNil(link.lastHistorySyncAt)
         XCTAssertFalse(link.isSavingHistory)
+
+        let checkpoint = Date(timeIntervalSince1970: 1_765_000_000)
+        defaults.set(checkpoint, forKey: key)
+        let restored = BandLink(restoreIdentifier: nil)
+        XCTAssertEqual(restored.lastHistorySyncAt, checkpoint)
+        XCTAssertFalse(restored.isSavingHistory)
     }
 
     // MARK: - Fixture 7: App suspension and restoration options
@@ -210,5 +260,110 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertEqual(directUnknown?.rawOpcode, 0xFE)
         XCTAssertNil(directUnknown?.event)
         XCTAssertFalse(directUnknown?.isKnown ?? true)
+    }
+
+    // MARK: - Wear acquisition grace period (deterministic clock)
+
+    private func envelope(wearing: Bool, bpm: Int) -> Type40HeartRate.Envelope {
+        // The four RR slots are fixed-width even when RR count is zero.
+        var inner = [UInt8](repeating: 0, count: 20)
+        inner[0] = 0x28
+        inner[1] = 2
+        inner[8] = UInt8(bpm)
+        inner[18] = wearing ? 1 : 0
+        return Type40HeartRate.parseEnvelope(inner)!
+    }
+
+    private func event(_ opcode: UInt8, payload: [UInt8] = []) -> BandHardwareEventPacket {
+        let header: [UInt8] = [0x30, 1, opcode, 0, 0, 0, 0, 0, 0, 0, UInt8(payload.count), 0]
+        return BandHardwareEventPacket.decode(header + payload)!
+    }
+
+    func testZeroHRStabilizationWindowSuppressesOffWrist() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        XCTAssertEqual(link.hrStabilizationUntil, now.addingTimeInterval(15))
+        for second in 0..<15 {
+            link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now.addingTimeInterval(Double(second)))
+            XCTAssertEqual(link.wristState, .onWrist)
+            XCTAssertTrue(link.isWearing)
+            XCTAssertNil(link.liveHeartRate)
+        }
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now.addingTimeInterval(15))
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
+
+    func testValidHRClearsStabilizationWindow() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        XCTAssertNotNil(link.hrStabilizationUntil)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 72), now: now)
+        XCTAssertNil(link.hrStabilizationUntil)
+        XCTAssertEqual(link.liveHeartRate, 72)
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now)
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertNil(link.liveHeartRate)
+    }
+
+    func testExplicitWristOffOverridesStabilization() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        link.handleHardwareEventPacket(event(0x0A), innerType: 0x30, now: now)
+        XCTAssertNil(link.hrStabilizationUntil)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now)
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertNil(link.liveHeartRate)
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+    }
+
+    func testGenericFirmwareEvent0x7CDecoding() {
+        let packet = event(0x7C, payload: [0xAA, 0xBB])
+        XCTAssertEqual(packet.rawEventID, 0x007C)
+        XCTAssertEqual(packet.event, .genericFirmwareEvent0x7C)
+        XCTAssertTrue(packet.isKnown)
+        XCTAssertEqual(packet.payload, [0xAA, 0xBB])
+    }
+
+    func testEvent0x7CHandledAsOpaqueDiagnostic() {
+        let link = BandLink(restoreIdentifier: nil)
+        link.handleHardwareEventPacket(event(0x7C, payload: [0xAA]), innerType: 0x30)
+        XCTAssertEqual(link.wristState, .unknown)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
+
+    func testReconnectAndValidHRRecovery() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        // Exercise the same acquisition-window entry point used by didConnect.
+        link.startHRStabilization(now: now)
+        link.handleType40Envelope(envelope(wearing: false, bpm: 0), now: now)
+        XCTAssertEqual(link.wristState, .unknown)
+        XCTAssertNil(link.liveHeartRate)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 75), now: now)
+        XCTAssertEqual(link.liveHeartRate, 75)
+        XCTAssertTrue(link.isWearing)
+        XCTAssertNil(link.hrStabilizationUntil)
+    }
+
+    func testDuplicateWristOnOffEventsIdempotent() {
+        let link = BandLink(restoreIdentifier: nil)
+        let now = Date()
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now)
+        let firstChange = link.lastWristStateChangeAt
+        let deadline = link.hrStabilizationUntil
+        link.handleHardwareEventPacket(event(0x09), innerType: 0x30, now: now.addingTimeInterval(5))
+        XCTAssertEqual(link.lastWristStateChangeAt, firstChange)
+        XCTAssertEqual(link.hrStabilizationUntil, deadline)
+        link.handleHardwareEventPacket(event(0x0A), innerType: 0x30)
+        let offChange = link.lastWristStateChangeAt
+        link.handleHardwareEventPacket(event(0x0A), innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertEqual(link.lastWristStateChangeAt, offChange)
+        XCTAssertNil(link.hrStabilizationUntil)
     }
 }

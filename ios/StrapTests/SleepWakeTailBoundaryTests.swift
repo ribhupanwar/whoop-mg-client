@@ -38,6 +38,51 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         return (rows, tailStart, end)
     }
 
+    func testRelaunchRestoresManualWakeBeforePublishingStaleSummary() throws {
+        let day = Calendar.current.date(from: DateComponents(
+            year: 2026, month: 11, day: 18, hour: 0, minute: 0))!
+        let frontier = Int(day.timeIntervalSince1970)
+        let start = frontier - 68 * 60
+        let active = ((start - 600)..<start).map { row($0, hr: 85, accel: 0.2, state: 0) }
+        let early = (start..<frontier).map { row($0, hr: 55, accel: 0.007, state: 2) }
+        var stale = CaptureSummary.make(samples: active + early, sex: .unspecified, maxHR: nil)
+        let session = try XCTUnwrap(stale.latestSleepSession)
+        stale.confirmedWakeSessionID = nil
+        XCTAssertTrue(stale.latestSleepWakePending)
+
+        let suite = "SleepWakeRestore-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let saved = SavedBandMetrics(days: [], summary: stale, sleepAnalysis: nil,
+                                     estimatedSleepPerformance: nil)
+        let restored = try JSONDecoder().decode(SavedBandMetrics.self, from: JSONEncoder().encode(saved))
+        XCTAssertTrue(try XCTUnwrap(SavedBandMetrics.restoringManualWake(
+            in: restored.summary, defaults: defaults)).latestSleepWakePending)
+
+        // The receipt survived, but the async snapshot did not.
+        defaults.set(session.lifecycleID, forKey: "strap.manuallyEndedSleepSessionID")
+        defaults.set(session.endUnix + 60, forKey: "strap.manuallyEndedSleepAtUnix")
+        let reconciled = try XCTUnwrap(SavedBandMetrics.restoringManualWake(
+            in: restored.summary, defaults: defaults))
+        XCTAssertFalse(reconciled.latestSleepWakePending)
+        XCTAssertEqual(reconciled.confirmedWakeSessionID, session.lifecycleID)
+        XCTAssertEqual(reconciled.latestSleepSession, stale.latestSleepSession)
+        XCTAssertEqual(reconciled.confirmedOnsetSessionID, stale.confirmedOnsetSessionID)
+
+        // An earlier acknowledgement must not hide a genuinely resumed sleep.
+        let earlierEnd = session.endUnix - 600
+        defaults.set("\(session.startUnix)-\(earlierEnd)", forKey: "strap.manuallyEndedSleepSessionID")
+        defaults.set(earlierEnd + 60, forKey: "strap.manuallyEndedSleepAtUnix")
+        XCTAssertTrue(try XCTUnwrap(SavedBandMetrics.restoringManualWake(
+            in: restored.summary, defaults: defaults)).latestSleepWakePending)
+
+        // A receipt from an unrelated night cannot confirm the current night.
+        defaults.set("\(session.startUnix - 86400)-\(session.endUnix - 86400)", forKey: "strap.manuallyEndedSleepSessionID")
+        defaults.set(session.endUnix - 86400 + 60, forKey: "strap.manuallyEndedSleepAtUnix")
+        XCTAssertTrue(try XCTUnwrap(SavedBandMetrics.restoringManualWake(
+            in: restored.summary, defaults: defaults)).latestSleepWakePending)
+    }
+
     func testConfirmedEveningSleepBacktracksThroughQuietLowHRPrelude() throws {
         let base = Int(Calendar.current.date(from: DateComponents(
             year: 2026, month: 11, day: 18, hour: 21, minute: 45))!.timeIntervalSince1970)
@@ -463,6 +508,28 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(DailyAnalysis.recoveryDay(for: newer, in: days)?.sleepEndUnix, nextWake - 1)
     }
 
+    func testMorningWakeAcknowledgementSurvivesBoundaryChurnButNotNewNight() throws {
+        let start = 1_800_000_000
+        let end = start + 6 * 3600
+        let oldID = "\(start)-\(end)"
+        let refined = SleepSession.make(samples: [], period: SleepPeriod(startUnix: start + 3 * 60,
+            endUnix: end + 2 * 60 - 1, quietFraction: 1, meanHR: 55, wakeEvents: 0))
+        XCTAssertTrue(refined.matchesSameLogicalNight(expectedSessionID: oldID))
+        XCTAssertTrue(refined.matchesManualWake(sessionID: oldID, confirmedAtUnix: end + 26 * 60))
+        XCTAssertFalse(refined.matchesManualWake(sessionID: oldID, confirmedAtUnix: end + 60))
+        XCTAssertFalse(refined.matchesManualWake(sessionID: oldID, confirmedAtUnix: nil))
+        XCTAssertFalse(refined.matchesPreviouslyObservedOnset(oldID),
+                       "Material onset shifts need fresh evidence")
+        let endOnly = SleepSession.make(samples: [], period: SleepPeriod(startUnix: start,
+            endUnix: end + 24 * 60 - 1, quietFraction: 1, meanHR: 55, wakeEvents: 0))
+        XCTAssertTrue(endOnly.matchesPreviouslyObservedOnset(oldID))
+        XCTAssertTrue(endOnly.matchesManualWake(sessionID: oldID, confirmedAtUnix: end + 26 * 60))
+        let nextNight = SleepSession.make(samples: [], period: SleepPeriod(startUnix: start + 86400,
+            endUnix: end + 86400 - 1, quietFraction: 1, meanHR: 55, wakeEvents: 0))
+        XCTAssertFalse(nextNight.matchesSameLogicalNight(expectedSessionID: oldID))
+        XCTAssertFalse(nextNight.matchesManualWake(sessionID: oldID, confirmedAtUnix: end + 86400))
+    }
+
     func testSleepEndWithPartialArchiveReplaysIntoOneFullSessionAfterRelaunch() throws {
         let day = Calendar.current.date(from: DateComponents(
             year: 2026, month: 11, day: 18, hour: 0, minute: 0))!
@@ -502,6 +569,12 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(firstPass.first?.startUnix, start)
         XCTAssertEqual(firstPass.first?.isEdited, false)
         let final = try XCTUnwrap(firstPass.first)
+        XCTAssertTrue(old.matchesManualWake(sessionID: old.lifecycleID, confirmedAtUnix: wake))
+        XCTAssertTrue(final.matchesManualWake(sessionID: old.lifecycleID, confirmedAtUnix: wake),
+                      "Refining the same night must not reopen a manually confirmed wake")
+        XCTAssertFalse(final.matchesManualWake(sessionID: old.lifecycleID, confirmedAtUnix: wake - 1),
+                       "Sleep beyond the explicit wake action requires new evidence")
+        XCTAssertFalse(final.matchesManualWake(sessionID: "1-2", confirmedAtUnix: wake))
         XCTAssertTrue(lifecycle.reconcileAutomaticExtension(
             final.sourcePeriod, id: final.lifecycleID, isEdited: final.isEdited, isOngoing: false
         ))

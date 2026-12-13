@@ -12,14 +12,33 @@ enum VitalAccuracyV3 {
     static func hrv(_ windows: [RecoveryDiagnostics.HRVWindowEvidence],
                     start: Int, end: Int, stageComplete: Bool) -> HRV {
         guard end > start else { return HRV(qualifyingWindows: 0, medianRMSSD: nil, stageLateQualityRMSSD: nil) }
-        let selected = windows.filter {
-            $0.productionBucketGate == "qualifies_primary_bucket"
+        let eligible = windows.filter {
+            $0.startUnix >= start && $0.endUnixExclusive <= end
+                && $0.endUnixExclusive > $0.startUnix
+                && $0.endUnixExclusive - $0.startUnix <= 300
+                && $0.observedSeconds <= $0.endUnixExclusive - $0.startUnix
+                && $0.eligibleQuietSeconds >= 150
+                && $0.eligibleQuietSeconds <= $0.observedSeconds
+                && $0.cleanBeats <= $0.rawBeats
+                && $0.productionBucketGate == "qualifies_primary_bucket"
                 && ($0.rrDurationCoverage ?? 0) >= 0.65
                 && ($0.rrDurationCoverage ?? 2) <= 1.05
                 && $0.observedSeconds >= 150
                 && $0.estimatedWakeSeconds * 10 <= $0.observedSeconds
                 && $0.cleanBeats >= 21
                 && ($0.candidateRMSSD.map { $0.isFinite && $0 > 0 } ?? false)
+        }
+        // Replayed/overlapping windows must not inflate nightly support.
+        // Prefer the highest quiet coverage for identical intervals.
+        let ordered = eligible.sorted {
+            if $0.startUnix != $1.startUnix { return $0.startUnix < $1.startUnix }
+            if $0.endUnixExclusive != $1.endUnixExclusive { return $0.endUnixExclusive < $1.endUnixExclusive }
+            if $0.eligibleQuietSeconds != $1.eligibleQuietSeconds { return $0.eligibleQuietSeconds > $1.eligibleQuietSeconds }
+            return $0.cleanBeats > $1.cleanBeats
+        }
+        var selected: [RecoveryDiagnostics.HRVWindowEvidence] = []
+        for item in ordered where selected.last.map({ $0.endUnixExclusive <= item.startUnix }) ?? true {
+            selected.append(item)
         }
         let values = selected.compactMap(\.candidateRMSSD)
         guard values.count >= 3 else {
@@ -137,6 +156,9 @@ enum VitalAccuracyV3 {
         let alignedOpticalWindows: [FusionWindow]
         let agreeingOpticalWindows: Int
         let fusedCandidateRPM: Double?
+        let phase5Respiration: RespirationV4Evidence.Result?
+        let phase5OxygenQuality: OxygenHighSignalEvidence?
+        let phase5OpticalPolicy = "V26 fusion remains separate; no automatic blend into V4"
     }
 
     static func consensus(_ rates: [Double], attempts: Int, minimum: Int,
@@ -155,9 +177,18 @@ enum VitalAccuracyV3 {
                          hrvWindows: [RecoveryDiagnostics.HRVWindowEvidence]) -> Report {
         let start = session.startUnix, end = session.endUnix
         let validNight = end > start && end - start <= 86400
+        // A bounded sleep-night index avoids repeatedly scanning every stage
+        // segment for each sample and every sample for each optical burst.
+        var sleepMask = [Bool](repeating: false, count: validNight ? end - start : 0)
+        if validNight {
+            for segment in session.staging.segments where segment.stage != .wake {
+                let lo = max(start, segment.startUnix), hi = min(end, segment.endUnix)
+                guard lo < hi else { continue }
+                for t in lo..<hi { sleepMask[t - start] = true }
+            }
+        }
         let sleepRows = validNight ? samples.filter { row in
-            row.unix >= start && row.unix < end && row.wearing
-                && session.staging.segments.contains { $0.stage != .wake && $0.startUnix <= row.unix && row.unix < $0.endUnix }
+            row.unix >= start && row.unix < end && row.wearing && sleepMask[row.unix - start]
         } : []
         let grouped = Dictionary(grouping: sleepRows) { ($0.unix - start) / 60 }
         var windows: [Window] = []
@@ -173,7 +204,10 @@ enum VitalAccuracyV3 {
                 let exclusive = Int(burst.endUnix) + 1, s = exclusive - 40
                 guard s >= start, exclusive <= end,
                       aligned.last.map({ $0.endUnixExclusive <= s }) ?? true else { continue }
-                let rrWindow = window(sleepRows, start: s, end: exclusive)
+                let firstBucket = (s - start) / 60
+                let lastBucket = (exclusive - 1 - start) / 60
+                let localRows = (firstBucket...lastBucket).flatMap { grouped[$0] ?? [] }
+                let rrWindow = window(localRows, start: s, end: exclusive)
                 let agrees = rrWindow.rpm.map { abs($0 - burst.breathsPerMinute) <= 2 } ?? false
                 aligned.append(FusionWindow(endUnixExclusive: exclusive, opticalRPM: burst.breathsPerMinute,
                     rr: rrWindow, agreed: agrees, morphology: burst.morphology))
@@ -189,6 +223,8 @@ enum VitalAccuracyV3 {
             opticalObservedSeconds: optical.observedSeconds.filter { start <= Int($0) && Int($0) < end }.count,
             opticalUsableSeconds: optical.usableSeconds.filter { start <= Int($0) && Int($0) < end }.count,
             opticalCoverageTruncated: optical.coverageTruncated,
-            alignedOpticalWindows: aligned, agreeingOpticalWindows: fusion.0, fusedCandidateRPM: fusion.1)
+            alignedOpticalWindows: aligned, agreeingOpticalWindows: fusion.0, fusedCandidateRPM: fusion.1,
+            phase5Respiration: validNight && session.isComplete ? RespirationV4Evidence.evaluate(sleepRows, start: start, end: end, stages: session.staging.segments) : nil,
+            phase5OxygenQuality: validNight && session.isComplete ? OxygenHighSignalEvidence.calculate(sleepRows) : nil)
     }
 }

@@ -6,6 +6,7 @@ CANDIDATE; these tests never assert clinical accuracy.
 """
 
 import unittest
+from dataclasses import replace
 
 from whoop.records import RecordHeader, V18Sample
 from whoop.spo2_windows import (
@@ -79,6 +80,25 @@ class TestSpo2Windows(unittest.TestCase):
         self.assertEqual(windows[0].median_pct, 96)
         # end_unix reflects the last in-band second (4), not the trailing noise.
         self.assertEqual(windows[0].end_unix, 4)
+
+    def test_replayed_seconds_do_not_satisfy_minimum(self):
+        rows = burst(0, [96, 97])
+        self.assertEqual(spo2_windows(rows * 4), [])
+
+    def test_replay_does_not_change_median_or_count(self):
+        rows = burst(0, [91, 96, 96, 97, 98])
+        self.assertEqual(spo2_windows(rows + [rows[0]] * 10), spo2_windows(rows))
+
+    def test_off_wrist_and_non_pct_status_do_not_count(self):
+        rows = burst(0, [96, 96, 96])
+        rows += [replace(sample(3, 96, "pct"), heart_rate=0),
+                 sample(4, 96, "diagnostic")]
+        self.assertEqual(spo2_windows(rows), [])
+
+    def test_conflicting_eligible_values_are_excluded(self):
+        rows = burst(0, [96, 96, 96, 96, 96]) + [sample(0, 99, "pct")]
+        self.assertEqual(spo2_windows(rows), [])
+        self.assertEqual(spo2_windows(list(reversed(rows))), [])
 
     def test_two_bursts_separated_by_gap_are_separate_windows(self):
         rows = burst(0, [96, 96, 96, 96, 96]) + burst(1200, [97, 97, 97, 97, 97])

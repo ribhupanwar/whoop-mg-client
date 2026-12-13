@@ -75,6 +75,8 @@ def _in_band_pct(sample: V18Sample) -> int | None:
     A saturated sentinel, a diagnostic code, an absent byte and an out-of-range
     percentage all yield None so they never enter the median.
     """
+    if not sample.wearing or sample.spo2_candidate_status != "pct":
+        return None
     pct = sample.spo2_candidate_pct
     if pct is None:
         return None
@@ -95,11 +97,15 @@ def spo2_windows(
     ``min_valid_seconds`` in-band seconds becomes one ``Spo2Window`` whose value
     is the median of its valid seconds. Bursts are returned in time order.
     """
-    points = sorted(
-        (s.unix, pct)
-        for s in samples
-        if (pct := _in_band_pct(s)) is not None
-    )
+    # Historical sync can replay the same second. Count distinct worn seconds,
+    # not packets; contradictory eligible values are ambiguous and excluded.
+    by_second: dict[int, set[int]] = {}
+    for sample in samples:
+        pct = _in_band_pct(sample)
+        if pct is not None:
+            by_second.setdefault(sample.unix, set()).add(pct)
+    points = sorted((unix, next(iter(values))) for unix, values in by_second.items()
+                    if len(values) == 1)
     if not points:
         return []
 

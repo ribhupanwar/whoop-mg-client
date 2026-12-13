@@ -510,6 +510,8 @@ def detect_sleep(
     gap_tolerance_s: int = SLEEP_GAP_TOLERANCE_S,
     hr_drop_bpm: float = HR_DROP_BPM,
     trace_sink: callable = None,
+    *,
+    tz_offset: timedelta = timedelta(0),
 ) -> list[SleepPeriod]:
     """Sustained-quiet periods confirmed by a heart-rate drop.
     
@@ -582,19 +584,23 @@ def detect_sleep(
         end = i
         run = ordered[start:end]
         duration = run[-1].unix - run[0].unix + 1
-        if duration < min_sleep_s or duration > MAX_SLEEP_WINDOW_S:
+        if duration < min_sleep_s or duration > 24 * 3600:
             if trace_sink:
                 trace_sink({"gate": "minSleepMin", "verdict": "dropped", 
-                            "duration": duration, "min": min_sleep_s, "max": MAX_SLEEP_WINDOW_S})
+                            "duration": duration, "min": min_sleep_s, "max": 24 * 3600})
             continue
         
-        # Split long runs at sustained HR elevations (e.g., bathroom breaks, awake in bed)
-        # This prevents a single quiet run containing both sleep and awake periods from passing
+        # Split long runs at sustained HR elevations BEFORE enforcing MAX_SLEEP_WINDOW_S,
+        # matching Swift SleepDetect.swift so daytime stillness + overnight sleep (>12h)
+        # splits cleanly around the true sleep onset HR drop instead of discarding sleep.
         run_segments = _split_run_at_hr_transitions(run, active_median, hr_drop_bpm, min_sleep_s)
         
         for run in run_segments:
             duration = run[-1].unix - run[0].unix + 1
-            if duration < min_sleep_s:
+            if duration < min_sleep_s or duration > MAX_SLEEP_WINDOW_S:
+                if trace_sink and duration > MAX_SLEEP_WINDOW_S:
+                    trace_sink({"gate": "maxSleepWindow", "verdict": "dropped",
+                                "duration": duration, "max": MAX_SLEEP_WINDOW_S})
                 continue
             
             run_hrs = [float(s.heart_rate) for s in run if s.wearing]
@@ -645,7 +651,7 @@ def detect_sleep(
             
             # Daytime guard: require sustained low HR independent of HR drop gate
             from datetime import datetime, timezone
-            start_hour = datetime.fromtimestamp(run[0].unix, tz=timezone.utc).hour
+            start_hour = datetime.fromtimestamp(run[0].unix, tz=timezone(tz_offset)).hour
             daytime = (8 <= start_hour < 22)
             if daytime:
                 # Daytime minimum: require 90 minutes of evidence (Swift line 107)
@@ -1029,7 +1035,103 @@ def detect_sleep(
                     wake_events=wake_events,
                 )
             )
+    for index, period in enumerate(periods):
+        next_start = periods[index + 1].start_unix if index + 1 < len(periods) else math.inf
+        resumed_end = _observed_short_resumption(period, ordered, next_start, tz_offset)
+        if resumed_end is None:
+            continue
+        window = [s for s in ordered if period.start_unix <= s.unix <= resumed_end]
+        worn = [s for s in window if s.wearing and 35 <= s.heart_rate <= 220]
+        periods[index] = SleepPeriod(
+            start_unix=period.start_unix,
+            end_unix=resumed_end,
+            quiet_fraction=sum(valid_motion(s) and s.dynamic_accel_g <= quiet_accel_g
+                               for s in window) / len(window),
+            mean_hr=statistics.mean(s.heart_rate for s in worn),
+            wake_events=period.wake_events + 1,
+        )
+        if trace_sink:
+            trace_sink({"gate": "shortResumption", "verdict": "passed",
+                        "previousEnd": period.end_unix, "resumedEnd": resumed_end})
     return periods
+
+
+def _observed_short_resumption(
+    period: SleepPeriod,
+    ordered: list[V18Sample],
+    next_start: int | float,
+    tz_offset: timedelta,
+) -> int | None:
+    """Evaluate a sub-threshold return only as an extension of accepted sleep."""
+    wake = period.end_unix + 1
+    if (period.duration_s < 3 * 3600 or not is_nocturnal_period(period, tz_offset)
+            or not 0 <= datetime.fromtimestamp(wake, timezone(tz_offset)).hour < 8):
+        return None
+
+    horizon = min(wake + 45 * 60, next_start, ordered[-1].unix + 1)
+    if horizon - wake < 6 * 60:
+        return None
+    nearby = {s.unix: s for s in ordered if wake - 20 * 60 <= s.unix < horizon}
+
+    def observed(row):
+        return (row.wearing and 35 <= row.heart_rate <= 220
+                and row.dynamic_accel_g is not None
+                and math.isfinite(row.dynamic_accel_g) and row.dynamic_accel_g >= 0)
+
+    def window(start, end):
+        return [nearby[t] for t in range(start, end) if t in nearby and observed(nearby[t])]
+
+    reference = [s.heart_rate for s in window(wake - 20 * 60, wake - 2 * 60)
+                 if s.dynamic_accel_g <= 0.015]
+    if len(reference) < 600:
+        return None
+    resting = statistics.median(reference)
+    interruption = window(wake, wake + 180)
+    elevated = [s for s in interruption if s.heart_rate >= resting + 10]
+    strong = sum(s.dynamic_accel_g >= 0.08 for s in elevated) >= 30
+    moderate = (len(interruption) >= 150 and len(elevated) >= 30
+                and sum(s.dynamic_accel_g >= 0.015 for s in elevated) >= 10
+                and sum(s.sleep_state == 2 for s in interruption) >= 120)
+    if not (strong or moderate):
+        return None
+
+    first_quiet = None
+    last_quiet = None
+    declared_minutes = consecutive_declared = rejected = 0
+    confirmed = False
+    for minute in range(wake + 60, int(horizon) - 59, 60):
+        minute_rows = window(minute, minute + 60)
+        quiet = [s for s in minute_rows if s.dynamic_accel_g <= 0.015]
+        declared = (len(minute_rows) >= 50 and len(quiet) >= 38
+                    and statistics.median(s.heart_rate for s in quiet) <= resting + 6
+                    and sum(s.sleep_state == 2 for s in quiet) >= 38)
+        if confirmed and sum(s.sleep_state == 3 for s in minute_rows) >= 38:
+            active = [s for s in minute_rows if s.heart_rate >= resting + 10]
+            if len(active) >= 15 and sum(s.dynamic_accel_g >= 0.015 for s in active) >= 10:
+                break
+        if declared:
+            if first_quiet is None:
+                gap = window(wake, minute)
+                if (len(gap) * 5 < (minute - wake) * 4
+                        or any(t in nearby and not nearby[t].wearing for t in range(wake, minute))
+                        or sum(s.dynamic_accel_g >= 0.15 and s.heart_rate >= 90 for s in gap) >= 180):
+                    return None
+                first_quiet = minute
+            declared_minutes += 1
+            consecutive_declared += 1
+            confirmed |= (declared_minutes if strong else consecutive_declared) >= 5
+            last_quiet = quiet[-1].unix
+            rejected = 0
+        elif first_quiet is not None:
+            rejected += 1
+            consecutive_declared = 0
+            if len(minute_rows) < 50 or rejected >= 2:
+                break
+        if first_quiet is None and minute >= wake + 10 * 60:
+            break
+        if first_quiet is not None and not confirmed and minute - first_quiet >= 8 * 60:
+            break
+    return last_quiet if confirmed else None
 
 
 def is_nocturnal_period(period: SleepPeriod, tz_offset: timedelta = timedelta(0)) -> bool:
@@ -1079,14 +1181,20 @@ def merge_nocturnal_periods(
 
         # Morning lie-in exclusion (< 0.5x main sleep duration after 06:00)
         from datetime import datetime, timezone
-        next_dt = datetime.fromtimestamp(next_period.start_unix, timezone.utc)
-        if 6 <= next_dt.hour < 12 and current.duration_s >= 3 * 3600 and next_period.duration_s < 0.5 * current.duration_s:
+        next_dt = datetime.fromtimestamp(next_period.start_unix, timezone.utc) + tz_offset
+        # A short, well-observed bathroom-scale gap followed by <1h of resumed
+        # sleep is not a separate morning lie-in. The normal nocturnal, worn
+        # coverage and activity gates below still decide whether it can merge.
+        short_resumption = gap >= 0 and gap <= 30 * 60 and next_period.duration_s < 60 * 60
+        if (6 <= next_dt.hour < 12 and current.duration_s >= 3 * 3600
+                and next_period.duration_s < 0.5 * current.duration_s
+                and not short_resumption):
             merged.append(current)
             current = next_period
             continue
 
         # Backward WASO merge (up to 120m) and forward comparable merge (up to 60m)
-        current_wake_dt = datetime.fromtimestamp(current.end_unix, timezone.utc)
+        current_wake_dt = datetime.fromtimestamp(current.end_unix, timezone(tz_offset))
         is_waso_gap = gap <= 120 * 60 and next_period.duration_s >= 60 * 60 and current_wake_dt.hour < 6
         extended_limit = 120 * 60 if is_waso_gap else 60 * 60
 
@@ -1517,14 +1625,16 @@ def _spectral_window_rates(
         bins = 0
         freq = 0.05
         while freq <= ceiling_hz + 1e-6:
-            omega = 2.0 * math.pi * freq / RSA_RESAMPLE_HZ
-            re = 0.0
-            im = 0.0
-            for i in range(n):
-                ang = omega * i
-                re += windowed[i] * math.cos(ang)
-                im -= windowed[i] * math.sin(ang)
-            power = re * re + im * im
+            # Goertzel evaluates the exact same DFT bin power (re^2 + im^2)
+            # with one cosine per bin instead of 2N trig calls (>30x faster).
+            coeff = 2.0 * math.cos(2.0 * math.pi * freq / RSA_RESAMPLE_HZ)
+            s1 = 0.0
+            s2 = 0.0
+            for v in windowed:
+                s0 = v + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            power = s1 * s1 + s2 * s2 - coeff * s1 * s2
             total_power += power
             bins += 1
             if power > best_power:
@@ -1605,7 +1715,19 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
         center = statistics.median(active_rates)
         agreeing = sum(abs(rate - center) <= 2.0 for rate in active_rates)
         corroborated = bool(rates) and abs(statistics.median(rates) - center) <= 2.0
-        if agreeing * 2 < attempted_windows or (len(active_rates) < 3 and not corroborated):
+        majority_consensus = agreeing * 2 >= attempted_windows and (len(active_rates) >= 3 or corroborated)
+        # Long overnight sleeps include REM/light/movement windows where RSA
+        # amplitude drops below spectral prominence. Accept a strong corroborated
+        # multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
+        # attempted windows, >= 50% of active spectral windows, and time-domain
+        # peak-train corroboration within 2.0 rpm).
+        corroborated_multi_window = (
+            corroborated
+            and agreeing >= 15
+            and agreeing * 5 >= attempted_windows * 2
+            and agreeing * 2 >= len(active_rates)
+        )
+        if not (majority_consensus or corroborated_multi_window):
             return RespRate(None, f"Insufficient RSA consensus: {agreeing}/{attempted_windows} eligible windows agree; "
                             "or thin evidence lacks peak-train corroboration",
                             total_beats, len(active_rates))

@@ -21,16 +21,12 @@ enum BandChecksums {
     }
 
     /// CRC-32 (zlib polynomial, reflected, init/xorout 0xFFFFFFFF).
-    static func crc32(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+    static func crc32<Bytes: Sequence>(_ bytes: Bytes) -> UInt32 where Bytes.Element == UInt8 {
         var crc: UInt32 = 0xFFFF_FFFF
         for byte in bytes {
             crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
         }
         return crc ^ 0xFFFF_FFFF
-    }
-
-    static func crc32(_ bytes: [UInt8]) -> UInt32 {
-        crc32(bytes[...])
     }
 
     /// CRC-16/MODBUS: reflected poly 0xA001, init 0xFFFF, no xorout.

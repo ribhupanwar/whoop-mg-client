@@ -1,5 +1,6 @@
 import ActivityKit
 import Foundation
+import WidgetKit
 
 /// Bridges the existing workout recorder and live BLE HR into ActivityKit.
 /// ActivityKit updates are serialized and opportunistic: iOS may still suspend
@@ -7,9 +8,10 @@ import Foundation
 @MainActor
 final class WorkoutLiveActivityController {
     static let shared = WorkoutLiveActivityController()
-    private var active: Activity<WorkoutActivityAttributes>?
     private var lastUpdate = Date.distantPast
     private var lastState: WorkoutActivityAttributes.ContentState?
+    private let activityUpdates = WidgetReloadCoalescer(minimumInterval: 1.25)
+    private let widgetReloads = WidgetReloadCoalescer()
     private var pendingTask: Task<Void, Never>?
     private init() {}
 
@@ -45,16 +47,13 @@ final class WorkoutLiveActivityController {
                                 state: WorkoutActivityAttributes.ContentState) async -> Activity<WorkoutActivityAttributes>? {
         let id = session.id.uuidString
         if let existing = Activity<WorkoutActivityAttributes>.activities.first(where: { $0.attributes.sessionID == id }) {
-            active = existing
             return existing
         }
-        active = nil
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return nil }
         for old in Activity<WorkoutActivityAttributes>.activities where old.attributes.sessionID != id {
             await old.end(nil, dismissalPolicy: .immediate)
         }
         if let existing = Activity<WorkoutActivityAttributes>.activities.first(where: { $0.attributes.sessionID == id }) {
-            active = existing
             return existing
         }
         let attributes = WorkoutActivityAttributes(
@@ -67,7 +66,6 @@ final class WorkoutLiveActivityController {
                 content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(120)),
                 pushType: nil
             )
-            active = created
             return created
         } catch {
             return nil
@@ -78,7 +76,7 @@ final class WorkoutLiveActivityController {
                 distanceMeters: Double, elapsedSeconds: Int, steps: Int? = nil,
                 stepsObservedAt: Date? = nil, isConnected: Bool = true,
                 estimatedStrain: Double? = nil, estimatedActiveCalories: Int? = nil,
-                stepsAreEstimated: Bool = false) {
+                stepsAreEstimated: Bool = false, cadenceSPM: Double? = nil) {
         guard let session, phase == .recording || phase == .paused else { return }
         let now = Date()
         let bpm = isConnected ? heartRate.flatMap { (35...220).contains($0) ? $0 : nil } : nil
@@ -98,16 +96,42 @@ final class WorkoutLiveActivityController {
             paceSecondsPerKilometer: pace, steps: steps, stepsObservedAt: stepsObservedAt,
             elapsedSeconds: clampedElapsed, timerAnchor: anchor, isConnected: isConnected,
             estimatedStrain: estimatedStrain, estimatedActiveCalories: estimatedActiveCalories,
-            paused: paused, lastSampleAt: now, stepsAreEstimated: stepsAreEstimated
+            paused: paused, lastSampleAt: now, stepsAreEstimated: stepsAreEstimated,
+            cadenceSPM: cadenceSPM
         )
         let urgentTransition = lastState?.paused != state.paused
             || lastState?.isConnected != state.isConnected
-            || lastState?.steps != state.steps
+        let stepsChanged = lastState?.steps != state.steps
+            || lastState?.cadenceSPM != state.cadenceSPM
             || lastState?.stepsAreEstimated != state.stepsAreEstimated
             || (!stepsAreEstimated && lastState?.stepsObservedAt != state.stepsObservedAt)
-        guard urgentTransition || now.timeIntervalSince(lastUpdate) >= 5 else { return }
-        lastUpdate = now
+        if urgentTransition {
+            activityUpdates.cancel()
+            publish(state, session: session)
+        } else if stepsChanged || now.timeIntervalSince(lastUpdate) >= 5 {
+            activityUpdates.requestReload { [weak self] in
+                self?.publish(state, session: session)
+            }
+        }
+    }
+
+    private func publish(_ state: WorkoutActivityAttributes.ContentState, session: WorkoutSession) {
+        let metricsChanged = lastState?.steps != state.steps
+            || lastState?.heartRate != state.heartRate
+            || lastState?.estimatedStrain != state.estimatedStrain
+            || lastState?.stepsAreEstimated != state.stepsAreEstimated
+            || lastState?.isConnected != state.isConnected
+        lastUpdate = Date()
         lastState = state
+        if let defaults = UserDefaults(suiteName: StepWidgetSnapshot.appGroup),
+           let encoded = try? JSONEncoder().encode(state) {
+            defaults.set(encoded, forKey: StepWidgetSnapshot.workoutStorageKey)
+            if metricsChanged {
+                widgetReloads.requestReload {
+                    WidgetCenter.shared.reloadTimelines(ofKind: StepWidgetSnapshot.widgetKind)
+                }
+            }
+        }
         enqueue { [weak self] in
             guard let self else { return }
             guard let active = await self.ensureActivity(session: session, state: state) else { return }
@@ -115,29 +139,46 @@ final class WorkoutLiveActivityController {
         }
     }
 
-    /// BLE history may finish syncing while the workout screen is backgrounded.
-    /// Keep the running workout card synchronized without starting a second one.
-    func updateStepCount(_ steps: Int?, observedAt: Date?) {
-        guard var state = lastState else { return }
-        guard state.steps != steps || state.stepsObservedAt != observedAt else { return }
-        state.steps = steps
-        state.stepsObservedAt = observedAt
-        lastState = state
-        let now = Date()
-        enqueue { [weak self] in
-            guard let self, let active = self.active else { return }
-            await active.update(ActivityContent(state: state, staleDate: now.addingTimeInterval(120)))
+    func end(finalSession: WorkoutSession? = nil, finalSteps: Int? = nil, finalCadenceSPM: Double? = nil,
+             stepsObservedAt: Date? = nil, stepsAreEstimated: Bool = false, isConnected: Bool = true) {
+        activityUpdates.cancel()
+        let finalContent: ActivityContent<WorkoutActivityAttributes.ContentState>?
+        if let finalSession {
+            let now = Date()
+            let state = WorkoutActivityAttributes.ContentState(
+                heartRate: lastState?.heartRate,
+                zone: lastState?.zone,
+                distanceMeters: finalSession.hasGPS ? max(0, finalSession.metrics.distanceMeters) : nil,
+                paceSecondsPerKilometer: lastState?.paceSecondsPerKilometer,
+                steps: finalSteps ?? finalSession.metrics.steps ?? lastState?.steps,
+                stepsObservedAt: stepsObservedAt ?? lastState?.stepsObservedAt,
+                elapsedSeconds: max(0, finalSession.metrics.elapsedSeconds),
+                timerAnchor: nil,
+                isConnected: isConnected,
+                estimatedStrain: finalSession.metrics.activityStrain ?? lastState?.estimatedStrain,
+                estimatedActiveCalories: finalSession.metrics.calories ?? lastState?.estimatedActiveCalories,
+                paused: false,
+                lastSampleAt: now,
+                stepsAreEstimated: stepsAreEstimated,
+                cadenceSPM: finalCadenceSPM ?? finalSession.metrics.cadenceSPM ?? lastState?.cadenceSPM
+            )
+            finalContent = ActivityContent(state: state, staleDate: now.addingTimeInterval(120))
+        } else {
+            finalContent = nil
         }
-    }
-
-    func end() {
-        active = nil
+        if let defaults = UserDefaults(suiteName: StepWidgetSnapshot.appGroup),
+           defaults.object(forKey: StepWidgetSnapshot.workoutStorageKey) != nil {
+            defaults.removeObject(forKey: StepWidgetSnapshot.workoutStorageKey)
+            widgetReloads.requestReload {
+                WidgetCenter.shared.reloadTimelines(ofKind: StepWidgetSnapshot.widgetKind)
+            }
+        }
         lastState = nil
         lastUpdate = .distantPast
         enqueue {
             let targets = Activity<WorkoutActivityAttributes>.activities
             for activity in targets {
-                await activity.end(nil, dismissalPolicy: .immediate)
+                await activity.end(finalContent, dismissalPolicy: .immediate)
             }
         }
     }

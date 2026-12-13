@@ -90,6 +90,7 @@ struct StressMonitorPresentation {
 struct StressView: View {
     @EnvironmentObject private var store: AppStore
     private var demo: Bool { store.isPreview }
+    @State private var showsMethod = false
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 30)) { context in
@@ -116,19 +117,72 @@ struct StressView: View {
                             Hint("Reference at " + timestamp.formatted(date: .omitted, time: .shortened) + " · differences only for estimates within 60 seconds.")
                         }
                     }
-                    if !demo { v3ResearchPanel(now: context.date) }
+                    if !demo {
+                        Panel {
+                            DisclosureGroup("Stress research") {
+                                v3ResearchPanel(now: context.date)
+                                    .padding(.top, 12)
+                            }
+                            .font(StrapTypography.body(14, weight: .medium))
+                            .tint(Color.appMuted)
+                        }
+                    }
                     if !demo { sleepStressPanel; stressDiagnosticsPanel }
+                }
+            }
+            .sheet(isPresented: $showsMethod) {
+                NavigationStack {
+                    methodInformation(display)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showsMethod = false }
+                            }
+                        }
                 }
             }
         }
         .task {
             guard !demo else { return }
+            store.band.setLiveStressMonitorActive(true)
+            defer { store.band.setLiveStressMonitorActive(false) }
             while !Task.isCancelled {
                 store.band.refreshStressHistoryIfNeeded()
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
         .navigationTitle("STRESS MONITOR")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showsMethod = true } label: {
+                    Image(systemName: "info.circle")
+                }
+                .accessibilityLabel("About stress estimates")
+            }
+        }
+    }
+
+    private func methodInformation(_ display: StressMonitorPresentation) -> some View {
+        Screen {
+            Panel {
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionTitle("About this estimate")
+                    if demo {
+                        Text("The design preview shows sample values and a sample trace, not a measured stress result.")
+                    } else {
+                        Text(display.status)
+                        Text(display.usesV2
+                             ? "Hybrid HRV / HR estimate, not WHOOP's algorithm. Recent means qualifying retained evidence, not continuous live measurement."
+                             : "Legacy awake R-R estimate — used when V2 has no eligible current-day evidence.")
+                    }
+                    Text("This is an estimate of physiological stress. Missing intervals remain gaps. A last estimate is historical; a provisional live estimate remains low confidence with motion unverified.")
+                    Text("V2 distributions describe scored minutes, not elapsed duration. Research results are separate from the production stress score.")
+                }
+                .font(StrapTypography.body(14))
+                .foregroundStyle(Color.appMuted)
+            }
+        }
+        .navigationTitle("About stress")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -145,7 +199,7 @@ struct StressView: View {
                   point.index.isFinite, (0...3).contains(point.index) else { return nil }
             return point
         }
-        return Panel {
+        return VStack(alignment: .leading, spacing: 10) {
             SectionTitle("Stress V3 · research only")
             if let live {
                 Text(String(format: "%.1f", live.index) + " · provisional live estimate")
@@ -171,43 +225,54 @@ struct StressView: View {
     }
 
     private func gaugePanel(_ display: StressMonitorPresentation) -> some View {
-        Panel {
+        let value: Double? = demo ? SampleData.stressGauge : display.index
+        let band = demo ? "HIGH · SAMPLE" : display.band
+        return VStack(spacing: 8) {
             ZStack {
-                StressGauge(value: demo ? SampleData.stressGauge : display.index)
+                StressGauge(value: value)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Stress dial")
+                    .accessibilityIdentifier("stress.gauge")
                 VStack(spacing: 5) {
-                    Text(demo ? String(format: "%.1f", SampleData.stressGauge) :
-                         display.index.map { String(format: "%.1f", $0) } ?? "—")
-                        .font(StrapTypography.metric(36, weight: .bold))
+                    Text(value.map { String(format: "%.1f", $0) } ?? "—")
+                        .font(StrapTypography.metric(49))
                         .foregroundStyle(Color.appFG)
-                    Text(demo ? "HIGH · SAMPLE" : display.band)
-                        .font(StrapTypography.body(11, weight: .medium))
-                        .tracking(1.0)
-                        .foregroundStyle(demo ? Color.appWarn : Color.appMuted)
+                    Text(band)
+                        .font(StrapTypography.body(13, weight: .bold))
+                        .tracking(1.2)
+                        .foregroundStyle(stressDialTint(band))
                 }
-                .position(x: 115, y: 72)
+                .offset(y: 18)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("stress.readout")
             }
-            .frame(width: 230, height: 124)
-            .frame(maxWidth: .infinity)
             HStack {
-                Text("0.0 low")
+                Text("0.0")
                 Spacer()
-                Text("1.5")
-                Spacer()
-                Text("3.0 high")
+                Text("3.0")
             }
-            .font(StrapTypography.body(10))
+            .font(StrapTypography.metric(11))
             .foregroundStyle(Color.appMuted)
-            .padding(.horizontal, 6)
-            .padding(.top, 2)
+            .padding(.horizontal, 12)
+            .frame(width: StressGauge.width)
             if !demo {
                 Text(display.status)
                     .font(StrapTypography.body(12, weight: .medium))
                     .foregroundStyle(display.isRecent ? Color.appGood : Color.appWarn)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 10)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
             }
-            Hint(display.usesV2 ? "Hybrid HRV / HR estimate, not WHOOP's algorithm. Recent means qualifying retained evidence, not continuous live measurement."
-                 : "Legacy awake R-R estimate — used when V2 has no eligible current-day evidence.")
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, AppLayout.cardSpacing)
+    }
+
+    private func stressDialTint(_ band: String) -> Color {
+        switch band {
+        case "LOW": return StressGauge.lowTint
+        case "MEDIUM": return .appGood
+        case "HIGH", "HIGH · SAMPLE": return StressGauge.highTint
+        default: return .appMuted
         }
     }
 
@@ -316,20 +381,26 @@ struct StressView: View {
 
     private var stressDiagnosticsPanel: some View {
         Panel {
-            SectionTitle("Stress data status")
-            let result = store.band.stress
-            let baseline = result.diagnostics?.baselineDays ?? 0
-            Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
-                .font(StrapTypography.body(12))
-            Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
-                .font(StrapTypography.body(12))
-            if let sync = store.band.lastHistorySyncAt {
-                Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
+            DisclosureGroup("Signal diagnostics") {
+                VStack(alignment: .leading, spacing: 8) {
+                    let result = store.band.stress
+                    let baseline = result.diagnostics?.baselineDays ?? 0
+                    Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
+                        .font(StrapTypography.body(12))
+                    Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
+                        .font(StrapTypography.body(12))
+                    if let sync = store.band.lastHistorySyncAt {
+                        Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    Hint(store.band.liveRRQualityDiagnostic)
+                    if let reason = result.reason { Hint(reason) }
+                    Button("Refresh band history") { store.band.retryHistorySync() }
+                        .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
+                }
+                .padding(.top, 12)
             }
-            Hint(store.band.liveRRQualityDiagnostic)
-            if let reason = result.reason { Hint(reason) }
-            Button("Refresh band history") { store.band.retryHistorySync() }
-                .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
+            .font(StrapTypography.body(14, weight: .medium))
+            .tint(Color.appMuted)
         }
     }
 
@@ -415,7 +486,7 @@ struct StressDayChart: View {
                     var line = Path()
                     line.move(to: previousPosition)
                     line.addLine(to: position)
-                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    context.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: StrapDesign.Chart.lineWidth, lineCap: .round))
                 }
                 context.fill(Path(ellipseIn: CGRect(x: x - 1.5, y: y - 1.5, width: 3, height: 3)), with: .color(color))
                 previous = reading
