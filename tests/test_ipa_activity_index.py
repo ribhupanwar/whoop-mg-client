@@ -1,0 +1,84 @@
+"""Synthetic Mach-O/ARM64 tests. No vendor executable required."""
+import struct
+import unittest
+
+from tools.ipa_activity_index import (Image, adr_target, adjacent_reference_index,
+                                      string_index, type_index)
+
+
+def fixture():
+    # Three file-backed synthetic sections. Layout deliberately differs from
+    # the actual IPA to exercise VA-to-file mapping rather than hardcoding it.
+    sections = [
+        ("__text", 0x100001000, 16, 0x400),
+        ("__cstring", 0x100002080, 64, 0x500),
+        ("__swift5_types", 0x100003000, 4, 0x600),
+        ("__const", 0x100004000, 256, 0x700),
+    ]
+    cmd_size = 72 + 80 * len(sections)
+    data = bytearray(0x900)
+    struct.pack_into("<IIIIIIII", data, 0, 0xFEEDFACF, 0x0100000C,
+                     0, 2, 1, cmd_size, 0, 0)
+    struct.pack_into("<II16sQQQQIIII", data, 32, 0x19, cmd_size,
+                     b"__TEXT", 0x100000000, 0x5000, 0, len(data),
+                     7, 5, len(sections), 0)
+    for k, (name, va, size, off) in enumerate(sections):
+        struct.pack_into("<16s16sQQIIIIIIII", data, 104+80*k,
+                         name.encode(), b"__TEXT", va, size, off,
+                         2, 0, 0, 0, 0, 0, 0)
+    # ADRP x8,+1 page; ADD x8,x8,#0x80. Exact string VA 0x100002080.
+    struct.pack_into("<IIII", data, 0x400, 0xB0000008, 0x91020108,
+                     0xD503201F, 0xD503201F)
+    data[0x500:0x500+len(b"prefix_autoActivityRecs\0")] = b"prefix_autoActivityRecs\0"
+    # Swift direct type record, context descriptor, name and field metadata.
+    struct.pack_into("<i", data, 0x600, 0x1000)
+    struct.pack_into("<Iiiii", data, 0x700, 17, 0, 0x38, 0, 0x50)
+    name = b"ActivityClassifier\0"
+    data[0x740:0x740+len(name)] = name
+    # One field descriptor record with field name at context +0x90.
+    struct.pack_into("<iiHHI", data, 0x760, 0, 0, 0, 12, 1)
+    struct.pack_into("<Iii", data, 0x770, 0, 0, 0x18)
+    data[0x790:0x79b] = b"prediction\0"
+    return bytes(data)
+
+
+class IPAActivityIndexTests(unittest.TestCase):
+    def test_nonzero_va_mapping_and_real_string_start(self):
+        image = Image(fixture())
+        rows = string_index(image)["autoActivityRecs"]
+        self.assertEqual(rows["total"], 1)
+        row = rows["candidates"][0]
+        self.assertEqual(row["string_va"], "0x100002080")
+        self.assertEqual(row["token_va"], "0x100002087")
+        self.assertFalse(row["exact"])
+        self.assertNotIn("string", row)
+
+    def test_adjacent_adrp_add_and_negative_adr(self):
+        image = Image(fixture())
+        refs = adjacent_reference_index(image, {0x100002080})
+        self.assertEqual(refs["0x100002080"]["total"], 1)
+        self.assertEqual(refs["0x100002080"]["candidates"][0],
+                         {"instruction_va": "0x100001000", "kind": "ADRP_ADD_adjacent"})
+        self.assertEqual(adr_target(0x10FFFFE0, 0x1000), 0xFFC)
+
+    def test_type_record_and_reflection_names(self):
+        rows = type_index(Image(fixture()))
+        self.assertEqual(rows["records_examined"], 1)
+        self.assertEqual(rows["matched"], 1)
+        row = rows["candidates"][0]
+        self.assertEqual(row["type_name"], "ActivityClassifier")
+        self.assertEqual(row["descriptor_va"], "0x100004000")
+        self.assertEqual(row["field_identifiers"], ["prediction"])
+        self.assertIsNone(row["accessor_candidate_va"])
+
+    def test_reject_malformed_header(self):
+        with self.assertRaisesRegex(ValueError, "Mach-O"):
+            Image(b"not a binary")
+        data = bytearray(fixture())
+        struct.pack_into("<I", data, 36, 4)
+        with self.assertRaisesRegex(ValueError, "command size"):
+            Image(bytes(data))
+
+
+if __name__ == "__main__":
+    unittest.main()
