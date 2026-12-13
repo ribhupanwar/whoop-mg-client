@@ -207,6 +207,207 @@ public enum WakeAlarm {
                 let reqId = "\(identifier).day\(entry.weekday)"
                 center.add(UNNotificationRequest(identifier: reqId, content: content, trigger: trigger))
             }
+            scheduleOneTimeIfNeeded(center: center)
+            HabitReminderStore.rescheduleAll(center: center)
+        }
+    }
+
+    // MARK: - One-Time Alarm (OpenStrap/edge#1166)
+
+    private static let oneTimeUnixKey = "strap.wake.alarm.oneTimeUnix.v1"
+
+    public static var oneTimeAlarmDate: Date? {
+        let unix = UserDefaults.standard.integer(forKey: oneTimeUnixKey)
+        guard unix > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(unix))
+        if date <= Date() {
+            UserDefaults.standard.removeObject(forKey: oneTimeUnixKey)
+            return nil
+        }
+        return date
+    }
+
+    public static func setOneTimeAlarm(_ date: Date?, defaults: UserDefaults = .standard) {
+        if let date, date > Date() {
+            defaults.set(Int(date.timeIntervalSince1970.rounded()), forKey: oneTimeUnixKey)
+        } else {
+            defaults.removeObject(forKey: oneTimeUnixKey)
+        }
+        rescheduleNotifications()
+    }
+
+    public static func nextEffectiveWakeDate(after now: Date = Date(), calendar: Calendar = .current) -> Date? {
+        let weekly = nextWakeDate(after: now, calendar: calendar)
+        if let oneTime = oneTimeAlarmDate, oneTime > now {
+            if let weekly { return min(weekly, oneTime) }
+            return oneTime
+        }
+        return weekly
+    }
+
+    private static func scheduleOneTimeIfNeeded(center: UNUserNotificationCenter) {
+        let reqId = "\(identifier).oneTime"
+        center.removePendingNotificationRequests(withIdentifiers: [reqId])
+        guard let oneTime = oneTimeAlarmDate else { return }
+        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: oneTime)
+        let content = UNMutableNotificationContent()
+        content.title = "One-time wake alarm"
+        content.body = "Your scheduled one-time alarm is ringing."
+        content.sound = .default
+        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+        center.add(UNNotificationRequest(identifier: reqId, content: content, trigger: trigger))
+    }
+}
+
+// MARK: - Live Sleep Policy & Sleep Coach Quick Modes (Phase 13, OpenStrap live_sleep_policy.dart)
+
+public enum LiveSleepVerdict: Equatable {
+    case ok
+    case tooShort
+    case tooLong
+}
+
+public struct LiveSleepResolution: Equatable {
+    public let verdict: LiveSleepVerdict
+    public let startUnix: Int
+    public let wakeUnix: Int
+    public let dayKey: String
+}
+
+public enum LiveSleepPolicy {
+    public static let minSeconds = 10 * 60
+    public static let maxSeconds = 16 * 3600
+
+    public static func resolve(startUnix: Int, wakeUnix: Int, calendar: Calendar = .current) -> LiveSleepResolution {
+        let span = wakeUnix - startUnix
+        let verdict: LiveSleepVerdict
+        if span < minSeconds {
+            verdict = .tooShort
+        } else if span > maxSeconds {
+            verdict = .tooLong
+        } else {
+            verdict = .ok
+        }
+        let dayKey = JournalStore.dayKey(
+            for: Date(timeIntervalSince1970: TimeInterval(wakeUnix)),
+            calendar: calendar
+        )
+        return LiveSleepResolution(verdict: verdict, startUnix: startUnix, wakeUnix: wakeUnix, dayKey: dayKey)
+    }
+}
+
+public enum SleepQuickModeStore {
+    private static let goingToBedUnixKey = "strap.sleep.goingToBedUnix.v1"
+    private static let stayAwakeUntilUnixKey = "strap.sleep.stayAwakeUntilUnix.v1"
+    private static let bedtimeGuardKey = "strap.sleep.bedtimeGuardEnabled.v1"
+
+    public static func markGoingToBed(at date: Date = Date(), defaults: UserDefaults = .standard) {
+        defaults.set(Int(date.timeIntervalSince1970), forKey: goingToBedUnixKey)
+    }
+
+    public static func goingToBedDate(defaults: UserDefaults = .standard) -> Date? {
+        let unix = defaults.integer(forKey: goingToBedUnixKey)
+        return unix > 0 ? Date(timeIntervalSince1970: TimeInterval(unix)) : nil
+    }
+
+    public static func markAwake(at date: Date = Date(), defaults: UserDefaults = .standard) -> LiveSleepResolution? {
+        defer { defaults.removeObject(forKey: goingToBedUnixKey) }
+        guard let start = goingToBedDate(defaults: defaults) else { return nil }
+        return LiveSleepPolicy.resolve(startUnix: Int(start.timeIntervalSince1970), wakeUnix: Int(date.timeIntervalSince1970))
+    }
+
+    public static func setStayAwake(minutes: Int = 120, now: Date = Date(), defaults: UserDefaults = .standard) {
+        let until = Int(now.timeIntervalSince1970) + max(15, minutes) * 60
+        defaults.set(until, forKey: stayAwakeUntilUnixKey)
+    }
+
+    public static func isStayAwakeActive(at now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
+        defaults.integer(forKey: stayAwakeUntilUnixKey) > Int(now.timeIntervalSince1970)
+    }
+
+    public static func clearStayAwake(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: stayAwakeUntilUnixKey)
+    }
+
+    public static var bedtimeGuardEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: bedtimeGuardKey) }
+        set { UserDefaults.standard.set(newValue, forKey: bedtimeGuardKey) }
+    }
+}
+
+// MARK: - Habit & Medication Reminders (Phase 16, OpenStrap/edge#1166 iOS 64-limit aware)
+
+public struct HabitMedicationReminder: Codable, Equatable, Identifiable {
+    public let id: String
+    public var title: String
+    public var category: Category
+    public var hour: Int
+    public var minute: Int
+    public var isEnabled: Bool
+
+    public enum Category: String, Codable, CaseIterable {
+        case habit
+        case medication
+    }
+
+    public init(id: String = UUID().uuidString, title: String, category: Category, hour: Int, minute: Int, isEnabled: Bool = true) {
+        self.id = id
+        self.title = title
+        self.category = category
+        self.hour = min(max(hour, 0), 23)
+        self.minute = min(max(minute, 0), 59)
+        self.isEnabled = isEnabled
+    }
+}
+
+public enum HabitReminderStore {
+    private static let key = "strap.reminders.habitMedication.v1"
+    private static let prefix = "strap.habit.reminder."
+    /// Leave room below iOS's 64-notification ceiling for weekly + one-time alarms (PR #1166).
+    public static let maxScheduledReminders = 40
+
+    public static func load(defaults: UserDefaults = .standard) -> [HabitMedicationReminder] {
+        guard let data = defaults.data(forKey: key),
+              let items = try? JSONDecoder().decode([HabitMedicationReminder].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    public static func save(_ reminders: [HabitMedicationReminder], defaults: UserDefaults = .standard) {
+        let capped = Array(reminders.prefix(maxScheduledReminders))
+        if let data = try? JSONEncoder().encode(capped) {
+            defaults.set(data, forKey: key)
+        }
+        rescheduleAll(center: UNUserNotificationCenter.current(), defaults: defaults)
+    }
+
+    public static func budgetedReminders(_ reminders: [HabitMedicationReminder]) -> [HabitMedicationReminder] {
+        Array(reminders.filter { $0.isEnabled && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.prefix(maxScheduledReminders))
+    }
+
+    public static func rescheduleAll(center: UNUserNotificationCenter = .current(), defaults: UserDefaults = .standard) {
+        center.getPendingNotificationRequests { requests in
+            let oldIDs = requests.map(\.identifier).filter { $0.hasPrefix(prefix) }
+            if !oldIDs.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: oldIDs)
+            }
+            let enabled = budgetedReminders(load(defaults: defaults))
+            guard !enabled.isEmpty else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                guard granted else { return }
+                for item in enabled {
+                    var comps = DateComponents()
+                    comps.hour = item.hour
+                    comps.minute = item.minute
+                    let content = UNMutableNotificationContent()
+                    content.title = item.category == .medication ? "Medication Reminder" : "Habit Reminder"
+                    content.body = item.title
+                    content.sound = .default
+                    let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+                    center.add(UNNotificationRequest(identifier: prefix + item.id, content: content, trigger: trigger))
+                }
+            }
         }
     }
 }

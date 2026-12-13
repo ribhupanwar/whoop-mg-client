@@ -24,6 +24,11 @@ struct SettingsView: View {
     @State private var whoopThrough = Date()
     @State private var whoopImportStatus = "No WHOOP file imported"
     @State private var showPairingSheet = false
+    @StateObject private var biometricLock = AppBiometricLock.shared
+    @State private var reminders: [HabitMedicationReminder] = HabitReminderStore.load()
+    @State private var newReminderTitle = ""
+    @State private var newReminderCategory: HabitMedicationReminder.Category = .habit
+    @State private var newReminderTime = Date()
 
     var body: some View {
         Screen {
@@ -37,6 +42,7 @@ struct SettingsView: View {
                 healthPanel
                 spo2ResearchPanel
                 whoopImportPanel
+                securityAndRemindersPanel
                 previewPanel
                 aboutPanel
             }
@@ -709,6 +715,76 @@ struct SettingsView: View {
                 .padding(.top, 6)
             NavigationLink("View imported WHOOP data") { ImportHistoryView() }
             Hint("Select the whole WHOOP ZIP once. All four source categories are retained together. New and already-saved counts are shown separately; repeated imports add no duplicates. Dated WHOOP Recovery, Strain and Sleep values appear in history charts. Existing band measurements and edited sleep take precedence.")
+        }
+    }
+
+    // MARK: Security & Habit/Medication Reminders (Phase 16)
+
+    private var securityAndRemindersPanel: some View {
+        Panel {
+            SectionTitle("Privacy & Reminders")
+            Toggle("Require Face ID / Passcode to open STRAP", isOn: $biometricLock.isEnabled)
+                .font(StrapTypography.body(12))
+                .tint(.appAccent)
+            Hint("Opt-in local device authentication when foregrounding STRAP. Off by default.")
+
+            Divider().background(Color.appLine).padding(.vertical, 6)
+
+            SectionTitle("Habit & Medication Reminders")
+            HStack(spacing: 8) {
+                TextField("Reminder name", text: $newReminderTitle)
+                    .textFieldStyle(.plain)
+                    .font(StrapTypography.body(12))
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.appRaised))
+                Picker("", selection: $newReminderCategory) {
+                    Text("Habit").tag(HabitMedicationReminder.Category.habit)
+                    Text("Med").tag(HabitMedicationReminder.Category.medication)
+                }
+                .labelsHidden()
+                DatePicker("", selection: $newReminderTime, displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                Button("Add") {
+                    let trimmed = newReminderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    let comps = Calendar.current.dateComponents([.hour, .minute], from: newReminderTime)
+                    let item = HabitMedicationReminder(
+                        title: trimmed,
+                        category: newReminderCategory,
+                        hour: comps.hour ?? 8,
+                        minute: comps.minute ?? 0
+                    )
+                    reminders.append(item)
+                    HabitReminderStore.save(reminders)
+                    reminders = HabitReminderStore.load()
+                    newReminderTitle = ""
+                }
+                .buttonStyle(.bordered)
+            }
+            ForEach(reminders) { item in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(StrapTypography.body(12, weight: .semibold))
+                            .foregroundStyle(Color.appFG)
+                        Text(String(format: "%@ · %02d:%02d",
+                                    item.category == .medication ? "Medication" : "Habit",
+                                    item.hour, item.minute))
+                            .font(StrapTypography.body(10.5))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        reminders.removeAll { $0.id == item.id }
+                        HabitReminderStore.save(reminders)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 4)
+            }
         }
     }
 

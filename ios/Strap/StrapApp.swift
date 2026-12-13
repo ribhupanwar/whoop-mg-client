@@ -15,6 +15,7 @@ final class StrapAppDelegate: NSObject, UIApplicationDelegate {
 struct StrapApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @UIApplicationDelegateAdaptor(StrapAppDelegate.self) private var appDelegate
+    @StateObject private var biometricLock = AppBiometricLock.shared
     private let restoreIssue: String?
     init() {
         do {
@@ -39,11 +40,49 @@ struct StrapApp: App {
                     Text("Original records are preserved. Restart STRAP to retry before live data writers start.")
                 }.padding()
             } else {
-                RootView()
-                    .task { WatchRunLink.shared.activate() }
-                    .onChange(of: scenePhase) { _, phase in
-                        if phase == .active { WatchRunLink.shared.flush() }
+                ZStack {
+                    RootView()
+                        .task {
+                            WatchRunLink.shared.activate()
+                            if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                                await biometricLock.unlockWithDeviceAuth()
+                            }
+                        }
+                        .onChange(of: scenePhase) { _, phase in
+                            if phase == .active {
+                                WatchRunLink.shared.flush()
+                                if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                                    Task { await biometricLock.unlockWithDeviceAuth() }
+                                }
+                            } else if phase == .background {
+                                biometricLock.lockIfEnabled()
+                            }
+                        }
+                    if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                        VStack(spacing: 16) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 42))
+                                .foregroundStyle(Color.appAccent)
+                            Text("STRAP Locked")
+                                .font(StrapTypography.section(18, weight: .bold))
+                                .foregroundStyle(Color.appFG)
+                            if let err = biometricLock.lastError {
+                                Text(err)
+                                    .font(StrapTypography.body(12))
+                                    .foregroundStyle(Color.appMuted)
+                                    .multilineTextAlignment(.center)
+                            }
+                            Button("Unlock with Face ID / Passcode") {
+                                Task { await biometricLock.unlockWithDeviceAuth() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.appAccent)
+                        }
+                        .padding(32)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.appBG.ignoresSafeArea())
                     }
+                }
             }
         }
     }

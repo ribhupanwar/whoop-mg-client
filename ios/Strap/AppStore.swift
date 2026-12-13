@@ -173,7 +173,15 @@ final class AppStore: ObservableObject {
         batteryNoticeCancellable = band.$batteryPercent.dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] fresh in
-                guard let self, let fresh, self.band.isConnected,
+                guard let self else { return }
+                if !self.isPreview {
+                    BatteryIntelligenceStore.shared.record(
+                        percent: fresh,
+                        isCharging: self.band.isCharging,
+                        at: self.band.batteryObservedAt ?? Date()
+                    )
+                }
+                guard let fresh, self.band.isConnected,
                       !self.band.isCharging, LocalWellnessNotice.lowBattery(fresh), !self.isPreview else { return }
                 let observed = Date()
                 Task { @MainActor [weak self] in
@@ -765,6 +773,10 @@ final class AppStore: ObservableObject {
         for record in liveActivities {
             await health.export(live: record)
         }
+        await health.exportNightlyMetrics(
+            days: band.days,
+            sessions: band.summary?.sleepSessions ?? []
+        )
     }
 
     func manualActivities(on dateKey: String) -> [ManualActivity] {

@@ -45,7 +45,7 @@ final class HealthKitBridge: ObservableObject {
     /// itself publish values: each metric needs its own validated export path.
     /// In particular, candidate SpO2 and inferred VO2 max are not auto-written.
     private var shareTypes: Set<HKSampleType> {
-        let types: [HKSampleType?] = [
+        var types: [HKSampleType?] = [
             HKObjectType.workoutType(),
             HKObjectType.quantityType(forIdentifier: .heartRate),
             HKObjectType.quantityType(forIdentifier: .restingHeartRate),
@@ -57,6 +57,9 @@ final class HealthKitBridge: ObservableObject {
             HKObjectType.quantityType(forIdentifier: .vo2Max),
             HKObjectType.categoryType(forIdentifier: .sleepAnalysis)
         ]
+        if let rmssd = Self.rmssdQuantityType() {
+            types.append(rmssd)
+        }
         return Set(types.compactMap { $0 })
     }
 
@@ -261,6 +264,126 @@ final class HealthKitBridge: ObservableObject {
                 continuation.resume(returning: error == nil ? samples?.isEmpty == false : nil)
             }
             store.execute(query)
+        }
+    }
+
+    // MARK: - OpenStrap Native Nightly RMSSD & Sleep Writer (Phase 14, AGPL-3.0 Attribution)
+
+    static let rmssdIdentifier = HKQuantityTypeIdentifier(
+        rawValue: "HKQuantityTypeIdentifierHeartRateVariabilityRMSSD"
+    )
+
+    static func rmssdQuantityType() -> HKQuantityType? {
+        guard HKHealthStore.isHealthDataAvailable() else { return nil }
+        guard #available(iOS 27.0, *) else { return nil }
+        return HKObjectType.quantityType(forIdentifier: rmssdIdentifier)
+    }
+
+    static func noonToNoonWindow(endingAtUnix endUnix: Int, calendar: Calendar = .current) -> (start: Date, end: Date)? {
+        guard endUnix > 0 else { return nil }
+        let wakeDate = Date(timeIntervalSince1970: TimeInterval(endUnix))
+        var noonComps = calendar.dateComponents([.year, .month, .day], from: wakeDate)
+        noonComps.hour = 12
+        noonComps.minute = 0
+        noonComps.second = 0
+        guard let anchor = calendar.date(from: noonComps),
+              let start = calendar.date(byAdding: .day, value: -1, to: anchor) else { return nil }
+        let windowEnd = wakeDate > anchor
+            ? (calendar.date(byAdding: .day, value: 1, to: anchor) ?? anchor)
+            : anchor
+        return (start, windowEnd)
+    }
+
+    static func sleepSamples(for session: SleepSession, sleepType: HKCategoryType) -> [HKCategorySample] {
+        guard session.endUnix > session.startUnix else { return [] }
+        let start = Date(timeIntervalSince1970: TimeInterval(session.startUnix))
+        let end = Date(timeIntervalSince1970: TimeInterval(session.endUnix))
+        var out: [HKCategorySample] = [
+            HKCategorySample(type: sleepType, value: HKCategoryValueSleepAnalysis.inBed.rawValue, start: start, end: end)
+        ]
+        // Naps carry no validated stage hypnogram: export inBed + asleepUnspecified without fabricating stages.
+        if session.classification == .nap || session.staging.segments.isEmpty {
+            out.append(HKCategorySample(
+                type: sleepType,
+                value: HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue,
+                start: start,
+                end: end
+            ))
+            return out
+        }
+        for segment in session.staging.segments where segment.endUnix > segment.startUnix {
+            let sStart = Date(timeIntervalSince1970: TimeInterval(segment.startUnix))
+            let sEnd = Date(timeIntervalSince1970: TimeInterval(segment.endUnix))
+            let value: HKCategoryValueSleepAnalysis
+            switch segment.stage {
+            case .wake: value = .awake
+            case .light: value = .asleepCore
+            case .deep: value = .asleepDeep
+            case .rem: value = .asleepREM
+            }
+            out.append(HKCategorySample(type: sleepType, value: value.rawValue, start: sStart, end: sEnd))
+        }
+        return out
+    }
+
+    /// Exports qualified nightly RMSSD (iOS 27+ ONLY; never writes RMSSD into SDNN)
+    /// and complete verified SleepSessions using idempotent delete-ours-before-write.
+    @MainActor
+    func exportNightlyMetrics(days: [DayMetrics], sessions: [SleepSession]) async {
+        guard state == .ready, HKHealthStore.isHealthDataAvailable() else { return }
+        if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+           store.authorizationStatus(for: sleepType) == .sharingAuthorized {
+            let overnightComplete = sessions.filter { $0.isComplete && $0.classification != .pendingCandidate }
+            for session in overnightComplete.suffix(14) {
+                guard let window = session.classification == .nap
+                        ? (Date(timeIntervalSince1970: TimeInterval(session.startUnix)),
+                           Date(timeIntervalSince1970: TimeInterval(session.endUnix)))
+                        : Self.noonToNoonWindow(endingAtUnix: session.endUnix) else { continue }
+                let sourcePred = HKQuery.predicateForObjects(from: HKSource.default())
+                let datePred = HKQuery.predicateForSamples(withStart: window.start, end: window.end, options: [])
+                let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [datePred, sourcePred])
+                let samples = Self.sleepSamples(for: session, sleepType: sleepType)
+                _ = await replaceSamples(of: sleepType, predicate: pred, with: samples)
+            }
+        }
+        // Native HealthKit RMSSD (distinct from SDNN — never writes RMSSD into SDNN).
+        if let rmssdType = Self.rmssdQuantityType(),
+           store.authorizationStatus(for: rmssdType) == .sharingAuthorized {
+            for day in days.filter({ $0.state == "sleep" && $0.hrvWindowSeconds >= 300 }).suffix(14) {
+                guard let ln = day.lnRMSSD, ln.isFinite else { continue }
+                let ms = exp(ln)
+                guard ms.isFinite, ms > 0, let endUnix = day.sleepEndUnix,
+                      let window = Self.noonToNoonWindow(endingAtUnix: endUnix + 1) else { continue }
+                let time = Date(timeIntervalSince1970: TimeInterval(endUnix))
+                let sample = HKQuantitySample(
+                    type: rmssdType,
+                    quantity: HKQuantity(unit: .secondUnit(with: .milli), doubleValue: ms),
+                    start: time,
+                    end: time
+                )
+                let sourcePred = HKQuery.predicateForObjects(from: HKSource.default())
+                let datePred = HKQuery.predicateForSamples(withStart: window.start, end: window.end, options: [])
+                let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [datePred, sourcePred])
+                _ = await replaceSamples(of: rmssdType, predicate: pred, with: [sample])
+            }
+        }
+    }
+
+    private func replaceSamples(of type: HKSampleType, predicate: NSPredicate, with samples: [HKSample]) async -> Bool {
+        await withCheckedContinuation { continuation in
+            store.deleteObjects(of: type, predicate: predicate) { [store] success, _, error in
+                guard success, error == nil else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard !samples.isEmpty else {
+                    continuation.resume(returning: true)
+                    return
+                }
+                store.save(samples) { saved, saveError in
+                    continuation.resume(returning: saved && saveError == nil)
+                }
+            }
         }
     }
 }
