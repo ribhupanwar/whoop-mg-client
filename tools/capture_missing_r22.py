@@ -90,6 +90,10 @@ class R22State(BridgeState):
         self.history_baseline_replays = Counter()
         self.history_fresh = Counter()
         self.history_tracking_overflow = set()
+        self.history_end_last = {}
+        self.history_end_repeats = Counter()
+        self.history_end_repeat_without_progress = Counter()
+        self.history_frame_generation = Counter()
 
     def _handle_inner(self, uuid_lower, char_key, inner, t):
         # Stored Type-48 events delivered by history replay are not live
@@ -106,7 +110,28 @@ class R22State(BridgeState):
         if historical_event:
             self.marker("r22_history_event_preserved", phase=self.phase,
                         current_wrist_on=self.wrist_on, current_charging=self.charging)
-        if uuid_lower != GEN5.data.lower() or len(inner) < 13 or inner[0] != 47:
+        if uuid_lower != GEN5.data.lower() or not inner:
+            return
+        if self.phase in ("baseline", "enabled"):
+            # Gen5 HISTORY_END count/token offsets are shared with the
+            # independent PC history backup parser. Repeated END is evidence
+            # of a stalled nontrim peek, NOT permission to ACK/trim a burst.
+            if inner[0] in (47, 48, 50, 54) or (inner[0] == 49 and len(inner) >= 3 and inner[2] == 1):
+                self.history_frame_generation[self.phase] += 1
+                self.history_end_repeat_without_progress[self.phase] = 0
+            elif inner[0] == 49 and len(inner) >= 21 and inner[2] == 2:
+                count = int.from_bytes(inner[9:13], "little")
+                if 0 < count <= MAX_TRACKED_HISTORY_PER_PHASE:
+                    token = inner[13:21]
+                    previous = self.history_end_last.get(self.phase)
+                    current = (token, count, self.history_frame_generation[self.phase])
+                    if previous == current:
+                        self.history_end_repeats[self.phase] += 1
+                        self.history_end_repeat_without_progress[self.phase] += 1
+                    else:
+                        self.history_end_repeat_without_progress[self.phase] = 0
+                    self.history_end_last[self.phase] = current
+        if len(inner) < 13 or inner[0] != 47:
             return
         revision = inner[1]
         self.history[self.phase][revision] += 1
@@ -168,7 +193,9 @@ class R22State(BridgeState):
                 "history_duplicate_records": self.history_duplicates[phase],
                 "history_replayed_from_baseline": self.history_baseline_replays[phase],
                 "history_after_cutoff": self.history_fresh[phase],
-                "history_tracking_complete": phase not in self.history_tracking_overflow}
+                "history_tracking_complete": phase not in self.history_tracking_overflow,
+                "history_end_repeats_without_progress": self.history_end_repeat_without_progress[phase],
+                "history_end_repeats_total": self.history_end_repeats[phase]}
 
 
 def classify_emission(base, result):
@@ -264,6 +291,11 @@ async def peek(session, phase, seconds):
             # A fresh R22 record is sufficient evidence; no endless drain.
             if phase == "enabled" and state.r22_fresh[phase]:
                 break
+            if state.history_end_repeat_without_progress[phase] >= 2:
+                state.marker("r22_nontrim_peek_stalled", phase=phase,
+                             reason="repeated_end_without_archived_frame_progress",
+                             **state.snapshot(phase))
+                break
     finally:
         if requested and session.client.is_connected:
             try:
@@ -307,6 +339,8 @@ async def run_experiment(session, pending, seconds):
         return 0
     if base["r22_shapes"]:
         raise RuntimeError("Malformed R22-like frames in baseline; inspect before any SET")
+    if base.get("history_tracking_complete") is False:
+        raise RuntimeError("Baseline identity tracking limit reached; no settings changed")
     state.data_range_info = None
     range_ack = await asyncio.wait_for(session.send_command_and_await_ack(34, force_response=True), 15)
     empty = bool(range_ack and range_ack.is_success and state.data_range_info
