@@ -24,6 +24,8 @@
     <true/>
     <key>NSHealthShareUsageDescription</key>
     <string>Strap can read Apple Health activity, heart rate, sleep and fitness data to compare with band measurements.</string>
+    <key>NSMotionUsageDescription</key>
+    <string>Strap uses Apple Watch motion data to display your measured running cadence.</string>
     <key>NSHealthUpdateUsageDescription</key>
     <string>Optional: saves measured workouts to Apple Health.</string>
     <key>UILaunchScreen</key>
