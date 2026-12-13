@@ -138,6 +138,7 @@ def score(predicted, truth):
 
 def main():
     from tools.benchmark_activity_mhealth import load, TRAIN, CALIBRATION, TEST
+    from tools.activity_online_report import online_report
     from whoop.accuracy.activity_family import features, MHEALTH_DOMAIN
     from whoop.accuracy.activity_family_neighbors import fit_neighbors
     from whoop.accuracy.activity_family_calibration import calibrate
@@ -158,7 +159,8 @@ def main():
                             invalid_windows=sum(v is None for _,_,v in windows),
                             unlabelled_s=sum(t.end-t.start for t in truth if t.label == 'unlabelled')/HZ,
                             baseline=score(episodes(predictions,1,0),truth),
-                            temporal=score(episodes(predictions,2,1),truth)))
+                            temporal=score(episodes(predictions,2,1),truth),
+                            online=online_report(predictions)))
     print(json.dumps(dict(train=len(train),calibration=len(cal),results=results), indent=2))
 
 
