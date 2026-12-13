@@ -1,7 +1,8 @@
 """Owner-run, reversible MG R22 acquisition experiment.
 
-Reference: NOOP PROTOCOL_CONFIGURATION.md (50.42.1.0). SET behavior on
-50.44.1.0 is NOT yet hardware verified. Requires explicit opt-in, same MG
+Reference: NOOP PROTOCOL_CONFIGURATION.md (50.42.1.0). On MG 7175
+50.44.1.0 the owner verified stored SET 1 and restoration to 2 on 2026-12-14;
+effective emission remains unverified. Requires explicit opt-in, same MG
 7175, firmware 50.44.1.0, WS50_r00, and original master value 2.
 Only the master feature can be written (1 for test, 2 for restoration).
 No version-selector changes, history trim, erase, reboot, or save-mode changes.
@@ -12,6 +13,7 @@ readback proves effective sensor policy or rollback of deferred internal state.
 import argparse
 import asyncio
 from collections import Counter, defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,6 +40,7 @@ JOURNAL = {"schema": 1, "model": "MG", "serial_suffix": "7175",
            "key": MASTER, "original": 2, "test": 1}
 KNOWN_LENGTHS = {16: 1572, 17: 228, 18: 112, 20: 2128, 21: 1232,
                  22: 176, 26: 76}
+MAX_TRACKED_HISTORY_PER_PHASE = 8192
 
 
 def set_master_body(value):
@@ -80,6 +83,13 @@ class R22State(BridgeState):
         self.r22_valid = Counter()
         self.r22_fresh = Counter()
         self.fresh_cutoff = None
+        # Track exact CRC-accepted, known-length record identities without
+        # changing the raw archive or advancing the firmware trim cursor.
+        self.history_ids = defaultdict(set)
+        self.history_duplicates = Counter()
+        self.history_baseline_replays = Counter()
+        self.history_fresh = Counter()
+        self.history_tracking_overflow = set()
 
     def _handle_inner(self, uuid_lower, char_key, inner, t):
         # Stored Type-48 events delivered by history replay are not live
@@ -107,6 +117,29 @@ class R22State(BridgeState):
         stamp = int.from_bytes(inner[7:11], "little")
         if stamp:
             self.latest[self.phase] = max(stamp, self.latest.get(self.phase, 0))
+        # Only the bounded capture phases contribute evidence. Duplicate
+        # comparison uses the complete inner frame, not a guessed sequence.
+        phase = self.phase
+        unique = False
+        fresh = False
+        if stamp and phase in ("baseline", "enabled"):
+            key = hashlib.sha256(inner).digest()
+            seen = self.history_ids[phase]
+            if key in seen:
+                self.history_duplicates[phase] += 1
+            elif len(seen) >= MAX_TRACKED_HISTORY_PER_PHASE:
+                self.history_tracking_overflow.add(phase)
+            else:
+                seen.add(key)
+                unique = True
+                replayed = phase == "enabled" and key in self.history_ids["baseline"]
+                if replayed:
+                    self.history_baseline_replays[phase] += 1
+                fresh = (phase == "enabled" and not replayed
+                         and "baseline" not in self.history_tracking_overflow
+                         and self.fresh_cutoff is not None and stamp >= self.fresh_cutoff)
+                if fresh:
+                    self.history_fresh[phase] += 1
         if revision != 22:
             return
         record = decode_v22(inner)
@@ -118,18 +151,40 @@ class R22State(BridgeState):
         known = bool(getattr(record, "has_known_layout", False))
         shape = tag + (":known" if known else ":opaque")
         self.r22_shapes[self.phase][shape] += 1
-        if self.fresh_cutoff is not None and stamp >= self.fresh_cutoff:
+        if fresh:
             self.r22_fresh[self.phase] += 1
         self.marker("r22_observed", phase=self.phase, layout=tag,
-                    known=known, record_unix=stamp,
-                    after_cutoff=(self.fresh_cutoff is not None and stamp >= self.fresh_cutoff))
+                    known=known, record_unix=stamp, unique_in_phase=unique,
+                    after_cutoff=(self.fresh_cutoff is not None and stamp >= self.fresh_cutoff),
+                    fresh_distinct_record=fresh)
 
     def snapshot(self, phase):
         return {"history_by_revision": dict(self.history[phase]),
                 "latest_record_unix": self.latest.get(phase),
                 "r22_shapes": dict(self.r22_shapes[phase]),
                 "r22_valid_records": self.r22_valid[phase],
-                "r22_after_cutoff": self.r22_fresh[phase]}
+                "r22_after_cutoff": self.r22_fresh[phase],
+                "history_unique_records": len(self.history_ids[phase]),
+                "history_duplicate_records": self.history_duplicates[phase],
+                "history_replayed_from_baseline": self.history_baseline_replays[phase],
+                "history_after_cutoff": self.history_fresh[phase],
+                "history_tracking_complete": phase not in self.history_tracking_overflow}
+
+
+def classify_emission(base, result):
+    """Describe evidence, never infer disabled acquisition from stale history."""
+    if result["r22_after_cutoff"] > 0:
+        return "fresh_r22_observed"
+    if not (base.get("history_tracking_complete") and result.get("history_tracking_complete")):
+        return "inconclusive_tracking_incomplete"
+    if result["history_after_cutoff"] > 0:
+        return "fresh_history_no_r22_observed"
+    unique = result["history_unique_records"]
+    if unique and unique == result["history_replayed_from_baseline"]:
+        return "inconclusive_stale_history_replay"
+    if unique:
+        return "inconclusive_pre_enable_history_only"
+    return "inconclusive_no_qualified_history"
 
 
 async def get_master(session):
@@ -256,6 +311,9 @@ async def run_experiment(session, pending, seconds):
     range_ack = await asyncio.wait_for(session.send_command_and_await_ack(34, force_response=True), 15)
     empty = bool(range_ack and range_ack.is_success and state.data_range_info
                  and state.data_range_info.get("is_empty") is True)
+    state.marker("r22_baseline_range", range_confirmed=bool(range_ack and range_ack.is_success and state.data_range_info),
+                 data_range=state.data_range_info if range_ack and range_ack.is_success else None,
+                 latest_observed_record_unix=base.get("latest_record_unix"))
     if not baseline_recent(base, clock(), empty):
         raise RuntimeError("Recent history not reached in bounded nontrim peek. Sync normally first; no settings changed.")
     if not state.wrist_on or state.charging:
@@ -282,11 +340,25 @@ async def run_experiment(session, pending, seconds):
             print("Collecting ordinary sensor records with R22 permission enabled.")
         result = await peek(session, "enabled", 30)
         confirmed = result["r22_after_cutoff"] > 0
-        state.marker("r22_experiment_result", fresh_record_observed=confirmed, **result)
+        evidence = classify_emission(base, result)
+        state.marker("r22_experiment_result", fresh_record_observed=confirmed,
+                     emission_evidence=evidence, **result)
+        print("Emission evidence:", evidence)
+        if evidence.startswith("inconclusive_"):
+            print("No conclusion about R22 generation; nontrim read cannot prove access to the newest records.")
     finally:
         restored = await restore(session, pending)
     if not restored:
         return 3
+    # Range diagnostics are read-only and strictly after confirmed restoration;
+    # an unavailable range must never mask restoration or trigger another SET.
+    state.data_range_info = None
+    try:
+        range_ack = await asyncio.wait_for(session.send_command_and_await_ack(34, force_response=True), 15)
+        state.marker("r22_post_restore_range", data_range=state.data_range_info
+                     if range_ack and range_ack.is_success else None)
+    except Exception as exc:
+        state.marker("r22_post_restore_range", data_range=None, error=type(exc).__name__)
     return 0 if confirmed else 2
 
 
