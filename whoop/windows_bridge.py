@@ -64,6 +64,8 @@ from .records import (
     V21_AXIS_STRIDE_BYTES,
     V21_GYRO_DPS_PER_LSB,
     V21_GYRO_OFFSET,
+    decode_r16,
+    decode_r17,
     decode_v18,
     decode_v20,
     decode_v21,
@@ -725,6 +727,14 @@ class BridgeState:
     hr_2a37_valid_bpm_packets: int = 0
     hr_2a37_rr_beats: int = 0
 
+    # ECG shares Type 43 with IMU, but has a distinct revision and wire shape.
+    ecg_live_frames_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_samples_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_status_only_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_variability_unavailable_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_rejected_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_r16_lead_pairs: int = 0
+
     imu_type43_raw_frames: int = 0
     imu_type43_frames: int = 0
     imu_type43_rejected_frames: int = 0
@@ -973,6 +983,44 @@ class BridgeState:
                 self._record_rejection(char_key, type_hex, len(inner), "event_invalid", t)
             return
 
+        # Live MG ECG shares 0x2B with IMU. Route the exact observed R16/R17
+        # layouts before the IMU attempt; never reinterpret an ECG sample as motion.
+        if pkt_type == PacketType.REALTIME_RAW_DATA and seq in (16, 17):
+            if seq == 16:
+                ecg = (decode_r16(inner, allow_stored=False)
+                       if len(inner) == 1572 and inner[1571] == 0 else None)
+                lead_pairs = len(ecg.lead_i) if ecg is not None else 0
+            else:
+                ecg = (decode_r17(inner, allow_stored=False)
+                       if len(inner) == 228 and inner[226:228] == b"\x00\x00" else None)
+                lead_pairs = 0
+            if ecg is None:
+                self.ecg_live_rejected_by_revision[seq] += 1
+                self._record_rejection(char_key, type_hex, len(inner),
+                                       f"r{seq}_live_invalid_structure", t)
+                return
+            sample_count = len(ecg.samples)
+            unavailable = ecg.status.variability_raw is None
+            self.ecg_live_frames_by_revision[seq] += 1
+            self.ecg_live_samples_by_revision[seq] += sample_count
+            self.ecg_live_r16_lead_pairs += lead_pairs
+            if sample_count == 0:
+                self.ecg_live_status_only_by_revision[seq] += 1
+            if unavailable:
+                self.ecg_live_variability_unavailable_by_revision[seq] += 1
+            # The raw frame was already retained above. Log only bounded counts;
+            # no HRV interpretation, scale, physiological consumer or new BLE write.
+            self._write({
+                "type": "decoded",
+                "kind": f"type43_r{seq}",
+                "t": t,
+                "sample_count": sample_count,
+                "lead_pairs": lead_pairs,
+                "status_only": sample_count == 0,
+                "variability_unavailable": unavailable,
+            })
+            return
+
         # 4. Raw IMU streams: 0x2B (realtime V21), 0x33/0x34 (dedicated raw), 0x2F v21
         if pkt_type == PacketType.REALTIME_RAW_DATA:
             self.imu_type43_raw_frames += 1
@@ -1198,6 +1246,12 @@ class BridgeState:
             "bpm_min": self.bpm_min,
             "bpm_max": self.bpm_max,
             "bpm_mean": round(self.bpm_sum / self.bpm_count, 1) if self.bpm_count else None,
+            "ecg_live_frames_by_revision": dict(self.ecg_live_frames_by_revision),
+            "ecg_live_samples_by_revision": dict(self.ecg_live_samples_by_revision),
+            "ecg_live_status_only_by_revision": dict(self.ecg_live_status_only_by_revision),
+            "ecg_live_variability_unavailable_by_revision": dict(self.ecg_live_variability_unavailable_by_revision),
+            "ecg_live_rejected_by_revision": dict(self.ecg_live_rejected_by_revision),
+            "ecg_live_r16_lead_pairs": self.ecg_live_r16_lead_pairs,
             "imu_type43_raw_frames": self.imu_type43_raw_frames,
             "imu_type43_frames": self.imu_type43_frames,
             "imu_type43_rejected_frames": self.imu_type43_rejected_frames,
