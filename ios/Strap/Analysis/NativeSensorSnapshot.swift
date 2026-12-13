@@ -160,8 +160,10 @@ struct NativeDeepTelemetry: Equatable {
         }
         let features: Gen5IMUBuffer.BlockFeatures?
         let rawMetadata: Gen5IMUBuffer.RawMetadata?
+        let firmwareMotionReference: FirmwareMotionReference?
 
         init(_ record: Gen5IMUBuffer) {
+            firmwareMotionReference = FirmwareMotionReference.compare(record)
             gyroRailSampleCount = record.gyroRailSampleCount
             features = record.gyroRailSampleCount == 0 ? record.blockFeatures : nil
             rawMetadata = record.rawMetadata

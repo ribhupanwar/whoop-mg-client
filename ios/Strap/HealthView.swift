@@ -636,6 +636,11 @@ struct HealthView: View {
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
+                if let reference = motion.firmwareMotionReference {
+                    Text(reference.diagnosticSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let features = motion.features {
                     let change = features.adjacentMagnitudeChangeRMSG.map { String(format: "%.3f g/sample", $0) } ?? "—"
                     Text(String(format: "Magnitude variation %.3f g · mean rotation %.1f °/s", features.magnitudeVariationG, features.meanAngularSpeedDPS) + " · adjacent change " + change)
