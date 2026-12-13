@@ -38,13 +38,17 @@ mapping, manufacturer authenticity and equivalence to connected
   0x63324. 0x6054c contains 0x100abf18; thus result word +0xa4
   is 0x100abfbc. 0x60474..0x6047e copies this 184-byte result
   into the intermediate output at +0xa48.
-  A separate copy from 0x1009b368 (literal 0x58a3c) writes
-  to output+0x25c. The pointer identities show an important limit:
-  +0xa4 of the original spectral result and +0x300 of the latter
-  output have matching relative offsets, but this pass has not
-  independently traced the intervening 0x100abf18 -> 0x1009b368
-  memory copy. Do not present that particular producer connection
-  as closed until the intervening write is established.
+  The intervening memory link is now independently closed by the
+  literal loads: 0x5889a loads r1 from 0x58a18 (little-endian bytes
+  20 a9 09 10 = 0x1009a920) immediately before calling 0x60314
+  at 0x5889e. That is the output base passed to 0x60314. Its
+  destination at +0xa48 is exactly 0x1009b368. The source literal
+  at 0x6054c is 18 bf 0a 10 = 0x100abf18. At 0x589f0, the
+  source literal at 0x58a3c is 68 b3 09 10 = 0x1009b368; the
+  subsequent 184-byte copy writes to output+0x25c. Thus the
+  original result's word +0xa4 becomes output+0x300 exactly.
+  These are static pointer identities in this reference image,
+  not an independent live memory trace or physical calibration.
 - The directly verified terminal path is 0x5a1a4 load u32 from
   output+0x300, 0x5a1a8 call 0x5fb24, 0x5a1ae store to +0x448,
   0x4f44c..0x4f450 serialize to complete-frame offset 105,
@@ -58,8 +62,9 @@ The separate 780-byte feature structure populated by 0x6db34 and
 processing data. No R28 outer packet writer was qualified; neither
 184 nor 780 bytes is asserted as R28 wire length. Public searches
 did not establish a Gen5 R28 decoder. Existing R18 auxiliary byte
-retention remains authoritative. R28 body/field semantics and actual
-source-to-wire continuity remain open.
+retention remains authoritative. The reference R18 spectral-source
+pointer chain is closed; R28 body/field semantics, physical units
+and cross-firmware equivalence remain open.
 
 ## Retained-data validation
 
