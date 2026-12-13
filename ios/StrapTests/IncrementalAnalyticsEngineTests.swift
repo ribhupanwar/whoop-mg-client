@@ -226,33 +226,29 @@ final class IncrementalAnalyticsEngineTests: XCTestCase {
 
         func buildDayData(dayIndex: Int) -> ([V18Sample], SleepSession) {
             let dayStart = baseUnix + dayIndex * 86_400
-            let rows: [V18Sample] = (0..<600).map { s in
+            var rows: [V18Sample] = []
+            rows.reserveCapacity(600)
+            for s in 0..<600 {
                 let asleep = s < 420
-                return V18Sample(
-                    header: BandRecordHeader(version: 18, flags: 128,
-                                             recordIndex: UInt32(dayIndex * 10_000 + s + 1),
-                                             unix: UInt32(dayStart + s), subsecQ15: 0),
-                    heartRate: asleep ? (54 + (s % 4)) : (72 + (s % 8)),
-                    wearing: true,
-                    rrIntervalsMS: [880 + (s % 7) * 14],
-                    dynamicAccelG: asleep ? 0.008 : 0.095,
-                    stepCounter: asleep ? 0 : (s - 420),
-                    stepCadence: nil,
-                    activityClass: 0,
-                    skinTempC: 33.2,
-                    tempAux1C: nil,
-                    tempAux2C: nil,
-                    sleepStateByte: nil,
-                    sleepState: asleep ? 2 : 0,
-                    cardiacFlags: nil,
-                    hrQualityFlags: 5,
-                    spo2CandidateRaw: nil,
-                    spo2CandidatePct: nil,
-                    spo2CandidateKind: .absent,
-                    signalQualityLogVariance: nil,
-                    psnrB: nil,
-                    psnrA: nil
+                let header = BandRecordHeader(
+                    version: 18, flags: 128,
+                    recordIndex: UInt32(dayIndex * 10_000 + s + 1),
+                    unix: UInt32(dayStart + s), subsecQ15: 0
                 )
+                let bpm: Int = asleep ? (54 + s % 4) : (72 + s % 8)
+                let rr: [Int] = [880 + (s % 7) * 14]
+                let acceleration: Double = asleep ? 0.008 : 0.095
+                let steps: Int = asleep ? 0 : s - 420
+                let state: Int = asleep ? 2 : 0
+                // V18Sample.wearing is derived from HR, temperature and motion.
+                // The same warm, positive-HR fixture already qualifies as worn.
+                let sample = V18Sample(
+                    header: header, heartRate: bpm, rrIntervalsMS: rr,
+                    dynamicAccelG: acceleration, stepCounter: steps,
+                    activityClass: 0, skinTempC: 33.2,
+                    sleepState: state, hrQualityFlags: 5
+                )
+                rows.append(sample)
             }
             let session = SleepSession(
                 version: SleepSession.algorithmVersion,
