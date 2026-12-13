@@ -11,6 +11,24 @@ final class HistoryAnalysisCache {
     // PR #106 changed the daily RHR statistic from minimum to median.
     // Keep staged-night checkpoints reusable while refreshing daily metrics.
     static func dailyKey(_ dateKey: String) -> String { "day-accuracy-v3:\(dateKey)" }
+    static func incrementalDailyKey(_ dateKey: String) -> String { "day-incremental-v1:\(dateKey)" }
+
+    /// Dependency-aware incremental day feature summary stored alongside `DayMetrics`.
+    /// Covers continuous incremental HRV monoid (`IncrementalHrvSummary`), ENMO
+    /// immobility stats, and wearing HR centered moments (`RunningMoments`) so
+    /// archive hydration reuses unchanged days across relaunches.
+    struct DailyIncrementalCheckpoint: Codable, Equatable {
+        let dateKey: String
+        let sampleCount: Int
+        let firstUnix: Int?
+        let lastUnix: Int?
+        let sleepDependencies: [String]
+        let nightlyHRV: IncrementalHrvSummary
+        let enmoSampleCount: Int
+        let enmoMeanG: Double?
+        let immobileFraction: Double?
+        let hrMoments: RunningMoments
+    }
 
     struct Ticket: Equatable, Hashable {
         let key: String

@@ -112,4 +112,102 @@ final class IncrementalAnalyticsEngineTests: XCTestCase {
         // At HR 45 bpm (NN 1.333 s), unambiguous limit is 1/1.333 - 0.5 = 0.25 Hz (15 rpm).
         XCTAssertEqual(LowHeartRateRSADiagnostics.unambiguousCeilingHz(medianRRSeconds: 4.0 / 3.0), 0.25, accuracy: 1e-9)
     }
+
+    func testDailyAnalysisAndHistoryCacheWireIncrementalCheckpointsAndRollingBaselines() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("inc-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("cache.sqlite")
+        let cache = try HistoryAnalysisCache(url: dbURL)
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let day1Start = 1_760_000_000 // clean UTC anchor
+        var samples: [V18Sample] = []
+        for s in 0..<900 {
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(s),
+                                         unix: UInt32(day1Start + s), subsecQ15: 0),
+                heartRate: 58 + (s % 4),
+                rrIntervalsMS: [900 + (s % 5) * 15],
+                dynamicAccelG: s < 450 ? 0.008 : 0.09,
+                gravityXG: 0, gravityYG: 0, gravityZG: 1,
+                stepCounter: s < 450 ? 0 : s - 450, stepCadence: nil, activityClass: 0,
+                skinTempC: 33.4, tempAux1C: nil, tempAux2C: nil,
+                sleepStateByte: nil, sleepState: s < 450 ? 2 : 0,
+                cardiacFlags: nil, hrQualityFlags: 5,
+                spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
+                signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
+            ))
+        }
+        let session = SleepSession(
+            version: SleepSession.algorithmVersion,
+            sourceStartUnix: day1Start,
+            startUnix: day1Start,
+            endUnix: day1Start + 450,
+            staging: .unavailable,
+            heartRate: [],
+            movementBouts: 0,
+            isEdited: false,
+            sourceEndUnix: day1Start + 450,
+            bandSleepConfirmed: true
+        )
+
+        let firstRun = DailyAnalysis.metrics(
+            from: samples, sex: .male, maxHR: 190, calendar: cal,
+            analyzedSleepSessions: [session], analysisCache: cache
+        )
+        XCTAssertEqual(firstRun.count, 1)
+        let afterFirst = cache.telemetrySnapshot()
+        XCTAssertGreaterThan(afterFirst.stores, 0)
+
+        // Second pass with identical inputs must hit L1/L2 checkpoints.
+        let secondRun = DailyAnalysis.metrics(
+            from: samples, sex: .male, maxHR: 190, calendar: cal,
+            analyzedSleepSessions: [session], analysisCache: cache
+        )
+        XCTAssertEqual(secondRun, firstRun)
+        XCTAssertGreaterThan(cache.telemetrySnapshot().l1Hits, afterFirst.l1Hits)
+
+        // Rolling 28-day RunningMoments baseline must match slice Baseline.fromDaily within 1e-10.
+        let syntheticDays: [DayMetrics] = (0..<35).map { idx in
+            DayMetrics(
+                dateKey: String(format: "2026-11-%02d", idx + 1),
+                state: "sleep",
+                restingHR: 52.0 + Double(idx % 5),
+                lnRMSSD: log(55.0 + Double(idx % 7) * 3.0),
+                hrvWindowSeconds: 600,
+                sleepHours: 7.5,
+                sleepStartUnix: nil,
+                sleepEndUnix: nil,
+                strain: nil,
+                steps: nil,
+                awakeLnRMSSD: log(40.0 + Double(idx % 6) * 2.0),
+                awakeRestingHR: 60.0 + Double(idx % 4)
+            )
+        }
+        let sliding = DailyAnalysis.rollingAwakeBaselines(from: syntheticDays)
+        XCTAssertEqual(sliding.count, 34)
+        let lastWindow = Array(syntheticDays.suffix(DailyAnalysis.rollingBaselineDays))
+        let batch = try XCTUnwrap(Baseline.fromDaily(
+            lnRMSSD: lastWindow.compactMap(\.awakeLnRMSSD),
+            rhr: lastWindow.compactMap(\.awakeRestingHR)
+        ))
+        let incLast = try XCTUnwrap(sliding.last?.baseline)
+        XCTAssertEqual(incLast.lnRMSSDMean, batch.lnRMSSDMean, accuracy: 1e-10)
+        XCTAssertEqual(incLast.lnRMSSDSD, batch.lnRMSSDSD, accuracy: 1e-10)
+        XCTAssertEqual(incLast.rhrMean, batch.rhrMean, accuracy: 1e-10)
+        XCTAssertEqual(incLast.rhrSD, batch.rhrSD, accuracy: 1e-10)
+        XCTAssertEqual(incLast.days, batch.days)
+
+        // ENMO prefix accumulator matches direct slice mean & immobility fraction.
+        var enmo = IncrementalEnmoAccumulator()
+        for sample in samples {
+            if let g = sample.dynamicAccelG { enmo.append(unix: sample.unix, enmoG: g) }
+        }
+        let queried = enmo.summary(from: day1Start, through: day1Start + 899)
+        XCTAssertEqual(queried.count, 900)
+        XCTAssertEqual(try XCTUnwrap(queried.immobileFraction), 0.5, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(queried.meanEnmoG), 0.049, accuracy: 1e-12)
+    }
 }

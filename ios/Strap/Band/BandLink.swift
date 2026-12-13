@@ -2662,6 +2662,12 @@ final class BandLink: NSObject, ObservableObject {
             let sleepBaseline = DailyAnalysis.baseline(
                 from: Array(allDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays))
             )
+            if let cacheStats = cache?.telemetrySnapshot() {
+                let rollingSeries = DailyAnalysis.rollingAwakeBaselines(from: allDays)
+                BLEDiagnosticLog.shared.log(
+                    "incrementalHydration days=\(allDays.count) rollingAwake=\(rollingSeries.count) l1=\(cacheStats.l1Hits) l2=\(cacheStats.l2Hits) miss=\(cacheStats.misses) store=\(cacheStats.stores)"
+                )
+            }
             func target(for session: SleepSession) -> SleepNeedBreakdown {
                 SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: allDays,
                     sessions: scoredSessions, imported: importedNights, corrections: corrections,
