@@ -194,6 +194,32 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertEqual(s2.strap_fit_state_raw, 1)
         self.assertEqual(s2.primary_flags_raw, 2)
 
+    def test_v18_optical_status_all_channels_and_missing_words(self):
+        from dataclasses import replace
+        sample = decode_v18(REAL_V18)
+        self.assertFalse(sample.optical_saturated)
+        self.assertEqual([w.channel_index for w in sample.optical_status_words], [0, 1, 2])
+        self.assertEqual(sample.optical_status_words[2].auxiliary_bits_raw, 1)
+        self.assertEqual(sample.optical_status_words[0].led_current_index_raw, 11)
+        for offset in (67, 69, 71):
+            data = bytearray(REAL_V18)
+            original = struct.unpack_from("<H", data, offset)[0]
+            struct.pack_into("<H", data, offset, original | 0x2000)
+            self.assertTrue(decode_v18(bytes(data)).optical_saturated)
+        self.assertIsNone(replace(sample, status_word=None).optical_saturated)
+        self.assertIsNone(replace(sample, status_word_1=0x0C00).optical_saturated)
+        self.assertTrue(replace(sample, status_word=None, status_word_1=0x2C01).optical_saturated)
+        self.assertIsNone(replace(sample, status_word=65536).optical_saturated)
+
+    def test_v18_packed_cardiac_state_preserves_unmapped_bits(self):
+        data = bytearray(REAL_V18)
+        struct.pack_into("<H", data, 26, 0xC123)
+        sample = decode_v18(bytes(data))
+        self.assertEqual(sample.packed_cardiac_state_word_raw, 0xC123)
+        self.assertEqual(sample.mirrored_band_state_raw, 2)
+        self.assertEqual(sample.unmapped_cardiac_word_low13_raw, 0x123)
+        self.assertEqual(sample.cardiac_word_high_bit_raw, 1)
+
     def test_v26_firmware_32bit_sign_extension_and_corrupt_upper12_rejection(self):
         # 32-bit sign-extended negative anchor from genuine Gen5 firmware (upper12 == 0xFFF)
         fw_neg = bytearray(REAL_V26)

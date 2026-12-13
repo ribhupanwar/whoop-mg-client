@@ -226,6 +226,32 @@ final class HealthMonitorTests: XCTestCase {
         XCTAssertEqual(after.withinCount, before.withinCount)
     }
 
+    func testOxygenCardRoundsDirectlyWithoutChangingSavedEstimate() {
+        for (raw, expected) in [(93.3, "93"), (93.49, "93"), (93.5, "94"),
+                                (93.8, "94"), (99.8, "100")] {
+            var saved = day(0)
+            saved.oxygenCandidatePct = raw
+            let oxygen = HealthMonitor.make(days: [saved], session: session,
+                                           calendar: calendar)[.oxygen]
+            XCTAssertEqual(oxygen.roundedOxygenCandidateDisplayText, expected)
+            XCTAssertEqual(oxygen.nightlyOxygenCandidate, raw)
+            XCTAssertNil(oxygen.value)
+            XCTAssertNil(oxygen.monitorValueText)
+            XCTAssertEqual(oxygen.status, .candidate)
+            XCTAssertFalse(oxygen.verifiedWithinRange)
+        }
+        for invalid in [69.9, 100.1, Double.nan, Double.infinity] {
+            var saved = day(0)
+            saved.oxygenCandidatePct = invalid
+            XCTAssertNil(HealthMonitor.make(days: [saved], session: session,
+                calendar: calendar)[.oxygen].roundedOxygenCandidateDisplayText)
+        }
+        var missing = day(0)
+        missing.oxygenCandidatePct = nil
+        XCTAssertNil(HealthMonitor.make(days: [missing], session: session,
+            calendar: calendar)[.oxygen].roundedOxygenCandidateDisplayText)
+    }
+
     func testQualifiedOxygenCandidatePresentationRemainsSeparateFromMeasurement() {
         var saved = day(0)
         saved.oxygenCandidatePct = 93.3

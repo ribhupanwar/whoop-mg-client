@@ -83,8 +83,18 @@ enum Respiration {
             let center = Stats.median(activeRates)
             let agreeing = activeRates.filter { abs($0 - center) <= rateAgreementRPM }.count
             let corroborated = !rates.isEmpty && abs(Stats.median(rates) - center) <= rateAgreementRPM
-            guard agreeing * 2 >= attemptedWindows,
-                  activeRates.count >= 3 || corroborated else {
+            let majorityConsensus = agreeing * 2 >= attemptedWindows
+                && (activeRates.count >= 3 || corroborated)
+            // Long overnight sleeps include REM/light/movement windows where RSA
+            // amplitude drops below spectral prominence. Accept a strong corroborated
+            // multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
+            // attempted windows, >= 50% of active spectral windows, and time-domain
+            // peak-train corroboration within 2.0 rpm).
+            let corroboratedMultiWindow = corroborated
+                && agreeing >= 15
+                && agreeing * 5 >= attemptedWindows * 2
+                && agreeing * 2 >= activeRates.count
+            guard majorityConsensus || corroboratedMultiWindow else {
                 return RespRate(breathsPerMinute: nil, reason: "Insufficient RSA consensus: \(agreeing)/\(attemptedWindows) eligible windows agree; or thin evidence lacks peak-train corroboration",
                                 beats: totalBeats, windows: activeRates.count)
             }
@@ -815,13 +825,14 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
                 guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
                 wearConfirmed += 1
 
-                let imuG = provider.imuByUnix[unix]?.centeredAccelerationRMSG
+                let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
                 let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
                 let v18G = v18.dynamicAccelG
-                if let g = imuG, g > 0.08 { return false }
-                if let g = v22G, g > 0.08 { return false }
-                if let g = v18G, g > 0.08 { return false }
-                if imuG != nil || v22G != nil || v18G != nil {
+                let measuredMotion = [imuG, v22G, v18G].compactMap { $0 }
+                if measuredMotion.contains(where: { !$0.isFinite || !(0...0.08).contains($0) }) {
+                    return false
+                }
+                if !measuredMotion.isEmpty {
                     measuredStill += 1
                 }
             }

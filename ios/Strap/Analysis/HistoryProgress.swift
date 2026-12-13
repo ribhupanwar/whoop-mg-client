@@ -114,6 +114,14 @@ enum HistorySyncPolicy {
         return min(periodicSeconds, foregroundSeconds * Double(1 << exponent))
     }
 
+    static func emptyCompletionIncident(historicalFrames: Int, reportedPages: Int?,
+                                        recoveringSilentOffload: Bool) -> HistoryOffloadIncident.Stage? {
+        guard historicalFrames == 0 else { return nil }
+        if let reportedPages, reportedPages > 0 { return .backlogWithoutRecords }
+        if recoveringSilentOffload, reportedPages == nil { return .emptyRecoveryWithoutRange }
+        return nil
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
@@ -216,6 +224,10 @@ struct HistoryRangePreflight {
         return true
     }
 
+    /// A callback wakeup requires both observations, never merely a pending
+    /// response or the timer's deliberately bounded unknown-range fallback.
+    var isConfirmed: Bool { writtenAt != nil && receivedResponse }
+
     func maySendHistory(now: Date) -> Bool {
         guard let writtenAt else { return false }
         // Only fall back when no matching reply arrived. A matching PENDING
@@ -242,5 +254,64 @@ struct HistoryCommandExchange {
         guard self.sequence == sequence, response == nil else { return false }
         response = success ? .accepted : .rejected
         return true
+    }
+}
+
+
+/// A local, peer-scoped record of a failed history transfer. A successful
+/// command reply is not evidence of a functioning historical data stream.
+/// Counters describe this pass only; they never assert a firmware defect.
+struct HistoryOffloadIncident: Codable, Equatable {
+    enum Stage: String, Codable {
+        case notificationReadiness, rangeWrite, commandWrite, firmwareResponse
+        case firstFrame, backlogWithoutRecords, emptyRecoveryWithoutRange, persistence
+    }
+
+    let peerID: String
+    let observedAt: Date
+    let firmware: String?
+    let stage: Stage
+    let requestWritten: Bool
+    let requestAccepted: Bool
+    let reportedPages: Int?
+    let dataBytesDuringPass: Int
+    let dataBytesAfterAcceptance: Int
+    let rejectedDataCallbacks: Int
+    let historicalFrames: Int
+
+    func belongs(to peerID: String?) -> Bool {
+        peerID == self.peerID
+    }
+
+    var diagnosis: String {
+        switch stage {
+        case .notificationReadiness:
+            return "History notification subscription was not ready."
+        case .rangeWrite:
+            return "The history range query write was not confirmed."
+        case .commandWrite:
+            return "The history request write was not confirmed."
+        case .firmwareResponse:
+            return "No final firmware response to the history request was observed."
+        case .backlogWithoutRecords:
+            return "The band reported stored pages but completed without history records."
+        case .emptyRecoveryWithoutRange:
+            return "The recovery pass completed without records or a confirmed history range."
+        case .persistence:
+            return "History reached the app, but a durable archive write failed."
+        case .firstFrame:
+            if dataBytesDuringPass > 0 {
+                return "Data-channel bytes arrived, but no history records were decoded."
+            }
+            if rejectedDataCallbacks > 0 {
+                return "The history request was accepted, but data callbacks were rejected."
+            }
+            return "The history request was accepted, but no nonempty data callbacks arrived."
+        }
+    }
+
+    var evidence: String {
+        let pages = reportedPages.map(String.init) ?? "unknown"
+        return "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
     }
 }

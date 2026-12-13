@@ -138,13 +138,14 @@ final class VisualCaptureTests: XCTestCase {
 
         let outlook = app.buttons["home.dailyOutlook"]
         reveal(outlook, in: app)
-        XCTAssertTrue(outlook.label.contains("Daily Outlook"))
+        XCTAssertTrue(outlook.label.contains("Day In Review"))
         let activities = element("home.activitiesHeading", in: app)
         let tonight = app.staticTexts["home.tonightHeading"]
         XCTAssertTrue(activities.exists)
         XCTAssertTrue(tonight.exists)
-        XCTAssertLessThan(outlook.frame.maxY, activities.frame.minY)
-        XCTAssertLessThan(activities.frame.maxY, tonight.frame.minY)
+        XCTAssertEqual(activities.label, "ACTIVITIES")
+        XCTAssertLessThan(outlook.frame.maxY, tonight.frame.minY)
+        XCTAssertLessThan(tonight.frame.maxY, activities.frame.minY)
 
         let alarm = app.buttons["home.sleepPlanner"]
         reveal(alarm, in: app)

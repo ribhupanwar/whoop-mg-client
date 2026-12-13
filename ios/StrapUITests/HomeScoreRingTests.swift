@@ -78,9 +78,28 @@ final class HomeScoreRingTests: XCTestCase {
         XCTAssertTrue(device.waitForExistence(timeout: 15))
         XCTAssertTrue(device.isHittable)
         device.tap()
-        XCTAssertTrue(app.navigationBars["DEVICE SETTINGS"].waitForExistence(timeout: 10))
+        let title = app.staticTexts["deviceSettings.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        let close = app.buttons["deviceSettings.close"]
+        let info = app.buttons["deviceSettings.info"]
+        XCTAssertTrue(close.isHittable)
+        XCTAssertTrue(info.isHittable)
+        XCTAssertGreaterThanOrEqual(close.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(close.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(info.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(info.frame.height, 44)
+        XCTAssertEqual(close.frame.midY, info.frame.midY, accuracy: 1)
+        XCTAssertLessThan(close.frame.maxX, title.frame.midX)
+        XCTAssertGreaterThan(info.frame.minX, title.frame.midX)
+        XCTAssertFalse(app.buttons["Done"].exists)
         XCTAssertTrue(app.buttons["STATUS"].waitForExistence(timeout: 5))
         capture("Device settings status", in: app)
+        info.tap()
+        XCTAssertTrue(app.navigationBars["DEVICE INFORMATION"].waitForExistence(timeout: 8))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 8))
+        close.tap()
+        XCTAssertTrue(device.waitForExistence(timeout: 8))
     }
 
     func testRefreshIndicatorIsHiddenOnHomeAtRest() {

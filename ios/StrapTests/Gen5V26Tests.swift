@@ -41,4 +41,25 @@ final class Gen5V26Tests: XCTestCase {
         XCTAssertEqual(waveform.reconstruction.codes.first, -16)
         XCTAssertEqual(waveform.reconstruction.outOfRangeCount, 0)
     }
+
+    func testV26AnchorWireEncodingsAndInvalidUpperBits() throws {
+        var bytes = [UInt8](repeating: 0, count: 76)
+        bytes[0] = 0x2F
+        bytes[1] = 26
+        let valid: [(UInt32, Int32)] = [
+            (0x00059271, 0x59271), (0x0007FFFF, 524287),
+            (0x00080000, -524288), (0x000FFFFF, -1),
+            (0xFFF80000, -524288), (0xFFFFFFFF, -1),
+            (0xFFFF9A7E, -25986), (0xFFFF9AA8, -25944),
+            (0xFFFF9C52, -25518)
+        ]
+        for (raw, expected) in valid {
+            for i in 0..<4 { bytes[15 + i] = UInt8(truncatingIfNeeded: raw >> (8 * i)) }
+            XCTAssertEqual(try XCTUnwrap(Gen5V26Record.decode(bytes)).firstSampleADC, expected)
+        }
+        for raw: UInt32 in [0x00100005, 0x00200000, 0x7FF00000, 0xFFF00000, 0xFFF7FFFF] {
+            for i in 0..<4 { bytes[15 + i] = UInt8(truncatingIfNeeded: raw >> (8 * i)) }
+            XCTAssertNil(Gen5V26Record.decode(bytes))
+        }
+    }
 }

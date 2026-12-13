@@ -20,6 +20,49 @@ final class MetricTimelineTests: XCTestCase {
         MetricTimeline.make(days: days, live: live, manual: [], caloriesByDay: [:], ending: date(10),
                             count: count, sleepNeedHours: 8, calendar: calendar)
     }
+    func testCurrentStrainUsesSameLiveAndRecordedEvidence() throws {
+        let today = JournalStore.dayKey(for: date(10), calendar: calendar)
+        let yesterday = JournalStore.dayKey(for: date(9), calendar: calendar)
+        func resolve(_ recorded: Double?, _ live: Double?, key: String) -> Double? {
+            MetricTimeline.localStrain(recorded: recorded, live: live, liveDateKey: key, dateKey: today)
+        }
+        XCTAssertEqual(resolve(nil, 0, key: today), 0)
+        XCTAssertEqual(resolve(2, 3, key: today), 3)
+        XCTAssertEqual(resolve(3, 2, key: today), 3)
+        XCTAssertEqual(resolve(3, 20, key: yesterday), 3)
+        XCTAssertNil(resolve(nil, 20, key: yesterday))
+        XCTAssertNil(resolve(nil, nil, key: today))
+        XCTAssertNil(resolve(.nan, .infinity, key: today))
+        XCTAssertEqual(resolve(4, 22, key: today), 4)
+        XCTAssertEqual(resolve(-1, 0.3, key: today), 0.3)
+
+        // Reproduce Home's live zero while the archived day is absent.
+        let history = timeline([day(9)])
+        let shown = MetricTimeline.applyingCurrentStrain(history, todayKey: today,
+            localStrain: resolve(nil, 0, key: today))
+        XCTAssertEqual(shown.last?.value(.strain), 0)
+        XCTAssertNil(shown.last?.recorded)
+        XCTAssertNil(history.last?.value(.strain))
+        XCTAssertEqual(shown[shown.count - 2].value(.strain), history[history.count - 2].value(.strain))
+        let missing = MetricTimeline.applyingCurrentStrain(shown, todayKey: today, localStrain: nil)
+        XCTAssertNil(missing.last?.value(.strain))
+    }
+
+    func testCurrentStrainDoesNotMislabelLocalEvidenceAsImported() throws {
+        let key = JournalStore.dayKey(for: date(10), calendar: calendar)
+        var imported = WhoopImportedDay(dateKey: key)
+        imported.strain = 5
+        let history = MetricTimeline.make(days: [day(9)], live: [], manual: [], caloriesByDay: [:],
+            ending: date(10), count: 2, sleepNeedHours: 8, imported: [key: imported], calendar: calendar)
+        XCTAssertTrue(try XCTUnwrap(history.last).usesWHOOP(.strain))
+        let shown = MetricTimeline.applyingCurrentStrain(history, todayKey: key, localStrain: 0.3)
+        let row = try XCTUnwrap(shown.last)
+        XCTAssertEqual(row.value(.strain), 0.3)
+        XCTAssertFalse(row.usesWHOOP(.strain))
+        XCTAssertNil(row.recorded)
+        XCTAssertEqual(row.imported?.strain, 5)
+    }
+
     func testLatestNightDisplayReplacesOnlyPresentationNotArchive() throws {
         var stale = day(10, steps: 321)
         stale.sleepPerformancePct = 52

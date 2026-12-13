@@ -85,13 +85,15 @@ struct HealthView: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
             healthMetric("RESPIRATORY RATE", symbol: StrapIcon.Metric.respiration, value: demo ? "18.4" : monitor[.respiration].monitorValueText ?? "—",
                          unit: "rpm", reading: monitor[.respiration])
-            // Keep measured SpO2 unavailable. Show only the qualified candidate
-            // in the existing status area, without a percentage unit or range color.
+            // Use the same large metric typography for the qualified band estimate,
+            // without making it a measured percentage or a verified range reading.
             let oxygen = monitor[.oxygen]
+            let oxygenEstimate = demo ? nil : oxygen.roundedOxygenCandidateDisplayText
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
-                         value: "—",
+                         value: oxygenEstimate ?? "—",
                          unit: "", reading: oxygen,
-                         status: demo ? nil : oxygen.oxygenCandidateDisplayText.map { "Band estimate \($0)" })
+                         status: oxygenEstimate.map { _ in "Band estimate · unverified" },
+                         valueIdentifier: oxygenEstimate == nil ? nil : "health.oxygen.estimatedValue")
             healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
             healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
@@ -244,7 +246,8 @@ struct HealthView: View {
         // `contain` creates a group, so its role/action must be explicit.
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(metricName(reading.vital))
+        .accessibilityLabel(reading.vital == .oxygen && !demo && reading.oxygenCandidateDisplayText != nil
+                            ? "Blood oxygen, unverified band estimate" : metricName(reading.vital))
         .accessibilityAction {
             selectedMetric = HealthMetricSelection(vital: reading.vital)
         }
@@ -507,6 +510,12 @@ struct HealthView: View {
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             let pipeline = store.band.rawPipelineDiagnostics
+            if let optical = pipeline.liveOpticalEvidence {
+                let quality = optical.quality
+                Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)
@@ -616,7 +625,10 @@ struct HealthView: View {
                 Text("IMU v\(motion.version) · \(motion.accelerationSamples) accel / \(motion.gyroSamples) gyro samples · \(Date(timeIntervalSince1970: Double(motion.unix)).formatted())")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
-                Text(String(format: "Centered acceleration RMS %.3f g · gyro RMS %.1f °/s", motion.centeredAccelerationRMSG, motion.angularVelocityRMSDPS))
+                let gyroText = motion.qualifiedAngularVelocityRMSDPS.map { String(format: "%.1f °/s", $0) }
+                    ?? (motion.gyroRailSampleCount.map { $0 > 0 } == true ? "unqualified (rail samples)" : "unavailable")
+                let accelText = motion.qualifiedCenteredAccelerationRMSG.map { String(format: "%.3f g", $0) } ?? "unavailable"
+                Text("Centered acceleration RMS " + accelText + " · gyro RMS " + gyroText)
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let metadata = motion.rawMetadata {

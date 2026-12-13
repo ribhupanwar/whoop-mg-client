@@ -71,6 +71,32 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(4)))
     }
 
+    func testConfirmedRangeWakeupRequiresBothCallbacksAndRejectsPendingOrRetiredReplies() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: now)
+        range.noteDispatch(sequence: 7)
+        XCTAssertFalse(range.isConfirmed)
+        XCTAssertTrue(range.receive(sequence: 7))
+        XCTAssertFalse(range.isConfirmed)
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.isConfirmed)
+        XCTAssertTrue(range.maySendHistory(now: now))
+        range.noteDispatch(sequence: 8)
+        XCTAssertFalse(range.isConfirmed)
+        range.noteWrite(at: now)
+        XCTAssertFalse(range.receive(sequence: 7))
+        XCTAssertTrue(range.notePending(sequence: 8))
+        XCTAssertFalse(range.isConfirmed)
+        XCTAssertFalse(range.maySendHistory(now: now.addingTimeInterval(6)))
+        XCTAssertTrue(range.receive(sequence: 8))
+        XCTAssertTrue(range.isConfirmed)
+        XCTAssertTrue(range.maySendHistory(now: now))
+        range.noteDispatch(sequence: 9)
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.maySendHistory(now: now.addingTimeInterval(5)))
+        XCTAssertFalse(range.isConfirmed, "A timer fallback is not a confirmed callback wakeup")
+    }
+
     func testRangeFallbackStartsAtActualWriteAndDoesNotShortenHistoryBudget() {
         let start = Date(timeIntervalSince1970: 1_000)
         var range = HistoryRangePreflight(queuedAt: start.addingTimeInterval(24))
@@ -98,6 +124,58 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(148, sent: 88), .commandWrite)
         XCTAssertNil(timeout(154.9, sent: 88, written: 110, accepted: 130))
         XCTAssertEqual(timeout(155, sent: 88, written: 110, accepted: 130), .firstFrame)
+    }
+
+    private func incident(stage: HistoryOffloadIncident.Stage = .firstFrame,
+                          bytes: Int = 0, afterAcceptance: Int = 0, rejected: Int = 0,
+                          pages: Int? = nil, written: Bool = true, accepted: Bool = true) -> HistoryOffloadIncident {
+        HistoryOffloadIncident(peerID: "fixture-peer", observedAt: Date(timeIntervalSince1970: 1000),
+                               firmware: "fixture-version", stage: stage, requestWritten: written,
+                               requestAccepted: accepted, reportedPages: pages, dataBytesDuringPass: bytes,
+                               dataBytesAfterAcceptance: afterAcceptance, rejectedDataCallbacks: rejected,
+                               historicalFrames: 0)
+    }
+
+    func testHistoryIncidentDistinguishesSilenceFromUnusablePayload() {
+        let silent = incident()
+        XCTAssertTrue(silent.diagnosis.contains("no nonempty data callbacks"))
+        XCTAssertTrue(incident(bytes: 512, afterAcceptance: 512).diagnosis.contains("no history records were decoded"))
+        XCTAssertTrue(incident(rejected: 1).diagnosis.contains("callbacks were rejected"))
+        XCTAssertTrue(incident(stage: .backlogWithoutRecords, pages: 3).diagnosis.contains("reported stored pages"))
+        XCTAssertTrue(incident(stage: .emptyRecoveryWithoutRange).diagnosis.contains("confirmed history range"))
+        XCTAssertTrue(incident(stage: .persistence, bytes: 512).diagnosis.contains("durable archive write failed"))
+        XCTAssertTrue(incident(stage: .firmwareResponse, accepted: false).diagnosis.contains("No final firmware response"))
+        XCTAssertTrue(incident(stage: .commandWrite, written: false, accepted: false).diagnosis.contains("write was not confirmed"))
+        XCTAssertTrue(incident(stage: .rangeWrite, written: false, accepted: false).diagnosis.contains("range query write"))
+        XCTAssertTrue(incident(stage: .notificationReadiness, written: false, accepted: false).diagnosis.contains("subscription was not ready"))
+        XCTAssertTrue(silent.evidence.contains("Reported pages: unknown"))
+        XCTAssertFalse(silent.evidence.contains("fixture-peer"))
+        XCTAssertTrue(incident(pages: 0).evidence.contains("Reported pages: 0"))
+    }
+
+    func testEmptyRecoveryRequiresConfirmedRangeOrHistoricalFrames() {
+        for recovering in [false, true] {
+            XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: 0, reportedPages: 4, recoveringSilentOffload: recovering), .backlogWithoutRecords)
+            XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: 0, reportedPages: 0, recoveringSilentOffload: recovering))
+        }
+        XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 0, reportedPages: nil, recoveringSilentOffload: true), .emptyRecoveryWithoutRange)
+        XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 0, reportedPages: nil, recoveringSilentOffload: false))
+        XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 1, reportedPages: nil, recoveringSilentOffload: true))
+    }
+
+    func testHistoryIncidentRoundTripAndPeerScope() throws {
+        let original = incident(bytes: 2048, afterAcceptance: 1024, rejected: 2, pages: 8)
+        let restored = try JSONDecoder().decode(HistoryOffloadIncident.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(restored, original)
+        XCTAssertTrue(restored.belongs(to: "fixture-peer"))
+        XCTAssertFalse(restored.belongs(to: "other-peer"))
+        XCTAssertFalse(restored.belongs(to: nil))
+        XCTAssertTrue(restored.evidence.contains("Bytes after acceptance: 1024"))
     }
 
     func testSilentOffloadCooldownEscalatesAndRemainsBounded() {

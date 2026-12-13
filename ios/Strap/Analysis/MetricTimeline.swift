@@ -53,6 +53,8 @@ struct MetricDay: Identifiable {
     var imported: WhoopImportedDay? = nil
     var latestNight: LatestNightDisplay? = nil
     var dailyVitals: DailyMetricPresentation? = nil
+    // Presentation only; never changes the recorded daily archive.
+    var currentLocalStrain: Double? = nil
     var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
         if dailyVitals != nil && (metric == .hrv || metric == .rhr) { return false }
@@ -60,7 +62,7 @@ struct MetricDay: Identifiable {
         guard imported != nil else { return false }
         switch metric {
         case .recovery: return recovery == nil && imported?.recovery != nil
-        case .strain: return recorded?.strain == nil && imported?.strain != nil
+        case .strain: return currentLocalStrain == nil && recorded?.strain == nil && imported?.strain != nil
         case .sleepPerformance: return allowsImportedSleep && recorded?.sleepPerformancePct == nil && imported?.performance != nil
         case .hrv: return recorded?.lnRMSSD == nil && imported?.hrvMS != nil
         case .rhr: return recorded?.restingHR == nil && imported?.restingHR != nil
@@ -81,7 +83,7 @@ struct MetricDay: Identifiable {
         }
         let result: Double?
         switch metric {
-        case .strain: result = recorded?.strain ?? imported?.strain
+        case .strain: result = currentLocalStrain ?? recorded?.strain ?? imported?.strain
         case .recovery: result = recovery ?? imported?.recovery
         case .hrv: result = recorded?.lnRMSSD.map { exp($0) } ?? imported?.hrvMS
         case .rhr: result = recorded?.restingHR ?? imported?.restingHR
@@ -105,6 +107,26 @@ struct MetricDay: Identifiable {
 /// Calendar days keep their slots, including DST and absent data. A baseline
 /// only sees earlier observations; missing measurements are never zeros.
 enum MetricTimeline {
+    /// One display value from date-scoped live and archived local strain.
+    /// Zero is a real observation; nil and invalid values remain missing.
+    static func localStrain(recorded: Double?, live: Double?, liveDateKey: String,
+                            dateKey: String) -> Double? {
+        let candidates = [recorded, liveDateKey == dateKey ? live : nil]
+        return candidates.compactMap { $0 }.filter { $0.isFinite && (0...21).contains($0) }.max()
+    }
+
+    /// Apply outside the timeline memoizer so the current day updates as live
+    /// readings arrive. Prior days and source records are left untouched.
+    static func applyingCurrentStrain(_ points: [MetricDay], todayKey: String,
+                                      localStrain: Double?) -> [MetricDay] {
+        let value = localStrain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
+        return points.map { point in
+            var point = point
+            if point.key == todayKey { point.currentLocalStrain = value }
+            return point
+        }
+    }
+
     /// Overlay only the latest night's date. Preserve archived rows, historical
     /// baselines, activity coverage and imported reference data as stored.
     static func applyingLatestNight(_ points: [MetricDay],
@@ -122,10 +144,15 @@ enum MetricTimeline {
     static func make(days: [DayMetrics], live: [LiveActivityRecord], manual: [ManualActivity],
                      caloriesByDay: [String: Double], ending: Date, count: Int = 37,
                      sleepNeedHours: Double, maxHR: Double? = nil,
-                     imported: [String: WhoopImportedDay] = [:], calendar: Calendar = .current) -> [MetricDay] {
+                     imported: [String: WhoopImportedDay] = [:],
+                     runningVO2Observations: [RunningVO2Observation] = [],
+                     calendar: Calendar = .current) -> [MetricDay] {
         let byKey = Dictionary(days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let liveByDay = Dictionary(grouping: live, by: \.dateKey)
         let manualByDay = Dictionary(grouping: manual, by: \.dateKey)
+        let runningVO2ByDay = Dictionary(grouping: runningVO2Observations) { obs in
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(obs.unix)), calendar: calendar)
+        }
         let end = calendar.startOfDay(for: ending)
         guard count > 0 else { return [] }
         return (0..<count).compactMap { offset in
@@ -161,9 +188,15 @@ enum MetricTimeline {
             let hasDay = day != nil || !sessions.isEmpty || !logs.isEmpty
             let strength: Double? = hasDay && !strengthLogs.isEmpty && strengthLogs.allSatisfy({ $0.minutes > 0 })
                 ? strengthLogs.reduce(0.0) { $0 + Double($1.minutes) } : nil
-            let vo2: Double? = day?.state == "sleep" ? maxHR.flatMap { maximum in
-                day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
-            } : nil
+            let runningVO2Values = (runningVO2ByDay[key] ?? []).map(\.value).filter(\.isFinite)
+            let vo2: Double?
+            if !runningVO2Values.isEmpty {
+                vo2 = Stats.mean(runningVO2Values)
+            } else {
+                vo2 = day?.state == "sleep" ? maxHR.flatMap { maximum in
+                    day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
+                } : nil
+            }
             return MetricDay(date: date, key: key, recorded: day, recovery: recovery,
                              zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key])
         }
