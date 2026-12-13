@@ -711,7 +711,15 @@ class V21RawMetadata:
 
     @property
     def gyro_bias_raw(self) -> tuple[int, int, int]:
+        """Legacy name; the examined writer emits six zero bytes."""
         return struct.unpack_from("<3h", self.gyro_prefix, 6)
+
+    @property
+    def writer_fixed_fields_match(self) -> bool:
+        """Fixed R21 writer shape only, not physical calibration."""
+        return (self.accel_prefix[0] == 4 and self.accel_prefix[1:3] == b"\x64\x00"
+                and self.accel_prefix[5] == 3 and self.gyro_prefix[:2] == b"\x64\x00"
+                and self.gyro_prefix[4] == 5 and self.gyro_prefix[6:] == bytes(6))
 
 
 @dataclass
@@ -723,6 +731,7 @@ class IMUBuffer:
     # Count declared raw vectors, not individual clipped components.
     # None denotes unavailable raw evidence, including absent acceleration.
     accel_rail_sample_count: int | None = None
+    gyro_rail_sample_count: int | None = None
 
     @property
     def unix(self) -> int:
@@ -742,7 +751,7 @@ class IMUBuffer:
 
     @property
     def gyro_warmup_sentinel_count(self) -> int:
-        """Diagnostic-only count of samples at the signed-int16 gyro rail."""
+        """Legacy negative-rail component count, not the vector rail count."""
         return sum(component == -2000.0 for sample in self.gyro_dps for component in sample)
 
     @property
@@ -803,21 +812,22 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
             for i in range(count)
         ]
 
+    def rail_count(start: int, count: int) -> int | None:
+        if count == 0:
+            return None
+        return sum(any(
+            struct.unpack_from("<h", inner, start + axis * V21_AXIS_STRIDE_BYTES + 2 * i)[0]
+            in (-32768, 32767) for axis in range(3)
+        ) for i in range(count))
+
     return (
         IMUBuffer(
             header=header,
             accel_g=block(V21_ACCEL_OFFSET, accel_count, V21_ACCEL_G_PER_LSB, 4),
             gyro_dps=block(V21_GYRO_OFFSET, gyro_count, V21_GYRO_DPS_PER_LSB, 2),
             raw_metadata=V21RawMetadata(bytes(inner[13:20]), bytes(inner[620:632])),
-            accel_rail_sample_count=(
-                sum(any(
-                    struct.unpack_from("<h", inner, V21_ACCEL_OFFSET
-                                       + axis * V21_AXIS_STRIDE_BYTES + 2 * i)[0]
-                    in (-32768, 32767)
-                    for axis in range(3)
-                ) for i in range(accel_count))
-                if accel_count > 0 else None
-            ),
+            accel_rail_sample_count=rail_count(V21_ACCEL_OFFSET, accel_count),
+            gyro_rail_sample_count=rail_count(V21_GYRO_OFFSET, gyro_count),
         ),
         None,
     )
@@ -1347,6 +1357,11 @@ class R16Packet:
     lead_i: tuple[int, ...]
     lead_q: tuple[int, ...]
     tail: bytes
+
+    @property
+    def unassigned_status_byte20_raw(self) -> int:
+        """R16 writer skips this slot; retain its exact raw byte."""
+        return self.status.additional_hr_raw
 
     @property
     def unix(self) -> int:

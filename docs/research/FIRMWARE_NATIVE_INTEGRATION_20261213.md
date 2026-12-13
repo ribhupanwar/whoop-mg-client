@@ -131,3 +131,43 @@ the status/quantizer definitions passed, including all 254 interior
 codes and ambiguous words. Added full decoder and native snapshot
 regressions await current-head CI. No new measurement, archive rewrite,
 physiology formula change, or firmware security modification.
+
+## R21 rail qualification and ECG writer follow-up
+
+R21 writer 0x4f694..0x4f79a sets peripheral 4, nominal accel/gyro
+rate 100, range codes 3/5, and zeros six gyro-prefix bytes at inner
+626..631. Counts and flags are copied independently; fixed arrays have
+200-byte capacity. Swift/Python compare this shape without rejecting
+different metadata or claiming physical calibration.
+
+Independent replay of a 160,000-byte IMU log prefix: 33 complete
+CRC-valid frames, 25 R21, 25/25 fixed-field matches, counts 100/0 once,
+99/99 once, 100/100 23 times; zero accel rail vectors and four
+negative gyro rail vectors in one block. No CRC failures, discarded
+protocol bytes or pending bytes in the complete retained prefix.
+
+The existing accel rail detector now qualifies live motion, persisted
+historical summaries, classifier and gait input. Gyro remains independent.
+Legacy summaries decode optional assessments as unknown; the v4 bounded
+source-scoped cursor replays retained raw history. Merge can restore either
+missing assessment independently, without inventing conflicts or losing a
+known count. Existing conflicts remain unqualified. The gait window breaks
+on a clipped record without changing previously credited steps. Python
+counts vectors at both signed endpoints, and the Windows verifier reports
+both endpoints separately. Legacy negative component count stays intact.
+
+R17 writer 0x4f880..0x4f8cc assigns inner byte 20 from +0xcf; R16
+0x4fa1e..0x4fa5e skips it. It may be initialized elsewhere; keep R16 raw
+byte opaque rather than treating it as live HR. R16 packing of signed
+18-bit codes and flag 6/7 is confirmed by 0x4f954..0x4f99a. Complete
+212,071-byte ECG log replay yielded 71 CRC-valid frames including 22 R16
+and 22 R17, with all 44 header flag patterns matching their writer;
+all byte-20 values were zero. Replay had 94 discarded bytes and seven
+pending bytes; no whole-stream completeness claim. Native diagnostics
+use raw labels, with no voltage or clinical interpretation.
+
+11 isolated Swift assertions of summary/qualification and merge behavior
+passed on a reduced harness. The added native database/gait/ECG and
+Python integration regressions await current-head CI. Raw archive and
+physical scales remain unchanged; motion qualification changes which
+inputs reach existing consumers, not their formulas.

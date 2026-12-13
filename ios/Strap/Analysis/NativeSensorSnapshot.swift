@@ -194,10 +194,12 @@ struct NativeDeepTelemetry: Equatable {
         let centeredAccelerationRMSG: Double
         let angularVelocityRMSDPS: Double
         let gyroRailSampleCount: Int?
+        let accelRailSampleCount: Int?
         // Keep the raw zero placeholder for compatibility; a missing or
         // single-sample acceleration block is not measured centered motion.
         var qualifiedCenteredAccelerationRMSG: Double? {
-            guard accelerationSamples > 1, centeredAccelerationRMSG.isFinite,
+            guard accelerationSamples > 1, accelRailSampleCount == 0,
+                  centeredAccelerationRMSG.isFinite,
                   centeredAccelerationRMSG >= 0 else { return nil }
             return centeredAccelerationRMSG
         }
@@ -211,7 +213,8 @@ struct NativeDeepTelemetry: Equatable {
 
         init(_ record: Gen5IMUBuffer) {
             gyroRailSampleCount = record.gyroRailSampleCount
-            features = record.gyroRailSampleCount == 0 ? record.blockFeatures : nil
+            accelRailSampleCount = record.accelRailSampleCount
+            features = record.gyroRailSampleCount == 0 && record.accelRailSampleCount == 0 ? record.blockFeatures : nil
             rawMetadata = record.rawMetadata
             version = record.version
             unix = record.unix
@@ -328,7 +331,9 @@ struct NativeDeepTelemetry: Equatable {
         let hasCandidateRhythmVerdict: Bool
         let unreadableReasons: [String]
         let averageHR: UInt8
-        let liveHR: UInt8
+        // The examined R16 writer skips inner byte 20. Only R17 assigns it.
+        let liveHR: UInt8?
+        let statusByte20Raw: UInt8
         let heartKeyStressRaw: UInt8
         let variabilityRaw: UInt16?
         let variabilityCandidateMatches: Bool?
@@ -354,7 +359,8 @@ struct NativeDeepTelemetry: Equatable {
             self.hasCandidateRhythmVerdict = status.hasCandidateRhythmVerdict
             self.unreadableReasons = status.unreadableReasons
             self.averageHR = status.hrRelatedRaw
-            self.liveHR = status.additionalHRRaw
+            self.statusByte20Raw = status.additionalHRRaw
+            self.liveHR = revision == 17 ? status.additionalHRRaw : nil
             self.heartKeyStressRaw = status.heartKeyStressRaw
             self.variabilityRaw = status.variabilityRaw
             self.variabilityCandidateMatches = variabilityCandidateMatches

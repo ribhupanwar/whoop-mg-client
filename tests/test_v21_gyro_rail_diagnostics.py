@@ -49,6 +49,35 @@ class TestV21GyroRailDiagnostics(unittest.TestCase):
         self.assertEqual(diagnose_v21_rejection(bad_gyro), "v21_gyro_count_gt_100_101")
         self.assertIsNone(decode_v21(bad_gyro))
 
+    def test_raw_rail_vectors_cover_both_endpoints_and_only_declared_samples(self):
+        import struct
+        from whoop.windows_bridge import verify_v21_raw_bytes
+        from whoop.records import decode_r16
+        raw = bytearray(1232)
+        raw[:2] = b"\x2b\x15"
+        raw[13:20] = bytes([4, 100, 0, 3, 0, 3, 0])
+        raw[620:632] = bytes([100, 0, 3, 0, 5, 2, 0, 0, 0, 0, 0, 0])
+        for off, val in ((20, -32768), (220, 32767), (22, 32767),
+                         (632, 32767), (832, -32768), (634, -32768),
+                         (638, 32767), (26, -32768)):
+            struct.pack_into("<h", raw, off, val)
+        decoded = decode_v21(bytes(raw))
+        self.assertEqual(decoded.accel_rail_sample_count, 2)
+        self.assertEqual(decoded.gyro_rail_sample_count, 2)
+        self.assertTrue(decoded.raw_metadata.writer_fixed_fields_match)
+        result = verify_v21_raw_bytes(bytes(raw), decoded)
+        self.assertEqual(result["gyro_rail_samples"], 2)
+        self.assertEqual(result["gyro_negative_rail_samples"], 2)
+        self.assertEqual(result["gyro_positive_rail_samples"], 1)
+        raw[626] = 1
+        self.assertFalse(decode_v21(bytes(raw)).raw_metadata.writer_fixed_fields_match)
+        raw[622] = 0
+        self.assertIsNone(decode_v21(bytes(raw)).gyro_rail_sample_count)
+        ecg = bytearray(1572)
+        ecg[:2] = bytes([43, 16])
+        ecg[20] = 66
+        self.assertEqual(decode_r16(bytes(ecg)).unassigned_status_byte20_raw, 66)
+
     def test_no_rail_does_not_raise_candidate(self):
         buf = IMUBuffer(
             header=RecordHeader(version=21, flags=0, record_index=1, unix=0, subsec_q15=0),

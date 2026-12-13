@@ -229,17 +229,67 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertEqual(liveQuery.liveAngularVelocityDPS.value, 0)
     }
 
+    func testV21AccelerometerRailQualificationPersistsAndReplaysLegacyCache() throws {
+        let base: UInt32 = 1_796_000_000
+        let clean = makeV21Frame(unix: base, seq: 1)
+        var clipped = makeV21Frame(unix: base + 1, seq: 2)
+        writeLE16(0x8000, into: &clipped, offset: 20)
+        writeLE16(0x7FFF, into: &clipped, offset: 220)
+        writeLE16(0x7FFF, into: &clipped, offset: 22)
+        let raw = try XCTUnwrap(Gen5IMUBuffer.decode(clipped))
+        XCTAssertEqual(raw.accelRailSampleCount, 2)
+        XCTAssertNil(NativeDeepTelemetry.Motion(raw).qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(NativeDeepTelemetry.Motion(raw).features)
+        XCTAssertEqual(NativeDeepTelemetry.Motion(raw).qualifiedAngularVelocityRMSDPS, 0)
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(raw))
+        let summary = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: clipped))
+        XCTAssertEqual(summary.accelRailSampleCount, 2)
+        XCTAssertNil(summary.qualifiedCenteredAccelerationRMSG)
+        var legacy = summary
+        legacy.accelRailSampleCount = nil
+        let old = try JSONDecoder().decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+            from: JSONEncoder().encode(legacy))
+        XCTAssertNil(old.qualifiedCenteredAccelerationRMSG)
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(old, with: summary), summary)
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(summary, with: old), summary)
+        var wrong = summary
+        wrong.accelRailSampleCount = 0
+        XCTAssertTrue(PhysiologicalFeatureProvider.V21SecondSummary.merge(wrong, with: summary).hasConflictingFrames)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        _ = try db.commitRevisionEvidenceBatched(source: "rail-test", frames: [clean, clipped])
+        let rows = try db.imuSecondSummaries(source: "rail-test")
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.map(\.accelRailSampleCount), [0, 2])
+        XCTAssertEqual(rows.first?.qualifiedCenteredAccelerationRMSG, 0)
+        XCTAssertNil(rows.last?.qualifiedCenteredAccelerationRMSG)
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "rail-test", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [], clockReliable: true,
+            persistedIMUSummaries: rows, now: Date(timeIntervalSince1970: Double(base) + 3))
+        let query = provider.querySleepEpoch(expectedDeviceID: "rail-test", sleepSessionID: "rail",
+            epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 2)
+        XCTAssertEqual(query.imuMovementIntensityG.value, 0)
+        XCTAssertEqual(query.imuMovementIntensityG.coverageFraction, 0.5)
+        XCTAssertEqual(query.imuAngularVelocityDPS.coverageFraction, 1)
+    }
+
     func testV21LegacySummaryRequiresRawRequalificationWithoutFalseConflict() throws {
         let frame = makeV21Frame(unix: 1_796_000_000, seq: 1)
         let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: frame))
         var legacy = current
         legacy.gyroRailSampleCount = nil
+        legacy.accelRailSampleCount = nil
         // Encode an old cache shape; the optional quality field remains absent.
         let data = try JSONEncoder().encode(legacy)
         let reopened = try JSONDecoder().decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: data)
         XCTAssertNil(reopened.qualifiedAngularVelocityRMSDPS)
+        XCTAssertNil(reopened.qualifiedCenteredAccelerationRMSG)
         let upgraded = PhysiologicalFeatureProvider.V21SecondSummary.merge(reopened, with: current)
         XCTAssertEqual(upgraded.gyroRailSampleCount, 0)
+        XCTAssertEqual(upgraded.accelRailSampleCount, 0)
+        XCTAssertEqual(upgraded.qualifiedCenteredAccelerationRMSG, 0)
         XCTAssertEqual(upgraded.qualifiedAngularVelocityRMSDPS, 0)
         XCTAssertFalse(upgraded.hasConflictingFrames)
         legacy.hasConflictingFrames = true

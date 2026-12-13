@@ -640,7 +640,8 @@ struct HealthView: View {
                 let contact = ecg.electrodePresent ? "contact" : "no contact"
                 let verdict = ecg.hasCandidateRhythmVerdict ? "candidate code \(ecg.classifierCode)" : "no candidate verdict"
                 let reasons = ecg.unreadableReasons.isEmpty ? "" : " · flags: \(ecg.unreadableReasons.joined(separator: ", "))"
-                Text("R\(ecg.revision) ECG status: quality \(ecg.qualityCode) · \(contact) · progress \(ecg.progressRaw)% · avg/live \(ecg.averageHR)/\(ecg.liveHR) bpm · \(verdict)\(reasons) (uncalibrated)")
+                let byte20 = ecg.liveHR.map { "HR-related raw \($0)" } ?? "opaque \(ecg.statusByte20Raw)"
+                Text("R\(ecg.revision) ECG status: quality \(ecg.qualityCode) · \(contact) · progress \(ecg.progressRaw)% · HR-related raw \(ecg.averageHR) · byte 20: \(byte20) · \(verdict)\(reasons) (uncalibrated)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
@@ -650,12 +651,14 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
                 let gyroText = motion.qualifiedAngularVelocityRMSDPS.map { String(format: "%.1f °/s", $0) }
                     ?? (motion.gyroRailSampleCount.map { $0 > 0 } == true ? "unqualified (rail samples)" : "unavailable")
-                let accelText = motion.qualifiedCenteredAccelerationRMSG.map { String(format: "%.3f g", $0) } ?? "unavailable"
+                let accelText = motion.qualifiedCenteredAccelerationRMSG.map { String(format: "%.3f g", $0) }
+                    ?? (motion.accelRailSampleCount.map { $0 > 0 } == true ? "unqualified (rail samples)" : "unavailable")
                 Text("Centered acceleration RMS " + accelText + " · gyro RMS " + gyroText)
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let metadata = motion.rawMetadata {
-                    Text("IMU raw metadata (unclassified): " + metadata.summary)
+                    let fixedFields = metadata.writerFixedFieldsMatch.map { $0 ? "writer shape match" : "writer shape differs" } ?? "writer shape unknown"
+                    Text("IMU raw metadata: " + metadata.summary + " · " + fixedFields)
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -823,7 +826,8 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let metadata = motion.rawMetadata {
-                    Text("IMU raw metadata (unclassified): " + metadata.summary)
+                    let fixedFields = metadata.writerFixedFieldsMatch.map { $0 ? "writer shape match" : "writer shape differs" } ?? "writer shape unknown"
+                    Text("IMU raw metadata: " + metadata.summary + " · " + fixedFields)
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }

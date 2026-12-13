@@ -522,6 +522,8 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
             mismatches += 1
 
     gyro_rail_samples = 0
+    gyro_negative_rail_samples = 0
+    gyro_positive_rail_samples = 0
     for idx, decoded_triple in enumerate(imu.gyro_dps):
         raw_axes = [
             struct.unpack_from(
@@ -529,8 +531,12 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
             )[0]
             for axis in range(3)
         ]
-        if any(val == -32768 for val in raw_axes):
+        if any(val in (-32768, 32767) for val in raw_axes):
             gyro_rail_samples += 1
+        if -32768 in raw_axes:
+            gyro_negative_rail_samples += 1
+        if 32767 in raw_axes:
+            gyro_positive_rail_samples += 1
         expected = tuple(round(val * V21_GYRO_DPS_PER_LSB, 2) for val in raw_axes)
         if decoded_triple != expected:
             mismatches += 1
@@ -555,6 +561,9 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
     return {
         "raw_verify_mismatches": mismatches,
         "gyro_rail_samples": gyro_rail_samples,
+        "gyro_negative_rail_samples": gyro_negative_rail_samples,
+        "gyro_positive_rail_samples": gyro_positive_rail_samples,
+        "accel_rail_sample_count": imu.accel_rail_sample_count,
         "accel_mag_min_g": min(mags) if mags else None,
         "accel_mag_max_g": max(mags) if mags else None,
         "raw_a0": raw_a0,
