@@ -38,6 +38,102 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         )
     }
 
+    func testECGPairedRevisionsRetainIndependentEvidenceAndDetectPayloadConflict() throws {
+        let start = 1_769_800_000
+        var raw = [UInt8](repeating: 0, count: 1572)
+        raw[0] = 43; raw[1] = 16; raw[13] = 80; raw[14] = 8; raw[17] = 50
+        raw[21] = 255; raw[22] = 255
+        writeU32(1, into: &raw, offset: 3)
+        writeU32(UInt32(start), into: &raw, offset: 7)
+        writeU16(2, into: &raw, offset: 24)
+        raw[31] = 1
+        var filtered = [UInt8](repeating: 0, count: 228)
+        filtered[0] = 43; filtered[1] = 17; filtered[13] = 81; filtered[14] = 8; filtered[17] = 50
+        filtered[21] = 255; filtered[22] = 255
+        writeU32(2, into: &filtered, offset: 3)
+        writeU32(UInt32(start), into: &filtered, offset: 7)
+        writeU16(2, into: &filtered, offset: 24)
+        writeU16(10, into: &filtered, offset: 28)
+        var archived = filtered
+        archived[0] = 47
+        func snapshot(_ frames: [[UInt8]]) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG", archiveRevision: 1,
+                hydrationGeneration: 1, samples: [], deepFrames: frames,
+                now: Date(timeIntervalSince1970: Double(start + 2)))
+        }
+        let a = snapshot([raw, filtered, archived])
+        let b = snapshot([archived, filtered, raw])
+        XCTAssertEqual(a.rawECGByUnix, b.rawECGByUnix)
+        XCTAssertEqual(a.filteredECGByUnix, b.filteredECGByUnix)
+        XCTAssertEqual(a.ecgByUnix, b.ecgByUnix)
+        XCTAssertEqual(a.rawECGByUnix[start]?.hasConflictingFrames, false)
+        XCTAssertEqual(a.filteredECGByUnix[start]?.hasConflictingFrames, false)
+        XCTAssertEqual(a.ecgByUnix[start]?.revision, 17)
+        XCTAssertEqual(a.ecgByUnix[start]?.wireSignalShape, .varying)
+        var conflict = filtered
+        conflict[28] = 11
+        let quarantined = snapshot([raw, filtered, conflict])
+        XCTAssertEqual(quarantined.filteredECGByUnix[start]?.hasConflictingFrames, true)
+        XCTAssertEqual(quarantined.rawECGByUnix[start]?.hasConflictingFrames, false)
+        XCTAssertEqual(quarantined.ecgByUnix[start]?.revision, 16)
+        let onlyConflict = snapshot([filtered, conflict]).querySleepEpoch(expectedDeviceID: "BAND-ECG",
+            sleepSessionID: "ecg-conflict", epochStartUnix: start, epochEndUnixExclusive: start + 1)
+        XCTAssertNil(onlyConflict.ecgQualityCode.value)
+        XCTAssertEqual(onlyConflict.ecgQualityCode.coverageFraction, 0)
+        XCTAssertNil(onlyConflict.ecgQualityCode.signalQuality)
+
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(filtered))
+        XCTAssertTrue(deep.ingest(raw))
+        XCTAssertEqual(deep.ecgSummary?.revision, 17)
+        XCTAssertEqual(deep.latestRawECGSummary?.sampleCount, 2)
+        XCTAssertEqual(deep.latestFilteredECGSummary?.sampleCount, 2)
+        XCTAssertNil(deep.latestFilteredECGSummary?.variabilityCandidateMatches)
+    }
+
+    func testECGLiveEvidenceRejectsHistoricalStaleFutureAndUnreliableClock() throws {
+        let start = 1_769_800_000
+        var frame = [UInt8](repeating: 0, count: 228)
+        frame[0] = 43; frame[1] = 17; frame[14] = 8
+        frame[17] = 50; frame[21] = 42
+        writeU32(UInt32(start), into: &frame, offset: 7)
+        func summary(_ bytes: [UInt8]) throws -> NativeDeepTelemetry.ECGSummary {
+            var deep = NativeDeepTelemetry()
+            XCTAssertTrue(deep.ingest(bytes))
+            return try XCTUnwrap(deep.ecgSummary)
+        }
+        let live = try summary(frame)
+        XCTAssertEqual(live.wireSignalShape, .empty)
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [frame],
+            now: Date(timeIntervalSince1970: Double(start + 30)))
+        let fresh = provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 1, ecgSummary: live)
+        XCTAssertEqual(fresh.electrodeContact.value, true)
+        XCTAssertEqual(fresh.ecgVariabilityRaw.value, 42)
+        XCTAssertNil(fresh.ecgVariabilityRaw.signalQuality)
+        let epoch = provider.querySleepEpoch(expectedDeviceID: "BAND-ECG",
+            sleepSessionID: "status-only", epochStartUnix: start, epochEndUnixExclusive: start + 1)
+        XCTAssertEqual(epoch.ecgQualityCode.artifactStatus, .missingData)
+        XCTAssertNil(epoch.ecgQualityCode.signalQuality)
+        var historical = frame
+        historical[0] = 47
+        let historic = try summary(historical)
+        let unreliable = PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [], clockReliable: false,
+            now: Date(timeIntervalSince1970: Double(start + 1)))
+        for result in [
+            provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 16, ecgSummary: live),
+            provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start - 1, ecgSummary: live),
+            provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 1, ecgSummary: historic),
+            unreliable.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 1, ecgSummary: live)
+        ] {
+            XCTAssertNil(result.electrodeContact.value)
+            XCTAssertNil(result.ecgVariabilityRaw.value)
+            XCTAssertEqual(result.electrodeContact.coverageFraction, 0)
+            XCTAssertEqual(result.ecgVariabilityRaw.confidence, .unavailable)
+        }
+    }
+
     // MARK: - 1. Phase 1 Sensor Pipeline Completion: R16, R17, V20, V22, V26 Decoded Fields
 
     func testNativeDeepTelemetryPreservesDecodedR16R17V20V22AndV26MetadataWithoutInventingMetrics() throws {

@@ -617,8 +617,19 @@ struct HealthView: View {
                 let contact = ecg.electrodePresent ? "contact" : "no contact"
                 let verdict = ecg.hasCandidateRhythmVerdict ? "candidate code \(ecg.classifierCode)" : "no candidate verdict"
                 let reasons = ecg.unreadableReasons.isEmpty ? "" : " · flags: \(ecg.unreadableReasons.joined(separator: ", "))"
-                Text("R\(ecg.revision) ECG status: quality \(ecg.qualityCode) · \(contact) · progress \(ecg.progressRaw)% · avg/live \(ecg.averageHR)/\(ecg.liveHR) bpm · \(verdict)\(reasons) (uncalibrated)")
+                let progress = ecg.progressRaw == 255 ? "invalid/aborted" : (ecg.progressRaw <= 100 ? "\(ecg.progressRaw)%" : "raw \(ecg.progressRaw)")
+                Text("R\(ecg.revision) ECG status: quality code \(ecg.qualityCode) · \(contact) · progress \(progress) · avg/live \(ecg.averageHR)/\(ecg.liveHR) bpm · \(verdict)\(reasons) (uncalibrated)")
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let raw = deep.latestRawECGSummary {
+                Text("R16 raw ECG: \(raw.sampleCount) samples · \(raw.leadSlotCount) lead pairs · \(raw.wireSignalShape?.rawValue ?? "unknown") · \(Date(timeIntervalSince1970: Double(raw.unix)).formatted())")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let filtered = deep.latestFilteredECGSummary {
+                Text("R17 filtered ECG: \(filtered.sampleCount) samples · \(filtered.wireSignalShape?.rawValue ?? "unknown") · variability raw \(filtered.variabilityRaw.map { String($0) } ?? "unavailable") · \(Date(timeIntervalSince1970: Double(filtered.unix)).formatted())")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             if let motion = deep.motion {

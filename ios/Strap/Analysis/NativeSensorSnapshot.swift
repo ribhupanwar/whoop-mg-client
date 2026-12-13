@@ -282,6 +282,11 @@ struct NativeDeepTelemetry: Equatable {
         let heartKeyStressRaw: UInt8
         let variabilityRaw: UInt16?
         let variabilityCandidateMatches: Bool?
+        let packetType: UInt8?
+        let subseconds: UInt16
+        let sequence: UInt32
+        let wireSignalShape: ECGWireSignalShape?
+        let unreadableFlagsRaw: UInt8
 
         init(
             revision: UInt8,
@@ -289,7 +294,11 @@ struct NativeDeepTelemetry: Equatable {
             sampleCount: Int,
             leadSlotCount: Int,
             status: NativeECGStatus,
-            variabilityCandidateMatches: Bool?
+            variabilityCandidateMatches: Bool?,
+            packetType: UInt8? = nil,
+            subseconds: UInt16 = 0,
+            sequence: UInt32 = 0,
+            wireSignalShape: ECGWireSignalShape? = nil
         ) {
             self.revision = revision
             self.unix = unix
@@ -308,6 +317,23 @@ struct NativeDeepTelemetry: Equatable {
             self.heartKeyStressRaw = status.heartKeyStressRaw
             self.variabilityRaw = status.variabilityRaw
             self.variabilityCandidateMatches = variabilityCandidateMatches
+            self.packetType = packetType
+            self.subseconds = subseconds
+            self.sequence = sequence
+            self.wireSignalShape = wireSignalShape
+            self.unreadableFlagsRaw = status.flagsRaw
+        }
+
+        // Canonical status presentation only. Equal-time R16 and R17 are
+        // complementary observations, not interchangeable waveform samples.
+        func isNewer(than other: ECGSummary?) -> Bool {
+            guard let other else { return true }
+            if unix != other.unix { return unix > other.unix }
+            if subseconds != other.subseconds { return subseconds > other.subseconds }
+            if revision != other.revision { return revision == 17 }
+            if sequence != other.sequence { return sequence > other.sequence }
+            // Prefer a proven live route over its exact-time historical copy.
+            return packetType == 43 && other.packetType != 43
         }
     }
 
@@ -320,6 +346,8 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var rawECGSampleCount: Int?
     private(set) var rawECGLeadCount: Int?
     private(set) var ecgSummary: ECGSummary?
+    private(set) var latestRawECGSummary: ECGSummary?
+    private(set) var latestFilteredECGSummary: ECGSummary?
     private(set) var opticalQuality = Gen5V20DrainQuality()
     private(set) var opticalPulseEvidence = V20MultiChannelPulseEvidence()
     var v20Frames: Int { opticalQuality.frames }
@@ -343,29 +371,28 @@ struct NativeDeepTelemetry: Equatable {
             rawECGFrames += 1
             rawECGSampleCount = record.samples.count
             rawECGLeadCount = record.leadI.count
-            if ecgSummary.map({ record.strapSeconds >= $0.unix }) ?? true {
-                ecgSummary = ECGSummary(
-                    revision: 16,
-                    unix: record.strapSeconds,
-                    sampleCount: record.samples.count,
-                    leadSlotCount: record.leadI.count,
-                    status: record.status,
-                    variabilityCandidateMatches: nil
-                )
-            }
+            let summary = ECGSummary(
+                revision: 16, unix: record.strapSeconds,
+                sampleCount: record.samples.count, leadSlotCount: record.leadI.count,
+                status: record.status, variabilityCandidateMatches: nil,
+                packetType: record.packetType, subseconds: record.subseconds,
+                sequence: record.sequence, wireSignalShape: record.wireSignalShape
+            )
+            if summary.isNewer(than: latestRawECGSummary) { latestRawECGSummary = summary }
+            if summary.isNewer(than: ecgSummary) { ecgSummary = summary }
         } else if let record = MGEcgPacket.decodeVerifiedInner(inner) {
             filteredECGFrames += 1
-            if let status = record.status,
-               ecgSummary.map({ record.strapSeconds >= $0.unix }) ?? true {
-                let candidateMatch = record.samples.count >= 30 ? record.variabilityCandidate().matches : nil
-                ecgSummary = ECGSummary(
-                    revision: 17,
-                    unix: record.strapSeconds,
-                    sampleCount: record.samples.count,
-                    leadSlotCount: 0,
-                    status: status,
-                    variabilityCandidateMatches: candidateMatch
+            if let status = record.status {
+                let candidate = record.variabilityCandidate()
+                let summary = ECGSummary(
+                    revision: 17, unix: record.strapSeconds,
+                    sampleCount: record.samples.count, leadSlotCount: 0, status: status,
+                    variabilityCandidateMatches: candidate.candidateValue == nil ? nil : candidate.matches,
+                    packetType: record.packetType, subseconds: record.subseconds,
+                    sequence: record.sequence, wireSignalShape: record.wireSignalShape
                 )
+                if summary.isNewer(than: latestFilteredECGSummary) { latestFilteredECGSummary = summary }
+                if summary.isNewer(than: ecgSummary) { ecgSummary = summary }
             }
         } else if let record = Gen5V26Record.decode(inner) {
             v26Frames += 1

@@ -219,6 +219,8 @@ enum PhysiologicalFeatureProvider {
         let variabilityRaw: UInt16?
         let heartKeyStressRaw: UInt8
         var hasConflictingFrames: Bool = false
+        var wireSignalShape: ECGWireSignalShape? = nil
+        var unreadableFlagsRaw: UInt8? = nil
     }
 
     /// Scoped query return for a single sleep epoch (e.g. 30-second window).
@@ -333,6 +335,10 @@ enum PhysiologicalFeatureProvider {
         let ecgByUnix: [Int: ECGSecondSummary]
         let v20RespiratoryBursts: [V20OpticalRespiratoryEvidence.Candidate]
         let v26RespiratoryBursts: [V26RespiratoryEvidence.Candidate]
+        // Separate raw and filtered status evidence. The legacy per-second
+        // index below is a deterministic representative, not a merged ECG.
+        var rawECGByUnix: [Int: ECGSecondSummary] = [:]
+        var filteredECGByUnix: [Int: ECGSecondSummary] = [:]
 
         func isAuthorized(
             expectedDeviceID: String,
@@ -602,8 +608,19 @@ enum PhysiologicalFeatureProvider {
                 confidence: respConfidence
             )
 
-            let ecgRows = range.compactMap { ecgByUnix[$0] }
+            let ecgRows = range.compactMap { ecgByUnix[$0] }.filter { !$0.hasConflictingFrames }
             let latestECG = ecgRows.last
+            let ecgArtifact: FeatureArtifactStatus = {
+                guard let row = latestECG else { return .missingData }
+                if !row.electrodePresent { return .electrodeOffBody }
+                if row.wireSignalShape == .flatline { return .flatline }
+                // A status-only packet, progress percentage or unreadable
+                // waveform is not evidence of a clean electrical signal.
+                if row.wireSignalShape != .varying || row.unreadableFlagsRaw != 0 || row.progressRaw == 255 {
+                    return .missingData
+                }
+                return .clean
+            }()
             let ecgFeature = PhysiologicalFeature<UInt8>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
@@ -611,12 +628,12 @@ enum PhysiologicalFeatureProvider {
                 revision: latestECG?.revision == 16 ? .v16RawECG : .v17FilteredECG,
                 physicalUnit: "code",
                 value: latestECG?.qualityCode,
-                signalQuality: latestECG.map { min(1.0, Double($0.progressRaw) / 100.0) },
+                signalQuality: nil,
                 coverageFraction: Double(ecgRows.count) / Double(width),
-                freshnessSeconds: 0,
-                artifactStatus: latestECG.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData,
+                freshnessSeconds: latestECG == nil ? nil : 0,
+                artifactStatus: ecgArtifact,
                 calibrationStatus: .uncalibratedRaw,
-                confidence: latestECG.map { $0.electrodePresent ? .moderate : .low } ?? .unavailable
+                confidence: latestECG == nil ? .unavailable : .low
             )
 
             return SleepEpochFeatureQuery(
@@ -866,19 +883,22 @@ enum PhysiologicalFeatureProvider {
             )
             let ecgUnix = ecgSummary.map { Int($0.unix) }
             let ecgAge = ecgUnix.map { nowUnix - $0 }
+            let ecgFresh = clockReliable && ecgSummary?.packetType == 43
+                && (ecgAge.map { $0 >= 0 && $0 <= maxFreshnessSeconds } ?? false)
+            let liveECG = ecgFresh ? ecgSummary : nil
             let contactFeature = PhysiologicalFeature<Bool>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: ecgUnix,
+                observedAtUnix: ecgFresh ? ecgUnix : nil,
                 revision: ecgSummary?.revision == 16 ? .v16RawECG : .v17FilteredECG,
                 physicalUnit: "bool",
-                value: ecgSummary?.electrodePresent,
-                signalQuality: ecgSummary.map { $0.electrodePresent ? 1.0 : 0.0 },
-                coverageFraction: ecgSummary == nil ? 0 : 1,
+                value: liveECG?.electrodePresent,
+                signalQuality: nil,
+                coverageFraction: liveECG == nil ? 0 : 1,
                 freshnessSeconds: ecgAge,
-                artifactStatus: ecgSummary.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData,
-                calibrationStatus: .calibrated,
-                confidence: ecgSummary == nil ? .unavailable : .high
+                artifactStatus: !ecgFresh && ecgSummary != nil ? .clockUnreliable : (liveECG.map { $0.electrodePresent ? .clean : .electrodeOffBody } ?? .missingData),
+                calibrationStatus: .uncalibratedRaw,
+                confidence: liveECG == nil ? .unavailable : .low
             )
             let mvFeature = PhysiologicalFeature<Int>(
                 deviceID: deviceID,
@@ -897,20 +917,20 @@ enum PhysiologicalFeatureProvider {
             let varFeature = PhysiologicalFeature<UInt16>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
-                observedAtUnix: ecgUnix,
+                observedAtUnix: liveECG?.variabilityRaw != nil ? ecgUnix : nil,
                 revision: ecgSummary?.revision == 16 ? .v16RawECG : .v17FilteredECG,
                 physicalUnit: "raw_u16",
-                value: ecgSummary?.variabilityRaw,
-                signalQuality: ecgSummary.map { min(1.0, Double($0.progressRaw) / 100.0) },
-                coverageFraction: ecgSummary?.variabilityRaw == nil ? 0 : 1,
+                value: liveECG?.variabilityRaw,
+                signalQuality: nil,
+                coverageFraction: liveECG?.variabilityRaw == nil ? 0 : 1,
                 freshnessSeconds: ecgAge,
-                artifactStatus: ecgSummary?.variabilityRaw == nil ? .missingData : .clean,
+                artifactStatus: !ecgFresh && ecgSummary != nil ? .clockUnreliable : .missingData,
                 calibrationStatus: .uncalibratedRaw,
-                confidence: ecgSummary?.variabilityRaw == nil ? .unavailable : .low
+                confidence: liveECG?.variabilityRaw == nil ? .unavailable : .low
             )
             return LiveMeasurementFeatureQuery(
                 staleOrMismatched: false,
-                observedAtUnix: [liveIMUUnix, ecgUnix].compactMap { $0 }.max(),
+                observedAtUnix: [liveIMUUnix, ecgFresh ? ecgUnix : nil].compactMap { $0 }.max(),
                 liveMotionIntensityG: motionFeature,
                 liveAngularVelocityDPS: gyroFeature,
                 electrodeContact: contactFeature,
@@ -1132,6 +1152,33 @@ enum PhysiologicalFeatureProvider {
             var v26ByUnix: [Int: V26SecondSummary] = [:]
             var v26RecordsByUnix: [Int: Gen5V26Record] = [:]
             var ecgByUnix: [Int: ECGSecondSummary] = [:]
+            var rawECGByUnix: [Int: ECGSecondSummary] = [:]
+            var filteredECGByUnix: [Int: ECGSecondSummary] = [:]
+            var rawECGPayloads: [Int: [UInt8]] = [:]
+            var filteredECGPayloads: [Int: [UInt8]] = [:]
+
+            // Ignore only the equivalent live/history transport byte. Do
+            // not treat matching counts or quality flags as matching payloads.
+            func recordECG(_ candidate: ECGSecondSummary, frame: [UInt8],
+                           into rows: inout [Int: ECGSecondSummary],
+                           payloads: inout [Int: [UInt8]]) {
+                let unix = candidate.unix
+                var payload = frame
+                payload[0] = 0x2F
+                if let existing = rows[unix], let old = payloads[unix] {
+                    let conflict = existing.hasConflictingFrames || old != payload
+                    // Stable representative regardless of input order.
+                    let preferNew = candidate.sampleCount > existing.sampleCount
+                        || (candidate.sampleCount == existing.sampleCount && payload.lexicographicallyPrecedes(old))
+                    var winner = preferNew ? candidate : existing
+                    winner.hasConflictingFrames = conflict
+                    rows[unix] = winner
+                    if preferNew { payloads[unix] = payload }
+                } else {
+                    rows[unix] = candidate
+                    payloads[unix] = payload
+                }
+            }
 
             for frame in deepFrames {
                 if let rawU = headerUnix(frame) {
@@ -1241,56 +1288,39 @@ enum PhysiologicalFeatureProvider {
                     let unix = Int(rawECG.strapSeconds)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
                     let candidate = ECGSecondSummary(
-                        unix: unix,
-                        revision: 16,
-                        qualityCode: rawECG.status.qualityCode,
-                        electrodePresent: rawECG.status.presence,
-                        progressRaw: rawECG.status.progressRaw,
-                        classifierCode: rawECG.status.classifierCode,
-                        sampleCount: rawECG.samples.count,
-                        variabilityRaw: rawECG.status.variabilityRaw,
-                        heartKeyStressRaw: rawECG.status.heartKeyStressRaw,
-                        hasConflictingFrames: false
+                        unix: unix, revision: 16, qualityCode: rawECG.status.qualityCode,
+                        electrodePresent: rawECG.status.presence, progressRaw: rawECG.status.progressRaw,
+                        classifierCode: rawECG.status.classifierCode, sampleCount: rawECG.samples.count,
+                        variabilityRaw: rawECG.status.variabilityRaw, heartKeyStressRaw: rawECG.status.heartKeyStressRaw,
+                        wireSignalShape: rawECG.wireSignalShape, unreadableFlagsRaw: rawECG.status.flagsRaw
                     )
-                    if let existing = ecgByUnix[unix] {
-                        let same = (existing.revision == candidate.revision
-                            && existing.qualityCode == candidate.qualityCode
-                            && existing.electrodePresent == candidate.electrodePresent
-                            && existing.sampleCount == candidate.sampleCount)
-                        let conflicted = existing.hasConflictingFrames || !same
-                        var winner = candidate.sampleCount > existing.sampleCount ? candidate : existing
-                        winner.hasConflictingFrames = conflicted
-                        ecgByUnix[unix] = winner
-                    } else {
-                        ecgByUnix[unix] = candidate
-                    }
+                    recordECG(candidate, frame: frame, into: &rawECGByUnix, payloads: &rawECGPayloads)
                 } else if let filteredECG = MGEcgPacket.decodeVerifiedInner(frame), let status = filteredECG.status {
                     let unix = Int(filteredECG.strapSeconds)
                     guard isPlausibleUnix(unix) else { droppedClockRecords += 1; continue }
                     let candidate = ECGSecondSummary(
-                        unix: unix,
-                        revision: 17,
-                        qualityCode: status.qualityCode,
-                        electrodePresent: status.presence,
-                        progressRaw: status.progressRaw,
-                        classifierCode: status.classifierCode,
-                        sampleCount: filteredECG.samples.count,
-                        variabilityRaw: status.variabilityRaw,
-                        heartKeyStressRaw: status.heartKeyStressRaw,
-                        hasConflictingFrames: false
+                        unix: unix, revision: 17, qualityCode: status.qualityCode,
+                        electrodePresent: status.presence, progressRaw: status.progressRaw,
+                        classifierCode: status.classifierCode, sampleCount: filteredECG.samples.count,
+                        variabilityRaw: status.variabilityRaw, heartKeyStressRaw: status.heartKeyStressRaw,
+                        wireSignalShape: filteredECG.wireSignalShape, unreadableFlagsRaw: status.flagsRaw
                     )
-                    if let existing = ecgByUnix[unix] {
-                        let same = (existing.revision == candidate.revision
-                            && existing.qualityCode == candidate.qualityCode
-                            && existing.electrodePresent == candidate.electrodePresent
-                            && existing.sampleCount == candidate.sampleCount)
-                        let conflicted = existing.hasConflictingFrames || !same
-                        var winner = (candidate.sampleCount > existing.sampleCount || existing.revision != 17) ? candidate : existing
-                        winner.hasConflictingFrames = conflicted
-                        ecgByUnix[unix] = winner
-                    } else {
-                        ecgByUnix[unix] = candidate
-                    }
+                    recordECG(candidate, frame: frame, into: &filteredECGByUnix, payloads: &filteredECGPayloads)
+                }
+            }
+
+            // R16 and R17 at the same second are expected, complementary
+            // streams. Prefer clean filtered evidence for the legacy status
+            // index; retain both independent summaries including conflicts.
+            for unix in Set(rawECGByUnix.keys).union(filteredECGByUnix.keys) {
+                let raw = rawECGByUnix[unix]
+                let filtered = filteredECGByUnix[unix]
+                if let filtered, !filtered.hasConflictingFrames {
+                    ecgByUnix[unix] = filtered
+                } else if let raw, !raw.hasConflictingFrames {
+                    ecgByUnix[unix] = raw
+                } else {
+                    ecgByUnix[unix] = filtered ?? raw
                 }
             }
 
@@ -1361,7 +1391,9 @@ enum PhysiologicalFeatureProvider {
                 v26ByUnix: v26ByUnix,
                 ecgByUnix: ecgByUnix,
                 v20RespiratoryBursts: v20BurstMap.values.sorted { $0.endUnix < $1.endUnix },
-                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix }
+                v26RespiratoryBursts: v26BurstMap.values.sorted { $0.endUnix < $1.endUnix },
+                rawECGByUnix: rawECGByUnix,
+                filteredECGByUnix: filteredECGByUnix
             )
         }
     }
