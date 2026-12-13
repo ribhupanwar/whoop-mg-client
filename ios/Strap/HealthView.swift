@@ -614,6 +614,10 @@ struct HealthView: View {
                     Text("R18 raw writer bytes 97–101 · \(raw.byte97Raw) · \(raw.unsigned98Raw)/\(raw.unsigned99Raw) · \(raw.signed100Raw.map(String.init) ?? "—")/\(raw.signed101Raw.map(String.init) ?? "—") · \(qualityFresh)")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
+                    let logEvidence = raw.opticalLogEvidence.map { $0?.diagnosticText ?? "—" }.joined(separator: " / ")
+                    Text("R18 log reference 100/101: " + logEvidence + " · uncalibrated")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
                     let status = raw.opticalSaturationAssessment.map { $0 ? "flagged" : "no flags" } ?? "indeterminate"
                     Text("Optical status: \(status) · \(raw.nonReportingCompatibleWordCount)/3 non-reporting-compatible words")
                         .font(StrapTypography.body(11))
