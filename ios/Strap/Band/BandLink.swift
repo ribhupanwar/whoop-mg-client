@@ -1496,6 +1496,18 @@ final class BandLink: NSObject, ObservableObject {
             .appendingPathComponent("strap-history-v18.json")
     }
 
+    @MainActor
+    func archivedECGSegments() async throws -> [ArchivedECGSegment] {
+        guard let source = activeRevisionDeviceID else { return [] }
+        let databaseURL = archiveWriter.databaseURL
+        let segments = try await Task.detached(priority: .utility) {
+            try ArchivedECGSegment.latest(in: databaseURL, source: source)
+        }.value
+        try Task.checkCancellation()
+        guard activeRevisionDeviceID == source else { throw CancellationError() }
+        return segments
+    }
+
     private var capturesDirectoryURL: URL {
         customCaptureDirectory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("captures", isDirectory: true)
