@@ -71,6 +71,37 @@ struct Gen5V22Record: Equatable {
             channelRaw: rawBody[120], opaqueTail: Array(rawBody[121..<163]))
     }
 
+    /// Raw tag-6 offsets corroborated by the pinned 50.41.1.0 writer.
+    /// No new calibration, timestamps or availability rules are inferred.
+    /// The last two body bytes remain opaque, not assumed zero padding.
+    struct Tag6WireFields: Equatable {
+        let prefixHalfwordRaw: UInt16
+        let prefixByteRaw: UInt8
+        let accelerationAxesRaw: [[Int16]]
+        let axisActivityCountersRaw: [UInt8]
+        let suffixByteRaw: UInt8
+        let suffixHalfwordRaw: UInt16
+        let opaqueTail: [UInt8]
+
+        /// The inspected writer zero-extends an input byte. Diagnostic only.
+        var suffixHighByteZero: Bool { suffixHalfwordRaw <= 0xFF }
+    }
+
+    var tag6WireFields: Tag6WireFields? {
+        guard rawBody.count == 163, tag == 6, rawBody[0] == 6,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        let axes = [5, 55, 105].map { start in
+            (0..<25).map { Int16(bitPattern: u16(start + 2 * $0)) }
+        }
+        return Tag6WireFields(prefixHalfwordRaw: u16(2), prefixByteRaw: rawBody[4],
+            accelerationAxesRaw: axes, axisActivityCountersRaw: Array(rawBody[155..<158]),
+            suffixByteRaw: rawBody[158], suffixHalfwordRaw: u16(159),
+            opaqueTail: Array(rawBody[161..<163]))
+    }
+
     var queuedOptical: QueuedOptical? {
         // rawBody begins at inner 13 (frame absolute 21).
         guard rawBody.count == 163, rawBody[0] == 9, rawBody[1] == 0,
