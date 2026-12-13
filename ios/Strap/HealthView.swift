@@ -668,6 +668,23 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            let writer = deep.v22WriterCoverage
+            if let latest = writer.latestTag6 {
+                let counters = latest.fields.axisActivityCountersRaw.map { String($0) }.joined(separator: "/")
+                let prefix = String(format: "%04X/%02X", latest.fields.prefixHalfwordRaw, latest.fields.prefixByteRaw)
+                let suffix = String(format: "%02X/%04X", latest.fields.suffixByteRaw, latest.fields.suffixHalfwordRaw)
+                Text("R22 tag-6 raw metadata: \(prefix) · \(suffix) · axis counters \(counters)")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                Text("R22 tag-6: \(writer.tag6Frames) observations · suffix high-byte nonzero: \(writer.tag6SuffixHighByteNonzeroFrames) · latest \(Date(timeIntervalSince1970: Double(latest.unix)).formatted())")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if writer.tag3Frames > 0 {
+                Text("R22 tag-3 reference writer (50.41.1.0): \(writer.tag3Frames) observations · \(writer.tag3WriterCandidateSamples) candidate positions · other slots nonzero/rail: \(writer.tag3UnwrittenNonzeroWords)/\(writer.tag3UnwrittenRailWords) · version unverified")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
             if let tagged = deep.tagged {
                 Text("V22 latest tag: \(tagged.tag) (\(tagged.known ? "known tag" : "unknown tag")) · unknown frames: \(deep.unknownV22Frames)")
                     .font(StrapTypography.body(12))
