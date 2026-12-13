@@ -302,6 +302,38 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.v18Relationships, layout.v18Relationships)
     }
 
+    func testFirmwareReferenceZeroFillCountersPreserveDataAndLegacyDenominator() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[74] = 98
+        inner[98] = 77
+        inner[101] = 35
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[75] = 7
+        inner[111] = 128
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        let reference = try XCTUnwrap(layout.v18FirmwareReference)
+        XCTAssertEqual(reference.zeroFill?.frames, 2)
+        XCTAssertEqual(reference.zeroFill?.framesWithConflicts, 1)
+        XCTAssertEqual(reference.zeroFill?.nonzeroCountsByOffset, [75: 1, 111: 1])
+        XCTAssertEqual(V18Decoder.decode(inner)?.spo2CandidatePct, 98)
+        XCTAssertEqual(V18Decoder.decode(inner)?.psnrA, 35)
+
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "zeroFill")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.zeroFill)
+        XCTAssertEqual(restored.frames, 2)
+        restored.observe(inner)
+        XCTAssertEqual(restored.frames, 3)
+        XCTAssertEqual(restored.zeroFill?.frames, 1)
+        XCTAssertEqual(restored.zeroFill?.framesWithConflicts, 1)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
