@@ -233,6 +233,75 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(old.framesSampled, 2)
     }
 
+    func testFirmwareReferenceEvidenceFlowsThroughParsedInnerDiagnostics() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[25] = 1
+        inner[27] = 0x40
+        inner[73] = 0x21
+        inner[98] = 1
+        inner[99] = 2
+        inner[100] = 35
+        inner[101] = 36
+        let codes: [UInt8] = [0, 98, 93, 70, 100, 1, 2, 3, 4, 128, 188, 255]
+        for code in codes {
+            inner[74] = code
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        }
+        inner[74] = 98
+        inner[98] = 0
+        inner[100] = 0x80
+        inner[73] = 0x30
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        let reference = try XCTUnwrap(layout.v18FirmwareReference)
+        XCTAssertEqual(reference.frames, 13)
+        XCTAssertEqual(reference.sleepStateWordMatches, 12)
+        XCTAssertEqual(reference.contactWordMatches, 12)
+        XCTAssertEqual(reference.oxygenZero, 1)
+        XCTAssertEqual(reference.oxygen98EstimateOrFallback, 2)
+        XCTAssertEqual(reference.oxygen98WithEitherOpticalByteZero, 1)
+        XCTAssertEqual(reference.oxygen98WithEitherPSNRUnavailable, 1)
+        XCTAssertEqual(reference.oxygenOtherEstimateCodes, 3)
+        XCTAssertEqual(reference.oxygenBelowRangeCode, 1)
+        XCTAssertEqual(reference.oxygenAboveRangeCode, 2)
+        XCTAssertEqual(reference.oxygenDiagnosticFlagCodes, 3)
+        XCTAssertEqual(reference.oxygenDiagnosticBit7, 2)
+        XCTAssertEqual(reference.oxygenOpaqueCodes, 1)
+        // A comparison does not rewrite the existing accepted decoder value.
+        XCTAssertEqual(V18Decoder.decode(inner)?.spo2CandidatePct, 98)
+
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: Array(inner.dropLast()), wroteJSONL: true)
+        inner[1] = 22
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        XCTAssertNil(diagnostics.byteEvidence?.layouts["data|47|18|111"]?.v18FirmwareReference)
+        XCTAssertNil(diagnostics.byteEvidence?.layouts["data|47|22|112"]?.v18FirmwareReference)
+    }
+
+    func testFirmwareReferenceUsesExistingSampleBudgetAndLegacyExports() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[74] = 98
+        for _ in 0..<128 {
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        }
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        XCTAssertEqual(layout.framesSeen, 128)
+        XCTAssertEqual(layout.framesSampled, 18)
+        XCTAssertEqual(layout.v18FirmwareReference?.frames, 18)
+        XCTAssertEqual(layout.v18FirmwareReference?.oxygen98EstimateOrFallback, 18)
+        let encoded = try JSONEncoder().encode(layout)
+        XCTAssertEqual(try JSONDecoder().decode(RawByteEvidence.Layout.self, from: encoded), layout)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "v18FirmwareReference")
+        let decodedLegacy = try JSONDecoder().decode(RawByteEvidence.Layout.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(decodedLegacy.v18FirmwareReference)
+        XCTAssertEqual(decodedLegacy.framesSampled, 18)
+        XCTAssertEqual(decodedLegacy.v18Relationships, layout.v18Relationships)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
