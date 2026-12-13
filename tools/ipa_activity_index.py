@@ -298,7 +298,7 @@ def model_inventory(z):
     return rows
 
 
-def audit(path):
+def audit(path, field_owners_only=False):
     with zipfile.ZipFile(path) as z:
         info = z.getinfo(BINARY)
         if info.file_size != SIZE:
@@ -311,8 +311,14 @@ def audit(path):
         if image.uuid != UUID or image.cryptid != 0:
             raise ValueError("Unexpected UUID or executable encryption state")
         models = model_inventory(z)
-    strings = string_index(image)
     types = type_index(image)
+    if field_owners_only:
+        return {"format": "STRAP_IPA_ACTIVITY_FIELD_OWNERS_V1",
+                "program_sha256": digest, "binary_uuid": image.uuid,
+                "swift_types": {k: v for k, v in types.items() if k != "candidates"},
+                "call_chain_verified": False,
+                "general_classifier_location_verified": False}
+    strings = string_index(image)
     targets = {int(row["string_va"], 16) for group in strings.values()
                for row in group["candidates"]}
     return {"format": "STRAP_IPA_ACTIVITY_INDEX_V2", "program_sha256": digest,
@@ -326,8 +332,10 @@ def audit(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ipa", required=True, type=Path)
+    parser.add_argument("--field-owners-only", action="store_true",
+                        help="Skip repeat instruction census; resolve reflection field owners only")
     args = parser.parse_args()
-    print(json.dumps(audit(args.ipa), indent=2))
+    print(json.dumps(audit(args.ipa, field_owners_only=args.field_owners_only), indent=2))
     return 0
 
 
