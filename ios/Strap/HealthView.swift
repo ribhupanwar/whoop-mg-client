@@ -682,6 +682,11 @@ struct HealthView: View {
                 Text("PIP reference overlap (68 raw bytes, retained origins): \(comparison.exactPairs) exact · \(comparison.differentPairs) different · \(comparison.conflictingOrigins) conflicting")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
+                if comparison.differentPairs > 0 {
+                    Text("Same 52 waveform bytes, different metadata: \(comparison.sameWaveformDifferentMetadataPairs) · waveform differs: \(comparison.differentWaveformPairs) · assessment byte differs: \(comparison.assessmentCodeDifferentPairs)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
                 Text("R26 only: \(comparison.r26Only) · R22 tag 5 only: \(comparison.tag5Only) · evicted: \(deep.pipReferenceOverlap.evictedOrigins) · diagnostic, not independent measurements")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)

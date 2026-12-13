@@ -74,6 +74,34 @@ final class PIPReferenceOverlapTests: XCTestCase {
         XCTAssertEqual(ledger.evictedOrigins, 2)
     }
 
+    func testEachSharedByteDistinguishesWaveformMetadataAndAssessment() {
+        let (r26, tag5) = pair()
+        // Exclude the six origin bytes, which identify different keys.
+        for offset in 6..<68 {
+            var changed = tag5
+            changed[15 + offset] ^= 1
+            var ledger = PIPReferenceOverlap()
+            ledger.record(r26)
+            ledger.record(changed)
+            let result = ledger.coverage
+            let waveform = (8..<60).contains(offset)
+            XCTAssertEqual(result.exactPairs, 0, "offset \(offset)")
+            XCTAssertEqual(result.differentPairs, 1)
+            XCTAssertEqual(result.differentWaveformPairs, waveform ? 1 : 0)
+            XCTAssertEqual(result.sameWaveformDifferentMetadataPairs, waveform ? 0 : 1)
+            XCTAssertEqual(result.assessmentCodeDifferentPairs, offset == 67 ? 1 : 0)
+            XCTAssertEqual(result.conflictingOrigins, 0)
+            // Conflicting same-route copies remain quarantined, regardless
+            // of whether the waveform or only the assessment byte differs.
+            ledger.record(tag5)
+            XCTAssertEqual(ledger.coverage.differentPairs, 0)
+            XCTAssertEqual(ledger.coverage.differentWaveformPairs, 0)
+            XCTAssertEqual(ledger.coverage.sameWaveformDifferentMetadataPairs, 0)
+            XCTAssertEqual(ledger.coverage.assessmentCodeDifferentPairs, 0)
+            XCTAssertEqual(ledger.coverage.conflictingOrigins, 1)
+        }
+    }
+
     func testUnknownLayoutsAndWrongTransportStayOpaque() {
         let (r26, tag5) = pair()
         var wrong = tag5; wrong[13] = 8

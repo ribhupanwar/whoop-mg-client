@@ -37,6 +37,11 @@ struct PIPReferenceOverlap: Equatable {
     struct Coverage: Equatable {
         var exactPairs = 0
         var differentPairs = 0
+        // Subsets of differentPairs: waveform identity is byte equality,
+        // not evidence that either waveform is physiologically valid.
+        var sameWaveformDifferentMetadataPairs = 0
+        var differentWaveformPairs = 0
+        var assessmentCodeDifferentPairs = 0
         var conflictingOrigins = 0
         var r26Only = 0
         var tag5Only = 0
@@ -105,7 +110,18 @@ struct PIPReferenceOverlap: Equatable {
             if entry.conflicting { result.conflictingOrigins += 1 }
             else if let a = entry.r26, let b = entry.tag5 {
                 if a == b { result.exactPairs += 1 }
-                else { result.differentPairs += 1 }
+                else {
+                    result.differentPairs += 1
+                    // Shared bytes 8..<60 are the 4-byte anchor and 48
+                    // delta bytes. Byte 67 is the separate stateful
+                    // assessment result (R26 inner 74 / tag-5 inner 82).
+                    if a[8..<60].elementsEqual(b[8..<60]) {
+                        result.sameWaveformDifferentMetadataPairs += 1
+                    } else {
+                        result.differentWaveformPairs += 1
+                    }
+                    if a[67] != b[67] { result.assessmentCodeDifferentPairs += 1 }
+                }
             } else if entry.r26 != nil { result.r26Only += 1 }
             else if entry.tag5 != nil { result.tag5Only += 1 }
         }
