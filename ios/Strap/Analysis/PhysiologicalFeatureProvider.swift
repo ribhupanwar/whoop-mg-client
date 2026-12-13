@@ -212,9 +212,14 @@ enum PhysiologicalFeatureProvider {
         let outOfRangeCount: Int
         let hasAmbiguousDeltas: Bool
         let accelDeltaG: Double?
+        let railCodeCount: Int
+        let isFlatline: Bool
+        let morphologyPassed: Bool
+        let completeNonRailCodes: Bool
         var hasConflictingFrames: Bool = false
         var isClean25Hz: Bool {
-            sampleRateHz == 25 && outOfRangeCount == 0 && !hasAmbiguousDeltas && !hasConflictingFrames
+            sampleRateHz == 25 && completeNonRailCodes && morphologyPassed
+                && !isFlatline && !hasConflictingFrames
         }
     }
 
@@ -514,12 +519,15 @@ enum PhysiologicalFeatureProvider {
                 return scores.isEmpty ? nil : Stats.mean(scores)
             }()
             let opticalHasSaturation = v20Rows.contains { $0.saturatedSamples > 0 || $0.hasConflictingFrames }
-                || v26Rows.contains { $0.outOfRangeCount > 0 || $0.hasConflictingFrames }
+                || v26Rows.contains { $0.outOfRangeCount > 0 || $0.railCodeCount > 0 || $0.hasAmbiguousDeltas || $0.hasConflictingFrames }
+            let opticalHasFlatline = v26Rows.contains { $0.isFlatline }
+            let opticalHasUnqualifiedMorphology = v26Rows.contains { !$0.morphologyPassed }
             let opticalHasNon25 = v20Rows.contains { $0.sampleRateHz != 25 } || v26Rows.contains { $0.sampleRateHz != 25 }
             let optCov = Double(Set(v20Rows.map(\.unix)).union(v26Rows.map(\.unix)).count) / Double(width)
             let optArtifact: FeatureArtifactStatus = opticalQualityScore == nil
                 ? .missingData
-                : (opticalHasNon25 ? .unsupportedSampleRate : (opticalHasSaturation ? .opticalSaturation : .clean))
+                : (opticalHasNon25 ? .unsupportedSampleRate : (opticalHasSaturation ? .opticalSaturation :
+                    (opticalHasFlatline ? .flatline : (opticalHasUnqualifiedMorphology ? .missingData : .clean))))
             let opticalFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
@@ -1230,6 +1238,10 @@ enum PhysiologicalFeatureProvider {
                         outOfRangeCount: dec.outOfRangeCount,
                         hasAmbiguousDeltas: dec.firstAmbiguousIndex != nil,
                         accelDeltaG: v26.accelDeltaG,
+                        railCodeCount: dec.railCodeCount,
+                        isFlatline: dec.isFlatline,
+                        morphologyPassed: v26.morphologyByte == 1,
+                        completeNonRailCodes: dec.hasCompleteNonRailCodes,
                         hasConflictingFrames: false
                     )
                     if let existing = v26ByUnix[unix] {

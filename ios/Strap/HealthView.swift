@@ -848,12 +848,15 @@ struct HealthView: View {
             if let pip = deep.pip {
                 let rms = pip.deltaRMSADC.map { String(format: "%.1f", $0) } ?? "—"
                 let non25 = deep.v26Non25HzFrames > 0 ? " · \(deep.v26Non25HzFrames) non-25Hz frames" : ""
-                Text("V26 PIP (\(pip.sampleRateHz) Hz · seq \(pip.pipStateCounter)): \(pip.deltaCount) optical deltas · delta RMS \(rms) ADC units · \(Date(timeIntervalSince1970: Double(pip.unix)).formatted())\(non25)")
+                Text("V26 PIP (\(pip.sampleRateHz) Hz · burst \(pip.pipStateCounter)): \(pip.deltaCount) optical deltas · delta RMS \(rms) ADC units · \(Date(timeIntervalSince1970: Double(pip.unix)).formatted())\(non25)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 let suffix = pip.firstAmbiguousIndex.map { " · ambiguous from sample \($0)" } ?? ""
-                Text("Approximate waveform: \(pip.reconstructedCount) codes · \(pip.outOfRangeCount) out of range" + suffix)
+                Text("Approximate waveform: \(pip.reconstructedCount) codes · prefix \(pip.unambiguousPrefixCount) before delta ambiguity · \(pip.outOfRangeCount) out of range · \(pip.railCodeCount) rail codes" + suffix)
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                Text("V26 waveform coverage: \(pip.clean25HzWaveform ? "qualified" : "unqualified") · morphology raw \(pip.morphologyByte) · flatline \(pip.isFlatline ? "yes" : "no") · primary raw \(pip.primaryFlagsByte) · tail raw \(pip.alignedTailByte)")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             Hint("Historical research telemetry, not live or calibrated health metrics. Raw optical and motion frames remain separate from R–R and sleep scores.")

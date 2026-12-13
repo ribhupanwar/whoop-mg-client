@@ -171,3 +171,41 @@ passed on a reduced harness. The added native database/gait/ECG and
 Python integration regressions await current-head CI. Raw archive and
 physical scales remain unchanged; motion qualification changes which
 inputs reach existing consumers, not their formulas.
+
+## R26 producer and waveform coverage parity
+
+The writer at file 0x4f79e copies 72 bytes from internal +0x3b8 to
+inner 3..74; alignment byte 75 is outside this body copy. The producer
+at 0x693d8..0x69520 stores a 40-entry ring with 0x48-byte stride; a
+counter increments at 0x690a0..0x690a4 when starting the collection.
+It stores the absolute source word and exactly 24 adjacent differences
+(0x69488..0x694a6). The difference is clamped at signed 16-bit rails;
+neither rail proves the true difference exceeded the representable
+range. The R26 byte 73 is copied from internal +0x208 (the field
+packed into R18's primary two-bit group), not the whole packed R18 byte.
+Inner byte 74 is a separate firmware-produced decision at 0x694be..
+0x694c8; its source routine includes motion/state gates and conditional
+shape checks. Do not infer clinical quality, calibrated wavelength,
+or a new physical scale from this bit. Retain unexpected codes.
+
+Swift reconstruction exposes the unambiguous prefix length, rail
+code count, and flatline state. Existing pulse and respiratory gates
+share the same complete/non-rail predicate with no change to the
+estimator formulas. The historical feature provider now refuses to
+classify failed morphology, rail ADC codes, flatline, or incomplete
+waveforms as clean 25 Hz coverage. Optical artifact diagnostics retain
+rail/delta ambiguity, flatline, and missing morphology distinctions.
+Native PIP shows qualified status separately from reconstructed codes;
+the burst word is no longer labelled a per-record sequence.
+
+Python preserves all 24 signed deltas and anchor bits, exposing full
+approximate codes only for diagnostics; existing samples view still
+ends before the first ambiguous delta. No destructive archive change.
+16 Swift isolated assertions and four Python unittest cases on reduced
+logic harnesses passed, including both rail endpoints and the existing
+repository captured R26 fixture (25 codes, terminal 364799). New native
+provider and decoder regressions await current-head CI. The inspected
+160 KB prefix of an older shared archive yielded 264 CRC-valid frames,
+170 R18, no R26; therefore it does not independently validate the
+new R26 findings against that archive. No full archive replay or
+physical calibration claim is made.

@@ -292,6 +292,12 @@ struct NativeDeepTelemetry: Equatable {
         let reconstructedCount: Int
         let firstAmbiguousIndex: Int?
         let outOfRangeCount: Int
+        let unambiguousPrefixCount: Int
+        let railCodeCount: Int
+        let isFlatline: Bool
+        let clean25HzWaveform: Bool
+        let writerStateFieldCompatible: Bool
+        let alignedTailByte: UInt8
 
         init(_ record: Gen5V26Record) {
             unix = record.header.unix
@@ -311,6 +317,12 @@ struct NativeDeepTelemetry: Equatable {
             reconstructedCount = decoded.codes.count
             firstAmbiguousIndex = decoded.firstAmbiguousIndex
             outOfRangeCount = decoded.outOfRangeCount
+            unambiguousPrefixCount = decoded.unambiguousPrefixCount
+            railCodeCount = decoded.railCodeCount
+            isFlatline = decoded.isFlatline
+            clean25HzWaveform = record.isClean25HzWaveform
+            writerStateFieldCompatible = record.writerStateFieldCompatible
+            alignedTailByte = record.alignedTailByte
         }
     }
 

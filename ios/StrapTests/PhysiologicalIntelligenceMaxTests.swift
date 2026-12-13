@@ -298,6 +298,47 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(conflicted.qualifiedAngularVelocityRMSDPS)
     }
 
+    func testV26QualifiedSleepCoverageMatchesWaveformEvidence() throws {
+        let start: UInt32 = 1_796_000_000
+        var frames: [[UInt8]] = []
+        for i in 0..<6 {
+            var b = [UInt8](repeating: 0, count: 76)
+            b[0] = 0x2F; b[1] = 26; b[2] = 0x80
+            writeLE32(UInt32(i), into: &b, offset: 3)
+            writeLE32(start + UInt32(i), into: &b, offset: 7)
+            writeLE32(100, into: &b, offset: 15)
+            b[74] = 1
+            for k in 0..<24 { writeLE16(1, into: &b, offset: 19 + k*2) }
+            switch i {
+            case 1: b[74] = 0
+            case 2: b.replaceSubrange(19..<67, with: [UInt8](repeating: 0, count: 48))
+            case 3: writeLE16(0x8000, into: &b, offset: 19)
+            case 4:
+                writeLE32(524287, into: &b, offset: 15)
+                b.replaceSubrange(19..<67, with: [UInt8](repeating: 0, count: 48))
+            case 5: b[2] = 0
+            default: break
+            }
+            frames.append(b)
+        }
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "v26-quality", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: frames, clockReliable: true,
+            now: Date(timeIntervalSince1970: Double(start) + 120))
+        XCTAssertEqual(provider.v26ByUnix.count, 6)
+        for (i, bytes) in frames.enumerated() {
+            let record = try XCTUnwrap(Gen5V26Record.decode(bytes))
+            let summary = try XCTUnwrap(provider.v26ByUnix[Int(start) + i])
+            XCTAssertEqual(summary.isClean25Hz, record.isClean25HzWaveform)
+            XCTAssertEqual(summary.isClean25Hz, i == 0)
+        }
+        let period = SleepPeriod(startUnix: Int(start), endUnix: Int(start) + 119,
+            quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let session = SleepSession.make(samples: [], period: period, timezoneIdentifier: "UTC")
+        let query = provider.querySleepSession(expectedDeviceID: "v26-quality", session: session)
+        XCTAssertEqual(query.v26Valid25HzCoverageFraction,
+            1 / Double(session.endUnix - session.startUnix), accuracy: 1e-9)
+    }
+
     func testSleepSessionOpticalQualitySeparatesReceivedAndQualifiedCoverage() {
         let start = 1_796_000_000
         let period = SleepPeriod(startUnix: start, endUnix: start + 119,

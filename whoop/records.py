@@ -588,6 +588,47 @@ class V26Waveform:
     burst_seq: int = 0
     primary_flags_byte: int = 0
     aligned_tail_byte: int = 0
+    raw_deltas: tuple[int, ...] | None = None
+    anchor_bits_raw: int | None = None
+
+    @property
+    def first_ambiguous_index(self) -> int | None:
+        if self.raw_deltas is None:
+            return len(self.samples) if self.saturated else None
+        return next((i for i, delta in enumerate(self.raw_deltas, 1)
+                     if delta in (-32768, 32767)), None)
+
+    @property
+    def approximate_codes(self) -> tuple[int, ...]:
+        if self.raw_deltas is None or not self.samples:
+            return tuple(self.samples)
+        codes = [self.samples[0]]
+        for delta in self.raw_deltas:
+            codes.append(codes[-1] + delta)
+        return tuple(codes)
+
+    @property
+    def out_of_range_count(self) -> int:
+        return sum(not -524288 <= code <= 524287 for code in self.approximate_codes)
+
+    @property
+    def rail_code_count(self) -> int:
+        return sum(code in (-524288, 524287) for code in self.approximate_codes)
+
+    @property
+    def has_complete_non_rail_codes(self) -> bool:
+        return (not self.saturated and len(self.approximate_codes) == 25
+                and self.first_ambiguous_index is None
+                and self.out_of_range_count == 0 and self.rail_code_count == 0)
+
+    @property
+    def is_clean_25hz_waveform(self) -> bool:
+        return (self.header.ppg_sample_rate_hz == 25 and self.morphology_pass == 1
+                and self.has_complete_non_rail_codes and len(set(self.approximate_codes)) > 1)
+
+    @property
+    def writer_state_field_compatible(self) -> bool:
+        return 0 <= self.primary_flags_byte <= 3
 
     @property
     def unix(self) -> int:
@@ -611,9 +652,10 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     raw delta block is 3.6x rougher than the reconstructed signal, and only the
     reconstruction reproduces the 49 beats v18 reported for the same window.
 
-    A delta sitting on an int16 rail means the true step overflowed, so every
-    sample after it is wrong. Those are dropped rather than returned as
-    plausible-looking data, and `saturated` says the record is partial.
+    The producer clamps adjacent differences to signed int16. A delta on
+    either rail may hide clipping, so later samples are ambiguous. Keep the
+    existing truncated samples view and retain all raw deltas separately;
+    approximate_codes is diagnostic only, not a qualified waveform.
     """
     if len(inner) != V26_INNER_LEN or inner[1] != V26:
         return None
@@ -631,10 +673,10 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     else:
         return None
 
+    raw_deltas = struct.unpack_from(f"<{V26_DELTA_COUNT}h", inner, V26_DELTA_OFFSET)
     samples = [anchor]
     saturated = False
-    for i in range(V26_DELTA_COUNT):
-        delta = struct.unpack_from("<h", inner, V26_DELTA_OFFSET + 2 * i)[0]
+    for delta in raw_deltas:
         if delta in DELTA_RAILS:
             saturated = True
             break
@@ -654,6 +696,8 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
         burst_seq=struct.unpack_from("<H", inner, 13)[0],
         primary_flags_byte=inner[73],
         aligned_tail_byte=inner[75],
+        raw_deltas=raw_deltas,
+        anchor_bits_raw=raw_anchor,
     )
 
 
