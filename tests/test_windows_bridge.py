@@ -488,6 +488,10 @@ class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(report["readings"]), set(R22_READBACK_KEYS))
         self.assertTrue(all(v["status"] == "readback" for v in report["readings"].values()))
         self.assertFalse(report["effective_emission_verified"])
+        self.assertFalse(report["reference_policy"]["runtime_policy_verified"])
+        self.assertFalse(report["reference_policy"]["effective_emission_verified"])
+        self.assertEqual(report["reference_policy"]["reference_policy_firmware"], "50.42.1.0")
+        self.assertFalse(report["reference_policy"]["v8_selector_semantics_verified"])
         self.assertEqual([op for op, _, _ in client.written_opcodes],
                          [CMD_HELLO_GEN5] + [CMD_GET_FEATURE_FLAG] * len(R22_READBACK_KEYS))
 
