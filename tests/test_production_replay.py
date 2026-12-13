@@ -460,6 +460,10 @@ class ProductionReplayTests(unittest.TestCase):
             "opaque_reasons": {"unsupported_queued_channel": 1,
                                "unsupported_subversion": 1, "unsupported_tag": 1},
             "ambiguous_optical_windows": 3,
+            "tag3_firmware_layout_candidate": {
+                "frames": 1, "writer_candidate_samples": 48,
+                "unwritten_nonzero_words": 0, "unwritten_rail_words": 0,
+            },
         })
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
