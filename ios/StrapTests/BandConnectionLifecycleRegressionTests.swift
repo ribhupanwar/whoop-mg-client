@@ -564,6 +564,54 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         }
     }
 
+    func testSequenceValidationRetryExhaustionKeepsLinkOnlyAfterConfirmedAbort() {
+        for attempt in [0, 1, 2, 9] {
+            let validated = BandLink.historyRecoveryDisposition(
+                attempts: attempt, requiresAbort: true, hasRequest: true,
+                reconnectAfterAbort: false, retainLinkAfterConfirmedAbort: true)
+            XCTAssertEqual(validated.exhausted, attempt >= 2)
+            XCTAssertTrue(validated.shouldAbort)
+            XCTAssertFalse(validated.reconnect)
+        }
+        let silent = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: true, hasRequest: true,
+            reconnectAfterAbort: true, retainLinkAfterConfirmedAbort: true)
+        XCTAssertTrue(silent.reconnect, "Explicit fresh-link recovery must win")
+        let noRequest = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: true, hasRequest: false,
+            reconnectAfterAbort: false, retainLinkAfterConfirmedAbort: true)
+        XCTAssertFalse(noRequest.shouldAbort)
+        XCTAssertTrue(noRequest.reconnect, "No correlated abort can prove safe same-link retirement")
+        let noAbort = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: false, hasRequest: true,
+            reconnectAfterAbort: false, retainLinkAfterConfirmedAbort: true)
+        XCTAssertTrue(noAbort.reconnect)
+    }
+
+    func testSequenceRecoveryMarkerMustMatchPreviouslyValidatedTokenAndHaveNoPayload() {
+        let token: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        var accounting = HistoryBurstFrameAccounting()
+        let markerOnly = accounting.seal()
+        func qualifies(_ prior: [UInt8]?, _ current: [UInt8],
+                       _ evidence: HistoryBurstFrameAccounting.Evidence,
+                       expected: UInt32 = 56, undecodable: Bool = false, corrupt: Bool = false) -> Bool {
+            BandLink.isSequenceRecoveryMarkerRetry(priorToken: prior, token: current,
+                declaredExpectedFrames: expected, transport: evidence,
+                hadUndecodable: undecodable, hadCorruptBytes: corrupt)
+        }
+        XCTAssertTrue(qualifies(token, token, markerOnly))
+        XCTAssertFalse(qualifies(nil, token, markerOnly))
+        XCTAssertFalse(qualifies(token, [9], markerOnly))
+        XCTAssertFalse(qualifies(token, token, markerOnly, expected: 0))
+        XCTAssertFalse(qualifies(token, token, markerOnly, undecodable: true))
+        XCTAssertFalse(qualifies(token, token, markerOnly, corrupt: true))
+        accounting.begin()
+        XCTAssertFalse(qualifies(token, token, accounting.seal()), "New scoped empty burst is not an END-only retry")
+        accounting.begin()
+        XCTAssertTrue(accounting.observe([BandPacket.consoleLog, 1], onDataCharacteristic: true))
+        XCTAssertFalse(qualifies(token, token, accounting.seal()))
+    }
+
     func testHistoryRecoveryDoesNotAbortWhenNoRequestWasDispatched() {
         for attempts in [0, 1, 2] {
             let plan = BandLink.historyRecoveryDisposition(

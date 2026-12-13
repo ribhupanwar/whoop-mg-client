@@ -1774,6 +1774,10 @@ final class BandLink: NSObject, ObservableObject {
     private(set) var clockPreflightLastOutcomeForTesting: String?
     private var historyRepairAttempts = 0
     private var historyRepairCooldownUntil: Date?
+    // Link-local evidence: a complete, distinct, CRC-validated burst was held
+    // for sequence continuity. A subsequent END-only retry of that same token
+    // does not by itself demonstrate that the notification producer is dead.
+    private var historySequenceRecoveryToken: [UInt8]?
     // Survives ordinary reconnect and cooldown expiry, but not a new band,
     // explicit idle retry or an integrity-qualified completion.
     private var historySilentOffloadFailures = 0
@@ -5230,6 +5234,7 @@ final class BandLink: NSObject, ObservableObject {
         historyAckTransferGeneration = nil
         historyAbortReason = nil
         historyAbortRequiresFreshLink = false
+        historySequenceRecoveryToken = nil
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
         historyRestartWork?.cancel()
@@ -5407,6 +5412,7 @@ final class BandLink: NSObject, ObservableObject {
                 clearHistoryOffloadIncident()
                 historyRepairAttempts = 0
                 historyRepairCooldownUntil = nil
+                historySequenceRecoveryToken = nil
                 historySilentOffloadFailures = 0
                 resetPublishedRevisionTelemetry(incrementGeneration: true)
                 hydrateRevisionEvidenceIfNeeded()
@@ -5677,6 +5683,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRepairCooldownUntil = nil
         if drainStartedAt == nil && historyAbortReason == nil && historyRestartWork == nil {
             historyRepairAttempts = 0
+            historySequenceRecoveryToken = nil
             historySilentOffloadFailures = 0
         }
         requestUrgentSync(reason: .explicitUserSync)
@@ -5746,6 +5753,7 @@ final class BandLink: NSObject, ObservableObject {
         UserDefaults.standard.removeObject(forKey: Keys.incompleteHistory)
         historyRepairAttempts = 0
         historyRepairCooldownUntil = nil
+        historySequenceRecoveryToken = nil
         historySilentOffloadFailures = 0
         lastHistorySyncAt = now
         UserDefaults.standard.set(now, forKey: "strap.history.lastComplete.v1")
@@ -5776,6 +5784,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             historyRepairCooldownUntil = nil
             historyRepairAttempts = 0
+            historySequenceRecoveryToken = nil
         }
         guard historyClock.permitsHistory(on: peripheral.identifier) else {
             historySyncError = "The band reported that its clock is out of sync. Waiting for a clock synchronization event."
@@ -5928,16 +5937,32 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Retry budget limits new attempts, not cleanup of an outstanding request.
     static func historyRecoveryDisposition(
-        attempts: Int, requiresAbort: Bool, hasRequest: Bool, reconnectAfterAbort: Bool
+        attempts: Int, requiresAbort: Bool, hasRequest: Bool, reconnectAfterAbort: Bool,
+        retainLinkAfterConfirmedAbort: Bool = false
     ) -> (exhausted: Bool, shouldAbort: Bool, reconnect: Bool) {
         let exhausted = attempts >= 2
-        return (exhausted, requiresAbort && hasRequest, exhausted || reconnectAfterAbort)
+        let shouldAbort = requiresAbort && hasRequest
+        // An exhausted validation retry is different from a silent transport.
+        // Only a correlated, successful abort permits retaining a proven link.
+        let retainLink = shouldAbort && retainLinkAfterConfirmedAbort
+        return (exhausted, shouldAbort, reconnectAfterAbort || (exhausted && !retainLink))
+    }
+
+    static func isSequenceRecoveryMarkerRetry(
+        priorToken: [UInt8]?, token: [UInt8], declaredExpectedFrames: UInt32,
+        transport: HistoryBurstFrameAccounting.Evidence,
+        hadUndecodable: Bool, hadCorruptBytes: Bool
+    ) -> Bool {
+        guard let priorToken, priorToken == token, declaredExpectedFrames > 0 else { return false }
+        return !transport.hasScopedBurst && transport.candidateTotal == 0 &&
+            transport.distinctFrames == 0 && !hadUndecodable && !hadCorruptBytes
     }
 
     /// Retire the old transfer before authorizing another request on this link.
     /// Keep capturing late bytes while abort is outstanding, with trim ACKs blocked.
     private func recoverHistoryTransfer(reason: String, requiresAbort: Bool = true,
-                                        reconnectAfterAbort: Bool = false) {
+                                        reconnectAfterAbort: Bool = false,
+                                        retainLinkAfterConfirmedAbort: Bool = false) {
         guard historyAbortReason == nil, let peripheral else { return }
         removeQueuedHistoryCommands()
         historyPersistenceStalled = true
@@ -5947,7 +5972,8 @@ final class BandLink: NSObject, ObservableObject {
         BLEDiagnosticLog.shared.log("history recovery gen=\(historySyncGeneration) attempt=\(historyRepairAttempts) silentFailures=\(historySilentOffloadFailures) rangePages=\(historyRangePages.map(String.init) ?? "unknown") dataBytes=\(transferBytes) records=\(historicalRecordFrames) reason=\(reason)")
         let disposition = Self.historyRecoveryDisposition(
             attempts: historyRepairAttempts, requiresAbort: requiresAbort,
-            hasRequest: historyRequestExchange != nil, reconnectAfterAbort: reconnectAfterAbort
+            hasRequest: historyRequestExchange != nil, reconnectAfterAbort: reconnectAfterAbort,
+            retainLinkAfterConfirmedAbort: retainLinkAfterConfirmedAbort
         )
         var finalReason = reason
         if disposition.exhausted {
@@ -5956,7 +5982,7 @@ final class BandLink: NSObject, ObservableObject {
             finalReason = historySilentOffloadFailures >= 3
                 ? "\(reason); \(historySilentOffloadFailures) silent/unresponsive history attempts; automatic retry cooldown \(Int(cooldown))s"
                 : reason
-            BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s; abortBeforeDisconnect=\(disposition.shouldAbort)")
+            BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s; abortRequired=\(disposition.shouldAbort) reconnectAfterAbort=\(disposition.reconnect)")
         } else {
             historyRepairAttempts += 1
         }
@@ -6018,7 +6044,11 @@ final class BandLink: NSObject, ObservableObject {
         }
         let connection = connectionGeneration
         let generation = historySyncGeneration
-        scheduleHistoryRestart(connection: connection, generation: generation)
+        let cooldown = historyRepairCooldownUntil.map { max(0, $0.timeIntervalSinceNow) }
+        if let cooldown, cooldown > 0 {
+            BLEDiagnosticLog.shared.log("history validation: confirmed non-trimming abort; keeping authenticated link during cooldown")
+        }
+        scheduleHistoryRestart(connection: connection, generation: generation, delay: cooldown)
         finishDrain(reason: reason)
     }
 
@@ -8013,7 +8043,13 @@ final class BandLink: NSObject, ObservableObject {
                         persistHistoryChunk(token: token, writer: writer, allowHardwareAck: false)
                     }
                     if allowRetryRecovery, peripheral != nil {
-                        recoverHistoryTransfer(reason: "history burst had missing or corrupt frames")
+                        let markerRetry = Self.isSequenceRecoveryMarkerRetry(
+                            priorToken: historySequenceRecoveryToken, token: token,
+                            declaredExpectedFrames: expected, transport: transport,
+                            hadUndecodable: burstUndecodable > 0, hadCorruptBytes: hadCorrupt)
+                        if !markerRetry { historySequenceRecoveryToken = nil }
+                        recoverHistoryTransfer(reason: "history burst had missing or corrupt frames",
+                                               retainLinkAfterConfirmedAbort: markerRetry)
                     }
                 case .persistAndAcknowledge(let allowHardwareAck, _):
                     missingPacketCount = transferIntegrityTracker.missingPacketCount
@@ -8027,7 +8063,13 @@ final class BandLink: NSObject, ObservableObject {
                     persistHistoryChunk(token: token, writer: writer,
                                         allowHardwareAck: allowHardwareAck && continuityVerified)
                     if !continuityVerified, peripheral != nil {
-                        recoverHistoryTransfer(reason: "unresolved historical sequence gap")
+                        let sequenceOnly = allowHardwareAck && recordDedupTracker.sequenceGapCount > 0 &&
+                            !transferIntegrityTracker.hasUnrecoverableMissing && !historyPersistenceStalled
+                        historySequenceRecoveryToken = sequenceOnly ? token : nil
+                        recoverHistoryTransfer(reason: "unresolved historical sequence gap",
+                                               retainLinkAfterConfirmedAbort: sequenceOnly)
+                    } else if continuityVerified {
+                        historySequenceRecoveryToken = nil
                     }
                 }
             } else if inner[2] == 3, drainStartedAt != nil {
