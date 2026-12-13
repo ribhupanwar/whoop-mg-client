@@ -55,6 +55,32 @@ final class V22FirmwareStaticEvidenceTests: XCTestCase {
         XCTAssertEqual(fields.opaqueTail, [0xBE, 0xEF])
     }
 
+    func testTag6ReferencePedometerLabelsAndCadenceZeroExtension() throws {
+        for raw: UInt8 in [0, 1, 2, 3, 255] {
+            var bytes = fixture(6)
+            set16(0x1234, at: 15, in: &bytes)
+            bytes[17] = raw
+            set16(80, at: 172, in: &bytes)
+            guard case .tag6(let fields) = Gen5V22FirmwareStaticEvidence.decode(bytes, firmwareSHA256: sha) else {
+                return XCTFail("Missing reference tag 6")
+            }
+            XCTAssertEqual(fields.hardwareStepCountRaw, 0x1234)
+            XCTAssertEqual(fields.activityClassRaw, raw)
+            XCTAssertEqual(fields.cadenceRegisterRaw, 80)
+            let expected = [UInt8(0): "unknown", UInt8(1): "walk", UInt8(2): "run"][raw] ?? "reserved"
+            XCTAssertEqual(fields.activityClassReferenceLabel, expected)
+            XCTAssertTrue(Gen5V22FirmwareStaticEvidence.tag6(fields).diagnosticSummary.contains("cadence register 80"))
+        }
+        var bytes = fixture(6)
+        set16(0x1234, at: 172, in: &bytes)
+        guard case .tag6(let fields) = Gen5V22FirmwareStaticEvidence.decode(bytes, firmwareSHA256: sha) else {
+            return XCTFail("Missing reference tag 6")
+        }
+        XCTAssertEqual(fields.suffixWordRaw, 0x1234)
+        XCTAssertNil(fields.cadenceRegisterRaw)
+        XCTAssertTrue(Gen5V22FirmwareStaticEvidence.tag6(fields).diagnosticSummary.contains("word mismatch"))
+    }
+
     func testNativeIngestionPreservesBothTag3InterpretationsAndClearsUnknownLayout() throws {
         var bytes = fixture(3)
         set16(0x7FFF, at: 65, in: &bytes)
