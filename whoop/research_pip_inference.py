@@ -1,0 +1,158 @@
+"""Offline instruction-derived PIP numerical candidate; never a scoring gate."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import struct
+from pathlib import Path
+
+from .research_pip_model import LAYERS, REFERENCE_SIZE, inspect_reference_model, _tensor_regions, reference_mse
+
+
+def encoder_schedule(width: int, outputs: int) -> tuple[tuple[int, int], ...]:
+    """Literal 0x7ce9c loop bounds for the two inspected encoder calls."""
+    if (width, outputs) not in ((24, 8), (12, 16)):
+        raise ValueError("unsupported encoder geometry")
+    terms = []
+    for t in range(width // 2):
+        start = 2 * t
+        bound = outputs if start + 6 <= width else outputs - 2 * (6 - width) - 4 * t
+        if bound == width:
+            bound = 4
+        count = min(6, bound)
+        if count < 0:
+            raise ValueError("negative dot length")
+        terms.append((start, count))
+    return tuple(terms)
+
+
+def decoder_schedule(width: int, t: int) -> tuple[tuple[int, int], ...]:
+    """0x7cfd0/0x7cdb4 stride/reversal, for the inspected even widths."""
+    if width not in (6, 12) or not 0 <= t < 2 * width:
+        raise ValueError("unsupported decoder position")
+    # Equivalent index pairs for these exact call geometries (stride 2,
+    # kernel 6). Each pair is input position and signed-weight position.
+    return tuple((i, t + 2 - 2 * i) for i in range(width) if 0 <= t + 2 - 2 * i < 6)
+
+
+def _f32(x: float) -> float:
+    value = struct.unpack("<f", struct.pack("<f", x))[0]
+    if not math.isfinite(value):
+        raise ValueError("nonfinite arithmetic")
+    return value
+
+
+def _muladd(a: float, b: float, c: float) -> float:
+    # Double evaluation then binary32 rounding is a numerical candidate,
+    # not proof of exact Cortex-M FMA or floating-point control state.
+    return _f32(a * b + c)
+
+
+def _scale(layer) -> float:
+    return struct.unpack("<f", struct.pack("<I", layer.scale_bits))[0]
+
+
+def _encoder(layer, biases, weights, storage, input_base, output_base):
+    ci, width = layer.input_shape
+    co, length = layer.output_shape
+    if not 0 <= output_base <= len(storage) - co * length:
+        raise ValueError("encoder output outside modeled buffers")
+    for o in range(co):
+        for t, (start, count) in enumerate(encoder_schedule(width, co)):
+            value = biases[o]
+            for i in range(ci):
+                dot = 0.0
+                for k in range(count):
+                    index = input_base + i * width + start + k
+                    if not 0 <= index < len(storage):
+                        raise ValueError("encoder read outside modeled buffers")
+                    dot = _muladd(weights[(o * ci + i) * 6 + k], storage[index], dot)
+                value = _muladd(dot, _scale(layer), value)
+            storage[output_base + o * length + t] = value
+    # Rectification follows the complete call, not each intermediate dot.
+    for j in range(output_base, output_base + co * length):
+        storage[j] = max(0.0, storage[j])
+
+
+def _dense(layer, biases, weights, values):
+    ci, co = layer.input_shape[0], layer.output_shape[0]
+    out = []
+    for o in range(co):
+        dot = 0.0
+        for i in range(ci):
+            dot = _muladd(weights[o * ci + i], values[i], dot)
+        out.append(_muladd(dot, _scale(layer), biases[o]))
+    return out
+
+
+def _decoder(layer, biases, weights, values):
+    ci, width = layer.input_shape
+    co, length = layer.output_shape
+    out = []
+    for o in range(co):
+        for t in range(length):
+            value = biases[o]
+            for i in range(ci):
+                dot = 0.0
+                for j, k in decoder_schedule(width, t):
+                    dot = _muladd(weights[(i * co + o) * 6 + k], values[i * width + j], dot)
+                value = _muladd(dot, _scale(layer), value)
+            out.append(max(0.0, value))
+    return out
+
+
+def _infer(normalized, tensors):
+    if len(normalized) != 25 or not all(math.isfinite(v) for v in normalized):
+        raise ValueError("expected 25 finite normalized values")
+    # Reference literal pointers 0x11102434 and 0x111025b4 are 96 floats
+    # apart. The second encoder's last dot can enter the already written
+    # first four destination floats. Model that adjacency explicitly; this
+    # is not validated physical RAM or bit-exact runtime behavior.
+    storage = [_f32(x) for x in normalized[:24]] + [0.0] * 192
+    b, w = tensors[0]
+    _encoder(LAYERS[0], b, w, storage, 0, 24)
+    b, w = tensors[1]
+    _encoder(LAYERS[1], b, w, storage, 24, 120)
+    encoded = storage[120:216]
+    values = [encoded[c * 6 + t] for t in range(6) for c in range(16)]
+    for layer, (b, w) in zip(LAYERS[2:4], tensors[2:4]):
+        values = _dense(layer, b, w, values)
+    values = [values[t * 16 + c] for c in range(16) for t in range(6)]
+    for layer, (b, w) in zip(LAYERS[4:], tensors[4:]):
+        values = _decoder(layer, b, w, values)
+    return values
+
+
+def run_reference_probes(image: bytes) -> dict:
+    """Read the pinned local image and run only deterministic synthetic probes."""
+    inventory = inspect_reference_model(image)
+    tensors = []
+    for layer in LAYERS:
+        bias, weight = _tensor_regions(layer)
+        tensors.append((struct.unpack(f"<{layer.biases}f", image[bias[0]:bias[1]]),
+                        struct.unpack(f"<{layer.weights}h", image[weight[0]:weight[1]])))
+    probes = {}
+    for name, values in (("zero", [0.0] * 25), ("impulse", [1.0] + [0.0] * 24),
+                         ("ramp", [i / 24 for i in range(25)])):
+        result = _infer(values, tensors)
+        probes[name] = {"output_sha256": hashlib.sha256(struct.pack("<24f", *result)).hexdigest(),
+                        "mathematical_mse": reference_mse(values, result)}
+    return {"inventory": inventory, "probes": probes,
+            "encoder_boundary_schedule": [encoder_schedule(24, 8), encoder_schedule(12, 16)],
+            "scratch_alias_candidate": True, "bit_exact_inference_verified": False,
+            "physical_assessment_code_verified": False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", type=Path, required=True)
+    args = parser.parse_args()
+    if args.image.stat().st_size != REFERENCE_SIZE:
+        parser.error("expected the pinned expanded image size")
+    print(json.dumps(run_reference_probes(args.image.read_bytes()), indent=2))
+
+
+if __name__ == "__main__":
+    main()
