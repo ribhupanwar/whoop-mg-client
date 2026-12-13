@@ -36,7 +36,7 @@ final class FirmwareNativePipelineTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(NativeSensorSnapshot.self, from: previous).writerFields)
     }
 
-    func testR22NativeDrainRetainsComparisonButNeverChangesExistingDecoder() throws {
+    func testR22NativeDrainUsesWriterBoundedWindows() throws {
         var bytes = [UInt8](repeating: 0, count: 176)
         bytes[0] = 0x2F; bytes[1] = 22; bytes[7] = 100; bytes[13] = 3
         bytes[65] = 0xFF; bytes[66] = 0x7F
@@ -48,7 +48,11 @@ final class FirmwareNativePipelineTests: XCTestCase {
         }
         XCTAssertEqual(windows.map { $0.deltasRaw.count }, [23, 23])
         XCTAssertEqual(windows.map(\.unassignedWordRaw), [0x7FFF, 0x8000])
-        XCTAssertEqual(Gen5V22Record.decode(bytes)?.taggedFields?.windows.map { $0.deltas.count }, [24, 24])
+        let decoded = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
+        XCTAssertEqual(decoded.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(decoded.windows.map(\.unassignedTrailingWordRaw), [0x7FFF, 0x8000])
+        XCTAssertTrue(decoded.windows.allSatisfy { $0.firstAmbiguousIndex == nil })
+        XCTAssertEqual(deep.tagged?.ambiguousWindowCount, 0)
         var older = bytes
         older[7] = 99; older[13] = 6
         XCTAssertTrue(deep.ingest(older))

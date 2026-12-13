@@ -838,6 +838,11 @@ class V20OpticalBuffer:
     def unix(self) -> int:
         return self.header.unix
 
+    @property
+    def writer_fallback_route_raw(self) -> bool:
+        """Header bit 0 selects the alternate fourth-block source in the writer."""
+        return bool(self.header.flags & 1)
+
 
 def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
     """Decode historical Type 47 revision 20 from a CRC-verified inner frame."""
@@ -969,6 +974,7 @@ class V22OpticalWindow:
     inner_offset: int
     first_adc: int
     deltas: list[int]
+    unassigned_trailing_word_raw: int | None = None
 
     @property
     def first_ambiguous_index(self) -> int | None:
@@ -1086,9 +1092,9 @@ class V22ResearchRecord:
             val = struct.unpack_from("<f", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
             return val if math.isfinite(val) else None
 
-        def window(offset: int, count: int) -> V22OpticalWindow:
+        def window(offset: int, count: int, unassigned_word: int | None = None) -> V22OpticalWindow:
             deltas = [i16(offset + 4 + 2 * i) for i in range(count)]
-            return V22OpticalWindow(offset, i32(offset), deltas)
+            return V22OpticalWindow(offset, i32(offset), deltas, unassigned_word)
 
         if self.tag in (1, 2, 4):
             return V22TaggedFields(
@@ -1101,7 +1107,9 @@ class V22ResearchRecord:
             )
         if self.tag == 3:
             return V22TaggedFields(
-                windows=[window(15, 24), window(67, 24)],
+                # 0x6893e/0x6896e: 23 written deltas. 0x4f7e0 copies
+                # the tagged body to the R22 envelope. Keep extra words raw.
+                windows=[window(15, 23, u16(65)), window(67, 23, u16(117))],
                 embedded_unix=None,
                 motion_delta_raw=f32(123),
                 channel_state_raw=u16(139),

@@ -388,8 +388,9 @@ extension Gen5V20V22Tests {
                                 darkBlocks: Set<Int> = [],
                                 respiratoryModulation: Bool = false,
                                 afe: UInt8 = 0, collection: UInt8 = 0,
-                                fourthBlockFlags: UInt8 = 0) -> Gen5V20Record {
-        let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
+                                fourthBlockFlags: UInt8 = 0,
+                                headerFlags: Int = 0x80) -> Gen5V20Record {
+        let header = BandRecordHeader(version: 20, flags: headerFlags, recordIndex: second,
                                       unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
             var samples: [Int32?] = []
@@ -468,13 +469,14 @@ extension Gen5V20V22Tests {
     }
 
     func testV20RawRoutingAndAcquisitionChangesCannotStitchWindows() throws {
-        // The fourth block's fallback marker changes even if the numeric
-        // emitter, detector and waveform are otherwise exactly identical.
+        // The block marker and writer's header fallback route are separate.
         XCTAssertEqual(opticalFixture(0).fourthBlockFallbackMarkerRaw, false)
         XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 1).fourthBlockFallbackMarkerRaw, true)
         XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 0x80).fourthBlockFallbackMarkerRaw, false)
 
-        for field in 0..<4 {
+        XCTAssertFalse(opticalFixture(0, fourthBlockFlags: 1).writerFallbackRouteRaw)
+        XCTAssertTrue(opticalFixture(0, headerFlags: 0x81).writerFallbackRouteRaw)
+        for field in 0..<5 {
             var pulse = V20MultiChannelPulseEvidence()
             var respiration = V20OpticalRespiratoryEvidence()
             for i in UInt32(0)..<40 {
@@ -482,19 +484,20 @@ extension Gen5V20V22Tests {
                 let afe: UInt8 = changed && field == 0 ? 4 : 0
                 let collection: UInt8 = changed && field == 1 ? 1 : 0
                 let marker: UInt8 = changed && field == 2 ? 1 : (changed && field == 3 ? 0x80 : 0)
+                let headerFlags = changed && field == 4 ? 0x81 : 0x80
                 if i < 12 {
                     pulse.ingest(opticalFixture(i, afe: afe, collection: collection,
-                                               fourthBlockFlags: marker))
+                                               fourthBlockFlags: marker, headerFlags: headerFlags))
                 }
                 respiration.ingest(opticalFixture(i, respiratoryModulation: true,
                                                 afe: afe, collection: collection,
-                                                fourthBlockFlags: marker))
+                                                fourthBlockFlags: marker, headerFlags: headerFlags))
             }
             XCTAssertEqual(pulse.attemptedWindows, 1)
             XCTAssertNil(pulse.lastAccepted)
             XCTAssertEqual(respiration.attemptedWindows, 1)
             XCTAssertEqual(respiration.resetCounters.channelOrConfigChangeResets, 1)
-            if field < 2 {
+            if field < 2 || field == 4 {
                 XCTAssertTrue(respiration.acceptedBursts.isEmpty)
             } else {
                 // Only the unchanged first block can still supply a

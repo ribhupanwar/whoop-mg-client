@@ -38,6 +38,27 @@ class V22LayoutClassificationTests(unittest.TestCase):
                 self.assertIsNotNone(record.tagged_fields)
                 self.assertTrue(record.has_known_layout)
 
+    def test_tag3_writer_prefix_and_unassigned_words_are_independent(self):
+        inner = bytearray(fixture(3))
+        inner[15:19] = (100).to_bytes(4, "little")
+        inner[67:71] = (200).to_bytes(4, "little")
+        inner[19:21] = (1).to_bytes(2, "little", signed=True)
+        inner[65:67] = (0x8000).to_bytes(2, "little")
+        inner[117:119] = (0x7FFF).to_bytes(2, "little")
+        record = decode_v22(bytes(inner))
+        windows = record.tagged_fields.windows
+        self.assertEqual([len(w.deltas) for w in windows], [23, 23])
+        self.assertEqual([len(w.approximate_codes) for w in windows], [24, 24])
+        self.assertEqual([w.unassigned_trailing_word_raw for w in windows], [0x8000, 0x7FFF])
+        self.assertEqual([w.first_ambiguous_index for w in windows], [None, None])
+        self.assertEqual(windows[0].approximate_codes[-1], 101)
+        self.assertEqual(record.raw_body, bytes(inner[13:]))
+        inner[19:21] = (0x8000).to_bytes(2, "little")
+        self.assertEqual(decode_v22(bytes(inner)).tagged_fields.windows[0].first_ambiguous_index, 1)
+        for tag in (1, 2, 4, 5):
+            for window in decode_v22(fixture(tag)).tagged_fields.windows:
+                self.assertIsNone(window.unassigned_trailing_word_raw)
+
     def test_queued_layout_needs_supported_subversion_and_channel(self):
         for channel in range(6):
             with self.subTest(channel=channel):
