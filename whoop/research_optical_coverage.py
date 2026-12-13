@@ -68,9 +68,22 @@ class V22LayoutCoverage:
     known_tags: Counter[int] = field(default_factory=Counter)
     opaque_reasons: Counter[str] = field(default_factory=Counter)
     ambiguous_optical_windows: int = 0
+    tag3_writer_candidate_frames: int = 0
+    tag3_writer_candidate_samples: int = 0
+    tag3_unwritten_nonzero_words: int = 0
+    tag3_unwritten_rail_words: int = 0
 
     def record(self, record: V22ResearchRecord) -> None:
         self.frames += 1
+        candidate = record.tag3_firmware_layout
+        if candidate is not None:
+            self.tag3_writer_candidate_frames += 1
+            self.tag3_writer_candidate_samples += sum(
+                1 + len(window.deltas) for window in candidate.windows)
+            self.tag3_unwritten_nonzero_words += sum(
+                word != 0 for word in candidate.unwritten_words_raw)
+            self.tag3_unwritten_rail_words += sum(
+                word in (0x8000, 0x7FFF) for word in candidate.unwritten_words_raw)
         tagged = record.tagged_fields
         queued = record.queued_optical
         if tagged is not None:
@@ -100,4 +113,10 @@ class V22LayoutCoverage:
             "known_tags": dict(sorted(self.known_tags.items())),
             "opaque_reasons": dict(sorted(self.opaque_reasons.items())),
             "ambiguous_optical_windows": self.ambiguous_optical_windows,
+            "tag3_firmware_layout_candidate": {
+                "frames": self.tag3_writer_candidate_frames,
+                "writer_candidate_samples": self.tag3_writer_candidate_samples,
+                "unwritten_nonzero_words": self.tag3_unwritten_nonzero_words,
+                "unwritten_rail_words": self.tag3_unwritten_rail_words,
+            },
         }
