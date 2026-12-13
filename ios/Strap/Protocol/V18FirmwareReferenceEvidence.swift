@@ -194,6 +194,38 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
     // Independent denominator; older exports have no candidate-slot evidence.
     private(set) var cardiacCandidates: CardiacCandidateEvidence? = nil
 
+    /// One reference writer multiplexes diagnostic data into bits 24...27
+    /// and optionally 16...23 of the first cardiac word. Bit 31 is set at
+    /// the start of that path, but a raw set bit does not prove a stream start.
+    /// Sampled frames cannot reconstruct a continuous diagnostic stream.
+    struct CardiacSidebandEvidence: Equatable, Codable {
+        struct Group: Equatable, Codable {
+            private(set) var frames = 0
+            private(set) var nibbleCounts: [Int: Int] = [:]
+            private(set) var byte26Nonzero = 0
+            private(set) var bit12Set = 0
+
+            mutating func observe(_ inner: [UInt8]) {
+                frames += 1
+                nibbleCounts[Int(inner[27] & 0x0f), default: 0] += 1
+                if inner[26] != 0 { byte26Nonzero += 1 }
+                if inner[27] & 0x10 != 0 { bit12Set += 1 }
+            }
+        }
+
+        private(set) var bit15Clear = Group()
+        private(set) var bit15Set = Group()
+        var frames: Int { bit15Clear.frames + bit15Set.frames }
+
+        mutating func observe(_ inner: [UInt8]) {
+            guard inner.count == 112, inner[0] == 0x2f, inner[1] == 18 else { return }
+            if inner[27] & 0x80 == 0 { bit15Clear.observe(inner) }
+            else { bit15Set.observe(inner) }
+        }
+    }
+
+    private(set) var cardiacSideband: CardiacSidebandEvidence? = nil
+
     // Own denominator: older diagnostic exports did not collect this evidence.
     private(set) var sensorWords: SensorWordEvidence? = nil
 
@@ -211,6 +243,8 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
         sensorWords?.observe(inner)
         if cardiacCandidates == nil { cardiacCandidates = CardiacCandidateEvidence() }
         cardiacCandidates?.observe(inner)
+        if cardiacSideband == nil { cardiacSideband = CardiacSidebandEvidence() }
+        cardiacSideband?.observe(inner)
         if classifier == nil { classifier = ClassifierEvidence() }
         classifier?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {

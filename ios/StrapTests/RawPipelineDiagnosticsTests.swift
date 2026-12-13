@@ -538,6 +538,55 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(restored.frames, 4)
     }
 
+    func testFirmwareCardiacSidebandPreservesIndependentRawFields() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[26] = 0xAB
+        inner[27] = 0x45
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[26] = 0
+        inner[27] = 0x40
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[26] = 0xFE
+        inner[27] = 0xD2
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordNibbleRaw, 2)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordByte26Raw, 0xFE)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordBit12Raw, 1)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordHighBitRaw, 1)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.mirroredBandStateRaw, 2)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.packedCardiacStateWordRaw, 0xD2FE)
+        XCTAssertNil(decoded.nativeRespRateRPM)
+
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        var reference = try XCTUnwrap(layout.v18FirmwareReference)
+        let sideband = try XCTUnwrap(reference.cardiacSideband)
+        XCTAssertEqual(sideband.frames, 3)
+        XCTAssertEqual(sideband.bit15Clear.nibbleCounts, [0: 1, 5: 1])
+        XCTAssertEqual(sideband.bit15Clear.byte26Nonzero, 1)
+        XCTAssertEqual(sideband.bit15Clear.bit12Set, 0)
+        XCTAssertEqual(sideband.bit15Set.nibbleCounts, [2: 1])
+        XCTAssertEqual(sideband.bit15Set.byte26Nonzero, 1)
+        XCTAssertEqual(sideband.bit15Set.bit12Set, 1)
+
+        let before = reference
+        reference.observe(Array(inner.dropLast()))
+        XCTAssertEqual(reference, before)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "cardiacSideband")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.cardiacSideband)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.cardiacSideband?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)

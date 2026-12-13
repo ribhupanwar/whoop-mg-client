@@ -79,6 +79,11 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
     var mirroredBandStateRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 13) & 3 } }
     var unmappedCardiacWordLow13Raw: Int? { packedCardiacStateWordRaw.map { $0 & 0x1FFF } }
     var cardiacWordHighBitRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 15) & 1 } }
+    // These are raw views, not proof of a diagnostic stream or its beginning.
+    // The reference writer uses the nibble and may overwrite byte 26.
+    var cardiacWordNibbleRaw: Int? { rawByte(at: 27).map { $0 & 0x0F } }
+    var cardiacWordBit12Raw: Int? { rawByte(at: 27).map { ($0 >> 4) & 1 } }
+    var cardiacWordByte26Raw: Int? { rawByte(at: 26) }
     var cardiacByte24Bit6Raw: Int? { rawByte(at: 24).map { ($0 >> 6) & 1 } }
     // Legacy raw little-endian view only. The 50.41.1.0 normal writer packs
     // two separately quantized cardiac candidate slots here, not an RR interval.
