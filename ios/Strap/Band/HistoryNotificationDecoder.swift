@@ -14,11 +14,26 @@ final class HistoryNotificationDecoder {
         let dropped: Int
         let bad: Int
         let unsupportedHeaders: Int
+        let truncatedFrames: Int
+
+        init(
+            frames: [Frame],
+            dropped: Int,
+            bad: Int,
+            unsupportedHeaders: Int,
+            truncatedFrames: Int = 0
+        ) {
+            self.frames = frames
+            self.dropped = dropped
+            self.bad = bad
+            self.unsupportedHeaders = unsupportedHeaders
+            self.truncatedFrames = truncatedFrames
+        }
     }
 
     private let queue = DispatchQueue(label: "strap.history.decode", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
-    private let reassembler = FrameReassembler()
+    private let reassembler = FrameReassembler(giveUpTruncatedFrames: true)
     private static let byteBudget = 2 * 1024 * 1024
     private static let notificationBudget = 4096
     private var pendingBytes = 0
@@ -45,14 +60,20 @@ final class HistoryNotificationDecoder {
             let dropped = self.reassembler.droppedBytes
             let bad = self.reassembler.badFrames
             let unsupported = self.reassembler.unsupportedFormatHeaders
+            let truncated = self.reassembler.truncatedFramesLost
             let frames = self.reassembler.feed(data, now: arrival).map { bytes in
                 let sample = Gen5ProtocolGates.isHistoricalPacket(bytes)
                     ? V18Decoder.decode(bytes)
                     : nil
                 return Frame(bytes: bytes, sample: sample)
             }
-            let output = Result(frames: frames, dropped: self.reassembler.droppedBytes - dropped,
-                bad: self.reassembler.badFrames - bad, unsupportedHeaders: self.reassembler.unsupportedFormatHeaders - unsupported)
+            let output = Result(
+                frames: frames,
+                dropped: self.reassembler.droppedBytes - dropped,
+                bad: self.reassembler.badFrames - bad,
+                unsupportedHeaders: self.reassembler.unsupportedFormatHeaders - unsupported,
+                truncatedFrames: self.reassembler.truncatedFramesLost - truncated
+            )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pendingBytes -= count

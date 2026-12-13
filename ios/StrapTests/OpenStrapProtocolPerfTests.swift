@@ -67,4 +67,65 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         XCTAssertFalse(Gen5ProtocolGates.isValidRealtime43Packet([0x28, 0x01, 0x02, 0x03]))
         XCTAssertTrue(Gen5ProtocolGates.isValidRealtime43Packet([0x2B, 0x14, 0x01, 0x00]))
     }
+
+    func testValidFragmentedFrameNeverDiscardsBytesUnderGiveUpRecovery() {
+        let largeInner = [UInt8](repeating: 0x2F, count: 1) + (0..<240).map { UInt8($0 & 0xFF) }
+        let frame = Gen5Frame.build(largeInner)
+        let reassembler = FrameReassembler(giveUpTruncatedFrames: true)
+
+        let p1 = Array(frame[0..<80])
+        let p2 = Array(frame[80..<160])
+        let p3 = Array(frame[160..<frame.count])
+
+        XCTAssertTrue(reassembler.feed(p1).isEmpty)
+        XCTAssertEqual(reassembler.droppedBytes, 0)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+
+        XCTAssertTrue(reassembler.feed(p2).isEmpty)
+        XCTAssertEqual(reassembler.droppedBytes, 0)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+
+        let decoded = reassembler.feed(p3)
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first, Gen5Frame.padded(largeInner))
+        XCTAssertEqual(reassembler.droppedBytes, 0)
+        XCTAssertEqual(reassembler.badFrames, 0)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+    }
+
+    func testHistoryNotificationDecoderReportsPhantomRecoveryDropsAndTruncatedFrames() {
+        let decoder = HistoryNotificationDecoder()
+        let inner: [UInt8] = [0x2F, 0x12, 0x80, 0x01, 0x02, 0x03, 0x04]
+        let validFrame = Gen5Frame.build(inner)
+        var phantomHeader: [UInt8] = [0xAA, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]
+        let hCRC = BandChecksums.crc16Modbus(Array(phantomHeader[0..<6]))
+        phantomHeader[6] = UInt8(hCRC & 0xFF)
+        phantomHeader[7] = UInt8(hCRC >> 8)
+
+        let exp = expectation(description: "decode phantom")
+        var observed: HistoryNotificationDecoder.Result?
+        decoder.submit(Data(phantomHeader + validFrame), at: Date()) { result in
+            observed = result
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5)
+        XCTAssertEqual(observed?.frames.count, 1)
+        XCTAssertGreaterThan(observed?.dropped ?? 0, 0)
+        XCTAssertGreaterThan(observed?.bad ?? 0, 0)
+        XCTAssertEqual(observed?.truncatedFrames, 1)
+    }
+
+    func testBoundedPhantomScanDoesNotRescuePastScanStepCap() {
+        let reassembler = FrameReassembler(maxScanStepsPerChunk: 128, giveUpTruncatedFrames: true)
+        var phantomHeader: [UInt8] = [0xAA, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00]
+        let hCRC = BandChecksums.crc16Modbus(Array(phantomHeader[0..<6]))
+        phantomHeader[6] = UInt8(hCRC & 0xFF)
+        phantomHeader[7] = UInt8(hCRC >> 8)
+
+        // Place valid frame beyond the 128-byte bounded scan offset inside a single chunk.
+        let spacer = [UInt8](repeating: 0x00, count: 200)
+        let validFrame = Gen5Frame.build([0x2F, 0x12, 0x80, 0x01])
+        XCTAssertTrue(reassembler.feed(phantomHeader + spacer + validFrame).isEmpty)
+        XCTAssertEqual(reassembler.truncatedFramesLost, 0)
+    }
 }

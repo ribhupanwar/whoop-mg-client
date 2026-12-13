@@ -7460,16 +7460,17 @@ final class BandLink: NSObject, ObservableObject {
             droppedBytesDelta: result.dropped,
             badFramesDelta: result.bad
         )
-        if channel == BandUUID.data, drainStartedAt != nil, result.dropped > 0 {
-            // The raw archive retains corrupt bytes. No affected burst can trim.
+        if channel == BandUUID.data, drainStartedAt != nil, (result.dropped > 0 || result.truncatedFrames > 0) {
+            // The raw archive retains corrupt or truncated bytes. No affected burst can trim.
             burstCorruptBytes = true
-            corruptFrameCount += result.bad
+            corruptFrameCount += max(result.bad, result.truncatedFrames)
             unknownRecordCount += result.unsupportedHeaders
             historyPersistenceStalled = true
             historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
-            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
+            let reason: QuarantineReason = result.truncatedFrames > 0 ? .truncatedPayload : .corruptFrames
+            ingestQuarantineLedger.recordUndecodedFrame(reason: reason)
             ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
-            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
+            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) truncated=\(result.truncatedFrames) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
         }
     }
 

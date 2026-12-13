@@ -325,13 +325,17 @@ final class FrameReassembler {
         return frames
     }
 
-    /// Scans starting at `k = 1` inside the pending span for a complete valid
-    /// Gen5 frame (passing both CRC-16-MODBUS header and CRC-32 payload), allowing
-    /// recovery even when `cursor` sits on a phantom or truncated header.
+    /// Bounded scan starting at `k = 1` inside the pending span for a complete
+    /// valid Gen5 frame (passing both CRC-16-MODBUS header and CRC-32 payload).
+    /// Only triggers when `buffer.count - cursor < total`; an intact waiting
+    /// fragmented frame contains only its own incomplete bytes and cannot yield
+    /// a valid 48-bit-CRC-verified trailing frame inside `maxScanStepsPerChunk`.
     private func completeFrameOffsetWithinPending() -> Int? {
         let count = buffer.count - cursor
         guard count > Gen5Frame.headerLength + 4 else { return nil }
-        for k in 1...(count - Gen5Frame.headerLength - 4) {
+        let maxOffset = min(count - Gen5Frame.headerLength - 4, maxScanStepsPerChunk)
+        guard maxOffset >= 1 else { return nil }
+        for k in 1...maxOffset {
             let idx = cursor + k
             guard buffer[idx] == Gen5Frame.startOfFrame,
                   buffer[idx + 1] == Gen5Frame.format else { continue }
