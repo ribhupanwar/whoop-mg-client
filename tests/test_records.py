@@ -520,12 +520,57 @@ class TestV21(unittest.TestCase):
         self.assertEqual(buffer.gyro_count, 2)
         self.assertAlmostEqual(buffer.duration_s, 0.05, places=6)
 
-    def test_identified_by_shape_not_by_version(self):
+    def test_v21_preserves_full_metadata_without_guessing_calibration(self):
+        original = imu_inner(accel_count=2, gyro_count=1)
+        expected = decode_v21(original)
+        for route in (0x2B, 0x2F):
+            raw = bytearray(original)
+            raw[0] = route
+            raw[13:20] = bytes.fromhex("a16400020003b7")
+            raw[620:632] = bytes.fromhex("6400010005c8ff7f00801234")
+            decoded = decode_v21(bytes(raw))
+            meta = decoded.raw_metadata
+            self.assertEqual(meta.accel_prefix, bytes(raw[13:20]))
+            self.assertEqual(meta.gyro_prefix, bytes(raw[620:632]))
+            self.assertEqual((meta.imu_peripheral_raw, meta.accel_odr_raw,
+                              meta.accel_count_raw, meta.accel_range_raw,
+                              meta.accel_flags_raw), (0xa1, 100, 2, 3, 0xb7))
+            self.assertEqual((meta.gyro_odr_raw, meta.gyro_count_raw,
+                              meta.gyro_range_raw, meta.gyro_flags_raw),
+                             (100, 1, 5, 0xc8))
+            self.assertEqual(meta.gyro_bias_raw, (32767, -32768, 0x3412))
+            self.assertEqual(decoded.accel_g, expected.accel_g)
+            self.assertEqual(decoded.gyro_dps, expected.gyro_dps)
+            # Unknown raw rate/range codes cannot rescale the existing view.
+            raw[18] = 255
+            raw[624] = 254
+            changed = decode_v21(bytes(raw))
+            self.assertEqual(changed.raw_metadata.accel_range_raw, 255)
+            self.assertEqual(changed.raw_metadata.gyro_range_raw, 254)
+            self.assertEqual(changed.accel_g, expected.accel_g)
+            self.assertEqual(changed.gyro_dps, expected.gyro_dps)
+
+    def test_v21_accel_rail_count_uses_declared_raw_vectors(self):
+        for route in (0x2B, 0x2F):
+            raw = bytearray(imu_inner(accel_count=2, gyro_count=1, packet_type=route))
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 0)
+            # Two clipped components in the same vector count once.
+            struct.pack_into("<h", raw, 20, -32768)
+            struct.pack_into("<h", raw, 220, 32767)
+            struct.pack_into("<h", raw, 22, 32767)
+            struct.pack_into("<h", raw, 24, -32768)  # stale third vector
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 2)
+            struct.pack_into("<H", raw, 16, 1)
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 1)
+            struct.pack_into("<H", raw, 16, 0)
+            self.assertIsNone(decode_v21(bytes(raw)).accel_rail_sample_count)
+
+    def test_revision18_with_v21_shape_is_not_motion(self):
+        # Shape alone cannot establish a new record layout.
         other = bytearray(imu_inner())
-        other[1] = 18  # a v21 buffer is not trusted to label itself correctly
-        buffer = decode_v21(bytes(other))
-        self.assertIsNotNone(buffer)
-        self.assertEqual(buffer.header.version, 18)
+        other[1] = 18
+        self.assertEqual(decode_v21_with_reason(bytes(other)),
+                         (None, "v21_wrong_revision_18"))
 
     def test_realtime_raw_type_is_accepted(self):
         buffer = decode_v21(imu_inner(packet_type=0x2B))
@@ -572,6 +617,10 @@ class TestV21(unittest.TestCase):
             self.assertEqual(inner[620:632].hex(), entry["gyro_prefix_hex"])
             rec = decode_v21(inner)
             self.assertIsNotNone(rec)
+            self.assertEqual(rec.raw_metadata.accel_prefix.hex(), entry["accel_prefix_hex"])
+            self.assertEqual(rec.raw_metadata.gyro_prefix.hex(), entry["gyro_prefix_hex"])
+            self.assertEqual(rec.raw_metadata.accel_count_raw, entry["accel_count"])
+            self.assertEqual(rec.raw_metadata.gyro_count_raw, entry["gyro_count"])
             self.assertEqual(rec.header.record_index, entry["record_index"])
             self.assertEqual(rec.header.unix, entry["unix"])
             self.assertEqual(rec.header.subsec_q15, entry["subsec_q15"])
@@ -603,6 +652,16 @@ class TestV21(unittest.TestCase):
         rec, reason = decode_v21_with_reason(imu_inner(packet_type=0x33))
         self.assertIsNone(rec)
         self.assertEqual(reason, "v21_wrong_packet_type_0x33")
+
+    def test_unknown_revision_same_shape_does_not_decode_as_v21(self):
+        for route in (0x2F, 0x2B):
+            for revision in (0, 20, 22, 24, 28, 255):
+                with self.subTest(route=route, revision=revision):
+                    inner = bytearray(imu_inner(packet_type=route))
+                    inner[1] = revision
+                    self.assertEqual(decode_v21_with_reason(bytes(inner)),
+                                     (None, f"v21_wrong_revision_{revision}"))
+            self.assertIsNotNone(decode_v21(imu_inner(packet_type=route)))
 
     def test_decode_v21_rejection_reasons_instrumented(self):
         self.assertEqual(decode_v21_with_reason(imu_inner()[:1231]), (None, "v21_bad_length_1231"))

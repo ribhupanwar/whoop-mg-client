@@ -49,9 +49,73 @@ struct Gen5V20Record: Equatable {
     let collectionConfiguration: UInt8
     let padding: UInt8
 
+    /// Reference documentation associates bit 0 of the fourth block's
+    /// leading marker with alternate routing. This is a raw observation,
+    /// not proof of wavelength, signal quality, or a validated MG enum.
+    var fourthBlockFallbackMarkerRaw: Bool? {
+        guard blocks.count == Self.numBlocks else { return nil }
+        return blocks[3].flags & 0x01 != 0
+    }
+
+    /// Zero configured emitter drive is a dark/ambient candidate, not
+    /// independent evidence of an illuminated PPG channel. Keep those raw
+    /// samples and their quality counters; require a driven clean slot for
+    /// the feature provider's clean 25 Hz channel claim.
+    struct Clean25HzCoverage: Equatable {
+        var drivenSlots = 0
+        var drivenBlocks = 0
+        var darkSlots = 0
+        // Counts clean driven configurations, not physical wavelengths.
+        var drivenEmitterConfigurations = 0
+    }
+
+    /// Structural signal-quality evidence only, not an assertion of
+    /// wavelength identity, independent physiological agreement, or SpO2.
+    var clean25HzCoverage: Clean25HzCoverage {
+        var coverage = Clean25HzCoverage()
+        guard sampleRateHz == 25 else { return coverage }
+        var drivenConfigurations = Set<String>()
+        for block in blocks {
+            let count = [block.detectorA, block.detectorB].filter { detector in
+                detector.samples.count == 25 && detector.samples.allSatisfy { $0 != nil }
+                    && detector.saturatedSampleCount == 0 && !detector.isFlatline
+            }.count
+            if block.isDarkBlock {
+                coverage.darkSlots += count
+            } else {
+                coverage.drivenSlots += count
+                if count > 0 {
+                    coverage.drivenBlocks += 1
+                    // Disabled emitters cannot distinguish two illuminated
+                    // configurations solely by their unused source selectors.
+                    let sourceA = block.driveA == 0 ? UInt8(0) : block.sourceA
+                    let sourceB = block.driveB == 0 ? UInt8(0) : block.sourceB
+                    drivenConfigurations.insert("\(sourceA):\(block.driveA):\(sourceB):\(block.driveB)")
+                }
+            }
+        }
+        coverage.drivenEmitterConfigurations = drivenConfigurations.count
+        return coverage
+    }
+
+    var hasCleanDriven25HzChannel: Bool {
+        clean25HzCoverage.drivenSlots > 0
+    }
+
     static func decode(_ bytes: [UInt8]) -> Gen5V20Record? {
-        guard bytes.count == innerLength, bytes[0] == 0x2F, bytes[1] == version,
-              let header = V18Decoder.header(of: bytes) else { return nil }
+        decodeBody(bytes, packetType: 0x2F)
+    }
+
+    /// Reference-derived Type-43/R20 route, for independently CRC-verified
+    /// data notifications only. Explicit entry point: never admit live data
+    /// to the existing historical decoder, archive, or nightly consumers.
+    static func decodeLive(_ bytes: [UInt8]) -> Gen5V20Record? {
+        decodeBody(bytes, packetType: 0x2B)
+    }
+
+    private static func decodeBody(_ bytes: [UInt8], packetType: UInt8) -> Gen5V20Record? {
+        guard bytes.count == innerLength, bytes[0] == packetType,
+              bytes[1] == version else { return nil }
         func u16(_ index: Int) -> UInt16 {
             UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8
         }
@@ -59,6 +123,8 @@ struct Gen5V20Record: Equatable {
             UInt32(u16(index)) | UInt32(u16(index + 2)) << 16
         }
 
+        let header = BandRecordHeader(version: Int(bytes[1]), flags: Int(bytes[2]),
+            recordIndex: u32(3), unix: u32(7), subsecQ15: Int(u16(11)))
         var blocks: [Block] = []
         for index in 0..<numBlocks {
             let start = bodyStart + index * blockLength
@@ -87,7 +153,7 @@ struct Gen5V20Record: Equatable {
 }
 
 /// Counts frame observations within a drain, including any repeated records.
-struct Gen5V20DrainQuality: Equatable {
+struct Gen5V20DrainQuality: Equatable, Codable {
     private(set) var frames = 0
     private(set) var declaredSamples = 0
     private(set) var validSamples = 0
@@ -138,6 +204,11 @@ struct V20MultiChannelPulseEvidence: Equatable {
         let agreeingSlots: Int
     }
     private struct Configuration: Equatable {
+        // AFE identity, collection settings and channel flags can change
+        // without changing the numeric emitter or detector selectors.
+        let afePeripheral: UInt8
+        let collectionConfiguration: UInt8
+        let blockFlagsRaw: UInt8
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -181,7 +252,16 @@ struct V20MultiChannelPulseEvidence: Equatable {
         for (index, block) in record.blocks.enumerated() {
             for (detectorIndex, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slotIndex = index * 2 + detectorIndex
-                let configuration = Configuration(sourceA: block.sourceA, driveA: block.driveA,
+                // An ambient/dark detector can be nonflat and periodic, but
+                // must not supply a second illuminated-block pulse vote.
+                // Once a slot loses eligibility, do not restart it mid-window.
+                guard !block.isDarkBlock else {
+                    slots[slotIndex] = nil
+                    continue
+                }
+                let configuration = Configuration(afePeripheral: record.afePeripheral,
+                    collectionConfiguration: record.collectionConfiguration, blockFlagsRaw: block.flags,
+                    sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
                 let samples = detector.samples.compactMap { $0 }
@@ -284,7 +364,8 @@ struct OpticalBurstResetCounters: Codable, Equatable {
 
 /// Bounded multi-block 25 Hz optical respiratory modulation (RIIV baseline & RIAV amplitude)
 /// across clean consecutive V20 frames. Uses strictly validated `sampleRateHz == 25` slots with
-/// zero ADC-rail saturation, zero flatlines, and stable emitter configuration over 40s bursts.
+/// nonzero emitter drive, zero ADC-rail saturation, zero flatlines, and stable
+/// emitter configuration over 40s bursts.
 /// Remains an evidence candidate; never replaces protected `Respiration.estimate` formulas.
 struct V20OpticalRespiratoryEvidence: Equatable {
     static let seconds = 40
@@ -300,6 +381,11 @@ struct V20OpticalRespiratoryEvidence: Equatable {
     }
 
     private struct Configuration: Equatable {
+        // AFE identity, collection settings and channel flags can change
+        // without changing the numeric emitter or detector selectors.
+        let afePeripheral: UInt8
+        let collectionConfiguration: UInt8
+        let blockFlagsRaw: UInt8
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -373,7 +459,18 @@ struct V20OpticalRespiratoryEvidence: Equatable {
         for (blockIdx, block) in record.blocks.enumerated() {
             for (detIdx, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slotIndex = blockIdx * 2 + detIdx
+                // Zero emitter drive is ambient control evidence, not a
+                // physiological RIIV/RIAV source. Preserve the raw record,
+                // but invalidate this slot for the rest of the burst.
+                guard !block.isDarkBlock else {
+                    if slots[slotIndex] != nil { hadConfigChange = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
                 let configuration = Configuration(
+                    afePeripheral: record.afePeripheral,
+                    collectionConfiguration: record.collectionConfiguration,
+                    blockFlagsRaw: block.flags,
                     sourceA: block.sourceA,
                     driveA: block.driveA,
                     sourceB: block.sourceB,
