@@ -115,6 +115,9 @@ enum HistoricalCaptureRecovery {
     }
 
     private static let sequenceReplayByteLimit = 16 * 1024 * 1024
+    // END-only retries can create many short captures ahead of the original
+    // complete bursts. Retain the byte budget while looking past those files.
+    private static let sequenceReplayCaptureLimit = 256
 
     private static func readSequenceCapture(
         directory: URL, filename: String, maxBytes: Int, registeredSize: Int64? = nil
@@ -143,7 +146,7 @@ enum HistoricalCaptureRecovery {
         for entry in inventory.lazy.filter({
             $0.source == receipt.device && $0.sourceConfidence == "explicit_runtime" &&
             $0.filename != receipt.capture && $0.filename.hasSuffix("." + CaptureRecord.fileExtension)
-        }).prefix(64) {
+        }).prefix(sequenceReplayCaptureLimit) {
             guard remaining > 0 else { break }
             guard let bytes = try readSequenceCapture(directory: directory, filename: entry.filename,
                                                       maxBytes: remaining, registeredSize: entry.fileSize)
