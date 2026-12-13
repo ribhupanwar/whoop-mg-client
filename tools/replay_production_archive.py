@@ -43,6 +43,7 @@ from whoop.records import (  # noqa: E402
 )
 from whoop.revision_verification import CaptureReplay  # noqa: E402
 from whoop.research_optical_coverage import V22LayoutCoverage, V26WireCoverage  # noqa: E402
+from whoop.research_pip_parity import summarize_pip_ring_parity  # noqa: E402
 
 # Match MGRawECGPacket.decodeVerifiedInner and HistoryDatabase, not the
 # flexible decoder's minimum unpadded length of 1571.
@@ -522,6 +523,7 @@ def run_replay(
         # Report only the selected source; unattributed captures never
         # become a zero-quality measurement.
         v20q = v22q = v26q = None
+        pip_ring_parity = None
         if attributed_source:
             last_hydrated_identity: dict[int, tuple[int, int, int]] = {}
             v20q = V20DrainQuality()
@@ -574,6 +576,7 @@ def run_replay(
                         # distinction separately; no unknown tag is promoted.
                         consumed_by_rev[22] += 1
                         v22q.record(rec22)
+            pip_ring_parity = summarize_pip_ring_parity(conn, attributed_source)
 
         elapsed = time.perf_counter() - t0
         after = snapshot_db(conn)
@@ -657,6 +660,7 @@ def run_replay(
         "v22_reference_layout_coverage": (
             v22q.summary() if v22q is not None else None
         ),
+        "r22_tag5_r26_ring_parity": pip_ring_parity,
         "rejected_by_reason": dict(rejected_by_reason),
     }
 
