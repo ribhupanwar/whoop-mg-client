@@ -126,7 +126,15 @@ def dedicated_imu_layout_comparison(inner: bytes) -> dict[str, str] | None:
 class GateAudit:
     """Observation census, not unique seconds, source attribution or DB rows."""
 
-    def __init__(self):
+    def __init__(self, minimum_band_epoch: int | None = None):
+        if minimum_band_epoch is not None and not 1 <= minimum_band_epoch <= 0xFFFFFFFF:
+            raise ValueError("minimum_band_epoch must be a positive UInt32 band epoch")
+        self.minimum_band_epoch = minimum_band_epoch
+        self.r22_window_counts = defaultdict(Counter)
+        self.r22_tag_shapes = Counter()
+        self.r22_window_exclusions = defaultdict(Counter)
+        self.abandoned_partial_bytes = 0
+        self.abandoned_partial_by_reason = Counter()
         self.accepted = Counter()
         self.rejected = Counter()
         self.reasons = defaultdict(Counter)
@@ -145,6 +153,37 @@ class GateAudit:
         self.dedicated_imu_layout_results = defaultdict(Counter)
         self.dedicated_imu_exclusions = defaultdict(Counter)
 
+    def _observe_r22_window(self, frame, provenance: str, direction: str) -> None:
+        inner = frame.inner
+        if len(inner) < 2 or inner[0] != 0x2F or inner[1] not in (18, 22):
+            return
+        revision = inner[1]
+        excluded = self.r22_window_exclusions[revision]
+        if provenance != "independently_crc_verified":
+            excluded[provenance] += 1
+            return
+        if direction != "inbound":
+            excluded[f"direction_{direction}"] += 1
+            return
+        if getattr(frame, "characteristic", None) != "fd4b0005_data":
+            excluded["non_data_characteristic"] += 1
+            return
+        reason = gate(inner)
+        if reason is not None:
+            excluded[reason] += 1
+            return
+        counts = self.r22_window_counts[revision]
+        counts["structurally_accepted_observations"] += 1
+        if self.minimum_band_epoch is None:
+            window = "cutoff_not_supplied"
+        elif int.from_bytes(inner[7:11], "little") < self.minimum_band_epoch:
+            window = "before_cutoff"
+        else:
+            window = "at_or_after_cutoff"
+        counts[window] += 1
+        if revision == 22:
+            self.r22_tag_shapes[f"tag_{inner[13]}/subversion_{inner[14]}/{window}"] += 1
+
     def observe(self, frame):
         inner = frame.inner
         if frame.synthetic:
@@ -159,6 +198,7 @@ class GateAudit:
         direction = getattr(frame, "wire_direction", None) or "unavailable"
         if provenance == "independently_crc_verified":
             self.verified_wire_directions[direction] += 1
+        self._observe_r22_window(frame, provenance, direction)
         if inner and inner[0] in (0x33, 0x34):
             packet = f"0x{inner[0]:02X}"
             if provenance != "independently_crc_verified":
@@ -226,6 +266,17 @@ class GateAudit:
             "non_revision_transports": dict(self.non_revision_transports),
             "verified_v18_excluded": self.v18_excluded,
             "missing_revision_selector": self.missing_revision_selector,
+            "abandoned_partial_bytes": self.abandoned_partial_bytes,
+            "abandoned_partial_by_reason": dict(self.abandoned_partial_by_reason),
+            "r22_window_evidence": {
+                "scope": "inbound CRC-verified historical data observations; not unique records",
+                "minimum_band_epoch": self.minimum_band_epoch,
+                "band_clock_alignment_verified": False,
+                "effective_policy_verified": False,
+                "by_revision": {r: dict(c) for r, c in self.r22_window_counts.items()},
+                "r22_tag_subversion_by_window": dict(self.r22_tag_shapes),
+                "excluded_observations": {r: dict(c) for r, c in self.r22_window_exclusions.items() if c},
+            },
             "dedicated_imu_layout_comparison": {
                 "body_schema_verified": False,
                 "scope": "CRC-verified inbound data-characteristic observations; shape only",
@@ -254,9 +305,13 @@ def main(argv=None) -> int:
     parser.add_argument("--capture-root", action="append", required=True)
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--minimum-band-epoch", type=int, default=None,
+                        help="Explicit band-time cutoff for R18/R22 coverage, not phone receive time")
     args = parser.parse_args(argv)
     files = discover(args.capture_root, args.recursive)
-    audit = GateAudit()
+    if args.minimum_band_epoch is not None and not 1 <= args.minimum_band_epoch <= 0xFFFFFFFF:
+        parser.error("--minimum-band-epoch must be a positive UInt32 band epoch")
+    audit = GateAudit(minimum_band_epoch=args.minimum_band_epoch)
     files_read = 0
     for path in files:
         replay = CaptureReplay()
@@ -265,6 +320,8 @@ def main(argv=None) -> int:
         except OSError:
             continue
         files_read += 1
+        audit.abandoned_partial_bytes += replay.abandoned_partial_bytes
+        audit.abandoned_partial_by_reason.update(replay.abandoned_partial_by_reason)
         for frame in replay.frames:
             audit.observe(frame)
     result = audit.summary(files=len(files), files_read=files_read)
@@ -283,6 +340,8 @@ def main(argv=None) -> int:
     print(f"verified wire directions: {result['verified_wire_directions']}")
     print(f"excluded revision direction: {result['excluded_revision_direction']}")
     print(f"non-revision-bearing transports (excluded): {result['non_revision_transports']}")
+    print(f"R18/R22 window evidence: {result['r22_window_evidence']}")
+    print(f"abandoned partial bytes: {result['abandoned_partial_bytes']}")
     print(f"dedicated IMU shape comparison: {result['dedicated_imu_layout_comparison']}")
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=2), encoding="utf-8")

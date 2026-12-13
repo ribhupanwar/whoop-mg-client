@@ -468,12 +468,33 @@ class CaptureReplay:
         self.corrupt_lines = 0
         self.crc_rejected_frames = 0
         self.mirrored_frames = 0
+        self.abandoned_partial_bytes = 0
+        self.abandoned_partial_by_reason: Counter = Counter()
+        self._retired_dropped_bytes = 0
+        self._retired_bad_frames = 0
         self.markers: list[dict] = []
         self.firmware: str | None = None
 
     @property
     def frames(self) -> list[CapturedFrame]:
         return self._frames
+
+    def _retire_transport(self, reason: str, characteristic: str | None = None) -> None:
+        # An unreadable chunk or capture/session boundary cannot complete a
+        # preceding fragment. Keep historical counters, but never splice it.
+        keys = list(self._reassemblers) if characteristic is None else [characteristic]
+        for key in keys:
+            reader = self._reassemblers.pop(key, None)
+            if reader is not None:
+                self._retired_dropped_bytes += reader.dropped_bytes
+                self._retired_bad_frames += reader.bad_frames
+                if reader.pending:
+                    self.abandoned_partial_bytes += reader.pending
+                    self.abandoned_partial_by_reason[reason] += reader.pending
+        if characteristic is None:
+            self._mirror_pending.clear()
+        else:
+            self._mirror_pending.pop(characteristic, None)
 
     def _feed_transport(self, characteristic: str, raw: bytes, source: str) -> None:
         self.chunk_counts[characteristic] += 1
@@ -534,30 +555,40 @@ class CaptureReplay:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 self.corrupt_lines += 1
+                self._retire_transport("corrupt_json")
                 continue
             if isinstance(obj, dict):
                 self.ingest_record(obj)
+            else:
+                self.corrupt_lines += 1
+                self._retire_transport("invalid_json_object")
 
     def ingest_record(self, obj: dict) -> None:
         if "marker" in obj:
+            if obj.get("marker") in ("session_start", "session_end"):
+                self._retire_transport("session_boundary")
             self.markers.append(obj)
             if self.firmware is None and obj.get("firmware"):
                 self.firmware = str(obj["firmware"])
             return
         if "chunk" in obj:
+            uuid = str(obj.get("uuid") or "")
+            characteristic = short_characteristic_name(uuid)
             raw = self._hex(obj.get("chunk"))
             if raw is None:
                 self.bad_hex_lines += 1
+                self._retire_transport("bad_chunk_hex", characteristic if uuid else None)
                 return
-            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
             self._feed_transport(characteristic, raw, "chunk")
             return
         if obj.get("event") == "notify" and "hex" in obj:
+            uuid = str(obj.get("uuid") or "")
+            characteristic = short_characteristic_name(uuid)
             raw = self._hex(obj.get("hex"))
             if raw is None:
                 self.bad_hex_lines += 1
+                self._retire_transport("bad_chunk_hex", characteristic if uuid else None)
                 return
-            characteristic = short_characteristic_name(str(obj.get("uuid", "")))
             self._feed_transport(characteristic, raw, "event_notify")
             return
         if isinstance(obj.get("frame"), dict):
@@ -584,21 +615,27 @@ class CaptureReplay:
             )
 
     def ingest_file(self, path: str | Path) -> None:
-        if Path(path).suffix.lower() == ".strapcap":
-            from tools.capture_reader import read_capture
-            for obj in read_capture(path):
-                if "chunk" in obj:
-                    self._mirror_pending.clear()
-                self.ingest_record(obj)
-            return
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            self.ingest_lines(handle)
+        self._retire_transport("capture_boundary")
+        try:
+            if Path(path).suffix.lower() == ".strapcap":
+                from tools.capture_reader import read_capture
+                for obj in read_capture(path):
+                    if "chunk" in obj:
+                        self._mirror_pending.clear()
+                    self.ingest_record(obj)
+                return
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                self.ingest_lines(handle)
+        finally:
+            self._retire_transport("capture_end")
 
     def dropped_bytes(self) -> int:
-        return sum(reassembler.dropped_bytes for reassembler in self._reassemblers.values())
+        return self._retired_dropped_bytes + sum(
+            reassembler.dropped_bytes for reassembler in self._reassemblers.values())
 
     def bad_frames(self) -> int:
-        return sum(reassembler.bad_frames for reassembler in self._reassemblers.values())
+        return self._retired_bad_frames + sum(
+            reassembler.bad_frames for reassembler in self._reassemblers.values())
 
 
 def iter_frames(frames: Iterable[CapturedFrame]) -> Iterator[CapturedFrame]:
