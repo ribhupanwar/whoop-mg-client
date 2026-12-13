@@ -677,6 +677,15 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            if deep.pipReferenceOverlap.tag5Observations > 0 {
+                let comparison = deep.pipReferenceOverlap.coverage
+                Text("PIP reference overlap (68 raw bytes, retained origins): \(comparison.exactPairs) exact · \(comparison.differentPairs) different · \(comparison.conflictingOrigins) conflicting")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("R26 only: \(comparison.r26Only) · R22 tag 5 only: \(comparison.tag5Only) · evicted: \(deep.pipReferenceOverlap.evictedOrigins) · diagnostic, not independent measurements")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
             if let tagged = deep.tagged {
                 Text("V22 latest tag: \(tagged.tag) (\(tagged.known ? "known tag" : "unknown tag")) · unknown frames: \(deep.unknownV22Frames)")
                     .font(StrapTypography.body(12))
