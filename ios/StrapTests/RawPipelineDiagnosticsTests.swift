@@ -368,6 +368,36 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(old.heartRate, 70)
     }
 
+    func testFirmwareReferenceStrapFitCountsAndLegacyDenominator() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        for (code, bit11) in [(0, false), (1, false), (2, true), (2, false), (3, true)] {
+            inner[73] = UInt8(code << 2)
+            inner[25] = bit11 ? 8 : 0
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        }
+        let reference = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"]?.v18FirmwareReference)
+        XCTAssertEqual(reference.strapFit?.frames, 5)
+        XCTAssertEqual(reference.strapFit?.countsByCode, [0: 1, 1: 1, 2: 2, 3: 1])
+        XCTAssertEqual(reference.strapFit?.code2WithStatusBit11, 1)
+        XCTAssertEqual(reference.strapFit?.code2WithoutStatusBit11, 1)
+        XCTAssertEqual(reference.strapFit?.otherCodeWithStatusBit11, 1)
+        XCTAssertEqual(V18Decoder.decode(inner)?.strapFitStateRaw, 3)
+
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "strapFit")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.strapFit)
+        XCTAssertEqual(restored.frames, 5)
+        restored.observe(inner)
+        XCTAssertEqual(restored.frames, 6)
+        XCTAssertEqual(restored.strapFit?.frames, 1)
+        XCTAssertEqual(restored.strapFit?.countsByCode, [3: 1])
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)
