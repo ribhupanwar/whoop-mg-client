@@ -951,6 +951,113 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertTrue(clippedQuery.v20RespiratoryBursts.isEmpty, "Burst starting before session.startUnix must be excluded")
     }
 
+    func testOpticalRespirationSummaryCountsV26CoverageAndRejectsMotionInMissingWearSeconds() throws {
+        let start = 1_769_800_000
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 40,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let rows = (0..<32).map { offset in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: UInt32(offset), unix: UInt32(start + offset), subsecQ15: 0),
+                heartRate: 60, rrIntervalsMS: [], dynamicAccelG: 0.01)
+        }
+        let v18 = Dictionary(uniqueKeysWithValues: rows.map { ($0.unix, $0) })
+        let v26 = Dictionary(uniqueKeysWithValues: (start..<(start + 40)).map { unix in
+            (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
+                sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01))
+        })
+        let candidate = V26RespiratoryEvidence.Candidate(endUnix: UInt32(start + 39),
+            breathsPerMinute: 15, intensityConcentration: 0.9, amplitudeConcentration: 0.9)
+        let motionSecond = start + 35
+        let moving = PhysiologicalFeatureProvider.V21SecondSummary(unix: motionSecond,
+            centeredAccelerationRMSG: 0.2, angularVelocityRMSDPS: 10,
+            magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+            meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+            accelSampleCount: 100, gyroSampleCount: 100)
+        func assess(_ imu: [Int: PhysiologicalFeatureProvider.V21SecondSummary],
+                    _ v22: [Int: PhysiologicalFeatureProvider.V22SecondSummary] = [:]) throws -> RespiratoryEvidenceSummary {
+            let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-RESP-SUMMARY",
+                archiveRevision: 1, hydrationGeneration: 1, builtAtUnix: start + 40,
+                clockReliable: true, droppedImplausibleClockRecords: 0,
+                v18ByUnix: v18, imuByUnix: imu, v20ByUnix: [:], v22ByUnix: v22,
+                v26ByUnix: v26, ecgByUnix: [:], v20RespiratoryBursts: [],
+                v26RespiratoryBursts: [candidate])
+            return try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(provider: provider,
+                deviceID: "BAND-RESP-SUMMARY", samples: rows, session: session))
+        }
+        let clean = try assess([:])
+        XCTAssertEqual(clean.coverageFraction, 1, accuracy: 1e-9)
+        XCTAssertEqual(clean.v26ValidBursts, 1)
+        XCTAssertEqual(clean.v26OpticalRPM, 15)
+        XCTAssertNil(clean.v18ProductionRPM)
+        let rejected = try assess([motionSecond: moving])
+        XCTAssertEqual(rejected.v26ValidBursts, 0)
+        XCTAssertNil(rejected.v26OpticalRPM)
+        XCTAssertEqual(rejected.motionArtifactRejectedWindows, 1)
+        let movingV22 = PhysiologicalFeatureProvider.V22SecondSummary(unix: motionSecond,
+            tag: 6, hasKnownLayout: true, hasOpticalWindow: false,
+            ambiguousOpticalWindows: 0, accelCenteredRMSG: 0.2, motionDeltaRaw: nil,
+            channelStateRaw: nil, primaryFlagsRaw: nil)
+        XCTAssertEqual(try assess([:], [motionSecond: movingV22]).v26ValidBursts, 0)
+    }
+
+    func testOpticalRespirationSummaryDoesNotInflateOverlappingOrDiscordantEvidence() throws {
+        let start = 1_769_800_000
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 120,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let rows = (0..<120).map { offset in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: UInt32(offset), unix: UInt32(start + offset), subsecQ15: 0),
+                heartRate: 60, rrIntervalsMS: [], dynamicAccelG: 0.01)
+        }
+        let range = start..<(start + 120)
+        let v18 = Dictionary(uniqueKeysWithValues: rows.map { ($0.unix, $0) })
+        let v20 = Dictionary(uniqueKeysWithValues: range.map { unix in
+            (unix, PhysiologicalFeatureProvider.V20SecondSummary(unix: unix,
+                sampleRateHz: 25, activeBlockCount: 2, distinctEmitterConfigs: 2,
+                validFraction: 1, saturatedSamples: 0, flatlineSlots: 0, hasClean25HzChannel: true))
+        })
+        let v26 = Dictionary(uniqueKeysWithValues: range.map { unix in
+            (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
+                sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01))
+        })
+        func assess(v20Ends: [Int], v26Ends: [Int], v26Rate: Double) throws -> RespiratoryEvidenceSummary {
+            let a = v20Ends.map { end in
+                V20OpticalRespiratoryEvidence.Candidate(endUnix: UInt32(start + end),
+                    breathsPerMinute: 15, agreeingSlots: 4, agreeingBlocks: 2,
+                    intensityConcentration: 0.9, amplitudeConcentration: 0.9)
+            }
+            let b = v26Ends.map { end in
+                V26RespiratoryEvidence.Candidate(endUnix: UInt32(start + end),
+                    breathsPerMinute: v26Rate, intensityConcentration: 0.9, amplitudeConcentration: 0.9)
+            }
+            let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-RESP-OVERLAP",
+                archiveRevision: 1, hydrationGeneration: 1, builtAtUnix: start + 120,
+                clockReliable: true, droppedImplausibleClockRecords: 0,
+                v18ByUnix: v18, imuByUnix: [:], v20ByUnix: v20, v22ByUnix: [:],
+                v26ByUnix: v26, ecgByUnix: [:], v20RespiratoryBursts: a,
+                v26RespiratoryBursts: b)
+            return try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(provider: provider,
+                deviceID: "BAND-RESP-OVERLAP", samples: rows, session: session))
+        }
+        let overlapping = try assess(v20Ends: [39, 79], v26Ends: [39, 79], v26Rate: 15)
+        XCTAssertEqual(overlapping.v20ValidBursts, 2)
+        XCTAssertEqual(overlapping.v26ValidBursts, 2)
+        XCTAssertEqual(overlapping.agreement, .singleSourceOptical)
+        XCTAssertEqual(overlapping.confidence, .low)
+        let independent = try assess(v20Ends: [39, 79], v26Ends: [119], v26Rate: 15)
+        XCTAssertEqual(independent.confidence, .moderate)
+        let discordant = try assess(v20Ends: [39, 79], v26Ends: [119], v26Rate: 21)
+        XCTAssertEqual(discordant.agreement, .discordant)
+        XCTAssertEqual(discordant.confidence, .low)
+        XCTAssertNil(discordant.v18ProductionRPM)
+        XCTAssertEqual(discordant.safeFallbackReason,
+            "V20 and V26 optical estimates differ >1.5 rpm; no corroborated respiratory estimate")
+    }
+
     // MARK: - 11. Large Multi-Day Archive Bounded Memory & 72h Retention Overhead
 
     func testLargeMultiDayArchiveBoundedOverheadAnd72HourRetention() {
