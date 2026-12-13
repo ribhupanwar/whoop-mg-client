@@ -147,16 +147,22 @@ struct V20AcquisitionReadiness: Equatable, Codable {
 struct V26StructuralQuality: Equatable {
     let hasRail: Bool
     let isFlatline: Bool
-    let isQualified25Hz: Bool
+    let isStructural25Hz: Bool
+    let morphologyRaw: UInt8
+
+    // Preserve the existing conservative pulse/respiration prerequisite.
+    // The firmware writes this assessment separately from the waveform.
+    var isMorphologyEligible25Hz: Bool { isStructural25Hz && morphologyRaw == 1 }
 
     init(record: Gen5V26Record, waveform: Gen5V26Record.Reconstruction) {
         let rail = waveform.codes.contains { $0 == -524_288 || $0 == 524_287 }
         let flat = waveform.codes.first.map { first in waveform.codes.allSatisfy { $0 == first } } ?? true
         hasRail = rail
         isFlatline = flat
-        isQualified25Hz = record.header.ppgSampleRateHz == 25 && waveform.codes.count == 25
+        morphologyRaw = record.morphologyByte
+        isStructural25Hz = record.header.ppgSampleRateHz == 25 && waveform.codes.count == 25
             && waveform.firstAmbiguousIndex == nil && waveform.outOfRangeCount == 0
-            && record.morphologyByte == 1 && !rail && !flat
+            && !rail && !flat
     }
 }
 
@@ -165,6 +171,10 @@ struct V26StructuralQuality: Equatable {
 struct V26AcquisitionReadiness: Equatable {
     private(set) var observedFrames = 0
     private(set) var structuralFrames = 0
+    private(set) var morphologyEligibleFrames = 0
+    private(set) var morphologyCodeCounts: [UInt8: Int] = [:]
+    private(set) var currentMorphologySeconds = 0
+    private(set) var longestMorphologySeconds = 0
     private(set) var railFrames = 0
     private(set) var flatlineFrames = 0
     private(set) var nonMonotonicFrames = 0
@@ -176,11 +186,13 @@ struct V26AcquisitionReadiness: Equatable {
 
     mutating func record(_ record: Gen5V26Record) {
         observedFrames += 1
+        morphologyCodeCounts[record.morphologyByte, default: 0] += 1
         let header = record.header
         if let last = lastHeader {
             if header.unix <= last.unix {
                 nonMonotonicFrames += 1
                 currentSeconds = 0
+                currentMorphologySeconds = 0
                 return
             }
             if UInt64(header.unix) != UInt64(last.unix) + 1
@@ -189,6 +201,7 @@ struct V26AcquisitionReadiness: Equatable {
                 || previousState != record.pipStateCounter
                 || previousChannel != record.channelStateWord {
                 currentSeconds = 0
+                currentMorphologySeconds = 0
             }
         }
         lastHeader = header
@@ -197,12 +210,20 @@ struct V26AcquisitionReadiness: Equatable {
         let quality = V26StructuralQuality(record: record, waveform: record.reconstruction)
         if quality.hasRail { railFrames += 1 }
         if quality.isFlatline { flatlineFrames += 1 }
-        guard quality.isQualified25Hz else {
+        guard quality.isStructural25Hz else {
             currentSeconds = 0
+            currentMorphologySeconds = 0
             return
         }
         structuralFrames += 1
         currentSeconds += 1
         longestSeconds = max(longestSeconds, currentSeconds)
+        if quality.isMorphologyEligible25Hz {
+            morphologyEligibleFrames += 1
+            currentMorphologySeconds += 1
+            longestMorphologySeconds = max(longestMorphologySeconds, currentMorphologySeconds)
+        } else {
+            currentMorphologySeconds = 0
+        }
     }
 }

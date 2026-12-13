@@ -389,12 +389,17 @@ enum PhysiologicalFeatureProvider {
         let hasAmbiguousDeltas: Bool
         let accelDeltaG: Double?
         var hasConflictingFrames: Bool = false
-        // Missing raw-shape evidence must never qualify a synthetic summary.
+        // Missing raw-shape evidence must never qualify a summary.
         var structuralWaveformQualified: Bool = false
-        var isClean25Hz: Bool {
+        var morphologyRaw: UInt8? = nil
+        var isStructural25Hz: Bool {
             structuralWaveformQualified && sampleRateHz == 25 && outOfRangeCount == 0
                 && !hasAmbiguousDeltas && !hasConflictingFrames
         }
+        var isMorphologyEligible25Hz: Bool { isStructural25Hz && morphologyRaw == 1 }
+        // Legacy consumers include respiratory qualification and quality
+        // comparisons. Keep their existing gate, not the broader raw coverage.
+        var isClean25Hz: Bool { isMorphologyEligible25Hz }
 
         static func from(record: Gen5V26Record) -> Self {
             let squares = record.opticalDeltas.reduce(0.0) { $0 + Double($1) * Double($1) }
@@ -405,7 +410,8 @@ enum PhysiologicalFeatureProvider {
                 pipStateCounter: record.pipStateCounter, deltaRMSADC: rms,
                 outOfRangeCount: decoded.outOfRangeCount,
                 hasAmbiguousDeltas: decoded.firstAmbiguousIndex != nil,
-                accelDeltaG: record.accelDeltaG, structuralWaveformQualified: quality.isQualified25Hz)
+                accelDeltaG: record.accelDeltaG, structuralWaveformQualified: quality.isStructural25Hz,
+                morphologyRaw: quality.morphologyRaw)
         }
     }
 
@@ -476,7 +482,10 @@ enum PhysiologicalFeatureProvider {
         let imuCoverageFraction: Double
         let v20CoverageFraction: Double
         let v22CoverageFraction: Double
+        // Legacy respiratory coverage retains the morphology prerequisite.
         let v26Valid25HzCoverageFraction: Double
+        // Independent transmitted waveform coverage, not physiological validity.
+        let v26Structural25HzCoverageFraction: Double
         let v20RespiratoryBursts: [V20OpticalRespiratoryEvidence.Candidate]
         let v26RespiratoryBursts: [V26RespiratoryEvidence.Candidate]
         let meanIMUCenteredAccelG: PhysiologicalFeature<Double>
@@ -882,6 +891,7 @@ enum PhysiologicalFeatureProvider {
                     v20CoverageFraction: 0,
                     v22CoverageFraction: 0,
                     v26Valid25HzCoverageFraction: 0,
+                    v26Structural25HzCoverageFraction: 0,
                     v20RespiratoryBursts: [],
                     v26RespiratoryBursts: [],
                     meanIMUCenteredAccelG: .unavailable(deviceID: expectedDeviceID, archiveRevision: archiveRevision, revision: .v21HighFreqIMU, physicalUnit: "g", artifactStatus: clockReliable ? .missingData : .clockUnreliable),
@@ -895,7 +905,8 @@ enum PhysiologicalFeatureProvider {
             let imuRows = range.compactMap { imuByUnix[$0] }.filter { $0.qualifiedCenteredAccelerationRMSG != nil }
             let v20Rows = range.compactMap { v20ByUnix[$0] }
             let v22Count = range.filter { v22ByUnix[$0] != nil }.count
-            let v26ValidCount = range.filter { v26ByUnix[$0]?.isClean25Hz == true }.count
+            let v26ValidCount = range.filter { v26ByUnix[$0]?.isMorphologyEligible25Hz == true }.count
+            let v26StructuralCount = range.filter { v26ByUnix[$0]?.isStructural25Hz == true }.count
             let v20Bursts = v20RespiratoryBursts.filter {
                 let burstStart = Int($0.endUnix) - (V20OpticalRespiratoryEvidence.seconds - 1)
                 return burstStart >= start && Int($0.endUnix) < end
@@ -936,6 +947,7 @@ enum PhysiologicalFeatureProvider {
                 v20CoverageFraction: optCov,
                 v22CoverageFraction: Double(v22Count) / total,
                 v26Valid25HzCoverageFraction: Double(v26ValidCount) / total,
+                v26Structural25HzCoverageFraction: Double(v26StructuralCount) / total,
                 v20RespiratoryBursts: v20Bursts,
                 v26RespiratoryBursts: v26Bursts,
                 meanIMUCenteredAccelG: imuFeature,
@@ -1287,7 +1299,8 @@ enum PhysiologicalFeatureProvider {
         }
 
         static func prefersV26(_ candidate: V26SecondSummary, over existing: V26SecondSummary) -> Bool {
-            if candidate.isClean25Hz != existing.isClean25Hz { return candidate.isClean25Hz }
+            if candidate.isMorphologyEligible25Hz != existing.isMorphologyEligible25Hz { return candidate.isMorphologyEligible25Hz }
+            if candidate.isStructural25Hz != existing.isStructural25Hz { return candidate.isStructural25Hz }
             let cand25 = candidate.sampleRateHz == 25
             let exist25 = existing.sampleRateHz == 25
             if cand25 != exist25 { return cand25 }

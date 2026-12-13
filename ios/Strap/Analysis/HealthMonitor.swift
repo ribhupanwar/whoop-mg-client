@@ -185,6 +185,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         let quietMultiConfigSeconds: Int
         // Structural 25 Hz coverage only; not wavelength or SpO2 evidence.
         let v26Structural25HzSeconds: Int
+        // Optional to keep prior persisted diagnostic exports decodable.
+        var v26MorphologyEligible25HzSeconds: Int? = nil
     }
 
     var evidenceCounts: EvidenceCounts? = nil
@@ -244,13 +246,17 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         var v20Qualified = 0
         var quietMultiConfig = 0
         var v26Structural = 0
+        var v26MorphologyEligible = 0
 
         if let provider {
             let start = session.startUnix
             let end = session.endUnix
             for unix in start..<end {
-                if provider.v26ByUnix[unix]?.isClean25Hz == true {
+                if provider.v26ByUnix[unix]?.isStructural25Hz == true {
                     v26Structural += 1
+                }
+                if provider.v26ByUnix[unix]?.isMorphologyEligible25Hz == true {
+                    v26MorphologyEligible += 1
                 }
                 if let v20 = provider.v20ByUnix[unix] {
                     v20Active += 1
@@ -339,7 +345,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
                 v18ObservedRaw98Seconds: raw98Seconds,
                 v20QualifiedSeconds: v20Qualified,
                 quietMultiConfigSeconds: quietMultiConfig,
-                v26Structural25HzSeconds: v26Structural
+                v26Structural25HzSeconds: v26Structural,
+                v26MorphologyEligible25HzSeconds: v26MorphologyEligible
             )
         )
     }

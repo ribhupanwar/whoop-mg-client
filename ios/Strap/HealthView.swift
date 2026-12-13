@@ -821,6 +821,11 @@ struct HealthView: View {
                     Text("Oxygen evidence: V18 \(evidence.v18AcceptedWindows)/\(evidence.v18ObservedWindows) accepted bursts · \(oxyAssessment.v18QualifiedSeconds)s in qualified bursts · V20 \(evidence.v20QualifiedSeconds)/\(oxyAssessment.v20ActiveSeconds)s qualified · quiet multi-config \(evidence.quietMultiConfigSeconds)s · V26 structural 25 Hz \(evidence.v26Structural25HzSeconds)s")
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
+                    if let eligible = evidence.v26MorphologyEligible25HzSeconds {
+                        Text("V26 morphology-eligible 25 Hz \(eligible)s · not a calibrated oxygen or respiration result")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
                     if evidence.v18ObservedRaw98Seconds > 0 {
                         Text("Raw oxygen code 98 observed in \(evidence.v18ObservedRaw98Seconds)s; wire code alone cannot distinguish the reference firmware fallback from a computed estimate.")
                             .font(StrapTypography.body(11))
@@ -904,6 +909,9 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
                 let readiness = deep.v26AcquisitionReadiness
                 Text("V26 structural waveform: \(readiness.structuralFrames)/\(readiness.observedFrames) frames · longest stable run \(readiness.longestSeconds)s · rails \(readiness.railFrames) · flatlines \(readiness.flatlineFrames) · single waveform, not wavelength pair")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("V26 morphology prerequisite: \(readiness.morphologyEligibleFrames)/\(readiness.structuralFrames) structural frames · longest eligible run \(readiness.longestMorphologySeconds)s · raw code 0 observations \(readiness.morphologyCodeCounts[0, default: 0])")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }

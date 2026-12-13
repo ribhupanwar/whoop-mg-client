@@ -841,7 +841,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         ]
         let v26 = PhysiologicalFeatureProvider.V26SecondSummary(unix: start + 1,
             sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
-            outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true)
+            outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true, morphologyRaw: 1)
         let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-OXY",
             archiveRevision: 3, hydrationGeneration: 1, builtAtUnix: start + 10,
             clockReliable: true, droppedImplausibleClockRecords: 0,
@@ -1160,15 +1160,31 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         }
         let frames = [frame(0), frame(1, anchor: -524_288), frame(2, delta: 0),
                       frame(3, morphology: 0), frame(4, flags: 0),
-                      frame(5, delta: Int16.max), frame(6, anchor: 524_280)]
+                      frame(5, delta: Int16.max), frame(6, anchor: 524_280),
+                      frame(7, morphology: 2)]
         let snapshot = PhysiologicalFeatureProvider.build(deviceID: "BAND-V26",
             archiveRevision: 1, hydrationGeneration: 1, samples: [], deepFrames: frames,
             now: Date(timeIntervalSince1970: Double(start + 10)))
         XCTAssertEqual(snapshot.v26ByUnix.count, frames.count)
         XCTAssertEqual(snapshot.v26ByUnix.values.filter { $0.isClean25Hz }.map { $0.unix }, [start])
+        XCTAssertEqual(snapshot.v26ByUnix.values.filter { $0.isStructural25Hz }.map { $0.unix }.sorted(),
+                       [start, start + 3, start + 7])
+        XCTAssertEqual(snapshot.v26ByUnix[start + 3]?.morphologyRaw, 0)
+        XCTAssertEqual(snapshot.v26ByUnix[start + 7]?.morphologyRaw, 2)
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 8,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let coverage = snapshot.querySleepSession(expectedDeviceID: "BAND-V26", session: session)
+        XCTAssertEqual(coverage.v26Structural25HzCoverageFraction, 3.0 / 8)
+        XCTAssertEqual(coverage.v26Valid25HzCoverageFraction, 1.0 / 8)
+        let oxygen = OxygenPipelineAssessment.assess(day: nil, session: session,
+            samples: [], provider: snapshot, deviceID: "BAND-V26")
+        XCTAssertEqual(oxygen.evidenceCounts?.v26Structural25HzSeconds, 3)
+        XCTAssertEqual(oxygen.evidenceCounts?.v26MorphologyEligible25HzSeconds, 1)
         var deep = NativeDeepTelemetry()
         for item in frames { XCTAssertTrue(deep.ingest(item)) }
-        XCTAssertEqual(deep.v26AcquisitionReadiness.structuralFrames, 1)
+        XCTAssertEqual(deep.v26AcquisitionReadiness.structuralFrames, 3)
+        XCTAssertEqual(deep.v26AcquisitionReadiness.morphologyEligibleFrames, 1)
         XCTAssertEqual(deep.v26AcquisitionReadiness.observedFrames, frames.count)
         let conflict = PhysiologicalFeatureProvider.build(deviceID: "BAND-V26",
             archiveRevision: 1, hydrationGeneration: 1, samples: [],
@@ -1176,6 +1192,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             now: Date(timeIntervalSince1970: Double(start + 10)))
         XCTAssertEqual(conflict.v26ByUnix[start]?.hasConflictingFrames, true)
         XCTAssertEqual(conflict.v26ByUnix[start]?.isClean25Hz, false)
+        XCTAssertEqual(conflict.v26ByUnix[start]?.isStructural25Hz, false)
     }
 
     func testOpticalRespirationSummaryCountsV26CoverageAndRejectsMotionInMissingWearSeconds() throws {
@@ -1192,7 +1209,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         let v26 = Dictionary(uniqueKeysWithValues: (start..<(start + 40)).map { unix in
             (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
                 sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
-                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true))
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true, morphologyRaw: 1))
         })
         let candidate = V26RespiratoryEvidence.Candidate(endUnix: UInt32(start + 39),
             breathsPerMinute: 15, intensityConcentration: 0.9, amplitudeConcentration: 0.9)
@@ -1249,7 +1266,7 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         let v26 = Dictionary(uniqueKeysWithValues: range.map { unix in
             (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
                 sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
-                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true))
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true, morphologyRaw: 1))
         })
         func assess(v20Ends: [Int], v26Ends: [Int], v26Rate: Double) throws -> RespiratoryEvidenceSummary {
             let a = v20Ends.map { end in

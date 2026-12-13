@@ -168,7 +168,8 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
             ("lower ADC rail", record(anchor: -524_288), false),
             ("upper ADC rail", record(anchor: 524_287, delta: -1), false),
             ("flatline", record(delta: 0), false),
-            ("morphology", record(morphology: 0), false),
+            ("morphology zero", record(morphology: 0), true),
+            ("unknown morphology", record(morphology: 2), true),
             ("50 Hz", record(flags: 0), false),
             ("short waveform", record(count: 23), false),
             ("ambiguous delta", record(delta: Int16.max), false),
@@ -178,17 +179,65 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
             let summary = PhysiologicalFeatureProvider.V26SecondSummary.from(record: raw)
             var readiness = V26AcquisitionReadiness()
             readiness.record(raw)
-            XCTAssertEqual(summary.isClean25Hz, qualified, name)
+            let eligible = qualified && raw.morphologyByte == 1
+            XCTAssertEqual(summary.isStructural25Hz, qualified, name)
+            XCTAssertEqual(summary.morphologyRaw, raw.morphologyByte, name)
+            XCTAssertEqual(summary.isClean25Hz, eligible, name)
+            XCTAssertEqual(summary.isMorphologyEligible25Hz, eligible, name)
             XCTAssertEqual(readiness.structuralFrames, qualified ? 1 : 0, name)
             XCTAssertEqual(readiness.currentSeconds, qualified ? 1 : 0, name)
+            XCTAssertEqual(readiness.morphologyEligibleFrames, eligible ? 1 : 0, name)
         }
         var conflict = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
         conflict.hasConflictingFrames = true
         XCTAssertFalse(conflict.isClean25Hz)
+        XCTAssertFalse(conflict.isStructural25Hz)
         let unknown = PhysiologicalFeatureProvider.V26SecondSummary(unix: Int(base),
             sampleRateHz: 25, pipStateCounter: 7, deltaRMSADC: 1,
             outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: nil)
         XCTAssertFalse(unknown.isClean25Hz)
+        XCTAssertFalse(unknown.isStructural25Hz)
+        var missingMorphology = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
+        missingMorphology.morphologyRaw = nil
+        XCTAssertTrue(missingMorphology.isStructural25Hz)
+        XCTAssertFalse(missingMorphology.isMorphologyEligible25Hz)
+    }
+
+    func testV26MorphologyDoesNotInterruptStructuralRun() {
+        func record(_ second: UInt32, _ morphology: UInt8, channel: UInt16 = 1) -> Gen5V26Record {
+            Gen5V26Record(header: BandRecordHeader(version: 26, flags: 0x80,
+                recordIndex: second, unix: base + second, subsecQ15: 0),
+                pipStateCounter: 7, firstSampleADC: 100,
+                opticalDeltas: Array(repeating: 1, count: 24),
+                channelStateWord: channel, primaryFlagsByte: 0,
+                morphologyByte: morphology, alignedTailByte: 0)
+        }
+        var evidence = V26AcquisitionReadiness()
+        // Synthetic reconstruction of the owner-reported 79-record counts;
+        // not a physical waveform fixture or the recorded order of flags.
+        for i in UInt32(0)..<79 {
+            evidence.record(record(i, i < 65 ? 0 : 1))
+        }
+        XCTAssertEqual(evidence.structuralFrames, 79)
+        XCTAssertEqual(evidence.morphologyEligibleFrames, 14)
+        XCTAssertEqual(evidence.morphologyCodeCounts, [0: 65, 1: 14])
+        XCTAssertEqual(evidence.longestSeconds, 79)
+        XCTAssertEqual(evidence.longestMorphologySeconds, 14)
+        evidence.record(record(79, 2))
+        XCTAssertEqual(evidence.currentSeconds, 80)
+        XCTAssertEqual(evidence.currentMorphologySeconds, 0)
+        evidence.record(record(80, 1))
+        XCTAssertEqual(evidence.currentSeconds, 81)
+        XCTAssertEqual(evidence.currentMorphologySeconds, 1)
+        evidence.record(record(81, 1, channel: 2))
+        XCTAssertEqual(evidence.currentSeconds, 1)
+        XCTAssertEqual(evidence.currentMorphologySeconds, 1)
+        evidence.record(record(83, 1, channel: 2))
+        XCTAssertEqual(evidence.currentSeconds, 1)
+        XCTAssertEqual(evidence.currentMorphologySeconds, 1)
+        evidence.record(record(83, 1, channel: 2))
+        XCTAssertEqual(evidence.currentSeconds, 0)
+        XCTAssertEqual(evidence.currentMorphologySeconds, 0)
     }
 
     func testV26StructuralRunRejectsRailFlatlineAndChannelChanges() {
