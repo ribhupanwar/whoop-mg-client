@@ -1774,6 +1774,7 @@ final class BandLink: NSObject, ObservableObject {
     // does not by itself demonstrate that the notification producer is dead.
     private var historySequenceRecoveryToken: [UInt8]?
     private var historyReceiptLink = UUID()
+    private var previousBareHistoryEnd: Data?
     private var historyTestPeer: String?
     private var historyBurstValidationToken: [UInt8]?
     private var historyRecoveredMarker = false
@@ -5228,6 +5229,7 @@ final class BandLink: NSObject, ObservableObject {
         historyAbortRequiresFreshLink = false
         historySequenceRecoveryToken = nil
         historyReceiptLink = UUID()
+        previousBareHistoryEnd = nil
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
         historyRestartWork?.cancel()
@@ -5747,6 +5749,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRepairCooldownUntil = nil
         historySequenceRecoveryToken = nil
         historySequenceRetryParked = false
+        previousBareHistoryEnd = nil
         historySilentOffloadFailures = 0
         lastHistorySyncAt = now
         UserDefaults.standard.set(now, forKey: "strap.history.lastComplete.v1")
@@ -5938,6 +5941,17 @@ final class BandLink: NSObject, ObservableObject {
         // Only a correlated, successful abort permits retaining a proven link.
         let retainLink = shouldAbort && retainLinkAfterConfirmedAbort
         return (exhausted, shouldAbort, reconnectAfterAbort || (exhausted && !retainLink))
+    }
+
+    static func bareHistoryEndIdentity(
+        end: [UInt8], transport: HistoryBurstFrameAccounting.Evidence,
+        hadUndecodable: Bool, hadCorrupt: Bool
+    ) -> Data? {
+        guard transport.isBareEnd, !hadUndecodable, !hadCorrupt,
+              let count = HistoryBurstReceipt.frameCount(in: Data(end)), count > 0 else { return nil }
+        // Used for retry disposition only. Clock and packet sequence vary
+        // independently of the declared count and opaque END token.
+        return Data(end[9..<21])
     }
 
     static func isSequenceRecoveryMarkerRetry(
@@ -7982,8 +7996,12 @@ final class BandLink: NSObject, ObservableObject {
                 burstUniqueValidatedCount = 0
                 burstCorruptBytes = false
 
-                let bareRetry = transport.isBareEnd && expected > 0 && !hadCorrupt && burstUndecodable == 0
+                let markerIdentity = Self.bareHistoryEndIdentity(
+                    end: inner, transport: transport, hadUndecodable: burstUndecodable > 0, hadCorrupt: hadCorrupt)
+                let bareRetry = markerIdentity != nil
                 if historyBurstValidationToken == token, bareRetry { return }
+                let repeatedBareEnd = markerIdentity != nil && previousBareHistoryEnd == markerIdentity
+                previousBareHistoryEnd = markerIdentity
                 if historyBurstValidationToken != nil, !bareRetry {
                     recoverHistoryTransfer(reason: "Overlapping history burst while validating the prior token")
                     return
@@ -8029,8 +8047,13 @@ final class BandLink: NSObject, ObservableObject {
                             declaredExpectedFrames: expected, transport: transport,
                             hadUndecodable: burstUndecodable > 0, hadCorruptBytes: hadCorrupt)
                         if !markerRetry { historySequenceRecoveryToken = nil }
-                        recoverHistoryTransfer(reason: "history burst had missing or corrupt frames",
-                                               retainLinkAfterConfirmedAbort: markerRetry)
+                        let reason = repeatedBareEnd
+                            ? "Band repeated history END without a payload"
+                            : "history burst had missing or corrupt frames"
+                        // A correlated abort can keep a responsive link even
+                        // when this marker has no receipt and can never trim.
+                        recoverHistoryTransfer(reason: reason,
+                                               retainLinkAfterConfirmedAbort: markerRetry || repeatedBareEnd)
                     }
                 case .persistAndAcknowledge(let allowHardwareAck, _):
                     missingPacketCount = transferIntegrityTracker.missingPacketCount

@@ -475,6 +475,30 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertFalse(otherPass.burstCanAcknowledge)
     }
 
+    func testRepeatedBareEndCanParkLinkWithoutProofOfAnyPayload() {
+        var accounting = HistoryBurstFrameAccounting()
+        let bare = accounting.seal()
+        var end = Array(sequenceFixtureEnd())
+        let identity = BandLink.bareHistoryEndIdentity(
+            end: end, transport: bare, hadUndecodable: false, hadCorrupt: false)
+        XCTAssertNotNil(identity)
+        end[3] = 1
+        XCTAssertEqual(identity, BandLink.bareHistoryEndIdentity(
+            end: end, transport: bare, hadUndecodable: false, hadCorrupt: false))
+        XCTAssertNil(BandLink.bareHistoryEndIdentity(
+            end: end, transport: bare, hadUndecodable: false, hadCorrupt: true))
+
+        accounting.observe([BandPacket.consoleLog, 0], onDataCharacteristic: true)
+        XCTAssertNil(BandLink.bareHistoryEndIdentity(
+            end: end, transport: accounting.seal(), hadUndecodable: false, hadCorrupt: false))
+        let recovery = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: true, hasRequest: true, reconnectAfterAbort: false,
+            retainLinkAfterConfirmedAbort: true)
+        XCTAssertTrue(recovery.exhausted)
+        XCTAssertTrue(recovery.shouldAbort)
+        XCTAssertFalse(recovery.reconnect)
+    }
+
     func testBurstReceiptFailureRollsBackHistoryAndTokenTogether() throws {
         let url = directory.appendingPathComponent("receipt-failure.sqlite")
         let db = try HistoryDatabase(url: url)
