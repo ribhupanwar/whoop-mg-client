@@ -12,18 +12,18 @@ from .research_pip_model import LAYERS, REFERENCE_SIZE, inspect_reference_model,
 
 
 def encoder_schedule(width: int, outputs: int) -> tuple[tuple[int, int], ...]:
-    """Literal 0x7ce9c loop bounds for the two inspected encoder calls."""
+    """Input start/count for writes to output positions 1..length-1."""
     if (width, outputs) not in ((24, 8), (12, 16)):
         raise ValueError("unsupported encoder geometry")
     terms = []
-    for t in range(width // 2):
+    for t in range(width // 2 - 1):
         start = 2 * t
         bound = outputs if start + 6 <= width else outputs - 2 * (6 - width) - 4 * t
         if bound == width:
             bound = 4
         count = min(6, bound)
-        if count < 0:
-            raise ValueError("negative dot length")
+        if count < 0 or start + count > width:
+            raise ValueError("encoder dot outside input channel")
         terms.append((start, count))
     return tuple(terms)
 
@@ -60,7 +60,7 @@ def _encoder(layer, biases, weights, storage, input_base, output_base):
     if not 0 <= output_base <= len(storage) - co * length:
         raise ValueError("encoder output outside modeled buffers")
     for o in range(co):
-        for t, (start, count) in enumerate(encoder_schedule(width, co)):
+        for t, (start, count) in enumerate(encoder_schedule(width, co), start=1):
             value = biases[o]
             for i in range(ci):
                 dot = 0.0
@@ -103,14 +103,19 @@ def _decoder(layer, biases, weights, values):
     return out
 
 
-def _infer(normalized, tensors):
+def _infer(normalized, tensors, scratch_seed=None):
     if len(normalized) != 25 or not all(math.isfinite(v) for v in normalized):
         raise ValueError("expected 25 finite normalized values")
-    # Reference literal pointers 0x11102434 and 0x111025b4 are 96 floats
-    # apart. The second encoder's last dot can enter the already written
-    # first four destination floats. Model that adjacency explicitly; this
-    # is not validated physical RAM or bit-exact runtime behavior.
-    storage = [_f32(x) for x in normalized[:24]] + [0.0] * 192
+    # The encoder starts each channel at destination index 1 (0x7cf0e)
+    # and stops at the exclusive channel end (0x7cf18/0x7cf80).
+    # Index 0 is retained, then rectified with the rest of the buffer.
+    # Initial scratch contents on the physical device are not established.
+    if scratch_seed is None:
+        scratch_seed = ([0.0] * 96, [0.0] * 96)
+    if len(scratch_seed) != 2 or any(len(x) != 96 for x in scratch_seed):
+        raise ValueError("expected two 96-value scratch buffers")
+    storage = [_f32(x) for x in normalized[:24]] + [
+        _f32(x) for values in scratch_seed for x in values]
     b, w = tensors[0]
     _encoder(LAYERS[0], b, w, storage, 0, 24)
     b, w = tensors[1]
@@ -139,9 +144,25 @@ def run_reference_probes(image: bytes) -> dict:
         result = _infer(values, tensors)
         probes[name] = {"output_sha256": hashlib.sha256(struct.pack("<24f", *result)).hexdigest(),
                         "mathematical_mse": reference_mse(values, result)}
+    # Separate deterministic initial-state sensitivity check. It is not
+    # a prediction of retained physical RAM or a second captured waveform.
+    seeded = ([0.25] * 96, [0.5] * 96)
+    sensitivity = {}
+    for name, values in (("zero", [0.0] * 25), ("impulse", [1.0] + [0.0] * 24),
+                         ("ramp", [i / 24 for i in range(25)])):
+        result = _infer(values, tensors, seeded)
+        digest = hashlib.sha256(struct.pack("<24f", *result)).hexdigest()
+        sensitivity[name] = {"output_sha256": digest,
+                             "differs_from_zero_initialized": digest != probes[name]["output_sha256"],
+                             "mathematical_mse": reference_mse(values, result)}
     return {"inventory": inventory, "probes": probes,
+            "probe_initial_scratch": "zero_initialized_synthetic",
+            "seeded_scratch_sensitivity": sensitivity,
             "encoder_boundary_schedule": [encoder_schedule(24, 8), encoder_schedule(12, 16)],
-            "scratch_alias_candidate": True, "bit_exact_inference_verified": False,
+            "encoder_first_position_retained": True,
+            "encoder_dot_crosses_input_channel": False,
+            "physical_initial_scratch_verified": False,
+            "bit_exact_inference_verified": False,
             "physical_assessment_code_verified": False}
 
 
