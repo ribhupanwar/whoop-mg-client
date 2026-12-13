@@ -993,8 +993,11 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
         XCTAssertEqual(band.historySyncPresentation, .validating)
         XCTAssertTrue(waitUntil { backgroundResult != nil })
-        XCTAssertEqual(backgroundResult, true)
-        XCTAssertNotEqual(band.lastHistorySyncAt, previousCompletion)
+        // Without connected hardware, correlated zero-backlog range evidence,
+        // and a recent durable archive frontier, empty completion must NOT
+        // confirm the archive as up to date.
+        XCTAssertEqual(backgroundResult, false)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
         XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
     }
 

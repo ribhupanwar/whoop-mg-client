@@ -177,13 +177,20 @@ enum HistorySyncPolicy {
         return nil
     }
 
+    /// Maximum gap between the band's newest record and the durable archive
+    /// frontier allowed to confirm an empty drain (OpenStrap/edge `kDrainedEmptyGapSec`).
+    static let emptyDrainFrontierGapSeconds: Int = 300
+
     /// Maximum age of the newest durably stored record allowed to treat an
-    /// empty `HISTORY_COMPLETE` pass as "up to date" (OpenStrap/edge#1154).
-    static let recentEmptyFrontierMaxAgeSeconds: TimeInterval = 36 * 3600
+    /// empty `HISTORY_COMPLETE` pass as "up to date". Multi-day / 36h-old
+    /// archives must not be marked current simply because a drain came back empty.
+    static let recentEmptyFrontierMaxAgeSeconds: TimeInterval = 6 * 3600
 
     /// Correlated empty-drain confirmation: only confirm the durable archive as
-    /// current when generation/connection/clock match, zero backlog or gaps exist,
-    /// zero unsaved records remain, and the durable frontier is sufficiently recent.
+    /// current when authenticated connected hardware finishes with matching
+    /// generation/connection/clock, positively correlated zero-backlog range
+    /// evidence arrived, zero unsaved records or gaps exist, and the durable
+    /// frontier is valid, non-future, and sufficiently recent.
     static func canConfirmEmptyDrainAsUpToDate(
         now: Date,
         completed: Bool,
@@ -193,22 +200,32 @@ enum HistorySyncPolicy {
         connectionMatches: Bool,
         clockRevisionMatches: Bool,
         authenticated: Bool,
+        rangePreflightConfirmed: Bool,
         reportedPages: Int?,
         strapReportedNewestUnix: Int?,
         durableFrontierUnix: Int?,
         maxFrontierAgeSeconds: TimeInterval = recentEmptyFrontierMaxAgeSeconds
     ) -> Bool {
         guard completed, persistClean, integrityClean,
-              generationMatches, connectionMatches, clockRevisionMatches, authenticated else {
+              generationMatches, connectionMatches, clockRevisionMatches,
+              authenticated, rangePreflightConfirmed else {
             return false
         }
-        if let reportedPages, reportedPages > 0 { return false }
+        guard reportedPages == 0 else { return false }
         guard let frontier = durableFrontierUnix, frontier > 0 else { return false }
-        if let strapNewest = strapReportedNewestUnix, strapNewest > frontier + 60 {
+        let nowSec = now.timeIntervalSince1970
+        guard ClockDrift.isAcceptable(strapClock: Double(frontier), reference: nowSec) else {
             return false
         }
-        let age = now.timeIntervalSince1970 - Double(frontier)
-        return age <= maxFrontierAgeSeconds
+        guard let strapNewest = strapReportedNewestUnix, strapNewest > 0,
+              ClockDrift.isAcceptable(strapClock: Double(strapNewest), reference: nowSec) else {
+            return false
+        }
+        if strapNewest > frontier + emptyDrainFrontierGapSeconds {
+            return false
+        }
+        let age = nowSec - Double(frontier)
+        return age >= -ClockDrift.futureToleranceS && age <= maxFrontierAgeSeconds
     }
 
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.

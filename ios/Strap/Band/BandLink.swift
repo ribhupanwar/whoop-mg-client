@@ -6647,6 +6647,7 @@ final class BandLink: NSObject, ObservableObject {
         let clockRevision = historyClock.revision
         let reportedRangePages = historyRangePages
         let reportedStrapNewest = strapReportedNewestUnix
+        let rangePreflightConfirmed = historyRangePreflight?.isConfirmed == true
         let emptyFrontierCandidateUnix = newestInsertedThisPass ?? continuationFrontier ?? retainedHistoricalSamples.last?.unix
         let finishedAt = Date()
         sampleHistoryProcessFootprint(finishing: true)
@@ -6805,7 +6806,8 @@ final class BandLink: NSObject, ObservableObject {
                         generationMatches: self.historySyncGeneration == generation,
                         connectionMatches: self.connectionGeneration == connection,
                         clockRevisionMatches: self.historyClock.revision == clockRevision,
-                        authenticated: self.peripheral == nil || (self.isConnected && self.hrBondConfirmed),
+                        authenticated: self.peripheral != nil && self.isConnected && self.hrBondConfirmed,
+                        rangePreflightConfirmed: rangePreflightConfirmed,
                         reportedPages: reportedRangePages,
                         strapReportedNewestUnix: reportedStrapNewest,
                         durableFrontierUnix: emptyFrontierCandidateUnix ?? self.retainedHistoricalSamples.last?.unix
@@ -6814,7 +6816,7 @@ final class BandLink: NSObject, ObservableObject {
                         self.recordCompletedHistorySync()
                     } else if completed && self.historicalRecordFrames == 0 {
                         BLEDiagnosticLog.shared.log(
-                            "history empty-drain NOT confirmed current: frontier=\(emptyFrontierCandidateUnix ?? 0) pages=\(reportedRangePages ?? -1) strapNewest=\(reportedStrapNewest ?? 0)"
+                            "history empty-drain NOT confirmed current: rangeConfirmed=\(rangePreflightConfirmed) frontier=\(emptyFrontierCandidateUnix ?? 0) pages=\(reportedRangePages ?? -1) strapNewest=\(reportedStrapNewest ?? 0)"
                         )
                     }
                     self.updateHistoryResearchAvailability()

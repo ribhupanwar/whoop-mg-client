@@ -93,51 +93,91 @@ final class HistoryProgressTests: XCTestCase {
     func testEmptyDrainRecentFrontierConfirmationRequiresRecentFrontierClockAndZeroBacklog() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let recent = Int(now.timeIntervalSince1970) - 1800
-        let stale = Int(now.timeIntervalSince1970) - 72 * 3600
+        let thirtySixHoursOld = Int(now.timeIntervalSince1970) - 36 * 3600
+        let futureFrontier = Int(now.timeIntervalSince1970) + 1800
 
         XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: true,
             generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
-            durableFrontierUnix: recent
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
         ))
-        // Stale or absent durable frontier must never confirm up-to-date.
+        // OpenStrap kDrainedEmptyGapSec (300s) allows small clock/buffer lead <= 300s.
+        XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent + 240, durableFrontierUnix: recent
+        ))
+        // A 36-hour-old archive or absent/future frontier must never confirm up-to-date.
         XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: true,
             generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
-            durableFrontierUnix: stale
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: thirtySixHoursOld, durableFrontierUnix: thirtySixHoursOld
         ))
         XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: true,
             generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
-            durableFrontierUnix: nil
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: futureFrontier
         ))
-        // Contradictory backlog or clock/generation mismatch must reject.
         XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: true,
             generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 5, strapReportedNewestUnix: recent,
-            durableFrontierUnix: recent
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: nil
+        ))
+        // Missing range preflight correlation, missing pages, missing strap newest,
+        // or unauthenticated hardware must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: false, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: nil,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: nil, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: false, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        // Contradictory backlog or clock/generation mismatch or >300s strap lead must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 5,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
         ))
         XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: false,
             generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
-            durableFrontierUnix: recent
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
         ))
         XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: true,
             generationMatches: true, connectionMatches: false, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent,
-            durableFrontierUnix: recent
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
         ))
         XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
             now: now, completed: true, persistClean: true, integrityClean: true,
             generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
-            authenticated: true, reportedPages: 0, strapReportedNewestUnix: recent + 300,
-            durableFrontierUnix: recent
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent + 301, durableFrontierUnix: recent
         ))
     }
 
