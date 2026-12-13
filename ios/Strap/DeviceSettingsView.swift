@@ -409,7 +409,7 @@ struct DeviceSettingsView: View {
                     percent: reading.percent,
                     isCharging: band.chargingPresentation,
                     observedAt: reading.observedAt,
-                    deviceID: band.preferredBandID?.uuidString ?? band.serialNumber ?? "default-band"
+                    deviceID: band.preferredBandID ?? band.serialNumber ?? "default-band"
                 ))
             }
         }

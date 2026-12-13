@@ -176,7 +176,7 @@ final class AppStore: ObservableObject {
             .sink { [weak self] fresh in
                 guard let self else { return }
                 if !self.isPreview, let observedAt = self.band.batteryObservedAt {
-                    let deviceID = self.band.preferredBandID?.uuidString ?? self.band.serialNumber ?? "default-band"
+                    let deviceID = self.band.preferredBandID ?? self.band.serialNumber ?? "default-band"
                     BatteryIntelligenceStore.shared.record(
                         percent: fresh,
                         isCharging: self.band.isCharging,
