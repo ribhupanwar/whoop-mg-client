@@ -40,7 +40,7 @@ struct BandBatteryCachedReading: Codable, Equatable {
 /// an evidence window that expired left the UI with nothing to say about the last
 /// reported level. This cache records only readings `BandLink` already published,
 /// with their own timestamps, and never invents one.
-@MainActor
+/// All updates arrive on the main queue (`attach` hops there before reading the band).
 final class BandBatteryReadingCache: ObservableObject {
     static let shared = BandBatteryReadingCache()
     static let defaultsKey = "strap.band.battery_last_reading.v1"

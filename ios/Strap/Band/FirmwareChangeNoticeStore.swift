@@ -43,7 +43,7 @@ enum FirmwareChangeNoticePolicy {
     }
 }
 
-@MainActor
+/// All updates arrive on the main queue (`attach` hops there before reading the band).
 final class FirmwareChangeNoticeStore: ObservableObject {
     static let shared = FirmwareChangeNoticeStore()
     static let defaultsKey = "strap.band.firmware_change_record.v1"
