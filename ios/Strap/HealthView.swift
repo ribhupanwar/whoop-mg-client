@@ -686,6 +686,11 @@ struct HealthView: View {
                 Text("V22 latest tag: \(tagged.tag) (\(tagged.known ? "known tag" : "unknown tag")) · unknown frames: \(deep.unknownV22Frames)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if let activityReference = deep.taggedActivityReference {
+                    Text(activityReference.diagnosticSummary)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let count = tagged.windowCount {
                     Text("R22 typed optical windows: \(count) · ambiguous: \(tagged.ambiguousWindowCount ?? 0)")
                         .font(StrapTypography.body(12))

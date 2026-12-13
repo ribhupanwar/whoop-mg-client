@@ -336,6 +336,7 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var optical: Optical?
     private(set) var motion: Motion?
     private(set) var tagged: Tagged?
+    private(set) var taggedActivityReference: FirmwareActivityWireReference?
     private(set) var pip: PIP?
 
     /// Called only for validated historical frame routes. Returns true for
@@ -408,6 +409,7 @@ struct NativeDeepTelemetry: Equatable {
             v22Frames += 1
             if !record.hasKnownLayout { unknownV22Frames += 1 }
             if tagged.map({ record.header.unix >= $0.unix }) ?? true {
+                taggedActivityReference = FirmwareActivityWireReference.read(record)
                 let queued = record.queuedOptical
                 let fields = record.taggedFields
                 let accelRMSG = fields.flatMap { f -> Double? in
