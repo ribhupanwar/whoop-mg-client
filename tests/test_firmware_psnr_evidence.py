@@ -22,6 +22,17 @@ class FirmwarePSNRTests(unittest.TestCase):
         self.assertIsNone(obs.a_available)
         self.assertEqual(obs.b_available, 127)
 
+    def test_captured_console_prefix_shape(self):
+        # Prefix shape observed in CRC-valid owner archive console lines.
+        # The pSNR values here are synthetic, not a captured pSNR observation.
+        obs = parse_psnr(" 54, 144754639: SIGPROC: pSNR A -17, pSNR B 33, hr_switching_state 2")
+        self.assertEqual((obs.prefix_id_raw, obs.clock_raw, obs.a_raw, obs.b_raw),
+                         (54, 144754639, -17, 33))
+        self.assertIsNone(parse_psnr(message(1, 2)).prefix_id_raw)
+        self.assertIsNone(parse_psnr("4294967296, " + message(1, 2).strip()))
+        self.assertIsNone(parse_psnr("54, " + message(1, 2).replace("123456", "18446744073709551616").strip()))
+        self.assertIsNone(parse_psnr("54, 123: BLE: pSNR A 1, pSNR B 2, hr_switching_state 0"))
+
     def test_scope_and_invalid_values(self):
         for bad in (message(-129, 0), message(0, 128), message(1, 2, 256),
                     message(1, 2).replace("123456", "18446744073709551616"),
