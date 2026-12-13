@@ -42,11 +42,39 @@ struct V18FirmwareReferenceEvidence: Equatable, Codable {
 
     private(set) var zeroFill: ZeroFillEvidence? = nil
 
+    /// Reference 50.41.1.0 strap-fit classifier output, not a sleep stage
+    /// or a calibrated fit score. A different firmware can disagree.
+    struct StrapFitEvidence: Equatable, Codable {
+        private(set) var frames = 0
+        private(set) var countsByCode: [Int: Int] = [:]
+        private(set) var code2WithStatusBit11 = 0
+        private(set) var code2WithoutStatusBit11 = 0
+        private(set) var otherCodeWithStatusBit11 = 0
+
+        mutating func observe(_ inner: [UInt8]) {
+            frames += 1
+            let code = Int((inner[73] >> 2) & 3)
+            let bit11 = inner[25] & 0x08 != 0
+            countsByCode[code, default: 0] += 1
+            if code == 2 {
+                if bit11 { code2WithStatusBit11 += 1 }
+                else { code2WithoutStatusBit11 += 1 }
+            } else if bit11 {
+                otherCodeWithStatusBit11 += 1
+            }
+        }
+    }
+
+    // Independent denominator for older exports, and no acceptance gate.
+    private(set) var strapFit: StrapFitEvidence? = nil
+
     mutating func observe(_ inner: [UInt8]) {
         guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return }
         frames += 1
         if zeroFill == nil { zeroFill = ZeroFillEvidence() }
         zeroFill?.observe(inner)
+        if strapFit == nil { strapFit = StrapFitEvidence() }
+        strapFit?.observe(inner)
         if (inner[27] >> 5) & 3 == (inner[73] >> 4) & 3 {
             sleepStateWordMatches += 1
         }
