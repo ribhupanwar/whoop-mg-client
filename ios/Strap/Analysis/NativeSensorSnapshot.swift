@@ -486,6 +486,7 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var v22Frames = 0
     private(set) var unknownV22Frames = 0
     private(set) var v22WriterCoverage = V22WriterCoverage()
+    private(set) var v22ReferenceOpticalCoverage = V22ReferenceOpticalCoverage()
     private(set) var v26Frames = 0
     private(set) var v26Non25HzFrames = 0
     var hasAnyRecords: Bool {
@@ -566,6 +567,7 @@ struct NativeDeepTelemetry: Equatable {
         } else if let record = Gen5V22Record.decode(inner) {
             v22Frames += 1
             v22WriterCoverage.record(record)
+            v22ReferenceOpticalCoverage.record(inner)
             if !record.hasKnownLayout { unknownV22Frames += 1 }
             if tagged.map({ record.header.unix >= $0.unix }) ?? true {
                 let queued = record.queuedOptical

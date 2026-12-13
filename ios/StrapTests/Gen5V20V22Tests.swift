@@ -365,6 +365,29 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(Gen5V22Record.decode(bytes))
     }
 
+    func testNativeDeepTelemetryRetainsSeparateR22ReferenceStatusCoverage() throws {
+        var inner = [UInt8](repeating: 0, count: 176)
+        inner[0] = 0x2F; inner[1] = 22; inner[7] = 20; inner[13] = 3
+        // The reference writer leaves these halfwords unwritten. Legacy
+        // decoding still observes both; the separate reference view must not.
+        inner[65] = 0x00; inner[66] = 0x80
+        inner[117] = 0xFF; inner[118] = 0x7F
+        inner[122] = 0x40
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(inner))
+        XCTAssertEqual(deep.v22Frames, 1)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.observations, 1)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.writtenPositions, 48)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.unambiguousPrefixPositions, 48)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.byTag[3]?.statusCodeCounts, [2: 1])
+        XCTAssertEqual(deep.tagged?.ambiguousWindowCount, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 2)
+        inner[14] = 1
+        XCTAssertTrue(deep.ingest(inner))
+        XCTAssertEqual(deep.v22Frames, 2)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.observations, 1)
+    }
+
     func testFirmwareTag3CandidateExcludesUnwrittenRailWords() throws {
         var bytes = [UInt8](repeating: 0, count: 176)
         bytes[0] = 47

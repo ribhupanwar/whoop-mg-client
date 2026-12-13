@@ -728,6 +728,20 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            let referenceOptical = deep.v22ReferenceOpticalCoverage
+            if referenceOptical.observations > 0 {
+                Text("R22 reference writer 50.41.1.0: \(referenceOptical.unambiguousPrefixPositions)/\(referenceOptical.writtenPositions) unambiguous prefix positions · \(referenceOptical.ambiguousWindows) rail-ambiguous windows · \(referenceOptical.observations) observations · firmware equivalence unverified")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                ForEach(referenceOptical.byTag.keys.sorted(), id: \.self) { tag in
+                    if let coverage = referenceOptical.byTag[tag] {
+                        let counts = (0...3).map { String(coverage.statusCodeCounts[UInt8($0)] ?? 0) }.joined(separator: "/")
+                        Text("R22 tag-\(tag) internal status bits 29–30 (0/1/2/3): \(counts) · not sleep stages")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                }
+            }
             if writer.tag3Frames > 0 {
                 Text("R22 tag-3 reference writer (50.41.1.0): \(writer.tag3Frames) observations · \(writer.tag3WriterCandidateSamples) candidate positions · other slots nonzero/rail: \(writer.tag3UnwrittenNonzeroWords)/\(writer.tag3UnwrittenRailWords) · version unverified")
                     .font(StrapTypography.body(12))
