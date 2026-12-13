@@ -263,6 +263,55 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(Gen5V22Record.decode(bytes))
     }
 
+    func testFirmwareTag6RawWordsAndCounters() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[7] = 20
+        bytes[13] = 6
+        bytes[15] = 0xEF
+        bytes[16] = 0xBE
+        bytes[17] = 0xA2
+        let axes: [[Int16]] = [
+            (-12...12).map { Int16($0) },
+            (100..<125).map { Int16($0) },
+            [Int16.min, Int16.max] + Array(repeating: 0, count: 23)
+        ]
+        for (start, axis) in zip([18, 68, 118], axes) {
+            for (index, value) in axis.enumerated() {
+                let raw = UInt16(bitPattern: value)
+                bytes[start + 2 * index] = UInt8(truncatingIfNeeded: raw)
+                bytes[start + 2 * index + 1] = UInt8(truncatingIfNeeded: raw >> 8)
+            }
+        }
+        bytes.replaceSubrange(168..<176, with: [4, 9, 21, 0xAB, 0xFE, 0, 0xA5, 0x5A])
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let fields = try XCTUnwrap(record.tag6WireFields)
+        XCTAssertEqual(fields.prefixHalfwordRaw, 0xBEEF)
+        XCTAssertEqual(fields.prefixByteRaw, 0xA2)
+        XCTAssertEqual(fields.accelerationAxesRaw, axes)
+        XCTAssertEqual(fields.axisActivityCountersRaw, [4, 9, 21])
+        XCTAssertEqual(fields.suffixByteRaw, 0xAB)
+        XCTAssertEqual(fields.suffixHalfwordRaw, 0xFE)
+        XCTAssertTrue(fields.suffixHighByteZero)
+        XCTAssertEqual(fields.opaqueTail, [0xA5, 0x5A])
+        XCTAssertEqual(record.rawBody, Array(bytes[13...]))
+        XCTAssertEqual(record.taggedFields?.accelerationAxesG,
+                       axes.map { $0.map { Double($0) / 4096.0 } })
+
+        bytes[173] = 0xAB
+        let other = try XCTUnwrap(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        XCTAssertEqual(other.suffixHalfwordRaw, 0xABFE)
+        XCTAssertFalse(other.suffixHighByteZero)
+        XCTAssertEqual(other.opaqueTail, [0xA5, 0x5A])
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        bytes[14] = 0
+        bytes[13] = 5
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        XCTAssertNil(Gen5V22Record.decode(Array(bytes.dropLast())))
+    }
+
     func testGen5V26IncludesAccelDeltaG() {
         var bytes = [UInt8](repeating: 0, count: 76)
         bytes[0] = 0x2F
