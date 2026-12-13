@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 FIRMWARE_SHA256 = "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80"
 _LINE = re.compile(
-    r"(?:(?P<clock>[0-9]{1,20}):[ \t]*)?"
+    r"(?:(?:(?P<prefix_id>[0-9]{1,10}),[ \t]*)?(?P<clock>[0-9]{1,20}):[ \t]*)?"
     r"SIGPROC: pSNR A (?P<a>-?[0-9]{1,3}), pSNR B (?P<b>-?[0-9]{1,3}), "
     r"hr_switching_state (?P<state>[0-9]{1,3})"
 )
@@ -25,6 +25,7 @@ class PSNRLogEvidence:
     a_raw: int
     b_raw: int
     switching_state_raw: int
+    prefix_id_raw: int | None = None
 
     @property
     def a_available(self) -> int | None:
@@ -44,11 +45,14 @@ def parse_psnr(line: str) -> PSNRLogEvidence | None:
         return None
     a, b, state = (int(m[k]) for k in ("a", "b", "state"))
     clock = int(m["clock"]) if m["clock"] is not None else None
+    prefix_id = int(m["prefix_id"]) if m["prefix_id"] is not None else None
+    if prefix_id is not None and prefix_id > 0xFFFFFFFF:
+        return None
     if not (-128 <= a <= 127 and -128 <= b <= 127 and 0 <= state <= 255):
         return None
     if clock is not None and clock > 0xFFFFFFFFFFFFFFFF:
         return None
-    return PSNRLogEvidence(clock, a, b, state)
+    return PSNRLogEvidence(clock, a, b, state, prefix_id)
 
 
 @dataclass(frozen=True)
