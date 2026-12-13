@@ -49,6 +49,25 @@ def experiment(baseline=None, enabled=None):
             *policy(128, 6, 2), marker("r22_restore_end"), marker("session_end")]
 
 
+def history_marker(subtype, count=0, token=b"12345678"):
+    inner = bytearray(24)
+    inner[:3] = bytes((49, 0, subtype))
+    struct.pack_into("<I", inner, 9, count)
+    inner[13:21] = token
+    return wire(bytes(inner))
+
+
+def range_exchange(seq, *, read=8, write=10, trim=7, total=100, newest=1797191594):
+    body = struct.pack("<B16I", 1, 0, read, write, trim, 1, total, 3, 97,
+                       1797191500, 0, 1797191500, 0, 1797191501, 0, newest, 0)
+    return [
+        {"type": "command_tx", "seq": seq, "opcode": 34,
+         "frame": build_frame(bytes((35, seq, 34, 0))).hex()},
+        wire(bytes((36, 1, 34, seq, 2)), COMMAND),
+        wire(bytes((36, 2, 34, seq, 1)) + body, COMMAND),
+    ]
+
+
 def run(rows, **kwargs):
     return audit_lines((json.dumps(row) for row in rows), **kwargs)
 
@@ -116,6 +135,71 @@ class R22ExperimentAuditTests(unittest.TestCase):
         self.assertEqual(result["problems"]["archive_tracking_limit"], 1)
         self.assertFalse(result["complete_experiment_evidence"])
         self.assertFalse(run(experiment()[:-1])["complete_experiment_evidence"])
+
+    def test_end_token_repeats_and_archive_progress(self):
+        rows = experiment()
+        for phase in ("baseline", "enabled"):
+            pos = next(i for i, r in enumerate(rows) if r.get("marker") == "r22_peek_end"
+                       and r.get("phase") == phase)
+            rows[pos:pos] = [history_marker(2, 1), history_marker(2, 1),
+                             history_marker(1), history_marker(2, 1)]
+        result = run(rows)
+        self.assertTrue(result["same_observed_end_count_token_set"])
+        for phase in ("baseline", "enabled"):
+            self.assertEqual(result["history_end_by_phase"][phase], {
+                "observations": 3, "distinct_count_token_pairs": 1,
+                "declared_counts": [1], "repeats_without_intervening_archive_or_start": 1,
+            })
+        self.assertFalse(result["physical_cursor_advancement_verified"])
+
+    def test_different_end_token_is_not_equal(self):
+        rows = experiment()
+        for phase, token in (("baseline", b"12345678"), ("enabled", b"87654321")):
+            pos = next(i for i, r in enumerate(rows) if r.get("marker") == "r22_peek_end"
+                       and r.get("phase") == phase)
+            rows.insert(pos, history_marker(2, 1, token))
+        self.assertFalse(run(rows)["same_observed_end_count_token_set"])
+
+    def test_correlated_range_before_enable_not_cursor_proof(self):
+        rows = experiment()
+        pos = next(i for i, r in enumerate(rows) if r.get("marker") == "r22_enabled_window")
+        rows[pos:pos] = range_exchange(40)
+        result = run(rows)
+        self.assertTrue(result["complete_experiment_evidence"])
+        self.assertEqual(len(result["range_snapshots"]), 1)
+        self.assertEqual(result["range_snapshots"][0]["stage"], "between")
+        self.assertEqual(result["range_snapshots"][0]["pages_behind"], 3)
+        self.assertEqual(result["range_issues"], {})
+        self.assertFalse(result["physical_cursor_advancement_verified"])
+
+    def test_range_response_without_request_or_invalid_page(self):
+        rows = experiment()
+        pos = next(i for i, r in enumerate(rows) if r.get("marker") == "r22_enabled_window")
+        rows[pos:pos] = [range_exchange(40)[-1], *range_exchange(41, read=100)]
+        result = run(rows)
+        self.assertEqual(result["range_snapshots"], [])
+        self.assertEqual(result["range_issues"], {"uncorrelated_range_response": 1,
+                                                  "unqualified_range_body": 1})
+
+    def test_range_request_cannot_cross_phase_boundary(self):
+        rows = experiment()
+        pos = next(i for i, r in enumerate(rows) if r.get("marker") == "r22_enabled_window")
+        exchange = range_exchange(40)
+        rows[pos:pos] = exchange[:2]
+        rows.insert(pos+3, exchange[2])
+        result = run(rows)
+        self.assertEqual(result["range_snapshots"], [])
+        self.assertEqual(result["range_issues"], {"unanswered_range_requests": 1,
+                                                  "uncorrelated_range_response": 1})
+
+    def test_history_result_disqualifies_nontrim_experiment(self):
+        rows = experiment()
+        pos = next(i for i, r in enumerate(rows) if r.get("marker") == "r22_peek_end")
+        rows.insert(pos, {"type": "command_tx", "seq": 40, "opcode": 23,
+                          "frame": build_frame(bytes((35, 40, 23)) + b"12345678").hex()})
+        result = run(rows)
+        self.assertEqual(result["history_result_requests"], 1)
+        self.assertFalse(result["complete_experiment_evidence"])
 
     def test_unknown_direction_and_mirror_only_do_not_count(self):
         rows = experiment(enabled=[])

@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from whoop.framing import FrameReassembler, parse_frame, OUTBOUND_MARKER
+from whoop.data_range import decode_data_range_response
 from whoop.r22_reference_policy import MASTER_KEY, PIP_KEY, V8_KEY, PREFERENCE_ORDER
 
 SUFFIX = "-cce1-4033-93ce-002d5875f58a"
@@ -48,12 +49,25 @@ class ExperimentAudit:
         self.cutoff = None
         self.enable_at_window = False
         self.restored_at_marker = False
+        # Supplemental wire evidence, not a durable import receipt.
+        self.history_generation = Counter()
+        self.history_ends = {p: Counter() for p in self.archived}
+        self.last_end = {}
+        self.end_repeats = Counter()
+        self.range_pending = {}
+        self.range_seen = set()
+        self.ranges = []
+        self.range_issues = Counter()
+        self.history_result_requests = 0
 
     def retire(self):
         for reader in self.readers.values():
             if reader.pending:
                 self.problems["abandoned_partial_bytes"] += reader.pending
         self.readers.clear()
+        if self.range_pending:
+            self.range_issues["unanswered_range_requests"] += len(self.range_pending)
+            self.range_pending.clear()
         if self.pending:
             self.problems["unanswered_policy_commands"] += len(self.pending)
             self.pending.clear()
@@ -99,6 +113,19 @@ class ExperimentAudit:
             self.problems["bad_command_frame"] += 1
             return
         op, seq = inner[2], inner[1]
+        if op == 23:
+            # A nontrimming experiment cannot issue HISTORY_RESULT.
+            self.history_result_requests += 1
+            self.problems["unexpected_history_result_request"] += 1
+            return
+        if op == 34:
+            if (self.stage in ("outside", "done") or len(inner) != 4 or inner[3] != 0
+                    or seq in self.range_seen or len(self.range_seen) >= 32):
+                self.range_issues["unqualified_range_request"] += 1
+                return
+            self.range_seen.add(seq)
+            self.range_pending[seq] = self.stage
+            return
         if op not in (120, 128):
             return
         key = KEYS.get(inner[4:36])
@@ -120,7 +147,38 @@ class ExperimentAudit:
             return
         self.pending[token] = (key, value)
 
+    def range_response(self, inner):
+        seq, status = inner[3], inner[4]
+        if self.range_pending.get(seq) != self.stage:
+            self.range_issues["uncorrelated_range_response"] += 1
+            return
+        if status == 2:
+            return  # PENDING is not a snapshot
+        self.range_pending.pop(seq)
+        if status != 1:
+            self.range_issues["range_not_successful"] += 1
+            return
+        body = inner[5:]
+        decoded = (decode_data_range_response(body)
+                   if len(body) == 67 and not any(body[65:]) else None)
+        if (decoded is None or decoded.total_pages <= 0 or
+                any(p >= decoded.total_pages for p in
+                    (decoded.read_page, decoded.write_page, decoded.trim_page))):
+            self.range_issues["unqualified_range_body"] += 1
+            return
+        self.ranges.append({
+            "stage": self.stage, "read_page": decoded.read_page,
+            "write_page": decoded.write_page, "trim_page": decoded.trim_page,
+            "wrap_count": decoded.wrap_count, "total_pages": decoded.total_pages,
+            "pages_behind": decoded.pages_behind,
+            "newest_at_or_after_estimated_cutoff": None,
+            "_newest_unix": decoded.newest_unix,
+        })
+
     def response(self, inner):
+        if len(inner) >= 5 and inner[0] in (36, 38) and inner[2] == 34:
+            self.range_response(inner)
+            return
         if len(inner) < 5 or inner[0] not in (36, 38) or inner[2] not in (120, 128):
             return
         op = inner[2]
@@ -146,8 +204,28 @@ class ExperimentAudit:
         if phase not in self.archived:
             return
         self.types[phase][inner[0]] += 1
+        if inner[0] == 49 and len(inner) >= 3:
+            if inner[2] == 1:
+                self.history_generation[phase] += 1
+            elif inner[2] == 2:
+                if len(inner) < 21:
+                    self.problems["short_history_end"] += 1
+                    return
+                count = int.from_bytes(inner[9:13], "little")
+                key = (inner[13:21], count)
+                ends = self.history_ends[phase]
+                if key not in ends and len(ends) >= self.max_archived:
+                    self.problems["history_end_tracking_limit"] += 1
+                    return
+                ends[key] += 1
+                current = (key, self.history_generation[phase])
+                if self.last_end.get(phase) == current:
+                    self.end_repeats[phase] += 1
+                self.last_end[phase] = current
+            return
         if inner[0] not in (47, 48, 50):
             return
+        self.history_generation[phase] += 1
         if len(self.archived[phase]) >= self.max_archived:
             self.problems["archive_tracking_limit"] += 1
             return
@@ -213,6 +291,13 @@ class ExperimentAudit:
                    "new_r18_after_estimated_cutoff_no_r22" if fresh[18] else
                    "inconclusive_stale_history_replay" if repeated else
                    "inconclusive_no_new_qualified_r18_r22")
+        end_sets = {p: set(v) for p, v in self.history_ends.items()}
+        ranges = []
+        for snapshot in self.ranges:
+            entry = {k: v for k, v in snapshot.items() if k != "_newest_unix"}
+            if self.cutoff is not None and snapshot["_newest_unix"] is not None:
+                entry["newest_at_or_after_estimated_cutoff"] = snapshot["_newest_unix"] >= self.cutoff
+            ranges.append(entry)
         return {"outcome": outcome, "complete_experiment_evidence": complete,
                 "stored_master_enable_confirmed": complete and self.enable_at_window,
                 "stored_master_restoration_confirmed": complete and self.restored_at_marker,
@@ -226,6 +311,16 @@ class ExperimentAudit:
                 "new_distinct_at_or_after_estimated_cutoff": dict(fresh),
                 "estimated_cutoff_present": self.cutoff is not None,
                 "band_clock_alignment_verified": False, "effective_policy_verified": False,
+                "history_end_by_phase": {p: {
+                    "observations": sum(v.values()), "distinct_count_token_pairs": len(v),
+                    "declared_counts": sorted({key[1] for key in v}),
+                    "repeats_without_intervening_archive_or_start": self.end_repeats[p],
+                } for p, v in self.history_ends.items()},
+                "same_observed_end_count_token_set": bool(end_sets["baseline"])
+                    and end_sets["baseline"] == end_sets["enabled"],
+                "history_result_requests": self.history_result_requests,
+                "range_snapshots": ranges, "range_issues": dict(self.range_issues),
+                "physical_cursor_advancement_verified": False,
                 "problems": issues}
 
 
