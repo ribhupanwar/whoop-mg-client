@@ -35,3 +35,25 @@ cases passed; all 256 byte values, unknown/missing values, duplicate/wear
 conflicts and Codable roundtrip covered. The four exact locally tested
 Git blob hashes are checked before publication. Full native and archive
 integration tests await CI. No physical validation or merge claim.
+
+## Additional producer control-flow checks
+
+The same pinned image clears five diagnostic slots at entry 0x605d8..0x605e0.
+At 0x606a4..0x606cc and 0x607ca..0x607f0, 0x10 indicates either internal
+count-like result word is zero; 0x20 and 0x80 follow separate group status
+bytes. 0x04 follows a combined internal-byte/halfword condition and a hold
+counter initialized to four. On otherwise-clear subsequent calls at
+0x60806..0x60812 that counter decrements and still sets 0x04. These are
+producer calls, not seconds. A floating threshold controls 0x08, but the
+0x04 path clears it at 0x60792..0x60794. The nonzero OR of the slots overrides
+candidate/fallback output at 0x60796..0x607b8.
+
+Preserve all 31 raw mask-family combinations, including the eight with
+both 0x04 and 0x08. The native unique-worn-second census and Python raw
+occurrence audit count individual raw flags and the pinned-reference
+inconsistency separately. No new validity gate, fault name, physiological
+formula, measurement, or firmware-provenance assertion. Legacy native
+censuses decode with absent flag counts rather than invented zeros.
+Hardware-free standalone Swift and Python checks passed for all 256 bytes,
+mask counts, native replay/conflict/wear handling and legacy Codable. Full
+application integration, retained physical capture, and CI remain pending.

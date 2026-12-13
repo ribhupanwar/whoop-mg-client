@@ -19,6 +19,42 @@ final class V18OxygenWriterCensusTests: XCTestCase {
         XCTAssertEqual(Evidence.classify(0xC0), .opaque)
     }
 
+    func testRawDiagnosticBitsAndLegacyCensus() throws {
+        typealias Evidence = V18OxygenWriterCensus
+        let rows = (0...255).map { Evidence.Observation(unix: $0, raw: $0, wearing: true) }
+        let census = Evidence(observations: rows)
+        let flags = try XCTUnwrap(census.diagnosticFlags)
+        XCTAssertEqual(census.diagnosticMaskSeconds, 31)
+        XCTAssertEqual(census.numericCandidateSeconds, 31)
+        XCTAssertEqual(census.ambiguous98Seconds, 1)
+        XCTAssertEqual([flags.bit04, flags.bit08, flags.bit10, flags.bit20, flags.bit80],
+                       Array(repeating: 16, count: 5))
+        XCTAssertEqual(flags.referenceInconsistent0408, 8)
+        let replay = Evidence(observations: [
+            .init(unix: 1, raw: 0x0C, wearing: true),
+            .init(unix: 1, raw: 0x0C, wearing: true),
+            .init(unix: 2, raw: 0x84, wearing: true),
+            .init(unix: 2, raw: 0x88, wearing: true),
+            .init(unix: 3, raw: 0x0C, wearing: false),
+            .init(unix: 4, raw: 98, wearing: true),
+            .init(unix: 5, raw: 0xC0, wearing: true)
+        ])
+        XCTAssertEqual(replay.diagnosticMaskSeconds, 1)
+        XCTAssertEqual(replay.conflictingSeconds, 1)
+        XCTAssertEqual(replay.diagnosticFlags?.referenceInconsistent0408, 1)
+        XCTAssertEqual(replay.diagnosticFlags?.bit04, 1)
+        XCTAssertEqual(replay.diagnosticFlags?.bit08, 1)
+        let encoded = try JSONEncoder().encode(census)
+        XCTAssertEqual(try JSONDecoder().decode(Evidence.self, from: encoded), census)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "diagnosticFlags")
+        let old = try JSONDecoder().decode(Evidence.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.diagnosticFlags)
+        XCTAssertEqual(old.diagnosticMaskSeconds, 31)
+        XCTAssertFalse(old.diagnosticText.contains("04+08"))
+        XCTAssertTrue(census.diagnosticText.contains("04+08 inconsistent with pinned writer: 8"))
+    }
+
     func testReplayConflictWearAndMissingCounts() throws {
         typealias Evidence = V18OxygenWriterCensus
         typealias Observation = Evidence.Observation

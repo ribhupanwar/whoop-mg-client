@@ -21,6 +21,32 @@ struct V18OxygenWriterCensus: Equatable, Codable {
         }
     }
 
+    /// Raw flag counts, not named sensor faults. Bit 0x04 clears 0x08 in
+    /// the pinned 50.41.1.0 producer; a combined value is retained as
+    /// reference-inconsistent evidence, not rejected as invalid telemetry.
+    struct DiagnosticFlags: Equatable, Codable {
+        private(set) var bit04 = 0
+        private(set) var bit08 = 0
+        private(set) var bit10 = 0
+        private(set) var bit20 = 0
+        private(set) var bit80 = 0
+        private(set) var referenceInconsistent0408 = 0
+
+        mutating func observe(_ raw: Int) {
+            guard V18OxygenWriterCensus.classify(raw) == .diagnosticMask else { return }
+            if raw & 0x04 != 0 { bit04 += 1 }
+            if raw & 0x08 != 0 { bit08 += 1 }
+            if raw & 0x10 != 0 { bit10 += 1 }
+            if raw & 0x20 != 0 { bit20 += 1 }
+            if raw & 0x80 != 0 { bit80 += 1 }
+            if raw & 0x0C == 0x0C { referenceInconsistent0408 += 1 }
+        }
+
+        var diagnosticText: String {
+            "Raw masks 04/08/10/20/80: \(bit04)/\(bit08)/\(bit10)/\(bit20)/\(bit80); 04+08 inconsistent with pinned writer: \(referenceInconsistent0408)."
+        }
+    }
+
     struct Observation: Equatable {
         let unix: Int
         let raw: Int?
@@ -42,6 +68,8 @@ struct V18OxygenWriterCensus: Equatable, Codable {
     private(set) var unavailableSeconds = 0
     private(set) var missingSeconds = 0
     private(set) var conflictingSeconds = 0
+    // nil distinguishes older saved censuses from a new zero-count census.
+    private(set) var diagnosticFlags: DiagnosticFlags? = nil
 
     /// Count unique seconds within the caller's selected session. Exact
     /// repeats do not count twice. Conflicting raw bytes or wear states
@@ -57,6 +85,7 @@ struct V18OxygenWriterCensus: Equatable, Codable {
                 slots[observation.unix] = Slot(first: observation, hasWear: observation.wearing)
             }
         }
+        var flags = DiagnosticFlags()
         for slot in slots.values where slot.hasWear {
             observedSeconds += 1
             if slot.conflicting {
@@ -71,13 +100,17 @@ struct V18OxygenWriterCensus: Equatable, Codable {
                 numericCandidateSeconds += 1
                 ambiguous98Seconds += 1
             case .rangeDiagnostic: rangeDiagnosticSeconds += 1
-            case .diagnosticMask: diagnosticMaskSeconds += 1
+            case .diagnosticMask:
+                diagnosticMaskSeconds += 1
+                if let raw = slot.first.raw { flags.observe(raw) }
             case .opaque: opaqueSeconds += 1
             }
         }
+        diagnosticFlags = flags
     }
 
     var diagnosticText: String {
-        "Raw R18 worn-candidate seconds: \(numericCandidateSeconds) (\(ambiguous98Seconds) code 98, computed/fallback ambiguous); range codes \(rangeDiagnosticSeconds), mask codes \(diagnosticMaskSeconds), opaque \(opaqueSeconds), absent/missing \(unavailableSeconds + missingSeconds), conflicts \(conflictingSeconds). These are raw counts, not qualified optical windows."
+        let summary = "Raw R18 worn-candidate seconds: \(numericCandidateSeconds) (\(ambiguous98Seconds) code 98, computed/fallback ambiguous); range codes \(rangeDiagnosticSeconds), mask codes \(diagnosticMaskSeconds), opaque \(opaqueSeconds), absent/missing \(unavailableSeconds + missingSeconds), conflicts \(conflictingSeconds). These are raw counts, not qualified optical windows."
+        return diagnosticFlags.map { summary + " " + $0.diagnosticText } ?? summary
     }
 }

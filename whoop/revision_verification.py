@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .accuracy.v18_oxygen_writer import classify_v18_oxygen_writer
+from .accuracy.v18_oxygen_writer import classify_v18_oxygen_writer, v18_oxygen_writer_flags
 from .framing import GEN5_PROFILE, FrameReassembler, pad_inner
 from .raw_pipeline_diagnostics import RawPipelineAudit, short_characteristic_name
 from .records import (
@@ -394,6 +394,8 @@ def _audit_sensor_availability(chain: RevisionChain, decoded: object) -> None:
         # Occurrence counts, including replay; not native unique-second counts.
         writer_kind = classify_v18_oxygen_writer(decoded.spo2_candidate_raw)
         chain.sensor_samples[f"r18_oxygen_writer_occurrences_{writer_kind}"] += 1
+        for flag in v18_oxygen_writer_flags(decoded.spo2_candidate_raw):
+            chain.sensor_samples[f"r18_oxygen_writer_occurrences_{flag}"] += 1
         return
     if revision == 16:
         samples = getattr(decoded, "samples", ())
