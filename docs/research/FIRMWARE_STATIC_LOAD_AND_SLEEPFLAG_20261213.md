@@ -1,0 +1,37 @@
+# Static firmware load and SLEEPFLAG evidence — 2026-12-13
+
+## Provenance and static mapping
+
+Pinned 50.41.1.0 expanded image SHA-256 74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80. Owner ran the read-only full-image map probe from PR #621. It returned one month-table candidate at file 0xc1efc, no truncated calendar matches, and all seven candidate log pointers printable, for runtime-minus-file delta 0x49000. Independent live bounded disassembly corroborates:
+
+- Calendar table bytes at file 0xc1efc match Gregorian ordinary/leap month lengths; absolute literal 0x10aefc minus file offset = 0x49000.
+- Reset vector 0x4a4d9 -> file 0x14d8. At 0x14d8..0x14de, literal loads from 0x1520 and 0x1524 yield 0xe000ed08 (VTOR) and 0x49200, store to VTOR and load SP from the vector table. The table is at file 0x200, exactly 0x49200 minus 0x49000. CPACR configuration, barriers, RAM initialization, zeroing and call to file 0x156c follow.
+- Exception vectors 0xeb4ed..0xeb56d resolve to file 0xa24ec..0xa256c, whose inspected handlers select MSP/PSP from EXC_RETURN and branch to a common handler. Repeated handler 0x4a541 resolves to file 0x1540. SysTick 0xe1b49 resolves to file 0x98b48, with a bounded call and return.
+- Raw literal matches for six reported sleep strings and nine PDAF strings agree with delta. Independently read the pools and executable PC-relative references, not just raw pointer occurrences.
+
+Static link/load relation is strongly corroborated for these code/data anchors: address = file offset + 0x49000. This is not execution on physical hardware, nor a complete section/RAM mapping. Do not set runtime_mapping_verified, manufacturer_authenticity_verified or installation_authorized to true. Preserve original base-zero Ghidra project; a separate correctly based project is needed for complete absolute xrefs and improved function recovery.
+
+## Internal sleep state — executable confirmation
+
+Complete Ghidra base-zero function 0x66bbc (static link address 0xafbbc) reads motion/position inputs and maintains state, counters and 5-/30-element windows. Exact call site 0x58bba in 0x58690 passes output struct +4. 0x59fe0 calls that parent from a larger region whose enclosing function was not recovered by the old import.
+
+File 0x66d1e..0x66d3c independently disassembled: load uint32, clear 0x60000000, conditionally set 0x20000000 from state bit 0 and 0x40000000 from state bit 1. The internal word preserves all other bits. The branch log literals and assigned state values give:
+
+| Internal code | Label | Encoded mask portion |
+| --- | --- | --- |
+| 0 | WAKE | 0x00000000 |
+| 1 | STILL | 0x20000000 |
+| 2 | SLEEP | 0x40000000 |
+| 3 | UP | 0x60000000 |
+
+Read exact transition strings at file offsets 0x10ad18, 0x10ad84, 0x10adef, 0x10ae5a, 0x10aec3, 0x10af2b. Their literals in the function (0x66ec0, 0x66ed0, 0x66ed8, 0x67064, 0x67074, 0x6707c) correspond to WAKE->STILL, STILL->SLEEP, STILL->WAKE, SLEEP->UP, UP->SLEEP, UP->WAKE. Unknown state fallback at 0x10af92 returns to WAKE. 5/30 windows are counts; their wall-clock cadence is not yet proven. These are coarse states, not REM/deep/light. No thresholds are transplanted.
+
+**Wire mapping remains unverified:** current Python and Swift R18 extract raw inner[73] bits 4-5. The firmware internal mask uses bits 29-30; there may be an intermediate repacking step. Existing handoff claims are not independent proof of that step. Do not relabel R18 or use this internal code for SleepDetect, SleepStager, recovery, or scores until serializer stores and matching-version physical evidence establish the wire mapping.
+
+## PDAF
+
+Complete decompilation at file 0x671c8 (static link 0xb01c8) includes prediction/update, variance and weighted residual/gain calculations and references the PDAF diagnostic strings. Its relation to specific optical/cardio/respiratory metrics, inputs, calibration and consumer reach is still unknown.
+
+## Research implementation
+
+tools/firmware_sleepflag_evidence.py decodes the verified internal word only, and parses the six complete SLEEPFLAG console transition formats to structured research evidence. Does not interpret truncated fragments or claim sleep-stage ground truth. Three synthetic unit tests passed independently; verify repository blob hashes and CI before merge. No changes to production physiological algorithms, BLE, firmware update, raw history or UI.
