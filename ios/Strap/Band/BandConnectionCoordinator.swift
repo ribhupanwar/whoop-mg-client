@@ -293,6 +293,7 @@ struct BandInitialNotificationRegistration {
     static let order = [BandUUID.commandFrom, BandUUID.memfault, BandUUID.data, BandUUID.events]
     private var earliestStart: Date?
     private var readyAfter: Date?
+    private var authenticationRetries: [CBUUID: Int] = [:]
     private(set) var pending: CBUUID?
     private(set) var optionalMemfaultFailed = false
     private(set) var ready = false
@@ -319,6 +320,16 @@ struct BandInitialNotificationRegistration {
         }
         ready = true
         return .ready
+    }
+
+    /// Only the outstanding required CCCD may retry. Keep it pending so
+    /// discovery callbacks cannot advance the serialized registration.
+    mutating func retryAuthentication(_ uuid: CBUUID, transient: Bool) -> TimeInterval? {
+        guard transient, pending == uuid,
+              uuid == BandUUID.commandFrom || uuid == BandUUID.data || uuid == BandUUID.events,
+              authenticationRetries[uuid, default: 0] < 2 else { return nil }
+        authenticationRetries[uuid, default: 0] += 1
+        return 1.5
     }
 
     @discardableResult
