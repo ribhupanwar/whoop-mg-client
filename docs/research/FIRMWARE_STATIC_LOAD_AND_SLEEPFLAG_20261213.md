@@ -35,3 +35,9 @@ Complete decompilation at file 0x671c8 (static link 0xb01c8) includes prediction
 ## Research implementation
 
 tools/firmware_sleepflag_evidence.py decodes the verified internal word only, and parses the six complete SLEEPFLAG console transition formats to structured research evidence. Does not interpret truncated fragments or claim sleep-stage ground truth. Three synthetic unit tests passed independently; verify repository blob hashes and CI before merge. No changes to production physiological algorithms, BLE, firmware update, raw history or UI.
+
+## Follow-up: tracker parent and rebase boundary
+
+Live xrefs to file 0x671c8 identify three unconditional call sites, 0x63cd0, 0x6427c, 0x64466, all inside file 0x636ec (static link address 0xac6ec). Complete 20,676-character decompilation recovered. It passes arrays of candidate values and associated weights/counts into the PDAF routine in three branches, checks tracker variance for NaN and nonpositive values, and produces an internal status word with conditional masks including 0x1, 0x8, 0x10, 0x100, 0x1000, 0x2000, 0x4000, 0x8000 and 0x10000000. These are internal conditions, not verified R18 wire masks or calibrated physiological measurements. The parent output and serializer remain to be traced.
+
+Live project status still shows imageBase=0 and 1828 functions. A separate raw BinaryLoader import with base 0x49000 and ARM:LE:32:Cortex is needed to recover absolute cross-references without overwriting the original analysis. The bridge exposes read-only firmware project queries, not project creation. No claim of completed rebased analysis or improved clinical accuracy.
