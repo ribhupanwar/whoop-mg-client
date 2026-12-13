@@ -390,6 +390,11 @@ struct DeviceSettingsView: View {
                                 .font(.footnote)
                                 .foregroundStyle(Color.appMuted)
                         }
+                        if let source = reading.sourceLabel {
+                            Text(source)
+                                .font(.footnote)
+                                .foregroundStyle(Color.appMuted)
+                        }
                     }
                     Spacer(minLength: 0)
                 }

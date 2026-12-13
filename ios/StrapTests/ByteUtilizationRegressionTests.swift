@@ -158,6 +158,50 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-LIVE-R17")[17], 2)
     }
 
+    // Live R16 must traverse the real BLE ingress and source-scoped archive.
+    func testLiveR16PersistenceAndSignalShape() throws {
+        let dir = try makeDir("LiveR16")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let sqliteURL = dir.appendingPathComponent("history.sqlite")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-LIVE-R16")
+        var idle = [UInt8](repeating: 0, count: 1572)
+        idle[0] = 0x2B; idle[1] = 16; idle[2] = 3
+        writeLE32(1, into: &idle, offset: 3)
+        writeLE32(1_769_000_010, into: &idle, offset: 7)
+        XCTAssertEqual(MGRawECGPacket.decodeVerifiedInner(idle)?.wireSignalShape, .empty)
+        var flat = idle
+        writeLE32(2, into: &flat, offset: 3)
+        writeLE32(1_769_000_011, into: &flat, offset: 7)
+        writeLE16(2, into: &flat, offset: 24)
+        flat.replaceSubrange(26..<32, with: [0, 0, 7, 0xC0, 0, 7])
+        XCTAssertEqual(MGRawECGPacket.decodeVerifiedInner(flat)?.wireSignalShape, .flatline)
+        var varying = flat
+        writeLE32(3, into: &varying, offset: 3)
+        writeLE32(1_769_000_012, into: &varying, offset: 7)
+        varying[31] = 8
+        XCTAssertEqual(MGRawECGPacket.decodeVerifiedInner(varying)?.wireSignalShape, .varying)
+        var malformed = varying
+        writeLE16(501, into: &malformed, offset: 24)
+        XCTAssertFalse(HistoryDatabase.isPersistableRevisionFrame(malformed))
+        for frame in [idle, flat, varying, malformed] {
+            band.feedDataInnerForTesting(frame)
+        }
+        band.flushLivePendingRevisionsForTesting()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts[16] == 3 })
+        XCTAssertEqual(band.nativeDeepTelemetry.rawECGFrames, 3)
+        XCTAssertNil(band.passiveECG)
+        let db = try HistoryDatabase(url: sqliteURL)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-LIVE-R16")[16], 3)
+        XCTAssertEqual(MGEcgPacket(samples: []).wireSignalShape, .empty)
+        XCTAssertEqual(MGEcgPacket(samples: [0, 0]).wireSignalShape, .flatline)
+        XCTAssertEqual(MGEcgPacket(samples: [4, 4]).wireSignalShape, .flatline)
+        XCTAssertEqual(MGEcgPacket(samples: [0, 1]).wireSignalShape, .varying)
+    }
+
     // 2. Live and historical V21 duplicates preserve transport provenance without conflict or consumer duplication
     func test02LiveAndHistoricalV21CrossTransportProvenanceAndDeduplication() throws {
         let dir = try makeDir("CrossV21")

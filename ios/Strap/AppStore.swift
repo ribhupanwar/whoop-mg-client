@@ -337,13 +337,13 @@ final class AppStore: ObservableObject {
         let recovery = currentNightValue(.recovery, on: now)
         let sleep = currentNightValue(.sleepPerformance, on: now)
         let strain = currentLocalStrain(on: now)
-        let battery = band.isConnected ? band.batteryPercent.flatMap { (0...100).contains($0) ? $0 : nil } : nil
+        let battery = band.batteryPresentation(at: now)
         let stress = band.stress
         let observed = stress.diagnostics?.lastUpdateUnix.map { Date(timeIntervalSince1970: Double($0)) }
         let snapshot = HealthWidgetSnapshot(dayKey: key, recovery: recovery, sleep: sleep,
-                                            strain: strain, battery: battery, savedAt: now,
+                                            strain: strain, battery: battery.percent, savedAt: now,
                                             stress: valid(stress.index, range: 0...3), stressObservedAt: observed,
-                                            batteryObservedAt: battery == nil ? nil : band.batteryObservedAt,
+                                            batteryObservedAt: battery.observedAt,
                                             hrv: vitals?.hrv, rhr: vitals?.rhr)
         let unchanged = lastSavedHealthWidgetSnapshot.map { prev in
             prev.dayKey == snapshot.dayKey && prev.recovery == snapshot.recovery &&
