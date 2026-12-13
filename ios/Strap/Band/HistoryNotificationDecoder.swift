@@ -1,0 +1,62 @@
+import Foundation
+
+/// One decoder and serial queue per transfer. Admission and delivery run on
+/// main. The worker owns the reassembler and uses notification arrival times
+/// even when processing is delayed.
+final class HistoryNotificationDecoder {
+    struct Frame {
+        let bytes: [UInt8]
+        let sample: V18Sample?
+    }
+
+    struct Result {
+        let frames: [Frame]
+        let dropped: Int
+        let bad: Int
+        let unsupportedHeaders: Int
+    }
+
+    private let queue = DispatchQueue(label: "strap.history.decode", qos: .userInitiated,
+                                      autoreleaseFrequency: .workItem)
+    private let reassembler = FrameReassembler()
+    private static let byteBudget = 2 * 1024 * 1024
+    private static let notificationBudget = 4096
+    private var pendingBytes = 0
+    private var pendingNotifications = 0
+    private(set) var peakPendingBytes = 0
+
+    var hasPendingNotifications: Bool { pendingNotifications != 0 }
+    var isUnderPressure: Bool {
+        pendingBytes >= Self.byteBudget * 3 / 4 || pendingNotifications >= Self.notificationBudget * 3 / 4
+    }
+
+    /// A refused notification has already been handed to the raw writer.
+    /// The caller interrupts the drain without acknowledging its burst.
+    @discardableResult
+    func submit(_ data: Data, at arrival: Date, completion: @escaping (Result) -> Void) -> Bool {
+        guard data.count <= Self.byteBudget - pendingBytes,
+              pendingNotifications < Self.notificationBudget else { return false }
+        let count = data.count
+        pendingBytes += count
+        pendingNotifications += 1
+        peakPendingBytes = max(peakPendingBytes, pendingBytes)
+        queue.async { [weak self] in
+            guard let self else { return }
+            let dropped = self.reassembler.droppedBytes
+            let bad = self.reassembler.badFrames
+            let unsupported = self.reassembler.unsupportedFormatHeaders
+            let frames = self.reassembler.feed(data, now: arrival).map { bytes in
+                Frame(bytes: bytes, sample: V18Decoder.decode(bytes))
+            }
+            let output = Result(frames: frames, dropped: self.reassembler.droppedBytes - dropped,
+                bad: self.reassembler.badFrames - bad, unsupportedHeaders: self.reassembler.unsupportedFormatHeaders - unsupported)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingBytes -= count
+                self.pendingNotifications -= 1
+                completion(output)
+            }
+        }
+        return true
+    }
+}

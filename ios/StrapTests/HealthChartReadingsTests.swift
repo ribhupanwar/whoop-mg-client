@@ -13,6 +13,18 @@ final class HealthChartReadingsTests: XCTestCase {
         XCTAssertEqual(HealthChartReadings.valid([77, 81, 79]), [77, 81, 79])
     }
 
+    func testPlotScaleKeepsSmallChangesSubtleAndPreservesLargerChanges() {
+        let baseline = HealthChartReadings.normalizedY(for: 80, relativeTo: 80)
+        let smallChange = HealthChartReadings.normalizedY(for: 77, relativeTo: 80)
+        let largerChange = HealthChartReadings.normalizedY(for: 120, relativeTo: 80)
+        XCTAssertEqual(baseline, 0.60, accuracy: 0.001)
+        XCTAssertGreaterThan(smallChange, baseline)
+        XCTAssertLessThan(smallChange - baseline, 0.01)
+        XCTAssertGreaterThan(baseline - largerChange, 0.06)
+        XCTAssertEqual(HealthChartReadings.normalizedY(for: 147, relativeTo: 150),
+                       smallChange, accuracy: 0.001)
+    }
+
     func testTimedSegmentsRetainDropoutsAndDiscardOldSamples() {
         let samples = [(1, 78), (100, 79), (101, 80), (102, 0), (103, 82), (110, 86), (111, 85)]
             .map { LiveSample(unix: $0.0, heartRate: $0.1, rrIntervalsMS: []) }
@@ -68,26 +80,10 @@ final class HomeHistoryRefreshTests: XCTestCase {
         XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .reconnecting(attempt: 1), saving: false, analyzing: false))
     }
 
-    func testWhoopWGlyphGeometryAndRefreshConstants() {
-        XCTAssertEqual(HomeRefreshConstants.diameter, 30.0)
-        XCTAssertEqual(HomeRefreshConstants.arcStrokeWidth, 1.6)
-        XCTAssertEqual(HomeRefreshConstants.arcTrimFraction, 0.84, accuracy: 0.001)
-        XCTAssertEqual(HomeRefreshConstants.arcGapStartAngleDegrees, -150.0)
-        XCTAssertEqual(HomeRefreshConstants.glyphStrokeWidth, 1.6)
-        XCTAssertEqual(HomeRefreshConstants.glyphSize, 14.0)
-        XCTAssertEqual(HomeRefreshConstants.indicatorToTitleGap, 14.0)
-        XCTAssertEqual(HomeRefreshConstants.titleToRingsGap, 14.0)
-
-        let points = WhoopWGlyph.pathPoints
-        XCTAssertEqual(points.count, 3)
-        // Stroke 1: Left \
-        XCTAssertEqual(points[0].start, CGPoint(x: 1.2, y: 0.4))
-        XCTAssertEqual(points[0].end, CGPoint(x: 3.4, y: 8.2))
-        // Stroke 2: Center /
-        XCTAssertEqual(points[1].start, CGPoint(x: 9.4, y: 0.4))
-        XCTAssertEqual(points[1].end, CGPoint(x: 5.1, y: 13.8))
-        // Stroke 3: Right \
-        XCTAssertEqual(points[2].start, CGPoint(x: 10.8, y: 5.6))
-        XCTAssertEqual(points[2].end, CGPoint(x: 13.6, y: 11.2))
+    func testRefreshIndicatorFitsTheMinimumTouchTarget() {
+        XCTAssertLessThanOrEqual(HomeRefreshConstants.diameter, AppLayout.actionMinHeight)
+        XCTAssertLessThan(HomeRefreshConstants.glyphSize, HomeRefreshConstants.diameter)
+        XCTAssertGreaterThan(HomeRefreshConstants.arcTrimFraction, 0)
+        XCTAssertLessThan(HomeRefreshConstants.arcTrimFraction, 1)
     }
 }

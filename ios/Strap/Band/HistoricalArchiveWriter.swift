@@ -5,18 +5,86 @@ import Foundation
 final class HistoricalArchiveWriter {
     let databaseURL: URL
     private let legacyURL: URL
-    private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated)
+    private let captureDirectory: URL?
+    private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    struct RevisionBatch: Equatable {
+        let source: String
+        let frames: [[UInt8]]
+    }
+
+    struct RecoveryAuditReport: Equatable {
+        let outcome: HistoryDatabase.SafeRecoveryOutcome
+        let recoveredSamples: Int
+        let recoveredRevisionFrames: Int
+        let recoveredLiveRR: Int
+        let skippedUntaggedFiles: [String]
+        let partialCaptureFiles: [String]
+        let internalGapCount: Int
+        let incomplete: Bool
+        let reason: String?
+    }
+
     private var database: HistoryDatabase?
+    /// One copy-on-write buffer, shared with the returned analysis window.
+    /// Owned by the serial archive queue; invalidated on external SQLite writes,
+    /// reopen or explicit release. Local changes track the earliest dirty second.
+    private struct HydrationWindow {
+        let seconds: Int
+        let dataVersion: Int64
+        let samples: [V18Sample]
+    }
+    private var hydratedWindow: HydrationWindow?
+    private var earliestHydrationChange: Int?
     private var pending: [Int: V18Sample] = [:]
+    private var pendingRevisions: [String: [[UInt8]]] = [:]
+    private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
     private let hydrationLock = NSLock()
     private var hydrations = 0
+    private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
+    private var _lastRecoveryAudit: RecoveryAuditReport?
+    private var streamingV26RespBySource: [String: V26RespiratoryEvidence] = [:]
+    private var streamingV20RespBySource: [String: V20OpticalRespiratoryEvidence] = [:]
+    private var streamingV26LastUnixBySource: [String: UInt32] = [:]
+    private var streamingV20LastUnixBySource: [String: UInt32] = [:]
+    private var pendingOpticalRebuildSources: Set<String> = []
+    private let opticalMaintenanceLock = NSLock()
+    private var opticalMaintenancePaused = false
+    private var allowsOpticalMaintenance: Bool {
+        opticalMaintenanceLock.lock()
+        defer { opticalMaintenanceLock.unlock() }
+        return !opticalMaintenancePaused
+    }
 
-    init(url: URL) {
+    func setOpticalMaintenancePaused(_ paused: Bool) {
+        opticalMaintenanceLock.lock()
+        let changed = opticalMaintenancePaused != paused
+        opticalMaintenancePaused = paused
+        opticalMaintenanceLock.unlock()
+        if changed && !paused {
+            queue.async { self.scheduleCoalescedOpticalBurstRebuild() }
+        }
+    }
+
+    private var scheduledOpticalRebuildWorkItem: DispatchWorkItem?
+    private var lastOpticalRebuildErrorBySource: [String: Error] = [:]
+
+    init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
+        self.captureDirectory = captureDirectory
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
+    }
+
+    var lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome? {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return _lastRecoveryOutcome
+    }
+
+    var lastRecoveryAudit: RecoveryAuditReport? {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return _lastRecoveryAudit
     }
 
     /// Times the analysis window was decoded from SQLite by this writer.
@@ -37,23 +105,83 @@ final class HistoricalArchiveWriter {
     }
 
     func mergeReportingProgress(_ incoming: [V18Sample],
+                                checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                revisionBatches: [RevisionBatch] = [],
+                                windowSeconds: Int = 72 * 3600, incremental: Bool = false,
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
         queue.async {
             let result = Result {
-                let progress = try self.commit(incoming, token: nil)
-                let samples = try self.open().recentSamples()
-                self.noteHydration()
+                let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
+                let db = try self.open()
+                let boundedWindow = min(max(0, windowSeconds),
+                                        SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
+                let extended = boundedWindow > SleepUpgradeReconciliation.steadyHydrationWindowSeconds
+                // Reuse an unchanged steady or extended snapshot. Incremental
+                // suffix reads remain restricted to the existing opt-in/upgrade paths.
+                let samples = try self.hydrateWindow(seconds: boundedWindow, database: db,
+                                                     allowIncremental: extended || incremental)
                 return (samples: samples, progress: progress)
             }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
+    private func hydrateWindow(seconds: Int, database: HistoryDatabase,
+                               allowIncremental: Bool) throws -> [V18Sample] {
+        let version = try database.hydrationDataVersion()
+        if let previous = hydratedWindow, previous.seconds == seconds, previous.dataVersion == version {
+            guard let dirtyFrom = earliestHydrationChange else { return previous.samples }
+            if allowIncremental, let tail = try database.newestHistoryUnix() {
+                let (start, overflow) = tail.subtractingReportingOverflow(seconds)
+                let lower = overflow ? Int.min : start
+                let boundary = max(lower, dirtyFrom)
+                let prefix = DailyAnalysis.rows(in: previous.samples, from: lower, through: boundary)
+                    .prefix(while: { $0.unix < boundary })
+                let suffix = try database.samples(from: boundary, through: tail)
+                noteHydration()
+                if try database.hydrationDataVersion() == version {
+                    if prefix.isEmpty {
+                        hydratedWindow = HydrationWindow(seconds: seconds, dataVersion: version, samples: suffix)
+                        earliestHydrationChange = nil
+                        return suffix
+                    }
+                    var samples: [V18Sample] = []
+                    samples.reserveCapacity(prefix.count + suffix.count)
+                    samples.append(contentsOf: prefix)
+                    samples.append(contentsOf: suffix)
+                    hydratedWindow = HydrationWindow(seconds: seconds, dataVersion: version, samples: samples)
+                    earliestHydrationChange = nil
+                    return samples
+                }
+            }
+        }
+
+        hydratedWindow = nil
+        earliestHydrationChange = nil
+        let fullReadVersion = try database.hydrationDataVersion()
+        let samples = try database.recentSamples(windowSeconds: seconds)
+        noteHydration()
+        if try database.hydrationDataVersion() == fullReadVersion {
+            hydratedWindow = HydrationWindow(seconds: seconds, dataVersion: fullReadVersion, samples: samples)
+        }
+        return samples
+    }
+
+    /// Release cached decoded rows. SQLite retains every durable measurement.
+    func discardExtendedHydration() {
+        queue.async {
+            self.hydratedWindow = nil
+            self.earliestHydrationChange = nil
+        }
+    }
+
     /// Persist without loading the analysis window, especially in background.
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
+                                         checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                         revisionBatches: [RevisionBatch] = [],
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: nil) }
+            let result = Result { try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -65,9 +193,11 @@ final class HistoricalArchiveWriter {
     }
 
     func persistChunkReportingProgress(_ incoming: [V18Sample], token: String,
+                                       checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                       revisionBatches: [RevisionBatch] = [],
                                        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: token) }
+            let result = Result { try self.commit(incoming, token: token, checkpoint: checkpoint, revisionBatches: revisionBatches) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -86,6 +216,195 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+
+    func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") {
+        guard !filename.isEmpty, !source.isEmpty else { return }
+        queue.async {
+            try? self.open().registerCaptureSource(filename: filename, source: source, confidence: confidence)
+        }
+    }
+
+    func ownerLegacyBackfillProgress(
+        source: String,
+        completion: @escaping (Result<HistoryDatabase.OwnerLegacyBackfillProgress, Error>) -> Void
+    ) {
+        queue.async(qos: .utility) {
+            let result = Result { try self.open().ownerLegacyBackfillProgress(source: source) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func registerOwnerConfirmedLegacyCaptures(
+        directory: URL, source: String, cutoff: Date,
+        completion: @escaping (Result<Int, Error>) -> Void
+    ) {
+        queue.async(qos: .utility) {
+            let result = Result {
+                try HistoricalCaptureRecovery.registerOwnerConfirmedLegacyCaptures(
+                    directory: directory, database: self.open(), source: source, cutoff: cutoff)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Runs one bounded, serialized capture-recovery slice on the single SQLite writer
+    /// queue to prevent dual-connection WAL contention with live BLE ingestion.
+    func replayCapturesSlice(
+        directory: URL,
+        budget: HistoricalCaptureRecovery.ReplayBudget,
+        scope: HistoricalCaptureRecovery.ReplayScope = .all,
+        shouldContinue: @escaping () -> Bool,
+        completion: @escaping (Result<HistoricalCaptureRecovery.ReplayAudit, Error>) -> Void
+    ) {
+        queue.async(qos: .utility) {
+            let result = Result {
+                let db = try self.open()
+                let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+                    directory: directory,
+                    database: db,
+                    budget: budget,
+                    scope: scope,
+                    rebuildOpticalBeforeReturn: false,
+                    shouldContinue: shouldContinue
+                )
+                if audit.recoveredSamples > 0 {
+                    self.hydratedWindow = nil
+                    self.earliestHydrationChange = nil
+                }
+                if !audit.opticalDirtySources.isEmpty {
+                    for src in audit.opticalDirtySources {
+                        self.pendingOpticalRebuildSources.insert(src)
+                    }
+                    self.scheduleCoalescedOpticalBurstRebuild()
+                }
+                return audit
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Persist CRC-validated Gen5 historical revision frames (`V16/V17/V20/V21/V22/V26`, etc.)
+    /// into SQLite `revision_evidence` without dropping records across incremental drains.
+    func persistRevisionEvidence(source: String,
+                                 frames: [[UInt8]],
+                                 completion: @escaping (Result<Int, Error>) -> Void) {
+        guard !frames.isEmpty else {
+            DispatchQueue.main.async { completion(.success(0)) }
+            return
+        }
+        queue.async {
+            let result = Result {
+                try self.open().commitRevisionEvidenceBatched(source: source, frames: frames)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    struct RevisionEvidenceSnapshotResult {
+        let counts: [UInt8: Int]
+        let recentFrames: [[UInt8]]
+        let opticalV26Bursts: [V26RespiratoryEvidence.Candidate]
+        let opticalV20Bursts: [V20OpticalRespiratoryEvidence.Candidate]
+        var imuSecondSummaries: [PhysiologicalFeatureProvider.V21SecondSummary] = []
+        var imuBackfillPending = false
+    }
+
+    /// Load durable counts, bounded chronological or exact-window frames, AND full-night bounded
+    /// optical respiratory bursts strictly scoped to one concrete device identity.
+    func revisionEvidenceWithOpticalBursts(
+        source: String,
+        revisions: [UInt8] = [16, 17, 20, 21, 22, 26],
+        limitPerRevision: Int = 64,
+        windowStartUnix: Int64? = nil,
+        windowEndUnixExclusive: Int64? = nil,
+        burstLimit: Int = 2048,
+        completion: @escaping (Result<RevisionEvidenceSnapshotResult, Error>) -> Void
+    ) {
+        guard !source.isEmpty else {
+            DispatchQueue.main.async {
+                completion(.success(RevisionEvidenceSnapshotResult(counts: [:], recentFrames: [], opticalV26Bursts: [], opticalV20Bursts: [])))
+            }
+            return
+        }
+        queue.async {
+            let result = Result {
+                let db = try self.open()
+                guard self.allowsOpticalMaintenance else { throw CancellationError() }
+                if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(
+                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                ) {
+                    if ensured.didRebuildFromRaw {
+                        self.streamingV26RespBySource[source] = ensured.v26
+                        self.streamingV20RespBySource[source] = ensured.v20
+                        self.streamingV26LastUnixBySource[source] = try db.revisionEvidenceLatest(source: source, revision: 26).map { UInt32(max(0, $0)) }
+                        self.streamingV20LastUnixBySource[source] = try db.revisionEvidenceLatest(source: source, revision: 20).map { UInt32(max(0, $0)) }
+                    }
+                }
+                self.pendingOpticalRebuildSources.remove(source)
+                self.lastOpticalRebuildErrorBySource.removeValue(forKey: source)
+                let counts = try db.revisionEvidenceCounts(source: source)
+                let frames: [[UInt8]]
+                if let start = windowStartUnix, let end = windowEndUnixExclusive, end > start {
+                    frames = try db.revisionFramesInWindow(
+                        source: source,
+                        revisions: revisions,
+                        startUnix: start,
+                        endUnixExclusive: end,
+                        maxFramesPerRevision: limitPerRevision
+                    )
+                } else if limitPerRevision > 512,
+                          let newest = try db.latestRevisionEpoch(source: source, revisions: revisions) {
+                    let horizon = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
+                    let start = max(0, newest - horizon)
+                    frames = try db.revisionFramesInWindow(
+                        source: source,
+                        revisions: revisions,
+                        startUnix: start,
+                        endUnixExclusive: newest + 1,
+                        maxFramesPerRevision: limitPerRevision
+                    )
+                } else {
+                    frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                }
+                let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
+                let imuSummaries = try db.imuSecondSummaries(source: source)
+                let imuBackfillPending = try db.imuSummaryBackfillPending(source: source)
+                return RevisionEvidenceSnapshotResult(
+                    counts: counts,
+                    recentFrames: frames,
+                    opticalV26Bursts: bursts.v26,
+                    opticalV20Bursts: bursts.v20,
+                    imuSecondSummaries: imuSummaries,
+                    imuBackfillPending: imuBackfillPending
+                )
+            }
+            if case .failure(let error) = result {
+                if !(error is CancellationError) { self.lastOpticalRebuildErrorBySource[source] = error }
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Load durable counts and a bounded chronological tail of historical revision frames
+    /// strictly scoped to one concrete device identity.
+    func revisionEvidenceSnapshot(source: String,
+                                  revisions: [UInt8] = [16, 17, 20, 21, 22, 26],
+                                  limitPerRevision: Int = 64,
+                                  completion: @escaping (Result<(counts: [UInt8: Int], recentFrames: [[UInt8]]), Error>) -> Void) {
+        guard !source.isEmpty else {
+            DispatchQueue.main.async { completion(.success((counts: [:], recentFrames: []))) }
+            return
+        }
+        queue.async {
+            let result = Result {
+                let db = try self.open()
+                let counts = try db.revisionEvidenceCounts(source: source)
+                let frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                return (counts: counts, recentFrames: frames)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
     func importLegacyLiveRR(_ samples: [LiveSample], completion: @escaping (Result<Int, Error>) -> Void) {
         queue.async {
             self.pendingLegacyLiveRR = samples
@@ -97,9 +416,57 @@ final class HistoricalArchiveWriter {
         queue.async {
             let result = Result {
                 _ = try self.commit([], token: nil)
-                return try self.commitLiveRR([])
+                let liveCount = try self.commitLiveRR([])
+                try self.drainPendingOpticalBurstRebuilds(throwingOnFailure: true)
+                return liveCount
             }
             DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func scheduleCoalescedOpticalBurstRebuild() {
+        guard allowsOpticalMaintenance, !pendingOpticalRebuildSources.isEmpty,
+              scheduledOpticalRebuildWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scheduledOpticalRebuildWorkItem = nil
+            try? self.drainPendingOpticalBurstRebuilds(throwingOnFailure: false)
+        }
+        scheduledOpticalRebuildWorkItem = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(25), execute: work)
+    }
+
+    private func drainPendingOpticalBurstRebuilds(throwingOnFailure: Bool) throws {
+        scheduledOpticalRebuildWorkItem?.cancel()
+        scheduledOpticalRebuildWorkItem = nil
+        let sources = pendingOpticalRebuildSources.sorted()
+        guard allowsOpticalMaintenance, !sources.isEmpty else { return }
+        let opened = try open()
+        var firstError: Error?
+        for source in sources {
+            do {
+                if let ensured = try opened.ensureOpticalRespiratoryBurstsCurrent(
+                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                ) {
+                    if ensured.didRebuildFromRaw {
+                        streamingV26RespBySource[source] = ensured.v26
+                        streamingV20RespBySource[source] = ensured.v20
+                        streamingV26LastUnixBySource[source] = try opened.revisionEvidenceLatest(source: source, revision: 26).map { UInt32(max(0, $0)) }
+                        streamingV20LastUnixBySource[source] = try opened.revisionEvidenceLatest(source: source, revision: 20).map { UInt32(max(0, $0)) }
+                    }
+                }
+                pendingOpticalRebuildSources.remove(source)
+                lastOpticalRebuildErrorBySource.removeValue(forKey: source)
+            } catch is CancellationError {
+                return
+            } catch {
+                BLEDiagnosticLog.shared.log("coalesced optical burst rebuild failed source=\(source) error=\(error.localizedDescription)")
+                lastOpticalRebuildErrorBySource[source] = error
+                if firstError == nil { firstError = error }
+            }
+        }
+        if throwingOnFailure, let firstError {
+            throw firstError
         }
     }
     private func commitLiveRR(_ records: [LiveRRRecord]) throws -> Int {
@@ -123,25 +490,293 @@ final class HistoricalArchiveWriter {
 
     private func open() throws -> HistoryDatabase {
         if let database { return database }
-        let opened = try HistoryDatabase(url: databaseURL)
-        try opened.migrateLegacyJSON(at: legacyURL)
-        database = opened
-        return opened
+        hydratedWindow = nil
+        earliestHydrationChange = nil
+        do {
+            let opened = try HistoryDatabase(url: databaseURL)
+            try opened.migrateLegacyJSON(at: legacyURL)
+            database = opened
+            return opened
+        } catch {
+            let captures = captureDirectory
+                ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("captures", isDirectory: true)
+            let legacy = legacyURL
+            let pendingLiveSnapshot = Array(pendingLiveRR.values)
+            let legacyLiveSnapshot = pendingLegacyLiveRR
+            var captureAudit = HistoricalCaptureRecovery.ReplayAudit(
+                completed: captures == nil,
+                recoveredSamples: 0,
+                recoveredRevisionFrames: 0,
+                skippedUntaggedRevisionFiles: [],
+                partialCaptureFiles: [],
+                internalGapCount: 0,
+                internalGapSeconds: 0
+            )
+            var restoredLiveRR = 0
+            let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
+                databaseURL: databaseURL,
+                additionalRecovery: { staged in
+                    if let captures {
+                        captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: staged)
+                    }
+                    try staged.migrateLegacyJSON(at: legacy)
+                    if let legacyLiveSnapshot {
+                        restoredLiveRR += try staged.migrateLegacyLiveRR(legacyLiveSnapshot)
+                    }
+                    if !pendingLiveSnapshot.isEmpty {
+                        restoredLiveRR += try staged.commitLiveRR(pendingLiveSnapshot)
+                    }
+                    try staged.clearDerivedAnalysisCachesOnly()
+                }
+            )
+            var quarantinedWasPopulatedEmptyRecovery = false
+            if case .recovered(let quarantinedURL, let restoredRows) = outcome {
+                let qSize = (try? FileManager.default.attributesOfItem(atPath: quarantinedURL.path)[.size] as? NSNumber)?.intValue ?? 0
+                if qSize > 16_384 && restoredRows == 0 && restoredLiveRR == 0 && captureAudit.recoveredRevisionFrames == 0 {
+                    quarantinedWasPopulatedEmptyRecovery = true
+                }
+            }
+            let incomplete = !captureAudit.completed
+                || !captureAudit.skippedUntaggedRevisionFiles.isEmpty
+                || !captureAudit.partialCaptureFiles.isEmpty
+                || quarantinedWasPopulatedEmptyRecovery
+            let incompleteReason: String? = {
+                var reasons: [String] = []
+                if !captureAudit.completed { reasons.append("replay interrupted") }
+                if !captureAudit.partialCaptureFiles.isEmpty {
+                    reasons.append("partial captures (\(captureAudit.partialCaptureFiles.count))")
+                }
+                if !captureAudit.skippedUntaggedRevisionFiles.isEmpty {
+                    reasons.append("untagged revision captures (\(captureAudit.skippedUntaggedRevisionFiles.count))")
+                }
+                if quarantinedWasPopulatedEmptyRecovery {
+                    reasons.append("corrupt populated database quarantined with zero local capture rows restored")
+                }
+                return reasons.isEmpty ? nil : reasons.joined(separator: "; ")
+            }()
+            let auditReport = RecoveryAuditReport(
+                outcome: outcome,
+                recoveredSamples: captureAudit.recoveredSamples,
+                recoveredRevisionFrames: captureAudit.recoveredRevisionFrames,
+                recoveredLiveRR: restoredLiveRR,
+                skippedUntaggedFiles: captureAudit.skippedUntaggedRevisionFiles,
+                partialCaptureFiles: captureAudit.partialCaptureFiles,
+                internalGapCount: captureAudit.internalGapCount,
+                incomplete: incomplete,
+                reason: incompleteReason
+            )
+            hydrationLock.lock()
+            _lastRecoveryOutcome = outcome
+            _lastRecoveryAudit = auditReport
+            hydrationLock.unlock()
+            switch outcome {
+            case .recovered(let quarantinedURL, let restoredRows):
+                BLEDiagnosticLog.shared.log("history sqlite corrupted; quarantined=\(quarantinedURL.lastPathComponent) restoredRows=\(restoredRows) incomplete=\(incomplete)")
+                let reopened = try HistoryDatabase(url: databaseURL)
+                database = reopened
+                return reopened
+            case .transientLockPreserved, .healthy:
+                throw error
+            }
+        }
     }
 
-    private func commit(_ incoming: [V18Sample], token: String?) throws -> HistoryDatabase.CommitProgress {
+    private func commit(_ incoming: [V18Sample], token: String?,
+                        checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                        revisionBatches: [RevisionBatch] = []) throws -> HistoryDatabase.CommitProgress {
         for sample in incoming {
             if let old = pending[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
             pending[sample.unix] = sample
         }
+        for batch in revisionBatches where !batch.source.isEmpty && !batch.frames.isEmpty {
+            for frame in batch.frames where pendingRevisionKeys[batch.source, default: []].insert(frame).inserted {
+                pendingRevisions[batch.source, default: []].append(frame)
+            }
+        }
+        let orderedRevisionBatches = pendingRevisions
+            .keys.sorted()
+            .compactMap { source -> (source: String, frames: [[UInt8]])? in
+                guard let frames = pendingRevisions[source], !frames.isEmpty else { return nil }
+                return (source: source, frames: frames)
+            }
         do {
-            let progress = try open().commitReportingProgress(Array(pending.values), token: token)
+            let opened = try open()
+            var wasDirtyOrStaleBySource: [String: Bool] = [:]
+            var hadPriorV26BeforeCommit: [String: Bool] = [:]
+            var hadPriorV20BeforeCommit: [String: Bool] = [:]
+            for batch in orderedRevisionBatches where allowsOpticalMaintenance && batch.frames.contains(where: {
+                $0.count > 1 && ($0[1] == 20 || $0[1] == 26)
+            }) {
+                let dirty = try opened.opticalRespiratoryBurstDirtyState(source: batch.source)
+                let recipe = try opened.opticalRespiratoryBurstRecipe(source: batch.source)
+                wasDirtyOrStaleBySource[batch.source] = (dirty != nil) || (recipe != HistoryDatabase.opticalRespiratoryBurstRecipe)
+                hadPriorV26BeforeCommit[batch.source] = (try opened.revisionEvidenceLatest(source: batch.source, revision: 26)) != nil
+                hadPriorV20BeforeCommit[batch.source] = (try opened.revisionEvidenceLatest(source: batch.source, revision: 20)) != nil
+            }
+
+            let progress = try opened.commitReportingProgress(
+                Array(pending.values),
+                token: token,
+                checkpoint: checkpoint,
+                revisionBatches: orderedRevisionBatches
+            )
+            // PRAGMA data_version excludes commits on this connection.
+            // Track inserts and replacements, including out-of-order replay,
+            // so hydration can rebuild only the affected tail of its window.
+            if let changed = progress.earliestChangedUnix {
+                earliestHydrationChange = min(earliestHydrationChange ?? changed, changed)
+            }
             pending.removeAll(keepingCapacity: true)
+            pendingRevisions.removeAll(keepingCapacity: true)
+            pendingRevisionKeys.removeAll(keepingCapacity: true)
+
+            // Maintain derived optical respiratory bursts after durable Phase 1 commit so raw durability
+            // and BLE ACK progress never stall or lose state. Identical retransmissions insert zero new
+            // optical frames and skip rebuilds; out-of-order / dirty / cold batches coalesce asynchronously.
+            for batch in orderedRevisionBatches {
+                let insertedNewOptical = progress.insertedOpticalSources.contains(batch.source)
+                let wasDirtyOrStale = wasDirtyOrStaleBySource[batch.source] ?? false
+
+                if !insertedNewOptical {
+                    if wasDirtyOrStale {
+                        pendingOpticalRebuildSources.insert(batch.source)
+                        scheduleCoalescedOpticalBurstRebuild()
+                    }
+                    continue
+                }
+
+                if wasDirtyOrStale || !allowsOpticalMaintenance {
+                    streamingV26RespBySource[batch.source] = nil
+                    streamingV20RespBySource[batch.source] = nil
+                    pendingOpticalRebuildSources.insert(batch.source)
+                    scheduleCoalescedOpticalBurstRebuild()
+                    continue
+                }
+
+                var v26Decoded: [(rec: Gen5V26Record, raw: [UInt8])] = []
+                var v20Decoded: [(rec: Gen5V20Record, raw: [UInt8])] = []
+                for frame in batch.frames {
+                    if let v26 = Gen5V26Record.decode(frame) { v26Decoded.append((v26, frame)) }
+                    else if let v20 = Gen5V20Record.decode(frame) { v20Decoded.append((v20, frame)) }
+                }
+                guard !v26Decoded.isEmpty || !v20Decoded.isEmpty else { continue }
+
+                v26Decoded.sort {
+                    if $0.rec.header.unix != $1.rec.header.unix { return $0.rec.header.unix < $1.rec.header.unix }
+                    if $0.rec.header.subsecQ15 != $1.rec.header.subsecQ15 { return $0.rec.header.subsecQ15 < $1.rec.header.subsecQ15 }
+                    return $0.rec.header.recordIndex < $1.rec.header.recordIndex
+                }
+                v20Decoded.sort {
+                    if $0.rec.header.unix != $1.rec.header.unix { return $0.rec.header.unix < $1.rec.header.unix }
+                    if $0.rec.header.subsecQ15 != $1.rec.header.subsecQ15 { return $0.rec.header.subsecQ15 < $1.rec.header.subsecQ15 }
+                    return $0.rec.header.recordIndex < $1.rec.header.recordIndex
+                }
+
+                let prevV26Last = streamingV26LastUnixBySource[batch.source]
+                let prevV20Last = streamingV20LastUnixBySource[batch.source]
+                let v26OutOfOrder = prevV26Last.flatMap { lastU in v26Decoded.first.map { $0.rec.header.unix <= lastU } } ?? false
+                let v20OutOfOrder = prevV20Last.flatMap { lastU in v20Decoded.first.map { $0.rec.header.unix <= lastU } } ?? false
+
+                // Cold post-relaunch sequential writes also coalesce through the bounded range rebuild
+                // so a tail chunk seamlessly bridges across the previous session's trailing second.
+                let coldBoundaryV26 = !v26Decoded.isEmpty && prevV26Last == nil
+                    && (hadPriorV26BeforeCommit[batch.source] ?? false)
+                    && streamingV26RespBySource[batch.source] == nil
+                let coldBoundaryV20 = !v20Decoded.isEmpty && prevV20Last == nil
+                    && (hadPriorV20BeforeCommit[batch.source] ?? false)
+                    && streamingV20RespBySource[batch.source] == nil
+
+                if v26OutOfOrder || v20OutOfOrder || coldBoundaryV26 || coldBoundaryV20 {
+                    streamingV26RespBySource[batch.source] = nil
+                    streamingV20RespBySource[batch.source] = nil
+                    if let max26 = v26Decoded.last?.rec.header.unix {
+                        streamingV26LastUnixBySource[batch.source] = max(prevV26Last ?? max26, max26)
+                    }
+                    if let max20 = v20Decoded.last?.rec.header.unix {
+                        streamingV20LastUnixBySource[batch.source] = max(prevV20Last ?? max20, max20)
+                    }
+                    pendingOpticalRebuildSources.insert(batch.source)
+                    scheduleCoalescedOpticalBurstRebuild()
+                    continue
+                }
+
+                var v26State = streamingV26RespBySource[batch.source] ?? V26RespiratoryEvidence()
+                var v20State = streamingV20RespBySource[batch.source] ?? V20OpticalRespiratoryEvidence()
+                var newV26: [V26RespiratoryEvidence.Candidate] = []
+                var newV20: [V20OpticalRespiratoryEvidence.Candidate] = []
+                var lastNewV26End = v26State.acceptedBursts.last?.endUnix
+                var lastNewV20End = v20State.acceptedBursts.last?.endUnix
+
+                var idx26 = 0
+                while idx26 < v26Decoded.count {
+                    let unix = v26Decoded[idx26].rec.header.unix
+                    let firstRaw = v26Decoded[idx26].raw
+                    var conflicted = false
+                    var j = idx26 + 1
+                    while j < v26Decoded.count && v26Decoded[j].rec.header.unix == unix {
+                        if v26Decoded[j].raw != firstRaw { conflicted = true }
+                        j += 1
+                    }
+                    if !conflicted {
+                        v26State.ingest(v26Decoded[idx26].rec)
+                        if let cand = v26State.acceptedBursts.last,
+                           lastNewV26End.map({ cand.endUnix > $0 }) ?? true {
+                            newV26.append(cand)
+                            lastNewV26End = cand.endUnix
+                        }
+                    }
+                    idx26 = j
+                }
+
+                var idx20 = 0
+                while idx20 < v20Decoded.count {
+                    let unix = v20Decoded[idx20].rec.header.unix
+                    let firstRaw = v20Decoded[idx20].raw
+                    var conflicted = false
+                    var j = idx20 + 1
+                    while j < v20Decoded.count && v20Decoded[j].rec.header.unix == unix {
+                        if v20Decoded[j].raw != firstRaw { conflicted = true }
+                        j += 1
+                    }
+                    if !conflicted {
+                        v20State.ingest(v20Decoded[idx20].rec)
+                        if let cand = v20State.acceptedBursts.last,
+                           lastNewV20End.map({ cand.endUnix > $0 }) ?? true {
+                            newV20.append(cand)
+                            lastNewV20End = cand.endUnix
+                        }
+                    }
+                    idx20 = j
+                }
+
+                streamingV26RespBySource[batch.source] = v26State
+                streamingV20RespBySource[batch.source] = v20State
+                if let max26 = v26Decoded.last?.rec.header.unix { streamingV26LastUnixBySource[batch.source] = max26 }
+                if let max20 = v20Decoded.last?.rec.header.unix { streamingV20LastUnixBySource[batch.source] = max20 }
+
+                do {
+                    _ = try opened.commitOpticalRespiratoryBursts(
+                        source: batch.source,
+                        v26: newV26,
+                        v20: newV20,
+                        clearDirtyIfCurrent: true
+                    )
+                    lastOpticalRebuildErrorBySource.removeValue(forKey: batch.source)
+                } catch {
+                    BLEDiagnosticLog.shared.log("sequential optical burst commit failed source=\(batch.source) error=\(error.localizedDescription)")
+                    lastOpticalRebuildErrorBySource[batch.source] = error
+                    streamingV26RespBySource[batch.source] = nil
+                    streamingV20RespBySource[batch.source] = nil
+                    pendingOpticalRebuildSources.insert(batch.source)
+                    scheduleCoalescedOpticalBurstRebuild()
+                }
+            }
             return progress
         } catch {
             // Reopen after a storage failure: don't reuse a connection whose
-            // rollback may itself have failed. Pending rows survive the retry;
-            // the existing database, WAL and legacy archive stay intact.
+            // rollback may itself have failed. Pending rows and source-tagged revision
+            // frames survive the retry; the existing database, WAL and legacy archive stay intact.
             database = nil
             throw error
         }

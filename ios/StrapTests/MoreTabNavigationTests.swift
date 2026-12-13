@@ -117,7 +117,8 @@ final class MoreTabNavigationTests: XCTestCase {
             "DATA & INTEGRATIONS": 4,
             "PREFERENCES": 2,
             "WIDGETS & LIVE ACTIVITIES": 1,
-            "ABOUT": 2
+            "ABOUT": 1,
+            "ADVANCED TOOLS": 1
         ])
         XCTAssertEqual(MoreMenuItem.journal.accessibilityID, "more.journal")
         XCTAssertEqual(MoreMenuItem.backupRestore.metadata.section, "DATA & INTEGRATIONS")

@@ -585,20 +585,23 @@ def detect_sleep(
         end = i
         run = ordered[start:end]
         duration = run[-1].unix - run[0].unix + 1
-        # Match the Swift detector: split and verify before applying the RTC cap.
-        if duration < min_sleep_s:
+        if duration < min_sleep_s or duration > MAX_VERIFIED_SLEEP_S:
             if trace_sink:
                 trace_sink({"gate": "minSleepMin", "verdict": "dropped", 
-                            "duration": duration, "min": min_sleep_s})
+                            "duration": duration, "min": min_sleep_s, "max": MAX_VERIFIED_SLEEP_S})
             continue
         
-        # Split long runs at sustained HR elevations (e.g., bathroom breaks, awake in bed)
-        # This prevents a single quiet run containing both sleep and awake periods from passing
+        # Split long runs at sustained HR elevations before verifying sleep.
+        # The legacy 12-hour reference constant must not discard genuine long nights.
+        # Retain the existing 24-hour RTC safety bound.
         run_segments = _split_run_at_hr_transitions(run, active_median, hr_drop_bpm, min_sleep_s)
         
         for run in run_segments:
             duration = run[-1].unix - run[0].unix + 1
-            if duration < min_sleep_s:
+            if duration < min_sleep_s or duration > MAX_VERIFIED_SLEEP_S:
+                if trace_sink and duration > MAX_VERIFIED_SLEEP_S:
+                    trace_sink({"gate": "maxSleepWindow", "verdict": "dropped",
+                                "duration": duration, "max": MAX_VERIFIED_SLEEP_S})
                 continue
             
             run_hrs = [float(s.heart_rate) for s in run if s.wearing]
@@ -1623,14 +1626,16 @@ def _spectral_window_rates(
         bins = 0
         freq = 0.05
         while freq <= ceiling_hz + 1e-6:
-            omega = 2.0 * math.pi * freq / RSA_RESAMPLE_HZ
-            re = 0.0
-            im = 0.0
-            for i in range(n):
-                ang = omega * i
-                re += windowed[i] * math.cos(ang)
-                im -= windowed[i] * math.sin(ang)
-            power = re * re + im * im
+            # Goertzel evaluates the exact same DFT bin power (re^2 + im^2)
+            # with one cosine per bin instead of 2N trig calls (>30x faster).
+            coeff = 2.0 * math.cos(2.0 * math.pi * freq / RSA_RESAMPLE_HZ)
+            s1 = 0.0
+            s2 = 0.0
+            for v in windowed:
+                s0 = v + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            power = s1 * s1 + s2 * s2 - coeff * s1 * s2
             total_power += power
             bins += 1
             if power > best_power:
@@ -1711,7 +1716,19 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
         center = statistics.median(active_rates)
         agreeing = sum(abs(rate - center) <= 2.0 for rate in active_rates)
         corroborated = bool(rates) and abs(statistics.median(rates) - center) <= 2.0
-        if agreeing * 2 < attempted_windows or (len(active_rates) < 3 and not corroborated):
+        majority_consensus = agreeing * 2 >= attempted_windows and (len(active_rates) >= 3 or corroborated)
+        # Long overnight sleeps include REM/light/movement windows where RSA
+        # amplitude drops below spectral prominence. Accept a strong corroborated
+        # multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
+        # attempted windows, >= 50% of active spectral windows, and time-domain
+        # peak-train corroboration within 2.0 rpm).
+        corroborated_multi_window = (
+            corroborated
+            and agreeing >= 15
+            and agreeing * 5 >= attempted_windows * 2
+            and agreeing * 2 >= len(active_rates)
+        )
+        if not (majority_consensus or corroborated_multi_window):
             return RespRate(None, f"Insufficient RSA consensus: {agreeing}/{attempted_windows} eligible windows agree; "
                             "or thin evidence lacks peak-train corroboration",
                             total_beats, len(active_rates))

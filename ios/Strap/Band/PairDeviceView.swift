@@ -1,470 +1,240 @@
 import SwiftUI
+import UIKit
 
-/// WHOOP 5.0 / WHOOP MG clean-room pairing view.
-/// Guides the user through the physical double-tap gesture, displays the blue LED
-/// pairing state indicator, scans for advertisements, and pairs securely.
 struct PairDeviceView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
-    @State private var pulseLed = false
-    @State private var radarRotation = 0.0
-    @State private var selectedBandId: String?
-    @State private var hasAttemptedPair = false
+    @State private var selectedBand: DiscoveredBand?
+    @State private var startedScan = false
+
+    private var band: BandLink { store.band }
+    private var connection: BandConnectionPresentation { band.connectionPresentation }
+
+    private var selectedBandIsReady: Bool {
+        guard let selectedBand else { return false }
+        return band.preferredBandID == selectedBand.id && connection.isReady
+    }
 
     var body: some View {
         NavigationStack {
             Screen {
-                VStack(spacing: 20) {
-                    if isConnected {
-                        connectedView
-                    } else if isConnecting {
-                        connectingView
+                VStack(alignment: .leading, spacing: AppLayout.cardSpacing) {
+                    if selectedBandIsReady, let selectedBand {
+                        confirmedBand(selectedBand)
+                    } else if let selectedBand, band.pendingPairID == selectedBand.id {
+                        connecting(to: selectedBand)
                     } else {
-                        pairingInstructionsAndScanner
+                        instructions
+                        scanner
                     }
                 }
-                .padding(.top, 10)
+                .padding(.top, AppLayout.cardSpacing)
             }
-            .navigationTitle("Pair a Device")
+            .navigationTitle("Connect a band")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(isConnected ? "Done" : "Cancel") {
-                        store.band.stopPairingScan()
-                        dismiss()
-                    }
-                    .font(StrapTypography.body(14, weight: .semibold))
-                    .foregroundStyle(Color.appAccent)
-                }
-            }
-            .onAppear {
-                store.band.startPairingScan()
-                withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
-                    pulseLed = true
+                    Button(selectedBandIsReady ? "Done" : "Cancel") { dismiss() }
                 }
             }
             .onDisappear {
-                store.band.stopPairingScan()
+                if startedScan && band.isBandPickerActive { band.stopPairingScan() }
             }
         }
     }
 
-    private var isConnected: Bool {
-        hasAttemptedPair && store.band.hrBondConfirmed
-            && store.band.isConnected && store.band.preferredBandID == selectedBandId
-    }
-
-    private var isConnecting: Bool {
-        guard hasAttemptedPair, store.band.pendingPairID == selectedBandId,
-              selectedBandId != nil else { return false }
-        switch store.band.status {
-        case .connecting, .authenticating:
-            return true
-        default:
-            return false
-        }
-    }
-
-    // MARK: - Instruction & Scan View
-
-    private var pairingInstructionsAndScanner: some View {
-        VStack(spacing: 18) {
-            // WHOOP Band Illustration with Pulsing Blue LED
-            bandGraphicView
-
-            // Primary Instruction
-            VStack(spacing: 6) {
-                Text("Tap your WHOOP band until its side LED flashes blue.")
-                    .font(StrapTypography.body(16, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text("The blue light on the band indicates pairing mode. This illustration is a guide, not a live LED reading.")
-                    .font(StrapTypography.body(12))
-                    .foregroundStyle(Color.appMuted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-            }
-
-            // Step-by-Step Guide Panel
-            Panel {
-                SectionTitle("PAIRING STEPS")
-
-                stepRow(
-                    number: "1",
-                    title: "Take band off wrist",
-                    detail: "Wait until the green optical sensors turn off (up to 15 seconds)."
-                )
-
-                Divider().background(Color.appLine)
-
-                stepRow(
-                    number: "2",
-                    title: "Tap the top firmly",
-                    detail: "Hold the sensor by its sides and repeat firm taps until the blue light flashes."
-                )
-
-                Divider().background(Color.appLine)
-
-                stepRow(
-                    number: "3",
-                    title: "Check for blue LED",
-                    detail: "When the side LED blinks blue, choose your own band from the nearby devices."
-                )
-            }
-
-            if let message = store.band.lastMessage, !store.band.isFindingBands {
-                Text(message)
-                    .font(StrapTypography.body(12))
-                    .foregroundStyle(Color.appMuted)
-                    .multilineTextAlignment(.center)
-            }
-            // Discovered Devices or Radar Pulse
-            devicesListOrRadar
-            Button {
-                hasAttemptedPair = false
-                selectedBandId = nil
-                store.band.startPairingScan()
-            } label: {
-                Text("Search Again")
-                    .font(StrapTypography.body(14, weight: .semibold))
-                    .foregroundStyle(Color.appAccent)
-            }
-            .disabled(store.band.isFindingBands)
-        }
-    }
-
-    private var bandGraphicView: some View {
-        ZStack {
-            // Outer glow / radar rings
-            Circle()
-                .stroke(Color.appAccent.opacity(0.12), lineWidth: 1)
-                .frame(width: 140, height: 140)
-
-            Circle()
-                .stroke(Color.appAccent.opacity(0.24), lineWidth: 1.5)
-                .frame(width: 110, height: 110)
-
-            // Band sensor body
-            RoundedRectangle(cornerRadius: 16)
-                .fill(LinearGradient.appCard)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(Color.appLine.opacity(0.8), lineWidth: 1.5)
-                )
-                .frame(width: 130, height: 72)
-                .shadow(color: Color.black.opacity(0.4), radius: 8, x: 0, y: 4)
-
-            // Inner styling lines
-            VStack(spacing: 4) {
-                Text("WHOOP")
-                    .font(StrapTypography.metric(13, weight: .bold))
-                    .tracking(2.5)
-                    .foregroundStyle(Color.appFG.opacity(0.85))
-
-                Text("5.0 / MG")
-                    .font(StrapTypography.body(9, weight: .medium))
-                    .tracking(1.0)
-                    .foregroundStyle(Color.appMuted)
-            }
-
-            // Blue LED Indicator on Side
-            HStack {
-                Spacer()
-                VStack {
-                    ZStack {
-                        Circle()
-                            .fill(Color(hex: 0x0091FF).opacity(pulseLed ? 0.95 : 0.25))
-                            .frame(width: 10, height: 10)
-                            .shadow(color: Color(hex: 0x0091FF), radius: pulseLed ? 6 : 1)
-
-                        Circle()
-                            .stroke(Color.white.opacity(pulseLed ? 0.8 : 0.2), lineWidth: 1.5)
-                            .frame(width: 12, height: 12)
-                    }
-                    .padding(.trailing, 22)
-                }
-            }
-            .frame(width: 130)
-        }
-        .padding(.vertical, 8)
-    }
-
-    private func stepRow(number: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(number)
-                .font(StrapTypography.metric(12, weight: .bold))
+    private var instructions: some View {
+        BandDevicePanel {
+            Image(systemName: "hand.tap")
+                .font(.title)
                 .foregroundStyle(Color.appAccent)
-                .frame(width: 22, height: 22)
-                .background(Color.appAccent.opacity(0.12), in: Circle())
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(StrapTypography.body(13, weight: .semibold))
-                    .foregroundStyle(Color.appFG)
-
-                Text(detail)
-                    .font(StrapTypography.body(11))
-                    .foregroundStyle(Color.appMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
+                .accessibilityHidden(true)
+            Text("Get your band ready")
+                .font(.title2.weight(.bold))
+                .accessibilityAddTraits(.isHeader)
+            Text("Take your band off your wrist and wait for the green sensor lights to turn off. Tap the top firmly until the side light flashes blue.")
+                .font(.body)
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 4)
     }
 
-    // MARK: - Discovered Devices List / Radar
-
-    private var devicesListOrRadar: some View {
-        Panel {
-            HStack {
-                SectionTitle("DISCOVERED DEVICES")
-                Spacer()
-                if store.band.isFindingBands {
-                    ProgressView()
-                        .tint(Color.appAccent)
-                        .scaleEffect(0.7)
-                }
-            }
-
-            if store.band.discoveredBands.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(Color.appAccent)
-                        .padding(.top, 4)
-
-                    Text(store.band.isFindingBands ? "Scanning for nearby WHOOP bands…" : "No nearby bands found")
-                        .font(StrapTypography.body(12, weight: .medium))
-                        .foregroundStyle(Color.appMuted)
-
-                    Text("Make sure Bluetooth is enabled and the side LED is blinking blue.")
-                        .font(StrapTypography.body(10))
-                        .foregroundStyle(Color.appMuted.opacity(0.75))
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(store.band.discoveredBands) { band in
-                        deviceRow(band)
+    private var scanner: some View {
+        BandDevicePanel {
+            SectionTitle("Nearby bands")
+            if band.bluetoothAvailability == .available {
+                if band.discoveredBands.isEmpty {
+                    if band.isFindingBands {
+                        BandConnectionIndicator(connection: .scanning)
+                    } else {
+                        Text(startedScan ? "No nearby bands found. Check the blue light and search again."
+                             : "Search for your WHOOP 5.0 or MG once its blue light is flashing.")
+                            .font(.body)
+                            .foregroundStyle(Color.appMuted)
                     }
-                }
-
-                // Unambiguous Single Device Helper
-                if store.band.discoveredBands.count == 1,
-                   let single = store.band.discoveredBands.first,
-                   single.rssi >= -65 {
-                    Button {
-                        pairWith(single)
-                    } label: {
-                        HStack {
-                            Image(systemName: "checkmark.circle.fill")
-                            Text("Select \(single.name)")
+                } else {
+                    ForEach(band.discoveredBands) { candidate in
+                        Button {
+                            selectedBand = candidate
+                            StrapFeedback.selection()
+                            band.connect(to: candidate)
+                        } label: {
+                            candidateRow(candidate)
                         }
-                        .font(StrapTypography.body(13, weight: .bold))
-                        .foregroundStyle(Color.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.appAccent))
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.top, 6)
+                }
+
+                if startedScan, let failure = band.pairingFailure {
+                    Label(failure, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(Color.appHigh)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button {
+                    selectedBand = nil
+                    startedScan = true
+                    band.startPairingScan()
+                } label: {
+                    Label(band.isFindingBands ? "Searching" : "Search nearby", systemImage: "magnifyingglass")
+                        .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(band.isFindingBands)
+                .accessibilityIdentifier("pairDevice.scan")
+            } else {
+                BandConnectionIndicator(connection: connection)
+                if let detail = connection.detail {
+                    Text(detail)
+                        .font(.body)
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if band.bluetoothAvailability == .permissionDenied,
+                   let settings = URL(string: UIApplication.openSettingsURLString) {
+                    Button("Open Settings") { openURL(settings) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                 }
             }
         }
     }
 
-    private func deviceRow(_ band: DiscoveredBand) -> some View {
+    private func candidateRow(_ candidate: DiscoveredBand) -> some View {
         HStack(spacing: 12) {
             Image(systemName: StrapIcon.Device.bandSensor)
-                .font(.system(size: 20))
                 .foregroundStyle(Color.appAccent)
-                .frame(width: 32)
-
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(band.id == store.band.preferredBandID ? "\(band.name) · Saved" : band.name)
-                    .font(StrapTypography.body(13, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-
-                HStack(spacing: 6) {
-                    Text("\(band.rssi) dBm")
-                        .font(StrapTypography.body(10, weight: .medium))
+                Text(candidate.name).font(.body.weight(.semibold)).foregroundStyle(Color.appFG)
+                Text(candidate.id == band.preferredBandID ? "Saved band" : "Nearby band")
+                    .font(.footnote)
+                    .foregroundStyle(Color.appMuted)
+                if (-127...0).contains(candidate.rssi) {
+                    Text("Signal \(candidate.rssi) dBm")
+                        .font(.footnote)
                         .foregroundStyle(Color.appMuted)
-
-                    Text("·")
-                        .foregroundStyle(Color.appMuted)
-
-                    Text(signalQuality(band.rssi))
-                        .font(StrapTypography.body(10, weight: .medium))
-                        .foregroundStyle(signalColor(band.rssi))
                 }
             }
-
-            Spacer()
-
-            Button {
-                pairWith(band)
-            } label: {
-                Text("Pair")
-                    .font(StrapTypography.body(12, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.appAccent))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.appRaised))
-    }
-
-    private func signalQuality(_ rssi: Int) -> String {
-        if rssi >= -60 { return "Strong" }
-        if rssi >= -75 { return "Good" }
-        return "Weak"
-    }
-
-    private func signalColor(_ rssi: Int) -> Color {
-        if rssi >= -60 { return Color.appGood }
-        if rssi >= -75 { return Color.appWarn }
-        return Color.appHigh
-    }
-
-    private func pairWith(_ band: DiscoveredBand) {
-        selectedBandId = band.id
-        hasAttemptedPair = true
-        store.band.connect(to: band)
-    }
-
-    // MARK: - Connecting View
-
-    private var connectingView: some View {
-        VStack(spacing: 24) {
-            ProgressView()
-                .tint(Color.appAccent)
-                .scaleEffect(1.4)
-                .padding(.top, 24)
-
-            VStack(spacing: 8) {
-                Text("Connecting to \(store.band.bandName ?? "WHOOP Band")…")
-                    .font(StrapTypography.body(17, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-
-                Text(store.band.status.title)
-                    .font(StrapTypography.body(13))
-                    .foregroundStyle(Color.appMuted)
-                    .multilineTextAlignment(.center)
-            }
-
-            Panel {
-                VStack(spacing: 10) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.shield")
-                            .font(.system(size: 20))
-                            .foregroundStyle(Color.appWarn)
-                        Text("Bluetooth Pairing Request")
-                            .font(StrapTypography.body(13, weight: .bold))
-                            .foregroundStyle(Color.appFG)
-                    }
-
-                    Text("If iOS shows a Bluetooth pairing prompt, tap **Pair** to authenticate with your strap's encrypted telemetry.")
-                        .font(StrapTypography.body(11))
-                        .foregroundStyle(Color.appMuted)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-            }
-        }
-        .padding(.horizontal, 16)
-    }
-
-    // MARK: - Connected Success View
-
-    private var connectedView: some View {
-        VStack(spacing: 20) {
-            ZStack {
-                Circle()
-                    .fill(Color.appGood.opacity(0.15))
-                    .frame(width: 80, height: 80)
-
-                Image(systemName: "checkmark")
-                    .font(.system(size: 36, weight: .bold))
-                    .foregroundStyle(Color.appGood)
-            }
-            .padding(.top, 10)
-
-            VStack(spacing: 6) {
-                Text("WHOOP Paired Successfully")
-                    .font(StrapTypography.body(18, weight: .bold))
-                    .foregroundStyle(Color.appFG)
-
-                Text("STRAP will maintain and restore its connection when iOS and Bluetooth permit.")
-                    .font(StrapTypography.body(12))
-                    .foregroundStyle(Color.appMuted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-            }
-
-            Panel {
-                SectionTitle("DEVICE DETAILS")
-
-                detailRow(label: "Device Name", value: store.band.bandName ?? "WHOOP MG")
-
-                Divider().background(Color.appLine)
-
-                detailRow(
-                    label: "Battery Level",
-                    value: store.band.batteryPercent.map { "\($0)%" } ?? "Reading…"
-                )
-
-                Divider().background(Color.appLine)
-
-                detailRow(
-                    label: "Firmware Revision",
-                    value: store.band.firmwareRevision ?? "Reading…"
-                )
-
-                Divider().background(Color.appLine)
-
-                detailRow(
-                    label: "Connection Status",
-                    value: store.band.status.title
-                )
-            }
-
-            Button {
-                store.band.stopPairingScan()
-                dismiss()
-            } label: {
-                Text("Done")
-                    .font(StrapTypography.body(14, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.appAccent))
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 6)
-        }
-        .padding(.horizontal, 8)
-    }
-
-    private func detailRow(label: String, value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(StrapTypography.body(12, weight: .medium))
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.appMuted)
-            Spacer()
-            Text(value)
-                .font(StrapTypography.body(12, weight: .bold))
-                .foregroundStyle(Color.appFG)
+                .accessibilityHidden(true)
         }
-        .padding(.vertical, 3)
+        .padding(.horizontal, AppLayout.cardInset)
+        .frame(minHeight: AppLayout.actionMinHeight)
+        .background(Color.appRaised, in: RoundedRectangle(cornerRadius: AppLayout.controlRadius))
+        .contentShape(Rectangle())
+        .accessibilityHint("Connects STRAP to this band")
+    }
+
+    private func connecting(to selectedBand: DiscoveredBand) -> some View {
+        BandDevicePanel {
+            Text(selectedBand.name)
+                .font(.title2.weight(.bold))
+                .accessibilityAddTraits(.isHeader)
+            BandConnectionIndicator(connection: connection)
+                .accessibilityIdentifier("pairDevice.connectionStatus")
+            if let detail = connection.detail {
+                Text(detail)
+                    .font(.body)
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if band.isBonded && band.isConnected {
+                Label("Band reported a Bluetooth bond", systemImage: "lock.shield")
+                    .font(.footnote)
+                    .foregroundStyle(Color.appMuted)
+            }
+            if connection.inProgress && !reduceMotion {
+                ProgressView()
+                    .tint(Color.appAccent)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func confirmedBand(_ selectedBand: DiscoveredBand) -> some View {
+        BandDevicePanel {
+            Label("Band connected", systemImage: "checkmark.circle.fill")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(Color.appGood)
+                .accessibilityAddTraits(.isHeader)
+            Text(selectedBand.name)
+                .font(.headline)
+            Text(connection == .synchronizing
+                 ? "STRAP is syncing history from your band."
+                 : "You can see this band’s battery and sync status in Device Settings.")
+                .font(.body)
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            Button { dismiss() } label: {
+                Text("Done").frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("pairDevice.done")
+        }
+    }
+}
+
+struct BandWelcomeView: View {
+    let beginPairing: () -> Void
+    let continueWithoutBand: () -> Void
+
+    var body: some View {
+        Screen {
+            VStack(alignment: .leading, spacing: AppLayout.cardSpacing) {
+                Image(systemName: "waveform.path")
+                    .font(.largeTitle.weight(.semibold))
+                    .foregroundStyle(Color.appAccent)
+                    .accessibilityHidden(true)
+                Text("Welcome to STRAP")
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("Connect your WHOOP 5.0 or MG to see your sleep, recovery, activity and band history. STRAP stores band history on this iPhone.")
+                    .font(.body)
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button(action: beginPairing) {
+                    Label("Connect your band", systemImage: "link")
+                        .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("welcome.pair")
+
+                Button(action: continueWithoutBand) {
+                    Text("Continue without a band")
+                        .frame(maxWidth: .infinity, minHeight: AppLayout.actionMinHeight)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("welcome.continue")
+            }
+            .padding(.vertical, 32)
+        }
     }
 }

@@ -1,0 +1,170 @@
+{
+  "compiler_version": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "runner_sha256": "4f1083433581d5ddace1cf5b5dd273ea2d7b8618d71090e609b8f2f05100340c",
+  "test_source": "/workspace/scratch/cbff655a086e/strap-reliability/ios/StrapTests/RecoveryNightBindingRegressionTests.swift",
+  "test_sha256": "8ccf8fbd725f38722f0176ca93500a11e3083b11a7b3ee2b500e2c6be191afc0",
+  "test_methods": [
+    "testExistingSuccessfulNightKeepsItsScore",
+    "testRecordedNightStillScoresAfterTravel",
+    "testLegacyCurrentCalendarRowRemainsAccepted",
+    "testRecordedRowPreferredWhenLegacyAliasAlsoExists",
+    "testCurrentNightAliasCannotUnlockSixDayBaseline",
+    "testCurrentNightAliasCannotChangeReadyBaseline",
+    "testMissingOrInvalidZonePreservesLegacyCalendar",
+    "testDifferentNightBoundsCannotSupplyCurrentValues",
+    "testImmediateExactNightUsesSameRecordedCalendar",
+    "testOldPairedDaysSurviveRoundTripAndRecentMissingRows",
+    "testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline",
+    "testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess",
+    "testExclusiveMidnightWakeUsesTheLastObservedDay",
+    "testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias",
+    "testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline",
+    "testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline",
+    "testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory",
+    "testNilSessionFirstEligibleDayCountsBeforeBaselineExists",
+    "testNilSessionReadyHistoryReportsMissingCurrentValues",
+    "testNilSessionRetainsOlderPairsBehindRecentMissingRows",
+    "testNilSessionReadinessExcludesCurrentFutureDuplicateAndUnpairedRows"
+  ],
+  "candidate_only_tests": [
+    "testNilSessionFirstEligibleDayCountsBeforeBaselineExists",
+    "testNilSessionReadyHistoryReportsMissingCurrentValues",
+    "testNilSessionRetainsOlderPairsBehindRecentMissingRows",
+    "testNilSessionReadinessExcludesCurrentFutureDuplicateAndUnpairedRows"
+  ],
+  "before_comparison_scope": "The before commit has no optional-session assessment API. Its original 17 applicable tests run; the four new API controls run only on candidate, without fabricating an old wrapper.",
+  "scope": "Native Linux XCTest of exact source slices and composed recovery selection/scoring; not an iOS app or hardware run.",
+  "adapters": [
+    "BandLinkAdapter supplies three fields and includes the exact private recoveryAssessment method from each revision.",
+    "The private test gateway and four candidate nil-session call sites are redirected to BandLinkAdapter. All fixture values and assertions stay unchanged; explicit date is forwarded to the actual candidate method.",
+    "SleepSession is its exact prefix through lifecycleID, with closing brace appended; CoachFormat and required AnalysisTypes are exact source slices.",
+    "Remove @testable import Strap because test and source slices share the executable module.",
+    "Actual UserDefaults files, UI/Combine, BLE, detector/stager physiology and PSG are not exercised."
+  ],
+  "runs": {
+    "before": {
+      "ref": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+      "git_commit": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+      "source_sha256": {
+        "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+        "ios/Strap/Analysis/CaptureAnalysis.swift": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab",
+        "ios/Strap/Analysis/Recovery.swift": "1f55f33660354cf1e0f8537affe9fd9d7cd6bfbbd4ae721bfc67b6bee45ba3d0",
+        "ios/Strap/Analysis/RecoveryDiagnostics.swift": "9ccd1ef129c81fa8ad97443fe7a8446cf85cabd33875bd6874299a7a4187673e",
+        "ios/Strap/Band/BandLink.swift": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff",
+        "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8",
+        "ios/Strap/JournalStore.swift": "bd2b1d1500786b4aec3fd6fb0a1b8218c0a9e09bfc150e19b864de2d5a05b74b",
+        "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+        "ios/Strap/SleepCoach.swift": "02a47a02adc39a6570330972ed36e5f61c02d7e3928331af641846ff27d7a94c",
+        "ios/Strap/AppStore.swift": "31e47f05e3d9988fe95eae22a0c1360db920224c03610b7b36ccde77d32abc35",
+        "ios/Strap/DashboardView.swift": "6ae598191e6bf63bfdefeca3c50c7c009f0d7d2690464942f4b23d0893906629",
+        "ios/Strap/HealthView.swift": "e0cfd607e4e60161629476cecec7613fec3fe6112255b93e266f5f6eb48a421a"
+      },
+      "generated_sha256": "a96be452db2751f1e3217a694dc336a13329fea2f4ee356ad795eedc345d69a7",
+      "compile_returncode": 0,
+      "executed_test_methods": [
+        "testExistingSuccessfulNightKeepsItsScore",
+        "testRecordedNightStillScoresAfterTravel",
+        "testLegacyCurrentCalendarRowRemainsAccepted",
+        "testRecordedRowPreferredWhenLegacyAliasAlsoExists",
+        "testCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testCurrentNightAliasCannotChangeReadyBaseline",
+        "testMissingOrInvalidZonePreservesLegacyCalendar",
+        "testDifferentNightBoundsCannotSupplyCurrentValues",
+        "testImmediateExactNightUsesSameRecordedCalendar",
+        "testOldPairedDaysSurviveRoundTripAndRecentMissingRows",
+        "testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline",
+        "testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess",
+        "testExclusiveMidnightWakeUsesTheLastObservedDay",
+        "testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias",
+        "testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline",
+        "testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory"
+      ],
+      "review_only_source_paths": [
+        "ios/Strap/AppStore.swift",
+        "ios/Strap/DashboardView.swift",
+        "ios/Strap/HealthView.swift"
+      ],
+      "run_returncode": 1,
+      "executed": 17,
+      "assertion_failures": 22,
+      "failed_methods": [
+        "testRecordedNightStillScoresAfterTravel",
+        "testRecordedRowPreferredWhenLegacyAliasAlsoExists",
+        "testCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testCurrentNightAliasCannotChangeReadyBaseline",
+        "testImmediateExactNightUsesSameRecordedCalendar",
+        "testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias",
+        "testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline"
+      ]
+    },
+    "candidate": {
+      "ref": "WORKTREE",
+      "git_commit": "5da692107f6b3ddb1dff8a67560916fab212b9cc",
+      "source_sha256": {
+        "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+        "ios/Strap/Analysis/CaptureAnalysis.swift": "5dc76f09002c784f4d03572dbf99419f0a00fb628b1393c8041c8c5f0050e4d4",
+        "ios/Strap/Analysis/Recovery.swift": "1f55f33660354cf1e0f8537affe9fd9d7cd6bfbbd4ae721bfc67b6bee45ba3d0",
+        "ios/Strap/Analysis/RecoveryDiagnostics.swift": "0c6e582dea5ec61f947b5ae0568a4c7acd71314f1d98b537065a3105daa50970",
+        "ios/Strap/Band/BandLink.swift": "47ad35ffc6447268abf66433c70a299e74fd1279985e686a2be455fee00312fa",
+        "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8",
+        "ios/Strap/JournalStore.swift": "bd2b1d1500786b4aec3fd6fb0a1b8218c0a9e09bfc150e19b864de2d5a05b74b",
+        "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+        "ios/Strap/SleepCoach.swift": "02a47a02adc39a6570330972ed36e5f61c02d7e3928331af641846ff27d7a94c",
+        "ios/Strap/AppStore.swift": "521cf7a94b2f944092880b116ba873b71b9b6bdf4e3062c7e5cf1dd97de622f0",
+        "ios/Strap/DashboardView.swift": "d5ce0613f8f61bf9b5daeecc332d0096a930cddb3932b7c8af469517d17e3ac0",
+        "ios/Strap/HealthView.swift": "4ea2495a1311d823072eb4d5081cfc6d56b2d92b1b39ae29b7ca9923a8934d55"
+      },
+      "generated_sha256": "140d23711761536e436962d61e84fa9b20608b1a96dd33b3941e9f62f6d92f11",
+      "compile_returncode": 0,
+      "executed_test_methods": [
+        "testExistingSuccessfulNightKeepsItsScore",
+        "testRecordedNightStillScoresAfterTravel",
+        "testLegacyCurrentCalendarRowRemainsAccepted",
+        "testRecordedRowPreferredWhenLegacyAliasAlsoExists",
+        "testCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testCurrentNightAliasCannotChangeReadyBaseline",
+        "testMissingOrInvalidZonePreservesLegacyCalendar",
+        "testDifferentNightBoundsCannotSupplyCurrentValues",
+        "testImmediateExactNightUsesSameRecordedCalendar",
+        "testOldPairedDaysSurviveRoundTripAndRecentMissingRows",
+        "testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline",
+        "testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess",
+        "testExclusiveMidnightWakeUsesTheLastObservedDay",
+        "testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias",
+        "testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline",
+        "testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline",
+        "testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory",
+        "testNilSessionFirstEligibleDayCountsBeforeBaselineExists",
+        "testNilSessionReadyHistoryReportsMissingCurrentValues",
+        "testNilSessionRetainsOlderPairsBehindRecentMissingRows",
+        "testNilSessionReadinessExcludesCurrentFutureDuplicateAndUnpairedRows"
+      ],
+      "review_only_source_paths": [
+        "ios/Strap/AppStore.swift",
+        "ios/Strap/DashboardView.swift",
+        "ios/Strap/HealthView.swift"
+      ],
+      "read_only_wiring_checks": {
+        "baseline_uses_canonical_assessment": true,
+        "count_uses_eligible_rows_before_variance": true,
+        "result_preserves_pending_publication_guard": true,
+        "app_count_uses_band_not_display_import_union": true,
+        "app_readiness_uses_same_count": true,
+        "dashboard_count_uses_qualified_history": true,
+        "dashboard_copy_names_measured_prior_days": true,
+        "legacy_health_chip_uses_same_count": true
+      },
+      "run_returncode": 0,
+      "executed": 21,
+      "assertion_failures": 0,
+      "failed_methods": [],
+      "worktree_sources_changed_during_run": []
+    }
+  },
+  "unchanged_protected_inputs": {
+    "ios/Strap/Analysis/Recovery.swift": true,
+    "ios/Strap/Analysis/AnalysisTypes.swift": true
+  }
+}

@@ -37,27 +37,22 @@ enum MoreMenuItem: String, CaseIterable {
         case .appPreferences: return ("App Preferences", "gearshape", "PREFERENCES")
         case .homeWidgets: return ("Home Screen Widgets", "square.grid.2x2", "WIDGETS & LIVE ACTIVITIES")
         case .appInformation: return ("App Information", "info.circle", "ABOUT")
-        case .diagnosticsSupport: return ("Diagnostics & Support", "wrench.and.screwdriver", "ABOUT")
+        case .diagnosticsSupport: return ("Diagnostics & Support", "wrench.and.screwdriver", "ADVANCED TOOLS")
         }
     }
 
     var accessibilityID: String { "more." + rawValue }
 }
 
-/// WHOOP/NOOP-inspired clean More tab hierarchy.
-/// Consolidates all settings, integrations, device controls, diagnostics,
-/// and local data management into four functional sections without repetitive
-/// rows, placeholder alerts, or redundant shortcuts.
+/// Entry point for device controls, settings, local data and advanced tools.
 struct MoreView: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage(ProfileView.nameKey) private var displayName = ""
-    @AppStorage(DailyLocalBackup.enabledKey) private var dailyBackupEnabled = false
-    @AppStorage(DailyLocalBackup.intervalKey) private var backupIntervalSeconds = 86_400
-    @AppStorage(DailyLocalBackup.retentionKey) private var backupRetentionDays = 30
+    var openCoach: () -> Void = {}
 
     var body: some View {
         Screen {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: AppLayout.cardSpacing) {
                 profileHeaderCard
 
                 // SECTION 1: DEVICE
@@ -71,9 +66,10 @@ struct MoreView: View {
                     Divider().overlay(Color.appLine)
 
                     NavigationLink { ConnectionSyncView() } label: {
-                        moreRow(.connectionSync, subtitle: store.band.status.title)
+                        moreRow(.connectionSync, subtitle: store.band.connectionPresentation.title)
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.connectionSync.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -81,6 +77,7 @@ struct MoreView: View {
                         moreRow(.bandAlarms, subtitle: bandAlarmsSubtitle)
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.bandAlarms.accessibilityID)
                 }
 
                 MoreSettingsCard("HEALTH & ACTIVITY") {
@@ -88,6 +85,7 @@ struct MoreView: View {
                         moreRow(.sleepPlanner, subtitle: "Sleep need, bedtime & wake schedule")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.sleepPlanner.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -95,6 +93,7 @@ struct MoreView: View {
                         moreRow(.journal, subtitle: "Daily behaviors and notes")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.journal.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -102,6 +101,7 @@ struct MoreView: View {
                         moreRow(.trainingPlan, subtitle: "Daily goals and schedule")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.trainingPlan.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -109,6 +109,7 @@ struct MoreView: View {
                         moreRow(.guidedBreathing, subtitle: "Optional paced breathing session")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.guidedBreathing.accessibilityID)
                 }
 
                 MoreSettingsCard("DATA & INTEGRATIONS") {
@@ -116,12 +117,13 @@ struct MoreView: View {
                         moreRow(.healthIntegrations, subtitle: "Apple Health, WorkoutPort & Strava")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.healthIntegrations.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
                     NavigationLink { WatchRouteImportView() } label: {
-                        Label("Apple Watch Routes", systemImage: "applewatch")
-                            .padding()
+                        MoreSettingsDetailRow(title: "Apple Watch Routes", icon: "applewatch",
+                                              subtitle: "Import or review saved routes", accessory: .navigation)
                     }
                     .buttonStyle(MoreSettingsPressStyle())
 
@@ -131,6 +133,7 @@ struct MoreView: View {
                         moreRow(.dataImportExport, subtitle: "Backup, restore, WHOOP archive & captures")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.dataImportExport.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -138,12 +141,14 @@ struct MoreView: View {
                         moreRow(.backupRestore, subtitle: "Schedule, retention, export & restore")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.backupRestore.accessibilityID)
                     Divider().overlay(Color.appLine)
 
                     NavigationLink { SettingsView() } label: {
                         moreRow(.healthActivitySettings, subtitle: "Profile, heart rate zones & sleep need")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.healthActivitySettings.accessibilityID)
                 }
 
                 // SECTION 3: PREFERENCES
@@ -152,6 +157,7 @@ struct MoreView: View {
                         moreRow(.notifications, subtitle: "Wake alarm & schedule alerts")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.notifications.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -159,6 +165,7 @@ struct MoreView: View {
                         moreRow(.appPreferences, subtitle: "Appearance, widget privacy & research")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.appPreferences.accessibilityID)
                 }
 
                 MoreSettingsCard("WIDGETS & LIVE ACTIVITIES") {
@@ -166,6 +173,33 @@ struct MoreView: View {
                         moreRow(.homeWidgets, subtitle: "Health, steps, workouts & Dynamic Island")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.homeWidgets.accessibilityID)
+                }
+
+                MoreSettingsCard("ADVANCED TOOLS") {
+                    Button(action: openCoach) {
+                        MoreSettingsDetailRow(title: "STRAP AI Coach", icon: "bubble.left.and.text.bubble.right",
+                                              subtitle: "Coaching chat and provider settings", accessory: .navigation)
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier("more.aiCoach")
+
+                    Divider().overlay(Color.appLine)
+
+                    NavigationLink { PersonalAICoreView() } label: {
+                        MoreSettingsDetailRow(title: "STRAP AI Core", icon: "cpu",
+                                              subtitle: "Personal learning and accuracy tools", accessory: .navigation)
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier("more.aiCore")
+
+                    Divider().overlay(Color.appLine)
+
+                    NavigationLink { DiagnosticsSupportView() } label: {
+                        moreRow(.diagnosticsSupport, subtitle: "System diagnostics and documentation")
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.diagnosticsSupport.accessibilityID)
                 }
 
                 // SECTION 4: ABOUT
@@ -174,28 +208,8 @@ struct MoreView: View {
                         moreRow(.appInformation, subtitle: "Version 1.0 (Build \(BuildInfo.revision))")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
-
-                    Divider().overlay(Color.appLine)
-
-                    NavigationLink { DiagnosticsSupportView() } label: {
-                        moreRow(.diagnosticsSupport, subtitle: "System diagnostics & documentation")
-                    }
-                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.appInformation.accessibilityID)
                 }
-
-                // FOOTER
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("APP VERSION: 1.0 (BUILD \(BuildInfo.revision))")
-                        .font(StrapTypography.body(11, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Color.appMuted)
-                    Text(StrapTypography.missingBundledFaces.isEmpty
-                        ? "FONTS: PROXIMA NOVA · DIN PRO"
-                        : "Font assets unavailable: " + StrapTypography.missingBundledFaces.joined(separator: ", "))
-                        .font(StrapTypography.body(10))
-                        .foregroundStyle(Color.appMuted.opacity(0.8))
-                }
-                .padding(.vertical, 14)
             }
         }
         .strapTabTypography("More")
@@ -203,17 +217,12 @@ struct MoreView: View {
 
     private var deviceSettingsSubtitle: String {
         let name = store.band.bandName ?? store.band.preferredBandName ?? "STRAP Band"
-        let connection = store.band.isConnected ? "Connected" : (store.band.preferredBandID == nil ? "Not Paired" : "Disconnected")
-        let status = store.band.isConnected && store.band.batteryPercent != nil
-            ? "\(connection) · \(store.band.batteryPercent.map { String($0) } ?? "")%"
-            : connection
-        if let serial = store.band.serialNumber, !serial.isEmpty {
-            return "\(name) (SN: \(serial)) · \(status)"
-        } else if let model = store.band.modelNumber, !model.isEmpty {
-            return "\(name) (\(model)) · \(status)"
-        } else {
-            return "\(name) · \(status)"
+        let status = store.band.connectionPresentation.title
+        let battery = store.band.batteryPresentation
+        if battery.percent != nil {
+            return "\(name) · \(status) · \(battery.compactText)"
         }
+        return "\(name) · \(status)"
     }
 
     private var bandAlarmsSubtitle: String {
@@ -245,39 +254,17 @@ struct MoreView: View {
                     .font(StrapTypography.body(15, weight: .bold))
                     .foregroundStyle(Color.appMuted)
             }
-            .padding(16)
-            .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine, lineWidth: 1))
+            .padding(AppLayout.cardInset)
+            .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
             .contentShape(Rectangle())
         }
         .buttonStyle(MoreSettingsPressStyle())
         .accessibilityIdentifier("more.profile")
     }
 
-    private func moreRow(_ item: MoreMenuItem, subtitle: String? = nil) -> some View {
-        HStack(spacing: 11) {
-            MoreSettingsIcon(symbol: item.metadata.icon)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.metadata.title)
-                    .font(StrapTypography.body(13.5, weight: .semibold))
-                    .foregroundStyle(Color.appFG)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(StrapTypography.body(11.5))
-                        .foregroundStyle(Color.appMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color.appMuted)
-                .accessibilityHidden(true)
-        }
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-        .contentShape(Rectangle())
-        .accessibilityIdentifier(item.accessibilityID)
+    private func moreRow(_ item: MoreMenuItem, subtitle: String) -> some View {
+        MoreSettingsDetailRow(title: item.metadata.title, icon: item.metadata.icon,
+                              subtitle: subtitle, accessory: .navigation)
     }
 }
 

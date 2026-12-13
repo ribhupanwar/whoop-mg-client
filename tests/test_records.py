@@ -64,6 +64,57 @@ class TestHeader(unittest.TestCase):
         self.assertIsNone(parse_header(b"\x2f\x12"))
 
 
+class TestV18AuxiliaryDiagnostics(unittest.TestCase):
+    def test_reference_counter_source_and_hold_bits(self):
+        frame = bytearray(REAL_V18)
+        frame[28], frame[73], frame[56] = 0x60, 0xC0, 0x10
+        struct.pack_into("<H", frame, 49, 12)
+        struct.pack_into("<H", frame, 53, 99)
+        sample = decode_v18(bytes(frame))
+        self.assertEqual(sample.hardware_step_counter_candidate, 99)
+        self.assertEqual(sample.software_step_counter_candidate, 12)
+        self.assertEqual(sample.step_motion_counter, 12)
+        self.assertFalse(sample.ir_source_selected)
+        self.assertTrue(sample.alternate_source_hold_bit)
+        self.assertEqual(sample.quality_bit6_raw, 1)
+        self.assertEqual(sample.additional_state_raw, 3)
+        frame[56] = 0
+        self.assertIsNone(decode_v18(bytes(frame)).hardware_step_counter_candidate)
+        struct.pack_into("<H", frame, 53, 0)
+        self.assertEqual(decode_v18(bytes(frame)).hardware_step_counter_candidate, 12)
+        self.assertIsNone(decode_v18(bytes(frame)).software_step_counter_candidate)
+
+    def test_raw_fields_and_sentinel_without_changing_metrics(self):
+        frame = bytearray(REAL_V18)
+        frame[24], frame[26], frame[27] = 7, 22, 33
+        frame[30:32] = b"\x34\x12"
+        frame[32] = 193
+        frame[53:55] = b"\xfe\x12"
+        frame[56] = 0x10
+        frame[97:102] = bytes((3, 77, 99, 128, 246))
+        old = decode_v18(REAL_V18)
+        value = decode_v18(bytes(frame))
+        self.assertEqual(value.auxiliary_byte(24), 7)
+        self.assertEqual(value.auxiliary_byte(26), 22)
+        self.assertEqual(value.auxiliary_byte(27), 33)
+        self.assertEqual(value.packed_rr_raw, 0x1234)
+        self.assertEqual(value.cardiac_status_raw, 193)
+        self.assertEqual(value.alternate_step_counter_raw, 0x12FE)
+        self.assertIs(value.step_override_candidate, True)
+        self.assertEqual(value.auxiliary_byte(97), 3)
+        self.assertEqual(value.photodiode_mean_b_raw, 77)
+        self.assertEqual(value.photodiode_mean_a_raw, 99)
+        self.assertEqual(value.psnr_b, -128)
+        self.assertIsNone(value.available_psnr_b)
+        self.assertEqual(value.available_psnr_a, -10)
+        self.assertEqual(value.heart_rate, old.heart_rate)
+        self.assertEqual(value.rr_intervals_ms, old.rr_intervals_ms)
+        self.assertEqual(value.step_motion_counter, old.step_motion_counter)
+        frame[56] = 255
+        self.assertIsNone(decode_v18(bytes(frame)).step_override_candidate)
+        self.assertIsNone(decode_v18(bytes(frame[:109])).auxiliary_diagnostic_bytes)
+
+
 class TestSpo2Candidate(unittest.TestCase):
     def test_in_band_values_are_candidates(self):
         for raw in (70, 95, 100):
@@ -469,12 +520,57 @@ class TestV21(unittest.TestCase):
         self.assertEqual(buffer.gyro_count, 2)
         self.assertAlmostEqual(buffer.duration_s, 0.05, places=6)
 
-    def test_identified_by_shape_not_by_version(self):
+    def test_v21_preserves_full_metadata_without_guessing_calibration(self):
+        original = imu_inner(accel_count=2, gyro_count=1)
+        expected = decode_v21(original)
+        for route in (0x2B, 0x2F):
+            raw = bytearray(original)
+            raw[0] = route
+            raw[13:20] = bytes.fromhex("a16400020003b7")
+            raw[620:632] = bytes.fromhex("6400010005c8ff7f00801234")
+            decoded = decode_v21(bytes(raw))
+            meta = decoded.raw_metadata
+            self.assertEqual(meta.accel_prefix, bytes(raw[13:20]))
+            self.assertEqual(meta.gyro_prefix, bytes(raw[620:632]))
+            self.assertEqual((meta.imu_peripheral_raw, meta.accel_odr_raw,
+                              meta.accel_count_raw, meta.accel_range_raw,
+                              meta.accel_flags_raw), (0xa1, 100, 2, 3, 0xb7))
+            self.assertEqual((meta.gyro_odr_raw, meta.gyro_count_raw,
+                              meta.gyro_range_raw, meta.gyro_flags_raw),
+                             (100, 1, 5, 0xc8))
+            self.assertEqual(meta.gyro_bias_raw, (32767, -32768, 0x3412))
+            self.assertEqual(decoded.accel_g, expected.accel_g)
+            self.assertEqual(decoded.gyro_dps, expected.gyro_dps)
+            # Unknown raw rate/range codes cannot rescale the existing view.
+            raw[18] = 255
+            raw[624] = 254
+            changed = decode_v21(bytes(raw))
+            self.assertEqual(changed.raw_metadata.accel_range_raw, 255)
+            self.assertEqual(changed.raw_metadata.gyro_range_raw, 254)
+            self.assertEqual(changed.accel_g, expected.accel_g)
+            self.assertEqual(changed.gyro_dps, expected.gyro_dps)
+
+    def test_v21_accel_rail_count_uses_declared_raw_vectors(self):
+        for route in (0x2B, 0x2F):
+            raw = bytearray(imu_inner(accel_count=2, gyro_count=1, packet_type=route))
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 0)
+            # Two clipped components in the same vector count once.
+            struct.pack_into("<h", raw, 20, -32768)
+            struct.pack_into("<h", raw, 220, 32767)
+            struct.pack_into("<h", raw, 22, 32767)
+            struct.pack_into("<h", raw, 24, -32768)  # stale third vector
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 2)
+            struct.pack_into("<H", raw, 16, 1)
+            self.assertEqual(decode_v21(bytes(raw)).accel_rail_sample_count, 1)
+            struct.pack_into("<H", raw, 16, 0)
+            self.assertIsNone(decode_v21(bytes(raw)).accel_rail_sample_count)
+
+    def test_revision18_with_v21_shape_is_not_motion(self):
+        # Shape alone cannot establish a new record layout.
         other = bytearray(imu_inner())
-        other[1] = 18  # a v21 buffer is not trusted to label itself correctly
-        buffer = decode_v21(bytes(other))
-        self.assertIsNotNone(buffer)
-        self.assertEqual(buffer.header.version, 18)
+        other[1] = 18
+        self.assertEqual(decode_v21_with_reason(bytes(other)),
+                         (None, "v21_wrong_revision_18"))
 
     def test_realtime_raw_type_is_accepted(self):
         buffer = decode_v21(imu_inner(packet_type=0x2B))
@@ -521,6 +617,10 @@ class TestV21(unittest.TestCase):
             self.assertEqual(inner[620:632].hex(), entry["gyro_prefix_hex"])
             rec = decode_v21(inner)
             self.assertIsNotNone(rec)
+            self.assertEqual(rec.raw_metadata.accel_prefix.hex(), entry["accel_prefix_hex"])
+            self.assertEqual(rec.raw_metadata.gyro_prefix.hex(), entry["gyro_prefix_hex"])
+            self.assertEqual(rec.raw_metadata.accel_count_raw, entry["accel_count"])
+            self.assertEqual(rec.raw_metadata.gyro_count_raw, entry["gyro_count"])
             self.assertEqual(rec.header.record_index, entry["record_index"])
             self.assertEqual(rec.header.unix, entry["unix"])
             self.assertEqual(rec.header.subsec_q15, entry["subsec_q15"])
@@ -552,6 +652,16 @@ class TestV21(unittest.TestCase):
         rec, reason = decode_v21_with_reason(imu_inner(packet_type=0x33))
         self.assertIsNone(rec)
         self.assertEqual(reason, "v21_wrong_packet_type_0x33")
+
+    def test_unknown_revision_same_shape_does_not_decode_as_v21(self):
+        for route in (0x2F, 0x2B):
+            for revision in (0, 20, 22, 24, 28, 255):
+                with self.subTest(route=route, revision=revision):
+                    inner = bytearray(imu_inner(packet_type=route))
+                    inner[1] = revision
+                    self.assertEqual(decode_v21_with_reason(bytes(inner)),
+                                     (None, f"v21_wrong_revision_{revision}"))
+            self.assertIsNotNone(decode_v21(imu_inner(packet_type=route)))
 
     def test_decode_v21_rejection_reasons_instrumented(self):
         self.assertEqual(decode_v21_with_reason(imu_inner()[:1231]), (None, "v21_bad_length_1231"))
@@ -594,13 +704,15 @@ class TestV20(unittest.TestCase):
         struct.pack_into("<BBHBHBIh", buf, start, 3, 2, 200, 4, 0, 3, 32, -800)
         struct.pack_into("<3i", buf, start + 21, -524288, 524287, 524288)
         struct.pack_into("<3i", buf, start + 221, 7, 7, 7)
-        buf[start + 421] = 0xA5
+        buf[start - 1] = 0xA5
+        buf[2127] = 0x5A
 
         record = decode_v20(bytes(buf))
         self.assertEqual(record.sample_rate_hz, 25)
         self.assertEqual(record.blocks[0].detector_a.samples, ())
         block = record.blocks[4]
-        self.assertEqual((block.source_a, block.drive_a, block.reserved), (2, 200, 0xA5))
+        self.assertEqual((block.source_a, block.drive_a, block.flags), (2, 200, 0xA5))
+        self.assertEqual(record.padding, 0x5A)
         self.assertEqual((block.detector_a.selector, block.detector_a.range, block.detector_a.offset),
                          (3, 32, -800))
         self.assertEqual(block.detector_a.samples, (-524288, 524287, None))
@@ -609,6 +721,36 @@ class TestV20(unittest.TestCase):
         self.assertTrue(block.detector_b.is_flatline)
         buf[start] = 51
         self.assertIsNone(decode_v20(bytes(buf)))
+
+    def test_v20_leading_flags_metadata_and_all_waveform_offsets(self):
+        buf = bytearray(V20_INNER_LEN)
+        buf[:2] = b"\x2f\x14"
+        buf[13:17] = bytes((4, 7, 25, 0))
+        buf[2127] = 0xE9
+        for index in range(5):
+            start = 17 + index * 422
+            buf[start] = 0xA0 + index
+            struct.pack_into("<BBHBH", buf, start + 1, 50, 1,
+                             0 if index == 3 else 100, 2, 0)
+            buf[start + 8] = 3
+            buf[start + 15] = 4
+            struct.pack_into("<50i", buf, start + 22, *range(1000 * (index + 1), 1000 * (index + 1) + 50))
+            struct.pack_into("<50i", buf, start + 222, *range(2000 * (index + 1), 2000 * (index + 1) + 50))
+        record = decode_v20(bytes(buf))
+        self.assertIsNotNone(record)
+        self.assertEqual((record.afe_peripheral, record.collection_configuration, record.padding), (4, 7, 0xE9))
+        self.assertEqual(record.raw_body, bytes(buf[13:]))
+        self.assertEqual(record.sample_rate_hz, 25)
+        for index, block in enumerate(record.blocks):
+            self.assertEqual(block.flags, 0xA0 + index)
+            self.assertEqual((block.detector_a.selector, block.detector_b.selector), (3, 4))
+            self.assertEqual(block.detector_a.samples, tuple(range(1000 * (index + 1), 1000 * (index + 1) + 50)))
+            self.assertEqual(block.detector_b.samples, tuple(range(2000 * (index + 1), 2000 * (index + 1) + 50)))
+            self.assertEqual(block.is_dark_block, index == 3)
+        quality = V20DrainQuality()
+        quality.record(record)
+        self.assertEqual(quality.dark_active_blocks, 1)
+        self.assertEqual(quality.invalid_samples, 0)
 
     def test_decode_v20_rejection(self):
         buf = bytearray(V20_INNER_LEN)
@@ -635,7 +777,8 @@ class TestV20(unittest.TestCase):
         struct.pack_into("<BBHBHBIh", buf, start, 3, 2, 200, 4, 0, 3, 32, -800)
         struct.pack_into("<3i", buf, start + 21, -524288, 524287, 524288)
         struct.pack_into("<3i", buf, start + 221, 7, 7, 7)
-        buf[start + 421] = 0xA5
+        buf[start - 1] = 0xA5
+        buf[2127] = 0x5A
 
         record = decode_v20(bytes(buf))
         self.assertIsNotNone(record)
@@ -666,6 +809,41 @@ class TestV20(unittest.TestCase):
 
 
 class TestV22(unittest.TestCase):
+    def test_queued_wire_fields_preserve_all_body_regions(self):
+        buf = bytearray(V22_INNER_LEN)
+        buf[0], buf[1], buf[13] = 47, 22, 9
+        struct.pack_into("<IHHIh", buf, 15, 0x12345678, 0xABCD, 0xBEEF, 0xFFFFFFFF, -32768)
+        struct.pack_into("<IHBBB", buf, 125, 0x01020304, 0x0C0A, 1, 0xA5, 5)
+        buf[134:176] = bytes(range(42))
+        record = decode_v22(bytes(buf))
+        wire = record.queued_wire_fields
+        self.assertEqual((wire.prefix_word_raw, wire.prefix_halfword_raw,
+                          wire.numeric_field_raw, wire.anchor_bits),
+                         (0x12345678, 0xABCD, 0xBEEF, 0xFFFFFFFF))
+        self.assertEqual(wire.deltas_raw, (-32768,) + (0,) * 48)
+        self.assertEqual((wire.suffix_word_raw, wire.packed_metadata_raw,
+                          wire.flag_raw, wire.reserved_byte_raw, wire.channel_raw),
+                         (0x01020304, 0x0C0A, 1, 0xA5, 5))
+        self.assertEqual(wire.opaque_tail, bytes(range(42)))
+        self.assertEqual(record.queued_optical.metadata_bit3_raw, 1)
+        buf[14] = 1
+        self.assertIsNone(decode_v22(bytes(buf)).queued_wire_fields)
+
+    def test_version9_packed_metadata_preserves_raw_and_ambiguous_availability(self):
+        buf = bytearray(V22_INNER_LEN)
+        buf[0], buf[1], buf[13], buf[133] = 0x2F, V22, 9, 5
+        struct.pack_into("<H", buf, 129, 0xABE6)
+        q = decode_v22(bytes(buf)).queued_optical
+        self.assertIsNotNone(q)
+        self.assertEqual(q.packed_metadata, 0xABE6)
+        self.assertEqual((q.metadata_group_raw, q.metadata_bit2_raw,
+            q.metadata_bits4_to5_raw, q.metadata_bits6_to7_raw,
+            q.metadata_bits8_to11_raw, q.metadata_upper_nibble_raw), (2, 1, 2, 3, 11, 10))
+        struct.pack_into("<H", buf, 129, 0x0C02)
+        self.assertIsNotNone(decode_v22(bytes(buf)).queued_optical)
+        buf[14] = 1
+        self.assertIsNone(decode_v22(bytes(buf)).queued_optical)
+
     def test_decode_v22_valid_telemetry(self):
         buf = bytearray(V22_INNER_LEN)
         buf[0] = 0x2F

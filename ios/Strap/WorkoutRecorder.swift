@@ -8,26 +8,66 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     @Published private(set) var phase: WorkoutPhase = .idle
     @Published private(set) var elapsedSeconds: Int = 0
+    @Published private(set) var liveHeartRateSummary = LiveHeartRateSummary()
+    @Published private(set) var gpsAvailability: WorkoutGPSAvailability = .off
+    @Published private(set) var locationAccess: WorkoutGPSAvailability = .waitingForPermission
+    @Published private(set) var saveFailed = false
+
+    struct LiveHeartRateSummary: Equatable {
+        private var total = 0
+        private var count = 0
+        private(set) var maximum: Int?
+        var average: Int? { count == 0 ? nil : total / count }
+
+        mutating func add(_ bpm: Int) {
+            total += bpm
+            count += 1
+            maximum = max(maximum ?? bpm, bpm)
+        }
+    }
+
+    /// The graph uses the same timestamped samples that are written to exports.
+    var recentHeartRate: ArraySlice<WorkoutExportHeartRate> { exportHeartRate.suffix(1800) }
     @Published private(set) var liveCalories: Int?
     @Published private(set) var liveActivityStrain: Double?
     @Published private(set) var distanceMeters: Double = 0
     @Published private(set) var splitSeconds: [Int] = []
     @Published private(set) var status: String = "Ready"
+    struct LiveStepSummary: Equatable {
+        let steps: Int
+        let cadenceSPM: Double?
+        let observedAt: Date
+        let isEstimated: Bool
+    }
+
     @Published private(set) var currentSession: WorkoutSession?
     @Published private(set) var route: [CLLocation] = []
     @Published private(set) var savedWorkouts: [WorkoutSession] = []
+    @Published private(set) var liveStepSummary: LiveStepSummary?
+    @Published var autoPauseEnabled: Bool = false
+    @Published var voiceCuesEnabled: Bool = false
+    @Published var intervalPlan: WorkoutIntervalPlan?
+    @Published var ghostTargetPaceSecondsPerKm: Double?
+    @Published private(set) var isAutoPaused: Bool = false
+    @Published private(set) var manualLapSeconds: [Int] = []
+    @Published private(set) var intervalProgress: WorkoutIntervalPlan.Progress?
+    @Published private(set) var ghostEvaluation: GhostRunEvaluation?
 
-    private let history = WorkoutHistory()
+    var liveStepSessionSnapshot: ((UUID, Date) -> LiveStepSummary?)?
+    var liveStepSessionFinalizer: ((UUID, Bool, Date) -> LiveStepSummary?)?
+
+    private let history: WorkoutHistory
+    private let now: () -> Date
+    private let exportRunToHealth: Bool
     private let manager = CLLocationManager()
-    private var startTime: Date?
     private var activeSince: Date?
     private var accumulated: TimeInterval = 0
     private var lastFix: CLLocation?
     private var nextSplitMeters: Double = 1000
     private var lastSplitElapsed: Int = 0
-    private var currentActivityKind: ActivityKind = .run
     private var trackRoute: Bool = true
     private var gpsEnabled: Bool = false
+    private var locationServicesEnabled = true
 
     // Profile data for accurate calorie/HR/strain calculations
     private var profileWeightKg: Double?
@@ -42,21 +82,38 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     private var exportPauses: [WorkoutExportPause] = []
     private var exportPauseStarted: Date?
     private var calorieShadow = WorkoutCalorieShadowCapture()
-    private var hrSampleCount: Int = 0
     private var energyTotal = 0.0
     private var activityTRIMP = 0.0
     private var lastEnergySample: (at: Date, bpm: Int)?
+    private var autoPauseMonitor = WorkoutAutoPauseMonitor()
+    private var voiceCueEngine: WorkoutVoiceCueEngine
+    private var lastAnnouncedIntervalID: String?
+    private var lastAnnouncedZone: Int?
+    private var lastLapElapsed = 0
 
-    override init() {
+    override convenience init() {
+        self.init(history: WorkoutHistory())
+    }
+
+    init(
+        history: WorkoutHistory,
+        now: @escaping () -> Date = { Date() },
+        exportRunToHealth: Bool = true,
+        voiceSpeakOverride: ((String) -> Void)? = nil
+    ) {
+        self.history = history
+        self.now = now
+        self.exportRunToHealth = exportRunToHealth
+        self.voiceCueEngine = WorkoutVoiceCueEngine(speakOverride: voiceSpeakOverride)
         super.init()
         savedWorkouts = history.all()
-        manager.delegate = self
         manager.activityType = .fitness
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 3
         manager.pausesLocationUpdatesAutomatically = false
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
+        manager.delegate = self
     }
 
     func updateProfile(weightKg: Double?, maxHR: Double?, restingHR: Double?, sex: Sex?, heightCm: Double?, age: Int?) {
@@ -71,9 +128,7 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     func start(activity: ActivityKind, trackRoute: Bool) {
         guard phase == .idle || phase == .discarded || phase == .saved else { return }
 
-        currentActivityKind = activity
-        self.trackRoute = trackRoute
-        gpsEnabled = trackRoute && activitySupportsGPS(activity)
+        self.trackRoute = trackRoute && Self.activitySupportsGPS(activity)
 
         // Reset state
         phase = .preparing
@@ -87,47 +142,40 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         lastSplitElapsed = 0
         heartRateSamples = []
         exportHeartRate = []
+        liveHeartRateSummary = LiveHeartRateSummary()
+        saveFailed = false
         exportPauses = []
         exportPauseStarted = nil
         calorieShadow = WorkoutCalorieShadowCapture()
-        hrSampleCount = 0
         energyTotal = 0
         activityTRIMP = 0
         liveCalories = nil
         liveActivityStrain = nil
+        liveStepSummary = nil
         lastEnergySample = nil
+        autoPauseMonitor.reset()
+        isAutoPaused = false
+        manualLapSeconds = []
+        lastLapElapsed = 0
+        lastAnnouncedIntervalID = nil
+        lastAnnouncedZone = nil
+        intervalProgress = intervalPlan?.evaluate(elapsedSeconds: 0)
+        ghostEvaluation = nil
 
-        startTime = Date()
-        activeSince = Date()
-
-        let session = WorkoutSession(
+        let startedAt = now()
+        activeSince = startedAt
+        currentSession = WorkoutSession(
             id: UUID(),
             activityKind: activity.rawValue,
             activityLabel: activity.label,
-            startedAt: startTime!,
-            hasGPS: gpsEnabled
+            startedAt: startedAt,
+            hasGPS: self.trackRoute
         )
-        currentSession = session
         phase = .recording
-        status = gpsEnabled ? "Recording · GPS accuracy filtered" : "Recording · No GPS"
-
-        if gpsEnabled {
-            guard CLLocationManager.locationServicesEnabled() else {
-                status = "Enable Location Services in iPhone Settings"
-                phase = .recording // Continue without GPS
-                return
-            }
-            manager.requestWhenInUseAuthorization()
-            if manager.authorizationStatus == .authorizedWhenInUse ||
-               manager.authorizationStatus == .authorizedAlways {
-                manager.startUpdatingLocation()
-            } else {
-                status = "Location permission needed for GPS"
-            }
-        }
+        reconcileGPS(requestPermission: true)
     }
 
-    private func activitySupportsGPS(_ activity: ActivityKind) -> Bool {
+    static func activitySupportsGPS(_ activity: ActivityKind) -> Bool {
         switch activity {
         case .run, .outdoorRun, .trailRun, .intervalRun,
              .walk, .hiking, .cycling, .mountainBiking,
@@ -142,60 +190,97 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func pause() {
+        pause(automatic: false)
+    }
+
+    func pause(automatic: Bool) {
         guard phase == .recording else { return }
-        refreshElapsed()
-        accumulated += Date().timeIntervalSince(activeSince ?? Date())
-        activeSince = nil
-        phase = .paused
-        exportPauseStarted = Date()
+        if !automatic {
+            autoPauseMonitor.markManualPause()
+            isAutoPaused = false
+        } else {
+            isAutoPaused = true
+        }
+        let pausedAt = now()
+        freezeTime(at: pausedAt)
+        exportPauseStarted = pausedAt
         breakEnergyInterval()
         lastFix = nil
-        if gpsEnabled {
-            manager.stopUpdatingLocation()
-        }
-        status = "Paused"
+        phase = .paused
+        reconcileGPS()
+        status = automatic ? "Auto-paused" : "Paused"
+        if automatic { voiceCueEngine.announce("Auto paused.", enabled: voiceCuesEnabled) }
     }
 
     func resume() {
+        resume(automatic: false)
+    }
+
+    func resume(automatic: Bool) {
         guard phase == .paused else { return }
-        phase = .recording
+        if !automatic {
+            autoPauseMonitor.markManualResume()
+        }
+        isAutoPaused = false
+        let resumedAt = now()
         breakEnergyInterval()
-        activeSince = Date()
-        if let pause = exportPauseStarted, let resumed = activeSince, resumed > pause {
-            exportPauses.append(.init(start: pause, end: resumed))
+        activeSince = resumedAt
+        if let pause = exportPauseStarted, resumedAt > pause {
+            exportPauses.append(.init(start: pause, end: resumedAt))
         }
         exportPauseStarted = nil
         lastFix = nil
-        if gpsEnabled {
-            manager.startUpdatingLocation()
-        }
-        status = gpsEnabled ? "Recording" : "Recording · No GPS"
+        saveFailed = false
+        phase = .recording
+        reconcileGPS()
+        if automatic { voiceCueEngine.announce("Resumed.", enabled: voiceCuesEnabled) }
+    }
+
+    func recordManualLap() {
+        guard phase == .recording || phase == .paused else { return }
+        refreshElapsed()
+        let lapDur = max(0, elapsedSeconds - lastLapElapsed)
+        manualLapSeconds.append(lapDur)
+        lastLapElapsed = elapsedSeconds
+        voiceCueEngine.announce("Lap \(manualLapSeconds.count) recorded.", enabled: voiceCuesEnabled)
+    }
+
+    func recordLiveStepSummary(_ summary: LiveStepSummary?) {
+        guard phase == .recording || phase == .paused else { return }
+        liveStepSummary = summary
     }
 
     func stop(save: Bool = true) {
         guard phase == .recording || phase == .paused else { return }
-        refreshElapsed()
+        let endDate = now()
         if phase == .recording {
-            accumulated += Date().timeIntervalSince(activeSince ?? Date())
+            freezeTime(at: endDate)
+            exportPauseStarted = endDate
         }
         phase = save ? .saving : .discarded
-        activeSince = nil
         lastFix = nil
-        if gpsEnabled {
-            manager.stopUpdatingLocation()
-        }
+        breakEnergyInterval()
+        reconcileGPS()
 
         if save, var session = currentSession {
-            session.endedAt = Date()
+            session.endedAt = endDate
             session.phase = .saved
+            let kind = WorkoutActivityAttributes.displayKind(session.activityKind)
+            let eligibleForStepEstimate = (kind == .walking || kind == .running)
+            let finalizedSteps = eligibleForStepEstimate
+                ? liveStepSessionSnapshot?(session.id, endDate) ?? liveStepSummary
+                : nil
             session.metrics = WorkoutMetrics(
                 elapsedSeconds: elapsedSeconds,
                 distanceMeters: distanceMeters,
-                averageHeartRate: averageHeartRate(),
-                maximumHeartRate: maxHeartRate(),
+                averageHeartRate: liveHeartRateSummary.average,
+                maximumHeartRate: liveHeartRateSummary.maximum,
                 calories: liveCalories,
                 activityStrain: liveActivityStrain,
-                splits: buildSplits()
+                splits: buildSplits(),
+                steps: finalizedSteps?.steps,
+                cadenceSPM: finalizedSteps?.cadenceSPM,
+                stepsAreEstimated: finalizedSteps?.isEstimated
             )
             session.route = route.map { loc in
                 WorkoutRoutePoint(
@@ -207,18 +292,23 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
                 )
             }
             session.exportHeartRate = exportHeartRate
-            if let pause = exportPauseStarted, let end = session.endedAt, end > pause {
-                exportPauses.append(.init(start: pause, end: end))
+            var pauses = exportPauses
+            if let pause = exportPauseStarted, endDate > pause {
+                pauses.append(.init(start: pause, end: endDate))
             }
-            exportPauseStarted = nil
-            session.exportPauses = exportPauses
+            session.exportPauses = pauses
             guard history.save(session) else {
-                status = "Workout finished, but saving failed."
-                phase = .recording
+                saveFailed = true
+                status = "Workout couldn’t be saved."
+                phase = .paused
                 return
             }
+            saveFailed = false
+            exportPauseStarted = nil
+            _ = liveStepSessionFinalizer?(session.id, eligibleForStepEstimate, endDate)
+            if let finalizedSteps { liveStepSummary = finalizedSteps }
             // Separate diagnostic evidence, after the ordinary workout save succeeds.
-            if let evidence = calorieShadow.evidence(for: session),
+            if exportRunToHealth, let evidence = calorieShadow.evidence(for: session),
                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
                 do { try WorkoutCalorieShadowCapture.write(evidence, support: support) }
                 catch { BLEDiagnosticLog.shared.log("Calorie shadow diagnostic write failed; workout preserved") }
@@ -227,15 +317,26 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             // Deliver saved runs to the opt-in Health relay without opening Integrations.
             // WorkoutPort can then auto-sync the Health workout to Strava when configured.
             // The relay owns deduplication, authorization and failure status; local save is final.
-            Task { @MainActor in
-                if RecordedRunHealthRelay.activityType(session.activityKind) == .running {
-                    await RecordedRunHealthRelay.shared.export(session)
+            if exportRunToHealth {
+                Task { @MainActor in
+                    if RecordedRunHealthRelay.activityType(session.activityKind) == .running {
+                        await RecordedRunHealthRelay.shared.export(session)
+                    }
                 }
             }
             currentSession = session
             phase = .saved
             status = String(format: "Saved · %.2f km · %d:%02d", distanceMeters / 1000, elapsedSeconds / 60, elapsedSeconds % 60)
         } else {
+            if let discardedID = currentSession?.id {
+                _ = liveStepSessionFinalizer?(discardedID, false, endDate)
+            }
+            saveFailed = false
+            liveStepSummary = nil
+            liveHeartRateSummary = LiveHeartRateSummary()
+            heartRateSamples.removeAll()
+            exportHeartRate.removeAll()
+            route.removeAll()
             currentSession = nil
             phase = .discarded
             status = "Discarded"
@@ -248,20 +349,58 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     private func refreshElapsed() {
         guard phase == .recording else { return }
-        let active = activeSince.map { Date().timeIntervalSince($0) } ?? 0
+        let date = now()
+        let active = activeSince.map { max(0, date.timeIntervalSince($0)) } ?? 0
         elapsedSeconds = Int((accumulated + active).rounded(.down))
     }
 
-    /// Refresh elapsed time for the workout screen and Live Activity bridge.
+    private func freezeTime(at date: Date) {
+        if let activeSince { accumulated += max(0, date.timeIntervalSince(activeSince)) }
+        activeSince = nil
+        elapsedSeconds = Int(accumulated.rounded(.down))
+    }
+
+    /// Refresh elapsed time, interval progression & ghost pace for the workout screen and Live Activity bridge.
     func tick() {
         refreshElapsed()
+        if let intervalPlan {
+            let next = intervalPlan.evaluate(elapsedSeconds: elapsedSeconds)
+            if next.identifier != lastAnnouncedIntervalID {
+                lastAnnouncedIntervalID = next.identifier
+                if phase == .recording {
+                    let msg = next.phase == .complete
+                        ? "Intervals complete."
+                        : "\(next.phase.rawValue) \(next.round > 0 ? "round \(next.round) of \(next.totalRounds)" : "")"
+                    voiceCueEngine.announce(msg, enabled: voiceCuesEnabled)
+                }
+            }
+            intervalProgress = next
+        } else {
+            intervalProgress = nil
+        }
+        if let targetPace = ghostTargetPaceSecondsPerKm {
+            ghostEvaluation = GhostRunEvaluation.evaluate(
+                targetPaceSecondsPerKm: targetPace,
+                elapsedSeconds: elapsedSeconds,
+                actualDistanceMeters: distanceMeters
+            )
+        } else {
+            ghostEvaluation = nil
+        }
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    func setVisualCaptureRoute(_ points: [CLLocation]) {
+        route = points
+        distanceMeters = zip(points, points.dropFirst()).reduce(0) { $0 + $1.0.distance(from: $1.1) }
+    }
+    #endif
 
     /// Test-only helper to simulate elapsed time without waiting.
     func setElapsedForTesting(_ seconds: Int) {
         elapsedSeconds = seconds
         accumulated = TimeInterval(seconds)
-        activeSince = Date()
+        activeSince = now()
     }
 
     func addHeartRateSample(_ hr: Int, observedAt: Date = Date()) {
@@ -270,17 +409,18 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             breakEnergyInterval()
             return
         }
+        let unix = observedAt.timeIntervalSince1970
+        guard let activeSince, observedAt >= activeSince,
+              exportHeartRate.last.map({ unix > $0.unix }) ?? true else { return }
         heartRateSamples.append(hr)
-        // Keep observed timestamps separately; existing metrics remain unchanged.
-        exportHeartRate.append(.init(unix: observedAt.timeIntervalSince1970, bpm: hr))
+        exportHeartRate.append(.init(unix: unix, bpm: hr))
+        liveHeartRateSummary.add(hr)
         calorieShadow.append(hr: hr, at: observedAt, anchors: shadowAnchors)
-        hrSampleCount += 1
         // Never charge an interval through a pause, invalid reading or
         // long BLE gap. Use the same established Keytel/BMR/gate as the
         // analysis engine; accumulate only bounded observed intervals.
         if let previous = lastEnergySample {
             let delta = observedAt.timeIntervalSince(previous.at)
-            guard delta > 0 else { return }
             // Same independent TRIMP scaling as the former saved-workout
             // estimator, but accumulated only across observed active intervals.
             if delta <= 30,
@@ -309,6 +449,14 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             }
         }
         lastEnergySample = (observedAt, hr)
+        if let resting = profileRestingHR, let maximum = profileMaxHR,
+           let zones = Karvonen.zones(restingHR: resting, maxHR: maximum),
+           let zone = Karvonen.zoneIndex(heartRate: Double(hr), zones: zones) {
+            if let prevZone = lastAnnouncedZone, prevZone != zone {
+                voiceCueEngine.announce("Heart rate zone \(zone + 1).", enabled: voiceCuesEnabled)
+            }
+            lastAnnouncedZone = zone
+        }
     }
 
     private var shadowAnchors: WorkoutCalorieShadowCapture.Anchors? {
@@ -323,17 +471,7 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     func breakEnergyInterval() {
         lastEnergySample = nil
-        if phase == .recording || phase == .paused { calorieShadow.interrupt() }
-    }
-
-    private func averageHeartRate() -> Int? {
-        guard !heartRateSamples.isEmpty else { return nil }
-        return heartRateSamples.reduce(0, +) / heartRateSamples.count
-    }
-
-    private func maxHeartRate() -> Int? {
-        guard !heartRateSamples.isEmpty else { return nil }
-        return heartRateSamples.max()
+        if phase == .recording || phase == .paused || phase == .saving { calorieShadow.interrupt() }
     }
 
     private func buildSplits() -> [WorkoutSplit] {
@@ -371,29 +509,76 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         savedWorkouts = history.all()
     }
 
+    func requestLocationAccess() {
+        if locationAccess == .waitingForPermission { manager.requestWhenInUseAuthorization() }
+    }
+
+    private func reconcileGPS(requestPermission: Bool = false) {
+        let access = WorkoutGPSAvailability.resolve(
+            tracking: true, servicesEnabled: locationServicesEnabled,
+            authorization: manager.authorizationStatus
+        )
+        if locationAccess != access { locationAccess = access }
+        let availability = trackRoute ? access : .off
+        if gpsAvailability != availability { gpsAvailability = availability }
+
+        let shouldRecord = (phase == .recording || (phase == .paused && isAutoPaused)) && availability == .available
+        if shouldRecord != gpsEnabled {
+            gpsEnabled = shouldRecord
+            if shouldRecord { manager.startUpdatingLocation() }
+            else { manager.stopUpdatingLocation(); lastFix = nil }
+        }
+        guard phase == .recording else { return }
+        status = availability.message ?? "Recording · GPS accuracy filtered"
+        if requestPermission && availability == .waitingForPermission { requestLocationAccess() }
+    }
+
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
-            status = "Location permission denied"
-            if phase == .recording && gpsEnabled {
-                // Don't pause the workout, just disable GPS
-                gpsEnabled = false
-                manager.stopUpdatingLocation()
-            }
-        } else if manager.authorizationStatus == .authorizedWhenInUse ||
-                  manager.authorizationStatus == .authorizedAlways {
-            if phase == .recording && trackRoute && activitySupportsGPS(currentActivityKind) && !gpsEnabled {
-                gpsEnabled = true
-                manager.startUpdatingLocation()
+        reconcileGPS()
+        refreshLocationServices()
+    }
+
+    func refreshLocationServices() {
+        // This system-wide query may block while Core Location wakes up.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let enabled = CLLocationManager.locationServicesEnabled()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.locationServicesEnabled != enabled else { return }
+                self.locationServicesEnabled = enabled
+                self.reconcileGPS()
             }
         }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard phase == .recording && gpsEnabled else { return }
+        guard (phase == .recording || (phase == .paused && isAutoPaused)), gpsEnabled else { return }
         for fix in locations {
             guard fix.horizontalAccuracy > 0, fix.horizontalAccuracy <= 30,
                   abs(fix.timestamp.timeIntervalSinceNow) <= 10,
                   fix.coordinate.latitude.isFinite, fix.coordinate.longitude.isFinite else { continue }
+            // Reject buffered fixes from before the current active/pause
+            // segment before they reach the automation state machine.
+            guard let segmentStart = (phase == .recording ? activeSince : exportPauseStarted),
+                  fix.timestamp >= segmentStart else { continue }
+            let deltaFromPrev = lastFix.map { fix.distance(from: $0) } ?? 0
+            let action = autoPauseMonitor.observe(
+                speedMPS: fix.speed,
+                distanceDeltaMeters: deltaFromPrev,
+                at: fix.timestamp,
+                enabled: autoPauseEnabled,
+                isRecording: phase == .recording,
+                isPaused: phase == .paused
+            )
+            if action == .autoPause {
+                pause(automatic: true)
+                continue
+            } else if action == .autoResume {
+                resume(automatic: true)
+            }
+            guard phase == .recording, let activeSince, fix.timestamp >= activeSince else {
+                if phase == .paused && isAutoPaused { lastFix = fix }
+                continue
+            }
             if let previous = lastFix {
                 let delta = fix.distance(from: previous)
                 let seconds = fix.timestamp.timeIntervalSince(previous.timestamp)
@@ -407,8 +592,16 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
                     distanceMeters += delta
                     refreshElapsed()
                     while distanceMeters >= nextSplitMeters {
-                        splitSeconds.append(max(0, elapsedSeconds - lastSplitElapsed))
+                        let splitSec = max(0, elapsedSeconds - lastSplitElapsed)
+                        splitSeconds.append(splitSec)
                         lastSplitElapsed = elapsedSeconds
+                        let km = splitSeconds.count
+                        let msg = WorkoutVoiceCueEngine.formatSplitAnnouncement(
+                            kilometer: km,
+                            splitSeconds: splitSec,
+                            avgHR: liveHeartRateSummary.average
+                        )
+                        voiceCueEngine.announce(msg, enabled: voiceCuesEnabled)
                         nextSplitMeters += 1000
                     }
                 }

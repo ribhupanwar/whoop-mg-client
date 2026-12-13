@@ -65,54 +65,12 @@ final class UIPerformanceBenchmarkTests: XCTestCase {
         }
     }
 
-    // MARK: - 3. WhoopWGlyph Equatable & Geometry Verification
-
-    func testWhoopWGlyphEquatablePreventsRedundantViewRecomputation() {
-        let glyph1 = WhoopWGlyph(color: Color.appMuted.opacity(0.85))
-        let glyph2 = WhoopWGlyph(color: Color.appMuted.opacity(0.85))
-        let glyphDifferent = WhoopWGlyph(color: Color.white)
-
-        XCTAssertEqual(glyph1, glyph2, "Identical WhoopWGlyph instances must be Equatable to elide 120Hz view updates")
-        XCTAssertNotEqual(glyph1, glyphDifferent, "Distinct color WhoopWGlyph instances must not be equal")
-    }
-
-    func testWhoopWGlyphStrokeGeometryConformsToForensicReference() {
-        // Verify exactly 3 segmented strokes
-        XCTAssertEqual(WhoopWGlyph.pathPoints.count, 3)
-
-        let s1 = WhoopWGlyph.pathPoints[0]
-        let s2 = WhoopWGlyph.pathPoints[1]
-        let s3 = WhoopWGlyph.pathPoints[2]
-
-        // Stroke 1: Left stroke slopes down-right
-        XCTAssertGreaterThan(s1.end.x, s1.start.x, "Stroke 1 must slope down-right")
-        XCTAssertGreaterThan(s1.end.y, s1.start.y, "Stroke 1 must slope downward")
-
-        // Stroke 2: Middle stroke slopes down-left from center top
-        XCTAssertLessThan(s2.end.x, s2.start.x, "Stroke 2 must slope down-left")
-        XCTAssertGreaterThan(s2.end.y, s2.start.y, "Stroke 2 must slope downward")
-
-        // Stroke 3: Right accent tick slopes down-right, parallel to Stroke 1
-        XCTAssertGreaterThan(s3.end.x, s3.start.x, "Stroke 3 must slope down-right")
-        XCTAssertGreaterThan(s3.end.y, s3.start.y, "Stroke 3 must slope downward")
-
-        // Top baselines: Stroke 1 and Stroke 2 start near top
-        XCTAssertEqual(s1.start.y, s2.start.y, accuracy: 0.5, "Stroke 1 and Stroke 2 must start near top baseline")
-
-        // Slopes: Stroke 1 and Stroke 3 must have positive downward slopes
-        let slope1 = (s1.end.y - s1.start.y) / (s1.end.x - s1.start.x)
-        let slope3 = (s3.end.y - s3.start.y) / (s3.end.x - s3.start.x)
-        XCTAssertGreaterThan(slope1, 0, "Stroke 1 must have positive downward slope")
-        XCTAssertGreaterThan(slope3, 0, "Stroke 3 must have positive downward slope")
-    }
-
-    func testHomeRefreshConstantsMeetPixelAuditSpecifications() {
+    func testHomeRefreshIndicatorGeometry() {
         XCTAssertEqual(HomeRefreshConstants.diameter, 30.0, accuracy: 0.5)
         XCTAssertEqual(HomeRefreshConstants.arcStrokeWidth, 1.6, accuracy: 0.2)
         XCTAssertEqual(HomeRefreshConstants.arcTrimFraction, 0.84, accuracy: 0.02)
         XCTAssertEqual(HomeRefreshConstants.arcGapStartAngleDegrees, -150.0, accuracy: 2.0)
         XCTAssertEqual(HomeRefreshConstants.glyphSize, 14.0, accuracy: 0.5)
-        XCTAssertEqual(HomeRefreshConstants.glyphStrokeWidth, 1.6, accuracy: 0.2)
     }
 
     // MARK: - 4. IconGalleryView Static Caching Benchmark

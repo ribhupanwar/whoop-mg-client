@@ -29,7 +29,9 @@ struct HealthspanInsights {
 
     static let paceExplanation = "A validated rate needs independent long-term measurements and a calibrated trend model. Rolling fitness-age estimates overlap and cannot establish an aging rate."
 
-    init(days: [MetricDay], leanMass: ProfileBodyMeasurement? = nil) {
+    init(days: [MetricDay], leanMass: ProfileBodyMeasurement? = nil,
+         runningVO2Observations: [RunningVO2Observation] = [],
+         calendar: Calendar = .current) {
         let current = Array(days.suffix(7))
         let prior = Array(days.dropLast(min(7, days.count)).suffix(7))
         func reading(_ name: String, _ unit: String, _ source: String, sum: Bool = false,
@@ -67,8 +69,15 @@ struct HealthspanInsights {
             reading("Strength activity", "min", "Dated strength logs with known duration", sum: true) { $0.value(.strength) },
             reading("Daily steps", "steps", "Mean across available recorded days") { $0.value(.steps) }
         ]
+        let currentKeys = Set(current.map(\.key))
+        let windowRunningVO2Count = runningVO2Observations.filter { obs in
+            currentKeys.contains(JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(obs.unix)), calendar: calendar))
+        }.count
+        let vo2SourceLabel = windowRunningVO2Count > 0
+            ? "ACSM + HRR from \(windowRunningVO2Count) qualified GPS + HR \(windowRunningVO2Count == 1 ? "run" : "runs") (fallback: Uth overnight RHR ratio)"
+            : "Uth heart-rate ratio from saved overnight RHR and current max-HR settings"
         fitness = [
-            reading("VO₂ max estimate", "ml/kg/min", "Uth heart-rate ratio from saved overnight RHR and current max-HR settings") { $0.value(.vo2) },
+            reading("VO₂ max estimate", "ml/kg/min", vo2SourceLabel) { $0.value(.vo2) },
             reading("Resting heart rate", "bpm", "Mean of STRAP overnight measurements") {
                 $0.recorded?.state == "sleep" && !$0.usesWHOOP(.rhr) ? $0.value(.rhr) : nil
             },

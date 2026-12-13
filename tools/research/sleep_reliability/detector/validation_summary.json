@@ -1,0 +1,56 @@
+{
+  "historical_reference_commit": "5ef3e32d442843d3a469af88110c03565fad90c8",
+  "integrated_base_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "integrated_working_checkout_head": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "reference_detector_sha256": "f8cdc5ddf30820e69946999d1380e12446b692aafc791bf79240edbc43629dae",
+  "candidate_and_integrated_detector_sha256": "2497b919449393d6ef9a16c302d3e69936a9f91ba1651e954ce16267643889cc",
+  "candidate_patch_sha256": "baa8ab8dc92d246dd5c186b998446013e18ee866c903655704da6d1686525fc6",
+  "baseline_historical_native_run": {
+    "raw_log": "evidence/historical_5ef/reference_existing_run.txt",
+    "tests": 29,
+    "failures": 1,
+    "passed": 28,
+    "failed_tests": [
+      "SleepDetectFragmentEntryReproducer.testFiftyMinuteMotionDelimitedFirstFragmentReachesNocturnalMerge"
+    ],
+    "expected_contract_start_unix": 1796491800,
+    "observed_start_unix": 1796495400,
+    "onset_difference_seconds": 3600,
+    "pre_split_rejected": true,
+    "periods": 1
+  },
+  "candidate_historical_temporary_source_run": {
+    "raw_log": "evidence/historical_5ef/candidate_existing_run.txt",
+    "tests": 29,
+    "failures": 0,
+    "passed": 29,
+    "failed_tests": [],
+    "expected_contract_start_unix": 1796491800,
+    "observed_start_unix": 1796491800,
+    "onset_difference_seconds": 0,
+    "pre_split_rejected": false,
+    "periods": 1
+  },
+  "integrated_main_based_working_source_run": {
+    "raw_log": "evidence/integrated_main/test.log",
+    "tests": 29,
+    "failures": 0,
+    "passed": 29,
+    "failed_tests": [],
+    "expected_contract_start_unix": 1796491800,
+    "observed_start_unix": 1796491800,
+    "onset_difference_seconds": 0,
+    "pre_split_rejected": false,
+    "periods": 1
+  },
+  "dependency_scope": "Historical before/after compiled 5ef source and staging dependencies; integrated run compiled current main-based production dependencies. Source/test hashes and selected line ranges are supplied.",
+  "existing_tests_unchanged": 27,
+  "existing_tests_pass_in_all_three": true,
+  "new_contract_tests": 2,
+  "runner_edits_production": false,
+  "full_ios_suite_executed_by_this_harness": false,
+  "full_publication_path_executed_by_this_harness": false,
+  "hardware_replay_performed_by_this_harness": false,
+  "psg_validation_performed_by_this_harness": false,
+  "interpretation": "Native synthetic regression of the existing nocturnal fragment entry/merge contract. The expected start is a software contract assertion, not an independently measured sleep label. The results do not prove the owner's installed-build cause or physiological accuracy."
+}

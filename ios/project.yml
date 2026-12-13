@@ -8,6 +8,7 @@ options:
     iOS: "18.0"
     watchOS: "11.0"
   createIntermediateGroups: true
+  preGenCommand: python3 ../scripts/prepare_private_typography.py --from-repository
 
 settings:
   base:
@@ -41,6 +42,10 @@ targets:
       - path: Strap
         excludes:
           - "Info.plist"
+          - "Fonts"
+      - path: PrivateFontResources
+        type: folder
+        buildPhase: resources
     info:
       # XcodeGen writes this plist at generation time. The BLE usage string
       # and background-central mode are what BandLink needs to keep reading.
@@ -52,20 +57,6 @@ targets:
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
         UILaunchScreen: {}
-        # Fonts are copied from Strap/Fonts by XcodeGen when licensed assets
-        # are supplied. Keep registration explicit for CoreText/UIKit.
-        UIAppFonts:
-          - ProximaNova-Regular.ttf
-          - ProximaNova-Bold.ttf
-          - ProximaNova-Light.ttf
-          - ProximaNova-RegularIt.ttf
-          - ProximaNova-BoldIt.ttf
-          - ProximaNova-LightIt.ttf
-          - proxima-nova-medium.ttf
-          - proxima-nova-semibold.ttf
-          - DINPro-Regular.ttf
-          - DINPro-Light.ttf
-          - DINPro-Bold.ttf
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSBluetoothAlwaysUsageDescription: "Strap reads your own band's biometric stream locally."
@@ -96,6 +87,7 @@ targets:
     platform: watchOS
     sources:
       - path: WatchRunCore
+      - path: Shared/StrapDesign.swift
       - path: StrapWatch
         excludes: ["Info.plist", "WatchRootView.swift"]
     info:
@@ -174,6 +166,8 @@ targets:
     platform: iOS
     sources:
       - StrapUITests
+      - path: PrivateFontResources/ProximaNova-Bold.ttf
+        buildPhase: resources
     dependencies:
       - target: Strap
     settings:

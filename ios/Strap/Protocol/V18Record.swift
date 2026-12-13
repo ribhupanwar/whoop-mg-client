@@ -19,6 +19,83 @@ enum Spo2CandidateKind: String, Codable {
     case diagnostic
 }
 
+/// Reference-derived packed optical channel status. Preserve every raw bit;
+/// the current indices and saturation nibble are not calibrated measurements.
+struct V18OpticalStatusWord: Equatable {
+    let raw: UInt16
+
+    init?(_ value: Int?) {
+        guard let value, let word = UInt16(exactly: value) else { return nil }
+        raw = word
+    }
+
+    var channelIndex: Int { Int(raw & 3) }
+    var auxiliaryBitsRaw: Int { Int((raw >> 2) & 3) }
+    var agcOffsetIndexRaw: Int { Int((raw >> 4) & 15) }
+    var ledCurrentIndexRaw: Int { Int((raw >> 8) & 15) }
+    var saturationBitsRaw: Int { Int((raw >> 12) & 15) }
+}
+
+/// Fixed-layout auxiliary evidence, not new physiological measurements.
+/// The compact byte vector is persisted with newly decoded V18 samples.
+/// These offsets are inner-relative, excluding the eight-byte wire header.
+struct V18AuxiliaryDiagnostics: Equatable, Codable {
+    static let offsets = [24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99]
+    private let bytes: Data
+
+    init?(inner: [UInt8]) {
+        guard inner.count == 112, inner[0] == 0x2F, inner[1] == 18 else { return nil }
+        bytes = Data(Self.offsets.map { inner[$0] })
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let data = try c.decode(Data.self)
+        guard data.count == Self.offsets.count else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unexpected V18 auxiliary layout")
+        }
+        bytes = data
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(bytes)
+    }
+
+    func rawByte(at offset: Int) -> Int? {
+        guard let index = Self.offsets.firstIndex(of: offset) else { return nil }
+        return Int(bytes[index])
+    }
+
+    private func word(at offset: Int) -> Int? {
+        guard let lo = rawByte(at: offset), let hi = rawByte(at: offset + 1) else { return nil }
+        return lo | (hi << 8)
+    }
+
+    /// The complete 26–27 word is retained. Its bits 13–14 mirror the
+    /// band-state group in byte 73 on the replayed 50.43.1.0 corpus.
+    /// Neither the low 13 bits nor bit 15 has a qualified physiological unit.
+    var packedCardiacStateWordRaw: Int? { word(at: 26) }
+    var mirroredBandStateRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 13) & 3 } }
+    var unmappedCardiacWordLow13Raw: Int? { packedCardiacStateWordRaw.map { $0 & 0x1FFF } }
+    var cardiacWordHighBitRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 15) & 1 } }
+    var cardiacByte24Bit6Raw: Int? { rawByte(at: 24).map { ($0 >> 6) & 1 } }
+    var packedRRRaw: Int? { word(at: 30) }
+    var cardiacStatusRaw: Int? { rawByte(at: 32) }
+    var alternateStepCounterRaw: Int? { word(at: 53) }
+    var stepOverrideRaw: Int? { rawByte(at: 56) }
+    // NOOP reports exactly 0x10 as software override; other codes remain unknown.
+    var stepOverrideCandidate: Bool? {
+        switch stepOverrideRaw {
+        case 0: return false
+        case 0x10: return true
+        default: return nil
+        }
+    }
+    var photodiodeMeanBRaw: Int? { rawByte(at: 98) }
+    var photodiodeMeanARaw: Int? { rawByte(at: 99) }
+}
+
 /// One second of v18 biometrics. Every field can be absent; an implausible
 /// value is dropped on its own rather than discarding the whole second.
 struct V18Sample: Equatable, Codable {
@@ -55,6 +132,29 @@ struct V18Sample: Equatable, Codable {
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
 
+    /// Raw diagnostic relationships only. Preserve independent fields even
+    /// when a future firmware record contradicts the observed convention.
+    var cardiacContactBitCopyRaw: Int? { cardiacFlags.map { $0 & 1 } }
+    var bandContactBitRaw: Int? { sleepStateByte.map { $0 & 1 } }
+    var cardiacContactBitMatchesBand: Bool? {
+        guard let a = cardiacContactBitCopyRaw, let b = bandContactBitRaw else { return nil }
+        return a == b
+    }
+    var cardiacStateBitsMatchBand: Bool? {
+        guard let a = auxiliaryDiagnostics?.mirroredBandStateRaw,
+              let b = sleepStateByte.map({ ($0 >> 4) & 3 }) else { return nil }
+        return a == b
+    }
+    var pairedOpticalBaselineZero: Bool? {
+        guard let a = auxiliaryDiagnostics?.photodiodeMeanARaw,
+              let b = auxiliaryDiagnostics?.photodiodeMeanBRaw else { return nil }
+        return a == 0 && b == 0
+    }
+    var pairedOpticalSentinel128: Bool? {
+        guard let a = opticalRawA, let b = opticalRawB else { return nil }
+        return a == 128 && b == 128
+    }
+
     /// Diagnostic quality flag: true when all unused trailing RR slots are zero-padded.
     /// Unused padding is never used to discard valid declared beats.
     let rrPaddingValid: Bool
@@ -66,6 +166,12 @@ struct V18Sample: Equatable, Codable {
     let statusWord: Int?
     let statusWord1: Int?
     let statusWord2: Int?
+    let auxiliaryDiagnostics: V18AuxiliaryDiagnostics?
+
+    /// Signed diagnostic views exclude the firmware's unavailable sentinel.
+    /// Legacy raw values are retained; do not use this as a new score gate.
+    var availablePSNRB: Int? { psnrB.flatMap { $0 == -128 ? nil : $0 } }
+    var availablePSNRA: Int? { psnrA.flatMap { $0 == -128 ? nil : $0 } }
 
     init(
         header: BandRecordHeader,
@@ -96,7 +202,8 @@ struct V18Sample: Equatable, Codable {
         heartRateAlt: Int? = nil,
         statusWord: Int? = nil,
         statusWord1: Int? = nil,
-        statusWord2: Int? = nil
+        statusWord2: Int? = nil,
+        auxiliaryDiagnostics: V18AuxiliaryDiagnostics? = nil
     ) {
         self.header = header
         self.heartRate = heartRate
@@ -127,6 +234,7 @@ struct V18Sample: Equatable, Codable {
         self.statusWord = statusWord
         self.statusWord1 = statusWord1
         self.statusWord2 = statusWord2
+        self.auxiliaryDiagnostics = auxiliaryDiagnostics
     }
 
     init(from decoder: Decoder) throws {
@@ -160,6 +268,7 @@ struct V18Sample: Equatable, Codable {
         self.statusWord = try container.decodeIfPresent(Int.self, forKey: .statusWord)
         self.statusWord1 = try container.decodeIfPresent(Int.self, forKey: .statusWord1)
         self.statusWord2 = try container.decodeIfPresent(Int.self, forKey: .statusWord2)
+        self.auxiliaryDiagnostics = try container.decodeIfPresent(V18AuxiliaryDiagnostics.self, forKey: .auxiliaryDiagnostics)
     }
 
     var unix: Int { Int(header.unix) }
@@ -177,9 +286,40 @@ struct V18Sample: Equatable, Codable {
         guard let flags = hrQualityFlags else { return nil }
         return flags & 0x0F
     }
+    // NOOP reference source-selection/hold relationship. Diagnostic only:
+    // a hold bit can persist after selection clears; neither is a quality gate.
+    var alternateSourceHoldBit: Bool? { hrQualityFlags.map { ($0 & 0x20) != 0 } }
+    var qualityBit6Raw: Int? { hrQualityFlags.map { ($0 >> 6) & 1 } }
+    var additionalStateRaw: Int? { sleepStateByte.map { ($0 >> 6) & 3 } }
+
+    /// Separate counter sources according to the documented override convention.
+    /// An inconsistent inactive override/alternate word remains unclassified.
+    /// Never use this view to add steps or change existing step totals.
+    var hardwareStepCounterCandidate: Int? {
+        guard let aux = auxiliaryDiagnostics, let override = aux.stepOverrideCandidate,
+              let alternate = aux.alternateStepCounterRaw else { return nil }
+        if override { return alternate }
+        return alternate == 0 ? stepCounter : nil
+    }
+    var softwareStepCounterCandidate: Int? {
+        guard auxiliaryDiagnostics?.stepOverrideCandidate == true else { return nil }
+        return stepCounter
+    }
+
+    var opticalStatusWords: [V18OpticalStatusWord?] {
+        [statusWord, statusWord1, statusWord2].map { V18OpticalStatusWord($0) }
+    }
+
+    /// Reference-described saturation bits may appear in any channel word.
+    /// A positive qualified word is sufficient; a negative requires all three.
+    /// Missing or unexpected channel identities must not manufacture clean data.
     var opticalSaturated: Bool? {
-        guard let word2 = statusWord2 else { return nil }
-        return ((word2 >> 12) & 0x0F) != 0
+        let qualified = opticalStatusWords.enumerated().compactMap { index, word -> V18OpticalStatusWord? in
+            guard let word, word.channelIndex == index else { return nil }
+            return word
+        }
+        if qualified.contains(where: { $0.saturationBitsRaw != 0 }) { return true }
+        return qualified.count == 3 ? false : nil
     }
     var strapFitStateRaw: Int? {
         guard let byte = sleepStateByte else { return nil }
@@ -239,6 +379,14 @@ enum HistoricalRecordSelection {
         let candidateHasMotion = candidate.dynamicAccelG != nil
         let currentHasMotion = current.dynamicAccelG != nil
         if candidateHasMotion != currentHasMotion { return candidateHasMotion }
+        // Preserve an eligible oxygen candidate only when the physiological
+        // priorities above are equivalent. Never trade valid HR/RR evidence
+        // for an unvalidated candidate or promote off-wrist/diagnostic codes.
+        let candidateHasOxygen = candidate.wearing && candidate.spo2CandidateKind == .pct
+            && candidate.spo2CandidatePct.map { (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains($0) } == true
+        let currentHasOxygen = current.wearing && current.spo2CandidateKind == .pct
+            && current.spo2CandidatePct.map { (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains($0) } == true
+        if candidateHasOxygen != currentHasOxygen { return candidateHasOxygen }
         if candidate.header.recordIndex != current.header.recordIndex {
             return candidate.header.recordIndex < current.header.recordIndex
         }
@@ -356,7 +504,8 @@ enum V18Decoder {
             heartRateAlt: inner.count > 29 ? Int(inner[29]) : nil,
             statusWord: u16(inner, 67),
             statusWord1: u16(inner, 69),
-            statusWord2: u16(inner, 71)
+            statusWord2: u16(inner, 71),
+            auxiliaryDiagnostics: V18AuxiliaryDiagnostics(inner: inner)
         )
     }
 
@@ -438,56 +587,6 @@ enum V18Decoder {
     }
 }
 
-
-/// Research-only decoder for OpenWHOOP's historical optical k=21 array layout.
-/// Input is the unwrapped 1244-byte optical record body, NOT the BLE frame.
-/// This does not identify a red wavelength or calculate calibrated SpO2.
-struct HistoricalOpticalK21: Equatable {
-    let green: [[Int16]]
-    let infrared: [[Int16]]
-}
-
-/// Optical signal diagnostics only. These raw ADC counts cannot be converted
-/// into calibrated SpO2 without verified wavelength mapping and calibration.
-enum OpticalSignalValidity: Equatable {
-    case missing, flatline, clipped, variable
-}
-
-extension HistoricalOpticalK21 {
-    var signalValidity: OpticalSignalValidity {
-        let channels = green + infrared
-        guard channels.count == 6, channels.allSatisfy({ $0.count == 100 }) else { return .missing }
-        // Signed ADC rails are not valid oxygen saturation measurements.
-        if channels.contains(where: { $0.contains(Int16.min) || $0.contains(Int16.max) }) {
-            return .clipped
-        }
-        if channels.allSatisfy({ channel in
-            guard let first = channel.first else { return true }
-            return channel.allSatisfy { $0 == first }
-        }) { return .flatline }
-        return .variable
-    }
-}
-
-enum HistoricalOpticalK21Decoder {
-    static let expectedBodyBytes = 1244
-    static let samplesPerChannel = 100
-    private static let greenOffsets = [20, 220, 420]
-    private static let infraredOffsets = [632, 832, 1032]
-
-    static func decode(body: [UInt8]) -> HistoricalOpticalK21? {
-        guard body.count == expectedBodyBytes else { return nil }
-        func channel(at offset: Int) -> [Int16]? {
-            guard offset >= 0, offset + samplesPerChannel * 2 <= body.count else { return nil }
-            return (0..<samplesPerChannel).map { index in
-                let position = offset + index * 2
-                let bits = UInt16(body[position]) | (UInt16(body[position + 1]) << 8)
-                return Int16(bitPattern: bits)
-            }
-        }
-        let green = greenOffsets.compactMap { channel(at: $0) }
-        let infrared = infraredOffsets.compactMap { channel(at: $0) }
-        guard green.count == 3, infrared.count == 3 else { return nil }
-        return HistoricalOpticalK21(green: green, infrared: infrared)
-    }
-}
+// The superseded HistoricalOpticalK21 prototype mislabelled the R21 six-axis
+// motion arrays as optical channels. Use Gen5IMUBuffer with verified framing,
+// route and declared counts. No optical evidence is derived from those arrays.
