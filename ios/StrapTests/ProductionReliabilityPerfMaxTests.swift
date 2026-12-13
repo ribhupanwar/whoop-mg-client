@@ -246,8 +246,15 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
         let baseUnix = 1_796_256_000
         let awakeBefore = (0..<7200).map { makeSample(baseUnix + $0, hr: 80, accel: 0.12, rr: []) }
         let sleepStartUnix = baseUnix + 7200
+        // Production HRV gates stay untouched: a window needs RMSSD > 0 and its valid R-R sum may
+        // not exceed 1.05x the covered wall time. A constant 1100 ms train fails both (zero
+        // successive differences, and 1.1 s of beats per 1 s record), so Recovery was legitimately
+        // unavailable. Use a deterministic, physiologically plausible varying R-R series instead
+        // (mean ~997 ms, successive differences <= 65 ms, well inside the 20% NN deviation gate).
+        let nightlyRR = [960, 1010, 985, 1035, 1000, 970, 1025]
         let fullSleep = (0..<(7 * 3600)).map { offset in
-            makeSample(sleepStartUnix + offset, hr: 52 + (offset % 3), accel: 0.008, rr: [1100])
+            makeSample(sleepStartUnix + offset, hr: 52 + (offset % 3), accel: 0.008,
+                       rr: [nightlyRR[offset % nightlyRR.count]])
         }
         let wakeUnix = sleepStartUnix + 7 * 3600
         let awakeAfter = (0..<7200).map { makeSample(wakeUnix + $0, hr: 82, accel: 0.14, rr: []) }
@@ -334,6 +341,10 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
         XCTAssertEqual(cold.sessions.count, 1)
         let repairedDay = try XCTUnwrap(cold.days.first)
         let repairedSession = try XCTUnwrap(cold.sessions.first)
+        // Fail here, not in the Recovery assertions, if the repaired night loses qualified HRV/RHR.
+        let repairedLnRMSSD = try XCTUnwrap(repairedDay.lnRMSSD, "repaired night must carry qualified HRV")
+        XCTAssertTrue(repairedLnRMSSD.isFinite)
+        XCTAssertNotNil(repairedDay.restingHR, "repaired night must carry resting HR")
         XCTAssertEqual(repairedSession.startUnix, repairedDay.sleepStartUnix)
         XCTAssertEqual(repairedSession.endUnix, repairedDay.sleepEndUnix.map { $0 + 1 })
         XCTAssertEqual(warm.days, cold.days)
