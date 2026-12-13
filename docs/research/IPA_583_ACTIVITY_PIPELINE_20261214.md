@@ -85,3 +85,86 @@ storage or firmware security changes. Keep this research PR separate
 from the R22 firmware integration. Do not copy vendor model files
 into STRAP or label an independent heuristic as recovered proprietary
 model behavior.
+
+
+## Owner-run pinned IPA index and executable inference evidence
+
+The complete 84,692-byte diagnostic ipa-activity-index.log was read through
+the bridge. It reports the pinned executable SHA-256 above, 31,519 direct
+Swift type records examined, 0 unresolved records under its implemented
+checks, 61 name-matched types (no truncation), and 137 direct ADR or adjacent
+ADRP+ADD address references. These are scanner counts, not exhaustive
+semantic call-graph coverage.
+
+Selected Swift reflection descriptors (5.83.0 virtual addresses):
+
+| Type | Descriptor VA | Verified field identifiers |
+| --- | --- | --- |
+| ActivityClassifierCoreML | 0x10aa27b54 | classes, modelVersion, embeddingDimension, model, centroids, centroidClass, nCentroids, perClassCentroidIdxs |
+| RepDetectorCoreML | 0x10aa27b90 | featureMode, kernel, modelVersion |
+| RepDetectorKernel | 0x10aa27bcc | cellEdgeMargin, nCells, windowSamples, nChannels, model, zscore |
+| MotionTrackingOrchestrator | 0x10aa2426c | engineDriver, strengthWorkoutEventHandler, engineEventRouter, exerciseHistory, activitySessionID, activeWorkoutID |
+| MotionTrackingSessionRequest | 0x10aa2411c | activitySessionID, template, strapPlacement |
+| ActivityDetectionPreferences | 0x10aa42144 | user_id, auto_detect_sleep, auto_detect_workout, auto_classify_workout |
+| ActivityDetectionSettingsService | 0x10aa41fd0 | type present; no stored fields |
+
+### Local motion/exercise model execution is now established
+
+Ghidra containing-function read at 0x106ac088c resolved FUN_106ac0640
+(11,230 decompiled characters, complete/not truncated). It constructs
+an MLMultiArray with dimensions [1,100,9] and the Float32 type constant
+0x10020. The direct copy is 0xe10 = 3,600 bytes = 900 Float32 values.
+It creates a dictionary feature provider with the key "features",
+calls 0x109725380, reads the "embedding" output, and uses the
+embedding dimension and centroid arrays. The decompiler shows a
+vDSP_mmul call followed by per-class maximum reduction over grouped
+centroid indices, with negative infinity initialization and an additional
+prefix exclusion. These operations are verified executable evidence,
+not just class or bundle names. The exact input channel order, preprocessing,
+sample rate, embedding dimensionality, centroid encoding, extra scalar
+output name and final acceptance/aggregation logic remain unverified.
+
+The independently decompiled function 0x109725380 is an Objective-C
+dispatch stub for predictionFromFeatures:error:. Ghidra xrefs show calls
+from 0x106ac08c0 in FUN_106ac0640 and 0x106ac23ac in FUN_106ac1f2c.
+
+FUN_106ac1f2c (9,975 decompiled characters, complete/not truncated)
+constructs a [1,300,11] Float32 array, applies feature-wise
+(value - mean) / scale, and supplies an additional class_id tensor.
+It calls the same prediction stub with "signal" and "class_id" keys.
+The independently decompiled output helpers 0x106ac24f4 and 0x106ac2ddc
+read "det" and "phase", respectively. The former extracts 90 values;
+the latter has shape-dependent extraction (300 and 4 appear as fallback
+dimensions), so a universal output shape is not asserted. Exact physical
+channel identities and input time duration are unknown. Do not import
+vendor weights or assert that 100 or 300 samples correspond to any
+fixed number of seconds.
+
+The verified model inference, the motion tracking session template and
+strength-workout handler, and exercise/rep assets strongly support a
+local exercise/set-recognition subsystem. They do not yet connect the
+general automatic 45-sport workout classifier to the same model.
+Ghidra's two indexed call-site instructions into FUN_106ac0640 at
+0x106ac0564 and 0x106ac0614 lack indexed containing functions. Several
+other candidate address reads failed or were unindexed. This is an
+analysis coverage limitation, not absence of a caller.
+
+### Separate general recommendation metadata from executable methods
+
+The three exact autoActivityRecs reflection strings at 0x10aaf3950,
+0x10ab52e50 and 0x10aba16c0 have data references at 0x10acb92dc,
+0x10ad1c840 and 0x10ad84714, respectively. The saveWADActivity string at
+0x10ab3335f has a data reference at 0x10acf848c. These are Swift reflection
+identifiers, not recovered executable functions or server endpoints.
+ActivityDetectionPreferences has distinct automatic detection and
+classification fields. Server-side classification remains a hypothesis.
+
+The scanner now resolves exact target field ownership across *all*
+direct Swift type descriptors, including owners with unrelated names.
+It retains field-record and field-name-reference VAs and tracks incomplete
+field descriptor scans. A --field-owners-only mode avoids redoing the
+31-million-instruction census. Two extra synthetic regression tests cover
+unrelated owner names and invalid record spans. The focused owner scan
+and updated test suite have not yet been executed on the PC. Existing
+V1 PR algorithm-freeze passed; tests were queued. No production model,
+metrics or historical storage changed.
