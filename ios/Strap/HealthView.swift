@@ -596,6 +596,11 @@ struct HealthView: View {
                 Text("Optical bytes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if let stepReference = sensor.stepWireReference {
+                    Text(stepReference.diagnosticSummary + " · " + qualityFresh)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
                     Text("Native cadence: \(cadence) spm · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
                         .font(StrapTypography.body(12))

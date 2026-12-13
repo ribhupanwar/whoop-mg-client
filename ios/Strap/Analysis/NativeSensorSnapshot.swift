@@ -25,6 +25,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let spo2CandidateRaw: Int?
     let spo2CandidateKind: Spo2CandidateKind
     var batteryVoltageMV: Int? = nil
+    var stepWireReference: FirmwareStepWireReference? = nil
 
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
@@ -128,7 +129,8 @@ struct NativeSensorSnapshot: Equatable, Codable {
             skinTempC: latestSample?.skinTempC,
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
-            batteryVoltageMV: statusPacket?.batteryMV
+            batteryVoltageMV: statusPacket?.batteryMV,
+            stepWireReference: latestSample.flatMap { FirmwareStepWireReference.read($0) }
         )
     }
 }
