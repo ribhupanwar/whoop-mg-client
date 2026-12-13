@@ -5,6 +5,7 @@ import Foundation
 enum MotionFamilyReference {
     static let basicDomain = "basic-motions-archive-10hz-v1"
     static let r21Domain = "strap-r21-decoder-100hz-mean10-v1"
+    static let mhealthDomain = "mhealth-right-wrist-50hz-mean5-v1"
     static let featureCount = 16
 
     private static func mean(_ values: [Double]) -> Double {
@@ -88,7 +89,7 @@ enum MotionFamilyReference {
 
         func rank(_ vector: [Double], domain expectedDomain: String) -> [RankedClass]? {
             func valid(_ v: [Double]) -> Bool { v.count == featureCount && v.allSatisfy(\.isFinite) }
-            guard domain == expectedDomain, [basicDomain, r21Domain].contains(domain),
+            guard domain == expectedDomain, [basicDomain, r21Domain, mhealthDomain].contains(domain),
                   valid(vector), valid(center), valid(scale), scale.allSatisfy({ $0 > 0 }),
                   labels.count >= 2, Set(labels).count == labels.count,
                   labels.allSatisfy({ !$0.isEmpty }), centroids.count == labels.count,

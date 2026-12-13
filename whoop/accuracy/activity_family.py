@@ -7,6 +7,7 @@ import struct
 
 BASIC_DOMAIN = "basic-motions-archive-10hz-v1"
 R21_DOMAIN = "strap-r21-decoder-100hz-mean10-v1"
+MHEALTH_DOMAIN = "mhealth-right-wrist-50hz-mean5-v1"
 FEATURE_COUNT = 16
 
 
@@ -90,7 +91,7 @@ class MotionFamilyModel:
     centroids: tuple[tuple[float, ...], ...]
 
     def rank(self, vector, domain):
-        if (domain not in (BASIC_DOMAIN, R21_DOMAIN) or self.domain != domain
+        if (domain not in (BASIC_DOMAIN, R21_DOMAIN, MHEALTH_DOMAIN) or self.domain != domain
                 or not _vector(vector) or not _vector(self.center) or not _vector(self.scale)
                 or min(self.scale) <= 0 or len(self.labels) < 2
                 or len(set(self.labels)) != len(self.labels) or any(not x for x in self.labels)
@@ -105,7 +106,7 @@ class MotionFamilyModel:
 def fit(rows, domain):
     """Fit pooled training normalization and per-class centroids only."""
     rows = list(rows)
-    if domain not in (BASIC_DOMAIN, R21_DOMAIN) or not rows or any(not label or not _vector(v) for v, label in rows):
+    if domain not in (BASIC_DOMAIN, R21_DOMAIN, MHEALTH_DOMAIN) or not rows or any(not label or not _vector(v) for v, label in rows):
         raise ValueError("invalid training rows or domain")
     labels = tuple(sorted({label for _, label in rows}))
     if len(labels) < 2:
