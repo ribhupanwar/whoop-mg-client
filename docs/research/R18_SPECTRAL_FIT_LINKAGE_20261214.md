@@ -130,3 +130,15 @@ float is compared to 0.45 (literal 0x660c4); otherwise the history
 statistic is checked against the 42..90 range. The later r2
 zero gate remains independent of the byte argument in r1.
 No numerical conversion is promoted to the production decoder.
+
+
+## Follow-up correction: real versus complex transform length
+
+See [R18 spectral grid and gait separation](R18_SPECTRAL_GRID_20261214.md).
+Direct initializer evidence at 0xa52d6..0xa52de and 0xa4bc4..0xa4bc8
+proves that 0x400 describes the 1024-point complex transform, while
+0x800 describes the 2048-point real input transform. The earlier
+shorthand “1024 FFT” did not specify that distinction. The nominal
+25 Hz real-input grid is 25/2048 Hz per bin and matches the exact
+reference conversion literal 0.732421875 cycles/minute per bin.
+Physical cadence and installed-firmware equivalence remain unqualified.

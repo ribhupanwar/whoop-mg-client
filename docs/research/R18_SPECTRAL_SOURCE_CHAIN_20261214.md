@@ -107,3 +107,15 @@ all 256 byte values. Exact tested blobs:
 An additional full ZIP/CRC/mirror integration test was added;
 the entire repo test suite and native CI remain pending.
 No private raw records or firmware binaries are committed.
+
+
+## Follow-up correction: real versus complex transform length
+
+See [R18 spectral grid and gait separation](R18_SPECTRAL_GRID_20261214.md).
+Direct initializer evidence at 0xa52d6..0xa52de and 0xa4bc4..0xa4bc8
+proves that 0x400 describes the 1024-point complex transform, while
+0x800 describes the 2048-point real input transform. The earlier
+shorthand “1024 FFT” did not specify that distinction. The nominal
+25 Hz real-input grid is 25/2048 Hz per bin and matches the exact
+reference conversion literal 0.732421875 cycles/minute per bin.
+Physical cadence and installed-firmware equivalence remain unqualified.

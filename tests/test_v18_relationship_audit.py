@@ -157,6 +157,36 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["explicit_frame_rows_ignored"], 1)
             self.assertEqual(c["b97_nonzero_trials"], 3)
 
+    def test_reference_spectral_grid_and_gait_wire_integration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a = bytearray(v18())
+            a[97], a[55] = 0, 2
+            a[51:53] = (255).to_bytes(2, "little")
+            b = bytearray(a)
+            b[97], b[55] = 144, 1
+            b[51:53] = (256).to_bytes(2, "little")
+            bad = build_frame(a)
+            bad = bad[:-1] + bytes([bad[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    raw(build_frame(a)), raw(build_frame(b)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": a.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(bad)))
+            result = audit_archive(path)
+            self.assertFalse(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["reference_spectral_gait_occurrences"], 2)
+            self.assertEqual(c["reference_spectral_zero_gait_2_cadence_ff"], 1)
+            self.assertEqual(c["reference_spectral_interior_gait_1_cadence_wide"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+            grid = result["reference_spectral_grid"]
+            self.assertEqual(grid["reference_real_fft_points"], 2048)
+            self.assertEqual(grid["reference_bin_cycles_per_minute"], 0.732421875)
+            self.assertFalse(grid["physical_frequency_verified"])
+
     def test_spectral_fit_and_r28_candidates_require_crc_verified_wire(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"
