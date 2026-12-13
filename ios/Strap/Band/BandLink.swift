@@ -7445,6 +7445,10 @@ final class BandLink: NSObject, ObservableObject {
                                      rawNotificationTime: researchTime, decodedHistory: frame)
                 }
                 self.publishPipelineDiagnostics()
+                // Completion may have arrived on a separate route while this
+                // notification was queued. Revisit the existing drain gate only
+                // after all decoded frames and integrity accounting are delivered.
+                self.finishCompletedDrainIfReady()
             }
             if !writer.acceptsWrites || !admitted || decoder.isUnderPressure || writer.pressure.high {
                 // Raw admission already ran. Stop while capacity remains and
