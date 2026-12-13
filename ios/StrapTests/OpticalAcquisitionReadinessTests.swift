@@ -10,10 +10,11 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
     private func optical(_ second: UInt32, rail: Bool = false,
                          sameSource: Bool = false, identical: Bool = false,
                          offset: Int16 = 800, rate: UInt16 = 25,
-                         subsec: Int = 4915) -> Gen5V20Record {
-        let header = BandRecordHeader(version: 20, flags: 0x80,
+                         subsec: Int = 4915, headerFlags: Int = 0x80,
+                         drivenFourth: Bool = false) -> Gen5V20Record {
+        let header = BandRecordHeader(version: 20, flags: headerFlags,
             recordIndex: second, unix: base + second, subsecQ15: subsec)
-        let blocks = (0..<5).map { index -> Gen5V20Record.Block in
+        var blocks = (0..<5).map { index -> Gen5V20Record.Block in
             let populated = [0, 3, 4].contains(index)
             var samples: [Int32?] = populated ? (0..<25).map {
                 Int32($0 * 10 + (index == 4 && !identical ? 17 : 0))
@@ -26,6 +27,7 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
                 driveA: index == 0 ? 2200 : (index == 4 ? 200 : 0),
                 sourceB: 0, driveB: 0, detectorA: detector, detectorB: empty, flags: 0)
         }
+        if drivenFourth { blocks.swapAt(3, 4) }
         return Gen5V20Record(header: header, rawBody: [], sampleRateHz: rate, blocks: blocks,
             afePeripheral: 4, collectionConfiguration: 0, padding: 0)
     }
@@ -66,6 +68,48 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
         XCTAssertEqual(identical.currentPairSeconds, 0)
         XCTAssertEqual(identical.latestSlots.filter(\.cleanDriven25Hz).count, 2)
         XCTAssertFalse(identical.latestSlots[6].cleanDriven25Hz)
+    }
+
+    func testFourthBlockRouteBitResetsOnlyAffectedPair() {
+        var affected = V20AcquisitionReadiness()
+        var unaffected = V20AcquisitionReadiness()
+        for i in UInt32(0)..<9 {
+            affected.record(optical(i, drivenFourth: true))
+            unaffected.record(optical(i))
+        }
+        XCTAssertEqual(affected.currentPairSeconds, 9)
+        XCTAssertEqual(unaffected.currentPairSeconds, 9)
+        affected.record(optical(9, headerFlags: 0x81, drivenFourth: true))
+        unaffected.record(optical(9, headerFlags: 0x81))
+        XCTAssertEqual(affected.latestSlots[6].configuration.writerFallbackRouteRaw, true)
+        XCTAssertNil(affected.latestSlots[0].configuration.writerFallbackRouteRaw)
+        XCTAssertEqual(affected.currentPairSeconds, 1)
+        XCTAssertEqual(affected.framesWithTenSecondPair, 0)
+        XCTAssertEqual(unaffected.currentPairSeconds, 10)
+        XCTAssertEqual(unaffected.framesWithTenSecondPair, 1)
+        affected.record(optical(10, headerFlags: 0x81, drivenFourth: true))
+        XCTAssertEqual(affected.currentPairSeconds, 2)
+    }
+
+    func testLegacyMissingRouteCannotExtendFourthBlockRun() throws {
+        var evidence = V20AcquisitionReadiness()
+        evidence.record(optical(0, drivenFourth: true))
+        evidence.record(optical(1, drivenFourth: true))
+        let encoded = try JSONEncoder().encode(evidence)
+        func removeRoute(_ object: Any) -> Any {
+            if let dictionary = object as? [String: Any] {
+                return dictionary.filter { $0.key != "writerFallbackRouteRaw" }.mapValues(removeRoute)
+            }
+            if let array = object as? [Any] { return array.map(removeRoute) }
+            return object
+        }
+        let legacy = try JSONSerialization.data(withJSONObject: removeRoute(JSONSerialization.jsonObject(with: encoded)))
+        var decoded = try JSONDecoder().decode(V20AcquisitionReadiness.self, from: legacy)
+        XCTAssertNil(decoded.latestSlots[6].configuration.writerFallbackRouteRaw)
+        XCTAssertEqual(decoded.currentPairSeconds, 2)
+        decoded.record(optical(2, drivenFourth: true))
+        XCTAssertEqual(decoded.latestSlots[6].configuration.writerFallbackRouteRaw, false)
+        XCTAssertEqual(decoded.currentPairSeconds, 1)
     }
 
     func testV26StructuralRunRejectsRailFlatlineAndChannelChanges() {

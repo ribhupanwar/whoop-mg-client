@@ -8,6 +8,9 @@ struct V20AcquisitionReadiness: Equatable, Codable {
         let afe: UInt8
         let collection: UInt8
         let flags: UInt8
+        // Only the fourth block is affected by the writer's header bit 0.
+        // Optional so old persisted diagnostics decode without inventing identity.
+        let writerFallbackRouteRaw: Bool?
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -81,7 +84,8 @@ struct V20AcquisitionReadiness: Equatable, Codable {
             for (detectorIndex, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slot = blockIndex * 2 + detectorIndex
                 let config = Configuration(afe: record.afePeripheral, collection: record.collectionConfiguration,
-                    flags: block.flags, sourceA: block.driveA == 0 ? 0 : block.sourceA, driveA: block.driveA,
+                    flags: block.flags, writerFallbackRouteRaw: blockIndex == 3 ? (header.flags & 1) != 0 : nil,
+                    sourceA: block.driveA == 0 ? 0 : block.sourceA, driveA: block.driveA,
                     sourceB: block.driveB == 0 ? 0 : block.sourceB, driveB: block.driveB,
                     detector: detector.selector, range: detector.range, offset: detector.offset)
                 let values = detector.samples.compactMap { $0 }
