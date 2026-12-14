@@ -682,3 +682,169 @@ direct xrefs is not absence of a producer.
 No band connection was used, no BLE or firmware operations performed,
 and no production code or physiological algorithms changed during
 this follow-up. These findings are limited to the pinned app binary.
+
+
+## Extended public research and independent sport-classifier validation — 2026-12-14
+
+### Evidence boundary
+
+No fresh binary reads in this follow-up: STRAP-PC reported that the
+tunnel client had not been seen for 300 seconds. The existing 5.83.0
+binary evidence establishes a local exercise inference path and a
+separate Home detected-workout Codable boundary, not the complete
+general sport producer. Public sources below are additional evidence,
+not substitutes for a recovered implementation.
+
+### New September 2026 patent publications
+
+1. WHOOP, Movement score, US20260256381A1 (published 2026-09-03;
+   priority 2025-03-03), description of method 600 and activity
+   classification alternatives:
+   https://patents.google.com/patent/US20260256381A1/en
+   Describes combining accelerometer/gyroscope and cardiac measurements,
+   temporal convolution/recurrent/attention models, probability smoothing,
+   and adaptation to user/device context. It explicitly permits wearable,
+   companion-device, remote and distributed execution. These are
+   disclosed alternatives for activity/movement scoring, not proof that
+   any particular alternative is deployed for the 45-sport feature.
+2. WHOOP, Edge processing of physiological data, WO2026193065A1
+   (published 2026-09-17; priority 2025-03-10), Fig. 6 and paragraphs
+   0100–0101 and subsequent filter/inferencing description:
+   https://patents.google.com/patent/WO2026193065A1/en
+   Describes a remote foundation model with downstream tasks including
+   activity classification and a local student/filter for selecting
+   useful sensor windows. This is new evidence of a disclosed hybrid
+   design, not a verified MG 50.44.1.0 deployment or confirmation of
+   where today's particular workout classifier executes.
+
+WHOOP's current Core Algorithms hiring description explicitly covers
+exercise-related ML services and backend/cloud deployment:
+https://jobs.ashbyhq.com/whoop/5502fb12-e948-4f62-8db6-b725fb3dc8e5
+Its separate edge algorithm research role describes embedded ML:
+https://jobs.ashbyhq.com/whoop/23264cb1-d3cf-43e6-b05a-ec5f0fca56c6
+These descriptions support the existence of both processing environments,
+not an inference path for a specific product version. The AWS sensor/app
+data processing disclosure corroborates cloud infrastructure:
+https://www.whoop.com/us/en/full-privacy-policy/
+
+### Current product behavior and historical training evidence
+
+The May 4, 2026 support article describes 45 auto-classifiable activities,
+top-three suggestions when confidence is low, and possible post-exercise
+delay. Its FAQ names 12 minutes and strain 0.1 among missed-workout
+conditions. The May 20 guide describes a typical 15 minutes of sustained
+elevated HR, whole-session classification, and personal context.
+The troubleshooting article instead describes 10 minutes. Do not combine
+these public descriptions into an exact shipping gate or copy their
+numbers into STRAP without real validation.
+https://support.whoop.com/s/article/Automatic-and-Manual-Activity-Detection
+https://www.whoop.com/us/en/thelocker/how-whoop-detects-and-labels-your-workouts-activities/
+https://support.whoop.com/s/article/WHOOP-Troubleshooting-101
+
+The original 2017 WHOOP-authored Activity Auto-Detection announcement
+describes supervised learning from both logged workouts and similarly
+large sets of activity periods users did not log as workouts:
+https://medium.com/@whoop/activity-auto-detection-your-whoop-knows-when-you-work-out-a3ef227230d
+This supports a separate workout-versus-nonworkout training objective.
+It does not provide modern training labels or parameters.
+
+The public Strength Trainer R&D article traces the strength system to
+PUSH technology and reports initial validation on more than 10,000
+repetitions:
+https://www.whoop.com/us/en/thelocker/the-research-and-development-behind-strength-trainer/
+WO2024031079A1 describes accelerometer/gyro fusion to reduce gravity
+artifacts, exercise recognition and repetition detection:
+https://patents.google.com/patent/WO2024031079A1/en
+The 5.83.0 exercise inference and rep detection evidence is compatible
+with that research family, but neither source proves the exact nine
+and eleven input channel mappings. Do not use the local exercise
+class-count inventory as the general sport model.
+
+### Independent open-source cross-check
+
+Re-read the current default-branch NOOP WorkoutTypeClassifier.swift
+(blob 3a44c34789b18e017451399ff35f4385726bda79):
+https://github.com/ryanbr/noop/blob/main/Packages/StrandAnalytics/Sources/StrandAnalytics/WorkoutTypeClassifier.swift
+It explicitly implements an advisory coarse heuristic for walking,
+running, strength, cycling, skiing and other, using HR summaries,
+gait-tick composition, low-rate motion variation, duration and energy
+estimates. The file describes synthetic-only validation; it excludes
+high-rate raw IMU fine-grained classification. Its comment calls gait
+class zero still, whereas STRAP's reference-firmware investigation
+has established the manufacturer-defined unknown class. Do not treat
+unknown as evidence of inactivity or direct raw cadence as SPM.
+The current NOOP WorkoutDetector.swift (blob
+97aee8e826c54bfadf45f874617a2fd9dc44a555) is a separate retrospective
+HR/motion detector:
+https://github.com/ryanbr/noop/blob/main/Packages/StrandAnalytics/Sources/StrandAnalytics/WorkoutDetector.swift
+
+OpenStrap/edge search and repository source excerpts show detected
+workout suggestions and user-confirmed session persistence, rather
+than evidence of a recovered 45-sport vendor classifier. Relevant files:
+https://github.com/OpenStrap/edge/blob/main/lib/data/local_repository_impl.dart
+https://github.com/OpenStrap/edge/blob/main/lib/ui2/screens/log_workout.dart
+The search was not an exhaustive audit of every branch or file.
+
+### Newly identified independent elliptical/cycling validation source
+
+REALDISP (Banos, Toth, Amft; UCI dataset 305; DOI 10.24432/C5GP6D;
+CC BY 4.0) is especially useful for this project:
+https://archive.ics.uci.edu/dataset/305/realdisp+activity+recognition+dataset
+It contains 17 participants, 33 activities and nine body-mounted IMUs
+with three attachment scenarios. A31 rowing, A32 elliptical bike and
+A33 cycling are distinct annotated classes. S6 and S8 are left/right
+lower-arm sensors; accelerometer and gyro signals from one placement
+should be evaluated separately to match a single wrist/forearm band.
+The official column list has an apparent formatting inconsistency
+around S7; confirm the 120-column structure against the original
+dataset documentation and real files before slicing. Do not infer
+channel offsets from that typo. The UCI download is 2.5 GB and the
+listed license permits sharing/adaptation with attribution.
+
+Complementary independent datasets:
+- PAMAP2 (UCI 231): nine participants, 18 activities, 100 Hz wrist
+  IMU plus HR, including cycling. Select only wrist channels for
+  comparable evaluation and verify actual label coverage per subject.
+  https://archive.ics.uci.edu/dataset/231/pamap2+physical+activity+monitoring
+- RecGym (UCI 1128): ten participants, 50 gym sessions, wrist IMU
+  at 20 Hz, with a Null class between exercises. Use the accel/gyro
+  inputs only; do not assume its additional capacitive input exists
+  on MG. Cycling/riding and strength recognition are useful targets;
+  elliptical is not a documented class.
+  https://archive.ics.uci.edu/dataset/1128/recgym+gym+workouts+recognition+dataset+with+imu+and+capacitive+sensor
+- CAPTURE-24: 151 participants, 3,883 recorded hours, 2,562 annotated
+  hours of free-living wrist acceleration (CC BY 4.0); useful for
+  ordinary movement and false-workout validation, not a six-axis
+  exercise/rep dataset.
+  https://www.nature.com/articles/s41597-024-03960-3
+
+Suggested independent evaluation (not performed here): reserve
+participants before windowing, compare identical single-placement
+inputs, report per-class precision/recall, confusion matrices for
+cycling vs elliptical vs rowing, open-set rejection/coverage,
+false detections per wear-day, and start/end timing errors. Separate
+the general sport classifier from exercise/rep inference. Calibrate
+and lock the rejection rule on development subjects before testing.
+Do not claim exact WHOOP parity from benchmark performance.
+
+Current repo search did not find REALDISP on main. A PAMAP2/RecoFit
+reference in SIXTEEN_BIOMETRIC_FORMULA_AUDIT.md concerns the third-party
+Sixteen app, not already trained STRAP models. PR #640 currently
+reports a confirmed-sleep-boundary activity fix, not the full
+temporal model branch; use the actual current branch state before
+assigning further implementation. No data downloaded or model trained
+in this follow-up.
+
+The most informative next binary investigation remains the actual
+source that invokes the decoded Home workout result, and a controlled
+normal-use offline/online result availability comparison on an
+authorized device. Such a comparison may constrain dependencies,
+but by itself cannot prove exact model execution location. Do not
+intercept credentials, bypass service protections, or use restricted
+API materials to reverse engineer the service. WHOOP's API terms
+explicitly restrict reverse engineering, circumvention, and competitive
+use (subject to applicable law):
+https://developer.whoop.com/api-terms-of-use/
+No production code, BLE, firmware, raw data or physiological scoring
+changed. The prior head 9752ef910b0b65d983fce264d32726dabf396a54
+passed both tests and algorithm-freeze at fresh verification.
