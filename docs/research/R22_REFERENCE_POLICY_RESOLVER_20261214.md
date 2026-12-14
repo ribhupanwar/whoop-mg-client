@@ -25,3 +25,7 @@ Independently replayed original command_tx full frames and FD4B0003 raw notifica
 ## Integration and validation
 
 Pure resolver added to the existing opt-in Windows GET-only readback report. Separates conditional priority, master gating, reference fallback, inverse PIP permission, unresolved v8, zero storage-fallback caveats, unknown values and runtime/emission verification. Missing higher-priority values are not assumed false. Existing GET allowlist, request bytes, transport handling and lifecycle unchanged. Six isolated Python unittest methods passed against the exact new module and test blobs, including 2187 combinations of master and six known preferences. Added assertions to existing bridge fake-device readback lifecycle test, which still requires only the original GETs; full lifecycle test/CI not executed locally. The separate owner-controlled acquisition experiment in PR #575 is not modified or activated. No firmware installation, setting write, production decoder, raw history or physiological formula changes.
+
+## Live follow-up: shared raw flag block
+
+R22_SHARED_FLAGS_AND_RESET_CALLERS_20261214.md establishes the static eight-byte flag block at 0x1009d374, including the shared tag-5 selection/processing override byte at 0x1009d378. The raw processing suppression byte at 0x1009d37b has no independently verified named persistent key mapping. Preparation and publication remain separate, and this does not change the qualified GET-only reference resolver.

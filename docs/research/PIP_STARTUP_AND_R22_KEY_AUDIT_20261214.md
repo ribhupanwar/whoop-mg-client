@@ -13,3 +13,7 @@ Run locally from the branch:
     python -m whoop.research_pip_startup --image PATH_TO_EXPANDED_IMAGE
 
 Six synthetic Python unittest methods actually ran locally in an isolated directory and passed, including exact retained instruction shape, copy/zero overlap, unknown unmapped input, three Thumb load forms, key suffix rejection and hash guard. Git blobs of the tested sources: fd7daa3ad4609e24971df8473a1e3f5f0b1d6558 and 2bdf1db9440365e766cff8d6d248234d386198e9. Full repository CI and real pinned-image output pending. No physiological algorithm, production wire interpretation, policy write, BLE or installation change.
+
+## Live follow-up
+
+The bridge reconnected on 2026-12-14. The actual five startup range words were recovered and the complete R22 state is covered by the zero loop, but neither PIP scratch block is covered. See R22_SHARED_FLAGS_AND_RESET_CALLERS_20261214.md for exact observed literals, reset callers and the new regression. The initial absence of literal values described above is superseded; scratch contents at inference and named configuration writers remain unresolved.
