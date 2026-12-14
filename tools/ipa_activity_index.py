@@ -230,23 +230,34 @@ SPORT_FIELDS = {
     "activitytype", "activitytypeid", "activitytypename", "workouttype",
     "workouttypeid", "workouttypename", "sportcategory",
 }
+# Classification evidence is narrower than a detected-session flag.
+# A workout score is usually strain; never interpret it as model confidence.
 SPORT_PREDICTION_FIELDS = {
-    "autoclassifyworkout", "autoclassifiedworkout", "autoclassifiedactivity",
-    "autoclassifiedsport", "isautoclassified", "isautodetected",
-    "autodetected", "autodetectworkout", "autodetectedactivity",
     "activityclassification", "workoutclassification", "sportclassification",
     "predictedactivity", "predictedactivities", "predictedsport",
     "predictedsports", "suggestedsport", "suggestedsports",
     "suggestedactivitytypes", "predictedactivitytypes", "predictedworkouttype",
-    "classificationconfidence", "classificationstatus",
     "activitypredictions", "sportpredictions", "workoutpredictions",
-    "activityclassifications", "sportclassifications", "detectedactivity",
-    "detectedactivities", "detectedworkout", "detectedworkouts",
+    "activityclassifications", "sportclassifications",
+}
+SPORT_CLASSIFICATION_STATE_FIELDS = {
+    "autoclassifiedworkout", "autoclassifiedactivity", "autoclassifiedsport",
+    "isautoclassified", "autoclassified", "classificationconfidence",
+    "classificationstatus", "classificationmethod",
+}
+SPORT_DETECTION_FIELDS = {
+    "isautodetected", "autodetected", "autodetectedactivity",
+    "detectedactivity", "detectedactivities", "detectedworkout",
+    "detectedworkouts", "detectedactivitymetadata",
+}
+SPORT_PREFERENCE_FIELDS = {
+    "autoclassifyworkout", "autodetectworkout", "autodetectsleep",
 }
 SESSION_FIELDS = {
     "start", "end", "starttime", "endtime", "startsat", "endsat",
     "startdate", "enddate", "activityid", "workoutid", "activityidentifier",
-    "workoutidentifier", "scorestate", "source", "duration",
+    "workoutidentifier", "scorestate", "source", "duration", "during",
+    "activityidv2", "createdat", "updatedat",
 }
 GENERIC_RESULT_FIELDS = {
     "confidence", "probability", "classification", "classificationresult",
@@ -259,8 +270,9 @@ SPORT_RESULT_TYPE_TERMS = (
     "activityprediction", "detectedactivity", "autodetectedactivity",
     "activityentity", "workoutentity", "workoutresponse",
 )
-SPORT_RESULT_GROUPS = ("sport_prediction_metadata", "sport_session_metadata",
-                       "sport_label_metadata", "named_type_only")
+SPORT_RESULT_GROUPS = ("sport_prediction_metadata", "sport_classification_state_metadata",
+                       "sport_detection_metadata", "sport_preference_metadata",
+                       "sport_session_metadata", "sport_label_metadata", "named_type_only")
 SPORT_GROUP_LIMIT = 64
 
 
@@ -276,13 +288,17 @@ def sport_result_group(type_name, field_names):
     # Do not match the substring "sport" inside an unrelated Transport type.
     named = (name.startswith("sport") or "Sport" in type_name or
              any(t in name for t in SPORT_RESULT_TYPE_TERMS))
-    explicit = fields & SPORT_PREDICTION_FIELDS
-    # Specific workout/sport terms are informative without a label;
-    # generic confidence or detection flags require sport/workout context.
-    specific = explicit - {"isautoclassified", "isautodetected", "autodetected",
-                           "classificationconfidence", "classificationstatus"}
-    if specific or ((labels or named) and (explicit or fields & GENERIC_RESULT_FIELDS)):
+    # Explicit prediction fields are search leads even when the envelope has
+    # an unrelated name. State/confidence fields require sport context.
+    if fields & SPORT_PREDICTION_FIELDS:
         return "sport_prediction_metadata"
+    if fields & SPORT_PREFERENCE_FIELDS:
+        return "sport_preference_metadata"
+    if (labels or named) and fields & SPORT_CLASSIFICATION_STATE_FIELDS:
+        return "sport_classification_state_metadata"
+    # A UI icon name alone (e.g. autoDetectedActivity) is not a result.
+    if (labels or named) and fields & SPORT_DETECTION_FIELDS:
+        return "sport_detection_metadata"
     if labels and fields & SESSION_FIELDS:
         return "sport_session_metadata"
     if labels:
@@ -349,7 +365,7 @@ def type_index(image, sport_results=False):
                                 continue
                             if sport_results:
                                 all_field_names.append(field)
-                                if normalized_field(field) in (SPORT_FIELDS | SPORT_PREDICTION_FIELDS | SESSION_FIELDS | GENERIC_RESULT_FIELDS):
+                                if normalized_field(field) in (SPORT_FIELDS | SPORT_PREDICTION_FIELDS | SPORT_CLASSIFICATION_STATE_FIELDS | SPORT_DETECTION_FIELDS | SPORT_PREFERENCE_FIELDS | SESSION_FIELDS | GENERIC_RESULT_FIELDS):
                                     if len(sport_fields) < LIMIT:
                                         sport_fields.append({"field": field, "field_record_va": hex(rec),
                                             "name_reference_va": hex(rec+8), "name_va": hex(target)})
@@ -612,7 +628,7 @@ def audit(path, field_owners_only=False, sport_results_only=False):
                    for group in types["sport_result_groups"].values()
                    for row in group["candidates"][:8]
                    if row["accessor_candidate_va"] is not None}
-        return {"format": "STRAP_IPA_SPORT_RESULT_OWNERS_V1",
+        return {"format": "STRAP_IPA_SPORT_RESULT_OWNERS_V2",
                 "program_sha256": digest, "binary_uuid": image.uuid,
                 "swift_types": {k: v for k, v in types.items()
                                 if k not in ("candidates", "field_owner_candidates")},
