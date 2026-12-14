@@ -267,6 +267,51 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
 
     // MARK: - 5. Bit-Exact Canonical Fingerprint, Cross-Version Sequences, Resolved Gaps & Token Retry
 
+    func testDelayedLowIndexCannotManufacture24Or32BitWrap() {
+        for high: UInt32 in [0x00FF_FFFE, 0xFFFF_FFFE] {
+            var tracker = HistoryRecordDedupTracker()
+            tracker.observeGlobalSequenceHeader(recordIndex: high, unix: base + 100)
+            tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base)
+            XCTAssertEqual(tracker.currentEpoch, 1)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, high)
+            XCTAssertEqual(tracker.lastObservedUnix, base + 100)
+            XCTAssertEqual(tracker.firmwareResetCount, 0)
+            tracker.observeGlobalSequenceHeader(recordIndex: high + 1, unix: base + 101)
+            XCTAssertEqual(tracker.currentEpoch, 1)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, high + 1)
+            XCTAssertEqual(tracker.sequenceGapCount, 0)
+        }
+    }
+
+    func testForwardOrSameSecondWrapStillStartsNewEpoch() {
+        for high: UInt32 in [0x00FF_FFFE, 0xFFFF_FFFE] {
+            for elapsed in [0, 1] {
+                var tracker = HistoryRecordDedupTracker()
+                tracker.observeGlobalSequenceHeader(recordIndex: high, unix: base)
+                tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + elapsed)
+                XCTAssertEqual(tracker.currentEpoch, 2)
+                XCTAssertEqual(tracker.firmwareResetCount, 1)
+                XCTAssertEqual(tracker.highestRecordIndexInEpoch, 1)
+            }
+        }
+    }
+
+    func testSamePublicationIndexDoesNotCreateGapOrReset() {
+        var tracker = HistoryRecordDedupTracker()
+        tracker.observeGlobalSequenceHeader(recordIndex: 100, unix: base)
+        tracker.observeGlobalSequenceHeader(recordIndex: 103, unix: base + 3)
+        tracker.observeGlobalSequenceHeader(recordIndex: 101, unix: base + 1)
+        XCTAssertEqual(tracker.sequenceGapCount, 1)
+        tracker.observeGlobalSequenceHeader(recordIndex: 102, unix: base + 2)
+        tracker.observeGlobalSequenceHeader(recordIndex: 103, unix: base + 3)
+        XCTAssertEqual(tracker.sequenceGapCount, 0)
+        XCTAssertEqual(tracker.recoveredGapCount, 2)
+        XCTAssertEqual(tracker.currentEpoch, 1)
+        tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + 4)
+        XCTAssertEqual(tracker.currentEpoch, 2)
+        XCTAssertEqual(tracker.firmwareResetCount, 1)
+    }
+
     func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {
         var tracker = HistoryRecordDedupTracker()
         tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: 1000)

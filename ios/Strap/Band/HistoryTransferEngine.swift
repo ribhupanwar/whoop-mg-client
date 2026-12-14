@@ -271,7 +271,7 @@ struct HistoryRecordDedupTracker: Equatable {
             let unixNotEarlier = lastObservedUnix.map { unix >= $0 } ?? true
             let isRebootReset = idx < prevHigh && (prevHigh - idx) > 32 && unixNotEarlier
 
-            if isLikely24BitWrap || isLikely32BitWrap || isRebootReset {
+            if unixNotEarlier && (isLikely24BitWrap || isLikely32BitWrap || isRebootReset) {
                 currentEpoch &+= 1
                 firmwareResetCount += 1
                 highestRecordIndexInEpoch = idx

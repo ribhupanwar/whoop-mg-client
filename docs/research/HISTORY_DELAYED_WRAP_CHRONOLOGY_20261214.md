@@ -1,0 +1,34 @@
+# Delayed historical sequence wrap chronology regression — 2026-12-14
+
+Base: b3d258b208a13510a34bc504835741e407f1408d. The independent sensor integration PR #639 remains unchanged.
+Pinned 50.41.1.0 firmware publication block increments the shared context
+index after its revision routes, and R26 copies its selected prepared ring
+record's embedded header. Reference firmware is not assumed equivalent to
+installed 50.44.1.0. The retained sequence-archive audit includes 23 R18/R26
+same-index/same-epoch/same-subsecond candidate pairs. The primary evidence
+identity already includes source, revision, epoch, subsecond, sequence and
+payload; no global-index deduplication change justified. A separate retained
+17-index gap audit reports 17 unique Python-reference full-field matches;
+native equivalence remains unverified. No health rows or raw captures included.
+
+The tracker already requires nondecreasing observed Unix time for a reboot
+reset, but its two wrap heuristics ignore the same chronology predicate.
+For synthetic high-index observation, an older low-index observation
+incorrectly resets the epoch; the next ordinary high-index observation
+then creates a false large-gap budget failure. Require the existing
+non-earlier timestamp predicate for both wrap hypotheses. Actual later
+or same-second wrap and reboot paths, gap recovery, bounded gap tracking,
+record retention and hardware acknowledgment rules remain unchanged.
+This is not proof of physical counter wrap width, epoch assignment for
+arbitrary delayed frames, or a clock reset accompanied by counter wrap.
+
+Isolated Linux Swift harness compiled and executed the exact production
+observeGlobalSequenceHeader method (FNV-1a 6871a696 before, 34207fd4 after),
+with a minimal enclosing state struct matching the method dependencies.
+13 synthetic assertions: 9 pass/4 fail before, 13 pass/0 fail after.
+The four reproduced failures are delayed old low index and subsequent
+ordinary continuation for each of the two heuristic wrap widths. Three
+native XCTest regression methods added, full repository CI and physical
+replay not yet executed. No change to physiological scoring, raw storage,
+BLE commands, or firmware settings. The raw hydration conflict provenance
+audit is a separate issue; no speculative changes in this patch.
