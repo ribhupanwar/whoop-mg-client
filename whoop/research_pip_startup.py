@@ -23,6 +23,11 @@ TARGETS = (("encoder_scratch_a", 0x11102434, 384),
 KEYS = ("enable_r22_packets", *(f"enable_r22_v{n}_packets" for n in (2, 3, 4, 5, 6, 8, 9)),
         "disable_pip_r26_packets")
 MAX_MATCHES = 64
+FLAG_ADDRESS = 0x1009D374
+FLAG_BASES = (0x1009C488, 0x1009C8F0, 0x1009B488)
+BRANCH_TARGETS = (0x4FFA0, 0x500CC, 0x4F7E0, 0x4F79E, 0x68EA4,
+                  0x6906C, 0x68ED0, 0x7D128)
+STORE_WIDTHS = {0xF880: 1, 0xF8A0: 2, 0xF8C0: 4}
 
 
 def _u32(image: bytes, offset: int) -> int:
@@ -128,7 +133,67 @@ def _key_report(image: bytes, key: str) -> dict:
         "string_matches_truncated": truncated, "runtime_field_mapping_verified": False}
 
 
-def _inspect(image: bytes) -> dict:
+def _branch_target(first: int, second: int, offset: int) -> tuple[str, int] | None:
+    """Decode only unconditional Thumb-2 B.W and BL immediate forms."""
+    if first & 0xF800 != 0xF000:
+        return None
+    kind = {0x9000: "b.w", 0xD000: "bl"}.get(second & 0xD000)
+    if kind is None:
+        return None
+    sign = (first >> 10) & 1
+    i1 = 1 ^ (((second >> 13) & 1) ^ sign)
+    i2 = 1 ^ (((second >> 11) & 1) ^ sign)
+    delta = (sign << 24) | (i1 << 23) | (i2 << 22)
+    delta |= (first & 0x3FF) << 12 | (second & 0x7FF) << 1
+    if sign:
+        delta -= 1 << 25
+    return kind, offset + 4 + delta
+
+
+def _trace_candidates(image: bytes) -> dict:
+    """Bounded encoding census, not instruction-boundary or data-flow proof."""
+    targets = set(BRANCH_TARGETS)
+    branch_rows = {target: [] for target in BRANCH_TARGETS}
+    branch_counts = dict.fromkeys(BRANCH_TARGETS, 0)
+    store_rows = []
+    store_count = 0
+    offsets = (0xA84, 0xEEC)
+    half = struct.unpack_from(f"<{len(image) // 2}H", image)
+    for i in range(len(half) - 1):
+        first, second = half[i], half[i + 1]
+        off = i * 2
+        branch = _branch_target(first, second, off)
+        if branch is not None and branch[1] in targets:
+            kind, target = branch
+            branch_counts[target] += 1
+            if len(branch_rows[target]) < MAX_MATCHES:
+                branch_rows[target].append({"file_offset": hex(off), "kind": kind})
+        width = STORE_WIDTHS.get(first & 0xFFF0)
+        if width is None or first & 15 in (13, 15):
+            continue
+        disp = second & 0xFFF
+        if any(disp < base + 8 and disp + width > base for base in offsets):
+            store_count += 1
+            if len(store_rows) < MAX_MATCHES:
+                store_rows.append({"file_offset": hex(off), "width": width,
+                                   "base_register": first & 15, "value_register": second >> 12,
+                                   "displacement": hex(disp)})
+    return {
+        "direct_branch_candidates": [{"target_file_offset": hex(target),
+                                      "count": branch_counts[target],
+                                      "truncated": branch_counts[target] > MAX_MATCHES,
+                                      "matches": branch_rows[target]} for target in BRANCH_TARGETS],
+        "flag_store_displacement_candidates": store_rows,
+        "flag_store_candidate_count": store_count,
+        "flag_store_candidates_truncated": store_count > MAX_MATCHES,
+        "flag_pointer_candidates": [_pointer_report(image, p) for p in
+                                    (*FLAG_BASES, *range(FLAG_ADDRESS, FLAG_ADDRESS + 8))],
+        "executable_xrefs_verified": False,
+        "runtime_writer_verified": False,
+    }
+
+
+def _inspect(image: bytes, *, trace_candidates: bool = False) -> dict:
     """Pure parser for tests; callers must use the hash-gated public API."""
     if (_u32(image, 0x204) != STATIC_BASE + RESET_OFFSET + 1
             or image[RESET_OFFSET:RESET_OFFSET + len(RESET_PREFIX)] != RESET_PREFIX
@@ -149,25 +214,32 @@ def _inspect(image: bytes) -> dict:
                     for t in TARGETS],
         "target_pointer_candidates": [_pointer_report(image, a) for _, a, _ in TARGETS],
         "configuration_key_candidates": [_key_report(image, k) for k in KEYS],
+        "internal_flag_block_after_shown_loops": _target(
+            image, "r22_internal_flag_block", FLAG_ADDRESS, 8,
+            copy_source, copy_start, copy_end, zero_start, zero_end),
+        "trace_candidates": _trace_candidates(image) if trace_candidates else None,
         "later_initializers_or_writers_verified": False,
         "runtime_mapping_verified": False, "capture_firmware_equivalence_verified": False,
         "publication_gate_verified": False,
     }
 
 
-def inspect_reference_startup(image: bytes) -> dict:
+def inspect_reference_startup(image: bytes, *, trace_candidates: bool = False) -> dict:
     if len(image) != REFERENCE_SIZE or hashlib.sha256(image).hexdigest() != REFERENCE_SHA256:
         raise ValueError("image is not the pinned expanded reference")
-    return {"image_sha256": REFERENCE_SHA256, **_inspect(image)}
+    return {"image_sha256": REFERENCE_SHA256, **_inspect(image, trace_candidates=trace_candidates)}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
+    parser.add_argument("--trace-candidates", action="store_true",
+                        help="scan bounded direct branch and flag store encoding candidates")
     args = parser.parse_args()
     if args.image.stat().st_size != REFERENCE_SIZE:
         parser.error("expected the pinned expanded image size")
-    print(json.dumps(inspect_reference_startup(args.image.read_bytes()), indent=2))
+    print(json.dumps(inspect_reference_startup(args.image.read_bytes(),
+                                             trace_candidates=args.trace_candidates), indent=2))
 
 
 if __name__ == "__main__":

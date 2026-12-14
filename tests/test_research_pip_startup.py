@@ -70,6 +70,41 @@ class PIPStartupTests(unittest.TestCase):
         self.assertFalse(candidate["executable_xrefs_verified"])
         self.assertFalse(row["runtime_field_mapping_verified"])
 
+    def test_branch_encoding_candidates_and_store_overlap(self):
+        # Observed direct BL 0x4ffd6 -> 0x4f7e0, and B.W 0x68ea6 -> 0x6907c
+        # (the latter is intentionally not a selected target).
+        self.assertEqual(probe._branch_target(0xF7FF, 0xFC03, 0x4FFD6), ("bl", 0x4F7E0))
+        self.assertEqual(probe._branch_target(0xF000, 0xB8E9, 0x68EA6), ("b.w", 0x6907C))
+        self.assertIsNone(probe._branch_target(0xF000, 0x8000, 0))
+        image = bytearray(0x50000)
+        image[0x4FFD6:0x4FFDA] = bytes.fromhex("fff703fc")
+        # A halfword store overlapping the first flag, plus a non-overlap
+        # and a stack-relative candidate that must not count.
+        struct.pack_into("<HH", image, 0x200, 0xF8A4, 0x2EEB)
+        struct.pack_into("<HH", image, 0x204, 0xF884, 0x2EF4)
+        struct.pack_into("<HH", image, 0x208, 0xF88D, 0x2EEC)
+        report = probe._trace_candidates(image)
+        branch = next(x for x in report["direct_branch_candidates"] if x["target_file_offset"] == "0x4f7e0")
+        self.assertEqual(branch["matches"], [{"file_offset": "0x4ffd6", "kind": "bl"}])
+        self.assertEqual(report["flag_store_displacement_candidates"], [
+            {"file_offset": "0x200", "width": 2, "base_register": 4,
+             "value_register": 2, "displacement": "0xeeb"}])
+        self.assertFalse(report["executable_xrefs_verified"])
+        self.assertFalse(report["runtime_writer_verified"])
+
+    def test_actual_boot_flag_range_and_opt_in_trace(self):
+        image = fixture(copy_source=0x1E7424, copy_start=0x10060000,
+                        copy_end=0x1006950C, zero_start=0x10069510, zero_end=0x10121B5C)
+        report = probe._inspect(image)
+        flags = report["internal_flag_block_after_shown_loops"]
+        self.assertEqual(flags["known_bytes_after_shown_loops"], 8)
+        self.assertEqual(flags["status"], "all_zero_after_shown_loops")
+        self.assertFalse(flags["initial_state_at_model_call_verified"])
+        self.assertIsNone(report["trace_candidates"])
+        with patch.object(probe, "_trace_candidates", return_value={"marker": True}) as scan:
+            self.assertEqual(probe._inspect(image, trace_candidates=True)["trace_candidates"], {"marker": True})
+            scan.assert_called_once_with(image)
+
     def test_hash_and_instruction_guards(self):
         image = bytes(fixture())
         with self.assertRaises(ValueError):
