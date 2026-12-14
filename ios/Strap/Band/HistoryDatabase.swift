@@ -120,6 +120,19 @@ final class HistoryDatabase {
                 // unchanged completed work is reused on replay.
                 try execute("CREATE TABLE IF NOT EXISTS stress_minute (model_version INTEGER NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (model_version, unix))")
                 try execute("CREATE INDEX IF NOT EXISTS stress_minute_unix ON stress_minute(unix)")
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS history_sequence_evidence (
+                        device TEXT NOT NULL, sequence INTEGER NOT NULL,
+                        unix INTEGER NOT NULL, inner BLOB NOT NULL,
+                        PRIMARY KEY(device, sequence, unix, inner)
+                    ) WITHOUT ROWID
+                    """)
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS history_burst_receipt (
+                        device TEXT PRIMARY KEY, payload BLOB NOT NULL,
+                        recovery_pending INTEGER NOT NULL
+                    ) WITHOUT ROWID
+                    """)
                 // Transactional history sync checkpoint committed atomically with rows.
                 try execute("""
                     CREATE TABLE IF NOT EXISTS history_sync_checkpoint (
@@ -183,6 +196,9 @@ final class HistoryDatabase {
         var earliestChangedUnix: Int?
         var transactionDurationSeconds: TimeInterval = 0
         var insertedOpticalSources: Set<String> = []
+        var reconciledSequenceIndices: Set<UInt32> = []
+        var burstCanAcknowledge = false
+        var remainingBurstSequenceGaps: Int?
         // Populated only by an explicit persist-only empty-drain frontier query.
         var verifiedEmptyDrainFrontierUnix: Int? = nil
     }
@@ -366,10 +382,119 @@ final class HistoryDatabase {
         validateRevisionFrame(frame).isValid
     }
 
+    struct BurstCommit {
+        let receipt: HistoryBurstReceipt
+        let currentFrames: Set<Data>
+        let archiveCandidates: Set<Data>
+        let recoveredMarker: Bool
+    }
+
+    func pendingBurstReceipt(device: String, link: UUID, end: Data) throws -> HistoryBurstReceipt? {
+        let st = try prepare("SELECT payload FROM history_burst_receipt WHERE device = ? AND recovery_pending = 1")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, device, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let receipt = try decoder.decode(HistoryBurstReceipt.self, from: blob(st, column: 0))
+        guard receipt.device == device, receipt.link == link, receipt.end == end,
+              let count = HistoryBurstReceipt.frameCount(in: end), count > 0,
+              Set(receipt.frameDigests).count == count else { return nil }
+        return receipt
+    }
+
+    private func matchingStoredSample(_ inner: Data) throws -> V18Sample? {
+        guard inner.count == 112, let sample = V18Decoder.decode(Array(inner)) else { return nil }
+        let st = try historyStatement(.lookup)
+        defer { reset(st) }
+        sqlite3_bind_int64(st, 1, Int64(sample.unix))
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let stored = try decoder.decode(V18Sample.self, from: blob(st, column: 0))
+        return try encoder.encode(stored) == encoder.encode(sample) ? sample : nil
+    }
+
+    private func commitBurst(_ burst: BurstCommit, progress: inout CommitProgress) throws {
+        let receipt = burst.receipt
+        guard let inventory = try captureInventoryEntry(filename: receipt.capture),
+              inventory.source == receipt.device, inventory.sourceConfidence == "explicit_runtime",
+              let count = HistoryBurstReceipt.frameCount(in: receipt.end), count == receipt.frameDigests.count
+        else { return }
+        if burst.recoveredMarker {
+            guard try pendingBurstReceipt(device: receipt.device, link: receipt.link, end: receipt.end) != nil else { return }
+        }
+        let lookup = try prepare("""
+            SELECT inner FROM history_sequence_evidence
+            WHERE device = ? AND sequence = ? AND unix = ?
+            """)
+        defer { sqlite3_finalize(lookup) }
+        let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
+        defer { sqlite3_finalize(insert) }
+
+        var matches: [UInt32: Set<Data>] = [:]
+        for payload in burst.archiveCandidates {
+            guard let sample = try matchingStoredSample(payload),
+                  receipt.gaps[sample.header.recordIndex]?.matchesArchive(
+                    unix: sample.unix, subsecQ15: sample.header.subsecQ15) == true else { continue }
+            matches[sample.header.recordIndex, default: []].insert(payload)
+        }
+        for (index, window) in receipt.gaps {
+            guard let unix = window.expectedArchiveUnix, window.contains(unix) else { continue }
+            guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+            sqlite3_bind_int64(lookup, 2, Int64(index))
+            sqlite3_bind_int64(lookup, 3, Int64(unix))
+            while true {
+                let status = sqlite3_step(lookup)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let payload = try blob(lookup, column: 0)
+                if let sample = try matchingStoredSample(payload),
+                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
+                    matches[index, default: []].insert(payload)
+                }
+            }
+            reset(lookup)
+            if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
+        }
+        let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
+        for payload in burst.currentFrames.union(verifiedCandidates) {
+            guard let sample = try matchingStoredSample(payload) else { continue }
+            guard sqlite3_bind_text(insert, 1, receipt.device, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(insert, 2, Int64(sample.header.recordIndex)) == SQLITE_OK,
+                  sqlite3_bind_int64(insert, 3, Int64(sample.unix)) == SQLITE_OK else { throw failure() }
+            let bound = payload.withUnsafeBytes {
+                sqlite3_bind_blob(insert, 4, $0.baseAddress, Int32($0.count), transient)
+            }
+            guard bound == SQLITE_OK else { throw failure() }
+            guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+            reset(insert)
+        }
+
+        let remaining = receipt.gaps.count - progress.reconciledSequenceIndices.count
+        progress.remainingBurstSequenceGaps = remaining + (receipt.unboundedGaps ? 1 : 0)
+        let clean = !receipt.unboundedGaps && remaining == 0
+        progress.burstCanAcknowledge = clean
+        let st = try prepare("""
+            INSERT INTO history_burst_receipt(device, payload, recovery_pending) VALUES (?, ?, ?)
+            ON CONFLICT(device) DO UPDATE SET payload = excluded.payload, recovery_pending = excluded.recovery_pending
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, receipt.device, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int(st, 3, !clean ? 1 : 0) == SQLITE_OK else { throw failure() }
+        let data = try encoder.encode(receipt)
+        let bound = data.withUnsafeBytes {
+            sqlite3_bind_blob(st, 2, $0.baseAddress, Int32($0.count), transient)
+        }
+        guard bound == SQLITE_OK else { throw failure() }
+        guard sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+    }
+
     func commitReportingProgress(_ rows: [V18Sample],
                                  token: String?,
                                  checkpoint: SyncCheckpoint? = nil,
-                                 revisionBatches: [(source: String, frames: [[UInt8]])] = []) throws -> CommitProgress {
+                                 revisionBatches: [(source: String, frames: [[UInt8]])] = [],
+                                 burst: BurstCommit? = nil) throws -> CommitProgress {
         guard !rows.isEmpty || token != nil || checkpoint != nil || revisionBatches.contains(where: { !$0.frames.isEmpty }) else {
             return CommitProgress()
         }
@@ -377,8 +502,6 @@ final class HistoryDatabase {
             let started = Date()
             var result = try transaction {
                 var progress = try insert(rows)
-                if let token { try setMetadata("last_history_chunk", value: token) }
-                if let checkpoint { try writeSyncCheckpoint(checkpoint) }
                 for batch in revisionBatches where !batch.frames.isEmpty {
                     let outcome = try insertRevisionEvidenceChunked(source: batch.source, frames: batch.frames)
                     if outcome.opticalDirtyTouched,
@@ -391,6 +514,24 @@ final class HistoryDatabase {
                         )
                         progress.insertedOpticalSources.insert(batch.source)
                     }
+                }
+                if let burst, let token,
+                   token == burst.receipt.end.dropFirst(13).prefix(8).map({ String(format: "%02x", $0) }).joined() {
+                    try commitBurst(burst, progress: &progress)
+                }
+                let permitToken = burst == nil || progress.burstCanAcknowledge
+                if permitToken, let token { try setMetadata("last_history_chunk", value: token) }
+                if var checkpoint {
+                    if !permitToken { checkpoint.lastToken = nil }
+                    if burst != nil {
+                        checkpoint.sequenceGaps = max(checkpoint.sequenceGaps - progress.reconciledSequenceIndices.count,
+                                                      progress.remainingBurstSequenceGaps ?? 0)
+                        if checkpoint.sequenceGaps == 0 && checkpoint.missingPackets == 0 && checkpoint.corruptFrames == 0 {
+                            checkpoint.incompleteReason = nil
+                            checkpoint.missingRangesSummary = nil
+                        }
+                    }
+                    try writeSyncCheckpoint(checkpoint)
                 }
                 return progress
             }
