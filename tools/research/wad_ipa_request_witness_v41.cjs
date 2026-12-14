@@ -490,8 +490,8 @@ function codeWindow(body,va,starts,entry){
 
 function focusAudit(bytes){
  const {text,starts}=readLayout(bytes),body=bytes.subarray(text.off,text.off+text.len),im=image(bytes);
- const seeds={detectedRequestReference:0x107ee9a8c,postWithIdReference:0x1064872e8,readyToUploadConstructor:0x101c61aa0,triggerSendCandidate:0x101c64ed8,newWorkoutBodyA:0x10038b07c,newWorkoutBodyB:0x10038acfc};
- const tableSeeds=[{name:"detected",table:0x10bfc4820,descriptor:0x109cbf6dc},{name:"postWithId",table:0x10bf28c60,descriptor:0x109bc4c8c}];
+ const seeds={detectedRequestReference:0x107ee9a8c,postWithIdReference:0x1064872e8,triggerPublisherReference:0x101c6c158,triggerReadyReference:0x101c6c2a8,triggerSenderReference:0x101c6c124,readyToUploadConstructor:0x101c61aa0,triggerSendCandidate:0x101c64ed8,newWorkoutBodyA:0x10038b07c,newWorkoutBodyB:0x10038acfc};
+ const tableSeeds=[{name:"detected",table:0x10bfc4820,descriptor:0x109cbf6dc},{name:"postWithId",table:0x10bf28c60,descriptor:0x109bc4c8c},{name:"triggerPublisher",table:0x10b59d498,descriptor:0x109925d28},{name:"triggerReady",table:0x10b59d788,descriptor:0x109925e2c},{name:"triggerSender",table:0x10b59d970,descriptor:0x109926148}];
  const wanted=new Set();for(const row of tableSeeds)for(let i=0;i<=8;i++)wanted.add(row.table+i*8);
  const chain=chainSlots(bytes,wanted);
  const tables=tableSeeds.map(row=>({name:row.name,...tableCandidates(row.table,row.descriptor,chain.result,starts)}));
@@ -501,7 +501,7 @@ function focusAudit(bytes){
  function resolve(address){if(!via.has(address))via.set(address,branchVeneer(body,text.va,address,direct));const r=via.get(address);return r.status==="resolved"?r.symbol:null;}
  const fixed=[...targets].map(entry=>({label:Object.keys(seeds).find(k=>seeds[k]===entry)??"adjacent_witness_candidate",...resultSpan(body,text.va,starts,entry,resolve),window:codeWindow(body,text.va,starts,entry)}));
  // Keep followup scope within the request module, and exclude metadata-wide loops.
- const follow=new Set();for(const r of fixed)if(r.label!=="readyToUploadConstructor"&&r.label!=="triggerSendCandidate"&&!r.label.startsWith("newWorkout"))for(const site of r.unresolved_sites??[])if(exact.has(site.target)&&!targets.has(site.target)&&Math.abs(site.target-r.entry)<=0x10000)follow.add(site.target);
+ const follow=new Set();for(const r of fixed)if(r.label!=="readyToUploadConstructor"&&!r.label.startsWith("trigger")&&!r.label.startsWith("newWorkout"))for(const site of r.unresolved_sites??[])if(exact.has(site.target)&&!targets.has(site.target)&&Math.abs(site.target-r.entry)<=0x10000)follow.add(site.target);
  const followList=[...follow].slice(0,16),extra=followList.map(entry=>({...resultSpan(body,text.va,starts,entry,resolve),window:codeWindow(body,text.va,starts,entry)}));
  const references=scanRequestRefs(body,text.va,starts,targets,new Map());
  return {format:"STRAP_WAD_REQUEST_WITNESS_V41",program_sha256:SHA,function_starts:starts.length,fixup_stats:chain.stats,tables,fixed,followups:extra,followup_total:follow.size,followup_capped:follow.size>followList.length,references,veneer_imports:[...via.entries()].filter(([,r])=>r.status==="resolved"&&r.path.length>1).map(([entry,r])=>({entry,symbol:r.symbol,path:r.path})),scope:"Owner-private bounded executable windows and static branch/validated pointer candidates only. Adjacent table slots do not establish protocol table extent or requirement names. No runtime dispatch, account data, classifier location, model weights or vendor endpoint calls."};
