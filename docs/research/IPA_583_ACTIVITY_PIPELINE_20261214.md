@@ -482,3 +482,106 @@ if Ghidra needs additional function discovery. Do not re-run another
 broad name census or assert server inference merely from a DTO name.
 No production changes, vendor model files, data rows, BLE commands
 or new PC configuration changes were made.
+
+
+## Completed sport-result scan and consolidated deep batch
+
+The owner-generated ipa-sport-results.log (127,706 bytes) was read in full
+through STRAP-PC; format STRAP_IPA_SPORT_RESULT_OWNERS_V1, matching the
+pinned executable SHA-256 and UUID. It reports 31,519 direct type records,
+126,018 field records, one unresolved field identifier, and 79 retained
+candidate rows across four groups (17 broad prediction, 19 session,
+31 label, 12 name-only). No group truncation. These are structural
+search leads including CodingKeys and UI types, not distinct classifiers.
+
+Actual relevant owner fields and provenance:
+
+| Owner | Descriptor | Selected evidence |
+| --- | --- | --- |
+| Whoop.NewWorkoutDTO | 0x10a92205c | sportId, autoDetected, activityId, source, during |
+| WhoopHome.ActivityDetectedModel | 0x10aa578b0 | sportId, during, gpsEnabled, source |
+| WhoopDesignModels.PillarActivityModel | 0x10a9b67ec | sportId, startTime, endTime, detectedActivityMetadata |
+| WhoopActivities.PostActivityData | 0x10aa13b20 | sportId, source, during, gpsEnabled |
+
+The NewWorkoutDTO sportId name-reference is 0x10ac923b8 and autoDetected
+name-reference is 0x10ac92478. ActivityDetectedModel sportId name-reference
+is 0x10ae1cc7c. These establish separate stored result fields, not their
+producer or the source value. No explicit predicted-sport or predicted-
+activity list identifier from the scanner's exact prediction-field set
+appeared in the 79 untruncated candidate rows. One field identifier and
+other possible names/representations remain unresolved; this is not
+evidence that the general classifier is absent.
+
+The broad V1 grouping incorrectly promoted ordinary score/status or
+autoDetected fields and UI icon names into the prediction candidate
+group. Corrected grouping in V2 separates explicit predictions,
+classification state, detection metadata, preferences, session models
+and label metadata; a generic score is not model confidence.
+New regression test covers the actual observed DTO/flag distinction.
+No claims about new V2 counts until that mode runs on the real binary.
+
+Bridge cross-references to ActivityDetectedModel descriptor
+0x10aa578b0 returned six data references, and its accessor 0x107f48e10
+returned only imported linker and descriptor-data references. Reads of
+0x107f48e10, 0x107f48e30, 0x10038df64, 0x10038ed98, and 0x1031ecd90
+returned no indexed instruction/function. Additional neighbor probes
+at 0x107f48d00/0x107f48e40/0x107f49000 returned tool errors;
+0x107f49500 and 0x1031ed000 are instructions without indexed containing
+functions. The successful nearby FUN_10038dfa8 (probe 0x10038e000)
+copies a large value's fields and retains bridge objects; its owner
+is not independently proved, and it does not establish sport inference.
+
+### Consolidated read-only research batch
+
+Added --deep-batch to the existing pinned-image scanner. It:
+
+- Validates all eight known type-descriptor anchor names, including
+  workout result, detected-workout, post-activity, preference and
+  local exercise model types.
+- Reads direct nominal Swift conformance records from __swift5_proto
+  and reports their protocol-reference and witness-pattern addresses.
+  For supported resilient trailing records it retains relative
+  requirement/executable witness candidates. Indirect types, unknown
+  flags, pack/global-actor layouts and undecoded witness patterns
+  are explicitly unresolved.
+- Resolves only four exact standard-library serialization imports
+  (Swift.Decodable, Swift.Encodable and their init(from:)/encode(to:)
+  requirement symbols) if validated classic Mach-O symbol/indirect-
+  symbol metadata maps the actual pointer slot. Chained-only fixups
+  and unidentified import names are not guessed or interpreted.
+- Performs one aligned ARM64 encoding census for direct BL/B, ADR,
+  adjacent ADRP+ADD and adjacent ADRP+LDR64 slot references to the
+  fixed metadata/code and witness anchors. Retains explicit capped
+  candidate lists, counts, and up to 64 prioritized linker entry
+  candidates. Linker boundaries and encoding matches do not prove
+  reachability, indirect dispatch or exact function bodies.
+- Reads only the two bounded plain class_names.json assets, recognizes
+  explicit supported JSON schemas, and reports taxonomy counts and
+  exact/token match counts for fixed activity families. A token
+  match such as bicycle in bicycle crunch is not a verified cycling
+  class. No complete class list, model weights, encrypted model
+  content, executable bytes, network credentials or account data
+  exported. Unsupported schemas are reported rather than guessed.
+
+Swift ABI reference:
+https://github.com/swiftlang/swift/blob/main/include/swift/ABI/Metadata.h
+and
+https://github.com/swiftlang/swift/blob/main/include/swift/ABI/MetadataValues.h
+The four standard-library symbol spellings were also checked against
+the installed local Swift runtime's exported symbols. That is a
+reference-symbol check, not a validation of the IPA's actual bindings.
+
+Four additional synthetic regression methods cover resilient witness
+candidate offsets, unsupported flags, exact imported-symbol slot
+mapping, aligned branch/slot references and taxonomy schema/term
+boundaries. Updated tests and real-IPA deep-batch execution are pending.
+Bridge does not expose arbitrary execution or unindexed IPA bytes.
+No firmware security, band settings, physiology or production
+classifier code changed. Keep this research PR separate from
+independent activity-model training in #640.
+
+Remaining acceptance criteria: verified executable sport-ID producer
+or an explicit verified source-result decoding boundary; exact
+local exercise-model channel/placement provenance; independent
+labelled activity replay for STRAP. Do not claim recovery of the
+45-sport model from its public architecture or local exercise assets.
