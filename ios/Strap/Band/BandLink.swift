@@ -8113,10 +8113,10 @@ final class BandLink: NSObject, ObservableObject {
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
-                    // The retry can resolve the burst deficit while a sequence gap remains.
+                    let transferReason = transferIntegrityTracker.incompleteReason
                     if let priorTransferReason, incompleteHistoryReason == priorTransferReason,
-                       transferIntegrityTracker.incompleteReason == nil {
-                        incompleteHistoryReason = historySequenceGapReason
+                       transferReason != priorTransferReason {
+                        incompleteHistoryReason = transferReason ?? historySequenceGapReason
                     }
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }

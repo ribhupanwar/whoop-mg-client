@@ -402,6 +402,18 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         return inner
     }
 
+    private func makeHistoryEndFixture(expected: UInt8, tokenStart: UInt8) -> [UInt8] {
+        var end = [UInt8](repeating: 0, count: 21)
+        end[0] = BandPacket.metadata
+        end[2] = BandPacket.historyEnd
+        for i in 0..<4 {
+            end[3 + i] = UInt8(truncatingIfNeeded: UInt32(base) >> (8 * i))
+        }
+        end[9] = expected
+        for i in 0..<8 { end[13 + i] = tokenStart + UInt8(i) }
+        return end
+    }
+
     func testBandLinkPublishesRecoveredGapForSameSlotDuplicateAndRicherRetransmission() throws {
         for richer in [false, true] {
             let subdirectory = directory.appendingPathComponent(richer ? "richer" : "duplicate")
@@ -479,14 +491,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         band.setPreferredBandIDForTesting("SEQUENCE-REASON-TEST")
         band.beginAuthenticatedHistoricalDrainForTesting()
         band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart, 0])
-        var end = [UInt8](repeating: 0, count: 21)
-        end[0] = BandPacket.metadata
-        end[2] = BandPacket.historyEnd
-        for i in 0..<4 {
-            end[3 + i] = UInt8(truncatingIfNeeded: UInt32(base) >> (8 * i))
-        }
-        end[9] = 10
-        for i in 0..<8 { end[13 + i] = UInt8(0xB0 + i) }
+        let end = makeHistoryEndFixture(expected: 10, tokenStart: 0xB0)
         band.feedHistoricalInnerForTesting(end)
         XCTAssertEqual(band.missingPacketCount, 10)
         let transferReason = try XCTUnwrap(band.incompleteHistoryReason)
@@ -519,6 +524,47 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertFalse(band.commandEmissionLogForTesting.contains {
             $0.opcode == BandCommand.historicalDataResult.rawValue
         })
+    }
+
+    func testBandLinkDisplaysRemainingBurstDeficitWhenLatestTokenRecovers() throws {
+        let captures = directory.appendingPathComponent("burst-retry-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BURST-RETRY-TEST")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart, 0]
+        let firstEnd = makeHistoryEndFixture(expected: 2, tokenStart: 0xA0)
+        let secondEnd = makeHistoryEndFixture(expected: 4, tokenStart: 0xB0)
+        band.feedHistoricalInnerForTesting(start)
+        band.feedHistoricalInnerForTesting(firstEnd)
+        let firstReason = try XCTUnwrap(band.incompleteHistoryReason)
+        band.feedHistoricalInnerForTesting(start)
+        band.feedHistoricalInnerForTesting(secondEnd)
+        XCTAssertEqual(band.missingPacketCount, 6)
+        XCTAssertTrue(band.incompleteHistoryReason?.contains("missing 4") == true)
+
+        band.feedHistoricalInnerForTesting(start)
+        for offset in 0..<4 {
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: UInt32(100 + offset), unix: base + offset))
+        }
+        band.feedHistoricalInnerForTesting(secondEnd)
+        XCTAssertEqual(band.missingPacketCount, 2)
+        XCTAssertEqual(band.packetGapCount, 2)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 4)
+        XCTAssertEqual(band.incompleteHistoryReason, firstReason)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+
+        band.feedHistoricalInnerForTesting(start)
+        for offset in 4..<6 {
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: UInt32(100 + offset), unix: base + offset))
+        }
+        band.feedHistoricalInnerForTesting(firstEnd)
+        XCTAssertEqual(band.missingPacketCount, 0)
+        XCTAssertEqual(band.packetGapCount, 0)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 6)
+        XCTAssertNil(band.incompleteHistoryReason)
     }
 
     func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {

@@ -518,10 +518,20 @@ struct HistoryTransferIntegrityTracker: Equatable {
         let unclassifiedTypeCounts: [UInt8: Int]
         let missingDeficit: Int
         let attempts: Int
+
+        var reason: String {
+            if !unclassifiedTypeCounts.isEmpty {
+                return "Unclassified history-route packets (\(HistoryBurstFrameAccounting.describe(unclassifiedTypeCounts))); \(missingDeficit) unverified expected frame(s); trim ACK withheld"
+            }
+            return missingDeficit > 0
+                ? "Unvalidated burst (missing \(missingDeficit) packet(s)); trim ACK withheld"
+                : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
+        }
     }
 
     let maxGapRetries: Int
     private var tokenStates: [[UInt8]: TokenLifecycle] = [:]
+    private var reportedIncompleteToken: [UInt8]?
     private(set) var incompleteBursts: [[UInt8]: IncompleteBurstRecord] = [:]
 
     private(set) var duplicateHistoryEndCount: Int = 0
@@ -547,6 +557,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
         corruptBurstCount = 0
         retryExhaustedBursts = 0
         incompleteReason = nil
+        reportedIncompleteToken = nil
     }
 
     // Production passes the complete evidence object, so future packet-role
@@ -636,7 +647,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
             // multiple reports of the same incomplete transfer.
             missingPacketCount = max(0, missingPacketCount - (previous?.missingDeficit ?? 0)) + deficit
             let hex = token.map { String(format: "%02x", $0) }.joined()
-            incompleteBursts[token] = IncompleteBurstRecord(
+            let record = IncompleteBurstRecord(
                 tokenHex: hex,
                 expected: declaredExpectedFrames,
                 observedRaw: markerOnlyRetry ? (previous?.observedRaw ?? observedRawFrames) : observedRawFrames,
@@ -645,13 +656,9 @@ struct HistoryTransferIntegrityTracker: Equatable {
                 missingDeficit: deficit,
                 attempts: nextAttempts
             )
-            if !unresolvedTypes.isEmpty {
-                incompleteReason = "Unclassified history-route packets (\(HistoryBurstFrameAccounting.describe(unresolvedTypes))); \(deficit) unverified expected frame(s); trim ACK withheld"
-            } else {
-                incompleteReason = deficit > 0
-                    ? "Unvalidated burst (missing \(deficit) packet(s)); trim ACK withheld"
-                    : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
-            }
+            incompleteBursts[token] = record
+            reportedIncompleteToken = token
+            incompleteReason = record.reason
             return .persistOnlyIncomplete(deficit: deficit, allowRetryRecovery: canRetry)
         }
 
@@ -659,8 +666,13 @@ struct HistoryTransferIntegrityTracker: Equatable {
         if let recovered = incompleteBursts.removeValue(forKey: token) {
             recoveredMissingCount += recovered.missingDeficit
             missingPacketCount = max(0, missingPacketCount - recovered.missingDeficit)
-            if incompleteBursts.isEmpty && corruptBurstCount == 0 {
-                incompleteReason = nil
+            if reportedIncompleteToken == token {
+                let remaining = incompleteBursts.min { $0.value.tokenHex < $1.value.tokenHex }
+                reportedIncompleteToken = remaining?.key
+                incompleteReason = remaining?.value.reason
+                if incompleteReason == nil, corruptBurstCount > 0 {
+                    incompleteReason = "Corrupt history burst data recorded during this transfer; trim ACK withheld"
+                }
             }
         }
 
@@ -674,6 +686,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
 
     mutating func markTokenPersistenceOrAckFailed(_ token: [UInt8], reason: String) {
         tokenStates[token] = .ackFailed
+        reportedIncompleteToken = nil
         incompleteReason = reason
     }
 
