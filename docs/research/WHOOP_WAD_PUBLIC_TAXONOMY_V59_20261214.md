@@ -21,3 +21,21 @@ Source inspection: whoop/packets.py decodes Type40 wearing/location candidates f
 ## Original executable evidence and stop boundary
 
 Rechecked existing full 6753-member IPA inventory and prior qualified model-path reports. Only previously documented four named CoreML artifacts in retained report; known exercise/rep call paths do not establish general-sport predictor. Fresh archive summary confirms member count; a larger inventory-page request failed. Not a new exhaustive binary or asset census. No new prediction weights, ID assignment function, feature thresholds, or general model discovered. V58 region/catalog and generic response routes remain retired. Public NOOP describes independent local approximations, not original recovered WHOOP predictor. No reason to replay the same archives or add another generic scanner. Further exact mechanism work needs a distinct original model or sensor-to-result producer; the public taxonomy now supplies a correct target vocabulary without pretending model column numbers are legacy IDs. No BLE, firmware, production physiology or private data change, native CI or new hardware run. Keep #640 draft.
+
+
+## V60 addendum — retained placement evidence check
+
+Fresh public verification: WHOOP's May 20, 2026 article explicitly enumerates the same 45 example automatic labels. The independent historical patent US10548513B2 describes aggregating placement probabilities before conditional classification. These do not specify the current Gen5 packet offset or prove that reported hardware placement is the classifier's placement input.
+
+Source at 78c5721db7b74a7ca3b7bb248893690ac41e6721: ios/Strap/Band/LiveHeartRateState.swift Type40HeartRate.Envelope keeps wearing: Bool? and locationRaw: UInt8? separate; parseEnvelope reads inner[18] as nonzero contact and inner[19] as raw location. Python whoop/packets.py has the corresponding raw fields and reads response body[3] for successful 0x54. A source-code field label is not independent proof of wire semantics. GitHub indexed search found the raw field definition and a test with nil location; this search is not exhaustive consumer reachability analysis.
+
+Read four complete retained owner diagnostic logs in contiguous bounded windows. Counted parsed JSON frame-report rows, not new independently CRC-verified raw frames or unique physical observations. Overlap between sessions not ruled out.
+
+| Log | Bytes | Reported firmware/model | Frame rows | 0x54 command rows | 0x54 response rows | Type40 rows |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| sync-name-test.log | 9744 | 50.43.1.0 / 5.0 | 8 | 0 | 0 | 0 |
+| r22-hello-first-20261214-004845.log | 15234 | unknown | 11 | 0 | 0 | 0 |
+| mg-r22-readback.log | 14147 | 50.44.1.0 / MG | 11 | 0 | 0 | 0 |
+| r22-activation-20261214-010317_20261214_012227.log | 159501 | 50.44.1.0 / MG | 230 | 0 | 0 | 0 |
+
+All four logs parsed with zero JSON line failures; one decoded HELLO acknowledgement containing a wrist_on field in each. Total 260 reported frame rows across these selected logs. No direct placement observation available in this limited cohort. HELLO contact is not wrist/bicep/garment classification. This is not absence of Type40/0x54 across all backups or devices. Initial windows of ble-diagnostics.log and live-optical-r20 log were also inspected, not full reports and not included in the census. No band connection, command, device mutation, private row export, new full archive replay or new classifier scan. No decoder change: conflicting offset interpretation still unresolved. Further work on original placement-to-sport input requires actual qualified source bytes or a distinct static producer/consumer lead; do not infer wear-site from contact or hardware gait. Existing general-sport classification remains unresolved, not promoted. No native test run or production change.
