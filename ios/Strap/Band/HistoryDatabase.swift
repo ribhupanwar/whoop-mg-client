@@ -79,6 +79,8 @@ final class HistoryDatabase {
                     ) WITHOUT ROWID
                     """)
                 try execute("CREATE INDEX IF NOT EXISTS revision_conflict_epoch ON revision_evidence_conflict(source, revision, epoch)")
+                try execute("CREATE INDEX IF NOT EXISTS revision_evidence_identity ON revision_evidence(revision, epoch, subsec, sequence)")
+                try execute("CREATE INDEX IF NOT EXISTS revision_conflict_identity ON revision_evidence_conflict(revision, epoch, subsec, sequence)")
                 // Persistent capture corpus inventory, verified source attribution, and atomic byte-offset checkpoints.
                 try execute("""
                     CREATE TABLE IF NOT EXISTS capture_inventory (
@@ -102,9 +104,13 @@ final class HistoryDatabase {
                         unattributed_records INTEGER NOT NULL DEFAULT 0,
                         durably_persisted_records INTEGER NOT NULL DEFAULT 0,
                         last_error TEXT,
-                        updated_unix REAL NOT NULL DEFAULT 0
+                        updated_unix REAL NOT NULL DEFAULT 0,
+                        prefix_bytes INTEGER NOT NULL DEFAULT 0,
+                        prefix_sha256 TEXT,
+                        anchor_checked_revision_count INTEGER NOT NULL DEFAULT 0
                     )
                     """)
+                try migrateCaptureInventorySchemaIfNeeded()
                 // Source-scoped full-night optical respiratory bursts keyed by recipe version so
                 // quality/decoder upgrades invalidate stale candidates without wiping raw history.
                 try execute("CREATE TABLE IF NOT EXISTS optical_respiratory_burst (recipe INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL, revision INTEGER NOT NULL, end_unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(recipe, source, revision, end_unix)) WITHOUT ROWID")
@@ -857,6 +863,94 @@ final class HistoryDatabase {
         if try archive.hasTable("revision_evidence_conflict") {
             try restoreRevisionConflicts(from: archive)
         }
+        if try archive.hasTable("capture_inventory") {
+            try restoreCaptureInventory(from: archive)
+        }
+    }
+
+    private func restoreCaptureInventory(from archive: HistoryDatabase) throws {
+        let trustedConfidences: Set<String> = [
+            "explicit_runtime",
+            "verified_registry",
+            "owner_confirmed_same_band",
+            "verified_payload_anchor"
+        ]
+        let read = try archive.prepare("""
+            SELECT filename, source, source_confidence
+            FROM capture_inventory
+            WHERE source IS NOT NULL AND source != ''
+            """)
+        defer { sqlite3_finalize(read) }
+        let lookup = try prepare("SELECT source, last_error FROM capture_inventory WHERE filename = ?")
+        defer { sqlite3_finalize(lookup) }
+        let insert = try prepare("""
+            INSERT INTO capture_inventory(
+                filename, source, source_confidence, file_size, modified_unix, byte_offset,
+                v18_complete, revision_complete, status, updated_unix
+            ) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 'pending', ?)
+            """)
+        defer { sqlite3_finalize(insert) }
+        let promote = try prepare("""
+            UPDATE capture_inventory
+            SET source = ?, source_confidence = ?, revision_complete = 0, byte_offset = 0,
+                status = 'pending', updated_unix = ?
+            WHERE filename = ?
+            """)
+        defer { sqlite3_finalize(promote) }
+        let recordConflict = try prepare("""
+            UPDATE capture_inventory
+            SET last_error = COALESCE(last_error, ?), updated_unix = ?
+            WHERE filename = ?
+            """)
+        defer { sqlite3_finalize(recordConflict) }
+        let nowUnix = Date().timeIntervalSince1970
+
+        while true {
+            let status = sqlite3_step(read)
+            if status == SQLITE_DONE { return }
+            guard status == SQLITE_ROW else { throw archive.failure() }
+            guard let fnPtr = sqlite3_column_text(read, 0),
+                  let srcPtr = sqlite3_column_text(read, 1),
+                  let confPtr = sqlite3_column_text(read, 2) else { continue }
+            let filename = String(cString: fnPtr)
+            let source = String(cString: srcPtr)
+            let confidence = String(cString: confPtr)
+            guard Self.isValidCaptureFilename(filename),
+                  Self.isValidCaptureSource(source),
+                  trustedConfidences.contains(confidence) else { continue }
+
+            sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
+            guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
+            let lookupStatus = sqlite3_step(lookup)
+            if lookupStatus == SQLITE_DONE {
+                sqlite3_reset(insert); sqlite3_clear_bindings(insert)
+                guard sqlite3_bind_text(insert, 1, filename, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(insert, 2, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(insert, 3, confidence, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_double(insert, 4, nowUnix) == SQLITE_OK,
+                      sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+            } else if lookupStatus == SQLITE_ROW {
+                let existingSource = sqlite3_column_text(lookup, 0).map { String(cString: $0) }
+                if let existingSource, !existingSource.isEmpty {
+                    if existingSource != source {
+                        sqlite3_reset(recordConflict); sqlite3_clear_bindings(recordConflict)
+                        guard sqlite3_bind_text(recordConflict, 1, "Backup restore skipped conflicting source for \(filename)", -1, transient) == SQLITE_OK,
+                              sqlite3_bind_double(recordConflict, 2, nowUnix) == SQLITE_OK,
+                              sqlite3_bind_text(recordConflict, 3, filename, -1, transient) == SQLITE_OK,
+                              sqlite3_step(recordConflict) == SQLITE_DONE else { throw failure() }
+                    }
+                } else {
+                    sqlite3_reset(promote); sqlite3_clear_bindings(promote)
+                    guard sqlite3_bind_text(promote, 1, source, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(promote, 2, confidence, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_double(promote, 3, nowUnix) == SQLITE_OK,
+                          sqlite3_bind_text(promote, 4, filename, -1, transient) == SQLITE_OK,
+                          sqlite3_step(promote) == SQLITE_DONE else { throw failure() }
+                }
+            } else {
+                throw failure()
+            }
+        }
     }
 
     private func restoreRevisionConflicts(from archive: HistoryDatabase) throws {
@@ -1109,6 +1203,49 @@ final class HistoryDatabase {
         var durablyPersistedRecords: Int
         var lastError: String?
         var updatedUnix: Double
+        var prefixBytes: Int64 = 0
+        var prefixSha256: String? = nil
+        var anchorCheckedRevisionCount: Int64 = 0
+    }
+
+    struct RevisionAnchorKey: Hashable {
+        let revision: UInt8
+        let epoch: UInt32
+        let subsec: UInt16
+        let sequence: UInt32
+    }
+
+    enum PayloadAnchorMatch: Equatable {
+        case none
+        case matched(source: String, key: RevisionAnchorKey)
+        case conflictedOrAmbiguous
+    }
+
+    static func isValidCaptureFilename(_ filename: String) -> Bool {
+        !filename.isEmpty && filename.utf8.count <= 255 && !filename.utf8.contains(0)
+            && !filename.contains("/") && !filename.contains("\\")
+            && filename != "." && filename != ".."
+    }
+
+    static func isValidCaptureSource(_ source: String) -> Bool {
+        !source.isEmpty && source.utf8.count <= 128 && !source.utf8.contains(0)
+    }
+
+    static func prefixSHA256(of url: URL, byteCount: Int64) throws -> String? {
+        guard byteCount > 0 else { return nil }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var remaining = byteCount
+        while remaining > 0 {
+            let toRead = Int(min(Int64(256 * 1024), remaining))
+            guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                return nil
+            }
+            hasher.update(data: chunk)
+            remaining -= Int64(chunk.count)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func sha256Hex(_ bytes: [UInt8]) -> String {
@@ -1835,29 +1972,221 @@ final class HistoryDatabase {
         }
     }
 
-    func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") throws {
-        guard !filename.isEmpty, !source.isEmpty else { return }
-        let nowUnix = Date().timeIntervalSince1970
-        let st = try prepare("""
-            INSERT INTO capture_inventory(filename, source, source_confidence, updated_unix)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(filename) DO UPDATE SET
-                source = CASE
-                    WHEN capture_inventory.source IS NULL OR capture_inventory.source = '' THEN excluded.source
-                    ELSE capture_inventory.source
-                END,
-                source_confidence = CASE
-                    WHEN capture_inventory.source IS NULL OR capture_inventory.source = '' THEN excluded.source_confidence
-                    ELSE capture_inventory.source_confidence
-                END,
-                updated_unix = excluded.updated_unix
-            """)
+    private func captureInventoryColumns() throws -> Set<String> {
+        let st = try prepare("PRAGMA table_info(capture_inventory)")
         defer { sqlite3_finalize(st) }
-        guard sqlite3_bind_text(st, 1, filename, -1, transient) == SQLITE_OK,
-              sqlite3_bind_text(st, 2, source, -1, transient) == SQLITE_OK,
-              sqlite3_bind_text(st, 3, confidence, -1, transient) == SQLITE_OK,
-              sqlite3_bind_double(st, 4, nowUnix) == SQLITE_OK,
-              sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+        var cols: Set<String> = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return cols }
+            guard status == SQLITE_ROW else { throw failure() }
+            if let name = sqlite3_column_text(st, 1) {
+                cols.insert(String(cString: name))
+            }
+        }
+    }
+
+    private func migrateCaptureInventorySchemaIfNeeded() throws {
+        let cols = try captureInventoryColumns()
+        if !cols.contains("prefix_bytes") {
+            try execute("ALTER TABLE capture_inventory ADD COLUMN prefix_bytes INTEGER NOT NULL DEFAULT 0")
+        }
+        if !cols.contains("prefix_sha256") {
+            try execute("ALTER TABLE capture_inventory ADD COLUMN prefix_sha256 TEXT")
+        }
+        if !cols.contains("anchor_checked_revision_count") {
+            try execute("ALTER TABLE capture_inventory ADD COLUMN anchor_checked_revision_count INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
+    func totalRevisionEvidenceRowCount() throws -> Int64 {
+        let st = try prepare("SELECT COUNT(*) FROM revision_evidence")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_step(st) == SQLITE_ROW else { throw failure() }
+        return sqlite3_column_int64(st, 0)
+    }
+
+    func matchRevisionPayloadAnchor(_ frame: [UInt8]) throws -> PayloadAnchorMatch {
+        guard case .valid(let revision, _, let epoch, let subsec, let sequence, _) = Self.validateRevisionFrame(frame),
+              revision != 18 else {
+            return .none
+        }
+        let conflictSt = try prepare("SELECT 1 FROM revision_evidence_conflict WHERE revision = ? AND epoch = ? AND subsec = ? AND sequence = ? LIMIT 1")
+        defer { sqlite3_finalize(conflictSt) }
+        guard sqlite3_bind_int(conflictSt, 1, Int32(revision)) == SQLITE_OK,
+              sqlite3_bind_int64(conflictSt, 2, Int64(epoch)) == SQLITE_OK,
+              sqlite3_bind_int(conflictSt, 3, Int32(subsec)) == SQLITE_OK,
+              sqlite3_bind_int64(conflictSt, 4, Int64(sequence)) == SQLITE_OK else { throw failure() }
+        let conflictStatus = sqlite3_step(conflictSt)
+        if conflictStatus == SQLITE_ROW {
+            return .conflictedOrAmbiguous
+        }
+        guard conflictStatus == SQLITE_DONE else { throw failure() }
+
+        let st = try prepare("SELECT source, payload FROM revision_evidence WHERE revision = ? AND epoch = ? AND subsec = ? AND sequence = ?")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_int(st, 1, Int32(revision)) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, Int64(epoch)) == SQLITE_OK,
+              sqlite3_bind_int(st, 3, Int32(subsec)) == SQLITE_OK,
+              sqlite3_bind_int64(st, 4, Int64(sequence)) == SQLITE_OK else { throw failure() }
+
+        func isEquivalent(_ stored: [UInt8], _ candidate: [UInt8]) -> Bool {
+            if stored == candidate { return true }
+            return candidate.count > 1 && candidate[1] == 21 && stored.count == candidate.count
+                && ((stored[0] == 0x2B && candidate[0] == 0x2F) || (stored[0] == 0x2F && candidate[0] == 0x2B))
+                && stored.dropFirst() == candidate.dropFirst()
+        }
+
+        var rows: [(source: String, payload: [UInt8])] = []
+        var matchingSources: Set<String> = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            guard let ptr = sqlite3_column_text(st, 0) else { continue }
+            let rowSource = String(cString: ptr)
+            let rowPayload = [UInt8](try blob(st, column: 1))
+            rows.append((rowSource, rowPayload))
+            if !rowSource.isEmpty && isEquivalent(rowPayload, frame) {
+                matchingSources.insert(rowSource)
+            }
+        }
+        if matchingSources.count > 1 {
+            return .conflictedOrAmbiguous
+        }
+        if let matchedSource = matchingSources.first {
+            let hasContradiction = rows.contains { $0.source == matchedSource && !isEquivalent($0.payload, frame) }
+            if hasContradiction {
+                return .conflictedOrAmbiguous
+            }
+            return .matched(
+                source: matchedSource,
+                key: RevisionAnchorKey(revision: revision, epoch: epoch, subsec: subsec, sequence: sequence)
+            )
+        }
+        return rows.isEmpty ? .none : .conflictedOrAmbiguous
+    }
+
+    func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") throws {
+        guard Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source) else {
+            throw Failure(message: "Invalid capture source registration.")
+        }
+        let nowUnix = Date().timeIntervalSince1970
+        try transaction {
+            let lookup = try prepare("SELECT source FROM capture_inventory WHERE filename = ?")
+            defer { sqlite3_finalize(lookup) }
+            guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
+            let status = sqlite3_step(lookup)
+            if status == SQLITE_ROW {
+                if let ptr = sqlite3_column_text(lookup, 0) {
+                    let existing = String(cString: ptr)
+                    if !existing.isEmpty {
+                        if existing != source {
+                            let markErr = try prepare("UPDATE capture_inventory SET last_error = ?, updated_unix = ? WHERE filename = ?")
+                            defer { sqlite3_finalize(markErr) }
+                            guard sqlite3_bind_text(markErr, 1, "Conflicting capture source registration rejected", -1, transient) == SQLITE_OK,
+                                  sqlite3_bind_double(markErr, 2, nowUnix) == SQLITE_OK,
+                                  sqlite3_bind_text(markErr, 3, filename, -1, transient) == SQLITE_OK,
+                                  sqlite3_step(markErr) == SQLITE_DONE else { throw failure() }
+                            throw Failure(message: "Conflicting capture source for \(filename).")
+                        }
+                        return
+                    }
+                }
+                let update = try prepare("UPDATE capture_inventory SET source = ?, source_confidence = ?, updated_unix = ? WHERE filename = ?")
+                defer { sqlite3_finalize(update) }
+                guard sqlite3_bind_text(update, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(update, 2, confidence, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_double(update, 3, nowUnix) == SQLITE_OK,
+                      sqlite3_bind_text(update, 4, filename, -1, transient) == SQLITE_OK,
+                      sqlite3_step(update) == SQLITE_DONE else { throw failure() }
+            } else if status == SQLITE_DONE {
+                let insert = try prepare("INSERT INTO capture_inventory(filename, source, source_confidence, updated_unix) VALUES (?, ?, ?, ?)")
+                defer { sqlite3_finalize(insert) }
+                guard sqlite3_bind_text(insert, 1, filename, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(insert, 2, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(insert, 3, confidence, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_double(insert, 4, nowUnix) == SQLITE_OK,
+                      sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+            } else {
+                throw failure()
+            }
+        }
+    }
+
+    func checkpointCaptureFileMetadata(
+        filename: String,
+        source: String,
+        fileSize: Int64,
+        modifiedUnix: Double,
+        prefixBytes: Int64,
+        prefixSha256: String?,
+        status: String
+    ) throws {
+        guard Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source),
+              fileSize >= 0, prefixBytes >= 0, modifiedUnix.isFinite else {
+            throw Failure(message: "Invalid capture checkpoint metadata.")
+        }
+        let nowUnix = Date().timeIntervalSince1970
+        try transaction {
+            if let existing = try captureInventoryEntry(filename: filename) {
+                if let existingSource = existing.source, !existingSource.isEmpty, existingSource != source {
+                    throw Failure(message: "Conflicting capture source for \(filename).")
+                }
+                if existing.prefixBytes > 0, fileSize < existing.prefixBytes {
+                    throw Failure(message: "Capture file shrunk after checkpoint: \(filename).")
+                }
+            }
+            let st = try prepare("""
+                INSERT INTO capture_inventory(
+                    filename, source, source_confidence, file_size, modified_unix, byte_offset,
+                    v18_complete, revision_complete, status, updated_unix, prefix_bytes, prefix_sha256
+                ) VALUES (?, ?, 'explicit_runtime', ?, ?, ?, 0, 0, ?, ?, ?, ?)
+                ON CONFLICT(filename) DO UPDATE SET
+                    source = CASE
+                        WHEN capture_inventory.source IS NOT NULL AND capture_inventory.source != '' THEN capture_inventory.source
+                        ELSE excluded.source
+                    END,
+                    source_confidence = CASE
+                        WHEN capture_inventory.source IS NOT NULL AND capture_inventory.source != '' THEN capture_inventory.source_confidence
+                        ELSE excluded.source_confidence
+                    END,
+                    file_size = excluded.file_size,
+                    modified_unix = excluded.modified_unix,
+                    byte_offset = CASE
+                        WHEN capture_inventory.v18_complete = 1 OR capture_inventory.revision_complete = 1 THEN capture_inventory.byte_offset
+                        ELSE excluded.byte_offset
+                    END,
+                    status = CASE
+                        WHEN capture_inventory.status = 'completed' THEN capture_inventory.status
+                        ELSE excluded.status
+                    END,
+                    updated_unix = excluded.updated_unix,
+                    prefix_bytes = CASE
+                        WHEN excluded.prefix_bytes >= capture_inventory.prefix_bytes THEN excluded.prefix_bytes
+                        ELSE capture_inventory.prefix_bytes
+                    END,
+                    prefix_sha256 = CASE
+                        WHEN excluded.prefix_bytes >= capture_inventory.prefix_bytes AND excluded.prefix_sha256 IS NOT NULL THEN excluded.prefix_sha256
+                        ELSE capture_inventory.prefix_sha256
+                    END
+                """)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_text(st, 1, filename, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(st, 2, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, fileSize) == SQLITE_OK,
+                  sqlite3_bind_double(st, 4, modifiedUnix) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 5, fileSize) == SQLITE_OK,
+                  sqlite3_bind_text(st, 6, status, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_double(st, 7, nowUnix) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 8, prefixBytes) == SQLITE_OK else { throw failure() }
+            if let prefixSha256, !prefixSha256.isEmpty {
+                guard sqlite3_bind_text(st, 9, prefixSha256, -1, transient) == SQLITE_OK else { throw failure() }
+            } else {
+                guard sqlite3_bind_null(st, 9) == SQLITE_OK else { throw failure() }
+            }
+            guard sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+        }
     }
 
     func attributedSource(forCapture filename: String) throws -> String? {
@@ -1881,7 +2210,7 @@ final class HistoryDatabase {
                    attempted_records, valid_records, newly_inserted_records, exact_duplicates,
                    cross_transport_duplicates, conflicting_payloads, rejected_records,
                    failed_transactions, unattributed_records, durably_persisted_records,
-                   last_error, updated_unix
+                   last_error, updated_unix, prefix_bytes, prefix_sha256, anchor_checked_revision_count
             FROM capture_inventory
             WHERE filename = ?
             """)
@@ -1900,7 +2229,7 @@ final class HistoryDatabase {
                    attempted_records, valid_records, newly_inserted_records, exact_duplicates,
                    cross_transport_duplicates, conflicting_payloads, rejected_records,
                    failed_transactions, unattributed_records, durably_persisted_records,
-                   last_error, updated_unix
+                   last_error, updated_unix, prefix_bytes, prefix_sha256, anchor_checked_revision_count
             FROM capture_inventory
             ORDER BY modified_unix DESC, filename DESC
             """)
@@ -1939,11 +2268,18 @@ final class HistoryDatabase {
             unattributedRecords: Int(sqlite3_column_int64(st, 17)),
             durablyPersistedRecords: Int(sqlite3_column_int64(st, 18)),
             lastError: sqlite3_column_text(st, 19).map { String(cString: $0) },
-            updatedUnix: sqlite3_column_double(st, 20)
+            updatedUnix: sqlite3_column_double(st, 20),
+            prefixBytes: sqlite3_column_int64(st, 21),
+            prefixSha256: sqlite3_column_text(st, 22).map { String(cString: $0) }.flatMap { $0.isEmpty ? nil : $0 },
+            anchorCheckedRevisionCount: sqlite3_column_int64(st, 23)
         )
     }
 
     func upsertCaptureInventoryCheckpoint(_ entry: CaptureInventoryEntry) throws {
+        if let existing = try attributedSource(forCapture: entry.filename),
+           let nextSource = entry.source, !nextSource.isEmpty, existing != nextSource {
+            throw Failure(message: "Conflicting capture source for \(entry.filename).")
+        }
         let st = try prepare("""
             INSERT INTO capture_inventory(
                 filename, source, source_confidence, file_size, modified_unix, byte_offset,
@@ -1951,10 +2287,13 @@ final class HistoryDatabase {
                 attempted_records, valid_records, newly_inserted_records, exact_duplicates,
                 cross_transport_duplicates, conflicting_payloads, rejected_records,
                 failed_transactions, unattributed_records, durably_persisted_records,
-                last_error, updated_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_error, updated_unix, prefix_bytes, prefix_sha256, anchor_checked_revision_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(filename) DO UPDATE SET
-                source = COALESCE(capture_inventory.source, excluded.source),
+                source = CASE
+                    WHEN capture_inventory.source IS NOT NULL AND capture_inventory.source != '' THEN capture_inventory.source
+                    ELSE NULLIF(excluded.source, '')
+                END,
                 source_confidence = CASE
                     WHEN capture_inventory.source IS NOT NULL AND capture_inventory.source != '' THEN capture_inventory.source_confidence
                     ELSE excluded.source_confidence
@@ -1976,7 +2315,10 @@ final class HistoryDatabase {
                 unattributed_records = excluded.unattributed_records,
                 durably_persisted_records = excluded.durably_persisted_records,
                 last_error = excluded.last_error,
-                updated_unix = excluded.updated_unix
+                updated_unix = excluded.updated_unix,
+                prefix_bytes = excluded.prefix_bytes,
+                prefix_sha256 = excluded.prefix_sha256,
+                anchor_checked_revision_count = excluded.anchor_checked_revision_count
             """)
         defer { sqlite3_finalize(st) }
         guard sqlite3_bind_text(st, 1, entry.filename, -1, transient) == SQLITE_OK else { throw failure() }
@@ -2008,6 +2350,13 @@ final class HistoryDatabase {
             guard sqlite3_bind_null(st, 20) == SQLITE_OK else { throw failure() }
         }
         guard sqlite3_bind_double(st, 21, entry.updatedUnix) == SQLITE_OK,
+              sqlite3_bind_int64(st, 22, entry.prefixBytes) == SQLITE_OK else { throw failure() }
+        if let sha = entry.prefixSha256, !sha.isEmpty {
+            guard sqlite3_bind_text(st, 23, sha, -1, transient) == SQLITE_OK else { throw failure() }
+        } else {
+            guard sqlite3_bind_null(st, 23) == SQLITE_OK else { throw failure() }
+        }
+        guard sqlite3_bind_int64(st, 24, entry.anchorCheckedRevisionCount) == SQLITE_OK,
               sqlite3_step(st) == SQLITE_DONE else { throw failure() }
     }
 

@@ -230,4 +230,236 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
             XCTAssertNil(HistoricalCaptureRecovery.decodeLine(Data(text.utf8)))
         }
     }
+
+    private func makeV26WireFrame(unix: UInt32, sequence: UInt32, value: UInt8 = 1) -> [UInt8] {
+        var inner = [UInt8](repeating: 0, count: 76)
+        inner[0] = 0x2F
+        inner[1] = 26
+        for i in 0..<4 {
+            inner[3 + i] = UInt8(truncatingIfNeeded: sequence >> (8 * i))
+            inner[7 + i] = UInt8(truncatingIfNeeded: unix >> (8 * i))
+        }
+        inner[15] = value
+        return inner
+    }
+
+    private func wireChunkLines(frames: [[UInt8]]) throws -> Data {
+        var data = Data()
+        for inner in frames {
+            let wire = Gen5Frame.build(inner)
+            let split = max(1, wire.count / 2)
+            for part in [Array(wire.prefix(split)), Array(wire.dropFirst(split))] {
+                let line = try JSONSerialization.data(withJSONObject: [
+                    "uuid": "history",
+                    "chunk": part.map { String(format: "%02x", $0) }.joined()
+                ])
+                data.append(line)
+                data.append(0x0A)
+            }
+        }
+        return data
+    }
+
+    func testMultiSourceIndependentPayloadAnchorRecoveryAndUnresolvedIsolation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let captures = root.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let sourceA = "BAND-MULTI-A"
+        let sourceB = "BAND-MULTI-B"
+        try database.commitSyncCheckpoint(legacyCheckpoint(source: sourceA))
+
+        let anchorFramesA = (0..<4).map { makeV26WireFrame(unix: UInt32(1_797_000_100 + $0), sequence: UInt32(10 + $0), value: 11) }
+        let anchorFramesB = (0..<3).map { makeV26WireFrame(unix: UInt32(1_797_000_200 + $0), sequence: UInt32(20 + $0), value: 22) }
+        let newFrameB = makeV26WireFrame(unix: 1_797_000_205, sequence: 25, value: 23)
+        let unresolvedFrames = (0..<3).map { makeV26WireFrame(unix: UInt32(1_796_000_100 + $0), sequence: UInt32(1 + $0), value: 33) }
+
+        _ = try database.commitRevisionEvidenceBatched(source: sourceA, frames: anchorFramesA)
+        _ = try database.commitRevisionEvidenceBatched(source: sourceB, frames: anchorFramesB)
+
+        // Unattributed capture belonging to secondary source B (with 3 anchored frames across 3 epochs + 1 un-persisted frame).
+        let capB = captures.appendingPathComponent("unattributed-b.jsonl")
+        try wireChunkLines(frames: anchorFramesB + [newFrameB]).write(to: capB)
+
+        // Unattributed capture with zero DB anchors must remain isolated_unattributed (never forced to paired Band A).
+        let capUnresolved = captures.appendingPathComponent("unattributed-none.jsonl")
+        try wireChunkLines(frames: unresolvedFrames).write(to: capUnresolved)
+
+        // Asserted mirror-only file without wire-CRC chunks must never qualify for payload-anchor attribution.
+        let capMirrorOnly = captures.appendingPathComponent("unattributed-mirror.jsonl")
+        var mirrorData = Data()
+        for inner in anchorFramesA {
+            let line = try JSONSerialization.data(withJSONObject: [
+                "frame": ["inner": inner.map { String(format: "%02x", $0) }.joined()]
+            ])
+            mirrorData.append(line)
+            mirrorData.append(0x0A)
+        }
+        try mirrorData.write(to: capMirrorOnly)
+
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, sourceResolver: { _ in nil }
+        )
+        XCTAssertTrue(audit.completed)
+        XCTAssertEqual(audit.payloadAnchorAttributedFiles, 1)
+        XCTAssertEqual(audit.newlyInsertedRevisionRecords, 1)
+
+        let entryB = try XCTUnwrap(database.captureInventoryEntry(filename: capB.lastPathComponent))
+        XCTAssertEqual(entryB.source, sourceB)
+        XCTAssertEqual(entryB.sourceConfidence, "verified_payload_anchor")
+        XCTAssertEqual(entryB.status, "completed")
+        XCTAssertTrue(entryB.revisionComplete)
+
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: sourceB)[26], 4)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: sourceA)[26], 4)
+
+        let entryUnresolved = try XCTUnwrap(database.captureInventoryEntry(filename: capUnresolved.lastPathComponent))
+        XCTAssertNil(entryUnresolved.source)
+        XCTAssertEqual(entryUnresolved.status, "isolated_unattributed")
+
+        let entryMirror = try XCTUnwrap(database.captureInventoryEntry(filename: capMirrorOnly.lastPathComponent))
+        XCTAssertNil(entryMirror.source)
+        XCTAssertEqual(entryMirror.status, "isolated_unattributed")
+    }
+
+    func testSourceConflictsAndAmbiguousAnchorsRefuseSilentReassignment() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let captures = root.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suite = "ConflictRegistry-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        XCTAssertEqual(
+            CaptureSourceRegistry.register(filename: "cap-conflict.jsonl", source: "BAND-1", defaults: defaults, database: database),
+            .registered
+        )
+        XCTAssertEqual(
+            CaptureSourceRegistry.register(filename: "cap-conflict.jsonl", source: "BAND-2", defaults: defaults, database: database),
+            .conflict(existing: "BAND-1")
+        )
+        XCTAssertEqual(CaptureSourceRegistry.source(for: "cap-conflict.jsonl", defaults: defaults, database: database), "BAND-1")
+        XCTAssertThrowsError(try database.registerCaptureSource(filename: "cap-conflict.jsonl", source: "BAND-2"))
+        XCTAssertEqual(try database.attributedSource(forCapture: "cap-conflict.jsonl"), "BAND-1")
+
+        // Ambiguous anchor (same payload present under two sources) must never attribute.
+        let sharedFrames = (0..<3).map { makeV26WireFrame(unix: UInt32(1_797_100_000 + $0), sequence: UInt32(100 + $0), value: 44) }
+        _ = try database.commitRevisionEvidenceBatched(source: "BAND-1", frames: sharedFrames)
+        _ = try database.commitRevisionEvidenceBatched(source: "BAND-2", frames: sharedFrames)
+
+        let ambiguousFile = captures.appendingPathComponent("ambiguous-shared.jsonl")
+        try wireChunkLines(frames: sharedFrames).write(to: ambiguousFile)
+
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, sourceResolver: { _ in nil }
+        )
+        XCTAssertTrue(audit.completed)
+        XCTAssertEqual(audit.payloadAnchorAttributedFiles, 0)
+        XCTAssertNil(try database.attributedSource(forCapture: ambiguousFile.lastPathComponent))
+        XCTAssertEqual(try database.captureInventoryEntry(filename: ambiguousFile.lastPathComponent)?.status, "isolated_unattributed")
+    }
+
+    func testInterruptedRecoveryLegitimateGrowthAndFileReplacementSafety() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let captures = root.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let source = "BAND-GROWTH"
+
+        let initialFrames = (0..<12).map { makeV26WireFrame(unix: UInt32(1_797_200_000 + $0), sequence: UInt32(1 + $0), value: 55) }
+        let file = captures.appendingPathComponent("capture-growth.jsonl")
+        let initialData = try wireChunkLines(frames: initialFrames)
+        try initialData.write(to: file)
+        try database.registerCaptureSource(filename: file.lastPathComponent, source: source)
+
+        // Interrupt recovery mid-file, then finish.
+        var checks = 0
+        let interrupted = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, batchSize: 4, shouldContinue: { checks += 1; return checks < 4 }
+        )
+        XCTAssertFalse(interrupted.completed)
+        let midEntry = try XCTUnwrap(database.captureInventoryEntry(filename: file.lastPathComponent))
+        XCTAssertGreaterThan(midEntry.prefixBytes, 0)
+        XCTAssertNotNil(midEntry.prefixSha256)
+
+        let completed = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: database)
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 12)
+
+        // Legitimate append-only growth must resume and ingest appended frames.
+        let appendedFrames = (12..<16).map { makeV26WireFrame(unix: UInt32(1_797_200_000 + $0), sequence: UInt32(1 + $0), value: 56) }
+        var grownData = initialData
+        grownData.append(try wireChunkLines(frames: appendedFrames))
+        try grownData.write(to: file)
+
+        let grownAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: database)
+        XCTAssertTrue(grownAudit.completed)
+        XCTAssertEqual(grownAudit.skippedChangedOrReplacedFiles, 0)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 16)
+
+        // Actual file replacement (different prefix bytes) must be rejected and preserve DB records.
+        let replacedFrames = (0..<20).map { makeV26WireFrame(unix: UInt32(1_797_300_000 + $0), sequence: UInt32(500 + $0), value: 77) }
+        try wireChunkLines(frames: replacedFrames).write(to: file)
+
+        let replacedAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: database)
+        XCTAssertEqual(replacedAudit.skippedChangedOrReplacedFiles, 1)
+        XCTAssertFalse(replacedAudit.errors.isEmpty)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 16)
+    }
+
+    func testPassiveLiveInventoryReconcilesSizeWithoutPromotingPassiveFrames() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let captures = root.appendingPathComponent("captures", isDirectory: true)
+        let passiveDir = captures.appendingPathComponent("passive-live", isDirectory: true)
+        try FileManager.default.createDirectory(at: passiveDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let source = "BAND-PASSIVE"
+        let spool = PassiveLiveWireCapture()
+        let v26Wire = Gen5Frame.build(makeV26WireFrame(unix: 1_797_400_000, sequence: 1, value: 88))
+
+        var openedURL: URL?
+        let admission = spool.record(
+            Data(v26Wire),
+            channel: "fd4b0005-cce1-4033-93ce-002d5875f58a",
+            source: source,
+            directory: passiveDir,
+            onOpen: { url in
+                openedURL = url
+                try? database.registerCaptureSource(filename: url.lastPathComponent, source: source)
+            }
+        )
+        XCTAssertEqual(admission, .admitted)
+        let flushedExp = expectation(description: "passive live flush")
+        spool.flushToDisk { _ in flushedExp.fulfill() }
+        wait(for: [flushedExp], timeout: 5)
+        spool.close()
+
+        let fileURL = try XCTUnwrap(openedURL)
+        let initialEntry = try XCTUnwrap(database.captureInventoryEntry(filename: fileURL.lastPathComponent))
+        XCTAssertEqual(initialEntry.fileSize, 0)
+        XCTAssertEqual(initialEntry.status, "pending")
+
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: database)
+        XCTAssertTrue(audit.completed)
+        XCTAssertEqual(audit.passiveLiveReconciledFiles, 1)
+        XCTAssertEqual(audit.filesProcessed, 0)
+
+        let updatedEntry = try XCTUnwrap(database.captureInventoryEntry(filename: fileURL.lastPathComponent))
+        let diskSize = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber).int64Value
+        XCTAssertEqual(updatedEntry.fileSize, diskSize)
+        XCTAssertGreaterThan(updatedEntry.fileSize, 0)
+        XCTAssertEqual(updatedEntry.status, "passive_live_retained")
+        XCTAssertEqual(updatedEntry.prefixBytes, diskSize)
+        XCTAssertNotNil(updatedEntry.prefixSha256)
+        XCTAssertTrue(try database.revisionEvidenceCounts(source: source).isEmpty)
+    }
 }

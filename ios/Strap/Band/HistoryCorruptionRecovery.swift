@@ -276,7 +276,36 @@ enum HistoryCorruptionRecovery {
         }
         try flushFrames()
 
-        if !(samplesRead && beatsRead && framesRead) { result.unreadableSources += 1 }
+        let trustedConfidences: Set<String> = [
+            "explicit_runtime",
+            "verified_registry",
+            "owner_confirmed_same_band",
+            "verified_payload_anchor"
+        ]
+        let inventoryRead = try scan(handle, table: "capture_inventory",
+                                     columns: "filename, source, source_confidence",
+                                     ascending: "filename", descending: "filename DESC") { statement in
+            guard let fnPtr = sqlite3_column_text(statement, 0),
+                  let srcPtr = sqlite3_column_text(statement, 1),
+                  let confPtr = sqlite3_column_text(statement, 2) else {
+                return
+            }
+            let filename = String(cString: fnPtr)
+            let captureSource = String(cString: srcPtr)
+            let confidence = String(cString: confPtr)
+            guard HistoryDatabase.isValidCaptureFilename(filename),
+                  HistoryDatabase.isValidCaptureSource(captureSource),
+                  trustedConfidences.contains(confidence) else {
+                return
+            }
+            do {
+                try target.registerCaptureSource(filename: filename, source: captureSource, confidence: confidence)
+            } catch {
+                result.unreadableRows += 1
+            }
+        }
+
+        if !(samplesRead && beatsRead && framesRead && inventoryRead) { result.unreadableSources += 1 }
     }
 
     /// Reads until the end or the first damaged page, then from the other end

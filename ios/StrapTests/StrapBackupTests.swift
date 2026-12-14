@@ -196,4 +196,66 @@ extension StrapBackupTests {
         try database.restoreMissing([sample(100, hr: 63), sample(200)], token: "backup") {}
         XCTAssertEqual(try database.samples(from: 0, through: 300), [current, sample(200)])
     }
+
+    func testCaptureOwnershipSurvivesBackupRestoreWithoutLeakingSourceMapInPlist() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sourceSupport = root.appendingPathComponent("source-support")
+        let sourceDocuments = root.appendingPathComponent("source-docs")
+        let targetSupport = root.appendingPathComponent("target-support")
+        let targetDocuments = root.appendingPathComponent("target-docs")
+        try fm.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let sourceDB = try HistoryDatabase(url: sourceSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        let bandA = "BAND-BACKUP-A"
+        let bandB = "BAND-BACKUP-B"
+        try sourceDB.commit([sample(100)])
+        try sourceDB.registerCaptureSource(filename: "cap-a.jsonl", source: bandA, confidence: "explicit_runtime")
+        try sourceDB.registerCaptureSource(filename: "cap-b.jsonl", source: bandB, confidence: "verified_payload_anchor")
+        try sourceDB.registerCaptureSource(filename: "cap-conflict.jsonl", source: bandA, confidence: "explicit_runtime")
+
+        try Data("{}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-a.jsonl"))
+        let prefs: [String: Any] = [
+            "strap.days.v1": Data("[]".utf8),
+            "strap.capture.sourceMap.v1": ["cap-a.jsonl": bandA],
+            "strap.capture.sourceOrder.v1": ["cap-a.jsonl"],
+        ]
+
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey("strap.capture.sourceMap.v1"))
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey("strap.capture.sourceOrder.v1"))
+
+        let backup = try PersistenceDiagnostics.write(
+            support: sourceSupport,
+            documents: sourceDocuments,
+            preferences: prefs,
+            destinationDirectory: root,
+            fullBackup: true
+        )
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        XCTAssertTrue(preview.manifest.files.contains { $0.path == "captures/cap-a.jsonl" })
+        XCTAssertFalse(preview.manifest.persistedRecords.contains { $0.key == "strap.capture.sourceMap.v1" })
+
+        // Pre-seed target with an existing conflicting source for cap-conflict.jsonl.
+        let preTargetDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try preTargetDB.registerCaptureSource(filename: "cap-conflict.jsonl", source: bandB, confidence: "explicit_runtime")
+
+        let suite = "BackupOwnership-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        try StrapBackup.stage(preview, support: targetSupport)
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+
+        XCTAssertNil(defaults.object(forKey: "strap.capture.sourceMap.v1"))
+        let restoredDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-a.jsonl"), bandA)
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-b.jsonl"), bandB)
+        XCTAssertEqual(try restoredDB.captureInventoryEntry(filename: "cap-b.jsonl")?.sourceConfidence, "verified_payload_anchor")
+        // Existing conflicting target source must never be overwritten by backup restore.
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-conflict.jsonl"), bandB)
+        XCTAssertNotNil(try restoredDB.captureInventoryEntry(filename: "cap-conflict.jsonl")?.lastError)
+    }
 }

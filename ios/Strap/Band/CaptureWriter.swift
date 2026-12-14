@@ -31,7 +31,7 @@ final class CaptureWriter {
     private enum Work {
         case record(cost: Int, encode: () throws -> Void)
         case flush((Bool) -> Void)
-        case close
+        case close(((URL, Int64, Double) -> Void)?)
     }
 
     var acceptsWrites: Bool {
@@ -142,12 +142,12 @@ final class CaptureWriter {
         stateLock.unlock()
     }
 
-    func close() {
+    func close(completion: ((URL, Int64, Double) -> Void)? = nil) {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard !isClosed else { return }
         isClosed = true
-        pending.append(.close)
+        pending.append(.close(completion))
         scheduleWorker(urgent: true)
     }
 
@@ -220,7 +220,7 @@ final class CaptureWriter {
                     }
                     let result = saved
                     DispatchQueue.main.async { completion(result) }
-                case .close:
+                case .close(let completion):
                     if diskHealthy {
                         do {
                             try writeBuffer()
@@ -231,6 +231,13 @@ final class CaptureWriter {
                         }
                     }
                     try? handle.close()
+                    if let completion {
+                        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                        let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                        let fileURL = url
+                        DispatchQueue.main.async { completion(fileURL, size, modified) }
+                    }
                 }
             }
             // Push short batches to the kernel too, so app termination does
@@ -297,6 +304,7 @@ final class PassiveLiveWireCapture {
     private var source: String?
     private var lastFlush: TimeInterval = 0
     private var flushPending = false
+    private var onCheckpoint: ((URL, Int64, Double) -> Void)?
 
     var hasOpenWriter: Bool { writer != nil }
 
@@ -309,6 +317,7 @@ final class PassiveLiveWireCapture {
 
     func record(_ bytes: Data, channel: String, source: String, directory: URL,
                 onOpen: (URL) -> Void = { _ in },
+                onCheckpoint: ((URL, Int64, Double) -> Void)? = nil,
                 onFlushFailure: @escaping () -> Void = {}) -> Admission {
         guard !bytes.isEmpty, !channel.isEmpty, !source.isEmpty,
               bytes.count <= CaptureRecord.maxPayloadBytes,
@@ -356,9 +365,12 @@ final class PassiveLiveWireCapture {
             }
             writer = opened
             self.source = source
+            self.onCheckpoint = onCheckpoint
             reservedBytes = used + headerCost
             lastFlush = ProcessInfo.processInfo.systemUptime
             onOpen(opened.url)
+        } else if let onCheckpoint {
+            self.onCheckpoint = onCheckpoint
         }
         guard let writer, writer.acceptsWrites else {
             blocked = .storageUnavailable
@@ -384,6 +396,11 @@ final class PassiveLiveWireCapture {
                     self.blocked = .storageUnavailable
                     self.close()
                     onFlushFailure()
+                } else if let checkpoint = self.onCheckpoint {
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: writer.url.path)
+                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    checkpoint(writer.url, size, modified)
                 }
             }
         }
@@ -400,9 +417,11 @@ final class PassiveLiveWireCapture {
     }
 
     func close() {
-        writer?.close()
+        let checkpoint = onCheckpoint
+        writer?.close(completion: checkpoint)
         writer = nil
         source = nil
+        onCheckpoint = nil
         flushPending = false
         lastFlush = 0
     }
