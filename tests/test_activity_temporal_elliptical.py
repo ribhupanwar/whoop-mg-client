@@ -8,7 +8,7 @@ from tools.activity_dsads_cardio_confusions import SEGMENTS as CARDIO_SEGMENTS, 
 from tools.activity_dsads_cardio_pilot import SEGMENTS as PILOT_SEGMENTS
 from tools.activity_elliptical_gate import SEGMENTS as ELLIPTICAL_SEGMENTS
 from tools.activity_temporal_elliptical import (
-    SEGMENTS, TimedWindow, confirm_elliptical, dsads_timeline, elliptical_run_delays, read_timeline,
+    SEGMENTS, TimedWindow, confirm_elliptical, dsads_timeline, elliptical_run_delays, read_timeline, report,
 )
 
 
@@ -53,6 +53,23 @@ class TemporalEllipticalTests(unittest.TestCase):
         decisions = {1: {name: [(score, label) for label in ("unknown", "elliptical", "unknown", "unknown")]
                          for name in ("v2_refit", "rescue", "confirmed_rescue")}}
         self.assertEqual(elliptical_run_delays({1: timeline}, decisions)["confirmed_rescue"], [10, None])
+
+    def test_report_includes_episode_counts_without_changing_window_score(self):
+        timeline = [TimedWindow(Window(1, 33, (), "cycling"), False),
+                    TimedWindow(Window(1, 0, (), "unknown"), True),
+                    TimedWindow(Window(1, 32, (), "elliptical"), True)]
+        scores = [Score(33, "cycling", "elliptical", 0.1, 0.9),
+                  Score(0, "unknown", "elliptical", 0.1, 0.9),
+                  Score(32, "elliptical", "elliptical", 0.1, 0.9)]
+        decisions = {1: {name: list(zip(scores, ("elliptical", "unknown", "elliptical"), strict=True))
+                         for name in ("v2_refit", "rescue", "confirmed_rescue")}}
+        result = report({1: timeline}, decisions, elliptical_activity=32,
+                        cycling_activities=(33,), stepper_activity=None)["pooled"]["confirmed_rescue"]
+        self.assertEqual(result["correct"], 1)
+        self.assertEqual(result["wrong_accepted"], 1)
+        self.assertEqual(result["episodes"]["elliptical"]["wrong_only_predicted_runs"], 1)
+        self.assertEqual(result["episodes"]["elliptical"]["matched_predicted_runs"], 1)
+        self.assertEqual(result["episodes"]["cycling"]["detected_truth_runs"], 0)
 
 
 if __name__ == "__main__":

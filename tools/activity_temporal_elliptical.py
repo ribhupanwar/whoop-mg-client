@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from tools.activity_dsads_cardio_confusions import SUBJECTS, UNKNOWN, Window, load_archive, split, summarize
 from tools.activity_elliptical_gate import ELLIPTICAL, run_fold
+from tools.activity_episode_metrics import score_episode_streams
 from tools.activity_realdisp_cardio_transfer import (
     SAMPLE_INTERVAL_US, SUBJECTS as REALDISP_SUBJECTS, TARGETS, WINDOW_SAMPLES,
     describe_frames, read_sample_rows, sensor_values,
@@ -147,6 +148,15 @@ def report(timelines, decisions, *, elliptical_activity, cycling_activities, **o
         result["elliptical_runs"] = len(run_delays[name])
         result["elliptical_runs_detected"] = len(detected)
         result["median_first_detection_seconds"] = median(detected) if detected else None
+        result["episodes"] = score_episode_streams(
+            [
+                (window.joins_previous,
+                 (window.motion.label if window.motion.activity != 0 else None),
+                 label)
+                for window, (_, label) in zip(timeline, decisions[key][name], strict=True)
+            ]
+            for key, timeline in timelines.items()
+        )
         pooled[name] = result
     baseline = pooled["v2_refit"]
     elliptical_key = f"a{elliptical_activity:02d}"
