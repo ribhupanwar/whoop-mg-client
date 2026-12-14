@@ -174,7 +174,9 @@ function pilot(sessions) {
     return {truth:truth.length,excludedTruth:s.truth.length-truth.length,predicted:predictions.length,matched:pi.size,censored,startAbs,endAbs,delay,early,iouSum};
   }
   const setResults=sessions.filter(s=>part(s.id)==="test").map(sets).reduce((a,b)=>{for(const k in b)a[k]=(a[k]||0)+b[k];return a;},{});
-  return {split:Object.fromEntries(Object.entries(groups).map(([k,v])=>[k,{subjects:[...new Set(v.map(x=>x.id))],windows:v.length,transition:v.filter(w=>w.y<0).length}])),steps,meanTrainingLoss:loss/steps,total,perClass,macro:perClass.filter(a=>a.n).reduce((a,b)=>a+b.correct/b.n,0)/perClass.filter(a=>a.n).length,calibrated:gates.filter(x=>x!==null).length,transition,transitionRejected,threshold,calBinary:candidates[0],testBinary:binary(groups.test,threshold),setResults};
+  const {calibrateSetDecoder}=require("./activity_gym_set_decoder.cjs");
+  const setDecoderV13=calibrateSetDecoder(sessions.filter(s=>part(s.id)==="cal"),sessions.filter(s=>part(s.id)==="test"),threshold);
+  return {setDecoderV13,split:Object.fromEntries(Object.entries(groups).map(([k,v])=>[k,{subjects:[...new Set(v.map(x=>x.id))],windows:v.length,transition:v.filter(w=>w.y<0).length}])),steps,meanTrainingLoss:loss/steps,total,perClass,macro:perClass.filter(a=>a.n).reduce((a,b)=>a+b.correct/b.n,0)/perClass.filter(a=>a.n).length,calibrated:gates.filter(x=>x!==null).length,transition,transitionRejected,threshold,calBinary:candidates[0],testBinary:binary(groups.test,threshold),setResults};
 }
 function main(){
   const root=process.argv[2]; if(!root) throw Error("usage: node tools/benchmark_activity_gym_pilot.cjs /path/uLift_sensor_dataset");
