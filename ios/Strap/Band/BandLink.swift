@@ -7405,7 +7405,7 @@ final class BandLink: NSObject, ObservableObject {
                 // WITHOUT issuing destructive hardware trim ACK (0x17).
                 // If an otherwise eligible ACK is suppressed, retire its in-flight
                 // token explicitly. A later tail save is not a firmware ACK.
-                if allowHardwareAck {
+                if burst != nil, self.revisionPersistenceFailed {
                     self.historyPersistenceStalled = true
                     self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(
                         token, reason: "Revision persistence failed before ACK")
