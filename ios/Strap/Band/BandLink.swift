@@ -349,6 +349,7 @@ final class BandLink: NSObject, ObservableObject {
     private var powerStateObserver: NSObjectProtocol?
     @Published private(set) var liveIMUTelemetry: NativeDeepTelemetry.Motion?
     @Published private(set) var liveIMURhythm = IMURhythmWindow()
+    private var liveR20PulseVerifier = V20MultiChannelPulseEvidence()
     @Published private(set) var dedicatedIMURaw: DedicatedIMURawRecord?
     @Published private(set) var gen5R10Candidate: Gen5R10RawCandidate?
     @Published private(set) var oxygenWindowEvidence: OxygenWindowEvidence?
@@ -5135,6 +5136,7 @@ final class BandLink: NSObject, ObservableObject {
             liveWorkoutSteps = nil
         }
         liveIMURhythm = IMURhythmWindow()
+        liveR20PulseVerifier = V20MultiChannelPulseEvidence()
         dedicatedIMURaw = nil
         gen5R10Candidate = nil
         passiveECG = nil
@@ -7692,12 +7694,15 @@ final class BandLink: NSObject, ObservableObject {
         }
         var handledDataType = false
         // Reference-derived live optical route. The raw capture above has
-        // already received this frame; this is bounded aggregate evidence.
-        // Do not queue it for historical ACKs, archive hydration or scoring.
+        // already received this frame. Use a separate bounded live waveform
+        // verifier; never queue live R20 for historical ACKs or scored metrics.
         if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 20 {
             if let optical = Gen5V20Record.decodeLive(inner) {
-                pendingPipelineDiagnostics.recordLiveOptical(optical)
+                liveR20PulseVerifier.ingest(optical)
+                pendingPipelineDiagnostics.recordLiveOptical(optical, pulse: liveR20PulseVerifier)
             } else {
+                liveR20PulseVerifier.interruptLiveStream()
+                pendingPipelineDiagnostics.recordLiveOpticalInterruption(liveR20PulseVerifier)
                 pendingPipelineDiagnostics.recordRejected("type43_v20_invalid")
             }
             handledDataType = true

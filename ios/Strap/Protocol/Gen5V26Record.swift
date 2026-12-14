@@ -47,6 +47,13 @@ struct Gen5V26Record: Equatable {
         let codes: [Int64]
         let firstAmbiguousIndex: Int?
         let outOfRangeCount: Int
+
+        var railCodeCount: Int { codes.filter { $0 == -524288 || $0 == 524287 }.count }
+        var isFlatline: Bool { codes.first.map { first in codes.allSatisfy { $0 == first } } ?? false }
+        var unambiguousPrefixCount: Int { firstAmbiguousIndex ?? codes.count }
+        var hasCompleteNonRailCodes: Bool {
+            codes.count == 25 && firstAmbiguousIndex == nil && outOfRangeCount == 0 && railCodeCount == 0
+        }
     }
 
     /// Transmitted approximation only. A rail delta can hide clipping; every
@@ -63,6 +70,18 @@ struct Gen5V26Record: Equatable {
         return Reconstruction(codes: codes, firstAmbiguousIndex: ambiguous,
                               outOfRangeCount: codes.filter { !(-524_288...524_287).contains($0) }.count)
     }
+
+    /// Coverage qualification, not a clinical quality or wavelength claim.
+    /// Match the established waveform gates; a flatline is not optical evidence.
+    var isClean25HzWaveform: Bool {
+        let decoded = reconstruction
+        return header.ppgSampleRateHz == 25 && morphologyByte == 1
+            && decoded.hasCompleteNonRailCodes && !decoded.isFlatline
+    }
+
+    /// The producer copies one state field (R18's primary two-bit group),
+    /// rather than the whole R18 packed state byte. Retain unexpected bits.
+    var writerStateFieldCompatible: Bool { primaryFlagsByte <= 3 }
 
     static func decode(_ bytes: [UInt8]) -> Gen5V26Record? {
         guard bytes.count == 76, bytes[0] == 0x2F, bytes[1] == 26,
@@ -122,10 +141,8 @@ struct V26PulseEvidence: Equatable {
         let r = record.reconstruction
         // 25 declared samples at 25 Hz can fill one second. The 50 Hz
         // configuration cannot be stitched on a one-second time grid.
-        guard record.header.ppgSampleRateHz == 25, r.codes.count == 25,
-              r.firstAmbiguousIndex == nil, r.outOfRangeCount == 0,
-              record.morphologyByte == 1,
-              !r.codes.contains(where: { $0 == -524288 || $0 == 524287 }) else {
+        guard record.header.ppgSampleRateHz == 25, r.hasCompleteNonRailCodes,
+              record.morphologyByte == 1 else {
             previous = nil; waveform.removeAll(); candidate = nil; return
         }
         if let last = previous {
@@ -237,12 +254,10 @@ struct V26RespiratoryEvidence: Equatable {
             reset(); return
         }
         let reconstruction = record.reconstruction
-        guard reconstruction.codes.count == 25,
-              reconstruction.firstAmbiguousIndex == nil, reconstruction.outOfRangeCount == 0,
+        guard reconstruction.hasCompleteNonRailCodes,
               record.morphologyByte == 1,
               let motion = record.accelDeltaG, motion.isFinite,
-              motion >= 0, motion <= Hrv.restingQuietAccelG,
-              !reconstruction.codes.contains(where: { $0 == -524288 || $0 == 524287 }) else {
+              motion >= 0, motion <= Hrv.restingQuietAccelG else {
             if activeBuffer { resetCounters.qualityGateResets += 1 }
             reset(); return
         }

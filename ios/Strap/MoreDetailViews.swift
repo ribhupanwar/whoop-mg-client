@@ -1055,6 +1055,8 @@ struct DiagnosticsSupportView: View {
     @State private var pipelineDiagnosticsURL: URL?
     @State private var exportError: String?
     @State private var preparingExport = false
+    @State private var diagnosticProgress: Progress?
+    @State private var diagnosticStage: PersistenceDiagnostics.Stage?
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
@@ -1224,6 +1226,17 @@ struct DiagnosticsSupportView: View {
                     }
                     .disabled(preparingExport)
 
+                    if let diagnosticProgress {
+                        HStack {
+                            Text(diagnosticStage?.label ?? "Preparing diagnostics")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            Spacer()
+                            Button("Cancel") { diagnosticProgress.cancel() }
+                                .font(StrapTypography.body(12, weight: .semibold))
+                        }
+                    }
+
                     if let exportURL {
                         Divider().background(Color.appLine).padding(.vertical, 4)
                         ShareLink(item: exportURL) {
@@ -1388,7 +1401,14 @@ struct DiagnosticsSupportView: View {
         exportURL = nil
         exportError = nil
         preparingExport = true
+        let progress = Progress(totalUnitCount: 0)
+        diagnosticProgress = progress
         Task {
+            defer {
+                diagnosticProgress = nil
+                diagnosticStage = nil
+                preparingExport = false
+            }
             do {
                 var preferences = UserDefaults.standard.dictionaryRepresentation()
                 if anonymizeDiagnostics {
@@ -1398,12 +1418,22 @@ struct DiagnosticsSupportView: View {
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                exportURL = try await Task.detached(priority: .userInitiated) {
+                let url = try await Task.detached(priority: .utility) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: false)
+                        preferences: preferences, fullBackup: false, cancellation: progress) { stage in
+                            DispatchQueue.main.async {
+                                if diagnosticProgress === progress { diagnosticStage = stage }
+                            }
+                        }
                 }.value
-            } catch { exportError = error.localizedDescription }
-            preparingExport = false
+                if progress.isCancelled {
+                    try? fm.removeItem(at: url)
+                    throw CancellationError()
+                }
+                exportURL = url
+            } catch {
+                exportError = progress.isCancelled ? "Diagnostics export canceled." : error.localizedDescription
+            }
         }
     }
 }
