@@ -35,3 +35,17 @@ test("report counts missed target sets and wrong false-set names",()=>{
   a.equal(out.targets[10].truth,1);a.equal(out.targets[10].correct,0);
   a.equal(out.rescuedCorrect,1);a.equal(out.rescuedWrong,1);a.equal(out.baselineCorrect,1);
 });
+
+test("expanded calibration is an explicit fixed participant cohort",()=>{
+  const ids=[2,7,11,12,13,14,15];
+  const extra=ids.slice(2).flatMap(id=>[row(id,0,0),row(id,7,10),row(id,10,20),row(id,null,50)]);
+  const m=v.fitFallback(tr,[...cal,...extra],ids);
+  a.equal(v.predict(row(16,0,0),m),0);
+  a.throws(()=>v.fitFallback(tr,[...cal,...extra],[2,7,11,12,13,14,16]));
+  a.throws(()=>v.fitFallback(tr,[...cal,...extra,row(16,0,0)],ids));
+  a.throws(()=>v.fitFallback(tr,[...cal,...extra],ids.slice(0,-1)));
+});
+test("no supported gate is an explicit no-model result",()=>{
+  const m=v.fitFallback(tr,[row(2,0,0),row(7,7,10)]);
+  a.equal(m.k,null);a.equal(m.calibrationRescued,0);a.deepEqual(m.gates,{});
+});
