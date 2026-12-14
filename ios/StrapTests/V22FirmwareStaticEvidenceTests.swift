@@ -89,7 +89,13 @@ final class V22FirmwareStaticEvidenceTests: XCTestCase {
         var deep = NativeDeepTelemetry()
         XCTAssertTrue(deep.ingest(bytes))
         let generic = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
-        XCTAssertEqual(generic.windows.map { $0.deltas.count }, [24, 24])
+        // The integrated writer-backed decoder now keeps the final raw word
+        // outside the 23 written deltas. A rail-valued trailing word must not
+        // create an extra reconstructed sample or mark the waveform ambiguous.
+        XCTAssertEqual(generic.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(generic.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertEqual(generic.windows.compactMap(\.unassignedTrailingWordRaw), [0x7FFF, 0x8000])
+        XCTAssertTrue(generic.windows.allSatisfy { $0.firstAmbiguousIndex == nil })
         let evidence = try XCTUnwrap(deep.tagged?.firmwareReferenceEvidence)
         guard case .tag3(let windows) = evidence else { return XCTFail("Missing native tag 3 evidence") }
         XCTAssertEqual(windows.map { $0.deltasRaw.count }, [23, 23])
