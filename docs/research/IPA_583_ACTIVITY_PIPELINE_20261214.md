@@ -232,3 +232,68 @@ then identify the qualified owners of autoActivityRecs/saveWADActivity.
 Determine whether the general recommendation data is received,
 computed locally, or both. Do not equate exercise inference with
 general sport classification. No production algorithm changes.
+
+
+## General sport recognition: public patent evidence and reconnected bridge
+
+Sources (public architecture disclosures, not the recovered 5.83.0 model):
+- WHOOP, Activity recognition, US10912495B2:
+  https://patents.google.com/patent/US10912495B2/en
+  Description of Fig. 5, particularly steps 506–516.
+- Related European publication EP4740845A2, published 2026-05-13:
+  https://patents.google.com/patent/EP4740845A2/en
+  Same patent family; publication date is not proof of a newly deployed model.
+- WHOOP product guide, 2026-05-20:
+  https://www.whoop.com/us/en/thelocker/how-whoop-detects-and-labels-your-workouts-activities/
+
+The patent describes a staged workflow rather than a direct sport ID
+in a pedometer byte. HR and accelerometer evidence identify a workout
+interval; the disclosed example transforms these signals to support
+workout/non-workout discrimination and optionally applies a second
+confirmation classifier. Wear-position classification is used to choose
+a suitable sport model. The example sport CNN uses segmented directional
+acceleration, motion and continuity qualification, four convolution
+blocks with nonlinear activation, normalization and average pooling.
+Per-window class scores are aggregated over the session; a posterior
+comparison and unknown/abstention option are described. Running, cycling
+and weightlifting are example classes. The five-minute chunks mentioned
+in the patent are an illustration, not a verified shipping threshold.
+User history may personalize results. The patent explicitly allows
+on-device or remote processing, so it cannot decide the present-day
+execution location.
+
+The 2026 product guide separately names cycling and elliptical among
+automatically classifiable activities and describes motion, HR and
+personalization. This establishes feature availability, not the exact
+model topology, training weights, sample rates or current runtime path.
+
+The owner reconnected STRAP-PC. The read-only bridge reported Ghidra
+12.2 ready, WHOOP 5.83.0 build 805928, the same verified executable SHA,
+and the completed 210,741-function project. New direct xref reads of
+ActivityDetectionPreferences descriptor 0x10aa42144 and
+ActivityDetectionSettingsService descriptor 0x10aa41fd0 returned four
+and three data-only references respectively. The three autoActivityRecs
+name addresses and saveWADActivity name address again returned their
+previously documented field-data references, no enclosing executable
+functions. The attempted read at 0x106ac0564 failed; the mapped executable
+activityDetection reference 0x103c21d84 is not an indexed instruction or
+function. This is a lookup coverage issue. No general sport inference
+routine or confirmed server endpoint was recovered in this follow-up.
+
+Cross-check the independent temporal CNN implementation in PR #640 at
+6dc30545d7160a3b24e944bc50d5232d860a50de,
+docs/research/ACTIVITY_TEMPORAL_REFERENCE_20261214.md. Its four causal
+convolution layers and pooled window embedding are compatible in broad
+design direction with the public architecture, but its channel count,
+dilations, window lengths, rejection mechanism and training are independent
+STRAP choices. Real-data temporal benchmarks remain pending in that
+report. Do not treat this as the recovered WHOOP classifier or import
+vendor model weights. No production code or physiological thresholds
+changed in this research follow-up.
+
+Remaining next step: run the existing focused scanner from #641
+(`--field-owners-only`) on the pinned local IPA to generate qualified
+Swift owner and LC_FUNCTION_STARTS caller entry candidates. The connected
+bridge is functional but its allowlisted interface cannot execute that
+script; the existing shared diagnostic is the older V1 full-index report.
+A single offline PC invocation is required, without BLE or band changes.
