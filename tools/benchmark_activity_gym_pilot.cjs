@@ -85,7 +85,17 @@ function parseSession(source, id) {
   stats.discarded+=buf.length;
   return {id,windows,truth,stats};
 }
-function pilot(sessions) {
+function validateFreshCohort(sessions,fresh) {
+  if(!Array.isArray(fresh))throw Error("invalid fresh cohort");
+  if(!fresh.length)return;
+  const ids=new Set(sessions.map(s=>s.id));
+  if(sessions.length!==10||ids.size!==10||Array.from({length:10},(_,i)=>i+1).some(id=>!ids.has(id)))
+    throw Error("fresh replay requires original ten participants");
+  if(fresh.some(s=>!Number.isSafeInteger(s.id)||s.id<11||ids.has(s.id)||!Array.isArray(s.windows)||!s.windows.length))
+    throw Error("invalid or overlapping fresh participant");
+}
+function pilot(sessions, fresh=[]) {
+  validateFreshCohort(sessions,fresh);
   const C=16,F=12,K=3,L=25,P=F*2;
   const part=id=>[1,6].includes(id)?"test":[2,7].includes(id)?"cal":"train";
   const groups={train:[],cal:[],test:[]};
@@ -176,7 +186,33 @@ function pilot(sessions) {
   const setResults=sessions.filter(s=>part(s.id)==="test").map(sets).reduce((a,b)=>{for(const k in b)a[k]=(a[k]||0)+b[k];return a;},{});
   const {calibrateSetDecoder}=require("./activity_gym_set_decoder.cjs");
   const setDecoderV13=calibrateSetDecoder(sessions.filter(s=>part(s.id)==="cal"),sessions.filter(s=>part(s.id)==="test"),threshold);
-  return {setDecoderV13,split:Object.fromEntries(Object.entries(groups).map(([k,v])=>[k,{subjects:[...new Set(v.map(x=>x.id))],windows:v.length,transition:v.filter(w=>w.y<0).length}])),steps,meanTrainingLoss:loss/steps,total,perClass,macro:perClass.filter(a=>a.n).reduce((a,b)=>a+b.correct/b.n,0)/perClass.filter(a=>a.n).length,calibrated:gates.filter(x=>x!==null).length,transition,transitionRejected,threshold,calBinary:candidates[0],testBinary:binary(groups.test,threshold),setResults};
+  // External participants never enter training, normalization fitting, calibration,
+  // candidate selection, or original held-out metrics.
+  let freshResult=null;
+  if(fresh.length){
+    const {aggregate}=require("./activity_gym_set_decoder.cjs");
+    const expected={enter:.94,exit:.94,on:3,off:2};
+    if(JSON.stringify(setDecoderV13.selected.policy)!==JSON.stringify(expected)||threshold!==.9)
+      throw Error("frozen V13 policy not reproduced");
+    for(const s of fresh)for(const w of s.windows){
+      w.x=Float64Array.from(w.v,(v,i)=>(v-mean[i%3])/sd[i%3]);
+      Object.assign(w,infer(w));
+    }
+    const rows=fresh.flatMap(s=>s.windows);
+    const counts=Array.from({length:C},()=>({n:0,forcedCorrect:0,accepted:0,acceptedCorrect:0}));
+    let transitions=0,rejectedTransitions=0;
+    for(const w of rows){
+      const accept=gates[w.pred]!==null&&w.margin>=gates[w.pred]&&w.margin>0;
+      if(w.y<0){transitions++;rejectedTransitions+=Number(!accept);continue;}
+      const c=counts[w.y];c.n++;c.forcedCorrect+=Number(w.pred===w.y);
+      c.accepted+=Number(accept);c.acceptedCorrect+=Number(accept&&w.pred===w.y);
+    }
+    freshResult={subjects:new Set(fresh.map(s=>s.id)).size,sessions:fresh.length,windows:rows.length,
+      baseline:{policy:setDecoderV13.baseline.policy,metrics:aggregate(fresh,setDecoderV13.baseline.policy)},
+      selected:{policy:expected,metrics:aggregate(fresh,expected)},classification:counts,
+      transitions,rejectedTransitions};
+  }
+  return {freshResult,setDecoderV13,split:Object.fromEntries(Object.entries(groups).map(([k,v])=>[k,{subjects:[...new Set(v.map(x=>x.id))],windows:v.length,transition:v.filter(w=>w.y<0).length}])),steps,meanTrainingLoss:loss/steps,total,perClass,macro:perClass.filter(a=>a.n).reduce((a,b)=>a+b.correct/b.n,0)/perClass.filter(a=>a.n).length,calibrated:gates.filter(x=>x!==null).length,transition,transitionRejected,threshold,calBinary:candidates[0],testBinary:binary(groups.test,threshold),setResults};
 }
 function main(){
   const root=process.argv[2]; if(!root) throw Error("usage: node tools/benchmark_activity_gym_pilot.cjs /path/uLift_sensor_dataset");
@@ -184,5 +220,5 @@ function main(){
   const stats=sessions.reduce((a,s)=>{for(const k in s.stats)a[k]=(a[k]||0)+s.stats[k];a.windows=(a.windows||0)+s.windows.length;a.sets=(a.sets||0)+s.truth.length;return a;},{});
   process.stdout.write(JSON.stringify({stats,result:pilot(sessions)},null,2)+"\n");
 }
-module.exports={parseSession,pilot};
+module.exports={parseSession,pilot,entries,validateFreshCohort};
 if(require.main===module)main();

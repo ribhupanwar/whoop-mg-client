@@ -132,4 +132,4 @@ function calibrateSetDecoder(cal, heldOut, baselineThreshold) {
     baseline:{policy:baseline,calibration:baseCal,test:aggregate(heldOut,baseline)},
     selected:{policy:chosen.policy,calibration:chosen.metrics,test:aggregate(heldOut,chosen.policy)}};
 }
-module.exports={decodeSets,matchSets,scoreSession,calibrateSetDecoder};
+module.exports={decodeSets,matchSets,scoreSession,aggregate,calibrateSetDecoder};
