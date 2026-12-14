@@ -481,6 +481,66 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertEqual(reuse, [false, false], "Today's overnight HRV depends on yesterday's part of the night")
     }
 
+    func testPersistOnlyEmptyDrainReadsDeviceBoundCheckpointOnColdWriter() throws {
+        let legacy = directory.appendingPathComponent("empty-frontier.json")
+        let databaseURL = legacy.deletingPathExtension().appendingPathExtension("sqlite")
+        let checkpoint = HistoryDatabase.SyncCheckpoint(lastToken: "first", checkpointSequence: 1,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 0, sequenceGaps: 0,
+            incompleteReason: nil, updatedUnix: 1000)
+        do {
+            let database = try HistoryDatabase(url: databaseURL)
+            try database.commit([historySample(2000)])
+            XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"),
+                         "Unattributed rows must not establish freshness")
+            _ = try database.commitReportingProgress([historySample(1000)], token: "first", checkpoint: checkpoint)
+        }
+        // No hydrate or merge call has occurred on this fresh writer.
+        let writer = HistoricalArchiveWriter(url: legacy)
+        let same = expectation(description: "Cold persist-only frontier")
+        let other = expectation(description: "Different device cannot borrow frontier")
+        let ordinary = expectation(description: "Ordinary persistence does not query frontier")
+        writer.persistRecordsReportingProgress([], emptyDrainDeviceID: "band-a") { result in
+            do {
+                let progress = try result.get()
+                XCTAssertEqual(progress.changed, 0)
+                XCTAssertEqual(progress.verifiedEmptyDrainFrontierUnix, 1000)
+            } catch { XCTFail("Cold durable frontier failed: \(error)") }
+            same.fulfill()
+        }
+        writer.persistRecordsReportingProgress([], emptyDrainDeviceID: "band-b") { result in
+            do { XCTAssertNil(try result.get().verifiedEmptyDrainFrontierUnix) }
+            catch { XCTFail("Unexpected writer error: \(error)") }
+            other.fulfill()
+        }
+        writer.persistRecordsReportingProgress([]) { result in
+            do { XCTAssertNil(try result.get().verifiedEmptyDrainFrontierUnix) }
+            catch { XCTFail("Unexpected writer error: \(error)") }
+            ordinary.fulfill()
+        }
+        wait(for: [same, other, ordinary], timeout: 10)
+    }
+
+    func testEmptyDrainFrontierRejectsIncompleteCheckpointAndMissingRow() throws {
+        let database = try HistoryDatabase(url: url)
+        var checkpoint = HistoryDatabase.SyncCheckpoint(lastToken: "first", checkpointSequence: 1,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 1, sequenceGaps: 0,
+            incompleteReason: "gap", updatedUnix: 1000)
+        _ = try database.commitReportingProgress([historySample(1000)], token: "first", checkpoint: checkpoint)
+        XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"))
+        checkpoint.checkpointSequence += 1
+        checkpoint.missingPackets = 0
+        checkpoint.incompleteReason = nil
+        checkpoint.newestUnix = 1001
+        checkpoint.contiguousDurableUnix = 1001
+        try database.commitSyncCheckpoint(checkpoint)
+        XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"),
+                     "Checkpoint alone cannot prove a missing SQLite row")
+    }
+
     func testChunkWriterCommitsBeforeCompletionAndSurvivesReopen() throws {
         let writer = HistoricalArchiveWriter(url: directory.appendingPathComponent("old.json"))
         let done = expectation(description: "Chunk is durable before an ACK can be sent")

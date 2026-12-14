@@ -1625,7 +1625,8 @@ final class BandLink: NSObject, ObservableObject {
     /// the latest archive so recovery and a live drain cannot overwrite each other.
     private func mergeHistoricalArchive(
         _ incoming: [V18Sample], retriesRemaining: Int = 2, historyGeneration: Int? = nil,
-        persistOnly: Bool = false, completion: @escaping () -> Void
+        persistOnly: Bool = false, emptyDrainDeviceID: String? = nil,
+        completion: @escaping (Int?) -> Void
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
@@ -1635,7 +1636,8 @@ final class BandLink: NSObject, ObservableObject {
                 guard let owner else { return }
                 owner.pendingArchiveWrites -= 1
                 owner.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
-                    historyGeneration: historyGeneration, persistOnly: persistOnly, completion: completion)
+                    historyGeneration: historyGeneration, persistOnly: persistOnly,
+                    emptyDrainDeviceID: emptyDrainDeviceID, completion: completion)
             }
         }
         // During an active historical drain, checkpoints only persist rows.
@@ -1648,7 +1650,8 @@ final class BandLink: NSObject, ObservableObject {
             let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
             archiveWriter.persistRecordsReportingProgress(
                 incoming,
-                revisionBatches: revisionHandoff.batches
+                revisionBatches: revisionHandoff.batches,
+                emptyDrainDeviceID: emptyDrainDeviceID
             ) { [weak self] result in
                 guard let self else { return }
                 if case .failure = result, retriesRemaining > 0 {
@@ -1667,7 +1670,7 @@ final class BandLink: NSObject, ObservableObject {
                     }
                     self.ingestDurableStepSamples(incoming)
                     if historyGeneration == self.historySyncGeneration { self.noteInsertedHistory(progress) }
-                    completion()
+                    completion(progress.verifiedEmptyDrainFrontierUnix)
                     if revisionHandoff.hasBatches {
                         self.hydrateRevisionEvidenceSnapshot(force: true)
                     } else {
@@ -1686,7 +1689,7 @@ final class BandLink: NSObject, ObservableObject {
                     if retriesRemaining > 0 {
                         retry(self)
                     } else {
-                        completion()
+                        completion(nil)
                     }
                 }
             }
@@ -1761,7 +1764,7 @@ final class BandLink: NSObject, ObservableObject {
                     )
                 }
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
-                completion()
+                completion(nil)
                 if !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
                     self.recalculateRetainedMetrics()
                 }
@@ -1774,7 +1777,7 @@ final class BandLink: NSObject, ObservableObject {
                 if retriesRemaining > 0 {
                     retry(self)
                 } else {
-                    completion()
+                    completion(nil)
                 }
             }
         }
@@ -2268,7 +2271,7 @@ final class BandLink: NSObject, ObservableObject {
             if !scheduledFollowUp {
                 if self.historyNeedsHydration || recoveredV18 {
                     self.historyNeedsHydration = false
-                    self.mergeHistoricalArchive([]) { [weak self] in
+                    self.mergeHistoricalArchive([]) { [weak self] _ in
                         self?.recalculateRetainedMetrics()
                         self?.scheduleHistoricalBackfillIfIdle()
                     }
@@ -2484,7 +2487,7 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             historyNeedsHydration = false
-            mergeHistoricalArchive([]) { [weak self] in self?.recalculateRetainedMetrics() }
+            mergeHistoricalArchive([]) { [weak self] _ in self?.recalculateRetainedMetrics() }
             return
         }
         guard drainStartedAt == nil, !isSavingHistory else {
@@ -2978,7 +2981,7 @@ final class BandLink: NSObject, ObservableObject {
                             self.fullRecalcRetryAttempts += 1
                             self.historyNeedsHydration = false
                             self.metricsRefreshPending = false
-                            self.mergeHistoricalArchive([]) { [weak self] in
+                            self.mergeHistoricalArchive([]) { [weak self] _ in
                                 guard let self else { return }
                                 self.nextFullRecalcIsInternalRetry = true
                                 self.recalculateRetainedMetrics()
@@ -3898,7 +3901,7 @@ final class BandLink: NSObject, ObservableObject {
         if drainStartedAt != nil {
             tickDrain(forceCheckpoint: true)
         } else if hasUnsavedArchiveRecords && !isSavingHistory {
-            mergeHistoricalArchive([]) { [weak self] in
+            mergeHistoricalArchive([]) { [weak self] _ in
                 self?.recalculateRetainedMetrics()
             }
         } else if status.isReady, isConnected,
@@ -6706,7 +6709,7 @@ final class BandLink: NSObject, ObservableObject {
             let incoming = capturedSamples.suffix(from: checkpointPrefix)
             lastCheckpointCount = capturedSamples.count
             lastCheckpointAt = now
-            mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration) {}
+            mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration) { _ in }
         }
         if historyDecoder?.hasPendingNotifications == true { return }
         if historicalRecordFrames == 0, let timeout = HistorySyncPolicy.initialDrainTimeout(
@@ -6831,7 +6834,11 @@ final class BandLink: NSObject, ObservableObject {
         let reportedRangePages = historyRangePages
         let reportedStrapNewest = strapReportedNewestUnix
         let rangePreflightConfirmed = historyRangePreflight?.isConfirmed == true
-        let emptyFrontierCandidateUnix = newestInsertedThisPass ?? continuationFrontier ?? retainedHistoricalSamples.last?.unix
+        let completedRecordFrames = historicalRecordFrames
+        let rawCompletionDurable = historyCompletionCaptureDurable
+        let completedDeviceID = peripheral?.identifier.uuidString
+        let emptyDrainDeviceID = completedDeviceID == preferredBandID && pendingPairID == nil
+            ? completedDeviceID : nil
         let finishedAt = Date()
         sampleHistoryProcessFootprint(finishing: true)
         transferResourcesAtStart = nil
@@ -6971,8 +6978,10 @@ final class BandLink: NSObject, ObservableObject {
             // The strap may already have trimmed ACKed raw records. An empty
             // retry still needs to persist pending records from that earlier drain.
             let hasPendingRevisionWork = !pendingRevisionEntries.isEmpty || revisionPersistenceFailed
-            if hasUnsavedArchiveRecords || hasPendingRevisionWork || (completed && historicalRecordFrames == 0) {
-                mergeHistoricalArchive([], persistOnly: true) { [weak self] in
+            if hasUnsavedArchiveRecords || hasPendingRevisionWork || (completed && completedRecordFrames == 0) {
+                let frontierDeviceID = completed && completedRecordFrames == 0 && rawCompletionDurable
+                    ? emptyDrainDeviceID : nil
+                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID) { [weak self] durableFrontier in
                     guard let self else {
                         pendingBgCompletion?(false)
                         return
@@ -6983,29 +6992,41 @@ final class BandLink: NSObject, ObservableObject {
                         && !self.revisionPersistenceFailed
                         && self.pendingRevisionEntries.isEmpty
                         && integrityClean
+                    let currentPass = self.historySyncGeneration == generation
+                        && self.connectionGeneration == connection
+                        && self.historyClock.revision == clockRevision
+                    let sameAuthenticatedDevice = frontierDeviceID != nil
+                        && self.peripheral?.identifier.uuidString == frontierDeviceID
+                        && self.preferredBandID == frontierDeviceID && self.pendingPairID == nil
+                        && self.isConnected && self.hrBondConfirmed
                     let emptyConfirmed = HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
                         now: Date(),
-                        completed: completed && self.historicalRecordFrames == 0,
+                        completed: completed && completedRecordFrames == 0 && rawCompletionDurable,
                         persistClean: persistClean,
                         integrityClean: integrityClean,
                         generationMatches: self.historySyncGeneration == generation,
                         connectionMatches: self.connectionGeneration == connection,
                         clockRevisionMatches: self.historyClock.revision == clockRevision,
-                        authenticated: self.peripheral != nil && self.isConnected && self.hrBondConfirmed,
+                        authenticated: sameAuthenticatedDevice,
                         rangePreflightConfirmed: rangePreflightConfirmed,
                         reportedPages: reportedRangePages,
                         strapReportedNewestUnix: reportedStrapNewest,
-                        durableFrontierUnix: emptyFrontierCandidateUnix ?? self.retainedHistoricalSamples.last?.unix
+                        durableFrontierUnix: durableFrontier
                     )
                     if emptyConfirmed {
                         self.recordCompletedHistorySync()
-                    } else if completed && self.historicalRecordFrames == 0 {
+                        self.lastMessage = "History sync completed. No new stored sensor records; durable archive verified current."
+                    } else if completed && completedRecordFrames == 0 && currentPass {
                         BLEDiagnosticLog.shared.log(
-                            "history empty-drain NOT confirmed current: rangeConfirmed=\(rangePreflightConfirmed) frontier=\(emptyFrontierCandidateUnix ?? 0) pages=\(reportedRangePages ?? -1) strapNewest=\(reportedStrapNewest ?? 0)"
+                            "history empty-drain NOT confirmed current: rangeConfirmed=\(rangePreflightConfirmed) frontier=\(durableFrontier ?? 0) pages=\(reportedRangePages ?? -1) strapNewest=\(reportedStrapNewest ?? 0)"
                         )
+                        if persistClean {
+                            self.historySyncError = "Empty history transfer; archive freshness could not be verified. Saved records are retained."
+                            self.lastMessage = self.historySyncError ?? self.lastMessage
+                        }
                     }
                     self.updateHistoryResearchAvailability()
-                    self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: completed && persistClean && (self.historicalRecordFrames > 0 || emptyConfirmed))
+                    self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: completed && persistClean && currentPass && (completedRecordFrames > 0 || emptyConfirmed))
                     self.resumePendingForegroundHistory()
                 }
             } else {
@@ -7031,7 +7052,7 @@ final class BandLink: NSObject, ObservableObject {
                 if liveHRNotificationCount > 0 {
                     BLEDiagnosticLog.shared.log("history evidence: live HR present, zero new history frames; recording not established by this transfer")
                 }
-                lastMessage = "History sync completed. No new stored sensor records."
+                lastMessage = "History transfer ended without new stored sensor records; verifying durable archive freshness."
             } else if historicalRecordFrames > 0 {
                 let versionSummary = historyVersionCounts
                     .sorted { $0.key < $1.key }
@@ -7043,7 +7064,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
-        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] in
+        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] _ in
             guard let self else {
                 pendingBgCompletion?(false)
                 return
@@ -8888,7 +8909,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func retryArchivePersistenceForTesting(completion: @escaping () -> Void) {
-        mergeHistoricalArchive([], completion: completion)
+        mergeHistoricalArchive([]) { _ in completion() }
     }
 
     var hasPendingRevisionEntriesForTesting: Bool {

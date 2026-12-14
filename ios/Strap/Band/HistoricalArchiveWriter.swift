@@ -179,9 +179,24 @@ final class HistoricalArchiveWriter {
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
                                          checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                          revisionBatches: [RevisionBatch] = [],
+                                         emptyDrainDeviceID: String? = nil,
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches) }
+            let result = Result {
+                var progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
+                if let deviceID = emptyDrainDeviceID {
+                    // Query after the serial durable transaction, before the
+                    // main-queue completion. No 72-hour window hydration.
+                    do {
+                        progress.verifiedEmptyDrainFrontierUnix = try self.open().verifiedEmptyDrainFrontier(for: deviceID)
+                    } catch {
+                        // A failed diagnostic read must never certify freshness
+                        // or misreport a successfully committed transaction.
+                        BLEDiagnosticLog.shared.log("history durable frontier query failed: \(error.localizedDescription)")
+                    }
+                }
+                return progress
+            }
             DispatchQueue.main.async { completion(result) }
         }
     }
