@@ -1,5 +1,6 @@
 """Private owner-local ZIP-to-V45 reference coverage runner (research only)."""
 import argparse
+import errno
 import json
 from pathlib import Path
 import shutil
@@ -14,9 +15,13 @@ RESERVE = 64 * 1024**2
 SCRIPT = Path(__file__).with_name("wad_reference_coverage_v45.cjs")
 
 
+class CoverageFailure(ValueError):
+    """Only locally defined, safe diagnostic messages."""
+
+
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise CoverageFailure(message)
 
 
 def member(archive, name, limit):
@@ -60,13 +65,52 @@ def prepare(whoop, diagnostic, directory):
         return csv, db
 
 
+NODE_ERRORS = {
+    "required archive schema missing; no conflict-safe qualification": "missing required history/revision/conflict table",
+    "configured workout columns missing or ambiguous": "workout CSV column mismatch",
+    "overlapping or duplicate vendor intervals": "overlapping or duplicate workout intervals",
+    "invalid stored motion key": "invalid stored motion key",
+    "source count/schema bound": "invalid motion source schema or count",
+    "archive row cap exceeded": "archive row cap exceeded",
+    "too many records per second": "motion rows per second exceed limit",
+    "unexpected HR row order/range": "unexpected HR row order or range",
+    "unexpected motion row order": "unexpected motion row order",
+    "invalid temporal aggregate": "invalid temporal aggregate",
+    "inconsistent temporal aggregate": "inconsistent temporal aggregate",
+    "interval rows exceed span rows": "interval rows exceed span rows",
+    "database disk image is malformed": "SQLite database is malformed",
+    "file is not a database": "invalid SQLite database",
+    "disk I/O error": "SQLite disk I/O failure",
+    "database is locked": "SQLite database locked",
+    "attempt to write a readonly database": "SQLite rejected a write",
+    "no such module: node:sqlite": "Node SQLite module unavailable",
+}
+
+
+def evaluator_error(stderr, stage):
+    # Never include raw stderr, database row text, paths, or arbitrary exceptions.
+    prefix = "Coverage audit failed; no metrics published: "
+    reasons = {NODE_ERRORS[line[len(prefix):]] for line in stderr.splitlines()
+               if line.startswith(prefix) and line[len(prefix):] in NODE_ERRORS}
+    reason = next(iter(reasons)) if len(reasons) == 1 else "unclassified evaluator failure"
+    return CoverageFailure(f"{stage}: {reason}")
+
+
 def invoke(args, expected):
     # The checked-in evaluator emits only aggregate JSON. Never forward stderr,
     # private paths, row text or a partial failed report to shared diagnostics.
-    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=900)
-    require(result.returncode == 0, "local evaluator failed (check Node version, schema and snapshot locally)")
-    obj = json.loads(result.stdout)
-    require(isinstance(obj, dict) and expected(obj), "unexpected evaluator output")
+    stage = "self-test" if args[-1] == "--self-test" else "archive evaluation"
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+    except subprocess.TimeoutExpired:
+        raise CoverageFailure(f"{stage}: evaluator timeout") from None
+    if result.returncode != 0:
+        raise evaluator_error(result.stderr, stage)
+    try:
+        obj = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        raise CoverageFailure(f"{stage}: invalid evaluator JSON") from None
+    require(isinstance(obj, dict) and expected(obj), f"{stage}: unexpected evaluator output")
     return obj
 
 
@@ -81,6 +125,22 @@ def run(whoop, diagnostic, temp_dir=None, columns=None):
             "coverage": result, "scope": "Temporary private copies only; source archives unchanged. No classifier replay or device attribution."}
 
 
+def failure_reason(exc):
+    if isinstance(exc, CoverageFailure):
+        return str(exc)
+    if isinstance(exc, zipfile.BadZipFile):
+        return "ZIP archive integrity or CRC check failed"
+    if isinstance(exc, FileNotFoundError):
+        return "required local file or runtime missing"
+    if isinstance(exc, PermissionError):
+        return "local file permission denied"
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112:
+            return "insufficient temporary disk space"
+        return "local file I/O failure"
+    return "unclassified local failure"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("whoop_zip", type=Path)
@@ -90,8 +150,8 @@ def main():
     a = p.parse_args()
     try:
         result = run(a.whoop_zip, a.diagnostic_zip, a.temp_dir, a.columns)
-    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, subprocess.SubprocessError):
-        p.exit(1, "Coverage audit failed. No aggregate report emitted. Check archive schema, snapshot, disk space and Node >=22.13 locally.\n")
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, subprocess.SubprocessError) as exc:
+        p.exit(1, f"Coverage audit failed: {failure_reason(exc)}. No aggregate report emitted.\n")
     print(json.dumps(result, indent=2))
 
 
