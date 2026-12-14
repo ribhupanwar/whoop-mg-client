@@ -167,3 +167,33 @@ are real reference-image evidence.
 No production decoder, metric algorithm, band operation, firmware
 security, raw storage or device configuration changed. Installed
 50.44.1.0 equivalence is not claimed.
+
+
+## R24 candidate context extension
+
+Additional aligned Thumb reads of 0x9b520..0x9b6ae establish that
+0x9b5a2 lies in a sample-processing/state-management path. At
+0x9b588..0x9b58e the sample-like r7 value is compared with 0x7fff;
+only equality enters the candidate structure update. The byte
+at structure +5 selects whether 0x18 is written at +1. Both
+branches write 0x1a at +0; the inspected branches subsequently
+write 1 at +3 and replace the input sentinel with zero before
+signed-to-float conversion at 0x9b5ac..0x9b5ba. Nearby paths
+maintain counters and a 100-position halfword ring (indices
+wrap after 99). PC-relative literal at 0x9b6d0 resolves to
+static value 0x1110c030 for the structure referenced by the
+candidate branch. This is a static pointer, not a proven live
+address or an exact event type. The observed control flow is
+consistent with sample sentinel/status handling; it does not
+establish processed-step record serialization. Retain R24 as
+unresolved rather than assign a body layout. Firmware xref
+queries returned busy, and the attempted static RAM address
+lookup was unsupported. No newly qualified R28 or R24 writer.
+
+The independent retained R21 continuity replay in PR #640
+establishes 89 consecutive full six-axis blocks after two
+partial startup blocks on a capture marked WHOOP 5.0 / 50.44.1.0.
+This is separate physical input evidence, not proof of the
+reference 50.41.1.0 scheduler's complete runtime equivalence,
+an R28 wire layout, or sport classification. No band connection,
+configuration or production decoder change.
