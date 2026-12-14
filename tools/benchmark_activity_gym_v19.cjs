@@ -56,7 +56,7 @@ function proposal(w,mode){
   return [-1,0];
 }
 function applyNaming(w,baseline,rules){
-  if(baseline>=0&&baseline<15)return baseline;
+  if(baseline!==-1)return baseline;
   const eligible=rules.filter(r=>{const [c,m]=proposal(w,r.mode);return c===r.label&&Number.isFinite(m)&&m>=r.gate;});
   const labels=[...new Set(eligible.map(r=>r.label))];
   return labels.length===1?labels[0]:-1;
@@ -71,7 +71,7 @@ function fitNaming(sessions,baselineLabel){
   for(const label of [0,7,10]){
     let best=null;
     for(const mode of ["agreement","repeat14","repeat15"])for(const gate of [.05,.1,.2,.3,.4,.5,.6,.8,1,1.5,2]){
-      const accepted=rows.filter(x=>{const [c,m]=proposal(x.w,mode);return x.baseline<0&&c===label&&Number.isFinite(m)&&m>=gate;});
+      const accepted=rows.filter(x=>{const [c,m]=proposal(x.w,mode);return x.baseline===-1&&c===label&&Number.isFinite(m)&&m>=gate;});
       const good=accepted.filter(x=>x.w.y===label).length,subjects=[...new Set(accepted.map(x=>x.id))];
       if(accepted.length<6||subjects.length<3||good/accepted.length<target||
         subjects.some(id=>{const a=accepted.filter(x=>x.id===id);return a.filter(x=>x.w.y===label).length/a.length<.75;}))continue;
@@ -128,11 +128,12 @@ function selfTest(a){
   const rules=fitNaming(s,()=>-1);a.equal(rules.length,1);
   a.equal(applyNaming(w,-1,rules),0);
   a.equal(applyNaming(w,5,rules),5);
+  a.equal(applyNaming(w,15,rules),15);
   a.equal(applyNaming({...w,work14:.2},-1,rules),-1);
   a.equal(applyNaming(w,-1,[...rules,{label:7,mode:"repeat15",gate:.5}]),-1);
   a.equal(fitNaming(s.map((x,i)=>({...x,windows:i===0?[w,w]:[{...w,y:15},{...w,y:15}]})),()=>-1).length,0);
   a.throws(()=>fitNaming(s.map((x,i)=>({...x,id:21+i})),()=>-1));
-  return 17;
+  return 18;
 }
 function main(){
   const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
