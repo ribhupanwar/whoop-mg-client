@@ -31,6 +31,7 @@ from whoop.reference_ipa_packet_registry import (
     count_ipa_legacy_type, ipa_legacy_type_metadata,
     count_ipa_extended_type, ipa_extended_type_metadata,
 )
+from whoop.reference_ipa_imu_layout import count_reference_imu_shape, ipa_imu_layout_metadata
 from whoop.reference_config_summary import (
     count_reference_config_summary, reference_config_summary_metadata,
 )
@@ -203,6 +204,7 @@ class MemberAudit:
             count_ipa_revision_group(inner, self.counts)
             count_ipa_legacy_type(inner, self.counts)
             count_ipa_extended_type(inner, self.counts)
+            count_reference_imu_shape(inner, self.counts)
             count_reference_config_summary(inner, self.counts)
             hs = decode_history_start_wire(inner)
             if hs is not None:
@@ -380,6 +382,7 @@ def audit_archive(path):
         "reference_ipa_revision_groups": ipa_revision_group_metadata(),
         "reference_ipa_legacy_types": ipa_legacy_type_metadata(),
         "reference_ipa_extended_types": ipa_extended_type_metadata(),
+        "reference_ipa_imu_layout": ipa_imu_layout_metadata(),
         "reference_config_summary": reference_config_summary_metadata(),
         "totals": dict(totals),
         "firmware_marker_cohorts": {key: dict(value) for key, value in sorted(cohorts.items())},
