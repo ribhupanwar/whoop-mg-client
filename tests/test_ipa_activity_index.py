@@ -1,11 +1,16 @@
 """Synthetic Mach-O/ARM64 tests. No vendor executable required."""
+import io
+import json
 import struct
 import unittest
+import zipfile
 
 from tools.ipa_activity_index import (Image, adr_target, adjacent_reference_index,
                                       string_index, type_index, decode_function_starts,
                                       direct_branch_target, function_start_index,
-                                      sport_result_group)
+                                      sport_result_group, direct_conformance_candidates,
+                                      activity_reference_census, model_label_audit,
+                                      serialization_import_slots, MODEL_ROOT)
 
 
 def fixture():
@@ -213,6 +218,76 @@ class IPAActivityIndexTests(unittest.TestCase):
         expanded = type_index(Image(fixture()), sport_results=True)
         self.assertNotIn("sport_result_groups", baseline)
         self.assertEqual({k: v for k, v in expanded.items() if k != "sport_result_groups"}, baseline)
+
+    def test_resilient_witness_candidate_with_external_requirement_slot(self):
+        data = bytearray(fixture())
+        conf, typ = 0x1000040A0, 0x100004000
+        struct.pack_into("<i", data, 0x880, conf-0x100005000)
+        struct.pack_into("<iiiI", data, 0x7a0, 0x41, typ-(conf+4), 0, 0x10000)
+        struct.pack_into("<Iii", data, 0x7b0, 1, 0x2d, 0x100001008-0x1000040B8)
+        image = Image(bytes(data))
+        image.sections.append(("__TEXT", "__swift5_proto", 0x100005000, 4, 0x880))
+        report = direct_conformance_candidates(image, {typ: "TestWorkout"})
+        self.assertEqual(report["matched"], 1)
+        row = report["candidates"][0]
+        self.assertTrue(row["protocol_reference_indirect"])
+        self.assertEqual(row["protocol_reference_va"], "0x1000040e0")
+        self.assertEqual(row["witness_status"], "resilient_relative_candidates")
+        self.assertEqual(row["witnesses"], [{
+            "slot": 0, "requirement_reference_va": "0x1000040e0",
+            "requirement_reference_indirect": True,
+            "executable_candidate_va": "0x100001008",
+        }])
+        struct.pack_into("<I", data, 0x7ac, 0x1010000)
+        image = Image(bytes(data))
+        image.sections.append(("__TEXT", "__swift5_proto", 0x100005000, 4, 0x880))
+        row = direct_conformance_candidates(image, {typ: "TestWorkout"})["candidates"][0]
+        self.assertEqual(row["witness_status"], "unsupported_conformance_flags")
+        self.assertEqual(row["witnesses"], [])
+
+    def test_classic_symbol_slot_resolves_only_known_serialization_import(self):
+        data = bytearray(fixture())
+        # One undefined nlist_64 symbol and one indirect-symbol index.
+        struct.pack_into("<IBBHQ", data, 0x800, 1, 1, 0, 0, 0)
+        data[0x820:0x820+len(b"\0_$sSeMp\0")] = b"\0_$sSeMp\0"
+        struct.pack_into("<I", data, 0x850, 0)
+        image = Image(bytes(data))
+        image.symtab = (0x800, 1, 0x820, 32)
+        image.indirect_table = (0x850, 1)
+        image.indirect_pointer_sections = [(0x1000040E0, 8, 0)]
+        report = serialization_import_slots(image, [0x1000040E0, 0x1000040E1])
+        self.assertEqual(report["checked_slots"], 1)
+        self.assertEqual(report["matches"], {"0x1000040e0": "Swift.Decodable"})
+        image.indirect_table = (len(data), 1)
+        self.assertEqual(serialization_import_slots(image, [])["status"],
+                         "invalid_symbol_table_span")
+
+    def test_batch_reference_census_branch_and_pointer_slot(self):
+        data = bytearray(fixture())
+        struct.pack_into("<IIII", data, 0x400, 0xB0000008, 0xF9404108,
+                         0x97FFFFFE, 0xD503201F)
+        refs = activity_reference_census(Image(bytes(data)), {0x100002080, 0x100001000})
+        self.assertEqual(refs["0x100002080"]["candidates"], [{
+            "instruction_va": "0x100001000", "kind": "ADRP_LDR64_adjacent_slot"}])
+        self.assertEqual(refs["0x100001000"]["candidates"], [{
+            "instruction_va": "0x100001008", "kind": "BL"}])
+
+    def test_model_taxonomy_audit_distinguishes_exact_from_token_matches(self):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as z:
+            z.writestr(MODEL_ROOT+"ActivityClassifier.class_names.json",
+                       json.dumps(["spin_bike", "bicycle_crunch", "elliptical",
+                                   "runningish", "bench press"]))
+            z.writestr(MODEL_ROOT+"RepDetector.class_names.json",
+                       json.dumps({"arbitrary": {"nested": ["running"]}}))
+        with zipfile.ZipFile(stream) as z:
+            rows = model_label_audit(z)
+        self.assertEqual(rows[0]["label_count"], 5)
+        self.assertEqual(rows[0]["target_label_token_match_counts"]["cycling"], 2)
+        self.assertEqual(rows[0]["target_label_exact_match_counts"]["cycling"], 1)
+        self.assertEqual(rows[0]["target_label_exact_match_counts"]["elliptical"], 1)
+        self.assertEqual(rows[0]["target_label_token_match_counts"]["running"], 0)
+        self.assertEqual(rows[1]["status"], "unrecognized_schema")
 
     def test_reject_malformed_header(self):
         with self.assertRaisesRegex(ValueError, "Mach-O"):
