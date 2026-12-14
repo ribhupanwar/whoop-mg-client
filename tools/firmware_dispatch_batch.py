@@ -84,6 +84,83 @@ def load_pinned_image(image: Path) -> bytes:
     return data
 
 
+
+# Narrow, independently disassembled reference-image candidate reviews.
+# Do not suppress raw census matches: exact context is required and a
+# rejected encoding candidate is not proof that a revision is absent.
+REVISION_CONTEXT_REVIEWS = {
+    ("r19_frame", 0x8FCC4): {
+        "constant_offset": 0x8FCB6, "context_offset": 0x8FCB6,
+        "context_hex": "13238df80030ab788df808306b788df80930",
+        "status": "rejected_constant_flow",
+        "reason": "r3 is overwritten by ldrb [r5,#1] before the candidate store",
+    },
+    ("r28_inner", 0x6489C): {
+        "constant_offset": 0x6487E, "context_offset": 0x6487C,
+        "context_hex": "d7f81c24f7ee000a2b460df25c611030fdf750fd0af224494ff4807229460df25c70",
+        "status": "rejected_overlapping_halfword",
+        "reason": "both apparent constant and store are second halfwords of aligned Thumb-2 instructions",
+    },
+    ("r24_inner", 0x9B5A2): {
+        "constant_offset": 0x9B59C, "context_offset": 0x9B590,
+        "context_hex": "4f4a50791a21002800f08880182011700021507051710121d170",
+        "status": "unresolved_structure",
+        "reason": "real byte store but adjacent byte zero is 0x1a, not established 0x2b/0x2f route",
+    },
+}
+ADDITIONAL_CHECKSUM_CONTEXTS = {
+    0x30378: ("e2f78cf9", "copied_buffer_checksum", "source object and downstream use unresolved"),
+    0x3062C: ("e2f732f8", "fixed_16_byte_checksum", "observed halfword 0x002f at object+0x50; not an R28 assignment"),
+    0x34938: ("ddf7acfe", "bounded_frame_update_checksum", "length minus four bounded to 64, CRC written after payload"),
+    0x34A02: ("ddf747fe", "bounded_frame_validation_checksum", "length minus four bounded to 64, compares existing CRC"),
+    0x34B7A: ("ddf78bfd", "type_0x32_frame_checksum", "inner type 0x32 set at 0x34b50"),
+    0x4A474: ("c8f70ef9", "generic_frame_validation_checksum", "header CRC and payload CRC compared"),
+    0x4C50A: ("c6f7c3f8", "type_0x28_fixed_record_checksum", "type/revision halfword 0x0228 written at object+0xc; exact role unresolved"),
+}
+
+
+def review_pinned_candidates(data, revision, checksum):
+    """Annotate retained raw candidates only; never qualify a serializer.
+
+    Called by run_batch after full-image identity verification. Exact short
+    context checks keep annotations fail-closed even in fixture tests.
+    Unknown or omitted candidates remain unreviewed.
+    """
+    revision_rows = []
+    for group, result in revision["groups"].items():
+        if not group.startswith(("r19_", "r24_", "r25_", "r28_")):
+            continue
+        for row in result.get("candidates", []):
+            offset = row.get("store_file_offset")
+            if offset is None:
+                continue
+            evidence = REVISION_CONTEXT_REVIEWS.get((group, int(offset, 16)))
+            status = "unreviewed"
+            reason = "no matching reviewed instruction context"
+            if evidence is not None:
+                start = evidence["context_offset"]
+                expected = bytes.fromhex(evidence["context_hex"])
+                if (row.get("constant_file_offset") == hex(evidence["constant_offset"])
+                        and data[start:start+len(expected)] == expected):
+                    status, reason = evidence["status"], evidence["reason"]
+            revision_rows.append({"group": group, "store_file_offset": offset,
+                                  "status": status, "reason": reason})
+    checksum_rows = []
+    for row in checksum["unclassified_candidates"]:
+        offset = int(row["file_offset"], 16)
+        evidence = ADDITIONAL_CHECKSUM_CONTEXTS.get(offset)
+        if evidence and row["encoding"] == evidence[0] and data[offset:offset+4].hex() == evidence[0]:
+            checksum_rows.append({"file_offset": row["file_offset"],
+                                  "status": "direct_call_reviewed", "role": evidence[1],
+                                  "observation": evidence[2]})
+        else:
+            checksum_rows.append({"file_offset": row["file_offset"], "status": "unreviewed"})
+    return {"revision_candidates": revision_rows, "checksum_candidates": checksum_rows,
+            "rejected_revision_candidates": sum(r["status"].startswith("rejected_") for r in revision_rows),
+            "reviewed_additional_checksum_calls": sum(r["status"] == "direct_call_reviewed" for r in checksum_rows),
+            "serializer_verified": False, "absence_proven": False}
+
+
 def run_batch(image: Path, *, limit: int = 32) -> dict:
     from tools.firmware_revision_writer_scan import scan_candidates
     from tools.firmware_dispatch_reference_scan import scan_dispatch
@@ -92,6 +169,7 @@ def run_batch(image: Path, *, limit: int = 32) -> dict:
     checksum = checksum_call_census(data, limit=limit)
     revision = scan_candidates(data, limit=limit)
     dispatch = scan_dispatch(data, limit=limit)
+    reviews = review_pinned_candidates(data, revision, checksum)
     # Return aggregate coverage of all groups and retain full candidates
     # for the four outstanding revisions and unknown metadata arguments.
     priority = tuple(f'r{r}_' for r in (19, 24, 25, 28))
@@ -106,6 +184,7 @@ def run_batch(image: Path, *, limit: int = 32) -> dict:
             'runtime_mapping_verified': False, 'serializer_verified': False,
             'absence_proven': False, 'installed_firmware_equivalence_verified': False,
             'checksum_call_census': checksum, 'revision_scan': revision,
+            'candidate_context_reviews': reviews,
             'dispatch_scan': dispatch}
 
 
