@@ -5,6 +5,7 @@ from pathlib import Path
 
 from tools.firmware_dispatch_batch import (
     CHECKSUM_CONTROLS, CHECKSUM_TARGET, checksum_call_census, load_pinned_image,
+    ADDITIONAL_CHECKSUM_CONTEXTS, REVISION_CONTEXT_REVIEWS, review_pinned_candidates,
 )
 
 
@@ -54,6 +55,53 @@ class ChecksumCallCensusTests(unittest.TestCase):
         for bad in (0, 129, True):
             with self.assertRaises(ValueError):
                 checksum_call_census(b'', limit=bad)
+
+    def test_reviewed_contexts_keep_raw_candidate_counts(self):
+        data = bytearray(0x9B5C0)
+        groups = {}
+        for (group, offset), evidence in REVISION_CONTEXT_REVIEWS.items():
+            start = evidence["context_offset"]
+            context = bytes.fromhex(evidence["context_hex"])
+            data[start:start+len(context)] = context
+            groups[group] = {"total": 1, "truncated": False, "candidates": [{
+                "store_file_offset": hex(offset),
+                "constant_file_offset": hex(evidence["constant_offset"]),
+            }]}
+        for pos, (encoded, _, _) in ADDITIONAL_CHECKSUM_CONTEXTS.items():
+            data[pos:pos+4] = bytes.fromhex(encoded)
+        checksum = checksum_call_census(data)
+        report = review_pinned_candidates(data, {"groups": groups}, checksum)
+        self.assertEqual(checksum["unclassified_candidate_count"], 7)
+        self.assertEqual(report["reviewed_additional_checksum_calls"], 7)
+        self.assertEqual(report["rejected_revision_candidates"], 2)
+        self.assertEqual([x["status"] for x in report["revision_candidates"]],
+                         ["rejected_constant_flow", "rejected_overlapping_halfword",
+                          "unresolved_structure"])
+        self.assertFalse(report["serializer_verified"])
+        self.assertFalse(report["absence_proven"])
+        self.assertEqual(sum(x["total"] for x in groups.values()), 3)
+
+    def test_review_fails_closed_on_context_and_origin_mismatch(self):
+        group, offset = "r28_inner", 0x6489C
+        evidence = REVISION_CONTEXT_REVIEWS[(group, offset)]
+        data = bytearray(0x648B0)
+        start = evidence["context_offset"]
+        context = bytes.fromhex(evidence["context_hex"])
+        data[start:start+len(context)] = context
+        candidate = {"store_file_offset": hex(offset),
+                     "constant_file_offset": hex(evidence["constant_offset"])}
+        revision = {"groups": {group: {"candidates": [candidate]}}}
+        checksum = {"unclassified_candidates": []}
+        data[start] ^= 1
+        result = review_pinned_candidates(data, revision, checksum)
+        self.assertEqual(result["revision_candidates"][0]["status"], "unreviewed")
+        data[start] ^= 1
+        candidate["constant_file_offset"] = "0x64880"
+        result = review_pinned_candidates(data, revision, checksum)
+        self.assertEqual(result["revision_candidates"][0]["status"], "unreviewed")
+        candidate["constant_file_offset"] = hex(evidence["constant_offset"])
+        result = review_pinned_candidates(data, revision, checksum)
+        self.assertEqual(result["rejected_revision_candidates"], 1)
 
     def test_wrong_pinned_image(self):
         with tempfile.TemporaryDirectory() as tmp:
