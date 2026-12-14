@@ -29,6 +29,13 @@ class BandProfile:
     def total_len(self, declared: int) -> int:
         return self.header_len + declared
 
+    def valid_declared_len(self, declared: int) -> bool:
+        # Match the streaming and native format-1 envelope bound. A valid
+        # checksum must not make an oversized frame acceptable offline.
+        if declared < 4 or self.total_len(declared) > 65535:
+            return False
+        return self.name != "gen5" or (declared >= 8 and declared % 4 == 0)
+
     def declared_len(self, frame: bytes) -> int:
         return frame[self.size_offset] | (frame[self.size_offset + 1] << 8)
 
@@ -63,8 +70,11 @@ def pad_inner(inner: bytes) -> bytes:
 
 
 def build_frame(inner: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes:
+    padded_size = (len(inner) + 3) & ~3
+    declared = padded_size + 4
+    if not profile.valid_declared_len(declared):
+        raise ValueError("Invalid frame length")
     padded = pad_inner(inner)
-    declared = len(padded) + 4
     return profile.build_header(declared) + padded + crc32(padded).to_bytes(4, "little")
 
 
@@ -80,9 +90,7 @@ def parse_frame(frame: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes | No
     if not profile.header_valid(frame):
         return None
     declared = profile.declared_len(frame)
-    if declared < 4:
-        return None
-    if profile.name == "gen5" and (declared < 8 or declared % 4 != 0):
+    if not profile.valid_declared_len(declared):
         return None
     if len(frame) != profile.total_len(declared):
         return None
@@ -107,8 +115,23 @@ class FrameReassembler:
         self.dropped_bytes = 0
         self.bad_frames = 0
         self.unsupported_format_headers = 0
+        self.quarantined_format2_frames = 0
+        self.quarantined_format2_bytes = 0
+        self.format2_partial_timeouts = 0
+        self._format2_started_at: float | None = None
 
-    def feed(self, chunk: bytes) -> list[bytes]:
+    def feed(self, chunk: bytes, *, now: float | None = None) -> list[bytes]:
+        # The live caller supplies monotonic time. Offline replay may omit it
+        # to remain deterministic and retain an incomplete tail as pending.
+        # Match the native timeout for a recognized but stalled AA02 envelope.
+        if (now is not None and self._format2_started_at is not None
+                and now - self._format2_started_at >= 12.0):
+            self.dropped_bytes += len(self._buffer)
+            self.bad_frames += 1
+            self.unsupported_format_headers += 1
+            self.format2_partial_timeouts += 1
+            self._buffer.clear()
+            self._format2_started_at = None
         self._buffer.extend(chunk)
         frames: list[bytes] = []
         while True:
@@ -119,10 +142,35 @@ class FrameReassembler:
                 del self._buffer[0]
                 self.dropped_bytes += 1
                 continue
+            # A complete inbound AA02 envelope uses the same bounded length
+            # and both checksums as AA01 (firmware writer at file 0x4a558).
+            # Quarantine it atomically; its opaque body can contain AA01-like
+            # byte sequences that must never reach history or command routes.
+            if (self.profile.name == "gen5" and self._buffer[1] == 0x02
+                    and self._buffer[4:6] == INBOUND_MARKER
+                    and self.profile.header_valid(self._buffer)):
+                declared = self.profile.declared_len(self._buffer)
+                if self.profile.valid_declared_len(declared):
+                    total = self.profile.total_len(declared)
+                    if len(self._buffer) < total:
+                        if self._format2_started_at is None:
+                            self._format2_started_at = now
+                        break
+                    self._format2_started_at = None
+                    body = self._buffer[self.profile.header_len:total - 4]
+                    stored = int.from_bytes(self._buffer[total - 4:total], "little")
+                    if crc32(body) == stored:
+                        del self._buffer[:total]
+                        self.unsupported_format_headers += 1
+                        self.quarantined_format2_frames += 1
+                        self.quarantined_format2_bytes += total
+                        self.dropped_bytes += total
+                        self.bad_frames += 1
+                        continue
+                    # The CRC failed: do not trust the advertised boundary.
             if self.profile.name == "gen5" and self._buffer[1] != 0x01:
-                # Unknown formats do not establish format-1 length semantics.
-                # Reject the header before an arbitrary declared size can hold
-                # later valid frames. Preserve the observation for diagnostics.
+                # Other unknown formats (or an invalid AA02 candidate) do
+                # not establish trustworthy length semantics. Resync as before.
                 if self.profile.header_valid(self._buffer):
                     self.unsupported_format_headers += 1
                 del self._buffer[0]
@@ -136,10 +184,7 @@ class FrameReassembler:
                 continue
             declared = self.profile.declared_len(self._buffer)
             total = self.profile.total_len(declared)
-            invalid_gen5_length = self.profile.name == "gen5" and (
-                declared < 8 or declared % 4 != 0
-            )
-            if declared < 4 or total > 65535 or invalid_gen5_length:
+            if not self.profile.valid_declared_len(declared):
                 del self._buffer[0]
                 self.dropped_bytes += 1
                 continue

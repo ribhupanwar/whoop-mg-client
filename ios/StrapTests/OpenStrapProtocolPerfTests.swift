@@ -97,6 +97,54 @@ final class OpenStrapProtocolPerfTests: XCTestCase {
         XCTAssertEqual(reassembler.truncatedFramesLost, 0)
     }
 
+    func testPhantomRecoveryQuarantinesWholeOpaqueFormat2BeforeFollowingFrame() {
+        let nested: [UInt8] = [0x2F, 18, 0, 1]
+        let next: [UInt8] = [0x30, 0, 1, 0]
+        var opaque = Gen5Frame.build([0x40, 1, 0, 0] + Gen5Frame.build(nested))
+        opaque[1] = 2
+        opaque[4] = 1
+        opaque[5] = 0
+        let crc = BandChecksums.crc16Modbus(opaque[0..<6])
+        opaque[6] = UInt8(truncatingIfNeeded: crc)
+        opaque[7] = UInt8(crc >> 8)
+        var phantom: [UInt8] = [0xAA, 1, 0, 4, 1, 0, 0, 0]
+        let phantomCRC = BandChecksums.crc16Modbus(phantom[0..<6])
+        phantom[6] = UInt8(truncatingIfNeeded: phantomCRC)
+        phantom[7] = UInt8(phantomCRC >> 8)
+        let r = FrameReassembler(giveUpTruncatedFrames: true)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertTrue(r.feed(phantom + Array(opaque.dropLast(4)), now: now).isEmpty)
+        XCTAssertTrue(r.flushTruncatedFrames(now: now).isEmpty)
+        XCTAssertEqual(r.feed(Array(opaque.suffix(4)) + Gen5Frame.build(next),
+                              now: now.addingTimeInterval(3)), [next])
+        XCTAssertEqual(r.diagnostics.quarantinedFormat2Frames, 1)
+        XCTAssertEqual(r.truncatedFramesLost, 1)
+        XCTAssertEqual(r.droppedBytes, phantom.count + opaque.count)
+    }
+
+    func testCompletionFlushReportsUnresolvableTailInsteadOfSilentSuccess() {
+        let decoder = HistoryNotificationDecoder()
+        let partial = Data(Gen5Frame.build([0x2F, 18, 0, 1]).prefix(7))
+        let submitted = expectation(description: "partial header queued")
+        XCTAssertTrue(decoder.submit(partial, at: Date()) { result in
+            XCTAssertTrue(result.frames.isEmpty)
+            XCTAssertEqual(result.dropped, 0)
+            XCTAssertTrue(decoder.hasTrailingBufferBytes)
+            submitted.fulfill()
+        })
+        wait(for: [submitted], timeout: 5)
+        let flushed = expectation(description: "tail integrity reported")
+        decoder.flushTruncated { result in
+            XCTAssertTrue(result.frames.isEmpty)
+            XCTAssertEqual(result.dropped, partial.count)
+            XCTAssertEqual(result.bad, 1)
+            XCTAssertEqual(result.truncatedFrames, 1)
+            XCTAssertFalse(decoder.hasTrailingBufferBytes)
+            flushed.fulfill()
+        }
+        wait(for: [flushed], timeout: 5)
+    }
+
     func testProtocolGatesRejectNonHistoricalAndUndersizedRealtimePackets() {
         XCTAssertTrue(Gen5ProtocolGates.isHistoricalPacket([0x2F, 18, 0x80]))
         XCTAssertFalse(Gen5ProtocolGates.isHistoricalPacket([0x28, 18, 0x80]))

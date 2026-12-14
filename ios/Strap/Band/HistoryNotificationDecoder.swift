@@ -104,6 +104,7 @@ final class HistoryNotificationDecoder {
                     : nil
                 return Frame(bytes: bytes, sample: sample)
             }
+            self.reassembler.discardUnresolvedCompletionTail()
             let output = Result(
                 frames: frames,
                 dropped: self.reassembler.droppedBytes - dropped,

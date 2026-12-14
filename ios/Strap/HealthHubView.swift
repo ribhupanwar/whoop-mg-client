@@ -5,6 +5,7 @@ import SwiftUI
 struct HealthHubView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var showingECGArchive = false
 
     private var demo: Bool { store.isPreview }
 
@@ -14,7 +15,9 @@ struct HealthHubView: View {
                 healthspanHero
                 healthMonitorCard
                 stressMonitorCard
-                if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel) {
+                if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel)
+                    || store.band.durableRevisionFrameCounts[16, default: 0] > 0
+                    || store.band.durableRevisionFrameCounts[17, default: 0] > 0 {
                     passiveECGCard
                 }
                 Panel {
@@ -30,6 +33,16 @@ struct HealthHubView: View {
             }
         }
         .strapTabTypography("Health")
+        .sheet(isPresented: $showingECGArchive) {
+            NavigationStack {
+                ECGArchiveView { try await store.band.archivedECGSegments() }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showingECGArchive = false }
+                        }
+                    }
+            }
+        }
     }
 
     private var passiveECGCard: some View {
@@ -58,6 +71,8 @@ struct HealthHubView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            Button("Review saved ECG segments") { showingECGArchive = true }
+                .foregroundStyle(Color.appAccent)
         }
         .padding(.bottom, 14)
     }

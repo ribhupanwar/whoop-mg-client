@@ -360,6 +360,62 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var decodedByRoute: [String: Int] = [:]
     private(set) var rejectedByRoute: [String: Int] = [:]
 
+    // Connection-local observations only; optional preserves legacy exports.
+    // Do not merge live optical samples into historical respiratory bursts.
+    struct LiveOpticalEvidence: Equatable, Codable {
+        struct SlotCoverage: Equatable, Codable {
+            // Only frames observed with this diagnostic schema; legacy totals
+            // must not be interpreted as zero driven or dark slots.
+            var observedFrames = 0
+            var frames25Hz = 0
+            var cleanDrivenSlots = 0
+            var cleanDarkSlots = 0
+            var framesWithTwoDrivenBlocks = 0
+        }
+
+        struct PulseVerification: Equatable, Codable {
+            let attemptedWindows: Int
+            let acceptedWindows: Int
+            let lastAccepted: V20MultiChannelPulseEvidence.Candidate?
+
+            init(_ engine: V20MultiChannelPulseEvidence) {
+                attemptedWindows = engine.attemptedWindows
+                acceptedWindows = engine.acceptedWindows
+                lastAccepted = engine.lastAccepted
+            }
+        }
+
+        var quality = Gen5V20DrainQuality()
+        var cleanDriven25HzFrames = 0
+        var slotCoverage: SlotCoverage? = nil
+        var pulseVerification: PulseVerification? = nil
+    }
+    private(set) var liveOpticalEvidence: LiveOpticalEvidence? = nil
+
+    mutating func recordLiveOptical(_ record: Gen5V20Record,
+                                    pulse: V20MultiChannelPulseEvidence? = nil) {
+        var evidence = liveOpticalEvidence ?? LiveOpticalEvidence()
+        evidence.quality.record(record)
+        let qualified = record.clean25HzCoverage
+        if qualified.drivenSlots > 0 { evidence.cleanDriven25HzFrames += 1 }
+        var coverage = evidence.slotCoverage ?? LiveOpticalEvidence.SlotCoverage()
+        coverage.observedFrames += 1
+        if record.sampleRateHz == 25 { coverage.frames25Hz += 1 }
+        coverage.cleanDrivenSlots += qualified.drivenSlots
+        coverage.cleanDarkSlots += qualified.darkSlots
+        if qualified.drivenBlocks >= 2 { coverage.framesWithTwoDrivenBlocks += 1 }
+        evidence.slotCoverage = coverage
+        if let pulse { evidence.pulseVerification = LiveOpticalEvidence.PulseVerification(pulse) }
+        liveOpticalEvidence = evidence
+        recordDecoded("type43_v20")
+    }
+
+    mutating func recordLiveOpticalInterruption(_ pulse: V20MultiChannelPulseEvidence) {
+        guard var evidence = liveOpticalEvidence else { return }
+        evidence.pulseVerification = LiveOpticalEvidence.PulseVerification(pulse)
+        liveOpticalEvidence = evidence
+    }
+
     private(set) var rawIMUStartRequested = false
     private(set) var rawIMUStartAcknowledged = false
     private(set) var rawIMUStartFailed = false

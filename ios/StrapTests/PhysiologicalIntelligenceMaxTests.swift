@@ -143,6 +143,241 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(query.imuMovementIntensityG.value)
     }
 
+    func testV21GyroQualityDistinguishesWarmupRailsAndMeasuredZero() throws {
+        let base: UInt32 = 1_796_000_000
+        let clean = makeV21Frame(unix: base, seq: 1)
+        var warmup = makeV21Frame(unix: base + 1, seq: 2)
+        writeLE16(0, into: &warmup, offset: 622)
+        var rail = makeV21Frame(unix: base + 2, seq: 3)
+        writeLE16(UInt16(bitPattern: Int16.min), into: &rail, offset: 632)
+        writeLE16(UInt16(bitPattern: Int16.max), into: &rail, offset: 834)
+        let cleanRecord = try XCTUnwrap(Gen5IMUBuffer.decode(clean))
+        let warmupRecord = try XCTUnwrap(Gen5IMUBuffer.decode(warmup))
+        let railRecord = try XCTUnwrap(Gen5IMUBuffer.decode(rail))
+        XCTAssertEqual(cleanRecord.gyroRailSampleCount, 0)
+        XCTAssertNil(warmupRecord.gyroRailSampleCount)
+        XCTAssertEqual(railRecord.gyroRailSampleCount, 2)
+        XCTAssertEqual(railRecord.angularVelocityDPS[0][0], -2000)
+        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(cleanRecord))
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(railRecord))
+        let cleanMotion = NativeDeepTelemetry.Motion(cleanRecord)
+        let warmupMotion = NativeDeepTelemetry.Motion(warmupRecord)
+        let railMotion = NativeDeepTelemetry.Motion(railRecord)
+        XCTAssertEqual(cleanMotion.qualifiedAngularVelocityRMSDPS, 0)
+        XCTAssertNil(warmupMotion.qualifiedAngularVelocityRMSDPS)
+        XCTAssertNil(railMotion.qualifiedAngularVelocityRMSDPS)
+        XCTAssertEqual(railMotion.accelerationSamples, 100)
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "gyro-test", archiveRevision: 1, hydrationGeneration: 1,
+            samples: [], deepFrames: [clean, warmup, rail], clockReliable: true,
+            now: Date(timeIntervalSince1970: Double(base) + 3))
+        let q = provider.querySleepEpoch(expectedDeviceID: "gyro-test", sleepSessionID: "s",
+            epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertEqual(q.imuMovementIntensityG.coverageFraction, 1)
+        XCTAssertEqual(q.imuAngularVelocityDPS.value, 0)
+        XCTAssertEqual(q.imuAngularVelocityDPS.coverageFraction, 1.0 / 3.0, accuracy: 1e-9)
+        let missing = provider.querySleepEpoch(expectedDeviceID: "gyro-test", sleepSessionID: "s",
+            epochStartUnix: Int(base) + 1, epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertNil(missing.imuAngularVelocityDPS.value)
+        XCTAssertEqual(missing.imuAngularVelocityDPS.confidence, .unavailable)
+        let live = provider.queryLiveMeasurement(expectedDeviceID: "gyro-test",
+            nowUnix: Int(base) + 3, liveIMU: railMotion)
+        XCTAssertNil(live.liveAngularVelocityDPS.value)
+        XCTAssertEqual(live.liveAngularVelocityDPS.coverageFraction, 0)
+        XCTAssertNotNil(live.liveMotionIntensityG.value)
+    }
+
+    func testV21RevisionIdentityAndMissingAccelerationDoNotInventStillness() throws {
+        let base: UInt32 = 1_796_000_000
+        let full = makeV21Frame(unix: base, seq: 1)
+        for route: UInt8 in [0x2B, 0x2F] {
+            var candidate = full
+            candidate[0] = route
+            XCTAssertNotNil(Gen5IMUBuffer.decode(candidate))
+            for revision: UInt8 in [0, 20, 22, 24, 28, 255] {
+                candidate[1] = revision
+                let outcome = Gen5IMUBuffer.decodeWithReason(candidate)
+                XCTAssertNil(outcome.record)
+                XCTAssertEqual(outcome.reason, "v21_wrong_revision_\(revision)")
+            }
+        }
+        var gyroOnly = makeV21Frame(unix: base + 1, seq: 2)
+        writeLE16(0, into: &gyroOnly, offset: 16)
+        var oneAccel = makeV21Frame(unix: base + 2, seq: 3)
+        writeLE16(1, into: &oneAccel, offset: 16)
+        let raw = try XCTUnwrap(Gen5IMUBuffer.decode(gyroOnly))
+        let live = NativeDeepTelemetry.Motion(raw)
+        XCTAssertNil(live.qualifiedCenteredAccelerationRMSG)
+        XCTAssertEqual(live.qualifiedAngularVelocityRMSDPS, 0)
+        let provider = PhysiologicalFeatureProvider.build(
+            deviceID: "imu-independent", archiveRevision: 1, hydrationGeneration: 1,
+            samples: [], deepFrames: [full, gyroOnly, oneAccel], clockReliable: true,
+            now: Date(timeIntervalSince1970: Double(base) + 3))
+        let query = provider.querySleepEpoch(expectedDeviceID: "imu-independent",
+            sleepSessionID: "s", epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertEqual(query.imuMovementIntensityG.value, 0)
+        XCTAssertEqual(query.imuMovementIntensityG.coverageFraction, 1.0 / 3.0, accuracy: 1e-9)
+        XCTAssertEqual(query.imuAngularVelocityDPS.coverageFraction, 1)
+        let missing = provider.querySleepEpoch(expectedDeviceID: "imu-independent",
+            sleepSessionID: "s", epochStartUnix: Int(base) + 1, epochEndUnixExclusive: Int(base) + 3)
+        XCTAssertNil(missing.imuMovementIntensityG.value)
+        XCTAssertEqual(missing.imuMovementIntensityG.coverageFraction, 0)
+        let liveQuery = provider.queryLiveMeasurement(expectedDeviceID: "imu-independent",
+            nowUnix: Int(base) + 2, liveIMU: live)
+        XCTAssertNil(liveQuery.liveMotionIntensityG.value)
+        XCTAssertEqual(liveQuery.liveMotionIntensityG.coverageFraction, 0)
+        XCTAssertEqual(liveQuery.liveAngularVelocityDPS.value, 0)
+    }
+
+    func testV21AccelerometerRailQualificationPersistsAndReplaysLegacyCache() throws {
+        let base: UInt32 = 1_796_000_000
+        let clean = makeV21Frame(unix: base, seq: 1)
+        var clipped = makeV21Frame(unix: base + 1, seq: 2)
+        writeLE16(0x8000, into: &clipped, offset: 20)
+        writeLE16(0x7FFF, into: &clipped, offset: 220)
+        writeLE16(0x7FFF, into: &clipped, offset: 22)
+        let raw = try XCTUnwrap(Gen5IMUBuffer.decode(clipped))
+        XCTAssertEqual(raw.accelRailSampleCount, 2)
+        XCTAssertNil(NativeDeepTelemetry.Motion(raw).qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(NativeDeepTelemetry.Motion(raw).features)
+        XCTAssertEqual(NativeDeepTelemetry.Motion(raw).qualifiedAngularVelocityRMSDPS, 0)
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(raw))
+        let summary = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: clipped))
+        XCTAssertEqual(summary.accelRailSampleCount, 2)
+        XCTAssertNil(summary.qualifiedCenteredAccelerationRMSG)
+        var legacy = summary
+        legacy.accelRailSampleCount = nil
+        let old = try JSONDecoder().decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+            from: JSONEncoder().encode(legacy))
+        XCTAssertNil(old.qualifiedCenteredAccelerationRMSG)
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(old, with: summary), summary)
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(summary, with: old), summary)
+        var wrong = summary
+        wrong.accelRailSampleCount = 0
+        XCTAssertTrue(PhysiologicalFeatureProvider.V21SecondSummary.merge(wrong, with: summary).hasConflictingFrames)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        _ = try db.commitRevisionEvidenceBatched(source: "rail-test", frames: [clean, clipped])
+        let rows = try db.imuSecondSummaries(source: "rail-test")
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.map(\.accelRailSampleCount), [0, 2])
+        XCTAssertEqual(rows.first?.qualifiedCenteredAccelerationRMSG, 0)
+        XCTAssertNil(rows.last?.qualifiedCenteredAccelerationRMSG)
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "rail-test", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [], clockReliable: true,
+            persistedIMUSummaries: rows, now: Date(timeIntervalSince1970: Double(base) + 3))
+        let query = provider.querySleepEpoch(expectedDeviceID: "rail-test", sleepSessionID: "rail",
+            epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 2)
+        XCTAssertEqual(query.imuMovementIntensityG.value, 0)
+        XCTAssertEqual(query.imuMovementIntensityG.coverageFraction, 0.5)
+        XCTAssertEqual(query.imuAngularVelocityDPS.coverageFraction, 1)
+    }
+
+    func testV21LegacySummaryRequiresRawRequalificationWithoutFalseConflict() throws {
+        let frame = makeV21Frame(unix: 1_796_000_000, seq: 1)
+        let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: frame))
+        var legacy = current
+        legacy.gyroRailSampleCount = nil
+        legacy.accelRailSampleCount = nil
+        // Encode an old cache shape; the optional quality field remains absent.
+        let data = try JSONEncoder().encode(legacy)
+        let reopened = try JSONDecoder().decode(PhysiologicalFeatureProvider.V21SecondSummary.self, from: data)
+        XCTAssertNil(reopened.qualifiedAngularVelocityRMSDPS)
+        XCTAssertNil(reopened.qualifiedCenteredAccelerationRMSG)
+        let upgraded = PhysiologicalFeatureProvider.V21SecondSummary.merge(reopened, with: current)
+        XCTAssertEqual(upgraded.gyroRailSampleCount, 0)
+        XCTAssertEqual(upgraded.accelRailSampleCount, 0)
+        XCTAssertEqual(upgraded.qualifiedCenteredAccelerationRMSG, 0)
+        XCTAssertEqual(upgraded.qualifiedAngularVelocityRMSDPS, 0)
+        XCTAssertFalse(upgraded.hasConflictingFrames)
+        legacy.hasConflictingFrames = true
+        let conflicted = PhysiologicalFeatureProvider.V21SecondSummary.merge(legacy, with: current)
+        XCTAssertTrue(conflicted.hasConflictingFrames)
+        XCTAssertNil(conflicted.qualifiedAngularVelocityRMSDPS)
+    }
+
+    func testV26QualifiedSleepCoverageMatchesWaveformEvidence() throws {
+        let start: UInt32 = 1_796_000_000
+        var frames: [[UInt8]] = []
+        for i in 0..<6 {
+            var b = [UInt8](repeating: 0, count: 76)
+            b[0] = 0x2F; b[1] = 26; b[2] = 0x80
+            writeLE32(UInt32(i), into: &b, offset: 3)
+            writeLE32(start + UInt32(i), into: &b, offset: 7)
+            writeLE32(100, into: &b, offset: 15)
+            b[74] = 1
+            for k in 0..<24 { writeLE16(1, into: &b, offset: 19 + k*2) }
+            switch i {
+            case 1: b[74] = 0
+            case 2: b.replaceSubrange(19..<67, with: [UInt8](repeating: 0, count: 48))
+            case 3: writeLE16(0x8000, into: &b, offset: 19)
+            case 4:
+                writeLE32(524287, into: &b, offset: 15)
+                b.replaceSubrange(19..<67, with: [UInt8](repeating: 0, count: 48))
+            case 5: b[2] = 0
+            default: break
+            }
+            frames.append(b)
+        }
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "v26-quality", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: frames, clockReliable: true,
+            now: Date(timeIntervalSince1970: Double(start) + 120))
+        XCTAssertEqual(provider.v26ByUnix.count, 6)
+        for (i, bytes) in frames.enumerated() {
+            let record = try XCTUnwrap(Gen5V26Record.decode(bytes))
+            let summary = try XCTUnwrap(provider.v26ByUnix[Int(start) + i])
+            XCTAssertEqual(summary.isClean25Hz, record.isClean25HzWaveform)
+            XCTAssertEqual(summary.isClean25Hz, i == 0)
+        }
+        let period = SleepPeriod(startUnix: Int(start), endUnix: Int(start) + 119,
+            quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let session = SleepSession.make(samples: [], period: period, timezoneIdentifier: "UTC")
+        let query = provider.querySleepSession(expectedDeviceID: "v26-quality", session: session)
+        XCTAssertEqual(query.v26Valid25HzCoverageFraction,
+            1 / Double(session.endUnix - session.startUnix), accuracy: 1e-9)
+    }
+
+    func testSleepSessionOpticalQualitySeparatesReceivedAndQualifiedCoverage() {
+        let start = 1_796_000_000
+        let period = SleepPeriod(startUnix: start, endUnix: start + 119,
+                                 quietFraction: 1, meanHR: 60, wakeEvents: 0)
+        let session = SleepSession.make(samples: [], period: period, timezoneIdentifier: "UTC")
+        func row(_ unix: Int, conflict: Bool = false, rate: UInt16 = 25) -> PhysiologicalFeatureProvider.V20SecondSummary {
+            .init(unix: unix, sampleRateHz: rate, activeBlockCount: 1,
+                  distinctEmitterConfigs: 1, validFraction: 1, saturatedSamples: 0,
+                  flatlineSlots: 0, hasClean25HzChannel: true, hasConflictingFrames: conflict)
+        }
+        let provider = PhysiologicalFeatureProvider.Snapshot(
+            deviceID: "optical-test", archiveRevision: 1, hydrationGeneration: 1,
+            builtAtUnix: start + 120, clockReliable: true, droppedImplausibleClockRecords: 0,
+            v18ByUnix: [:], imuByUnix: [:],
+            v20ByUnix: [start: row(start), start + 1: row(start + 1, conflict: true),
+                        start + 2: row(start + 2, rate: 50)],
+            v22ByUnix: [:], v26ByUnix: [:], ecgByUnix: [:],
+            v20RespiratoryBursts: [], v26RespiratoryBursts: [])
+        let query = provider.querySleepSession(expectedDeviceID: "optical-test", session: session)
+        let duration = Double(session.endUnix - session.startUnix)
+        XCTAssertEqual(query.v20CoverageFraction, 3 / duration, accuracy: 1e-9)
+        XCTAssertEqual(query.opticalSignalQuality.coverageFraction, 1 / duration, accuracy: 1e-9)
+        XCTAssertEqual(query.opticalSignalQuality.value, 1)
+        XCTAssertEqual(query.opticalSignalQuality.artifactStatus, .opticalSaturation)
+        XCTAssertEqual(query.opticalSignalQuality.confidence, .low)
+        XCTAssertEqual(query.opticalSignalQuality.observedAtUnix, start)
+        let daily = provider.queryDailyWindow(expectedDeviceID: "optical-test",
+            startUnix: session.startUnix, endUnixExclusive: session.endUnix)
+        XCTAssertEqual(daily.opticalQuality, query.opticalSignalQuality)
+        XCTAssertNil(daily.spo2CandidatePct.value)
+        XCTAssertEqual(daily.spo2CandidatePct.confidence, .unavailable)
+        let rejected = provider.queryDailyWindow(expectedDeviceID: "optical-test",
+            startUnix: start + 1, endUnixExclusive: start + 3)
+        XCTAssertNil(rejected.opticalQuality.value)
+        XCTAssertEqual(rejected.opticalQuality.coverageFraction, 0)
+        XCTAssertEqual(rejected.opticalQuality.confidence, .unavailable)
+        XCTAssertNil(rejected.opticalQuality.observedAtUnix)
+    }
+
     // MARK: - Phase 4: Sleep Staging V4 Shadow Qualification & Conservation
 
     func testSleepStagerV4CandidatesPreserveCanonicalV1AndDurationConservation() {
