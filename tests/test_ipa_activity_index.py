@@ -4,7 +4,8 @@ import unittest
 
 from tools.ipa_activity_index import (Image, adr_target, adjacent_reference_index,
                                       string_index, type_index, decode_function_starts,
-                                      direct_branch_target, function_start_index)
+                                      direct_branch_target, function_start_index,
+                                      sport_result_group)
 
 
 def fixture():
@@ -156,6 +157,44 @@ class IPAActivityIndexTests(unittest.TestCase):
     def test_absent_linker_metadata_is_not_inferred(self):
         result = function_start_index(Image(fixture()), [0x100001004])
         self.assertEqual(result, {"status": "function_starts_unavailable", "candidates": []})
+
+    def test_sport_result_groups_require_relevant_context(self):
+        self.assertIsNone(sport_result_group("Transport", ["confidence", "status"]))
+        self.assertIsNone(sport_result_group("SleepScore", ["confidence", "source"]))
+        self.assertIsNone(sport_result_group("AIChatFeatureFlags", ["autoActivityRecs"]))
+        self.assertEqual(sport_result_group("WorkoutEnvelope", ["sport_name", "start", "end"]),
+                         "sport_session_metadata")
+        self.assertEqual(sport_result_group("WorkoutEnvelope", ["sportId", "classificationConfidence"]),
+                         "sport_prediction_metadata")
+        self.assertEqual(sport_result_group("UnknownEnvelope", ["predictedSports"]),
+                         "sport_prediction_metadata")
+        self.assertEqual(sport_result_group("SportCatalog", ["sport_name"]),
+                         "sport_label_metadata")
+
+    def test_sport_result_census_resolves_unrelated_owner_and_exact_fields(self):
+        data = bytearray(fixture())
+        data[0x740:0x740+len(b"WorkoutEnvelope\0")] = b"WorkoutEnvelope\0"
+        data[0x790:0x790+len(b"sport_name\0")] = b"sport_name\0"
+        struct.pack_into("<I", data, 0x76c, 2)
+        struct.pack_into("<Iii", data, 0x77c, 0, 0, 0x2c)
+        data[0x7b0:0x7b0+len(b"score_state\0")] = b"score_state\0"
+        result = type_index(Image(bytes(data)), sport_results=True)
+        self.assertEqual(result["field_records_examined"], 2)
+        self.assertEqual(result["field_names_unresolved"], 0)
+        group = result["sport_result_groups"]["sport_session_metadata"]
+        self.assertEqual(group["total"], 1)
+        self.assertFalse(group["truncated"])
+        row = group["candidates"][0]
+        self.assertEqual(row["type_name"], "WorkoutEnvelope")
+        self.assertEqual([x["field"] for x in row["matched_fields"]], ["sport_name", "score_state"])
+        self.assertEqual(row["matched_fields"][1]["name_reference_va"], "0x100004084")
+        self.assertEqual(row["matched_fields"][1]["name_va"], "0x1000040b0")
+
+    def test_sport_result_mode_does_not_change_default_owner_census(self):
+        baseline = type_index(Image(fixture()))
+        expanded = type_index(Image(fixture()), sport_results=True)
+        self.assertNotIn("sport_result_groups", baseline)
+        self.assertEqual({k: v for k, v in expanded.items() if k != "sport_result_groups"}, baseline)
 
     def test_reject_malformed_header(self):
         with self.assertRaisesRegex(ValueError, "Mach-O"):
