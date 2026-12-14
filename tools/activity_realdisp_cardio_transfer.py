@@ -50,18 +50,22 @@ def read_windows(lines, subject):
             frames.clear()
 
 
-def load_realdisp(archive):
+def load_realdisp(archive, *, placement="ideal"):
+    if placement not in ("ideal", "self"):
+        raise ValueError("expected ideal or self placement")
     by_subject = {}
     with ZipFile(archive) as source:
         entries = Counter(source.namelist())
         for subject in SUBJECTS:
-            path = f"subject{subject}_ideal.log"
+            path = f"subject{subject}_{placement}.log"
             if entries[path] != 1:
                 raise ValueError(f"expected exactly one archive entry for {path}")
             with source.open(path) as log:
                 by_subject[subject] = list(read_windows(log, subject))
-            if not by_subject[subject]:
+            if placement == "ideal" and not by_subject[subject]:
                 raise ValueError(f"no eligible REALDISP windows in {path}")
+    if not any(by_subject.values()):
+        raise ValueError(f"no eligible REALDISP windows for {placement} placement")
     return by_subject
 
 

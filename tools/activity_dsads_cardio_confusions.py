@@ -50,7 +50,7 @@ class Score:
         )
 
 
-def load_archive(archive):
+def load_archive(archive, *, segments=SEGMENTS):
     """Read each fixed window once, with its archive path and bytes contributing to provenance."""
     windows = []
     seen = set()
@@ -58,7 +58,7 @@ def load_archive(archive):
         entries = Counter(source.namelist())
         for subject in SUBJECTS:
             for activity in ACTIVITIES:
-                for segment in SEGMENTS:
+                for segment in segments:
                     path = path_for(activity, subject, segment)
                     if entries[path] != 1:
                         raise ValueError(f"expected exactly one archive entry for {path}")
