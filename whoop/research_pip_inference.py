@@ -103,7 +103,8 @@ def _decoder(layer, biases, weights, values):
     return out
 
 
-def _infer(normalized, tensors, scratch_seed=None):
+def _infer_with_scratch(normalized, tensors, scratch_seed=None):
+    """Return output and modeled post-call scratch A/B, not measured RAM."""
     if len(normalized) != 25 or not all(math.isfinite(v) for v in normalized):
         raise ValueError("expected 25 finite normalized values")
     # The encoder starts each channel at destination index 1 (0x7cf0e)
@@ -125,9 +126,51 @@ def _infer(normalized, tensors, scratch_seed=None):
     for layer, (b, w) in zip(LAYERS[2:4], tensors[2:4]):
         values = _dense(layer, b, w, values)
     values = [values[t * 16 + c] for c in range(16) for t in range(6)]
-    for layer, (b, w) in zip(LAYERS[4:], tensors[4:]):
-        values = _decoder(layer, b, w, values)
-    return values
+    # 0x7d1f2: transpose dense-2 output from A into B.
+    scratch_b = values
+    b, w = tensors[4]
+    # 0x7d218/220: decoder-1 output and rectification overwrite A.
+    scratch_a = _decoder(LAYERS[4], b, w, scratch_b)
+    b, w = tensors[5]
+    # 0x7d24c/25a: decoder-2 writes caller output, not A or B.
+    result = _decoder(LAYERS[5], b, w, scratch_a)
+    return result, (scratch_a, scratch_b)
+
+
+def _infer(normalized, tensors, scratch_seed=None):
+    return _infer_with_scratch(normalized, tensors, scratch_seed)[0]
+
+
+def _sequence_probes(tensors):
+    """Compare uninterrupted candidate calls to per-call zeroed scratch.
+
+    This is one hypothetical lifecycle: no reset, other writer or interrupted
+    call between invocations. Do not interpret it as measured band behavior.
+    """
+    vectors = {"zero": [0.0] * 25, "impulse": [1.0] + [0.0] * 24,
+               "ramp": [i / 24 for i in range(25)]}
+    reports = {}
+    for name, order in (("repeated_zero", ("zero",) * 4),
+                        ("mixed", ("zero", "impulse", "ramp", "zero"))):
+        state = None
+        rows = []
+        for label in order:
+            values = vectors[label]
+            result, state = _infer_with_scratch(values, tensors, state)
+            baseline = _infer(values, tensors)
+            digest = hashlib.sha256(struct.pack("<24f", *result)).hexdigest()
+            baseline_digest = hashlib.sha256(struct.pack("<24f", *baseline)).hexdigest()
+            rows.append({"input": label, "output_sha256": digest,
+                         "zero_reset_output_sha256": baseline_digest,
+                         "differs_from_per_call_zero": digest != baseline_digest,
+                         "mathematical_mse": reference_mse(values, result),
+                         "post_call_scratch_sha256": [hashlib.sha256(struct.pack("<96f", *buf)).hexdigest()
+                                                     for buf in state]})
+        reports[name] = rows
+    return {"sequences": reports, "assumed_no_intervening_writes": True,
+            "initial_state": "zero_initialized_synthetic",
+            "physical_scratch_lifecycle_verified": False,
+            "bit_exact_inference_verified": False}
 
 
 def run_reference_probes(image: bytes) -> dict:
@@ -158,6 +201,7 @@ def run_reference_probes(image: bytes) -> dict:
     return {"inventory": inventory, "probes": probes,
             "probe_initial_scratch": "zero_initialized_synthetic",
             "seeded_scratch_sensitivity": sensitivity,
+            "consecutive_call_candidate": _sequence_probes(tensors),
             "encoder_boundary_schedule": [encoder_schedule(24, 8), encoder_schedule(12, 16)],
             "encoder_first_position_retained": True,
             "encoder_dot_crosses_input_channel": False,
