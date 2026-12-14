@@ -3,7 +3,8 @@ import struct
 import unittest
 
 from tools.ipa_activity_index import (Image, adr_target, adjacent_reference_index,
-                                      string_index, type_index)
+                                      string_index, type_index, decode_function_starts,
+                                      direct_branch_target, function_start_index)
 
 
 def fixture():
@@ -120,6 +121,41 @@ class IPAActivityIndexTests(unittest.TestCase):
         self.assertEqual(result["field_descriptors_incomplete"], 1)
         self.assertEqual(result["field_records_examined"], 0)
         self.assertEqual(result["field_owners_matched"], 0)
+
+    def test_linker_delta_table_and_malformed_data(self):
+        self.assertEqual(decode_function_starts(bytes.fromhex("802008000000"), 0x100000000),
+                         [0x100001000, 0x100001008])
+        for malformed in [b"\x80", b"\x01", b"\x00\x01", b"\xff"*10 + b"\x00"]:
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                decode_function_starts(malformed, 0x100000000)
+
+    def test_linker_function_candidates_without_ghidra_symbols(self):
+        data = bytearray(fixture())
+        old_command_size = struct.unpack_from("<I", data, 20)[0]
+        struct.pack_into("<II", data, 16, 2, old_command_size + 16)
+        struct.pack_into("<IIII", data, 32 + old_command_size,
+                         0x26, 16, 0x880, 6)
+        data[0x880:0x886] = bytes.fromhex("802008000000")
+        struct.pack_into("<IIII", data, 0x400, 0x94000002, 0xD503201F,
+                         0xD503201F, 0x17FFFFFD)
+        result = function_start_index(Image(bytes(data)),
+                                      [0x100001004, 0x10000100C, 0x100002080])
+        self.assertEqual(result["status"], "static_linker_candidates_only")
+        self.assertEqual(result["total_function_starts"], 2)
+        first, second, noncode = result["candidates"]
+        self.assertEqual(first["entry_candidate"], "0x100001000")
+        self.assertEqual(first["span_upper_bound"], "0x100001008")
+        self.assertFalse(first["exact_start"])
+        self.assertEqual(first["branches"], [{"instruction_va": "0x100001000",
+                                               "kind": "BL", "target_va": "0x100001008"}])
+        self.assertEqual(second["branches"], [{"instruction_va": "0x10000100c",
+                                                "kind": "B", "target_va": "0x100001000"}])
+        self.assertIsNone(noncode["entry_candidate"])
+        self.assertEqual(direct_branch_target(0x97FFFFFF, 0x1000), ("BL", 0xFFC))
+
+    def test_absent_linker_metadata_is_not_inferred(self):
+        result = function_start_index(Image(fixture()), [0x100001004])
+        self.assertEqual(result, {"status": "function_starts_unavailable", "candidates": []})
 
     def test_reject_malformed_header(self):
         with self.assertRaisesRegex(ValueError, "Mach-O"):
