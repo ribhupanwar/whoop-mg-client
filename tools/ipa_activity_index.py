@@ -254,7 +254,7 @@ GENERIC_RESULT_FIELDS = {
     "detected", "autodetected", "autoclassified", "classificationmethod",
 }
 SPORT_RESULT_TYPE_TERMS = (
-    "sport", "workoutclassification", "activityclassification",
+    "workoutclassification", "activityclassification",
     "activitydetection", "workoutdetection", "workoutprediction",
     "activityprediction", "detectedactivity", "autodetectedactivity",
     "activityentity", "workoutentity", "workoutresponse",
@@ -273,7 +273,9 @@ def sport_result_group(type_name, field_names):
     fields = {normalized_field(n) for n in field_names}
     name = normalized_field(type_name)
     labels = bool(fields & SPORT_FIELDS)
-    named = any(t in name for t in SPORT_RESULT_TYPE_TERMS)
+    # Do not match the substring "sport" inside an unrelated Transport type.
+    named = (name.startswith("sport") or "Sport" in type_name or
+             any(t in name for t in SPORT_RESULT_TYPE_TERMS))
     explicit = fields & SPORT_PREDICTION_FIELDS
     # Specific workout/sport terms are informative without a label;
     # generic confidence or detection flags require sport/workout context.
