@@ -349,6 +349,7 @@ final class BandLink: NSObject, ObservableObject {
     private var powerStateObserver: NSObjectProtocol?
     @Published private(set) var liveIMUTelemetry: NativeDeepTelemetry.Motion?
     @Published private(set) var liveIMURhythm = IMURhythmWindow()
+    private var liveR20PulseVerifier = V20MultiChannelPulseEvidence()
     @Published private(set) var dedicatedIMURaw: DedicatedIMURawRecord?
     @Published private(set) var gen5R10Candidate: Gen5R10RawCandidate?
     @Published private(set) var oxygenWindowEvidence: OxygenWindowEvidence?
@@ -5215,6 +5216,7 @@ final class BandLink: NSObject, ObservableObject {
             liveWorkoutSteps = nil
         }
         liveIMURhythm = IMURhythmWindow()
+        liveR20PulseVerifier = V20MultiChannelPulseEvidence()
         dedicatedIMURaw = nil
         gen5R10Candidate = nil
         passiveECG = nil
@@ -6524,6 +6526,13 @@ final class BandLink: NSObject, ObservableObject {
             || message.contains("peer removed pairing")
     }
 
+    static func isTransientRegistrationAuthentication(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == CBATTErrorDomain &&
+            (ns.code == CBATTError.insufficientAuthentication.rawValue ||
+             ns.code == CBATTError.insufficientEncryption.rawValue)
+    }
+
     private func isAuthenticationError(_ error: Error) -> Bool {
         let ns = error as NSError
         if ns.domain == CBATTErrorDomain {
@@ -6752,6 +6761,27 @@ final class BandLink: NSObject, ObservableObject {
               !historyCompletionFlushPending, !decodingHistoryBatch,
               historyDecoder?.hasPendingNotifications != true,
               peripheral == nil || historyRequestExchange?.isConfirmed == true else { return }
+        if let decoder = historyDecoder, decoder.hasTrailingBufferBytes, let writer = captureWriter {
+            let generation = historySyncGeneration
+            let link = connectionGeneration
+            let charID = BandUUID.data.uuidString.lowercased()
+            decoder.flushTruncated { [weak self, weak decoder, weak writer] result in
+                guard let self, let decoder, let writer, self.historyDecoder === decoder,
+                      self.captureWriter === writer, self.historySyncGeneration == generation,
+                      self.connectionGeneration == link else { return }
+                self.recordReassembly(result, channel: BandUUID.data, characteristicID: charID)
+                self.decodingHistoryBatch = true
+                for frame in result.frames {
+                    guard self.historyDecoder === decoder else { break }
+                    self.handleFrame(frame.bytes, uuid: BandUUID.data, captureNotificationTime: nil,
+                                     rawNotificationTime: nil, decodedHistory: frame)
+                }
+                self.decodingHistoryBatch = false
+                self.publishPipelineDiagnostics()
+                self.finishCompletedDrainIfReady()
+            }
+            return
+        }
         if peripheral != nil {
             if historyPersistenceStalled || transferIntegrityTracker.hasUnrecoverableMissing || sequenceGapCount > 0 {
                 recoverHistoryTransfer(reason: "completion arrived with incomplete history")
@@ -7769,12 +7799,18 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 self.recordReassembly(result, channel: uuid, characteristicID: charID)
                 let researchTime = researchWriter != nil && self.rawCaptureWriter === researchWriter ? time : nil
+                self.decodingHistoryBatch = true
                 for frame in result.frames {
                     guard self.historyDecoder === decoder else { break }
                     self.handleFrame(frame.bytes, uuid: uuid, captureNotificationTime: nil,
                                      rawNotificationTime: researchTime, decodedHistory: frame)
                 }
+                self.decodingHistoryBatch = false
                 self.publishPipelineDiagnostics()
+                // Completion may have arrived on a separate route while this
+                // notification was queued. Revisit the existing drain gate only
+                // after all decoded frames and integrity accounting are delivered.
+                self.finishCompletedDrainIfReady()
             }
             if !writer.acceptsWrites || !admitted || decoder.isUnderPressure || writer.pressure.high {
                 // Raw admission already ran. Stop while capacity remains and
@@ -7810,16 +7846,17 @@ final class BandLink: NSObject, ObservableObject {
             droppedBytesDelta: result.dropped,
             badFramesDelta: result.bad
         )
-        if channel == BandUUID.data, drainStartedAt != nil, result.dropped > 0 {
-            // The raw archive retains corrupt bytes. No affected burst can trim.
+        if channel == BandUUID.data, drainStartedAt != nil, (result.dropped > 0 || result.truncatedFrames > 0) {
+            // The raw archive retains corrupt or truncated bytes. No affected burst can trim.
             burstCorruptBytes = true
-            corruptFrameCount += result.bad
+            corruptFrameCount += max(result.bad, result.truncatedFrames)
             unknownRecordCount += result.unsupportedHeaders
             historyPersistenceStalled = true
             historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
-            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
+            let reason: QuarantineReason = result.truncatedFrames > 0 ? .truncatedPayload : .corruptFrames
+            ingestQuarantineLedger.recordUndecodedFrame(reason: reason)
             ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
-            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
+            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) truncated=\(result.truncatedFrames) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
         }
     }
 
@@ -7860,12 +7897,15 @@ final class BandLink: NSObject, ObservableObject {
         }
         var handledDataType = false
         // Reference-derived live optical route. The raw capture above has
-        // already received this frame; this is bounded aggregate evidence.
-        // Do not queue it for historical ACKs, archive hydration or scoring.
+        // already received this frame. Use a separate bounded live waveform
+        // verifier; never queue live R20 for historical ACKs or scored metrics.
         if uuid == BandUUID.data, type == 0x2B, inner.count >= 2, inner[1] == 20 {
             if let optical = Gen5V20Record.decodeLive(inner) {
-                pendingPipelineDiagnostics.recordLiveOptical(optical)
+                liveR20PulseVerifier.ingest(optical)
+                pendingPipelineDiagnostics.recordLiveOptical(optical, pulse: liveR20PulseVerifier)
             } else {
+                liveR20PulseVerifier.interruptLiveStream()
+                pendingPipelineDiagnostics.recordLiveOpticalInterruption(liveR20PulseVerifier)
                 pendingPipelineDiagnostics.recordRejected("type43_v20_invalid")
             }
             handledDataType = true
@@ -9099,6 +9139,10 @@ final class BandLink: NSObject, ObservableObject {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
     }
 
+    func feedHistoricalDataChunkForTesting(_ data: Data) {
+        handleChunk(data, uuid: BandUUID.data)
+    }
+
     /// Test seam for the real range-reply handler without a CoreBluetooth radio.
     /// It never sends a command or bypasses the production correlation gate.
     func armHistoryRangePreflightForTesting(sequence: UInt8, now: Date = Date()) {
@@ -9886,6 +9930,30 @@ extension BandLink: CBPeripheralDelegate {
                 return
             }
             restoredCCCDRearm.clearPending(characteristic.uuid)
+        }
+        // CoreBluetooth may report transient ATT security errors while the
+        // existing link negotiates encryption. Retry that exact CCCD before
+        // falling back to the established pairing/HELLO recovery.
+        if let error, !characteristic.isNotifying,
+           peripheral.state == .connected, !hrBondConfirmed, !handshakeStarted,
+           !helloBondProbe,
+           let delay = initialNotificationRegistration.retryAuthentication(
+               characteristic.uuid, transient: Self.isTransientRegistrationAuthentication(error)) {
+            subscribed.remove(characteristic.uuid)
+            discoveryGate.noteSubscriptionState(characteristic.uuid, isNotifying: false)
+            let generation = connectionGeneration
+            let link = linkGeneration
+            let uuid = characteristic.uuid
+            BLEDiagnosticLog.shared.log("initial CCCD transient authentication; retry in place uuid=\(uuid.uuidString)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak peripheral] in
+                guard let self, let peripheral, peripheral === self.peripheral,
+                      peripheral.state == .connected, self.connectionGeneration == generation,
+                      self.linkGeneration == link, !self.hrBondConfirmed,
+                      !self.handshakeStarted, !self.helloBondProbe,
+                      self.initialNotificationRegistration.pending == uuid else { return }
+                peripheral.setNotifyValue(true, for: characteristic)
+            }
+            return
         }
         let initialCallback = initialNotificationRegistration.complete(
             characteristic.uuid, notifying: error == nil && characteristic.isNotifying)

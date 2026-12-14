@@ -128,6 +128,24 @@ struct FrameReassemblerDiagnostics: Equatable {
     var bufferOverflows: Int = 0
     var fragmentedHeadersRecovered: Int = 0
     var scanStepLimitHits: Int = 0
+    var quarantinedFormat2Frames: Int = 0
+    var quarantinedFormat2Bytes: Int = 0
+    var truncatedFramesLost: Int = 0
+}
+
+enum Gen5ProtocolGates {
+    /// OpenStrap/protocol#109: reject non-historical (non-0x2F) packet types inside
+    /// a historical stream before revision-specific field decoders touch them.
+    static func isHistoricalPacket(_ inner: [UInt8]) -> Bool {
+        guard let first = inner.first else { return false }
+        return first == 0x2F
+    }
+
+    /// OpenStrap/protocol#103: Type 0x2B (43) realtime payload is not a valid 1 Hz HR
+    /// carrier; reject undersized (< 4 bytes) or non-0x2B frames from research decoders.
+    static func isValidRealtime43Packet(_ inner: [UInt8]) -> Bool {
+        inner.count >= 4 && inner[0] == 0x2B
+    }
 }
 
 final class FrameReassembler {
@@ -138,10 +156,21 @@ final class FrameReassembler {
     /// Bounded memory & scanning limits (WHOOP PacketStitcher hardening).
     let maxBufferBytes: Int
     let partialFrameTimeoutSeconds: TimeInterval
+    /// Minimum dwell time before giving up on a waiting incomplete header via
+    /// phantom-header resync. Prevents an intact multi-notification fragmented
+    /// frame that happens to contain an embedded CRC-valid payload slice from
+    /// being prematurely split before trailing fragments arrive.
+    let phantomGiveUpDelaySeconds: TimeInterval
     let maxScanStepsPerChunk: Int
+    /// OpenStrap/protocol#110: opt-in phantom-header give-up resync. When enabled, a
+    /// complete CRC-verified frame buffered behind an incomplete/phantom header is
+    /// recovered once the header stalls or flushes, and `truncatedFramesLost`
+    /// increments so callers refuse to trim the affected burst.
+    let giveUpTruncatedFrames: Bool
 
     private(set) var droppedBytes = 0
     private(set) var badFrames = 0
+    private(set) var truncatedFramesLost = 0
     // Header-CRC-valid unknown format observations only. Their length and
     // payload semantics are deliberately not interpreted as format 1.
     private(set) var unsupportedFormatHeaders = 0
@@ -150,11 +179,15 @@ final class FrameReassembler {
     init(
         maxBufferBytes: Int = 262_144,
         partialFrameTimeoutSeconds: TimeInterval = 12.0,
-        maxScanStepsPerChunk: Int = 8_192
+        phantomGiveUpDelaySeconds: TimeInterval = 2.0,
+        maxScanStepsPerChunk: Int = 8_192,
+        giveUpTruncatedFrames: Bool = false
     ) {
         self.maxBufferBytes = max(16_384, maxBufferBytes)
         self.partialFrameTimeoutSeconds = max(1.0, partialFrameTimeoutSeconds)
+        self.phantomGiveUpDelaySeconds = min(self.partialFrameTimeoutSeconds, max(0.2, phantomGiveUpDelaySeconds))
         self.maxScanStepsPerChunk = max(128, maxScanStepsPerChunk)
+        self.giveUpTruncatedFrames = giveUpTruncatedFrames
     }
 
     var pending: Int { buffer.count - cursor }
@@ -166,15 +199,21 @@ final class FrameReassembler {
     }
 
     func feed<Bytes: Collection>(_ chunk: Bytes, now: Date = Date()) -> [[UInt8]] where Bytes.Element == UInt8 {
+        var rescuedBeforeTimeout: [[UInt8]] = []
         // Recover from stalled truncated tail across a quiet gap so a malformed
         // partial header never blocks subsequent valid packets forever.
-        let previouslyPending = pending
-        if previouslyPending > 0, let started = pendingStartedAt,
+        if pending > 0, let started = pendingStartedAt,
            now.timeIntervalSince(started) >= partialFrameTimeoutSeconds {
-            diagnostics.droppedBytes += previouslyPending
-            droppedBytes += previouslyPending
-            diagnostics.partialTimeouts += 1
-            reset()
+            if giveUpTruncatedFrames {
+                rescuedBeforeTimeout = drainFrames(now: now, allowPhantomGiveUp: true)
+            }
+            let remainingPending = pending
+            if remainingPending > 0 {
+                diagnostics.droppedBytes += remainingPending
+                droppedBytes += remainingPending
+                diagnostics.partialTimeouts += 1
+                reset()
+            }
         }
 
         let currentPending = pending
@@ -194,7 +233,7 @@ final class FrameReassembler {
                 diagnostics.droppedBytes += chunk.count
                 droppedBytes += chunk.count
                 diagnostics.bufferOverflows += 1
-                return []
+                return rescuedBeforeTimeout
             }
         }
 
@@ -203,6 +242,33 @@ final class FrameReassembler {
         }
         buffer.append(contentsOf: chunk)
 
+        let allowGiveUp = giveUpTruncatedFrames && (pendingStartedAt.map {
+            now.timeIntervalSince($0) >= phantomGiveUpDelaySeconds
+        } ?? false)
+        let decoded = drainFrames(now: now, allowPhantomGiveUp: allowGiveUp)
+        return rescuedBeforeTimeout.isEmpty ? decoded : (rescuedBeforeTimeout + decoded)
+    }
+
+    /// Explicitly drain stalled truncated prefixes at end-of-burst or idle.
+    func flushTruncatedFrames(now: Date = Date()) -> [[UInt8]] {
+        drainFrames(now: now, allowPhantomGiveUp: giveUpTruncatedFrames)
+    }
+
+    /// Completion must report unresolved trailing bytes as an integrity loss.
+    /// The original bytes remain in the raw capture.
+    func discardUnresolvedCompletionTail() {
+        let remaining = pending
+        guard remaining > 0 else { return }
+        droppedBytes += remaining
+        badFrames += 1
+        truncatedFramesLost += 1
+        diagnostics.droppedBytes += remaining
+        diagnostics.badFrames += 1
+        diagnostics.truncatedFramesLost += 1
+        reset()
+    }
+
+    private func drainFrames(now: Date, allowPhantomGiveUp: Bool) -> [[UInt8]] {
         var frames: [[UInt8]] = []
         var scanSteps = 0
 
@@ -221,6 +287,39 @@ final class FrameReassembler {
             }
             let checksum = UInt16(buffer[start + 6]) | (UInt16(buffer[start + 7]) << 8)
             let headerCRCValid = BandChecksums.crc16Modbus(buffer[start..<(start + 6)]) == checksum
+            // The pinned 50.41.1.0 firmware has an inbound AA02 envelope
+            // with the same alignment and checksum boundaries as AA01.
+            // Only quarantine a fully CRC-verified envelope: never emit its
+            // payload (or scan for embedded AA01 records within it). Keep the
+            // normal dropped/bad counters so history cannot acknowledge it.
+            if buffer[start + 1] == 0x02, headerCRCValid,
+               buffer[start + 4] == 1, buffer[start + 5] == 0,
+               let declared = Gen5Frame.declaredLength(buffer[start..<(start + 4)]),
+               Gen5Frame.isValidDeclaredLength(declared) {
+                let total = Gen5Frame.headerLength + declared
+                if buffer.count - cursor < total { break }
+                let tail = start + total - 4
+                let stored = UInt32(buffer[tail])
+                    | (UInt32(buffer[tail + 1]) << 8)
+                    | (UInt32(buffer[tail + 2]) << 16)
+                    | (UInt32(buffer[tail + 3]) << 24)
+                if BandChecksums.crc32(buffer[(start + Gen5Frame.headerLength)..<tail]) == stored {
+                    cursor += total
+                    unsupportedFormatHeaders += 1
+                    diagnostics.unsupportedFormatHeaders += 1
+                    diagnostics.observedUnsupportedFormats.insert(0x02)
+                    diagnostics.quarantinedFormat2Frames += 1
+                    diagnostics.quarantinedFormat2Bytes += total
+                    droppedBytes += total
+                    diagnostics.droppedBytes += total
+                    badFrames += 1
+                    diagnostics.badFrames += 1
+                    pendingStartedAt = (buffer.count - cursor) > 0 ? now : nil
+                    continue
+                }
+                // Invalid payload CRC: do not trust the advertised boundary.
+                diagnostics.payloadCRCFailures += 1
+            }
             guard buffer[start + 1] == Gen5Frame.format else {
                 if headerCRCValid {
                     unsupportedFormatHeaders += 1
@@ -255,7 +354,20 @@ final class FrameReassembler {
                 diagnostics.badFrames += 1
                 continue
             }
-            if buffer.count - cursor < total { break }
+            if buffer.count - cursor < total {
+                if allowPhantomGiveUp, let nextOffset = completeFrameOffsetWithinPending() {
+                    cursor += nextOffset
+                    droppedBytes += nextOffset
+                    badFrames += 1
+                    truncatedFramesLost += 1
+                    diagnostics.droppedBytes += nextOffset
+                    diagnostics.badFrames += 1
+                    diagnostics.truncatedFramesLost += 1
+                    pendingStartedAt = (buffer.count - cursor) > 0 ? now : nil
+                    continue
+                }
+                break
+            }
             let candidate = buffer[cursor..<(cursor + total)]
             switch Gen5Frame.parseChecked(candidate) {
             case .success(let inner):
@@ -275,7 +387,11 @@ final class FrameReassembler {
         }
 
         if cursor == buffer.count {
-            buffer.removeAll(keepingCapacity: true)
+            if buffer.capacity > 16_384 {
+                buffer = []
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
             cursor = 0
             pendingStartedAt = nil
         } else if cursor >= 4096 || (cursor >= 512 && cursor > buffer.count / 2) {
@@ -283,5 +399,47 @@ final class FrameReassembler {
             cursor = 0
         }
         return frames
+    }
+
+    /// Bounded scan starting at `k = 1` inside the pending span for a complete
+    /// valid Gen5 frame (passing both CRC-16-MODBUS header and CRC-32 payload).
+    /// Only triggers when `buffer.count - cursor < total`; an intact waiting
+    /// fragmented frame contains only its own incomplete bytes and cannot yield
+    /// a valid 48-bit-CRC-verified trailing frame inside `maxScanStepsPerChunk`.
+    private func completeFrameOffsetWithinPending() -> Int? {
+        let count = buffer.count - cursor
+        guard count > Gen5Frame.headerLength + 4 else { return nil }
+        let maxOffset = min(count - Gen5Frame.headerLength - 4, maxScanStepsPerChunk)
+        guard maxOffset >= 1 else { return nil }
+        for k in 1...maxOffset {
+            let idx = cursor + k
+            guard buffer[idx] == Gen5Frame.startOfFrame,
+                  buffer[idx + 1] == Gen5Frame.format || buffer[idx + 1] == 0x02 else { continue }
+            let headerEnd = idx + Gen5Frame.headerLength
+            let storedCRC = UInt16(buffer[idx + 6]) | (UInt16(buffer[idx + 7]) << 8)
+            guard BandChecksums.crc16Modbus(buffer[idx..<(idx + 6)]) == storedCRC,
+                  let declared = Gen5Frame.declaredLength(buffer[idx..<headerEnd]),
+                  Gen5Frame.isValidDeclaredLength(declared) else { continue }
+            let total = Gen5Frame.headerLength + declared
+            if buffer[idx + 1] == 0x02 {
+                guard buffer[idx + 4] == 1, buffer[idx + 5] == 0 else { continue }
+                // Never rescue a nested format-1 candidate through an incomplete opaque envelope.
+                guard k + total <= count else { return nil }
+                let tail = idx + total - 4
+                let stored = UInt32(buffer[tail])
+                    | (UInt32(buffer[tail + 1]) << 8)
+                    | (UInt32(buffer[tail + 2]) << 16)
+                    | (UInt32(buffer[tail + 3]) << 24)
+                if BandChecksums.crc32(buffer[(idx + Gen5Frame.headerLength)..<tail]) == stored {
+                    return k // drainFrames quarantines the whole envelope
+                }
+                continue
+            }
+            guard k + total <= count else { continue }
+            if case .success = Gen5Frame.parseChecked(buffer[idx..<(idx + total)]) {
+                return k
+            }
+        }
+        return nil
     }
 }
