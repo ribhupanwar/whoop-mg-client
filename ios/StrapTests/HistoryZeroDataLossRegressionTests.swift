@@ -422,6 +422,8 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             XCTAssertEqual(band.packetGapCount, 1)
             XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 1)
             XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 1)
+            XCTAssertTrue(band.incompleteHistoryReason?.contains("#102") == true)
+            XCTAssertFalse(band.incompleteHistoryReason?.contains("#101") == true)
             if richer {
                 XCTAssertEqual(band.richerRetransmissionCount, 1)
             } else {
@@ -458,11 +460,52 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base + 1, revision: 26))
         XCTAssertEqual(band.sequenceGapCount, 1)
         XCTAssertEqual(band.packetGapCount, 1)
+        XCTAssertTrue(band.incompleteHistoryReason?.contains("#102") == true)
+        XCTAssertFalse(band.incompleteHistoryReason?.contains("#101") == true)
         band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base + 2))
         XCTAssertEqual(band.sequenceGapCount, 0)
         XCTAssertEqual(band.packetGapCount, 0)
         XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 2)
         XCTAssertNil(band.incompleteHistoryReason)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+    }
+
+    func testBandLinkKeepsTransferFailureReasonWhenSequenceGapsChange() throws {
+        let captures = directory.appendingPathComponent("reason-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("SEQUENCE-REASON-TEST")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart, 0])
+        var end = [UInt8](repeating: 0, count: 21)
+        end[0] = BandPacket.metadata
+        end[2] = BandPacket.historyEnd
+        for i in 0..<4 {
+            end[3 + i] = UInt8(truncatingIfNeeded: UInt32(base) >> (8 * i))
+        }
+        end[9] = 10
+        for i in 0..<8 { end[13 + i] = UInt8(0xB0 + i) }
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertEqual(band.missingPacketCount, 10)
+        let transferReason = try XCTUnwrap(band.incompleteHistoryReason)
+        XCTAssertFalse(transferReason.hasPrefix("Unresolved sequence gap(s): "))
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart, 0])
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 100, unix: base))
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 103, unix: base + 3))
+        XCTAssertEqual(band.sequenceGapCount, 2)
+        XCTAssertEqual(band.packetGapCount, 12)
+        XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base + 1))
+        XCTAssertEqual(band.sequenceGapCount, 1)
+        XCTAssertEqual(band.packetGapCount, 11)
+        XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base + 2))
+        XCTAssertEqual(band.sequenceGapCount, 0)
+        XCTAssertEqual(band.packetGapCount, 10)
+        XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        XCTAssertTrue(band.hasIncompleteHistoryForContract)
         XCTAssertFalse(band.commandEmissionLogForTesting.contains {
             $0.opcode == BandCommand.historicalDataResult.rawValue
         })

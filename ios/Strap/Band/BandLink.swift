@@ -7696,9 +7696,12 @@ final class BandLink: NSObject, ObservableObject {
             if newGapCount > previousGapCount {
                 hasIncompleteHistory = true
                 UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+            }
+            let hasSequenceReason = incompleteHistoryReason?.hasPrefix("Unresolved sequence gap(s): ") == true
+            if newGapCount > 0, incompleteHistoryReason == nil || hasSequenceReason {
                 incompleteHistoryReason = recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
             } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0,
-                      incompleteHistoryReason?.hasPrefix("Unresolved sequence gap(s): ") == true {
+                      hasSequenceReason {
                 incompleteHistoryReason = nil
             }
             BLEDiagnosticLog.shared.log("history sequence gapCount=\(sequenceGapCount) recovered=\(recordDedupTracker.recoveredGapCount) idx=\(recordIndex)")
