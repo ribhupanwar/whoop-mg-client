@@ -197,7 +197,8 @@ function newSelfTest(){
  ensure(f.count===1&&f.selected[0]===base+32,"follow-up selection");
  return 5;
 }
-function auditResult(bytes){
+function auditResult(bytes, targets=TARGETS, format="STRAP_WAD_RESULT_TRACE_V35"){
+ ensure(Object.keys(targets).length>0&&Object.keys(targets).length<=64,"invalid target count");
  const {text,starts}=readLayout(bytes);
  const body=bytes.subarray(text.off,text.off+text.len);
  const im=image(bytes),cache=new Map();
@@ -208,10 +209,10 @@ function auditResult(bytes){
   }
   return cache.get(address);
  }
- const fixed=Object.entries(TARGETS).map(([label,entry])=>({label,...resultSpan(body,text.va,starts,entry,resolveImport)}));
- const frontier=selectFollowups(fixed,starts,text.va+body.length,new Set(Object.values(TARGETS)),24);
+ const fixed=Object.entries(targets).map(([label,entry])=>({label,...resultSpan(body,text.va,starts,entry,resolveImport)}));
+ const frontier=selectFollowups(fixed,starts,text.va+body.length,new Set(Object.values(targets)),24);
  const followups=frontier.selected.map(entry=>resultSpan(body,text.va,starts,entry,resolveImport));
- return {format:"STRAP_WAD_RESULT_TRACE_V35",program_sha256:SHA,function_starts:starts.length,fixed,followups,followup_candidates:frontier.count,followup_cap:24,exact_reference_candidates:scanText(body,text.va,starts,TARGETS),scope:"Static linker spans and direct classic imported symbols only. No runtime call, witness role, server implementation, or classifier established by this report alone."};
+ return {format,program_sha256:SHA,function_starts:starts.length,fixed,followups,followup_candidates:frontier.count,followup_cap:24,exact_reference_candidates:scanText(body,text.va,starts,targets),scope:"Static linker spans and direct classic imported symbols only. No runtime call, witness role, server implementation, or classifier established by this report alone."};
 }
 if(require.main===module){
  if(process.argv.length===3&&process.argv[2]==="--self-test"){console.log(JSON.stringify({fixtureGroupsPassed:newSelfTest()}));}
@@ -223,3 +224,5 @@ if(require.main===module){
   console.log(JSON.stringify(auditResult(bytes),null,2));
  }
 }
+
+module.exports={auditResult,newSelfTest};
