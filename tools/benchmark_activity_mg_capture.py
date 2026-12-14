@@ -11,6 +11,7 @@ import struct
 import zlib
 
 from whoop.accuracy.activity_hybrid import qualified_r21_features
+from whoop.accuracy.r21_continuity import audit_live_r21_continuity
 
 CHANNELS = {"fd4b0003_cmd", "fd4b0004_evt", "fd4b0005_data"}
 
@@ -96,6 +97,7 @@ def report(rows):
             next_start = i+10
     types = Counter(b[0] for _, b in frames)
     return {"crc_valid_frames": len(frames), "live_r21_frames": len(blocks),
+            "strict_input_continuity": audit_live_r21_continuity(blocks),
             "historical_v18_frames": sum(b[:2] == b"\x2f\x12" for _, b in frames),
             "type51_frames": types[51], "type52_frames": types[52],
             "accel_vectors": sum(a for a, _ in counts), "gyro_vectors": sum(g for _, g in counts),
