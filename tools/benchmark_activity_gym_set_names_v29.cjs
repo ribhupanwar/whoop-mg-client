@@ -16,14 +16,53 @@ function describe(windows,event){
   return [...center,...spread];
 }
 
-function trainingRows(original){
+// V31: full observed set sequence, not pooled independent window features.
+// Lags are downsampled uLift positions, not assumed MG seconds. Retain raw
+// orientation and amplitude plus phase-independent recurrence and axis coupling.
+function describeTemporal(windows,event){
+  const selected=windows.filter(w=>w.block===event.block&&w.start>=event.start&&w.end<=event.end);
+  if(selected.length<2||selected.length>256||selected.some((w,i)=>
+    !Number.isSafeInteger(w.start)||w.end-w.start!==249||!w.v||w.v.length!==75||
+    !Array.from(w.v).every(Number.isFinite)||(i>0&&w.start!==selected[i-1].end+1)))return null;
+  const axes=Array.from({length:4},()=>[]);
+  for(const w of selected)for(let i=0;i<25;i++){
+    const x=w.v[3*i],y=w.v[3*i+1],z=w.v[3*i+2];
+    axes[0].push(x);axes[1].push(y);axes[2].push(z);axes[3].push(Math.hypot(x,y,z));
+  }
+  const n=axes[0].length,centers=axes.map(mean);
+  const rms=axes.map((a,j)=>Math.sqrt(mean(a.map(x=>(x-centers[j])**2))));
+  if(!rms.every(Number.isFinite)||Math.hypot(...rms.slice(0,3))<=1e-9)return null;
+  const unit=axes.map((a,j)=>a.map(x=>rms[j]>1e-9?(x-centers[j])/rms[j]:0));
+  const corr=(a,b,lag)=>{
+    let ab=0,aa=0,bb=0;
+    for(let i=lag;i<n;i++){const x=a[i-lag],y=b[i];ab+=x*y;aa+=x*x;bb+=y*y;}
+    return aa>1e-12&&bb>1e-12?Math.max(-1,Math.min(1,ab/Math.sqrt(aa*bb))):0;
+  };
+  const out=[];
+  for(let j=0;j<4;j++){
+    const a=unit[j],d=a.slice(1).map((x,i)=>x-a[i]);
+    const speed=Math.sqrt(mean(d.map(x=>x*x)));
+    const jerk=Math.sqrt(mean(d.slice(1).map((x,i)=>(x-d[i])**2)));
+    out.push(centers[j],Math.log1p(rms[j]),speed,jerk);
+    for(const lag of [2,5,10,15,20,30,40])out.push(corr(a,a,lag));
+  }
+  // Relative phase / lead-lag asymmetry between directional and magnitude
+  // channels helps distinguish a dip-drive from a more isolated press.
+  for(let i=0;i<4;i++)for(let j=i+1;j<4;j++){
+    out.push(corr(unit[i],unit[j],0));
+    for(const lag of [5,15])out.push(corr(unit[i],unit[j],lag)-corr(unit[j],unit[i],lag));
+  }
+  return out.every(Number.isFinite)?out:null;
+}
+
+function trainingRows(original,descriptor=describe){
   return original.filter(s=>TRAIN.includes(s.id)).flatMap(s=>s.truth
     .filter(t=>t.block===t.endBlock&&TARGETS.includes(t.label))
-    .map(t=>({id:s.id,truth:t.label,v:describe(s.windows,t)}))
+    .map(t=>({id:s.id,truth:t.label,v:descriptor(s.windows,t)}))
     .filter(r=>r.v!==null));
 }
 
-function predictedRows(sessions,policy,labeler,setName){
+function predictedRows(sessions,policy,labeler,setName,descriptor=describe){
   return sessions.map(s=>{
     const windows=s.windows.map(w=>({...w,work:(1-policy.mix)*w.work14+policy.mix*w.work15}));
     const {events,coverage}=decodeSets(windows,policy);
@@ -33,7 +72,7 @@ function predictedRows(sessions,policy,labeler,setName){
     const matched=new Map(pairs.map(q=>[q.i,truth[q.j].label]));
     return {id:s.id,truth:truth.map(t=>t.label),matched:pairs.length,
       rows:events.map((e,i)=>({id:s.id,truth:matched.get(i)??null,
-        baseline:setName(windows,e,labeler,policy.exit),v:describe(windows,e)}))};
+        baseline:setName(windows,e,labeler,policy.exit),v:descriptor(windows,e)}))};
   });
 }
 
@@ -124,7 +163,7 @@ function report(sessions,model){
   return out;
 }
 
-function run(original,development,calibrationDevelopment=[]){
+function run(original,development,calibrationDevelopment=[],descriptor=describe){
   if(original.length!==10||new Set(original.map(s=>s.id)).size!==10||
      original.some(s=>s.id<1||s.id>10)||new Set(development.map(s=>s.id)).size!==development.length||
      development.some(s=>s.id<16||s.id>20)||
@@ -141,32 +180,32 @@ function run(original,development,calibrationDevelopment=[]){
   const policy=fusion.chooseSets(cal,{mix:1,...m.policy}).policy;
   const naming=fusion.fitName(cal).policy;
   const name=w=>fusion.nameLabel(w,naming);
-  const training=trainingRows(original);
+  const training=trainingRows(original,descriptor);
   const ids=calibrationDevelopment.length?EXPANDED_CAL:CAL;
   const fitSessions=cal.concat(fusion.scores(calibrationDevelopment,m,p.threshold));
-  const c=predictedRows(fitSessions,policy,name,setName);
+  const c=predictedRows(fitSessions,policy,name,setName,descriptor);
   const calRows=c.flatMap(s=>s.rows);
   const model=fitFallback(training,calRows,ids);
   const potential=Object.fromEntries(TARGETS.map(y=>{
     const rows=calRows.filter(r=>r.truth===y&&r.baseline===null&&r.v!==null);
     return [y,{sets:rows.length,participants:new Set(rows.map(r=>r.id)).size}];
   }));
-  const score=s=>predictedRows(fusion.scores(s,m,p.threshold),policy,name,setName);
-  return {scope:"V29 set-level fallback, prior observed development only; no MG accuracy or promotion",
+  const score=s=>predictedRows(fusion.scores(s,m,p.threshold),policy,name,setName,descriptor);
+  return {scope:descriptor===describeTemporal?"V31 temporal set-level fallback, prior observed development only; no MG accuracy or promotion":"V29 set-level fallback, prior observed development only; no MG accuracy or promotion",
     training:training.length,trainingParticipants:Object.fromEntries(TARGETS.map(y=>[y,new Set(training.filter(r=>r.truth===y).map(r=>r.id)).size])),
     calibration:{...report(c,model)},selection:{k:model.k,labels:model.labels,gates:model.gates,calibrationRescued:model.calibrationRescued,calibrationIds:ids,potential},
     policy,namingMode:naming.mode,original:report(score(original.filter(s=>TEST.includes(s.id))),model),
     development:report(score(development),model)};
 }
 
-module.exports={describe,trainingRows,predictedRows,fitFallback,predict,report,run};
+module.exports={describe,describeTemporal,trainingRows,predictedRows,fitFallback,predict,report,run};
 if(require.main===module){
   const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
   const {entries,parseSession}=require("./benchmark_activity_gym_pilot.cjs");
   const {selectFresh}=require("./benchmark_activity_gym_fresh.cjs");
-  const root=process.argv[2],expanded=process.argv[3]==="--expanded-calibration";
-  if(!root||!(process.argv.length===3||(process.argv.length===4&&expanded)))
-    throw Error("usage: node tools/benchmark_activity_gym_set_names_v29.cjs DATA_ROOT [--expanded-calibration]");
+  const root=process.argv[2],flags=process.argv.slice(3),expanded=flags.includes("--expanded-calibration"),temporal=flags.includes("--temporal");
+  if(!root||new Set(flags).size!==flags.length||flags.some(x=>!["--expanded-calibration","--temporal"].includes(x))||(temporal&&!expanded))
+    throw Error("usage: node tools/benchmark_activity_gym_set_names_v29.cjs DATA_ROOT [--expanded-calibration] [--temporal (requires expanded calibration)]");
   let verifiedBlobs=0;
   function load(p,sha,id){
     const b=fs.readFileSync(path.join(root,p));
@@ -177,5 +216,5 @@ if(require.main===module){
   const selected=selectFresh(require("./activity_gym_ulift_manifest.json"),entries);
   const dev=selected.filter(s=>s.id>=16).map(s=>load(s.path,s.sha,s.id));
   const extra=expanded?selected.filter(s=>s.id>=11&&s.id<=15).map(s=>load(s.path,s.sha,s.id)):[];
-  console.log(JSON.stringify({verifiedBlobs,...run(original,dev,extra)},null,2));
+  console.log(JSON.stringify({verifiedBlobs,...run(original,dev,extra,temporal?describeTemporal:describe)},null,2));
 }
