@@ -49,15 +49,19 @@ def read_timeline(lines, subject):
 
 
 def load_timelines(archive):
+    return load_named_timelines(archive, {subject: (subject, f"subject{subject}_self.log")
+                                         for subject in REALDISP_SUBJECTS})
+
+
+def load_named_timelines(archive, sessions):
     out = {}
     with ZipFile(archive) as source:
         entries = Counter(source.namelist())
-        for subject in REALDISP_SUBJECTS:
-            path = f"subject{subject}_self.log"
+        for key, (subject, path) in sessions.items():
             if entries[path] != 1:
                 raise ValueError(f"expected exactly one archive entry for {path}")
             with source.open(path) as log:
-                out[subject] = list(read_timeline(log, subject))
+                out[key] = list(read_timeline(log, subject))
     if not any(out.values()):
         raise ValueError("no complete REALDISP timelines")
     return out
