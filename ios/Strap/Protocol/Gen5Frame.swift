@@ -128,6 +128,8 @@ struct FrameReassemblerDiagnostics: Equatable {
     var bufferOverflows: Int = 0
     var fragmentedHeadersRecovered: Int = 0
     var scanStepLimitHits: Int = 0
+    var quarantinedFormat2Frames: Int = 0
+    var quarantinedFormat2Bytes: Int = 0
 }
 
 final class FrameReassembler {
@@ -221,6 +223,39 @@ final class FrameReassembler {
             }
             let checksum = UInt16(buffer[start + 6]) | (UInt16(buffer[start + 7]) << 8)
             let headerCRCValid = BandChecksums.crc16Modbus(buffer[start..<(start + 6)]) == checksum
+            // The pinned 50.41.1.0 firmware has an inbound AA02 envelope
+            // with the same alignment and checksum boundaries as AA01.
+            // Only quarantine a fully CRC-verified envelope: never emit its
+            // payload (or scan for embedded AA01 records within it). Keep the
+            // normal dropped/bad counters so history cannot acknowledge it.
+            if buffer[start + 1] == 0x02, headerCRCValid,
+               buffer[start + 4] == 1, buffer[start + 5] == 0,
+               let declared = Gen5Frame.declaredLength(buffer[start..<(start + 4)]),
+               Gen5Frame.isValidDeclaredLength(declared) {
+                let total = Gen5Frame.headerLength + declared
+                if buffer.count - cursor < total { break }
+                let tail = start + total - 4
+                let stored = UInt32(buffer[tail])
+                    | (UInt32(buffer[tail + 1]) << 8)
+                    | (UInt32(buffer[tail + 2]) << 16)
+                    | (UInt32(buffer[tail + 3]) << 24)
+                if BandChecksums.crc32(buffer[(start + Gen5Frame.headerLength)..<tail]) == stored {
+                    cursor += total
+                    unsupportedFormatHeaders += 1
+                    diagnostics.unsupportedFormatHeaders += 1
+                    diagnostics.observedUnsupportedFormats.insert(0x02)
+                    diagnostics.quarantinedFormat2Frames += 1
+                    diagnostics.quarantinedFormat2Bytes += total
+                    droppedBytes += total
+                    diagnostics.droppedBytes += total
+                    badFrames += 1
+                    diagnostics.badFrames += 1
+                    pendingStartedAt = (buffer.count - cursor) > 0 ? now : nil
+                    continue
+                }
+                // Invalid payload CRC: do not trust the advertised boundary.
+                diagnostics.payloadCRCFailures += 1
+            }
             guard buffer[start + 1] == Gen5Frame.format else {
                 if headerCRCValid {
                     unsupportedFormatHeaders += 1

@@ -295,7 +295,8 @@ final class NativeBandUtilizationTests: XCTestCase {
         bytes[19] = 0xFF; bytes[20] = 0x7F
         let dual = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
         XCTAssertEqual(dual.windows.map(\.firstADC), [10, 20])
-        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [25, 25])
+        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertEqual(dual.windows.map(\.unassignedTrailingWordRaw), [0, 0])
         XCTAssertEqual(dual.windows[0].firstAmbiguousIndex, 1)
         bytes[13] = 5; bytes[15] = 42; bytes[23] = 8; bytes[81] = 1; bytes[143] = 99
         let pip = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)

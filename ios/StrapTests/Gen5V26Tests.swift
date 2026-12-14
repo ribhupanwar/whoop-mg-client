@@ -17,6 +17,46 @@ final class Gen5V26Tests: XCTestCase {
         XCTAssertNil(V18Decoder.decode(bytes))
     }
 
+    func testV26WriterBoundsAndQualifiedCoverage() throws {
+        var bytes = [UInt8](repeating: 0, count: 76)
+        bytes[0] = 0x2F; bytes[1] = 26; bytes[2] = 0x80; bytes[74] = 1
+        bytes[15] = 100
+        for i in 0..<24 { bytes[19 + 2*i] = 1 }
+        let good = try XCTUnwrap(Gen5V26Record.decode(bytes))
+        XCTAssertTrue(good.isClean25HzWaveform)
+        XCTAssertTrue(good.writerStateFieldCompatible)
+        XCTAssertEqual(good.reconstruction.unambiguousPrefixCount, 25)
+        var bad = bytes
+        bad[74] = 0
+        XCTAssertFalse(try XCTUnwrap(Gen5V26Record.decode(bad)).isClean25HzWaveform)
+        bad = bytes; bad[2] = 0
+        XCTAssertFalse(try XCTUnwrap(Gen5V26Record.decode(bad)).isClean25HzWaveform)
+        bad = bytes
+        bad.replaceSubrange(19..<67, with: [UInt8](repeating: 0, count: 48))
+        XCTAssertFalse(try XCTUnwrap(Gen5V26Record.decode(bad)).isClean25HzWaveform)
+        bad = bytes; bad.replaceSubrange(15..<19, with: [255, 255, 7, 0])
+        let rail = try XCTUnwrap(Gen5V26Record.decode(bad))
+        XCTAssertEqual(rail.reconstruction.railCodeCount, 1)
+        XCTAssertEqual(rail.reconstruction.outOfRangeCount, 24)
+        XCTAssertFalse(rail.isClean25HzWaveform)
+        for value: UInt16 in [0x8000, 0x7FFF] {
+            bad = bytes
+            bad[29] = UInt8(truncatingIfNeeded: value); bad[30] = UInt8(value >> 8)
+            let clipped = try XCTUnwrap(Gen5V26Record.decode(bad))
+            XCTAssertEqual(clipped.opticalDeltas.count, 24)
+            XCTAssertEqual(clipped.reconstruction.codes.count, 25)
+            XCTAssertEqual(clipped.reconstruction.unambiguousPrefixCount, 6)
+            XCTAssertFalse(clipped.isClean25HzWaveform)
+            let diagnostic = NativeDeepTelemetry.PIP(clipped)
+            XCTAssertFalse(diagnostic.clean25HzWaveform)
+            XCTAssertEqual(diagnostic.unambiguousPrefixCount, 6)
+        }
+        bad = bytes; bad[73] = 4; bad[75] = 0xAA
+        let retained = try XCTUnwrap(Gen5V26Record.decode(bad))
+        XCTAssertFalse(retained.writerStateFieldCompatible)
+        XCTAssertEqual(NativeDeepTelemetry.PIP(retained).alignedTailByte, 0xAA)
+    }
+
     func testTruncatedAndWrongVersionRejected() {
         var bytes = [UInt8](repeating: 0, count: 76)
         bytes[0] = 0x2F
