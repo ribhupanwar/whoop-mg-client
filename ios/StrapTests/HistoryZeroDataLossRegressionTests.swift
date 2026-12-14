@@ -387,6 +387,87 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         }
     }
 
+    private func makeSequencePublicationFixture(
+        index: UInt32, unix: Int, revision: UInt8 = 18, hr: UInt8 = 62
+    ) -> [UInt8] {
+        var inner = [UInt8](repeating: 0, count: revision == 26 ? 76 : 112)
+        inner[0] = 0x2F
+        inner[1] = revision
+        inner[2] = 0x80
+        for i in 0..<4 {
+            inner[3 + i] = UInt8(truncatingIfNeeded: index >> (8 * i))
+            inner[7 + i] = UInt8(truncatingIfNeeded: UInt32(unix) >> (8 * i))
+        }
+        if revision == 18 { inner[14] = hr }
+        return inner
+    }
+
+    func testBandLinkPublishesRecoveredGapForSameSlotDuplicateAndRicherRetransmission() throws {
+        for richer in [false, true] {
+            let subdirectory = directory.appendingPathComponent(richer ? "richer" : "duplicate")
+            let captures = subdirectory.appendingPathComponent("captures")
+            try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+            let band = BandLink(restoreIdentifier: nil, captureDirectory: captures,
+                                archiveURL: subdirectory.appendingPathComponent("history.json"))
+            band.setPreferredBandIDForTesting("SEQUENCE-PUBLICATION-TEST")
+            band.beginAuthenticatedHistoricalDrainForTesting()
+            let initial = makeSequencePublicationFixture(index: 100, unix: base, hr: richer ? 0 : 62)
+            XCTAssertNotNil(V18Decoder.decode(initial))
+            band.feedHistoricalInnerForTesting(initial)
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 103, unix: base + 3))
+            XCTAssertEqual(band.sequenceGapCount, 2)
+            XCTAssertEqual(band.packetGapCount, 2)
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base))
+            XCTAssertEqual(band.sequenceGapCount, 1)
+            XCTAssertEqual(band.packetGapCount, 1)
+            XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 1)
+            XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 1)
+            if richer {
+                XCTAssertEqual(band.richerRetransmissionCount, 1)
+            } else {
+                XCTAssertEqual(band.duplicatePacketCount, 1)
+            }
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base))
+            XCTAssertEqual(band.sequenceGapCount, 0)
+            XCTAssertEqual(band.packetGapCount, 0)
+            XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 0)
+            XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 2)
+            XCTAssertNil(band.incompleteHistoryReason)
+            XCTAssertTrue(band.hasIncompleteHistoryForContract)
+            XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+                $0.opcode == BandCommand.historicalDataResult.rawValue
+            })
+        }
+    }
+
+    func testBandLinkPublishesMixedRevisionSequenceGapsAndRecovery() throws {
+        let captures = directory.appendingPathComponent("mixed-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("SEQUENCE-MIXED-TEST")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 100, unix: base))
+        let optical = makeSequencePublicationFixture(index: 103, unix: base + 3, revision: 26)
+        XCTAssertTrue(HistoryDatabase.isPersistableRevisionFrame(optical))
+        band.feedHistoricalInnerForTesting(optical)
+        XCTAssertEqual(band.sequenceGapCount, 2)
+        XCTAssertEqual(band.packetGapCount, 2)
+        XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 2)
+        XCTAssertTrue(band.hasIncompleteHistoryForContract)
+        XCTAssertNotNil(band.incompleteHistoryReason)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base + 1, revision: 26))
+        XCTAssertEqual(band.sequenceGapCount, 1)
+        XCTAssertEqual(band.packetGapCount, 1)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base + 2))
+        XCTAssertEqual(band.sequenceGapCount, 0)
+        XCTAssertEqual(band.packetGapCount, 0)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 2)
+        XCTAssertNil(band.incompleteHistoryReason)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+    }
+
     func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {
         var tracker = HistoryRecordDedupTracker()
         tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: 1000)
