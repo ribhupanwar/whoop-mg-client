@@ -221,10 +221,81 @@ def parent_context_index(image, desc, limit=12):
     return {"parents": chain, "status": "parent_depth_limit"}
 
 
-def type_index(image):
+
+# Exact normalized metadata fields, not a guessed vendor API contract.
+# Generic confidence/status fields alone must not pull unrelated models
+# (e.g. sleep, AI coaching or image classification) into the sport census.
+SPORT_FIELDS = {
+    "sport", "sportid", "sportname", "sporttype", "sporttypeid",
+    "activitytype", "activitytypeid", "activitytypename", "workouttype",
+    "workouttypeid", "workouttypename", "sportcategory",
+}
+SPORT_PREDICTION_FIELDS = {
+    "autoclassifyworkout", "autoclassifiedworkout", "autoclassifiedactivity",
+    "autoclassifiedsport", "isautoclassified", "isautodetected",
+    "autodetected", "autodetectworkout", "autodetectedactivity",
+    "activityclassification", "workoutclassification", "sportclassification",
+    "predictedactivity", "predictedactivities", "predictedsport",
+    "predictedsports", "suggestedsport", "suggestedsports",
+    "suggestedactivitytypes", "predictedactivitytypes", "predictedworkouttype",
+    "classificationconfidence", "classificationstatus",
+    "activitypredictions", "sportpredictions", "workoutpredictions",
+    "activityclassifications", "sportclassifications", "detectedactivity",
+    "detectedactivities", "detectedworkout", "detectedworkouts",
+}
+SESSION_FIELDS = {
+    "start", "end", "starttime", "endtime", "startsat", "endsat",
+    "startdate", "enddate", "activityid", "workoutid", "activityidentifier",
+    "workoutidentifier", "scorestate", "source", "duration",
+}
+GENERIC_RESULT_FIELDS = {
+    "confidence", "probability", "classification", "classificationresult",
+    "predictions", "candidates", "scores", "score", "status",
+    "detected", "autodetected", "autoclassified", "classificationmethod",
+}
+SPORT_RESULT_TYPE_TERMS = (
+    "sport", "workoutclassification", "activityclassification",
+    "activitydetection", "workoutdetection", "workoutprediction",
+    "activityprediction", "detectedactivity", "autodetectedactivity",
+    "activityentity", "workoutentity", "workoutresponse",
+)
+SPORT_RESULT_GROUPS = ("sport_prediction_metadata", "sport_session_metadata",
+                       "sport_label_metadata", "named_type_only")
+SPORT_GROUP_LIMIT = 64
+
+
+def normalized_field(name):
+    return name.lower().replace("_", "")
+
+
+def sport_result_group(type_name, field_names):
+    """Rank structural search leads, never assert a producer or wire schema."""
+    fields = {normalized_field(n) for n in field_names}
+    name = normalized_field(type_name)
+    labels = bool(fields & SPORT_FIELDS)
+    named = any(t in name for t in SPORT_RESULT_TYPE_TERMS)
+    explicit = fields & SPORT_PREDICTION_FIELDS
+    # Specific workout/sport terms are informative without a label;
+    # generic confidence or detection flags require sport/workout context.
+    specific = explicit - {"isautoclassified", "isautodetected", "autodetected",
+                           "classificationconfidence", "classificationstatus"}
+    if specific or ((labels or named) and (explicit or fields & GENERIC_RESULT_FIELDS)):
+        return "sport_prediction_metadata"
+    if labels and fields & SESSION_FIELDS:
+        return "sport_session_metadata"
+    if labels:
+        return "sport_label_metadata"
+    if named:
+        return "named_type_only"
+    return None
+
+
+def type_index(image, sport_results=False):
     rows, owner_rows = [], []
     records = unresolved = matched = owners_matched = field_records_examined = 0
     field_scan_incomplete = 0
+    field_names_unresolved = 0
+    sport_groups = {g: {"total": 0, "candidates": []} for g in SPORT_RESULT_GROUPS}
     for _, sec, va, size, off in image.sections:
         if sec not in ("__swift5_types", "__swift5_types2"):
             continue
@@ -249,7 +320,8 @@ def type_index(image):
                 continue
             name_match = bool(matches(name))
             fields = image.relative(desc+16)
-            field_names, selected = [], []
+            field_names, selected, sport_fields = [], [], []
+            all_field_names = []
             field_total = None
             if fields is not None:
                 f = image.locate(fields, 16)
@@ -271,7 +343,14 @@ def type_index(image):
                             target = image.relative(rec+8)
                             field = image.identifier(target) if target is not None else None
                             if field is None:
+                                field_names_unresolved += 1
                                 continue
+                            if sport_results:
+                                all_field_names.append(field)
+                                if normalized_field(field) in (SPORT_FIELDS | SPORT_PREDICTION_FIELDS | SESSION_FIELDS | GENERIC_RESULT_FIELDS):
+                                    if len(sport_fields) < LIMIT:
+                                        sport_fields.append({"field": field, "field_record_va": hex(rec),
+                                            "name_reference_va": hex(rec+8), "name_va": hex(target)})
                             if len(field_names) < 64:
                                 field_names.append(field)
                             if field.lower() in OWNER_FIELDS:
@@ -280,7 +359,8 @@ def type_index(image):
                                                      "field_record_va": hex(rec),
                                                      "name_reference_va": hex(rec+8),
                                                      "name_va": hex(target)})
-            if not name_match and not selected:
+            sport_group = sport_result_group(name, all_field_names) if sport_results else None
+            if not name_match and not selected and sport_group is None:
                 continue
             accessor = image.relative(desc+12)
             executable = accessor is not None and any(
@@ -294,6 +374,12 @@ def type_index(image):
                    "accessor_candidate_va": hex(accessor) if executable else None,
                    "field_descriptor_va": hex(fields) if fields is not None else None,
                    "field_count": field_total, "field_identifiers": field_names}
+            if sport_group is not None:
+                group = sport_groups[sport_group]
+                group["total"] += 1
+                if len(group["candidates"]) < SPORT_GROUP_LIMIT:
+                    group["candidates"].append({**row, "matched_fields": sport_fields,
+                        "field_identifiers_truncated": len(all_field_names) > len(field_names)})
             if name_match:
                 matched += 1
                 if len(rows) < LIMIT:
@@ -302,13 +388,17 @@ def type_index(image):
                 owners_matched += 1
                 if len(owner_rows) < LIMIT:
                     owner_rows.append({**row, "matched_fields": selected})
+    for group in sport_groups.values():
+        group["truncated"] = group["total"] > SPORT_GROUP_LIMIT
     return {"records_examined": records, "unresolved_records": unresolved,
             "matched": matched, "truncated": matched > LIMIT, "candidates": rows,
             "field_records_examined": field_records_examined,
             "field_descriptors_incomplete": field_scan_incomplete,
             "field_owners_matched": owners_matched,
             "field_owners_truncated": owners_matched > LIMIT,
-            "field_owner_candidates": owner_rows}
+            "field_owner_candidates": owner_rows,
+            "field_names_unresolved": field_names_unresolved,
+            **({"sport_result_groups": sport_groups} if sport_results else {})}
 
 
 def adr_target(word, pc):
@@ -496,7 +586,9 @@ def model_inventory(z):
     return rows
 
 
-def audit(path, field_owners_only=False):
+def audit(path, field_owners_only=False, sport_results_only=False):
+    if field_owners_only and sport_results_only:
+        raise ValueError("Choose only one focused scan")
     with zipfile.ZipFile(path) as z:
         info = z.getinfo(BINARY)
         if info.file_size != SIZE:
@@ -509,7 +601,23 @@ def audit(path, field_owners_only=False):
         if image.uuid != UUID or image.cryptid != 0:
             raise ValueError("Unexpected UUID or executable encryption state")
         models = model_inventory(z)
-    types = type_index(image)
+    types = type_index(image, sport_results=sport_results_only)
+    if sport_results_only:
+        # Bound executable candidates separately from metadata census. The
+        # first eight retained owners per evidence group are search leads,
+        # not a ranking of likely real inference producers.
+        focused = {int(row["accessor_candidate_va"], 16)
+                   for group in types["sport_result_groups"].values()
+                   for row in group["candidates"][:8]
+                   if row["accessor_candidate_va"] is not None}
+        return {"format": "STRAP_IPA_SPORT_RESULT_OWNERS_V1",
+                "program_sha256": digest, "binary_uuid": image.uuid,
+                "swift_types": {k: v for k, v in types.items()
+                                if k not in ("candidates", "field_owner_candidates")},
+                "focused_linker_candidates": function_start_index(image, focused),
+                "call_chain_verified": False,
+                "general_classifier_location_verified": False,
+                "note": "Static metadata leads only; no network requests or producer claim."}
     focused = set(FOCUSED_CODE_VAS)
     for row in types["field_owner_candidates"]:
         if row["accessor_candidate_va"] is not None:
@@ -537,10 +645,14 @@ def audit(path, field_owners_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ipa", required=True, type=Path)
-    parser.add_argument("--field-owners-only", action="store_true",
-                        help="Skip repeat instruction census; resolve field owners and focused linker candidates")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--field-owners-only", action="store_true",
+                       help="Skip repeat instruction census; resolve field owners and focused linker candidates")
+    group.add_argument("--sport-results-only", action="store_true",
+                       help="Search sport label, session and prediction metadata independently of AI Coach names")
     args = parser.parse_args()
-    print(json.dumps(audit(args.ipa, field_owners_only=args.field_owners_only), indent=2))
+    print(json.dumps(audit(args.ipa, field_owners_only=args.field_owners_only,
+                           sport_results_only=args.sport_results_only), indent=2))
     return 0
 
 
