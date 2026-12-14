@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 
+from .v18_optical_log_evidence import optical_log_kind
+
 SOURCE_IMAGE_SHA256 = "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80"
 ZERO_REGIONS = ((13, 14), (52, 53), (57, 61), (75, 96), (102, 105), (109, 112))
 _ZERO_PATTERNS = tuple((lo, hi, bytes(hi - lo)) for lo, hi in ZERO_REGIONS)
@@ -74,3 +76,6 @@ def accumulate_writer_evidence(inner: bytes, counts: Counter) -> None:
     counts[prefix + "cardiac_bit6_trials"] += 1
     counts[prefix + "cardiac_bit6_" + relation] += 1
     counts[prefix + "cardiac_bit6_reference_compatible"] += int(relation != "second_only")
+    for offset in (100, 101):
+        kind = optical_log_kind(_signed_byte(inner[offset]))
+        counts[f"{prefix}signed{offset}_log_{kind}"] += 1
