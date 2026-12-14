@@ -408,3 +408,77 @@ so the focused sport-result scan has not yet been run on the actual IPA.
 The connected bridge cannot execute the Python scanner. Fresh CI and
 the new local report are still required. No band interaction, production
 thresholds, physiology, model weights or device settings changed.
+
+
+## Completed sport-result census: actual detected-workout models
+
+Owner-generated ipa-sport-results.log (127,706 bytes) was read in full.
+Format STRAP_IPA_SPORT_RESULT_OWNERS_V1; pinned executable SHA-256 and
+UUID match the prior reports. The scanner examined 31,519 type records
+and 126,018 field records, reported zero unresolved type records, zero
+incomplete field descriptors and one unresolved field name under its
+implemented checks. It retained 79 candidate rows across the four
+original groups (17 prediction-labeled, 19 session, 31 label, 12 named
+type), with no group truncation. These are metadata search leads,
+not 79 classifier models. The 671,160 aligned linker starts agree with
+the prior report.
+
+The strongest new structurally verified owners are:
+
+| Qualified type | Descriptor VA | Relevant stored fields |
+| --- | --- | --- |
+| Whoop.NewWorkoutDTO | 0x10a92205c | sportId, activityId, autoDetected, source, during, state, cycleId, score-related fields |
+| WhoopHome.ActivityDetectedModel | 0x10aa578b0 | during, timezoneOffset, sportId, gpsEnabled, source |
+| WhoopDesignModels.PillarActivityModel | 0x10a9b67ec | sportId, startTime, endTime, during, status, detectedActivityMetadata, destination |
+| WhoopActivities.PostActivityData | 0x10aa13b20 | during, timezoneOffset, sportId, source, gpsEnabled |
+| Whoop.Workout | 0x10a91cea4 | sportId, during, source, score, workoutResult |
+| WhoopActivities.CoreDetailsActivityBody | 0x10aa13ae8 | sportId, startTime, endTime, gpsEnabled |
+
+The stored autoDetected and sportId fields are distinct. A detected
+workout is represented with a sport identifier, interval and provenance.
+The metadata cannot establish who writes the sport identifier or the
+execution location of its calculation. The presence of CodingKeys
+for DTOs is serialization evidence, not proof of a received response
+or the transport direction. No explicit prediction-array/label field
+from the scanner's exact sport prediction vocabulary was present in
+the 79 retained rows. This narrow negative result is not an exhaustive
+absence claim about the binary (one unresolved name, ObjC metadata,
+indirect references, other spellings and opaque implementation remain).
+
+The V1 prediction-labeled group was too broad: ordinary workout score
+and status, autoDetected flags, settings preferences and two UI
+iconography types were false positives for classifier prediction.
+The scanner now separates explicit prediction metadata, classification
+state, detection state, preferences, sessions, labels, and named-only
+leads (STRAP_IPA_SPORT_RESULT_OWNERS_V2). It does not interpret strain
+score as sport confidence. A new regression method uses the observed
+DTO/UI field combinations; the previous classification-confidence
+fixture now expects the narrower state group. The new code has not
+yet been executed against the IPA; the V1 evidence above is unchanged.
+
+Live Ghidra data-reference verification:
+- NewWorkoutDTO sportId type-reference field 0x10ac923b4 ->
+  0x10a1c78de; autoDetected type-reference field 0x10ac92474 ->
+  0x10a1cb0b2.
+- Home ActivityDetectedModel sportId type-reference field
+  0x10ae1cc78 -> 0x10a7b82ec.
+- PillarActivityModel field records use a 12-byte stride, consistent
+  with observed start/end and sportId field addresses. Its
+  detectedActivityMetadata field record candidate at 0x10ad40b80
+  has a type-reference xref 0x10ad40b84 -> 0x10a425dae and a name
+  reference 0x10ad40b88 -> 0x10ab6a150. The symbolic type identity
+  remains unresolved; no raw metadata bytes were returned.
+- All five queried metadata accessor addresses (0x107f48e10,
+  0x107f48e30, 0x10038df64, 0x10038ed98, 0x1031ecd90) were mapped
+  executable but returned no_indexed_instruction_or_function.
+  Accessor and descriptor xrefs were data-only. This does not
+  establish an executable consumer or producer.
+
+The next evidence target is the actual decoding/assignment path of
+these specific records, especially the nested detectedActivityMetadata
+type. Use verified symbolic field types, protocol conformance and
+witness-table references, and a separately authorized analysis copy
+if Ghidra needs additional function discovery. Do not re-run another
+broad name census or assert server inference merely from a DTO name.
+No production changes, vendor model files, data rows, BLE commands
+or new PC configuration changes were made.
