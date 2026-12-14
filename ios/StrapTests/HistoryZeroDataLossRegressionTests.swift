@@ -472,7 +472,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         })
     }
 
-    func testBandLinkKeepsTransferFailureReasonWhenSequenceGapsChange() throws {
+    func testBandLinkKeepsTransferFailureReasonUntilBurstRetryRecovers() throws {
         let captures = directory.appendingPathComponent("reason-captures")
         try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
         let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
@@ -501,10 +501,20 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertEqual(band.sequenceGapCount, 1)
         XCTAssertEqual(band.packetGapCount, 11)
         XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        for offset in 4...10 {
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: UInt32(100 + offset), unix: base + offset))
+        }
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertEqual(band.missingPacketCount, 0)
+        XCTAssertEqual(band.sequenceGapCount, 1)
+        XCTAssertEqual(band.packetGapCount, 1)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 11)
+        XCTAssertTrue(band.incompleteHistoryReason?.contains("#102") == true)
         band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base + 2))
         XCTAssertEqual(band.sequenceGapCount, 0)
-        XCTAssertEqual(band.packetGapCount, 10)
-        XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        XCTAssertEqual(band.packetGapCount, 0)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 12)
+        XCTAssertNil(band.incompleteHistoryReason)
         XCTAssertTrue(band.hasIncompleteHistoryForContract)
         XCTAssertFalse(band.commandEmissionLogForTesting.contains {
             $0.opcode == BandCommand.historicalDataResult.rawValue

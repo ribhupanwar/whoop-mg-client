@@ -7687,6 +7687,10 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private var historySequenceGapReason: String? {
+        recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
+    }
+
     private func publishHistorySequenceProgress(recordIndex: UInt32) {
         let previousGapCount = sequenceGapCount
         let newGapCount = recordDedupTracker.sequenceGapCount
@@ -7699,7 +7703,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             let hasSequenceReason = incompleteHistoryReason?.hasPrefix("Unresolved sequence gap(s): ") == true
             if newGapCount > 0, incompleteHistoryReason == nil || hasSequenceReason {
-                incompleteHistoryReason = recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
+                incompleteHistoryReason = historySequenceGapReason
             } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0,
                       hasSequenceReason {
                 incompleteHistoryReason = nil
@@ -8071,6 +8075,7 @@ final class BandLink: NSObject, ObservableObject {
                 burstUniqueValidatedCount = 0
                 burstCorruptBytes = false
 
+                let priorTransferReason = transferIntegrityTracker.incompleteReason
                 let endDecision = transferIntegrityTracker.noteHistoryEnd(
                     token: token,
                     declaredExpectedFrames: expected,
@@ -8108,6 +8113,11 @@ final class BandLink: NSObject, ObservableObject {
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                    // The retry can resolve the burst deficit while a sequence gap remains.
+                    if let priorTransferReason, incompleteHistoryReason == priorTransferReason,
+                       transferIntegrityTracker.incompleteReason == nil {
+                        incompleteHistoryReason = historySequenceGapReason
+                    }
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
                     let continuityVerified = recordDedupTracker.sequenceGapCount == 0 &&
