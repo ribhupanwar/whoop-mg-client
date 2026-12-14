@@ -54,6 +54,11 @@ struct NativeSensorSnapshot: Equatable, Codable {
             [unsigned98Raw, unsigned99Raw].map { V18OpticalMeanQuantization($0) }
         }
 
+        // Raw log-domain reference only; never used to qualify a metric.
+        var opticalLogEvidence: [V18OpticalLogEvidence?] {
+            [signed100Raw, signed101Raw].map { V18OpticalLogEvidence($0) }
+        }
+
         init?(sample: V18Sample) {
             guard let aux = sample.auxiliaryDiagnostics,
                   let b97 = aux.rawByte(at: 97),
