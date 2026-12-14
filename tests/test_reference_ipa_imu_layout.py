@@ -68,7 +68,9 @@ class ReferenceIPAIMULayoutTests(unittest.TestCase):
         self.assertEqual(TYPE_NAMES[43], 'StrapSensorDataEnvelopePacket')
         m = ipa_imu_layout_metadata()
         self.assertTrue(m['comparison_only'])
-        for key in ('reader_tables_verified', 'physical_layout_verified',
+        self.assertTrue(m['reader_tables_verified'])
+        self.assertTrue(m['reader_writer_fixed_header_agreement'])
+        for key in ('physical_layout_verified',
                     'signedness_and_scale_verified', 'timestamp_units_verified',
                     'production_admission_changed'):
             self.assertFalse(m[key])

@@ -17,7 +17,8 @@ TYPE_NAMES = {
     56: 'BatteryPackHistoricalMetadataEventEnvelopePacket',
 }
 # Derived from serializer byte concatenation, not Swift heap offsets.
-# Reader offset and width tables have not yet been independently exported.
+# Reader tables independently corroborate this fixed header in the pinned IPA.
+# Physical MG layout, dynamic array and padding acceptance are not established.
 HEADER = struct.Struct('<4BIHIHBBHHH')
 MAX_INNER = 65520
 AXES = ('accelX', 'accelY', 'accelZ', 'gyroX', 'gyroY', 'gyroZ')
@@ -99,7 +100,8 @@ def ipa_imu_layout_metadata() -> dict:
         'reader_offset_modes': 0x1098E0710,
         'reader_size_table': 0x1098E0728,
         'reader_size_modes': 0x1098E07C0,
-        'reader_tables_verified': False,
+        'reader_tables_verified': True,
+        'reader_writer_fixed_header_agreement': True,
         'physical_layout_verified': False,
         'signedness_and_scale_verified': False,
         'timestamp_units_verified': False,
