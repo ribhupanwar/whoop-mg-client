@@ -1,7 +1,7 @@
 """Read-only projection of named feature values onto a firmware reference.
 
 The 50.42.1.0 named policy projection is retained for compatibility. The
-50.41.1.0 named-to-preparation mapping is separately instruction verified.
+50.41.1.0 named preparation and publication mappings are instruction verified.
 Neither proves runtime state, physical emission, or other-version behavior.
 Never use this report to send a setting or select a production decoder.
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .research_r22_config import NAMED_FIELDS, project_preparation_flags
+from .research_r22_config import NAMED_FIELDS, project_preparation_flags, project_publication_context
 
 REFERENCE_POLICY_FIRMWARE = "50.42.1.0"
 PREPARATION_REFERENCE_FIRMWARE = "50.41.1.0"
@@ -77,10 +77,13 @@ def interpret_reference_r22_policy(readings: Mapping[str, object]) -> dict:
         "reference_master_gated_preference": gated,
         "reference_selection_status": status,
         "reference_fallback_tag_if_preparation_condition_fails": {3: 2, 5: 4, 9: 4}.get(gated),
-        # Legacy 50.42 reference interpretation, NOT the separate 50.41 dispatcher gate.
+        # Legacy 50.42 permission excludes the independent prepared-record gate.
         "reference_r26_publication_permission": None if pip is None else pip != 1,
         "reference_5041_preparation_projection": project_preparation_flags({
             key: _qualified_value(readings, key) for key, _, _ in NAMED_FIELDS
+        }),
+        "reference_5041_publication_projection": project_publication_context({
+            MASTER_KEY: master, PIP_KEY: pip,
         }),
         "v8_readback_raw": v8,
         "v8_selector_semantics_verified": False,

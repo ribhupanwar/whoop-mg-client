@@ -57,6 +57,7 @@ def project_preparation_flags(policies: Mapping[str, object]) -> dict:
         "conditional_processing_branch_permitted": processing,
         "v8_descriptor_id": 7,
         "v8_read_by_inspected_initializer": False,
+        "static_named_publication_mapping_verified": True,
         "publication_context_mapping_verified": False,
         "runtime_policy_verified": False,
         "capture_firmware_equivalence_verified": False,
@@ -69,9 +70,9 @@ def publication_branches(r22_context_flag: int | None,
                          prepared_record_flag: int | None) -> dict:
     """Local gates at file 0x4c64a and 0x4c678, only after caller reaches them.
 
-    The dispatcher calls are independently observed. Context flag writers,
-    earlier conditions, data freshness, archive subscribers and BLE delivery
-    are not inferred. The prepared flag is an actual supplied byte, not a
+    The dispatcher calls and named flag writers are independently observed.
+    Earlier conditions, actual runtime bytes, data freshness, archive
+    subscribers and BLE delivery are not inferred. The prepared flag is an actual supplied byte, not a
     guessed ring state or named policy projection.
     """
     for value in (r22_context_flag, r26_context_flag, prepared_record_flag):
@@ -91,6 +92,42 @@ def publication_branches(r22_context_flag: int | None,
         "r22_serializer_call_file_offset": "0x4c66e",
         "r26_serializer_call_file_offset": "0x4c6a6",
         "static_local_dispatch_branches_verified": True,
+        "static_named_publication_mapping_verified": True,
         "publication_context_mapping_verified": False,
+        "effective_emission_verified": False,
+    }
+
+
+def project_publication_context(policies: Mapping[str, object],
+                                prepared_record_flag: int | None = None) -> dict:
+    """Conditional 50.41 context projection after initialization or refresh.
+
+    The reference resolver at 0x4edfc returns true for a successful stored
+    policy value 1 and false for 0/2 or storage failure (IDs 1 and 10).
+    A missing external GET observation is NOT an observed storage failure.
+    The local R26 gate additionally needs the actual prepared record flag.
+    No assumption that the current context has refreshed, or that a record
+    was archived or delivered, is made here.
+    """
+    master = _known_policy(policies.get("enable_r22_packets"))
+    suppression = _known_policy(policies.get("disable_pip_r26_packets"))
+    r22 = None if master is None else int(master == 1)
+    r26 = None if suppression is None else int(suppression != 1)
+    gates = publication_branches(r22, r26, prepared_record_flag)
+    return {
+        "reference_firmware": "50.41.1.0",
+        "reference_image_sha256": REFERENCE_SHA256,
+        "static_named_publication_mapping_verified": True,
+        "reference_context_refresh_event_raw": 0x1A,
+        "conditional_context_byte_0x7d": r22,
+        "conditional_context_byte_0x7e": r26,
+        "conditional_r22_local_dispatch_gate": gates["r22_local_dispatch_gate"],
+        "conditional_r26_context_permits_dispatch": None if r26 is None else bool(r26),
+        "conditional_r26_local_dispatch_gate": gates["r26_local_dispatch_gate"],
+        "prepared_record_flag_supplied": prepared_record_flag is not None,
+        "v8_read_by_inspected_publication_writers": False,
+        "runtime_context_refreshed_verified": False,
+        "publication_context_mapping_verified": False,
+        "capture_firmware_equivalence_verified": False,
         "effective_emission_verified": False,
     }
