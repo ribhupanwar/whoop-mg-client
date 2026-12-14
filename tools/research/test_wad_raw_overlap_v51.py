@@ -41,6 +41,14 @@ class RawOverlapTests(unittest.TestCase):
         c,_,_ = scan_records(rows, IV)
         self.assertEqual((c["equivalent_duplicate_occurrences"],c["conflicted_route_seconds"],c["rejected_profile_route_seconds"],c["r21_partial_boundary_occurrences"],c["qualified_route_blocks"]),(1,1,1,1,17))
 
+    def test_observer_receives_wire_r21_only_without_intervals(self):
+        seen = []
+        b = wire(0)
+        c, touched, qualified = scan_records([chunk(b), ("mirror",None,None), chunk(wire(1,bad_crc=True))], [], observe_r21=seen.append)
+        self.assertEqual(seen, [b[8:-4]])
+        self.assertEqual(c["r21_wire_occurrences"], 1)
+        self.assertFalse(touched or qualified)
+
     def test_crc_and_fragment(self):
         b = wire(0)
         c,_,_ = scan_records([chunk(b[:13]),chunk(b[13:]),chunk(wire(1,bad_crc=True))], IV)

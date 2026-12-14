@@ -144,7 +144,7 @@ def qualify(body):
                for v in struct.unpack_from("<100h", body, off))
 
 
-def scan_records(records, ivs):
+def scan_records(records, ivs, *, observe_r21=None):
     ends = [b for _, b in ivs]
     counts, reassemblers, groups = Counter(), {}, {}
     touched, qualified = set(), set()
@@ -172,6 +172,8 @@ def scan_records(records, ivs):
             if body[:2] not in (b"\x2b\x15", b"\x2f\x15"):
                 continue
             counts["r21_wire_occurrences"] += 1
+            if observe_r21 is not None:
+                observe_r21(body)
             counts["r21_live_occurrences" if body[0] == 43 else "r21_historical_occurrences"] += 1
             if len(body) < 13:
                 counts["r21_bad_header"] += 1
