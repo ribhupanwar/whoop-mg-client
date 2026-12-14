@@ -57,13 +57,15 @@ def fit_gates(training, calibration, baseline_rank, baseline_limits):
     return selected
 
 
-def run_fold(training, calibration, test_by_subject):
+def run_fold(training, calibration, test_by_subject, *, replacement_review=None):
     _, baseline_k, baseline_rank, baseline_limits = calibrate(training, calibration, (False, False))
     gates = fit_gates(training, calibration, baseline_rank, baseline_limits)
     decisions = {}
     for subject, windows in test_by_subject.items():
         subject_decisions = {"v2_refit": []}
         subject_decisions.update((name, []) for name in gates)
+        if replacement_review is not None:
+            subject_decisions["cycling_veto"] = []
         for window in windows:
             base = baseline_rank(window)
             label = predict(base, baseline_limits)
@@ -74,6 +76,9 @@ def run_fold(training, calibration, test_by_subject):
                 if label in eligible:
                     candidate = apply_gate(label, gate.rank(window), gate.limit, eligible)
                 subject_decisions[name].append((base, candidate))
+            if replacement_review is not None:
+                _, candidate = subject_decisions["replacement"][-1]
+                subject_decisions["cycling_veto"].append((base, replacement_review(window, label, candidate)))
         decisions[subject] = subject_decisions
     calibration_report = {
         "v2_refit": {"k": baseline_k, "limits": baseline_limits},
@@ -83,14 +88,14 @@ def run_fold(training, calibration, test_by_subject):
     return decisions, calibration_report
 
 
-def summarize_decisions(decisions, *, elliptical_activity, **options):
+def summarize_decisions(decisions, *, elliptical_activity, policies=POLICIES, **options):
     pooled = {
         name: summarize((pair for subject in decisions.values() for pair in subject[name]), **options)
-        for name in ("v2_refit", *POLICIES)
+        for name in ("v2_refit", *policies)
     }
     baseline = pooled["v2_refit"]
     result_key = f"a{elliptical_activity:02d}"
-    for name in POLICIES:
+    for name in policies:
         result = pooled[name]
         gains = result["confusion"].get(result_key, {}).get(ELLIPTICAL, 0)
         baseline_correct = baseline["confusion"].get(result_key, {}).get(ELLIPTICAL, 0)
@@ -103,7 +108,7 @@ def summarize_decisions(decisions, *, elliptical_activity, **options):
     return {
         "pooled": pooled,
         "per_subject": {
-            subject: {name: summarize(rows, **options) for name, rows in variants.items()}
+            subject: {name: summarize(variants[name], **options) for name in ("v2_refit", *policies)}
             for subject, variants in decisions.items()
         },
     }

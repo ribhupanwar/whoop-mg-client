@@ -80,8 +80,8 @@ def split(windows, test_subject):
     return training, calibration, test
 
 
-def build_ranker(training, k, include_stepper, split_bikes):
-    targets = [row for row in training if row.label in LABELS]
+def build_ranker(training, k, include_stepper, split_bikes, *, labels=LABELS):
+    targets = [row for row in training if row.label in labels]
     center = [mean(list(column)) for column in zip(*(row.features for row in targets))]
     scale = [
         max(1e-6, math.sqrt(mean([(row.features[i] - avg)**2 for row in targets])))
@@ -97,7 +97,7 @@ def build_ranker(training, k, include_stepper, split_bikes):
         pools[row.label, subtype].append(normalize(row))
     if include_stepper:
         pools["stepper", 0] = [normalize(row) for row in training if row.activity == STEPPER]
-    if {label for label, _ in pools} != (set(LABELS) | ({"stepper"} if include_stepper else set())):
+    if {label for label, _ in pools} != (set(labels) | ({"stepper"} if include_stepper else set())):
         raise ValueError("missing training label")
     if any(len(examples) < k for examples in pools.values()):
         raise ValueError("insufficient training examples for k")
