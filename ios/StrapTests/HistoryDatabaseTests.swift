@@ -276,23 +276,23 @@ final class HistoryDatabaseTests: XCTestCase {
         var reuse: [Bool] = []
         let cancelled = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190, calendar: calendar,
                                               analyzedSleepSessions: [], analysisCache: cache,
-                                              shouldContinue: { progress.count < 3 }) {
+                                              shouldContinue: { progress.count < 3 }, progress: {
             completed, _, reused in
             progress.append(completed)
             reuse.append(reused)
-        }
+        })
         XCTAssertEqual(cancelled.count, 3)
         XCTAssertEqual(progress, [1, 2, 3])
         XCTAssertEqual(reuse, [true, true, false])
         progress = []
         reuse = []
         let result = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190, calendar: calendar,
-                                           analyzedSleepSessions: [], analysisCache: cache) {
+                                           analyzedSleepSessions: [], analysisCache: cache, progress: {
             completed, total, reused in
             XCTAssertEqual(total, 4)
             progress.append(completed)
             reuse.append(reused)
-        }
+        })
         XCTAssertEqual(progress, [1, 2, 3, 4])
         XCTAssertEqual(reuse, [true, true, true, false])
         XCTAssertEqual(result.count, 4)
@@ -338,29 +338,29 @@ final class HistoryDatabaseTests: XCTestCase {
         let cache = try HistoryAnalysisCache(url: url)
         var reuse: [Bool] = []
         let first = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190,
-                                          calendar: calendar, analyzedSleepSessions: [], analysisCache: cache) {
+                                          calendar: calendar, analyzedSleepSessions: [], analysisCache: cache, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false])
         reuse = []
         let resumed = try HistoryAnalysisCache(url: url)
         let second = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 190,
-                                           calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed) {
+                                           calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(second, first)
         XCTAssertEqual(reuse, [true])
         reuse = []
         _ = DailyAnalysis.metrics(from: rows, sex: .female, maxHR: 190,
-                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed) {
+                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false])
         reuse = []
         _ = DailyAnalysis.metrics(from: rows + [historySample(start + 601)], sex: .female, maxHR: 190,
-                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed) {
+                                  calendar: calendar, analyzedSleepSessions: [], analysisCache: resumed, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false])
     }
 
@@ -475,10 +475,70 @@ final class HistoryDatabaseTests: XCTestCase {
         changed[0] = historySample(midnight - 300, hr: 70, rr: [850, 900])
         var reuse: [Bool] = []
         _ = DailyAnalysis.metrics(from: changed, sex: .male, maxHR: 190,
-                                  calendar: calendar, analyzedSleepSessions: [session], analysisCache: cache) {
+                                  calendar: calendar, analyzedSleepSessions: [session], analysisCache: cache, progress: {
             _, _, reused in reuse.append(reused)
-        }
+        })
         XCTAssertEqual(reuse, [false, false], "Today's overnight HRV depends on yesterday's part of the night")
+    }
+
+    func testPersistOnlyEmptyDrainReadsDeviceBoundCheckpointOnColdWriter() throws {
+        let legacy = directory.appendingPathComponent("empty-frontier.json")
+        let databaseURL = legacy.deletingPathExtension().appendingPathExtension("sqlite")
+        let checkpoint = HistoryDatabase.SyncCheckpoint(lastToken: "first", checkpointSequence: 1,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 0, sequenceGaps: 0,
+            incompleteReason: nil, updatedUnix: 1000)
+        do {
+            let database = try HistoryDatabase(url: databaseURL)
+            try database.commit([historySample(2000)])
+            XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"),
+                         "Unattributed rows must not establish freshness")
+            _ = try database.commitReportingProgress([historySample(1000)], token: "first", checkpoint: checkpoint)
+        }
+        // No hydrate or merge call has occurred on this fresh writer.
+        let writer = HistoricalArchiveWriter(url: legacy)
+        let same = expectation(description: "Cold persist-only frontier")
+        let other = expectation(description: "Different device cannot borrow frontier")
+        let ordinary = expectation(description: "Ordinary persistence does not query frontier")
+        writer.persistRecordsReportingProgress([], emptyDrainDeviceID: "band-a") { result in
+            do {
+                let progress = try result.get()
+                XCTAssertEqual(progress.changed, 0)
+                XCTAssertEqual(progress.verifiedEmptyDrainFrontierUnix, 1000)
+            } catch { XCTFail("Cold durable frontier failed: \(error)") }
+            same.fulfill()
+        }
+        writer.persistRecordsReportingProgress([], emptyDrainDeviceID: "band-b") { result in
+            do { XCTAssertNil(try result.get().verifiedEmptyDrainFrontierUnix) }
+            catch { XCTFail("Unexpected writer error: \(error)") }
+            other.fulfill()
+        }
+        writer.persistRecordsReportingProgress([]) { result in
+            do { XCTAssertNil(try result.get().verifiedEmptyDrainFrontierUnix) }
+            catch { XCTFail("Unexpected writer error: \(error)") }
+            ordinary.fulfill()
+        }
+        wait(for: [same, other, ordinary], timeout: 10)
+    }
+
+    func testEmptyDrainFrontierRejectsIncompleteCheckpointAndMissingRow() throws {
+        let database = try HistoryDatabase(url: url)
+        var checkpoint = HistoryDatabase.SyncCheckpoint(lastToken: "first", checkpointSequence: 1,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 1, sequenceGaps: 0,
+            incompleteReason: "gap", updatedUnix: 1000)
+        _ = try database.commitReportingProgress([historySample(1000)], token: "first", checkpoint: checkpoint)
+        XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"))
+        checkpoint.checkpointSequence += 1
+        checkpoint.missingPackets = 0
+        checkpoint.incompleteReason = nil
+        checkpoint.newestUnix = 1001
+        checkpoint.contiguousDurableUnix = 1001
+        try database.commitSyncCheckpoint(checkpoint)
+        XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"),
+                     "Checkpoint alone cannot prove a missing SQLite row")
     }
 
     func testChunkWriterCommitsBeforeCompletionAndSurvivesReopen() throws {

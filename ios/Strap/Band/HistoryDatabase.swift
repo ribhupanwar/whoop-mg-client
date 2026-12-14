@@ -121,6 +121,19 @@ final class HistoryDatabase {
                 // unchanged completed work is reused on replay.
                 try execute("CREATE TABLE IF NOT EXISTS stress_minute (model_version INTEGER NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (model_version, unix))")
                 try execute("CREATE INDEX IF NOT EXISTS stress_minute_unix ON stress_minute(unix)")
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS history_sequence_evidence (
+                        device TEXT NOT NULL, sequence INTEGER NOT NULL,
+                        unix INTEGER NOT NULL, inner BLOB NOT NULL,
+                        PRIMARY KEY(device, sequence, unix, inner)
+                    ) WITHOUT ROWID
+                    """)
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS history_burst_receipt (
+                        device TEXT PRIMARY KEY, payload BLOB NOT NULL,
+                        recovery_pending INTEGER NOT NULL
+                    ) WITHOUT ROWID
+                    """)
                 // Transactional history sync checkpoint committed atomically with rows.
                 try execute("""
                     CREATE TABLE IF NOT EXISTS history_sync_checkpoint (
@@ -184,6 +197,11 @@ final class HistoryDatabase {
         var earliestChangedUnix: Int?
         var transactionDurationSeconds: TimeInterval = 0
         var insertedOpticalSources: Set<String> = []
+        var reconciledSequenceIndices: Set<UInt32> = []
+        var burstCanAcknowledge = false
+        var remainingBurstSequenceGaps: Int?
+        // Populated only by an explicit persist-only empty-drain frontier query.
+        var verifiedEmptyDrainFrontierUnix: Int? = nil
     }
 
     struct SyncCheckpoint: Equatable {
@@ -365,10 +383,119 @@ final class HistoryDatabase {
         validateRevisionFrame(frame).isValid
     }
 
+    struct BurstCommit {
+        let receipt: HistoryBurstReceipt
+        let currentFrames: Set<Data>
+        let archiveCandidates: Set<Data>
+        let recoveredMarker: Bool
+    }
+
+    func pendingBurstReceipt(device: String, link: UUID, end: Data) throws -> HistoryBurstReceipt? {
+        let st = try prepare("SELECT payload FROM history_burst_receipt WHERE device = ? AND recovery_pending = 1")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, device, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let receipt = try decoder.decode(HistoryBurstReceipt.self, from: blob(st, column: 0))
+        guard receipt.device == device, receipt.link == link, receipt.end == end,
+              let count = HistoryBurstReceipt.frameCount(in: end), count > 0,
+              Set(receipt.frameDigests).count == count else { return nil }
+        return receipt
+    }
+
+    private func matchingStoredSample(_ inner: Data) throws -> V18Sample? {
+        guard inner.count == 112, let sample = V18Decoder.decode(Array(inner)) else { return nil }
+        let st = try historyStatement(.lookup)
+        defer { reset(st) }
+        sqlite3_bind_int64(st, 1, Int64(sample.unix))
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let stored = try decoder.decode(V18Sample.self, from: blob(st, column: 0))
+        return try encoder.encode(stored) == encoder.encode(sample) ? sample : nil
+    }
+
+    private func commitBurst(_ burst: BurstCommit, progress: inout CommitProgress) throws {
+        let receipt = burst.receipt
+        guard let inventory = try captureInventoryEntry(filename: receipt.capture),
+              inventory.source == receipt.device, inventory.sourceConfidence == "explicit_runtime",
+              let count = HistoryBurstReceipt.frameCount(in: receipt.end), count == receipt.frameDigests.count
+        else { return }
+        if burst.recoveredMarker {
+            guard try pendingBurstReceipt(device: receipt.device, link: receipt.link, end: receipt.end) != nil else { return }
+        }
+        let lookup = try prepare("""
+            SELECT inner FROM history_sequence_evidence
+            WHERE device = ? AND sequence = ? AND unix = ?
+            """)
+        defer { sqlite3_finalize(lookup) }
+        let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
+        defer { sqlite3_finalize(insert) }
+
+        var matches: [UInt32: Set<Data>] = [:]
+        for payload in burst.archiveCandidates {
+            guard let sample = try matchingStoredSample(payload),
+                  receipt.gaps[sample.header.recordIndex]?.matchesArchive(
+                    unix: sample.unix, subsecQ15: sample.header.subsecQ15) == true else { continue }
+            matches[sample.header.recordIndex, default: []].insert(payload)
+        }
+        for (index, window) in receipt.gaps {
+            guard let unix = window.expectedArchiveUnix, window.contains(unix) else { continue }
+            guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+            sqlite3_bind_int64(lookup, 2, Int64(index))
+            sqlite3_bind_int64(lookup, 3, Int64(unix))
+            while true {
+                let status = sqlite3_step(lookup)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let payload = try blob(lookup, column: 0)
+                if let sample = try matchingStoredSample(payload),
+                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
+                    matches[index, default: []].insert(payload)
+                }
+            }
+            reset(lookup)
+            if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
+        }
+        let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
+        for payload in burst.currentFrames.union(verifiedCandidates) {
+            guard let sample = try matchingStoredSample(payload) else { continue }
+            guard sqlite3_bind_text(insert, 1, receipt.device, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(insert, 2, Int64(sample.header.recordIndex)) == SQLITE_OK,
+                  sqlite3_bind_int64(insert, 3, Int64(sample.unix)) == SQLITE_OK else { throw failure() }
+            let bound = payload.withUnsafeBytes {
+                sqlite3_bind_blob(insert, 4, $0.baseAddress, Int32($0.count), transient)
+            }
+            guard bound == SQLITE_OK else { throw failure() }
+            guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+            reset(insert)
+        }
+
+        let remaining = receipt.gaps.count - progress.reconciledSequenceIndices.count
+        progress.remainingBurstSequenceGaps = remaining + (receipt.unboundedGaps ? 1 : 0)
+        let clean = !receipt.unboundedGaps && remaining == 0
+        progress.burstCanAcknowledge = clean
+        let st = try prepare("""
+            INSERT INTO history_burst_receipt(device, payload, recovery_pending) VALUES (?, ?, ?)
+            ON CONFLICT(device) DO UPDATE SET payload = excluded.payload, recovery_pending = excluded.recovery_pending
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, receipt.device, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int(st, 3, !clean ? 1 : 0) == SQLITE_OK else { throw failure() }
+        let data = try encoder.encode(receipt)
+        let bound = data.withUnsafeBytes {
+            sqlite3_bind_blob(st, 2, $0.baseAddress, Int32($0.count), transient)
+        }
+        guard bound == SQLITE_OK else { throw failure() }
+        guard sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+    }
+
     func commitReportingProgress(_ rows: [V18Sample],
                                  token: String?,
                                  checkpoint: SyncCheckpoint? = nil,
-                                 revisionBatches: [(source: String, frames: [[UInt8]])] = []) throws -> CommitProgress {
+                                 revisionBatches: [(source: String, frames: [[UInt8]])] = [],
+                                 burst: BurstCommit? = nil) throws -> CommitProgress {
         guard !rows.isEmpty || token != nil || checkpoint != nil || revisionBatches.contains(where: { !$0.frames.isEmpty }) else {
             return CommitProgress()
         }
@@ -376,8 +503,6 @@ final class HistoryDatabase {
             let started = Date()
             var result = try transaction {
                 var progress = try insert(rows)
-                if let token { try setMetadata("last_history_chunk", value: token) }
-                if let checkpoint { try writeSyncCheckpoint(checkpoint) }
                 for batch in revisionBatches where !batch.frames.isEmpty {
                     let outcome = try insertRevisionEvidenceChunked(source: batch.source, frames: batch.frames)
                     if outcome.opticalDirtyTouched,
@@ -390,6 +515,24 @@ final class HistoryDatabase {
                         )
                         progress.insertedOpticalSources.insert(batch.source)
                     }
+                }
+                if let burst, let token,
+                   token == burst.receipt.end.dropFirst(13).prefix(8).map({ String(format: "%02x", $0) }).joined() {
+                    try commitBurst(burst, progress: &progress)
+                }
+                let permitToken = burst == nil || progress.burstCanAcknowledge
+                if permitToken, let token { try setMetadata("last_history_chunk", value: token) }
+                if var checkpoint {
+                    if !permitToken { checkpoint.lastToken = nil }
+                    if burst != nil {
+                        checkpoint.sequenceGaps = max(checkpoint.sequenceGaps - progress.reconciledSequenceIndices.count,
+                                                      progress.remainingBurstSequenceGaps ?? 0)
+                        if checkpoint.sequenceGaps == 0 && checkpoint.missingPackets == 0 && checkpoint.corruptFrames == 0 {
+                            checkpoint.incompleteReason = nil
+                            checkpoint.missingRangesSummary = nil
+                        }
+                    }
+                    try writeSyncCheckpoint(checkpoint)
                 }
                 return progress
             }
@@ -534,8 +677,26 @@ final class HistoryDatabase {
     }
 
     static func quickCheckIntegrity(at databaseURL: URL) -> (ok: Bool, isCorruption: Bool, errorCode: Int32) {
+        let fm = FileManager.default
+        let hasWAL = fm.fileExists(atPath: databaseURL.path + "-wal")
+        let hasSHM = fm.fileExists(atPath: databaseURL.path + "-shm")
         var handle: OpaquePointer?
-        let openRC = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        let openRC: Int32
+        if !hasWAL && !hasSHM {
+            // A cleanly checkpointed WAL database without -wal/-shm sidecars cannot
+            // allocate -shm under SQLITE_OPEN_READONLY; inspect the main file immutably.
+            var escaped = databaseURL.path.replacingOccurrences(of: "%", with: "%25")
+            escaped = escaped.replacingOccurrences(of: "?", with: "%3F")
+            escaped = escaped.replacingOccurrences(of: "#", with: "%23")
+            openRC = sqlite3_open_v2(
+                "file:\(escaped)?immutable=1",
+                &handle,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+                nil
+            )
+        } else {
+            openRC = sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil)
+        }
         defer { if let handle { sqlite3_close(handle) } }
         guard openRC == SQLITE_OK, let handle else {
             return (false, openRC == SQLITE_CORRUPT || openRC == SQLITE_NOTADB, openRC)
@@ -585,7 +746,7 @@ final class HistoryDatabase {
             if let additionalRecovery {
                 try additionalRecovery(staged)
             }
-            restoredRowCount = max(recoveredRows.count, (try? staged.samples(from: 0, through: Int.max).count) ?? recoveredRows.count)
+            restoredRowCount = max(recoveredRows.count, (try? staged.historySampleCount()) ?? recoveredRows.count)
             try staged.checkpointTruncateAndClose()
         }
         // Only promote verified replacement once integrity passes cleanly.
@@ -668,6 +829,26 @@ final class HistoryDatabase {
         guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
         guard sqlite3_column_type(statement, 0) != SQLITE_NULL else { return nil }
         return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// A cold launch must not rely on hydrated samples or the unscoped
+    /// global V18 tail to prove that this band is caught up. Only use a
+    /// clean, device-attributed durable checkpoint whose exact row still
+    /// exists in SQLite. This is a frontier, not a completeness certificate.
+    func verifiedEmptyDrainFrontier(for deviceID: String) throws -> Int? {
+        guard !deviceID.isEmpty, let checkpoint = try latestSyncCheckpoint(),
+              checkpoint.deviceIdentifier == deviceID,
+              checkpoint.checkpointSequence > 0,
+              checkpoint.durableRecords > 0,
+              checkpoint.receivedRecords >= checkpoint.durableRecords,
+              checkpoint.missingPackets == 0, checkpoint.sequenceGaps == 0,
+              checkpoint.corruptFrames == 0, checkpoint.unknownRecords == 0,
+              checkpoint.incompleteReason == nil,
+              let frontier = checkpoint.contiguousDurableUnix, frontier > 0,
+              checkpoint.newestUnix == frontier,
+              let oldest = checkpoint.oldestUnix, oldest <= frontier else { return nil }
+        let rows = try samples(from: frontier, through: frontier)
+        return rows.count == 1 && rows.first?.unix == frontier ? frontier : nil
     }
 
     func samples(from start: Int, through end: Int) throws -> [V18Sample] {
@@ -868,11 +1049,27 @@ final class HistoryDatabase {
         }
     }
 
+    /// Ascending keys reduce interior B-tree writes. Keep the input ordering
+    /// of equal seconds because record selection is intentionally unchanged.
+    static func ascendingByUnix(_ rows: [V18Sample]) -> [V18Sample] {
+        var previous = Int.min
+        for row in rows {
+            if row.unix < previous {
+                return rows.enumerated()
+                    .sorted { ($0.element.unix, $0.offset) < ($1.element.unix, $1.offset) }
+                    .map { $0.element }
+            }
+            previous = row.unix
+        }
+        return rows
+    }
+
     private func insert(_ rows: [V18Sample]) throws -> CommitProgress {
         // Fast-path insert with conflict bypass: 99.9% of incoming sync records are new timestamps.
         // Inserting directly with ON CONFLICT DO NOTHING avoids redundant SELECT queries and
         // expensive JSON deserialization for every non-conflicting row.
         guard !rows.isEmpty else { return CommitProgress() }
+        let rows = Self.ascendingByUnix(rows)
         let tryInsert = try historyStatement(.insert)
         defer { reset(tryInsert) }
         let lookup = try historyStatement(.lookup)
@@ -906,15 +1103,17 @@ final class HistoryDatabase {
                    }) {
                     continue
                 }
-                if let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) }) {
-                    if HistoricalRecordSelection.prefers(row, over: old) {
-                        sqlite3_reset(update); sqlite3_clear_bindings(update)
-                        bind(data, to: update, column: 1)
-                        sqlite3_bind_int64(update, 2, Int64(row.unix))
-                        guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
-                        progress.changed += 1
-                        progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
-                    }
+                let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) })
+                // A stored row that cannot be decoded holds no usable history, so the
+                // valid incoming row replaces it. Skipping it would let the commit
+                // succeed and the band be acknowledged for a second that is not stored.
+                if old.map({ HistoricalRecordSelection.prefers(row, over: $0) }) ?? true {
+                    sqlite3_reset(update); sqlite3_clear_bindings(update)
+                    bind(data, to: update, column: 1)
+                    sqlite3_bind_int64(update, 2, Int64(row.unix))
+                    guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
+                    progress.changed += 1
+                    progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                 }
             } else if status != SQLITE_DONE {
                 throw failure()
@@ -935,6 +1134,13 @@ final class HistoryDatabase {
     func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
         guard !rows.isEmpty else { return 0 }
         return try transaction { try insertLiveRR(rows) }
+    }
+    /// Row count without decoding or materializing any payload.
+    func historySampleCount() throws -> Int {
+        let statement = try prepare("SELECT COUNT(*) FROM history_sample")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        return Int(sqlite3_column_int64(statement, 0))
     }
     func liveRRCount() throws -> Int {
         let statement = try prepare("SELECT COUNT(*) FROM live_rr_record")
