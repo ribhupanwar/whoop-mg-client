@@ -396,6 +396,40 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertIn(expected_cohort, report["firmware_marker_cohorts"])
             self.assertEqual(report["firmware_marker_cohorts"][expected_cohort]["v18_occurrences"], 1)
 
+    def test_reference_config_summary_requires_verified_raw_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            inner = bytearray(52)
+            inner[:4] = bytes([0x30, 0, 0x3D, 0])
+            inner[10:13] = bytes([40, 0, 2])
+            inner[45:48] = bytes([11, 1, 0x81])
+            wire = build_frame(inner)
+            bad = wire[:-1] + bytes([wire[-1] ^ 1])
+            different = bytearray(inner)
+            different[12] = 3
+            mismatch = bytearray(inner)
+            mismatch[47] = 0x10
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/config.jsonl", jsonl(
+                    raw(wire[:23]), raw(wire[23:]),
+                    raw(build_frame(different)),
+                    raw(build_frame(mismatch)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": inner.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(bad)))
+            report = audit_archive(path)
+            c = report["totals"]
+            self.assertFalse(report["complete"])
+            self.assertEqual(c["wire_crc_verified"], 3)
+            self.assertGreater(c["bad_wire_frames"], 0)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertEqual(c["reference_config_summary_event_occurrences"], 3)
+            self.assertEqual(c["reference_config_summary_matching_shape"], 2)
+            self.assertEqual(c["reference_config_summary_different_shape"], 1)
+            self.assertEqual(c["reference_config_summary_matching_triplet"], 1)
+            self.assertEqual(c["reference_config_summary_different_triplet"], 1)
+            self.assertFalse(report["reference_config_summary"]["physical_summary_verified"])
+
     def test_reference_record_layout_audit_does_not_reject_size_differences(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"

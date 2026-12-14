@@ -26,6 +26,9 @@ from whoop.v18_spectral_reference import count_v18_spectral_source
 from whoop.v18_spectral_fit_evidence import count_r28_candidate, count_v18_spectral_fit
 from whoop.reference_motion_source import count_reference_motion_source
 from whoop.reference_record_layout import count_reference_record_layout, reference_layout_metadata
+from whoop.reference_config_summary import (
+    count_reference_config_summary, reference_config_summary_metadata,
+)
 from whoop.reference_spectral_frequency import (
     count_reference_spectral_gait, reference_grid_metadata,
 )
@@ -192,6 +195,7 @@ class MemberAudit:
             count_r28_candidate(inner, self.counts)
             count_reference_motion_source(inner, self.counts)
             count_reference_record_layout(inner, self.counts)
+            count_reference_config_summary(inner, self.counts)
             hs = decode_history_start_wire(inner)
             if hs is not None:
                 self.counts["history_start_wire_frames"] += 1
@@ -365,6 +369,7 @@ def audit_archive(path):
                                     "comparison_only": True, "record_provenance_verified": False},
         "reference_spectral_grid": reference_grid_metadata(),
         "reference_record_layout": reference_layout_metadata(),
+        "reference_config_summary": reference_config_summary_metadata(),
         "totals": dict(totals),
         "firmware_marker_cohorts": {key: dict(value) for key, value in sorted(cohorts.items())},
         "target_byte_histograms": {str(k): dict(v) for k, v in histograms.items()},
