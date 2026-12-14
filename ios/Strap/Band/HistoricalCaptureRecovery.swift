@@ -320,6 +320,7 @@ enum HistoricalCaptureRecovery {
                                   budget: ReplayBudget = .unbounded,
                                   scope: ReplayScope = .all,
                                   rebuildOpticalBeforeReturn: Bool = true,
+                                  adaptiveBatching: Bool = false,
                                   sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) },
                                   shouldContinue: () -> Bool = { true }) throws -> ReplayAudit {
         let manager = FileManager.default
@@ -333,7 +334,9 @@ enum HistoricalCaptureRecovery {
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         let files = try manager.contentsOfDirectory(at: directory,
             includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
-        let limit = min(4096, max(1, batchSize))
+        var sizer = AdaptiveBatchSizer(initial: min(4096, max(1, batchSize)), maximum: 4096,
+                                       enabled: adaptiveBatching)
+        var limit = sizer.size
         let passStart = Date()
 
         func signature(size: Int, modified: Date) -> String {
@@ -682,6 +685,8 @@ enum HistoricalCaptureRecovery {
                 if let finalStatus { checkpoint.status = finalStatus }
 
                 do {
+                    let began = ProcessInfo.processInfo.systemUptime
+                    let flushed = batch.count
                     let result = try database.commitReplayBatchAtomically(
                         v18Samples: batch,
                         revisionSource: resolvedSource,
@@ -689,6 +694,8 @@ enum HistoricalCaptureRecovery {
                         inventoryCheckpoint: checkpoint,
                         completionMetaKeys: completionMetaKeys
                     )
+                    sizer.record(count: flushed, seconds: ProcessInfo.processInfo.systemUptime - began)
+                    limit = sizer.size
                     totalSamplesRecovered += batch.count
                     totalRevisionsRecovered += result.revisionOutcome.structurallyValidRecords
                     totalAttempted += result.revisionOutcome.attemptedRecords
@@ -811,9 +818,12 @@ enum HistoricalCaptureRecovery {
                     let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers,
                                                        requireWireCRCForRevisions: ownerConfirmed)
                     let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
-                    hadTruncatedTrailingLine = !trimmedPending.isEmpty && trailingFrames.isEmpty
+                    hadTruncatedTrailingLine = !trimmedPending.isEmpty
+                        && (try? JSONSerialization.jsonObject(with: pending)) == nil
                     accept(trailingFrames)
-                    promoteSafeCounters()
+                    if !hadTruncatedTrailingLine && reassemblers.values.allSatisfy({ $0.pending == 0 }) {
+                        promoteSafeCounters()
+                    }
                 }
             }
             // A valid final JSON mirror/marker need not produce a frame.
@@ -823,7 +833,10 @@ enum HistoricalCaptureRecovery {
             let ownerWireIncomplete = ownerConfirmed && (
                 ownerTrailingJSONInvalid || reassemblers.values.contains { $0.pending != 0 }
             )
-            let replayIncomplete = ownerConfirmed ? ownerWireIncomplete : hadTruncatedTrailingLine
+            // An open fragment is not a completed file. Resume at the last
+            // durable boundary where every channel's reassembler was empty.
+            let fragmentOpen = !compact && reassemblers.values.contains { $0.pending != 0 }
+            let replayIncomplete = hadTruncatedTrailingLine || fragmentOpen || ownerWireIncomplete
             if replayIncomplete { partialFiles.append(filename) }
             if sawUntaggedNonV18Revision || currentEntry.unattributedRecords > 0 || pendingUnattributedSafe > 0 {
                 skippedUntaggedFiles.append(filename)
@@ -835,7 +848,7 @@ enum HistoricalCaptureRecovery {
             let afterSize = after.fileSize ?? Int(candidate.fileSize)
             let afterMod = after.contentModificationDate ?? candidate.modified
             let unchanged = signature(size: afterSize, modified: afterMod) == candidate.fingerprint
-            let fileStable = unchanged && (!compact || !hadTruncatedTrailingLine)
+            let fileStable = unchanged && !replayIncomplete
             if !unchanged && !replayIncomplete {
                 partialFiles.append(filename)
             }
