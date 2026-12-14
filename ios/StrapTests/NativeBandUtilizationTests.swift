@@ -1039,6 +1039,10 @@ final class NativeBandUtilizationTests: XCTestCase {
         var retryDone = false
         band.retryArchivePersistenceForTesting { retryDone = true }
         XCTAssertTrue(waitUntil { retryDone && !band.hasPendingRevisionEntriesForTesting })
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Local retry after a new drain must not authorize trim of the failed burst"
+        )
 
         let db = try HistoryDatabase(url: sqliteURL)
         let counts = try db.revisionEvidenceCounts(source: "BAND-FAIL-A")

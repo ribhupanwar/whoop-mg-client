@@ -1636,6 +1636,16 @@ final class BandLink: NSObject, ObservableObject {
                     } else {
                         self.hydrateRevisionEvidenceIfNeeded()
                     }
+                    // An earlier queued write can fail after this write took its snapshot.
+                    // Retry the exact now-unassigned failed entries; a successful empty
+                    // write cannot retire them or authorize a history acknowledgement.
+                    if retriesRemaining > 0, self.pendingRevisionEntries.contains(where: {
+                        $0.persistenceFailed && $0.handoffSequence == nil
+                    }) {
+                        self.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
+                            historyGeneration: historyGeneration, completion: completion)
+                        return
+                    }
                     completion()
                     if self.historyForegroundActive {
                         if progress.newestInserted != nil || progress.changed > 0 {
@@ -1723,6 +1733,16 @@ final class BandLink: NSObject, ObservableObject {
                     )
                 }
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
+                // An earlier queued write can fail after this write took its snapshot.
+                // Retry the exact now-unassigned failed entries; a successful empty
+                // write cannot retire them or authorize a history acknowledgement.
+                if retriesRemaining > 0, self.pendingRevisionEntries.contains(where: {
+                    $0.persistenceFailed && $0.handoffSequence == nil
+                }) {
+                    self.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
+                        historyGeneration: historyGeneration, completion: completion)
+                    return
+                }
                 completion()
                 if !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
                     self.recalculateRetainedMetrics()
