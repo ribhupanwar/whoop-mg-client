@@ -3,7 +3,7 @@ import unittest
 
 from whoop import research_r22_runtime as runtime
 from whoop import research_pip_startup as startup
-from test_research_pip_startup import fixture
+from tests.test_research_pip_startup import fixture
 
 
 class R22RuntimeTests(unittest.TestCase):
