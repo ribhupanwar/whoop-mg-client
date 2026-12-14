@@ -196,3 +196,39 @@ were added. The new report format is STRAP_IPA_ACTIVITY_FIELD_OWNERS_V2
 (focused scan) or STRAP_IPA_ACTIVITY_INDEX_V3 (full scan). Updated tests
 and focused PC scan remain pending. No model files or production scoring
 changes.
+
+
+### 2026-12-14 follow-up: recover caller entry candidates without Ghidra
+
+GitHub checks for 2b33bf5a2296495a19944cbc7dd741e98e7efc7e:
+tests and algorithm-freeze both completed successfully. The PC tunnel
+reported that its client had not been seen for 300 seconds. The latest
+focused IPA field-owner report could not be retrieved; no new vendor
+binary data was acquired during this follow-up.
+
+The existing scanner now reads the Mach-O LC_FUNCTION_STARTS linkedit
+table, decoding bounded ULEB128 deltas from __TEXT.vmaddr. For each
+previously observed call-site/model address and relevant Swift owner
+accessor, it reports the preceding aligned __text function-start
+candidate and the next-start/section-end upper bound. Within a maximum
+32 KiB candidate span it enumerates direct ARM64 BL and external B
+encoding candidates to __text. It explicitly reports absent or invalid
+linker metadata, oversized spans and capped branch lists. This does
+not establish exact function bodies, control-flow reachability, or
+indirect Swift/Objective-C dispatch. No source binary bytes are exported
+and the Ghidra project is not modified.
+
+The focused --field-owners-only scan now produces both qualified Swift
+field-owner metadata and these linker candidates without repeating the
+full instruction census (format STRAP_IPA_ACTIVITY_FIELD_OWNERS_V3).
+Three synthetic regression methods were added for delta decoding,
+address-to-start association, signed direct branches and missing or
+malformed metadata. Latest commit tests and actual IPA execution
+remain unverified. The previous passed checks do not apply to these
+new changes.
+
+Next evidence target: resolve call sites 0x106ac0564 and 0x106ac0614,
+then identify the qualified owners of autoActivityRecs/saveWADActivity.
+Determine whether the general recommendation data is received,
+computed locally, or both. Do not equate exercise inference with
+general sport classification. No production algorithm changes.
