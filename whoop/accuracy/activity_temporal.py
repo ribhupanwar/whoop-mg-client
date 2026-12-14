@@ -23,9 +23,9 @@ def resample(rows, hz, seconds):
 
 class TemporalNet(nn.Module):
     """Left-padded dilated convolutions; pool only already observed samples."""
-    def __init__(self, classes):
+    def __init__(self, classes, channels=6):
         super().__init__()
-        self.layers = nn.ModuleList(nn.Conv1d(6 if i == 0 else 24, 24, 5,
+        self.layers = nn.ModuleList(nn.Conv1d(channels if i == 0 else 24, 24, 5,
                                              dilation=d) for i,d in enumerate((1,2,4,8)))
         self.head = nn.Linear(48, classes)
 
@@ -40,8 +40,8 @@ class TemporalNet(nn.Module):
         return self.head(embedding), embedding
 
 
-def tensors(rows, length):
-    if not rows or any(len(r[2]) != length or any(len(v) != 6 for v in r[2])
+def tensors(rows, length, channels=6):
+    if not rows or any(len(r[2]) != length or any(len(v) != channels for v in r[2])
                        for r in rows):
         raise ValueError('empty or malformed windows')
     x = torch.tensor([r[2] for r in rows], dtype=torch.float32).transpose(1,2)
@@ -54,15 +54,22 @@ def known(row):
     return not row[1].startswith('unknown_')
 
 
-def evaluate(train, calibration, test, *, seconds, epochs=40, seed=20261214):
+def evaluate(train, calibration, test, *, seconds=None, window_samples=None,
+             channels=6, epochs=40, seed=20261214):
     """Fixed architecture; fit train only; separate calibration and test subjects.
 
     Classwise correct-only embedding-distance and logit-margin gates are
     empirical abstention rules, not probabilities or field accuracy guarantees.
     """
     train, calibration, test = map(list, (train,calibration,test))
-    if seconds not in (5,10) or epochs < 1:
+    if channels not in (3, 6) or epochs < 1:
         raise ValueError('invalid evaluation policy')
+    if window_samples is None:
+        if seconds not in (5, 10):
+            raise ValueError('invalid duration')
+        window_samples = seconds * HZ
+    elif seconds is not None or not isinstance(window_samples, int) or window_samples < 2:
+        raise ValueError('explicit sample count requires no duration claim')
     sets = [{r[0] for r in part} for part in (train,calibration,test)]
     if any(not s for s in sets) or any(sets[i]&sets[j] for i in range(3) for j in range(i)):
         raise ValueError('empty or overlapping subject splits')
@@ -70,7 +77,7 @@ def evaluate(train, calibration, test, *, seconds, epochs=40, seed=20261214):
     labels = sorted({r[1] for r in train})
     if len(labels) < 2 or any(r[1] not in labels for r in calibration+test if known(r)):
         raise ValueError('missing known classes')
-    x, ca, te = [tensors(r, seconds*HZ) for r in (train,calibration,test)]
+    x, ca, te = [tensors(r, window_samples, channels) for r in (train,calibration,test)]
     center = x.mean(dim=(0,2), keepdim=True)
     scale = x.std(dim=(0,2), unbiased=False, keepdim=True).clamp_min(1e-6)
     x,ca,te = [(v-center)/scale for v in (x,ca,te)]
@@ -79,7 +86,7 @@ def evaluate(train, calibration, test, *, seconds, epochs=40, seed=20261214):
     y = torch.tensor([labels.index(r[1]) for r in train])
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        model = TemporalNet(len(labels))
+        model = TemporalNet(len(labels), channels=channels)
         opt = torch.optim.Adam(model.parameters(), lr=.003)
         weights = torch.bincount(y).float().reciprocal()
         for _ in range(epochs):
@@ -93,7 +100,7 @@ def evaluate(train, calibration, test, *, seconds, epochs=40, seed=20261214):
                 opt.step()
     model.eval()
     with torch.no_grad():
-        _, z = model(x)
+        z = torch.cat([model(chunk)[1] for chunk in x.split(32)])
         centroid = torch.stack([z[y==i].mean(0) for i in range(len(labels))])
         def ranks(v):
             for chunk in v.split(32):
