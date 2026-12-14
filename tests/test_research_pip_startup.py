@@ -6,13 +6,15 @@ from unittest.mock import patch
 from whoop import research_pip_startup as probe
 
 
-def fixture(copy_source=probe.STATIC_BASE + 0x8000, copy_start=0x11102434,
-            copy_end=0x111025B4, zero_start=0x111025B4, zero_end=0x11102734):
+def fixture(copy_source=probe.STATIC_BASE + 0x8000, copy_start=0x10112434,
+            copy_end=0x101125B4, zero_start=0x101125B4, zero_end=0x10112734):
     image = bytearray(probe.REFERENCE_SIZE)
     struct.pack_into("<I", image, 0x204, probe.STATIC_BASE + probe.RESET_OFFSET + 1)
     image[probe.RESET_OFFSET:probe.RESET_OFFSET + len(probe.RESET_PREFIX)] = probe.RESET_PREFIX
     struct.pack_into("<II", image, 0x1520, 0xE000ED08, probe.STATIC_BASE + 0x200)
     struct.pack_into("<IIIII", image, 0x152C, copy_source, copy_start, copy_end, zero_start, zero_end)
+    for offset, word in probe.SCRATCH_LITERALS:
+        image[offset:offset + 4] = word
     image[0x8000:0x8180] = b"\x12" * 384
     return image
 
@@ -36,7 +38,7 @@ class PIPStartupTests(unittest.TestCase):
         self.assertFalse(a["initial_state_at_model_call_verified"])
 
     def test_zero_runs_after_copy(self):
-        report = probe._inspect(fixture(zero_start=0x11102434, zero_end=0x111025B4))
+        report = probe._inspect(fixture(zero_start=0x10112434, zero_end=0x101125B4))
         a = report["targets"][0]
         self.assertEqual(a["copy_overlap_bytes"], 384)
         self.assertEqual(a["zero_overlap_bytes"], 384)
@@ -45,7 +47,7 @@ class PIPStartupTests(unittest.TestCase):
 
     def test_partial_unmapped_copy_remains_unknown(self):
         report = probe._inspect(fixture(copy_source=0x20000000,
-                                        zero_start=0x11102434, zero_end=0x11102438))
+                                        zero_start=0x10112434, zero_end=0x10112438))
         a = report["targets"][0]
         self.assertFalse(a["copy_overlap_file_mapped"])
         self.assertEqual(a["known_bytes_after_shown_loops"], 4)
@@ -116,7 +118,7 @@ class PIPStartupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe._inspect(changed)
         with self.assertRaises(ValueError):
-            probe._inspect(fixture(copy_end=0x11102434))
+            probe._inspect(fixture(copy_end=0x10112434))
 
 
 if __name__ == "__main__":

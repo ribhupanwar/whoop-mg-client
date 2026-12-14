@@ -8,7 +8,7 @@ Direct bounded read of 0x1520..0x153f recovered all words:
 - 0x1520 = 0xe000ed08, 0x1524 = 0x49200, 0x1528 = 0xe000ed88.
 - Copy source 0x152c = 0x1e7424; destination 0x1530 = 0x10060000 through exclusive 0x1534 = 0x1006950c.
 - Zero range 0x1538 = 0x10069510 through exclusive 0x153c = 0x10121b5c.
-- Complete R22 state [0x100cecd8,0x100cfffc) is within the observed zero range; both 384-byte scratch blocks at 0x11102434 and 0x111025b4 are outside both destination ranges. This establishes the reference reset-path writes, not contents at subsequent calls or a complete memory map. The PIP scratch initializer is still unresolved. Full original coefficient arrays were not read or exported.
+- Complete R22 state [0x100cecd8,0x100cfffc) is within the observed zero range. Correction from exact literal re-read: both 384-byte scratch blocks at 0x10112434 and 0x101125b4 are also within this zero range; the prior 0x1110... transcription was wrong. This establishes the shown reference reset-path writes, not contents at subsequent calls or a complete memory map. Per-inference scratch initialization remains unresolved. Full original coefficient arrays were not read or exported.
 
 ## Two reset paths, not one
 
@@ -38,3 +38,7 @@ The raw block is distinct from named persistent tri-state ASCII policies; do not
 ## Implementation and verification
 
 Add whoop/research_r22_runtime.py as a research-only pure projection from explicitly supplied eight raw internal bytes and post-processing state, exact raw signed-gap comparison and separate full/partial reset memory effects on a local copy. No calls from production decoders, physiological algorithms, BLE or capture tools. New regression uses live-observed startup literal values in a synthetic image, checks 6561 raw flag combinations across four state values (26244 cases), exact threshold and signed wrap, reset write sets and invalid input guards. Executed 12/12 isolated Python unittest methods including six existing startup tests. Tested source/test Git blobs 93163bbd567e21257eae6be6e1418d8b700e6442 and 56aeea18cef03c6283c142dcdf772e93fb99ac4d. Not physical firmware execution or a production scoring gate. No live band commands, settings, firmware installation, original data or physiological changes.
+
+## Follow-up
+
+The named-key descriptor-to-internal-preparation mapping and local R22/R26 serializer/dispatch branch predicates are recovered in R22_NAMED_FLAGS_AND_DISPATCH_20261214.md. Actual runtime flag bytes, context flag writers and matching-version physical publication remain unresolved.

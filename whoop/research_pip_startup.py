@@ -17,8 +17,11 @@ RESET_PREFIX = bytes.fromhex(
     "0d480e490e4a50f8043b41f8043b9142f9db0c480c494ff00002"
     "8842b8bf40f8042bfadb00f028f8"
 )
-TARGETS = (("encoder_scratch_a", 0x11102434, 384),
-           ("encoder_scratch_b", 0x111025B4, 384),
+# Literal words, decoded little-endian rather than transcribed as addresses.
+SCRATCH_LITERALS = ((0x7D260, bytes.fromhex("34241110")),
+                    (0x7D2AC, bytes.fromhex("b4251110")))
+TARGETS = (("encoder_scratch_a", int.from_bytes(SCRATCH_LITERALS[0][1], "little"), 384),
+           ("encoder_scratch_b", int.from_bytes(SCRATCH_LITERALS[1][1], "little"), 384),
            ("r22_ring_state", 0x100CECD8, 0x1324))
 KEYS = ("enable_r22_packets", *(f"enable_r22_v{n}_packets" for n in (2, 3, 4, 5, 6, 8, 9)),
         "disable_pip_r26_packets")
@@ -200,6 +203,8 @@ def _inspect(image: bytes, *, trace_candidates: bool = False) -> dict:
             or _u32(image, 0x1520) != 0xE000ED08
             or _u32(image, 0x1524) != STATIC_BASE + 0x200):
         raise ValueError("pinned reset instruction or vector evidence mismatch")
+    if any(image[offset:offset + 4] != word for offset, word in SCRATCH_LITERALS):
+        raise ValueError("pinned scratch literal evidence mismatch")
     copy_source = _u32(image, 0x152C)
     copy_start, copy_end = _range(_u32(image, 0x1530), _u32(image, 0x1534), empty_ok=False)
     zero_start, zero_end = _range(_u32(image, 0x1538), _u32(image, 0x153C), empty_ok=True)
