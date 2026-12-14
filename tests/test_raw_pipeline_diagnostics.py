@@ -310,5 +310,91 @@ class RawPipelineDiagnosticsTests(unittest.TestCase):
         self.assertEqual(short_characteristic_name("12345678-aaaa-bbbb-cccc-ddddeeeeffff"), "12345678")
 
 
+    def test_mixed_capture_counts_wire_only_and_adjacent_mirrors_once(self):
+        first = _make_v21_inner(PacketType.REALTIME_RAW_DATA)
+        repeated = _make_v18_inner()
+        legacy = _make_v26_inner()
+        lines = _jsonl_pair(DATA_UUID, first, t=1.0)
+        # One raw-only notification, then two distinct identical observations.
+        lines.extend(_jsonl_pair(DATA_UUID, repeated, t=2.0)[:1])
+        lines.extend(_jsonl_pair(DATA_UUID, repeated, t=3.0))
+        lines.extend(_jsonl_pair(CMD_UUID, repeated, t=3.0))
+        lines.extend(_jsonl_pair(DATA_UUID, legacy, t=4.0)[1:])
+        audit = audit_capture_lines(lines)
+        self.assertEqual(audit.decoded_by_route["type43_imu"], 1)
+        self.assertEqual(audit.decoded_by_route["v18"], 3)
+        self.assertEqual(audit.decoded_by_route["v26"], 1)
+        self.assertEqual(sum(audit.reassembled_frames_by_char.values()), 4)
+        self.assertEqual(audit.jsonl_frames, 4)
+        self.assertEqual(audit.jsonl_mirrored_frames, 3)
+        self.assertEqual(audit.jsonl_unmatched_frames, 1)
+        self.assertEqual(sum(audit.parsed_packet_types.values()), 5)
+
+    def test_fragmented_multi_frame_notification_and_individual_mirror_counts(self):
+        inner = _make_v18_inner()
+        wire = build_frame(inner, GEN5_PROFILE)
+        # Two identical frames finish in one notification. Only one has a mirror.
+        lines = [
+            json.dumps({"uuid": DATA_UUID, "t": 1, "chunk": wire[:19].hex()}),
+            json.dumps({"uuid": DATA_UUID, "t": 2, "chunk": (wire[19:] + wire).hex()}),
+            _jsonl_pair(DATA_UUID, inner, t=2)[1],
+        ]
+        # A later explicit record cannot match the old notification.
+        lines.append(_jsonl_pair(DATA_UUID, inner, t=3)[1])
+        audit = audit_capture_lines(lines)
+        self.assertEqual(audit.decoded_by_route["v18"], 3)
+        self.assertEqual(audit.reassembled_frames_by_char["fd4b0005_data"], 2)
+        self.assertEqual(audit.jsonl_mirrored_frames, 1)
+        self.assertEqual(audit.jsonl_unmatched_frames, 1)
+
+    def test_capture_boundary_and_corrupt_chunk_cannot_join_partial_frames(self):
+        wire = build_frame(_make_v18_inner(), GEN5_PROFILE)
+        for separator in (
+            json.dumps({"type": "marker", "marker": "session_start"}),
+            json.dumps({"uuid": DATA_UUID, "chunk": "not-hex"}),
+            "{corrupt json",
+        ):
+            with self.subTest(separator=separator):
+                lines = [
+                    json.dumps({"uuid": DATA_UUID, "chunk": wire[:19].hex()}),
+                    separator,
+                    json.dumps({"uuid": DATA_UUID, "chunk": wire[19:].hex()}),
+                ]
+                audit = audit_capture_lines(lines)
+                self.assertEqual(audit.decoded_by_route["v18"], 0)
+                self.assertGreaterEqual(audit.reassembly_pending_bytes_by_char["fd4b0005_data"], 19)
+
+    def test_standard_hr_and_memfault_are_not_gen5_frames(self):
+        lines = []
+        for uuid in ("00002a37-0000-1000-8000-00805f9b34fb", "fd4b0007-cce1-4033-93ce-002d5875f58a"):
+            lines.append(json.dumps({"uuid": uuid, "chunk": "0048"}))
+        audit = audit_capture_lines(lines)
+        self.assertEqual(audit.notification_chunks_by_char["2a37_hr"], 1)
+        self.assertEqual(audit.notification_chunks_by_char["fd4b0007_memfault"], 1)
+        self.assertEqual(sum(audit.reassembly_pending_bytes_by_char.values()), 0)
+        self.assertEqual(sum(audit.reassembly_dropped_bytes_by_char.values()), 0)
+        self.assertFalse(audit.parsed_packet_types)
+
+    def test_malformed_live_v21_is_not_classified_as_absent(self):
+        inner = bytearray(_make_v21_inner(PacketType.REALTIME_RAW_DATA))
+        struct.pack_into("<H", inner, 16, 101)
+        audit = audit_capture_lines(_jsonl_pair(DATA_UUID, bytes(inner)))
+        self.assertEqual(audit.parsed_live_versions[21], 1)
+        self.assertEqual(audit.missing_stage(), "decoder_unsupported_or_malformed")
+
+    def test_unmatched_inner_without_wire_evidence_and_partial_tail_are_visible(self):
+        inner = _make_v18_inner()
+        wire = build_frame(inner, GEN5_PROFILE)
+        audit = audit_capture_lines([
+            _jsonl_pair(DATA_UUID, inner)[1],
+            json.dumps({"uuid": DATA_UUID, "t": 2, "chunk": wire[:7].hex()}),
+        ])
+        self.assertEqual(audit.decoded_by_route["v18"], 1)
+        self.assertEqual(audit.jsonl_unmatched_frames, 1)
+        self.assertEqual(audit.reassembled_frames_by_char["fd4b0005_data"], 0)
+        self.assertEqual(audit.reassembly_pending_bytes_by_char["fd4b0005_data"], 7)
+        self.assertEqual(audit.to_summary()["jsonl_unmatched_frames"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

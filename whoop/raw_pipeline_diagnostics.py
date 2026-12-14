@@ -125,9 +125,13 @@ class RawPipelineAudit:
     parsed_inner_groups: Counter[str] = field(default_factory=Counter)
     parsed_packet_types: Counter[str] = field(default_factory=Counter)
     parsed_historical_versions: Counter[int] = field(default_factory=Counter)
+    parsed_live_versions: Counter[int] = field(default_factory=Counter)
     parsed_payload_lengths: Counter[int] = field(default_factory=Counter)
     jsonl_chunks: int = 0
     jsonl_frames: int = 0
+    jsonl_mirrored_frames: int = 0
+    jsonl_unmatched_frames: int = 0
+    reassembly_pending_bytes_by_char: Counter[str] = field(default_factory=Counter)
     markers: list[str] = field(default_factory=list)
     decoded_by_route: Counter[str] = field(default_factory=Counter)
     rejected_by_route: Counter[str] = field(default_factory=Counter)
@@ -206,6 +210,8 @@ class RawPipelineAudit:
         self.parsed_packet_types[type_hex] += 1
         if ver is not None:
             self.parsed_historical_versions[ver] += 1
+        if pkt == 0x2B and len(inner) > 1:
+            self.parsed_live_versions[inner[1]] += 1
         self.parsed_payload_lengths[len(inner)] += 1
         if from_jsonl_frame:
             self.jsonl_frames += 1
@@ -229,6 +235,7 @@ class RawPipelineAudit:
             self.parsed_packet_types["0x33"]
             + self.parsed_packet_types["0x34"]
             + self.parsed_historical_versions[21]
+            + self.parsed_live_versions[21]
             > 0
         ):
             return "decoder_unsupported_or_malformed"
@@ -257,10 +264,14 @@ class RawPipelineAudit:
             "reassembly_quarantined_format2_bytes_by_char": dict(self.reassembly_quarantined_format2_bytes_by_char),
             "parsed_packet_types": dict(self.parsed_packet_types),
             "parsed_historical_versions": dict(self.parsed_historical_versions),
+            "parsed_live_versions": dict(self.parsed_live_versions),
             "parsed_payload_lengths": dict(self.parsed_payload_lengths),
             "parsed_inner_groups": dict(self.parsed_inner_groups),
             "jsonl_chunks": self.jsonl_chunks,
             "jsonl_frames": self.jsonl_frames,
+            "jsonl_mirrored_frames": self.jsonl_mirrored_frames,
+            "jsonl_unmatched_frames": self.jsonl_unmatched_frames,
+            "reassembly_pending_bytes_by_char": dict(self.reassembly_pending_bytes_by_char),
             "decoded_by_route": dict(self.decoded_by_route),
             "rejected_by_route": dict(self.rejected_by_route),
         }
@@ -269,10 +280,30 @@ class RawPipelineAudit:
 def audit_capture_lines(
     lines: Iterable[str], firmware_revision: str | None = None
 ) -> RawPipelineAudit:
+    """Stream raw observations and suppress only adjacent notification mirrors.
+
+    A raw CRC-valid frame is counted immediately, even when its JSONL mirror
+    is missing. Explicit inner-only rows remain compatible with legacy logs,
+    but unmatched rows are counted separately: they are not wire CRC proof.
+    Mirror state is bounded by a single notification, not capture length.
+    """
     audit = RawPipelineAudit(firmware_revision=firmware_revision)
     reassemblers: dict[str, FrameReassembler] = {}
-    has_explicit_frames = False
-    chunk_frames: list[tuple[str, bytes]] = []
+    mirror_uuid: str | None = None
+    mirror_time = None
+    mirrors: Counter[bytes] = Counter()
+
+    def non_protocol(char_key: str) -> bool:
+        return char_key in ("fd4b0007_memfault", "2a37_hr")
+
+    def retire_partial(uuid: str | None = None) -> None:
+        # A missing/corrupt chunk or session boundary cannot supply the rest
+        # of a partial frame. Report abandoned bytes without claiming CRC failure.
+        keys = list(reassemblers) if uuid is None else [uuid]
+        for key in keys:
+            reassembler = reassemblers.pop(key, None)
+            if reassembler is not None and reassembler.pending:
+                audit.reassembly_pending_bytes_by_char[short_characteristic_name(key)] += reassembler.pending
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -282,27 +313,44 @@ def audit_capture_lines(
             obj = json.loads(line)
         except json.JSONDecodeError:
             audit.rejected_by_route["jsonl_corrupt_line"] += 1
+            mirrors.clear()
+            mirror_uuid = None
+            retire_partial()
             continue
         if not isinstance(obj, dict):
             continue
         if "marker" in obj:
-            audit.markers.append(str(obj["marker"]))
+            marker = str(obj["marker"])
+            audit.markers.append(marker)
             if not audit.firmware_revision and obj.get("firmware"):
                 audit.firmware_revision = str(obj["firmware"])
+            if marker in ("session_start", "session_end"):
+                mirrors.clear()
+                mirror_uuid = None
+                retire_partial()
+            continue
+        if obj.get("type") == "command_tx":
             continue
         if "chunk" in obj:
             audit.jsonl_chunks += 1
-            char_key = short_characteristic_name(str(obj.get("uuid", "")))
+            uuid = str(obj.get("uuid") or "").lower()
+            char_key = short_characteristic_name(uuid)
+            mirror_uuid = uuid
+            mirror_time = obj.get("t")
+            mirrors.clear()
             try:
-                raw_bytes = bytes.fromhex(str(obj["chunk"]))
+                if not isinstance(obj["chunk"], str):
+                    raise ValueError("expected chunk hex string")
+                raw_bytes = bytes.fromhex(obj["chunk"])
             except ValueError:
                 audit.rejected_by_route["jsonl_bad_chunk_hex"] += 1
+                retire_partial(uuid)
                 continue
             audit.notification_chunks_by_char[char_key] += 1
             audit.notification_bytes_by_char[char_key] += len(raw_bytes)
-            if char_key == "fd4b0007_memfault":
+            if non_protocol(char_key):
                 continue
-            r = reassemblers.setdefault(char_key, FrameReassembler(GEN5_PROFILE))
+            r = reassemblers.setdefault(uuid, FrameReassembler(GEN5_PROFILE))
             before_drop = r.dropped_bytes
             before_bad = r.bad_frames
             before_quarantine = r.quarantined_format2_frames
@@ -314,23 +362,38 @@ def audit_capture_lines(
             audit.reassembly_bad_frames_by_char[char_key] += r.bad_frames - before_bad
             audit.reassembled_frames_by_char[char_key] += len(frames)
             for inner in frames:
-                chunk_frames.append((char_key, inner))
+                audit.ingest_inner(char_key, inner)
+                mirrors[inner] += 1
         elif "frame" in obj and isinstance(obj["frame"], dict):
-            has_explicit_frames = True
             f = obj["frame"]
-            char_key = short_characteristic_name(str(f.get("uuid", "")))
+            uuid = str(f.get("uuid") or obj.get("uuid") or "").lower()
+            char_key = short_characteristic_name(uuid)
+            if non_protocol(char_key):
+                continue
             try:
-                inner = bytes.fromhex(str(f.get("inner", "")))
+                if not isinstance(f.get("inner"), str):
+                    raise ValueError("expected frame hex string")
+                inner = bytes.fromhex(f["inner"])
+                if not inner:
+                    raise ValueError("empty inner")
             except ValueError:
                 audit.rejected_by_route["jsonl_bad_frame_hex"] += 1
                 continue
+            frame_time = f.get("t", obj.get("t"))
+            if uuid == mirror_uuid and frame_time is not None and frame_time == mirror_time and mirrors[inner] > 0:
+                audit.jsonl_frames += 1
+                audit.jsonl_mirrored_frames += 1
+                mirrors[inner] -= 1
+                if mirrors[inner] == 0:
+                    del mirrors[inner]
+                continue
+            # An independent explicit observation (legacy or missing wire row).
+            # Never infer CRC validity from the decoded payload alone.
+            audit.jsonl_unmatched_frames += 1
             audit.ingest_inner(char_key, inner, from_jsonl_frame=True)
 
-    if not has_explicit_frames:
-        for char_key, inner in chunk_frames:
-            audit.ingest_inner(char_key, inner, from_jsonl_frame=False)
+    retire_partial()
     return audit
-
 
 def audit_capture_file(path: str | Path) -> RawPipelineAudit:
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
