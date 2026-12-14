@@ -46,6 +46,11 @@ def describe(text):
             raise ValueError("nonfinite motion sample")
         for axis, value in zip(axes, row):
             axis.append(value)
+    return describe_axes(axes)
+
+
+def describe_axes(axes):
+    """Describe six validated 125-sample channels at 25 Hz."""
     down = [[sum(axis[j]*(min((i+1)*25, (j+1)*10)-max(i*25, j*10))
                  for j in range(i*25//10, ((i+1)*25+9)//10))/25
              for i in range(50)] for axis in axes]

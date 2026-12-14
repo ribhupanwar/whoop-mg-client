@@ -62,3 +62,71 @@ segments and calibration rules. Evaluate the frozen fit on every
 eligible REALDISP window, with no REALDISP adaptation or selection.
 Report pooled and per-participant results. This is a transfer test
 between lab datasets and sensor setups, with MG validation separate.
+
+## Measured results
+
+### DSADS subject-held-out replay
+
+The official archive yielded all 1,824 distinct windows (384 targets
+and 1,440 negatives). Each window was scored once in a held-out fold.
+Cycling includes 96 windows per bike posture. Elliptical, rowing and
+stepper each contribute 96 windows. Both earlier pilots were also
+reproduced from the official archive. All 188 raw Git blob hashes and
+32-feature vectors matched the mirror manifests within floating-point
+tolerance, and the V1 and V2 held-out confusion counts reproduced.
+
+| Variant | Correct targets / 384 | Cycling / 192 | Elliptical / 96 | Rowing / 96 | Non-target false accepts / 1,440 | Stepper → elliptical / 96 | Cycling → rowing / 192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| V2 refit | 245 (63.80%) | 120 | 65 | 60 | 21 | 1 | 0 |
+| Stepper | 251 (65.36%) | 115 | 72 | 64 | 31 | 0 | 0 |
+| Bike subtypes | 245 (63.80%) | 113 | 71 | 61 | 24 | 1 | 0 |
+| Stepper and bike subtypes | 247 (64.32%) | 115 | 72 | 60 | 31 | 0 | 0 |
+
+All four variants had zero wrong accepted target labels. The V2
+cycling-to-rowing error from the earlier small split did not recur here
+even in the refit baseline, so this replay cannot attribute a cycling
+fix to either intervention. No variant met the prespecified DSADS
+advancement rule.
+
+### REALDISP transfer to independent participants
+
+All 17 ideal-placement logs contributed windows. Sixteen participants
+contributed at least one eligible target window. The pool contains
+2,570 windows, including 427 targets and 2,143 labelled non-targets.
+The three target denominators reflect available complete windows
+under the fixed timestamp and label rules.
+
+| Variant | Correct targets / 427 | Cycling / 163 | Elliptical / 156 | Rowing / 108 | Non-target false accepts / 2,143 | Wrong accepted targets | Cycling → rowing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| V2 refit | 142 (33.26%) | 39 | 65 | 38 | 7 | 1 | 1 |
+| Stepper | 161 (37.70%) | 35 | 93 | 33 | 5 | 0 | 0 |
+| Bike subtypes | 142 (33.26%) | 39 | 65 | 38 | 7 | 1 | 1 |
+| Stepper and bike subtypes | 169 (39.58%) | 31 | 104 | 34 | 4 | 0 | 0 |
+
+The combined variant gained 39 accepted elliptical windows and lost
+eight cycling and four rowing windows compared with refit V2. Across
+all accepted predictions, including non-target false accepts, it
+scored 169/173 (97.69%) versus 142/150 (94.67%). Its target top-1
+count fell from 411/427 to 362/427 before the gate, while correct
+acceptance increased after gating. These are window counts from
+correlated lab recordings. Overall target acceptance remains low and
+the DSADS negative regression prevents advancing a classifier from this
+round. Neither dataset provides labelled WHOOP MG validation.
+
+## Reproduction
+
+Run from the repository root with Python 3.11 or later. Both tools
+consume the original ZIPs directly and emit JSON with pooled and
+subject-level confusion. No dataset is downloaded by the tests.
+
+```sh
+python -m tools.activity_dsads_cardio_confusions --archive /path/to/dsads.zip
+python -m tools.activity_realdisp_cardio_transfer --dsads /path/to/dsads.zip --realdisp /path/to/realdisp.zip
+python -m unittest tests.test_activity_dsads_cardio_confusions tests.test_activity_dsads_cardio_pilot
+node --test tests/activity_*.test.cjs
+```
+
+Archive SHA-256 digests
+
+- DSADS: `f42ad7744ecf14151c9fa3a86dfb5b24de9d7cb7ffe956ef5de242983459c77e`
+- REALDISP: `41a8f5ee472058f8a469de53e8307e21ae92eda7604a1b04b3fc085a59ba5530`
