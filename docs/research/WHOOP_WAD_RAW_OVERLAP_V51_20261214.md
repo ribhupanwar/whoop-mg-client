@@ -11,3 +11,7 @@ Run from a checkout of the research branch:
     python -m tools.research.wad_raw_overlap_v51 PRIVATE_WHOOP.zip PRIVATE_DIAGNOSTICS.zip
 
 The older fixed bridge job cannot execute this new local script without explicit local authorization; do not change its authorized commit. Use an isolated checkout and share only aggregate output. If matched motion evidence is absent or source attribution unresolved, no original general-sport accuracy claim. Keep #640 draft.
+
+## Actual V51 temporal database result
+
+Read both complete 2357-byte temporal reports for the 95D19041 backup; parsed results identical, not independent runs. Local evaluator reports 18 fixture groups and SQLite fixture passed. There are 197 stored R21 rows, all integer epochs, all within the overall vendor reference span, and all outside the 59 selected workout intervals. Before/after span counts are both zero, partition verified, selected-workout rows zero. This explains the prior database zero as absence of matching stored rows rather than rejection by the strict motion profile. No rest labels, source/device identity, raw-capture coverage or accuracy established. The named 7284D758 temporal report currently has zero bytes and supplies no additional result. V51 raw-overlap fixtures and owner-local raw scan remain a separate pending validation.
