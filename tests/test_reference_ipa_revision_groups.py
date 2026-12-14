@@ -37,20 +37,18 @@ class ReferenceIPARevisionGroupTests(unittest.TestCase):
         self.assertNotIn('ipa_reference_r9_numeric_match', c)
         self.assertEqual(c['ipa_reference_enum_forward_match'], 15)
         self.assertEqual(c['ipa_reference_enum_not_in_forward_list'], 241)
-        self.assertEqual(c['ipa_reference_enum_reverse_unread'], 3)
-        self.assertEqual(c['ipa_reference_enum_reverse_observed_match'], 13)
-        self.assertEqual(c['ipa_reference_enum_reverse_sentinel'], 240)
+        self.assertEqual(c['ipa_reference_enum_reverse_unread'], 0)
+        self.assertEqual(c['ipa_reference_enum_reverse_observed_match'], 15)
+        self.assertEqual(c['ipa_reference_enum_reverse_sentinel'], 241)
 
-    def test_observed_enum_tables_and_incomplete_reverse(self):
+    def test_complete_observed_enum_tables(self):
         self.assertEqual(IPA_REVISION_NUMBERS,
                          (9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 28))
         self.assertEqual(OBSERVED_REVERSE,
-                         (0, 1, 2, 3, 15, 15, 15, 4, 5, 6, 7, 8, 9, 10, 15, 11, 12))
+                         (0, 1, 2, 3, 15, 15, 15, 4, 5, 6, 7, 8, 9, 10, 15, 11, 12, 13, 15, 14))
         for revision in range(256):
             idx = observed_ipa_revision_index(revision)
-            if 26 <= revision <= 28:
-                self.assertIsNone(idx)
-            elif revision in IPA_REVISION_NUMBERS:
+            if revision in IPA_REVISION_NUMBERS:
                 self.assertEqual(IPA_REVISION_NUMBERS[idx], revision)
             else:
                 self.assertEqual(idx, 15)
@@ -75,11 +73,15 @@ class ReferenceIPARevisionGroupTests(unittest.TestCase):
         self.assertFalse(m['conditional_predicate_verified'])
         self.assertTrue(m['validation_callee_body_verified'])
         self.assertTrue(m['validation_dispatch_only'])
-        self.assertFalse(m['parser_child_bodies_verified'])
+        self.assertTrue(m['parser_child_bodies_verified'])
+        self.assertFalse(m['sensor_payload_handlers_verified'])
+        self.assertFalse(m['envelope_registry_is_revision_registry'])
+        self.assertFalse(m['envelope_parser_format2_payload_verified'])
+        self.assertEqual(m['envelope_registry_keys'], [1, 2])
         self.assertFalse(m['revision_enum_is_wire_layout'])
         self.assertEqual(m['parser_address_by_binary_version'],
                          {'4': 0x101899CF8, 'not_4': 0x1018977B0})
-        self.assertEqual(m['revision_enum_reverse_unread_revisions'], [26, 27, 28])
+        self.assertEqual(m['revision_enum_reverse_unread_revisions'], [])
         self.assertEqual(m['conditional_group_revisions'], {'0': [9]})
         self.assertEqual(m['exact_labels']['28'], 'Spectrum Information Packet (R28)')
         self.assertEqual(m['validation_callee_address'], 0x10188D74C)
