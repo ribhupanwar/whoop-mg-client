@@ -32,6 +32,7 @@ from whoop.reference_ipa_packet_registry import (
     count_ipa_extended_type, ipa_extended_type_metadata,
 )
 from whoop.reference_ipa_imu_layout import count_reference_imu_shape, ipa_imu_layout_metadata
+from whoop.reference_ipa_realtime_steps import count_realtime_steps_shape, realtime_steps_metadata
 from whoop.reference_ipa_sensor_dispatch import count_reference_sensor_dispatch, sensor_dispatch_metadata
 from whoop.reference_config_summary import (
     count_reference_config_summary, reference_config_summary_metadata,
@@ -206,6 +207,7 @@ class MemberAudit:
             count_ipa_legacy_type(inner, self.counts)
             count_ipa_extended_type(inner, self.counts)
             count_reference_imu_shape(inner, self.counts)
+            count_realtime_steps_shape(inner, self.counts)
             count_reference_sensor_dispatch(inner, self.counts)
             count_reference_config_summary(inner, self.counts)
             hs = decode_history_start_wire(inner)
@@ -385,6 +387,7 @@ def audit_archive(path):
         "reference_ipa_legacy_types": ipa_legacy_type_metadata(),
         "reference_ipa_extended_types": ipa_extended_type_metadata(),
         "reference_ipa_imu_layout": ipa_imu_layout_metadata(),
+        "reference_ipa_realtime_steps": realtime_steps_metadata(),
         "reference_ipa_sensor_dispatch": sensor_dispatch_metadata(),
         "reference_config_summary": reference_config_summary_metadata(),
         "totals": dict(totals),
