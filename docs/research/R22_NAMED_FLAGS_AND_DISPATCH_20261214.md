@@ -1,0 +1,39 @@
+# R22 named preparation flags and local publication dispatch
+
+2026-12-14. Read all 14275 bytes of owner-run r22-runtime-candidates.log (scanner commit 28ce0733), matching pinned expanded 50.41.1.0 SHA-256 74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80. Nine named strings, one direct branch candidate per each of eight targets, no truncation. The sole wide-store displacement candidate 0x5de2a increments a counter; its base is not established as configuration memory. Followed relevant candidates by live bounded Thumb reads and Ghidra; instruction addresses below are file offsets, not verified live runtime mapping.
+
+## Named configuration-to-preparation mapping
+
+0x7aab0..0x7aac4 computes descriptor static address 0x1b0100 + ID*0x28 for ID <=22 (literal at 0x7aac8); named strings from the full-image report match that table exactly. 0x7aafc reads a typed storage entry and returns success. Complete 0x68580 decompilation and Thumb confirm successful stored value 1 returns true, 0/2 and read failure return false for the relevant IDs. Unknown external GET results are not known storage failures.
+
+The owner report located pointer 0x1009d374 at 0x58584 and 0x5b344; direct 0x584fc..0x58502 and 0x5b2d2..0x5b2dc load it and call 0x6870e. Ghidra cross-references recover all sixteen calls from 0x6870e to 0x68580. Direct stores of first eight bytes establish:
+
+| Named key | Descriptor ID | File string start | Offset from 0x1009d374 |
+| --- | ---: | --- | --- |
+| enable_r22_packets | 1 | 0x167128 | +0 |
+| enable_r22_v2_packets | 2 | 0x167150 | +1 |
+| enable_r22_v3_packets | 3 | 0x167178 | +2 |
+| enable_r22_v4_packets | 4 | 0x1671a0 | +3 |
+| enable_r22_v5_packets | 5 | 0x1671c8 | +4 |
+| enable_r22_v6_packets | 6 | 0x1671f0 | +5 |
+| enable_r22_v8_packets | 7 | 0x167218 | not read by inspected initializer |
+| enable_r22_v9_packets | 8 | 0x167240 | +6 |
+| disable_pip_r26_packets | 10 | 0x167290 | +7 |
+
+Other initializer stores: ID11 at +8, ID14 at +9, ID15 at +10, ID17 at +11, ID19 at +12, ID20 at +13, ID21 at +14 and ID22 at +15. No additional named semantics inferred. V8 descriptor identity does not prove support/absence in other paths. PIP processing uses suppression=0 OR tag-5 preference nonzero; R22 master is independent.
+
+## Separate local publication branches
+
+Direct BL candidates 0x4c66e -> 0x4ffa0 and 0x4c6a6 -> 0x500cc independently verified with executable context.
+- R22: 0x4c64a reads context+0x7d, 0x4c64e skips if zero. Otherwise allocates message at 0x4c65a, reads prepared pointer context+0x104, supplies outer type 0x2f and calls wrapper at 0x4c66e, then internal dispatcher 0x9830c at 0x4c674.
+- R26: 0x4c678 reads context+0x7e, 0x4c67c skips if zero; 0x4c67e..0x4c686 also checks prepared pointer+0x3b7 nonzero. Same allocation and outer type; wrapper call 0x4c6a6, dispatch call 0x4c6ac.
+- Context initialization path at 0x4adcc stores 0x00010000 at +0x7c and zero at +0x80, making shown defaults +0x7d=0 and +0x7e=1. Later context flag writers, upstream conditions, subscriber retention and physical delivery are unresolved. Do not equate context bytes with named preparation flags.
+- Base-zero Ghidra containing-function lookup for 0x4c66e returned not_found; full-image candidate census plus direct instruction reads establish these local branches. No actual emission or 50.44.1.0 equivalence claimed.
+
+## Scratch pointer correction
+
+The prior audit used mistranscribed addresses and therefore found no raw pointer matches. Exact re-read: file 0x7d260 bytes 34 24 11 10 = 0x10112434; file 0x7d2ac bytes b4 25 11 10 = 0x101125b4. Both 384-byte regions fall entirely inside the observed boot zero range [0x10069510,0x10121b5c). Zero-region SHA-256 a1a4f5721c1c4610af7f71078f3a68c330536d679803b0e0507ee8dc10c5dfca. This is computed startup write coverage, not measured RAM or per-call initialization. Corrected scanner and fixtures are handled in a separate commit; old no-coverage conclusion is superseded.
+
+## Integration and validation
+
+Read-only preparation projection added to the existing qualified GET report; separate raw-byte local dispatcher helper. Retain legacy 50.42 R26 permission for compatibility, not as the independently verified 50.41 dispatcher gate. Eight isolated CI-style Python unittest methods of this configuration/integration change passed locally, covering 19683 named-policy combinations, 64 raw local-gate combinations, unknown and invalid inputs, and qualified GET separation. Tested blobs c90f3e6339b9a6b5ebe9ec6895fa56871bd85d1d, 9d035e3f09fa86188349dfcbe5862f50c8ba9314, 158398dfe7134e3bc46798649942ce27ff8819a6, 8f794616e558488e9f2c623a4cdf3c4b49493a33. Prior 28ce0733 all four workflows passed; latest GitHub PR state dirty. No merge, no physical execution, no band commands, policy writes, firmware install, coefficient export or production physiological algorithm changes.
