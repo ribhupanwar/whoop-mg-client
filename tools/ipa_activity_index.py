@@ -612,8 +612,9 @@ MODEL_LABEL_MEMBERS = ("ActivityClassifier.class_names.json", "RepDetector.class
 LABEL_TERMS = {
     "running": ("run", "running", "treadmill"),
     "walking": ("walk", "walking"),
-    "cycling": ("cycling", "cycle", "bicycle", "bike", "spinning", "spin"),
-    "elliptical": ("elliptical", "crosstrainer", "cross trainer", "cross-training", "cross trainer"),
+    "cycling": ("cycling", "cycle", "bicycle", "bike", "spinning", "spin",
+                "spin bike", "stationary bike", "indoor cycling"),
+    "elliptical": ("elliptical", "crosstrainer", "cross trainer", "cross-training"),
     "swimming": ("swim", "swimming"),
     "rowing": ("rowing", "rower"),
     "strength": ("squat", "deadlift", "bench press", "shoulder press", "curl", "push press"),
@@ -665,14 +666,16 @@ def model_label_audit(z):
         # Use token boundaries, not arbitrary substrings ("row" is not a
         # rowing-machine class). Underscores/hyphens are label separators.
         canonical = [" ".join(re.findall(r"[a-z0-9]+", label.lower())) for label in labels]
-        matches_by_term = {}
+        matches_by_term, exact_by_term = {}, {}
         for group, aliases in LABEL_TERMS.items():
             terms = [" ".join(re.findall(r"[a-z0-9]+", a.lower())) for a in aliases]
             matches_by_term[group] = sum(any(" " + term + " " in " " + label + " "
                                              for term in terms) for label in canonical)
+            exact_by_term[group] = sum(label in terms for label in canonical)
         rows.append({"member": name, "status": "taxonomy_only", "schema": schema,
                      "label_count": len(labels), "distinct_label_count": len(set(labels)),
-                     "target_label_match_counts": matches_by_term})
+                     "target_label_token_match_counts": matches_by_term,
+                     "target_label_exact_match_counts": exact_by_term})
     return rows
 
 
