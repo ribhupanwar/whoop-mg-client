@@ -1018,8 +1018,13 @@ final class NativeBandUtilizationTests: XCTestCase {
                             archiveURL: directory.appendingPathComponent("history.json"))
         let previousCompletion = band.lastHistorySyncAt
         var backgroundResult: Bool?
-        band.setBackgroundSyncCompletionForTesting { backgroundResult = $0 }
+        var completionCount = 0
+        band.setBackgroundSyncCompletionForTesting {
+            completionCount += 1
+            backgroundResult = $0
+        }
         band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
         band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
 
         XCTAssertNil(backgroundResult)
@@ -1030,6 +1035,7 @@ final class NativeBandUtilizationTests: XCTestCase {
         // and a recent durable archive frontier, empty completion must NOT
         // confirm the archive as up to date.
         XCTAssertEqual(backgroundResult, false)
+        XCTAssertEqual(completionCount, 1)
         XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
         XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
     }
@@ -1072,8 +1078,17 @@ final class NativeBandUtilizationTests: XCTestCase {
         // Unblock SQLite and retry archive persistence.
         try FileManager.default.removeItem(at: sqliteURL)
         var retryDone = false
-        band.retryArchivePersistenceForTesting { retryDone = true }
+        var retryCompletions = 0
+        band.retryArchivePersistenceForTesting {
+            retryCompletions += 1
+            retryDone = true
+        }
         XCTAssertTrue(waitUntil { retryDone && !band.hasPendingRevisionEntriesForTesting })
+        XCTAssertEqual(retryCompletions, 1)
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Local retry after a new drain must not authorize trim of the failed burst"
+        )
 
         let db = try HistoryDatabase(url: sqliteURL)
         let counts = try db.revisionEvidenceCounts(source: "BAND-FAIL-A")

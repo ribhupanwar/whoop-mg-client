@@ -678,7 +678,7 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         )
         XCTAssertTrue(pass1.completed)
         XCTAssertEqual(pass1.payloadAnchorAttributedFiles, 1)
-        XCTAssertEqual(database.captureInventoryEntry(filename: cleanAnchorFile.lastPathComponent)?.source, sourceA)
+        XCTAssertEqual(try database.captureInventoryEntry(filename: cleanAnchorFile.lastPathComponent)?.source, sourceA)
         XCTAssertNil(try database.attributedSource(forCapture: mixedFile.lastPathComponent))
         XCTAssertNil(try database.attributedSource(forCapture: openTailFile.lastPathComponent))
         XCTAssertNil(try database.attributedSource(forCapture: lowRatioFile.lastPathComponent))
