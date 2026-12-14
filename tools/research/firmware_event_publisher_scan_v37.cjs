@@ -38,16 +38,20 @@ function literal(h,k,pc){
 function scan(bytes,{base=0x49000,signal=0x4a,slot=0x1009213c,targets={allocation:0xa3c7c,allocator:0x985bc,publish:0x9830c,register:0x983d4,copy:0x400,process:0x58dd8},cap=256}={}){
  check(bytes instanceof Uint8Array&&bytes.length>=4&&bytes.length%2===0,"invalid image");
  check(Number.isInteger(cap)&&cap>0&&cap<=1024,"invalid cap");
+ check(Number.isInteger(signal)&&signal>=0&&signal<=0xffff,"invalid signal");
+ check(Number.isSafeInteger(base)&&base>=0&&base%2===0,"invalid static base");
  const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),n=bytes.length,h=p=>p>=0&&p+2<=n?d.getUint16(p,true):null,word=p=>p>=0&&p+4<=n?d.getUint32(p,true):null;
  const groups={},targetMap=new Map();
  for(const [name,t] of Object.entries(targets)){targetMap.set(t,name);groups["branch_"+name]={total:0,candidates:[]};}
  for(const name of ["signal_arg_candidates","signal_arg_near_allocation","static_header","static_header_pointer_literal_load","context_slot_literal_load","class_store","class_offset_arithmetic","context_copy_size_near_copy"])groups[name]={total:0,candidates:[]};
  function add(name,row){const g=groups[name];g.total++;if(g.candidates.length<cap)g.candidates.push(row);}
  const fixedHeaders=new Set(),slotLiterals=new Set(),signalImms=new Map(),copyImms=new Map();
- for(let p=0;p+4<=n;p+=4){
+ // Static message objects can be halfword-aligned (observed 0x19a at 0xd0506).
+ // A zero-refcount/pool candidate is a 4-byte header, not necessarily a word-aligned object.
+ for(let p=0;p+4<=n;p+=2){
   const w=word(p);
-  if(w===signal){fixedHeaders.add(p);add("static_header",{file_offset:hex(p),static_address:hex(base+p)});}
-  if(w===slot)slotLiterals.add(p);
+  if(w===signal){fixedHeaders.add(p);add("static_header",{file_offset:hex(p),static_address:hex(base+p),word_aligned:p%4===0});}
+  if(p%4===0&&w===slot)slotLiterals.add(p);
  }
  const interesting=new Set([0xa00,0xa10,0xa12,0xa15,0x1a00,0x1a10,0x1a12,0x1a15]);
  for(let p=0;p+2<=n;p+=2){
@@ -108,6 +112,16 @@ function selfTest(){
  check(r.groups.class_store.total===1,"class-byte overlap");tests++;
  const c=new Uint8Array([0x4a,0x22,0x4a,0x22,0x4a,0x22,0,0]),v=scan(c,{targets:{},cap:1});
  check(v.groups.signal_arg_candidates.total===3&&v.groups.signal_arg_candidates.truncated,"cap accounting");tests++;
+ const u=new Uint8Array(64),v2=new DataView(u.buffer);
+ v2.setUint16(0,0x4901,true); // LDR r1 from aligned literal at +8
+ v2.setUint32(8,0x49016,true); // points to a halfword-only aligned header
+ v2.setUint32(22,0x19a,true);
+ const q=scan(u,{signal:0x19a,targets:{},cap:8});
+ check(q.groups.static_header.candidates.some(x=>x.file_offset==="0x16"&&x.word_aligned===false),"halfword header");
+ check(q.groups.static_header_pointer_literal_load.candidates.some(x=>x.file_offset==="0x0"&&x.register===1&&x.header_file_offset==="0x16"),"halfword header literal reference");
+ tests++;
+ let invalid=0;for(const signal of [-1,65536,1.5])try{scan(u,{signal});}catch{invalid++;}
+ check(invalid===3,"invalid signal rejection");tests++;
  return tests;
 }
 
@@ -116,11 +130,12 @@ const SIZE=1734960;
 if(require.main===module){
  if(process.argv.length===3&&process.argv[2]==="--self-test"){console.log(JSON.stringify({fixtureGroupsPassed:selfTest()}));}
  else {
-  check(process.argv.length===3,"Usage: node firmware_event_publisher_scan_v37.cjs EXPANDED_REFERENCE_IMAGE");
+  check(process.argv.length===3||(process.argv.length===5&&process.argv[3]==="--signal"&&/^0x[0-9a-fA-F]{1,4}$/.test(process.argv[4])),"Usage: node firmware_event_publisher_scan_v37.cjs EXPANDED_REFERENCE_IMAGE [--signal 0xNNNN]");
+  const signal=process.argv.length===5?Number(process.argv[4]):0x4a;
   const fs=require("node:fs"),crypto=require("node:crypto"),fd=fs.openSync(process.argv[2],"r");
   let bytes;try{const st=fs.fstatSync(fd);check(st.isFile()&&st.size===SIZE,"unexpected firmware size");bytes=fs.readFileSync(fd);}finally{fs.closeSync(fd);}
   check(bytes.length===SIZE&&crypto.createHash("sha256").update(bytes).digest("hex")===SHA,"pinned firmware hash mismatch");
-  const report=scan(bytes);report.image_sha256=SHA;report.runtime_mapping_verified=false;report.producer_verified=false;report.installed_firmware_equivalence_verified=false;report.manufacturer_authenticity_verified=false;report.installation_authorized=false;
+  const report=scan(bytes,{signal});report.image_sha256=SHA;report.runtime_mapping_verified=false;report.producer_verified=false;report.installed_firmware_equivalence_verified=false;report.manufacturer_authenticity_verified=false;report.installation_authorized=false;
   console.log(JSON.stringify(report,null,2));
  }
 }
