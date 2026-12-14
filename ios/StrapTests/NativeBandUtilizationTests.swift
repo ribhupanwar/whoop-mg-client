@@ -295,7 +295,8 @@ final class NativeBandUtilizationTests: XCTestCase {
         bytes[19] = 0xFF; bytes[20] = 0x7F
         let dual = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
         XCTAssertEqual(dual.windows.map(\.firstADC), [10, 20])
-        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [25, 25])
+        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertEqual(dual.windows.map(\.unassignedTrailingWordRaw), [0, 0])
         XCTAssertEqual(dual.windows[0].firstAmbiguousIndex, 1)
         bytes[13] = 5; bytes[15] = 42; bytes[23] = 8; bytes[81] = 1; bytes[143] = 99
         let pip = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
@@ -999,6 +1000,46 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertTrue(relaunched.nativeDeepTelemetry.hasAnyRecords)
     }
 
+    func testBandLinkEmptyCompletionWaitsForRawFlushAndNeverTrimsHistory() throws {
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletionValue = defaults.object(forKey: completionKey)
+        let previousIncompleteValue = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletionValue, forKey: completionKey)
+            defaults.set(previousIncompleteValue, forKey: incompleteKey)
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BandLinkEmpty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.json"))
+        let previousCompletion = band.lastHistorySyncAt
+        var backgroundResult: Bool?
+        var completionCount = 0
+        band.setBackgroundSyncCompletionForTesting {
+            completionCount += 1
+            backgroundResult = $0
+        }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        XCTAssertNil(backgroundResult)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertEqual(band.historySyncPresentation, .validating)
+        XCTAssertTrue(waitUntil { backgroundResult != nil })
+        // Without connected hardware, correlated zero-backlog range evidence,
+        // and a recent durable archive frontier, empty completion must NOT
+        // confirm the archive as up to date.
+        XCTAssertEqual(backgroundResult, false)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+    }
+
     func testBandLinkRevisionPersistenceFailureWithholdsAckRetainsFramesAcrossNewDrainAndCommitsOnRetry() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevFail-\(UUID().uuidString)")
         let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
@@ -1037,8 +1078,13 @@ final class NativeBandUtilizationTests: XCTestCase {
         // Unblock SQLite and retry archive persistence.
         try FileManager.default.removeItem(at: sqliteURL)
         var retryDone = false
-        band.retryArchivePersistenceForTesting { retryDone = true }
+        var retryCompletions = 0
+        band.retryArchivePersistenceForTesting {
+            retryCompletions += 1
+            retryDone = true
+        }
         XCTAssertTrue(waitUntil { retryDone && !band.hasPendingRevisionEntriesForTesting })
+        XCTAssertEqual(retryCompletions, 1)
         XCTAssertFalse(
             band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
             "Local retry after a new drain must not authorize trim of the failed burst"

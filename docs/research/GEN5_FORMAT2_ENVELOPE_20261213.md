@@ -48,3 +48,9 @@ production routing. Existing format-1 parser remains strict.
 Six isolated Python tests passed with synthetic frames, including
 checksum corruption, invalid length, unsupported versions, wrong
 digest/direction and embedded format-1 frame retention.
+
+## Native integration follow-up
+
+Complete inbound AA02 envelopes with both CRCs valid are now quarantined atomically
+in the native reassembler. The existing dropped/bad/unsupported counts keep history
+fail-closed; no format-2 body reaches any production decoder. See the integration report.

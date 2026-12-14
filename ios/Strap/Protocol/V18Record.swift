@@ -19,8 +19,8 @@ enum Spo2CandidateKind: String, Codable {
     case diagnostic
 }
 
-/// Reference-derived packed optical channel status. Preserve every raw bit;
-/// the current indices and saturation nibble are not calibrated measurements.
+/// Reference-derived optical status. Preserve the raw word; the writer packs
+/// two independent 2-bit groups at 4...5 and 6...7, not one 4-bit index.
 struct V18OpticalStatusWord: Equatable {
     let raw: UInt16
 
@@ -31,9 +31,48 @@ struct V18OpticalStatusWord: Equatable {
 
     var channelIndex: Int { Int(raw & 3) }
     var auxiliaryBitsRaw: Int { Int((raw >> 2) & 3) }
+    // Retain the legacy combined view for callers and archived diagnostics.
     var agcOffsetIndexRaw: Int { Int((raw >> 4) & 15) }
+    var writerBits4To5Raw: Int { Int((raw >> 4) & 3) }
+    var writerBits6To7Raw: Int { Int((raw >> 6) & 3) }
     var ledCurrentIndexRaw: Int { Int((raw >> 8) & 15) }
     var saturationBitsRaw: Int { Int((raw >> 12) & 15) }
+
+    /// The writer's non-reporting branch returns 0x0C00 | channel, with
+    /// optional bit 2 for channel 2. An active word could share those bits;
+    /// this pattern alone cannot prove either activity or absence.
+    var writerNonReportingPatternCompatible: Bool {
+        guard channelIndex <= 2 else { return false }
+        return raw == (0x0C00 | UInt16(channelIndex)) || raw == 0x0C06
+    }
+
+    /// Preserve positive reference flags. A negative requires all three
+    /// channel identities and no ambiguous non-reporting-compatible word.
+    static func saturationAssessment(_ words: [Self?]) -> Bool? {
+        let qualified = words.enumerated().compactMap { index, word -> Self? in
+            guard let word, word.channelIndex == index, index < 3 else { return nil }
+            return word
+        }
+        if qualified.contains(where: { $0.saturationBitsRaw != 0 }) { return true }
+        guard words.count == 3, qualified.count == 3,
+              !qualified.contains(where: { $0.writerNonReportingPatternCompatible }) else { return nil }
+        return false
+    }
+}
+
+/// Inverse bounds for finite source values of the pinned writer's unsigned
+/// optical quantizer: truncate(clamp(source * 8, 0, 255)). Endpoints are
+/// censored; the source's physical units and calibration remain unverified.
+struct V18OpticalMeanQuantization: Equatable {
+    let rawCode: UInt8
+
+    init?(_ value: Int?) {
+        guard let value, let code = UInt8(exactly: value) else { return nil }
+        rawCode = code
+    }
+
+    var sourceLowerInclusive: Double? { rawCode == 0 ? nil : Double(rawCode) / 8 }
+    var sourceUpperExclusive: Double? { rawCode == 255 ? nil : Double(Int(rawCode) + 1) / 8 }
 }
 
 /// Fixed-layout auxiliary evidence, not new physiological measurements.
@@ -80,11 +119,15 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
     var unmappedCardiacWordLow13Raw: Int? { packedCardiacStateWordRaw.map { $0 & 0x1FFF } }
     var cardiacWordHighBitRaw: Int? { packedCardiacStateWordRaw.map { ($0 >> 15) & 1 } }
     var cardiacByte24Bit6Raw: Int? { rawByte(at: 24).map { ($0 >> 6) & 1 } }
-    var packedRRRaw: Int? { word(at: 30) }
+    // The producer writes bytes 28...31 from an auxiliary status word.
+    // The old name is a compatibility alias, not an RR interval.
+    var packedAuxiliaryStatusWordRaw: Int? { word(at: 30) }
+    var packedRRRaw: Int? { packedAuxiliaryStatusWordRaw }
     var cardiacStatusRaw: Int? { rawByte(at: 32) }
     var alternateStepCounterRaw: Int? { word(at: 53) }
     var stepOverrideRaw: Int? { rawByte(at: 56) }
-    // NOOP reports exactly 0x10 as software override; other codes remain unknown.
+    // Writer 0x4f34c..0x4f49e selects the two step sources and writes
+    // exactly 0x10 for override, 0 for normal. Keep other codes unknown.
     var stepOverrideCandidate: Bool? {
         switch stepOverrideRaw {
         case 0: return false
@@ -94,6 +137,8 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
     }
     var photodiodeMeanBRaw: Int? { rawByte(at: 98) }
     var photodiodeMeanARaw: Int? { rawByte(at: 99) }
+    var writerMeanBQuantization: V18OpticalMeanQuantization? { V18OpticalMeanQuantization(photodiodeMeanBRaw) }
+    var writerMeanAQuantization: V18OpticalMeanQuantization? { V18OpticalMeanQuantization(photodiodeMeanARaw) }
 }
 
 /// One second of v18 biometrics. Every field can be absent; an implausible
@@ -117,8 +162,9 @@ struct V18Sample: Equatable, Codable {
     /// reported but never named or used to decide sleep.
     let sleepState: Int?
     let cardiacFlags: Int?
-    /// Diagnostic HR flags (inner[28]). In real physical WHOOP captures (32,663 records),
-    /// bit 7 is unset (0) for 100% of samples while valid RR is present. Never gate RR on bit 7.
+    /// Diagnostic HR flags (inner[28]). Earlier physical capture cohort had
+    /// bit 7 clear; the writer can set it in alternate status branches.
+    /// Neither state independently determines RR validity.
     let hrQualityFlags: Int?
     let spo2CandidateRaw: Int?
     let spo2CandidatePct: Int?
@@ -310,16 +356,10 @@ struct V18Sample: Equatable, Codable {
         [statusWord, statusWord1, statusWord2].map { V18OpticalStatusWord($0) }
     }
 
-    /// Reference-described saturation bits may appear in any channel word.
-    /// A positive qualified word is sufficient; a negative requires all three.
-    /// Missing or unexpected channel identities must not manufacture clean data.
+    /// Positive flags remain positive. Non-reporting-compatible words,
+    /// missing words and identity mismatches do not establish a negative.
     var opticalSaturated: Bool? {
-        let qualified = opticalStatusWords.enumerated().compactMap { index, word -> V18OpticalStatusWord? in
-            guard let word, word.channelIndex == index else { return nil }
-            return word
-        }
-        if qualified.contains(where: { $0.saturationBitsRaw != 0 }) { return true }
-        return qualified.count == 3 ? false : nil
+        V18OpticalStatusWord.saturationAssessment(opticalStatusWords)
     }
     var strapFitStateRaw: Int? {
         guard let byte = sleepStateByte else { return nil }

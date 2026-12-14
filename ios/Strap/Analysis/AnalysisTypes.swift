@@ -405,8 +405,15 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var restingHRWindowSeconds: Int? = nil
     var respiratoryWindows: Int? = nil
     /// Exact-night estimator explanation when respiratory rate is unavailable.
-    /// Optional for legacy snapshots; never changes metric qualification.
+    /// Optional for legacy snapshots.
     var respiratoryReason: String? = nil
+
+    var qualifiedRespiratoryRate: Double? {
+        guard respiratoryReason == nil, (respiratoryWindows ?? 0) > 0,
+              let respiratoryRate, respiratoryRate.isFinite,
+              (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains(respiratoryRate) else { return nil }
+        return respiratoryRate
+    }
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil

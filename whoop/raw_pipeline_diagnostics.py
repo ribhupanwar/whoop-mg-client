@@ -120,6 +120,8 @@ class RawPipelineAudit:
     reassembled_frames_by_char: Counter[str] = field(default_factory=Counter)
     reassembly_dropped_bytes_by_char: Counter[str] = field(default_factory=Counter)
     reassembly_bad_frames_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_quarantined_format2_frames_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_quarantined_format2_bytes_by_char: Counter[str] = field(default_factory=Counter)
     parsed_inner_groups: Counter[str] = field(default_factory=Counter)
     parsed_packet_types: Counter[str] = field(default_factory=Counter)
     parsed_historical_versions: Counter[int] = field(default_factory=Counter)
@@ -258,6 +260,8 @@ class RawPipelineAudit:
             "reassembled_frames_by_char": dict(self.reassembled_frames_by_char),
             "reassembly_dropped_bytes_by_char": dict(self.reassembly_dropped_bytes_by_char),
             "reassembly_bad_frames_by_char": dict(self.reassembly_bad_frames_by_char),
+            "reassembly_quarantined_format2_frames_by_char": dict(self.reassembly_quarantined_format2_frames_by_char),
+            "reassembly_quarantined_format2_bytes_by_char": dict(self.reassembly_quarantined_format2_bytes_by_char),
             "parsed_packet_types": dict(self.parsed_packet_types),
             "parsed_historical_versions": dict(self.parsed_historical_versions),
             "parsed_live_versions": dict(self.parsed_live_versions),
@@ -349,7 +353,11 @@ def audit_capture_lines(
             r = reassemblers.setdefault(uuid, FrameReassembler(GEN5_PROFILE))
             before_drop = r.dropped_bytes
             before_bad = r.bad_frames
+            before_quarantine = r.quarantined_format2_frames
+            before_quarantine_bytes = r.quarantined_format2_bytes
             frames = r.feed(raw_bytes)
+            audit.reassembly_quarantined_format2_frames_by_char[char_key] += r.quarantined_format2_frames - before_quarantine
+            audit.reassembly_quarantined_format2_bytes_by_char[char_key] += r.quarantined_format2_bytes - before_quarantine_bytes
             audit.reassembly_dropped_bytes_by_char[char_key] += r.dropped_bytes - before_drop
             audit.reassembly_bad_frames_by_char[char_key] += r.bad_frames - before_bad
             audit.reassembled_frames_by_char[char_key] += len(frames)

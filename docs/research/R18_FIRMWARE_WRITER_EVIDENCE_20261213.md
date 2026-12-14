@@ -68,3 +68,8 @@ payload or full firmware binary is committed.
 Still needed: source producer for +0x300, signal transform semantics,
 matched WHOOP IPA reader, newer image identity and broader cohort
 replay. These findings are structural, not a new production metric.
+
+## Native integration follow-up
+
+The native snapshot exposes the retained raw R18 writer fields in existing diagnostic
+state and Health diagnostics. No new validity gate or metric is introduced.

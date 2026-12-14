@@ -182,7 +182,7 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertEqual(s.status_word, 0x0B40)
         self.assertEqual(s.status_word_1, 0x0C01)
         self.assertEqual(s.status_word_2, 0x0C06)
-        self.assertFalse(s.optical_saturated)
+        self.assertIsNone(s.optical_saturated)
         self.assertEqual(s.strap_fit_state_raw, 0)
         self.assertEqual(s.primary_flags_raw, 1)
 
@@ -197,7 +197,9 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
     def test_v18_optical_status_all_channels_and_missing_words(self):
         from dataclasses import replace
         sample = decode_v18(REAL_V18)
-        self.assertFalse(sample.optical_saturated)
+        self.assertIsNone(sample.optical_saturated)
+        self.assertEqual([w.writer_non_reporting_pattern_compatible for w in sample.optical_status_words], [False, True, True])
+        self.assertIs(replace(sample, status_word_1=0x0B01, status_word_2=0x0B06).optical_saturated, False)
         self.assertEqual([w.channel_index for w in sample.optical_status_words], [0, 1, 2])
         self.assertEqual(sample.optical_status_words[2].auxiliary_bits_raw, 1)
         self.assertEqual(sample.optical_status_words[0].led_current_index_raw, 11)
@@ -210,6 +212,32 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertIsNone(replace(sample, status_word_1=0x0C00).optical_saturated)
         self.assertTrue(replace(sample, status_word=None, status_word_1=0x2C01).optical_saturated)
         self.assertIsNone(replace(sample, status_word=65536).optical_saturated)
+
+    def test_v18_writer_optical_groups_and_quantization(self):
+        from whoop.records import V18OpticalStatusWord, V18OpticalMeanQuantization
+        word = V18OpticalStatusWord(0xAB90)
+        self.assertEqual((word.writer_bits_4_to_5_raw, word.writer_bits_6_to_7_raw,
+                          word.agc_offset_index_raw), (1, 2, 9))
+        for raw in (0xC00, 0xC01, 0xC02, 0xC06):
+            self.assertTrue(V18OpticalStatusWord(raw).writer_non_reporting_pattern_compatible)
+        for raw in (0xC03, 0xC04, 0xC05, 0xC0A, 0xC42, 0x2C06):
+            self.assertFalse(V18OpticalStatusWord(raw).writer_non_reporting_pattern_compatible)
+        for code in range(1, 255):
+            q = V18OpticalMeanQuantization(code)
+            self.assertEqual((q.source_lower_inclusive, q.source_upper_exclusive),
+                             (code / 8, (code + 1) / 8))
+        self.assertIsNone(V18OpticalMeanQuantization(0).source_lower_inclusive)
+        self.assertEqual(V18OpticalMeanQuantization(0).source_upper_exclusive, 0.125)
+        self.assertEqual(V18OpticalMeanQuantization(255).source_lower_inclusive, 31.875)
+        self.assertIsNone(V18OpticalMeanQuantization(255).source_upper_exclusive)
+        for code in (-1, 256, None, True):
+            with self.assertRaises(ValueError):
+                V18OpticalMeanQuantization(code)
+        data = bytearray(REAL_V18)
+        data[98:100] = bytes([0, 255])
+        decoded = decode_v18(bytes(data))
+        self.assertEqual(decoded.writer_mean_b_quantization.raw_code, 0)
+        self.assertEqual(decoded.writer_mean_a_quantization.raw_code, 255)
 
     def test_v18_packed_cardiac_state_preserves_unmapped_bits(self):
         data = bytearray(REAL_V18)

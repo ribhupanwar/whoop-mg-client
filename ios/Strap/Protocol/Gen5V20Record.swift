@@ -49,13 +49,16 @@ struct Gen5V20Record: Equatable {
     let collectionConfiguration: UInt8
     let padding: UInt8
 
-    /// Reference documentation associates bit 0 of the fourth block's
-    /// leading marker with alternate routing. This is a raw observation,
-    /// not proof of wavelength, signal quality, or a validated MG enum.
+    /// Legacy block-marker view; the writer's alternate source bit is in
+    /// the shared header, not established by this block marker alone.
     var fourthBlockFallbackMarkerRaw: Bool? {
         guard blocks.count == Self.numBlocks else { return nil }
         return blocks[3].flags & 0x01 != 0
     }
+
+    /// Writer 0x4f67a/0x4f686 marks an alternate fourth-block source.
+    /// Preserve this independently of per-block flags; no wavelength claim.
+    var writerFallbackRouteRaw: Bool { (header.flags & 1) != 0 }
 
     /// Zero configured emitter drive is a dark/ambient candidate, not
     /// independent evidence of an illuminated PPG channel. Keep those raw
@@ -197,7 +200,7 @@ struct Gen5V20DrainQuality: Equatable, Codable {
 struct V20MultiChannelPulseEvidence: Equatable {
     static let seconds = 12
     static let rate = 25
-    struct Candidate: Equatable {
+    struct Candidate: Equatable, Codable {
         let endUnix: UInt32
         let bpm: Double
         let agreeingBlocks: Int
@@ -208,6 +211,7 @@ struct V20MultiChannelPulseEvidence: Equatable {
         // without changing the numeric emitter or detector selectors.
         let afePeripheral: UInt8
         let collectionConfiguration: UInt8
+        let writerFallbackRouteRaw: Bool
         let blockFlagsRaw: UInt8
         let sourceA: UInt8
         let driveA: UInt16
@@ -231,6 +235,14 @@ struct V20MultiChannelPulseEvidence: Equatable {
     private mutating func resetWindow() {
         slots = Array(repeating: nil, count: 10)
         secondsInWindow = 0
+    }
+
+    /// Used only by the live route on malformed input or transport interruption.
+    /// Keep aggregate totals, but never retain the old candidate or waveform.
+    mutating func interruptLiveStream() {
+        resetWindow()
+        lastHeader = nil
+        lastAccepted = nil
     }
 
     mutating func ingest(_ record: Gen5V20Record) {
@@ -260,7 +272,8 @@ struct V20MultiChannelPulseEvidence: Equatable {
                     continue
                 }
                 let configuration = Configuration(afePeripheral: record.afePeripheral,
-                    collectionConfiguration: record.collectionConfiguration, blockFlagsRaw: block.flags,
+                    collectionConfiguration: record.collectionConfiguration,
+                    writerFallbackRouteRaw: index == 3 && record.writerFallbackRouteRaw, blockFlagsRaw: block.flags,
                     sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
@@ -385,6 +398,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
         // without changing the numeric emitter or detector selectors.
         let afePeripheral: UInt8
         let collectionConfiguration: UInt8
+        let writerFallbackRouteRaw: Bool
         let blockFlagsRaw: UInt8
         let sourceA: UInt8
         let driveA: UInt16
@@ -470,6 +484,7 @@ struct V20OpticalRespiratoryEvidence: Equatable {
                 let configuration = Configuration(
                     afePeripheral: record.afePeripheral,
                     collectionConfiguration: record.collectionConfiguration,
+                    writerFallbackRouteRaw: blockIdx == 3 && record.writerFallbackRouteRaw,
                     blockFlagsRaw: block.flags,
                     sourceA: block.sourceA,
                     driveA: block.driveA,
