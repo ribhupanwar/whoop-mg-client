@@ -76,3 +76,94 @@ workers are not arbitrary execution). Its local repository is on
 another branch, so do not switch or overwrite that checkout.
 No full-image batch output yet. R19/R24/R25/R28 serializers and R22
 tag 8 remain unqualified; absence is not proven.
+
+
+## Completed full-image census and direct candidate review
+
+The owner-generated firmware-dispatch-full.log was retrieved in full
+(23,203 bytes). It reports the pinned expanded 50.41.1.0 image SHA256
+and 1,734,960-byte length above. All seven writer controls, seven
+metadata call controls, seven wrapper-to-writer controls, and twelve
+original checksum controls matched. Nineteen checksum branch candidates
+were found in total, including seven not in the original control set.
+No relevant candidate list was truncated. The static scan reports
+runtime_mapping_verified=false, serializer_verified=false and
+absence_proven=false; these flags are preserved.
+
+Independent direct Thumb reads of the three retained unknown revision
+store candidates establish the following dispositions:
+
+| Candidate | Direct context | Disposition |
+| --- | --- | --- |
+| R28 0x6489c | 0x6487c d7f81c24 is LDR.W r2,[r7,#0x41c]; 0x6489a 0df25c70 is ADDW r0,sp,#0x75c | Reject: apparent MOVS at 0x6487e and STRB at 0x6489c are both second halfwords |
+| R19 0x8fcc4 | MOVS r3,#0x13 at 0x8fcb6 is stored at sp+0; LDRB r3,[r5,#1] at 0x8fcc2 overwrites r3 | Reject the claimed constant-to-store flow, not the entire containing function |
+| R24 0x9b5a2 | actual MOVS r0,#0x18 at 0x9b59c and STRB r0,[r2,#1]; adjacent byte zero receives 0x1a | Keep unresolved: no demonstrated sensor-envelope relationship |
+
+No R25 store candidate and no additional unresolved-revision
+metadata initializer argument candidate were retained in the scan.
+This does not establish absence of those packet families.
+
+### All seven additional checksum calls inspected
+
+| Call offset | Direct instruction-level observation |
+| --- | --- |
+| 0x30378 | buffer copied from source+8 into local storage; checksum length reduced by four; source/consumer identity unresolved |
+| 0x3062c | fixed 16-byte checksum at object+0x50, result at +0x60; halfword 0x002f stored at +0x50; full object identity unresolved |
+| 0x34938 | frame length minus four bounded to 64; updates timestamp-like fields and writes CRC after payload |
+| 0x34a02 | same bounded length and CRC comparison against trailing four bytes |
+| 0x34b7a | inner type 0x32 set at 0x34b50; format-1-like header checksum then payload checksum |
+| 0x4a474 | generic frame validator, checks header checksum and trailing payload checksum |
+| 0x4c50a | fixed 36-byte object, type/revision halfword 0x0228 at object+0x0c, checksum over 20 bytes at +0x0c; result at +0x20; not a qualified R28 serializer |
+
+The direct reads agree with the seven raw BL encodings in the report.
+The firmware function-read tool was busy or returned not_found for these
+queries; the present claims are bounded Thumb instruction observations,
+not recovered full function bodies.
+
+### Actual scheduler route linkage
+
+Direct reads of the contiguous reference block 0x4c55e..0x4c780
+establish the call-site conditions, immediate route argument in r1,
+and wrapper targets. Offsets are relative to the same local r4 context;
+they are not BLE command selectors or a live memory map.
+
+| Revision | Route | Gate offset | BL site | Wrapper target |
+| --- | --- | --- | --- | --- |
+| R18 | 0x2f | +0x7a | 0x4c588 | 0x4fc48 |
+| R20 | 0x2f | +0x7b | 0x4c5b6 | 0x4fd60 |
+| R20 | 0x2b | +0x78 | 0x4c5e4 | 0x4fd60 |
+| R21 | 0x2f | +0x7c | 0x4c612 | 0x4fe80 |
+| R21 | 0x2b | +0x79 | 0x4c640 | 0x4fe80 |
+| R22 | 0x2f | +0x7d | 0x4c66e | 0x4ffa0 |
+| R26 | 0x2f | +0x7e and acquisition object +0x3b7 | 0x4c6a6 | 0x500cc |
+| R16 | 0x2f | +0x7f | 0x4c6da | 0x501ec |
+| R16 | 0x2b | +0x76 | 0x4c70e | 0x501ec |
+| R17 | 0x2f | +0x80 | 0x4c73c | 0x50308 |
+| R17 | 0x2b | +0x77 | 0x4c76a | 0x50308 |
+
+All 11 direct wrapper-call candidates in the full report now have
+instruction-level corroboration. These branches use the previously
+verified seven writer targets. Historical and live R21 are distinct
+scheduler paths into the same wrapper. The observed block increments
+the sequence-like context word +0x30 at 0x4c774..0x4c778.
+No direct R28 wrapper is established in this block; alternate dispatch,
+other firmware components and indirect branches remain possible.
+Do not reinterpret the genuine R18 spectral code as an R28 packet.
+
+### Offline integration
+
+The batch report now includes candidate_context_reviews without
+changing the raw census counts or dropping candidate rows. It checks
+exact context fragments for the R19/R28 rejected candidates and
+the unresolved R24 candidate, and records the seven reviewed checksum
+call contexts. A changed fragment or candidate origin is explicitly
+unreviewed. The full image hash gate remains in run_batch. Two synthetic
+regression methods cover retained raw totals, context/origin mismatch,
+and no promotion to serializer/absence verification. Updated tests and
+a fresh full-image run of the annotated report have not yet been
+executed. The already retrieved prior report and current Thumb reads
+are real reference-image evidence.
+
+No production decoder, metric algorithm, band operation, firmware
+security, raw storage or device configuration changed. Installed
+50.44.1.0 equivalence is not claimed.
