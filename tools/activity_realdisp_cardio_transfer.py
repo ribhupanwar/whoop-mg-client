@@ -18,9 +18,7 @@ SAMPLE_INTERVAL_US = 20_000
 WINDOW_SAMPLES = 250
 
 
-def read_windows(lines, subject):
-    previous_time = previous_activity = None
-    frames = []
+def read_sample_rows(lines):
     for line in lines:
         # The middle holds unused sensor channels. Validate the full row width.
         columns = line.split()
@@ -33,20 +31,34 @@ def read_windows(lines, subject):
         activity = int(columns[-1])
         if not 0 <= activity <= 33:
             raise ValueError("unexpected REALDISP activity")
+        yield timestamp, activity, columns[2:8]
+
+
+def sensor_values(fields):
+    values = tuple(map(float, fields))
+    if not all(map(math.isfinite, values)):
+        raise ValueError("nonfinite right-lower-arm sample")
+    return values
+
+
+def describe_frames(frames):
+    resampled = [tuple((a + b) / 2 for a, b in zip(left, right))
+                 for left, right in zip(frames[::2], frames[1::2])]
+    return tuple(describe_axes(list(zip(*resampled))))
+
+
+def read_windows(lines, subject):
+    previous_time = previous_activity = None
+    frames = []
+    for timestamp, activity, fields in read_sample_rows(lines):
         if activity != previous_activity or timestamp != previous_time + SAMPLE_INTERVAL_US:
             frames.clear()
         previous_time, previous_activity = timestamp, activity
         if activity == 0:
             continue
-        values = tuple(map(float, columns[2:8]))
-        if not all(map(math.isfinite, values)):
-            raise ValueError("nonfinite right-lower-arm sample")
-        frames.append(values)
+        frames.append(sensor_values(fields))
         if len(frames) == WINDOW_SAMPLES:
-            resampled = [tuple((a + b) / 2 for a, b in zip(left, right))
-                         for left, right in zip(frames[::2], frames[1::2])]
-            features = describe_axes(list(zip(*resampled)))
-            yield Window(subject, activity, tuple(features), TARGETS.get(activity, UNKNOWN))
+            yield Window(subject, activity, describe_frames(frames), TARGETS.get(activity, UNKNOWN))
             frames.clear()
 
 

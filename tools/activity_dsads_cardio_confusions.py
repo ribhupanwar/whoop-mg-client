@@ -30,6 +30,7 @@ class Window:
     activity: int
     features: tuple
     external_label: str | None = None
+    segment: int | None = None
 
     @property
     def label(self):
@@ -67,7 +68,7 @@ def load_archive(archive, *, segments=SEGMENTS):
                     if digest in seen:
                         raise ValueError(f"duplicate source recording: {path}")
                     seen.add(digest)
-                    windows.append(Window(subject, activity, tuple(describe(raw.decode("utf-8")))))
+                    windows.append(Window(subject, activity, tuple(describe(raw.decode("utf-8"))), segment=segment))
     return windows
 
 
