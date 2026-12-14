@@ -1,4 +1,6 @@
+import json
 import math
+from pathlib import Path
 import unittest
 from tools.activity_dsads_cardio_pilot import describe, expected_paths, evaluate, KNOWN
 
@@ -44,6 +46,21 @@ class CardioPilotTests(unittest.TestCase):
         for invalid in (rows[:-1],rows+[rows[0]], [{**rows[0],"features":[0]*31}]+rows[1:],
                         [{**rows[0],"git_blob_sha1":"bad"}]+rows[1:]):
             with self.assertRaises(ValueError): evaluate(invalid)
+
+    def test_frozen_public_manifest_reproduces_pilot(self):
+        path=Path(__file__).resolve().parents[1]/"tools/activity_dsads_cardio_pilot_manifest.json"
+        doc=json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["domain"],"dsads-right-arm-25hz-five-second-hybrid-v1")
+        rows=doc["rows"]
+        self.assertEqual(len({r["git_blob_sha1"] for r in rows}),76)
+        out=evaluate(rows)
+        self.assertEqual((out["train"],out["calibration"],out["test"]),(32,16,28))
+        self.assertEqual((out["forced_correct"],out["known"],out["correct"],out["accepted"]),
+                         (15,16,9,10))
+        self.assertEqual((out["unknown_rejected"],out["unknown"]),(12,12))
+        self.assertEqual(out["confusion"]["elliptical"],{"unknown":4})
+        self.assertEqual(out["confusion"]["cycling"],{"cycling":7,"elliptical":1})
+        self.assertEqual(out["confusion"]["rowing"],{"unknown":2,"rowing":2})
 
     def test_calibration_failure_is_unknown(self):
         rows=fixtures()
