@@ -104,8 +104,18 @@ REVISION_CONTEXT_REVIEWS = {
     ("r24_inner", 0x9B5A2): {
         "constant_offset": 0x9B59C, "context_offset": 0x9B590,
         "context_hex": "4f4a50791a21002800f08880182011700021507051710121d170",
-        "status": "unresolved_structure",
-        "reason": "real byte store but adjacent byte zero is 0x1a, not established 0x2b/0x2f route",
+        # Same literal RAM structure initialized at 0x9b312 and read by
+        # the per-position output loop. The candidate byte is decremented
+        # until zero, independently of its neighbor. Require every fragment.
+        "additional_contexts": (
+            (0x9B312, "404bdfed406a1c7101225a719a717268dc71b2f900009c7007ee900ab8eee77a642127ee267a1970bdeec77a5970dc70"),
+            (0x9B414, "30c01110"),
+            (0x9B4C8, "814c"),
+            (0x9B6D0, "30c01110"),
+            (0x9B98A, "63780bb1013bdbb2637023780bb1013bdbb22370a3780bb1013bdbb2a370"),
+        ),
+        "status": "rejected_countdown_state",
+        "reason": "same RAM byte initialized to 100, assigned 24 and decremented until zero; not a packet revision field",
     },
 }
 ADDITIONAL_CHECKSUM_CONTEXTS = {
@@ -141,7 +151,10 @@ def review_pinned_candidates(data, revision, checksum):
                 start = evidence["context_offset"]
                 expected = bytes.fromhex(evidence["context_hex"])
                 if (row.get("constant_file_offset") == hex(evidence["constant_offset"])
-                        and data[start:start+len(expected)] == expected):
+                        and data[start:start+len(expected)] == expected
+                        and all(data[pos:pos+len(bytes.fromhex(encoded))] == bytes.fromhex(encoded)
+                                for pos, encoded in evidence.get("additional_contexts", ()))):
+
                     status, reason = evidence["status"], evidence["reason"]
             revision_rows.append({"group": group, "store_file_offset": offset,
                                   "status": status, "reason": reason})

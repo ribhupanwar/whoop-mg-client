@@ -57,12 +57,15 @@ class ChecksumCallCensusTests(unittest.TestCase):
                 checksum_call_census(b'', limit=bad)
 
     def test_reviewed_contexts_keep_raw_candidate_counts(self):
-        data = bytearray(0x9B5C0)
+        data = bytearray(0x9BA00)
         groups = {}
         for (group, offset), evidence in REVISION_CONTEXT_REVIEWS.items():
             start = evidence["context_offset"]
             context = bytes.fromhex(evidence["context_hex"])
             data[start:start+len(context)] = context
+            for pos, encoded in evidence.get("additional_contexts", ()):
+                fragment = bytes.fromhex(encoded)
+                data[pos:pos+len(fragment)] = fragment
             groups[group] = {"total": 1, "truncated": False, "candidates": [{
                 "store_file_offset": hex(offset),
                 "constant_file_offset": hex(evidence["constant_offset"]),
@@ -73,10 +76,10 @@ class ChecksumCallCensusTests(unittest.TestCase):
         report = review_pinned_candidates(data, {"groups": groups}, checksum)
         self.assertEqual(checksum["unclassified_candidate_count"], 7)
         self.assertEqual(report["reviewed_additional_checksum_calls"], 7)
-        self.assertEqual(report["rejected_revision_candidates"], 2)
+        self.assertEqual(report["rejected_revision_candidates"], 3)
         self.assertEqual([x["status"] for x in report["revision_candidates"]],
                          ["rejected_constant_flow", "rejected_overlapping_halfword",
-                          "unresolved_structure"])
+                          "rejected_countdown_state"])
         self.assertFalse(report["serializer_verified"])
         self.assertFalse(report["absence_proven"])
         self.assertEqual(sum(x["total"] for x in groups.values()), 3)
@@ -102,6 +105,32 @@ class ChecksumCallCensusTests(unittest.TestCase):
         candidate["constant_file_offset"] = hex(evidence["constant_offset"])
         result = review_pinned_candidates(data, revision, checksum)
         self.assertEqual(result["rejected_revision_candidates"], 1)
+
+    def test_countdown_rejection_requires_all_linkage_fragments(self):
+        group, offset = "r24_inner", 0x9B5A2
+        evidence = REVISION_CONTEXT_REVIEWS[(group, offset)]
+        data = bytearray(0x9BA00)
+        start = evidence["context_offset"]
+        context = bytes.fromhex(evidence["context_hex"])
+        data[start:start+len(context)] = context
+        revision = {"groups": {group: {"total": 1, "truncated": False, "candidates": [{
+            "store_file_offset": hex(offset),
+            "constant_file_offset": hex(evidence["constant_offset"]),
+        }]}}}
+        checksum = {"unclassified_candidates": []}
+        self.assertEqual(review_pinned_candidates(data, revision, checksum)["rejected_revision_candidates"], 0)
+        for pos, encoded in evidence["additional_contexts"]:
+            fragment = bytes.fromhex(encoded)
+            data[pos:pos+len(fragment)] = fragment
+        result = review_pinned_candidates(data, revision, checksum)
+        self.assertEqual(result["revision_candidates"][0]["status"], "rejected_countdown_state")
+        self.assertFalse(result["absence_proven"])
+        for pos, _ in evidence["additional_contexts"]:
+            data[pos] ^= 1
+            result = review_pinned_candidates(data, revision, checksum)
+            self.assertEqual(result["revision_candidates"][0]["status"], "unreviewed")
+            data[pos] ^= 1
+        self.assertEqual(revision["groups"][group]["total"], 1)
 
     def test_wrong_pinned_image(self):
         with tempfile.TemporaryDirectory() as tmp:

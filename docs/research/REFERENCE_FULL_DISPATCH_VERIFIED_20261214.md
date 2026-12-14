@@ -63,7 +63,7 @@ offsets are not BLE command IDs or proof of policy write mapping.
   0x9b59e writes 0x1a to byte+0, then +1 receives 0x18,
   +5 clears and +3 sets to 1. The alternate branch
   0x9b6ac writes byte+0 and returns to 0x9b5a6. The literal
-  pointer word at 0x9b6d0 is 0x100ac030. No 0x2b/0x2f
+  pointer word at 0x9b6d0 is 0x1011c030 (corrected by direct literal read). No 0x2b/0x2f
   envelope, qualified revision or packet handoff established.
 - R25: zero revision-store candidates in the inspected recognizers.
 - No unresolved revision argument found at the seven metadata calls.
@@ -117,3 +117,12 @@ shapes, but no fresh physical R22 or R28 specimen is available.
 Remaining investigation: trace state initialization and safe policy
 mapping for R22, other serialization families, IPA consumer and
 physical wire evidence. R19/R24/R25/R28 and R22 tag 8 unresolved.
+
+
+## Follow-up: R24 countdown-state candidate resolved
+
+The previously unqualified real STRB at 0x9b5a2 is now rejected as a
+revision-field candidate, using independent initialization and consumption
+rather than an assumed adjacent route. See
+[R24_COUNTDOWN_CANDIDATE_RESOLUTION_20261214.md](R24_COUNTDOWN_CANDIDATE_RESOLUTION_20261214.md).
+Raw matches and counts are retained. No R24 serializer absence claim.
