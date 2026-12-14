@@ -72,14 +72,23 @@ function alignment(windows,event) {
 
 function describeCycle(windows,event){return alignment(windows,event).descriptor;}
 
+function combineDescriptors(fixed,variable){
+  if(fixed!==null&&(!Array.isArray(fixed)||fixed.length!==144||!fixed.every(Number.isFinite)))throw Error("invalid V33 descriptor");
+  if(variable!==null&&(!Array.isArray(variable)||variable.length!==147||!variable.every(Number.isFinite)))throw Error("invalid V37 descriptor");
+  if(fixed===null&&variable===null)return null;
+  return [Number(fixed!==null),Number(variable!==null),...(fixed??Array(144).fill(0)),...(variable??Array(147).fill(0))];
+}
+
 function modelAPI(v29,v24,v33){
+  // Fixed and variable evidence are separate masked feature blocks, never counted as true reps.
+  const descriptor=(w,e)=>combineDescriptors(v33.describeCycle(w,e),describeCycle(w,e));
   const TARGETS=[0,7,10],CAL=[2,7,11,12,13,14,15],TRAIN=[3,4,5,8,9,10];
   function fitModels(original,calSessions,policy,labeler){
     const prior=v33.fitModels(original,calSessions,policy,labeler);
     if(Object.keys(prior.cycle.gates).length!==0)throw Error("V33 baseline no longer matches frozen rejected candidate");
-    const training=v29.trainingRows(original,describeCycle);
+    const training=v29.trainingRows(original,descriptor);
     const old=v29.predictedRows(calSessions,policy,labeler,v24.setName,v29.describeTemporal);
-    const next=v29.predictedRows(calSessions,policy,labeler,v24.setName,describeCycle);
+    const next=v29.predictedRows(calSessions,policy,labeler,v24.setName,descriptor);
     const calRows=[];
     for(let i=0;i<next.length;i++){
       if(next[i].id!==old[i].id||next[i].rows.length!==old[i].rows.length)throw Error("set alignment mismatch");
@@ -101,7 +110,7 @@ function modelAPI(v29,v24,v33){
     if(!useCycle)return base;
     return {...base,predictions:base.predictions.map(p=>{
       if(p.label!==null)return p;
-      const label=v29.predict({baseline:null,v:describeCycle(windows,p)},models.cycle);
+      const label=v29.predict({baseline:null,v:descriptor(windows,p)},models.cycle);
       if(label===null)return p;
       const r=v24.countSet(rows,p,label);
       return {...p,label,nameSource:"v37-cycle",reps:r.count,repReason:r.reason};
@@ -109,4 +118,4 @@ function modelAPI(v29,v24,v33){
   }
   return {fitModels,predictSession,decision:v33.decision};
 }
-module.exports={alignment,describeCycle,...modelAPI(require("./benchmark_activity_gym_set_names_v29.cjs"),require("./benchmark_activity_gym_end_to_end_v24.cjs"),require("./activity_gym_cycle_names_v33.cjs"))};
+module.exports={alignment,describeCycle,combineDescriptors,...modelAPI(require("./benchmark_activity_gym_set_names_v29.cjs"),require("./benchmark_activity_gym_end_to_end_v24.cjs"),require("./activity_gym_cycle_names_v33.cjs"))};
