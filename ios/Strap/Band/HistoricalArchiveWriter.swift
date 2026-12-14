@@ -337,23 +337,44 @@ final class HistoricalArchiveWriter {
         while !pendingCaptureCheckpoints.isEmpty {
             let item = pendingCaptureCheckpoints[0]
             do {
-                let sha = item.fileSize > 0
-                    ? (try? HistoryDatabase.prefixSHA256(of: item.url, byteCount: item.fileSize))
-                    : nil
+                let existing = try opened.captureInventoryEntry(filename: item.filename)
+                let expectedPriorBytes = existing?.prefixBytes ?? 0
+                let expectedPriorSha = existing?.prefixSha256
+                let snapshot: (fileSize: Int64, prefixBytes: Int64, prefixSha256: String?)
+                if item.fileSize > 0 {
+                    snapshot = try HistoryDatabase.verifiedPrefixSnapshot(
+                        of: item.url,
+                        expectedPriorBytes: expectedPriorBytes,
+                        expectedPriorSha256: expectedPriorSha,
+                        targetPrefixBytes: item.fileSize
+                    )
+                } else if expectedPriorBytes > 0 {
+                    throw HistoryDatabase.Failure(message: "Capture file shrunk after checkpoint: \(item.filename).")
+                } else {
+                    snapshot = (fileSize: 0, prefixBytes: 0, prefixSha256: nil)
+                }
                 try opened.checkpointCaptureFileMetadata(
                     filename: item.filename,
                     source: item.source,
-                    fileSize: item.fileSize,
+                    fileSize: snapshot.fileSize,
                     modifiedUnix: item.modifiedUnix,
-                    prefixBytes: item.fileSize,
-                    prefixSha256: sha,
-                    status: item.status
+                    prefixBytes: snapshot.prefixBytes,
+                    prefixSha256: snapshot.prefixSha256,
+                    status: item.status,
+                    priorPrefixVerified: true
                 )
                 pendingCaptureCheckpoints.removeFirst()
             } catch {
                 let message = error.localizedDescription
                 BLEDiagnosticLog.shared.log("capture checkpoint metadata error file=\(item.filename): \(message)")
-                if message.contains("Conflicting capture source") || message.contains("shrunk") || message.contains("Invalid capture") {
+                if message.contains("Conflicting capture source")
+                    || message.contains("shrunk")
+                    || message.contains("Invalid capture")
+                    || message.contains("mismatch")
+                    || message.contains("replaced")
+                    || message.contains("truncated")
+                    || message.contains("Prefix")
+                    || message.contains("prefix") {
                     pendingCaptureCheckpoints.removeFirst()
                     if message.contains("Conflicting capture source") {
                         hydrationLock.lock()
@@ -681,7 +702,11 @@ final class HistoricalArchiveWriter {
                 report: { salvage = $0 },
                 additionalRecovery: { staged in
                     if let captures {
-                        captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: staged)
+                        captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(
+                            directory: captures,
+                            database: staged,
+                            sourceResolver: { CaptureSourceRegistry.source(for: $0, database: staged) }
+                        )
                     }
                     try staged.migrateLegacyJSON(at: legacy)
                     if let legacyLiveSnapshot {

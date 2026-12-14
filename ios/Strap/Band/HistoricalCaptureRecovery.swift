@@ -337,7 +337,9 @@ enum HistoricalCaptureRecovery {
     static func reconcilePassiveLiveInventory(
         directory: URL,
         database: HistoryDatabase,
-        sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) }
+        sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) },
+        budget: ReplayBudget = .unbounded,
+        shouldContinue: () -> Bool = { true }
     ) throws -> Int {
         let manager = FileManager.default
         guard manager.fileExists(atPath: directory.path) else { return 0 }
@@ -348,8 +350,18 @@ enum HistoricalCaptureRecovery {
         let inventoryByFile = Dictionary(
             uniqueKeysWithValues: try database.allCaptureInventoryEntries().map { ($0.filename, $0) }
         )
+        let started = Date()
         var reconciled = 0
+        var hashedBytes: Int64 = 0
         for file in files where file.pathExtension.lowercased() == CaptureRecord.fileExtension {
+            guard shouldContinue() else { break }
+            if reconciled > 0 && (
+                reconciled >= budget.maxFilesPerPass
+                || hashedBytes >= budget.maxBytesPerPass
+                || Date().timeIntervalSince(started) >= budget.maxWallTimeSeconds
+            ) {
+                break
+            }
             let values = try file.resourceValues(forKeys: keys)
             guard values.isRegularFile == true, values.isSymbolicLink != true,
                   let size = values.fileSize, size >= 0,
@@ -370,22 +382,34 @@ enum HistoricalCaptureRecovery {
                (fileSize == 0 || entry.prefixBytes == fileSize) {
                 continue
             }
-            if let entry, entry.prefixBytes > 0 {
-                if fileSize < entry.prefixBytes { continue }
-                if let expected = entry.prefixSha256,
-                   try HistoryDatabase.prefixSHA256(of: file, byteCount: entry.prefixBytes) != expected {
-                    continue
-                }
+            if let entry, entry.prefixBytes > 0, fileSize < entry.prefixBytes {
+                continue
             }
-            let sha = fileSize > 0 ? try HistoryDatabase.prefixSHA256(of: file, byteCount: fileSize) : nil
+            let snapshot: (fileSize: Int64, prefixBytes: Int64, prefixSha256: String?)
+            do {
+                if fileSize > 0 {
+                    snapshot = try HistoryDatabase.verifiedPrefixSnapshot(
+                        of: file,
+                        expectedPriorBytes: entry?.prefixBytes ?? 0,
+                        expectedPriorSha256: entry?.prefixSha256,
+                        targetPrefixBytes: fileSize
+                    )
+                    hashedBytes += snapshot.fileSize
+                } else {
+                    snapshot = (fileSize: 0, prefixBytes: 0, prefixSha256: nil)
+                }
+            } catch {
+                continue
+            }
             try database.checkpointCaptureFileMetadata(
                 filename: filename,
                 source: source,
-                fileSize: fileSize,
+                fileSize: snapshot.fileSize,
                 modifiedUnix: modifiedUnix,
-                prefixBytes: fileSize,
-                prefixSha256: sha,
-                status: "passive_live_retained"
+                prefixBytes: snapshot.prefixBytes,
+                prefixSha256: snapshot.prefixSha256,
+                status: "passive_live_retained",
+                priorPrefixVerified: true
             )
             reconciled += 1
         }
@@ -393,10 +417,15 @@ enum HistoricalCaptureRecovery {
     }
 
     /// Evaluates independent per-capture ownership using only CRC-verified wire-reassembled
-    /// non-V18 revision payloads that match `revision_evidence` without ambiguity or conflict.
+    /// non-V18 revision payloads that match runtime-provenance `revision_evidence` without
+    /// ambiguity, conflict, damaged streams, truncated tails, incomplete reassembly, or
+    /// unattributed outlier epochs outside a contiguous anchored session.
     private static func evaluateIndependentPayloadAnchor(
         url: URL,
         database: HistoryDatabase,
+        maxBytesRemaining: Int64,
+        deadline: Date?,
+        bytesScanned: inout Int64,
         shouldContinue: () -> Bool
     ) throws -> String? {
         let compact = url.pathExtension == CaptureRecord.fileExtension
@@ -404,6 +433,7 @@ enum HistoricalCaptureRecovery {
         defer { try? handle.close() }
         if compact {
             let header = try handle.read(upToCount: CaptureRecord.fileHeader.count)
+            bytesScanned += Int64(header?.count ?? 0)
             guard header == CaptureRecord.fileHeader else { return nil }
         }
         var pending = Data()
@@ -412,14 +442,25 @@ enum HistoricalCaptureRecovery {
         var matchedSources: Set<String> = []
         var matchedKeys: Set<HistoryDatabase.RevisionAnchorKey> = []
         var matchedEpochs: Set<UInt32> = []
+        var totalNonV18Frames = 0
+        var matchedNonV18Frames = 0
+        var minMatchedEpoch: UInt32?
+        var maxMatchedEpoch: UInt32?
+        var unmatchedNonV18Epochs: [UInt32] = []
         var eofReached = false
 
         func inspect(_ frames: [[UInt8]]) throws -> Bool {
             for bytes in frames {
-                guard bytes.count >= 13, (bytes[0] == 0x2F || bytes[0] == 0x2B), bytes[1] != 18 else { continue }
+                guard bytes.count > 1 else { continue }
+                let isRevisionTransport = bytes[0] == 0x2F || bytes[0] == 0x2B
+                guard isRevisionTransport, bytes[1] != 18 else { continue }
+                guard case .valid(_, _, let frameEpoch, _, _, _) = HistoryDatabase.validateRevisionFrame(bytes) else {
+                    return false
+                }
+                totalNonV18Frames += 1
                 switch try database.matchRevisionPayloadAnchor(bytes) {
                 case .none:
-                    continue
+                    unmatchedNonV18Epochs.append(frameEpoch)
                 case .conflictedOrAmbiguous:
                     return false
                 case .matched(let source, let key):
@@ -427,6 +468,9 @@ enum HistoricalCaptureRecovery {
                     if matchedSources.count > 1 { return false }
                     matchedKeys.insert(key)
                     matchedEpochs.insert(key.epoch)
+                    matchedNonV18Frames += 1
+                    minMatchedEpoch = min(minMatchedEpoch ?? key.epoch, key.epoch)
+                    maxMatchedEpoch = max(maxMatchedEpoch ?? key.epoch, key.epoch)
                 }
             }
             return true
@@ -434,9 +478,12 @@ enum HistoricalCaptureRecovery {
 
         while true {
             guard shouldContinue() else { throw CancellationError() }
+            if let deadline, Date() >= deadline { throw CancellationError() }
+            if bytesScanned >= maxBytesRemaining { throw CancellationError() }
             let block = try autoreleasepool { () throws -> Data in
                 try handle.read(upToCount: 64 * 1024) ?? Data()
             }
+            bytesScanned += Int64(block.count)
             if block.isEmpty {
                 eofReached = true
                 if !compact || pending.isEmpty { break }
@@ -450,25 +497,43 @@ enum HistoricalCaptureRecovery {
                     reassemblers: &reassemblers, damaged: &damaged, atEOF: eofReached,
                     requireWireCRCForRevisions: true
                 ) {
-                    if !(try inspect(frames)) {
+                    if damaged || !(try inspect(frames)) {
                         rejected = true
                         break
                     }
                 }
                 if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
-                if !compact && pending.count > 1024 * 1024 { pending.removeAll(keepingCapacity: false) }
+                if !compact && pending.count > 1024 * 1024 { rejected = true }
             }
-            if rejected { return nil }
+            if damaged || rejected { return nil }
             if eofReached { break }
         }
 
-        if !compact && !pending.isEmpty {
+        guard eofReached, !damaged else { return nil }
+        if compact {
+            guard pending.isEmpty else { return nil }
+        } else if !pending.isEmpty {
+            let trimmed = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
+            let truncatedTail = !trimmed.isEmpty && (try? JSONSerialization.jsonObject(with: pending)) == nil
+            if truncatedTail { return nil }
             let trailing = decodedFrames(in: pending, reassemblers: &reassemblers, requireWireCRCForRevisions: true)
             if !(try inspect(trailing)) { return nil }
         }
 
-        guard matchedSources.count == 1, matchedKeys.count >= 3, matchedEpochs.count >= 2 else {
+        guard reassemblers.values.allSatisfy({ $0.pending == 0 }) else { return nil }
+        guard matchedSources.count == 1,
+              matchedKeys.count >= 3,
+              matchedEpochs.count >= 2,
+              totalNonV18Frames > 0,
+              matchedNonV18Frames * 2 >= totalNonV18Frames else {
             return nil
+        }
+        if let minEpoch = minMatchedEpoch, let maxEpoch = maxMatchedEpoch {
+            let lower = minEpoch > 60 ? minEpoch - 60 : 0
+            let upper = maxEpoch > UInt32.max - 60 ? UInt32.max : maxEpoch + 60
+            guard unmatchedNonV18Epochs.allSatisfy({ $0 >= lower && $0 <= upper }) else {
+                return nil
+            }
         }
         return matchedSources.first
     }
@@ -560,7 +625,9 @@ enum HistoricalCaptureRecovery {
         passiveLiveReconciledFiles = (try? reconcilePassiveLiveInventory(
             directory: passiveLiveDirectory,
             database: database,
-            sourceResolver: sourceResolver
+            sourceResolver: sourceResolver,
+            budget: budget,
+            shouldContinue: shouldContinue
         )) ?? 0
 
         func makeAudit(completed: Bool, remaining: Int) -> ReplayAudit {
@@ -606,6 +673,7 @@ enum HistoricalCaptureRecovery {
             let existingEntry: HistoryDatabase.CaptureInventoryEntry?
             let needV18: Bool
             let needRevisions: Bool
+            let needsAnchorCheck: Bool
             let resumeOffset: Int64
             let isRecent: Bool
         }
@@ -643,6 +711,10 @@ enum HistoricalCaptureRecovery {
             }
 
             // Distinguish legitimate append-only growth from file replacement/truncation.
+            let entryMatchesUnchangedFile = existingEntry.map {
+                $0.fileSize == Int64(size) && abs($0.modifiedUnix - modified.timeIntervalSince1970) <= 0.001
+            } ?? false
+
             if let entry = existingEntry, entry.fileSize > 0 {
                 if entry.prefixBytes > 0 {
                     if Int64(size) < entry.prefixBytes {
@@ -650,11 +722,21 @@ enum HistoricalCaptureRecovery {
                         errors.append(filename + ": capture file replaced (shrunk); replay skipped")
                         continue
                     }
-                    if Int64(size) != entry.fileSize || abs(entry.modifiedUnix - modified.timeIntervalSince1970) > 0.001 {
-                        if let expectedPrefix = entry.prefixSha256,
-                           try HistoryDatabase.prefixSHA256(of: file, byteCount: entry.prefixBytes) != expectedPrefix {
+                    let shouldVerifyPrefix = !entryMatchesUnchangedFile
+                        || !entry.v18Complete
+                        || !entry.revisionComplete
+                        || entry.byteOffset > 0
+                    if shouldVerifyPrefix {
+                        do {
+                            _ = try HistoryDatabase.verifiedPrefixSnapshot(
+                                of: file,
+                                expectedPriorBytes: entry.prefixBytes,
+                                expectedPriorSha256: entry.prefixSha256,
+                                targetPrefixBytes: entry.prefixBytes
+                            )
+                        } catch {
                             skippedChangedOrReplacedFiles += 1
-                            errors.append(filename + ": capture file replaced; replay skipped")
+                            errors.append(filename + ": capture file replaced or modified; replay skipped")
                             continue
                         }
                     }
@@ -664,10 +746,6 @@ enum HistoricalCaptureRecovery {
                     continue
                 }
             }
-
-            let entryMatchesUnchangedFile = existingEntry.map {
-                $0.fileSize == Int64(size) && abs($0.modifiedUnix - modified.timeIntervalSince1970) <= 0.001
-            } ?? false
 
             // Fast O(1) skip using capture_inventory without querying history_meta per file.
             if entryMatchesUnchangedFile, let entry = existingEntry {
@@ -698,36 +776,13 @@ enum HistoricalCaptureRecovery {
                 needV18 = try database.metadata(key) != fingerprint
             }
 
-            var didAnchorAttribute = false
-            if resolvedSource == nil, totalRevisionRows > 0,
-               (existingEntry?.anchorCheckedRevisionCount ?? -1) != totalRevisionRows {
-                do {
-                    if let anchored = try evaluateIndependentPayloadAnchor(
-                        url: file, database: database, shouldContinue: shouldContinue
-                    ) {
-                        resolvedSource = anchored
-                        attributedConfidence = "verified_payload_anchor"
-                        didAnchorAttribute = true
-                        payloadAnchorAttributedFiles += 1
-                    } else if var updated = existingEntry, updated.v18Complete,
-                              updated.status == "isolated_unattributed" || updated.unattributedRecords > 0 {
-                        updated.anchorCheckedRevisionCount = totalRevisionRows
-                        updated.updatedUnix = now.timeIntervalSince1970
-                        try database.upsertCaptureInventoryCheckpoint(updated)
-                        skippedUntaggedFiles.append(filename)
-                        totalUnattributed += updated.unattributedRecords
-                        continue
-                    }
-                } catch is CancellationError {
-                    return makeAudit(completed: false, remaining: max(1, candidates.count + 1))
-                }
-            }
+            let needsAnchorCheck = resolvedSource == nil
+                && totalRevisionRows > 0
+                && (existingEntry?.anchorCheckedRevisionCount ?? -1) != totalRevisionRows
 
             let needRevisions: Bool
             if let src = resolvedSource {
-                if didAnchorAttribute {
-                    needRevisions = true
-                } else if entryMatchesUnchangedFile, let entry = existingEntry, entry.revisionComplete, entry.source == src {
+                if entryMatchesUnchangedFile, let entry = existingEntry, entry.revisionComplete, entry.source == src {
                     needRevisions = false
                 } else {
                     needRevisions = try database.metadata(revKey) != fingerprint
@@ -736,29 +791,27 @@ enum HistoricalCaptureRecovery {
                 needRevisions = false
             }
 
-            if !needV18 && !needRevisions && resolvedSource != nil {
+            if !needV18 && !needRevisions && !needsAnchorCheck && resolvedSource != nil {
                 continue
             }
 
             let resumeOffset: Int64
-            if didAnchorAttribute {
-                resumeOffset = 0
-            } else if let entry = existingEntry,
-                      entry.byteOffset > 0,
-                      entry.byteOffset <= Int64(size),
-                      abs(entry.modifiedUnix - modified.timeIntervalSince1970) <= 0.001 || Int64(size) >= entry.fileSize {
-                // If verified source attribution became available for a previously isolated
-                // capture (including after db.registerCaptureSource populated entry.source),
-                // re-scan from byte 0 so all unattributed revision frames are recovered.
-                let needsRescanForLateAttribution = needRevisions && (
-                    entry.status == "isolated_unattributed"
-                    || entry.unattributedRecords > 0
-                    || (!entry.revisionComplete && entry.byteOffset >= Int64(size))
-                )
-                if needsRescanForLateAttribution {
-                    resumeOffset = 0
+            if let entry = existingEntry,
+                      entry.committedOffset > 0 || entry.byteOffset > 0 {
+                let durableOffset = entry.committedOffset > 0 ? entry.committedOffset : entry.byteOffset
+                if durableOffset <= Int64(size),
+                   abs(entry.modifiedUnix - modified.timeIntervalSince1970) <= 0.001 || Int64(size) >= entry.fileSize {
+                    // If verified source attribution became available for a previously isolated
+                    // capture (including after db.registerCaptureSource populated entry.source),
+                    // re-scan from byte 0 so all unattributed revision frames are recovered.
+                    let needsRescanForLateAttribution = needRevisions && (
+                        entry.status == "isolated_unattributed"
+                        || entry.unattributedRecords > 0
+                        || (!entry.revisionComplete && durableOffset >= Int64(size))
+                    )
+                    resumeOffset = needsRescanForLateAttribution ? 0 : durableOffset
                 } else {
-                    resumeOffset = entry.byteOffset
+                    resumeOffset = 0
                 }
             } else {
                 resumeOffset = 0
@@ -775,6 +828,7 @@ enum HistoricalCaptureRecovery {
                 existingEntry: existingEntry,
                 needV18: needV18,
                 needRevisions: needRevisions,
+                needsAnchorCheck: needsAnchorCheck,
                 resumeOffset: resumeOffset,
                 isRecent: modified >= recentCutoff
             ))
@@ -806,16 +860,56 @@ enum HistoricalCaptureRecovery {
             let filename = candidate.filename
             let key = "raw-replay-v1:" + filename
             let revKey = "raw-rev-replay-v1:" + filename
-            let resolvedSource = candidate.resolvedSource
+            var resolvedSource = candidate.resolvedSource
+            var attributedConfidence = candidate.attributedConfidence
+            var needRevisions = candidate.needRevisions
+            var resumeOffset = candidate.resumeOffset
+
+            if resolvedSource == nil, candidate.needsAnchorCheck {
+                let deadline = budget.maxWallTimeSeconds.isFinite
+                    ? passStart.addingTimeInterval(budget.maxWallTimeSeconds)
+                    : nil
+                let maxBytesRemaining = budget.maxBytesPerPass == Int64.max
+                    ? Int64.max
+                    : max(bytesProcessed + 1, budget.maxBytesPerPass)
+                do {
+                    if let anchored = try evaluateIndependentPayloadAnchor(
+                        url: file,
+                        database: database,
+                        maxBytesRemaining: maxBytesRemaining,
+                        deadline: deadline,
+                        bytesScanned: &bytesProcessed,
+                        shouldContinue: shouldContinue
+                    ) {
+                        resolvedSource = anchored
+                        attributedConfidence = "verified_payload_anchor"
+                        payloadAnchorAttributedFiles += 1
+                        needRevisions = true
+                        resumeOffset = 0
+                    } else if !candidate.needV18, var updated = candidate.existingEntry {
+                        updated.anchorCheckedRevisionCount = totalRevisionRows
+                        updated.retainedBytes = max(updated.retainedBytes, candidate.fileSize)
+                        updated.updatedUnix = now.timeIntervalSince1970
+                        try database.upsertCaptureInventoryCheckpoint(updated)
+                        skippedUntaggedFiles.append(filename)
+                        totalUnattributed += updated.unattributedRecords
+                        filesProcessed += 1
+                        continue
+                    }
+                } catch is CancellationError {
+                    return makeAudit(completed: false, remaining: remainingFiles)
+                }
+            }
+
             let needV18 = candidate.needV18
-            let needRevisions = candidate.needRevisions
             let effectiveNeedRevisions = needRevisions || (resolvedSource != nil && candidate.existingEntry?.revisionComplete == false)
+            let revisionProvenance = attributedConfidence == "verified_payload_anchor" ? "inferred_anchor" : "runtime"
 
             let ownerConfirmed = candidate.existingEntry?.sourceConfidence == "owner_confirmed_same_band"
             let compact = file.pathExtension == CaptureRecord.fileExtension
             let handle = try FileHandle(forReadingFrom: file)
             defer { try? handle.close() }
-            var readOffset = candidate.resumeOffset
+            var readOffset = resumeOffset
             if compact {
                 let header = try handle.read(upToCount: CaptureRecord.fileHeader.count)
                 guard header == CaptureRecord.fileHeader else {
@@ -832,10 +926,10 @@ enum HistoricalCaptureRecovery {
             var currentEntry = candidate.existingEntry ?? HistoryDatabase.CaptureInventoryEntry(
                 filename: filename,
                 source: resolvedSource,
-                sourceConfidence: candidate.attributedConfidence,
+                sourceConfidence: attributedConfidence,
                 fileSize: candidate.fileSize,
                 modifiedUnix: candidate.modified.timeIntervalSince1970,
-                byteOffset: candidate.resumeOffset,
+                byteOffset: resumeOffset,
                 v18Complete: false,
                 revisionComplete: false,
                 status: "in_progress",
@@ -850,18 +944,27 @@ enum HistoricalCaptureRecovery {
                 unattributedRecords: 0,
                 durablyPersistedRecords: 0,
                 lastError: nil,
-                updatedUnix: now.timeIntervalSince1970
+                updatedUnix: now.timeIntervalSince1970,
+                retainedBytes: candidate.fileSize,
+                decodedOffset: resumeOffset,
+                committedOffset: resumeOffset
             )
             currentEntry.fileSize = candidate.fileSize
+            currentEntry.retainedBytes = max(currentEntry.retainedBytes, candidate.fileSize)
             currentEntry.modifiedUnix = candidate.modified.timeIntervalSince1970
-            if candidate.resumeOffset == 0 {
+            if resumeOffset == 0 {
                 currentEntry.byteOffset = 0
+                currentEntry.decodedOffset = 0
+                currentEntry.committedOffset = 0
                 currentEntry.unattributedRecords = 0
                 currentEntry.rejectedRecords = 0
+            } else {
+                currentEntry.committedOffset = resumeOffset
+                currentEntry.decodedOffset = max(currentEntry.decodedOffset, resumeOffset)
             }
             if let src = resolvedSource, currentEntry.source == nil {
                 currentEntry.source = src
-                currentEntry.sourceConfidence = candidate.attributedConfidence
+                currentEntry.sourceConfidence = attributedConfidence
             }
             if resolvedSource == nil {
                 currentEntry.anchorCheckedRevisionCount = totalRevisionRows
@@ -876,7 +979,7 @@ enum HistoricalCaptureRecovery {
             var pendingUnattributedSafe = 0
             var pendingRejectedInFlight = 0
             var pendingUnattributedInFlight = 0
-            var bytesReadInFile = candidate.resumeOffset
+            var bytesReadInFile = resumeOffset
             var lastSafeOffset = readOffset
             var fileFailedTx = 0
 
@@ -932,6 +1035,7 @@ enum HistoricalCaptureRecovery {
 
             func flushAtomicBatch(
                 safeOffset: Int64,
+                decodedOffset: Int64,
                 finalStatus: String?,
                 v18Done: Bool?,
                 revDone: Bool?,
@@ -939,16 +1043,32 @@ enum HistoricalCaptureRecovery {
                 capturePrefixDigest: Bool = false
             ) -> Bool {
                 var checkpoint = currentEntry
+                checkpoint.fileSize = candidate.fileSize
+                checkpoint.retainedBytes = max(checkpoint.retainedBytes, candidate.fileSize)
+                checkpoint.decodedOffset = max(safeOffset, decodedOffset)
+                checkpoint.committedOffset = safeOffset
                 checkpoint.byteOffset = safeOffset
                 checkpoint.rejectedRecords += pendingRejectedSafe
                 checkpoint.unattributedRecords += pendingUnattributedSafe
                 if let v18Done { checkpoint.v18Complete = v18Done }
                 if let revDone { checkpoint.revisionComplete = revDone }
                 if let finalStatus { checkpoint.status = finalStatus }
-                if capturePrefixDigest && safeOffset > 0 && safeOffset >= checkpoint.prefixBytes {
-                    if let sha = try? HistoryDatabase.prefixSHA256(of: file, byteCount: safeOffset) {
-                        checkpoint.prefixBytes = safeOffset
-                        checkpoint.prefixSha256 = sha
+                if capturePrefixDigest && safeOffset > 0 && (safeOffset > checkpoint.prefixBytes || checkpoint.prefixSha256 == nil) {
+                    do {
+                        let snap = try HistoryDatabase.verifiedPrefixSnapshot(
+                            of: file,
+                            expectedPriorBytes: checkpoint.prefixBytes,
+                            expectedPriorSha256: checkpoint.prefixSha256,
+                            targetPrefixBytes: safeOffset
+                        )
+                        checkpoint.prefixBytes = snap.prefixBytes
+                        checkpoint.prefixSha256 = snap.prefixSha256
+                    } catch {
+                        fileFailedTx += 1
+                        totalFailedTx += 1
+                        skippedChangedOrReplacedFiles += 1
+                        errors.append("\(filename): \(error.localizedDescription)")
+                        return false
                     }
                 }
 
@@ -960,7 +1080,8 @@ enum HistoricalCaptureRecovery {
                         revisionSource: resolvedSource,
                         revisionFrames: revisionBatch,
                         inventoryCheckpoint: checkpoint,
-                        completionMetaKeys: completionMetaKeys
+                        completionMetaKeys: completionMetaKeys,
+                        revisionProvenance: revisionProvenance
                     )
                     sizer.record(count: flushed, seconds: ProcessInfo.processInfo.systemUptime - began)
                     limit = sizer.size
@@ -1035,7 +1156,7 @@ enum HistoricalCaptureRecovery {
 
                         if batch.count >= limit || revisionBatch.count >= 256 {
                             let checkpointOffset = safeToResume ? lineOffsetBase : lastSafeOffset
-                            if !flushAtomicBatch(safeOffset: checkpointOffset, finalStatus: "in_progress", v18Done: nil, revDone: nil, capturePrefixDigest: true) {
+                            if !flushAtomicBatch(safeOffset: checkpointOffset, decodedOffset: lineOffsetBase, finalStatus: "in_progress", v18Done: nil, revDone: nil, capturePrefixDigest: false) {
                                 abortedInBlock = true
                                 break
                             }
@@ -1045,7 +1166,7 @@ enum HistoricalCaptureRecovery {
                             || (bytesProcessed >= budget.maxBytesPerPass && reassemblersClean)
                             || (Date().timeIntervalSince(passStart) >= budget.maxWallTimeSeconds && reassemblersClean) {
                             let checkpointOffset = safeToResume ? lineOffsetBase : lastSafeOffset
-                            _ = flushAtomicBatch(safeOffset: checkpointOffset, finalStatus: "in_progress", v18Done: nil, revDone: nil, capturePrefixDigest: true)
+                            _ = flushAtomicBatch(safeOffset: checkpointOffset, decodedOffset: lineOffsetBase, finalStatus: "in_progress", v18Done: nil, revDone: nil, capturePrefixDigest: true)
                             budgetOrCancelStop = true
                             abortedInBlock = true
                             break
@@ -1065,14 +1186,14 @@ enum HistoricalCaptureRecovery {
                 return makeAudit(completed: false, remaining: remainingFiles)
             }
             if !shouldContinue() || budgetOrCancelStop || !eofReached {
-                if !batch.isEmpty || !revisionBatch.isEmpty || pendingRejectedSafe > 0 || pendingUnattributedSafe > 0 {
+                if !batch.isEmpty || !revisionBatch.isEmpty || pendingRejectedSafe > 0 || pendingUnattributedSafe > 0 || lastSafeOffset > currentEntry.prefixBytes {
                     let reassemblersClean = reassemblers.values.allSatisfy { $0.pending == 0 }
                     if reassemblersClean && !damagedRecord {
                         lastSafeOffset = lineOffsetBase
                         promoteSafeCounters()
                     }
                     let checkpointOffset = reassemblersClean && !damagedRecord ? lineOffsetBase : lastSafeOffset
-                    if !flushAtomicBatch(safeOffset: checkpointOffset, finalStatus: "in_progress", v18Done: nil, revDone: nil, capturePrefixDigest: true) {
+                    if !flushAtomicBatch(safeOffset: checkpointOffset, decodedOffset: lineOffsetBase, finalStatus: "in_progress", v18Done: nil, revDone: nil, capturePrefixDigest: true) {
                         return makeAudit(completed: false, remaining: remainingFiles)
                     }
                 }
@@ -1152,6 +1273,7 @@ enum HistoricalCaptureRecovery {
             let finalOffset = fileStable && !ownerWireIncomplete ? Int64(afterSize) : lastSafeOffset
             if !flushAtomicBatch(
                 safeOffset: finalOffset,
+                decodedOffset: lineOffsetBase,
                 finalStatus: finalStatus,
                 v18Done: v18NowComplete,
                 revDone: revNowComplete,

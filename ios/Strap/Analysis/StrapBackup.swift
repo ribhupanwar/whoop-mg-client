@@ -279,6 +279,8 @@ enum StrapBackup {
             }, liveRRStream: { accept in
                 if fm.fileExists(atPath: source.path) { try streamLiveRR(source, accept: accept) }
             }, revisionArchive: fm.fileExists(atPath: source.path) ? source : nil,
+               documentsCapturesDirectory: documents.appendingPathComponent("captures", isDirectory: true),
+               backupCapturesDirectory: pending.appendingPathComponent("captures", isDirectory: true),
                legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil) {
                 for file in files {
                     let target = destination(file.path)
