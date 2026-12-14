@@ -312,6 +312,81 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertEqual(tracker.firmwareResetCount, 1)
     }
 
+    func testDelayedHighIndexAfterWrapCannotCorruptNewEpoch() {
+        for high: UInt32 in [0x00FF_FFFE, 0xFFFF_FFFE] {
+            for elapsed in [0, 1] {
+                var tracker = HistoryRecordDedupTracker()
+                tracker.observeGlobalSequenceHeader(recordIndex: high, unix: base + 100)
+                tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + 100 + elapsed)
+                XCTAssertEqual(tracker.currentEpoch, 2)
+                tracker.observeGlobalSequenceHeader(recordIndex: high - 1, unix: base + 99)
+                XCTAssertEqual(tracker.highestRecordIndexInEpoch, 1)
+                XCTAssertEqual(tracker.firmwareResetCount, 1)
+                XCTAssertEqual(tracker.sequenceGapCount, 0)
+                tracker.observeGlobalSequenceHeader(recordIndex: 2, unix: base + 102)
+                XCTAssertEqual(tracker.currentEpoch, 2)
+                XCTAssertEqual(tracker.highestRecordIndexInEpoch, 2)
+                XCTAssertEqual(tracker.firmwareResetCount, 1)
+                XCTAssertEqual(tracker.sequenceGapCount, 0)
+            }
+        }
+    }
+
+    func testOldEpochIndexCannotResolveNewEpochGap() {
+        for useSample in [false, true] {
+            var tracker = HistoryRecordDedupTracker()
+            tracker.observeGlobalSequenceHeader(recordIndex: 1000, unix: base)
+            tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + 1)
+            tracker.observeGlobalSequenceHeader(recordIndex: 3, unix: base + 3)
+            XCTAssertEqual(tracker.sequenceGapCount, 1)
+            if useSample {
+                let old = sample(unix: base - 1, index: 2)
+                XCTAssertEqual(tracker.evaluate(old), .acceptNew(epoch: 2, resolvedPreviousGap: false))
+                XCTAssertEqual(tracker.evaluate(old), .duplicate)
+            } else {
+                tracker.observeGlobalSequenceHeader(recordIndex: 2, unix: base - 1)
+            }
+            XCTAssertEqual(tracker.sequenceGapCount, 1)
+            XCTAssertEqual(tracker.recoveredGapCount, 0)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, 3)
+            if useSample {
+                XCTAssertEqual(tracker.evaluate(sample(unix: base + 2, index: 2)),
+                               .acceptNew(epoch: 2, resolvedPreviousGap: true))
+            } else {
+                tracker.observeGlobalSequenceHeader(recordIndex: 2, unix: base + 2)
+            }
+            XCTAssertEqual(tracker.sequenceGapCount, 0)
+            XCTAssertEqual(tracker.recoveredGapCount, 1)
+            XCTAssertEqual(tracker.currentEpoch, 2)
+        }
+    }
+
+    func testResetCandidateCannotSettlePreviousEpochGap() {
+        for useSample in [false, true] {
+            var tracker = HistoryRecordDedupTracker()
+            tracker.observeGlobalSequenceHeader(recordIndex: 100, unix: base)
+            tracker.observeGlobalSequenceHeader(recordIndex: 140, unix: base + 40)
+            XCTAssertEqual(tracker.sequenceGapCount, 39)
+            if useSample {
+                XCTAssertEqual(tracker.evaluate(sample(unix: base + 41, index: 105)),
+                               .acceptNew(epoch: 2, resolvedPreviousGap: false))
+            } else {
+                tracker.observeGlobalSequenceHeader(recordIndex: 105, unix: base + 41)
+            }
+            XCTAssertEqual(tracker.currentEpoch, 2)
+            XCTAssertEqual(tracker.sequenceGapCount, 39)
+            XCTAssertEqual(tracker.recoveredGapCount, 0)
+            tracker.observeGlobalSequenceHeader(recordIndex: 106, unix: base + 42)
+            XCTAssertEqual(tracker.sequenceGapCount, 39)
+            tracker.beginNewPass()
+            XCTAssertEqual(tracker.currentEpoch, 3)
+            XCTAssertEqual(tracker.sequenceGapCount, 0)
+            tracker.observeGlobalSequenceHeader(recordIndex: 5, unix: base - 100)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, 5)
+            XCTAssertEqual(tracker.lastObservedUnix, base - 100)
+        }
+    }
+
     func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {
         var tracker = HistoryRecordDedupTracker()
         tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: 1000)
