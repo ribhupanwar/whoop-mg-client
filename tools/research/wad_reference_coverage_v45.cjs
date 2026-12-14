@@ -131,9 +131,27 @@ function tests(){
  m=motionStats(rows.filter((_,i)=>i!==9),new Set(),iv);check(m.eligible===19&&m.windows===1&&m.longest===10,"gap");n++;
  const s=summary([iv],()=>hr,[{rows:()=>rows,conflicts:()=>new Set()},{rows:()=>[],conflicts:()=>new Set()}]);check(s.stored_motion_source_count===2&&s.motion_by_unverified_source_key[1].qualified_blocks===0&&s.hr_unscoped_availability.valid_hr_seconds===3,"source isolation");n++;
  const wrong=row(100,100,0,99);m=motionStats([rows[0],wrong,...rows.slice(1)],new Set(),iv);check(m.ambiguous===1&&m.eligible===19,"wrong transport cannot be deduped");n++;
+ const t=temporalBreakdown({total_rows:9,integer_epoch_rows:9,before_reference_span:2,inside_reference_span:4,after_reference_span:3},1);
+ check(t.partition_verified&&t.inside_span_outside_workout_rows===3,"temporal partition");n++;
+ const z=temporalBreakdown({total_rows:2,integer_epoch_rows:2,before_reference_span:1,inside_reference_span:0,after_reference_span:1},0);
+ check(z.partition_verified&&z.inside_span_outside_workout_rows===0,"no date overlap");n++;
+ const u=temporalBreakdown({total_rows:3,integer_epoch_rows:2,before_reference_span:1,inside_reference_span:1,after_reference_span:0},0);
+ check(!u.partition_verified&&u.noninteger_epoch_rows===1&&u.inside_span_outside_workout_rows===null,"unqualified epoch guard");n++;
+ for(const [v,k] of [[{total_rows:2,integer_epoch_rows:2,before_reference_span:1,inside_reference_span:0,after_reference_span:0},0],[{total_rows:1,integer_epoch_rows:1,before_reference_span:0,inside_reference_span:1,after_reference_span:0},2]]){let failed=false;try{temporalBreakdown(v,k);}catch{failed=true;}check(failed,"inconsistent temporal counts accepted");}n++;
  return n;
 }
+// Aggregate-only reason for missing interval overlap; no timestamps or source identifiers.
+function temporalBreakdown(row,selected){
+ const names=["total_rows","integer_epoch_rows","before_reference_span","inside_reference_span","after_reference_span"];
+ check(names.every(k=>int(row[k])&&row[k]>=0)&&int(selected)&&selected>=0,"invalid temporal aggregate");
+ check(row.integer_epoch_rows<=row.total_rows&&row.before_reference_span+row.inside_reference_span+row.after_reference_span===row.integer_epoch_rows,"inconsistent temporal aggregate");
+ const invalid=row.total_rows-row.integer_epoch_rows,qualified=invalid===0;
+ check(!qualified||selected<=row.inside_reference_span,"interval rows exceed span rows");
+ return {...row,noninteger_epoch_rows:invalid,selected_workout_rows:selected,inside_span_outside_workout_rows:qualified?row.inside_reference_span-selected:null,
+   partition_verified:qualified};
+}
 function runDatabase(db,ivs){
+ check(ivs.length>0,"at least one reference workout required");
  db.exec("PRAGMA query_only=ON");
  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
  check(tables.has("history_sample")&&tables.has("revision_evidence")&&tables.has("revision_evidence_conflict"),"required archive schema missing; no conflict-safe qualification");
@@ -144,17 +162,32 @@ function runDatabase(db,ivs){
  const bad=db.prepare("SELECT DISTINCT epoch,subsec,sequence FROM revision_evidence_conflict WHERE source=? AND revision=21 AND epoch>=? AND epoch<?");
  let consumed=0;
  function* bounded(iter){for(const x of iter){check(++consumed<=MAX_ROWS,"archive row cap exceeded");yield x;}}
- return summary(ivs,iv=>bounded(hr.iterate(iv.start,iv.end)),keys.map(k=>({rows:iv=>bounded(raw.iterate(k,iv.start,iv.end)),conflicts:iv=>new Set([...bounded(bad.iterate(k,iv.start,iv.end))].map(key))})));
+ const report=summary(ivs,iv=>bounded(hr.iterate(iv.start,iv.end)),keys.map(k=>({rows:iv=>bounded(raw.iterate(k,iv.start,iv.end)),conflicts:iv=>new Set([...bounded(bad.iterate(k,iv.start,iv.end))].map(key))})));
+ const temporal=db.prepare(`SELECT COUNT(*) AS total_rows,
+ COUNT(CASE WHEN typeof(epoch)='integer' THEN 1 END) AS integer_epoch_rows,
+ COUNT(CASE WHEN typeof(epoch)='integer' AND epoch<? THEN 1 END) AS before_reference_span,
+ COUNT(CASE WHEN typeof(epoch)='integer' AND epoch>=? AND epoch<? THEN 1 END) AS inside_reference_span,
+ COUNT(CASE WHEN typeof(epoch)='integer' AND epoch>=? THEN 1 END) AS after_reference_span
+ FROM revision_evidence WHERE source=? AND revision=21`);
+ const start=ivs[0].start,end=ivs[ivs.length-1].end;
+ report.motion_temporal_availability=keys.map((k,i)=>({source_ordinal:i+1,...temporalBreakdown(temporal.get(start,start,end,end,k),report.motion_by_unverified_source_key[i].stored_rows)}));
+ report.temporal_scope="Stored R21 row counts relative to earliest and latest vendor workout boundaries. Gaps are unlabeled, not rest. Noninteger epochs invalidate exact partition. No raw timestamps, source IDs, labels or model results emitted.";
+ return report;
 }
 function sqlFixture(DatabaseSync){
  const db=new DatabaseSync(":memory:");
  try{
  db.exec("CREATE TABLE history_sample(unix INTEGER PRIMARY KEY,payload BLOB NOT NULL);CREATE TABLE revision_evidence(source TEXT,revision INTEGER,epoch INTEGER,subsec INTEGER,sequence INTEGER,payload BLOB);CREATE TABLE revision_evidence_conflict(source TEXT,revision INTEGER,epoch INTEGER,subsec INTEGER,sequence INTEGER)");
  db.prepare("INSERT INTO history_sample VALUES (?,?)").run(100,'{"heartRate":81}');
- const a=runDatabase(db,[{start:100,end:101}]);check(a.hr_unscoped_availability.valid_hr_seconds===1&&a.stored_motion_source_count===0,"SQLite fixture");
+ const a=runDatabase(db,[{start:100,end:101}]);check(a.hr_unscoped_availability.valid_hr_seconds===1&&a.stored_motion_source_count===0&&a.motion_temporal_availability.length===0,"SQLite fixture");
+ const insert=db.prepare("INSERT INTO revision_evidence VALUES (?,?,?,?,?)");
+ for(const epoch of [90,105,115,125,130])insert.run("fixture",21,epoch,0,epoch,new Uint8Array([43,21]));
+ insert.run("fixture",20,105,0,105,new Uint8Array([43,20]));
+ const b=runDatabase(db,[{start:100,end:110},{start:120,end:130}]),t=b.motion_temporal_availability[0];
+ check(b.stored_motion_source_count===1&&b.motion_by_unverified_source_key[0].stored_rows===2&&t.total_rows===5&&t.before_reference_span===1&&t.inside_reference_span===3&&t.after_reference_span===1&&t.inside_span_outside_workout_rows===1&&t.partition_verified,"SQLite temporal fixture");
  }finally{db.close();}
 }
-module.exports={tests,intervals,summary,runDatabase,sqlFixture};
+module.exports={tests,intervals,summary,runDatabase,sqlFixture,temporalBreakdown};
 if(require.main===module){
  try{
   const fs=require("node:fs"),{DatabaseSync}=require("node:sqlite"),args=process.argv.slice(2);
