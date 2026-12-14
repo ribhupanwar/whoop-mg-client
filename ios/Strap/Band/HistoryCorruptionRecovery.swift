@@ -7,8 +7,8 @@ import SQLite3
 /// A marker records the phase, so termination at any point resumes: `building`
 /// rebuilds from the preserved evidence, `promoting` finishes the atomic rename.
 /// Salvaged rows go through the normal insert paths, so they never replace a
-/// better record. Capture inventory and metadata are not salvaged; capture
-/// replay in `additionalRecovery` rebuilds what it can.
+/// better record. Readable, verified capture ownership is salvaged; other
+/// capture metadata is rebuilt by replay in `additionalRecovery`.
 enum HistoryCorruptionRecovery {
     struct Pending: LocalizedError {
         var errorDescription: String? { "History database recovery was interrupted and must finish first" }
