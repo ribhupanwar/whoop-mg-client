@@ -52,6 +52,9 @@ class Image:
         self.cryptid = None
         self.text_base = None
         self.function_starts_region = None
+        self.symtab = None
+        self.indirect_table = None
+        self.indirect_pointer_sections = []
         pos = 32
         for _ in range(ncmd):
             if pos + 8 > 32 + command_bytes:
@@ -64,6 +67,14 @@ class Image:
                 self.uuid = data[pos+8:pos+24].hex()
             elif cmd == 0x2C and size >= 24:
                 self.cryptid = u32(data, pos+16)
+            elif cmd == 0x2:
+                if size != 24 or self.symtab is not None:
+                    raise ValueError("Invalid symbol-table command")
+                self.symtab = struct.unpack_from("<IIII", data, pos+8)
+            elif cmd == 0xB:
+                if size != 80 or self.indirect_table is not None:
+                    raise ValueError("Invalid dynamic symbol-table command")
+                self.indirect_table = struct.unpack_from("<II", data, pos+56)
             elif cmd == 0x26:
                 if size != 16 or self.function_starts_region is not None:
                     raise ValueError("Invalid function-starts command")
@@ -93,6 +104,8 @@ class Image:
                     if off + length > len(data):
                         raise ValueError("Section exceeds binary")
                     self.sections.append((seg, name, va, length, off))
+                    if flags & 0xFF in (0x6, 0x7):
+                        self.indirect_pointer_sections.append((va, length, u32(data, p+68)))
             pos = end
         if pos != 32 + command_bytes:
             raise ValueError("Load command count/size mismatch")
@@ -761,6 +774,63 @@ def direct_conformance_candidates(image, targets):
             "coverage": "direct nominal conformances only; witness protocol identity unresolved for indirect refs"}
 
 
+
+# Exact Swift stdlib protocol/requirement symbols. No arbitrary import
+# strings, URLs, secrets, runtime addresses or account data are emitted.
+SERIALIZATION_IMPORTS = {
+    "$sSeMp": "Swift.Decodable",
+    "$sSEMp": "Swift.Encodable",
+    "$sSe4fromxs7Decoder_p_tKcfCTq": "Swift.Decodable.init(from:)",
+    "$sSE6encode2toys7Encoder_p_tKFTq": "Swift.Encodable.encode(to:)",
+}
+
+
+def serialization_import_slots(image, addresses):
+    """Resolve classic Mach-O indirect pointer slots if metadata supports it.
+
+    LC_SYMTAB + LC_DYSYMTAB + pointer-section reserved1 establish the
+    slot-to-symbol relationship. Never treat raw/chained pointers as VAs.
+    A missing match does not establish absence (e.g. chained-only imports).
+    """
+    if image.symtab is None or image.indirect_table is None:
+        return {"status": "indirect_symbol_metadata_unavailable", "matches": {}}
+    symoff, nsyms, stroff, strsize = image.symtab
+    indoff, nind = image.indirect_table
+    if (symoff+nsyms*16 > len(image.data) or stroff+strsize > len(image.data)
+            or indoff+nind*4 > len(image.data)):
+        return {"status": "invalid_symbol_table_span", "matches": {}}
+    out = {}
+    checked = 0
+    for va in sorted(set(addresses)):
+        for start, size, first in image.indirect_pointer_sections:
+            if not start <= va < start+size or (va-start)%8 or va+8 > start+size:
+                continue
+            slot = first+(va-start)//8
+            if slot >= nind:
+                continue
+            sym = u32(image.data, indoff+slot*4)
+            # INDIRECT_SYMBOL_LOCAL/ABS markers are not nlist indices.
+            if sym & 0xC0000000 or sym >= nsyms:
+                continue
+            p = symoff+sym*16
+            strx = u32(image.data, p)
+            n_type = image.data[p+4]
+            if n_type & 0xE0 or n_type & 0x0E != 0 or strx >= strsize:
+                continue
+            checked += 1
+            end = image.data.find(b"\0", stroff+strx, min(stroff+strsize, stroff+strx+256))
+            if end < 0:
+                continue
+            try:
+                name = image.data[stroff+strx:end].decode("ascii").removeprefix("_")
+            except UnicodeDecodeError:
+                continue
+            if name in SERIALIZATION_IMPORTS:
+                out[hex(va)] = SERIALIZATION_IMPORTS[name]
+    return {"status": "classic_indirect_symbols_only", "checked_slots": checked,
+            "matches": out}
+
+
 def activity_reference_census(image, targets):
     """One ARM64 aligned encoding pass for code/data anchor references.
 
@@ -823,6 +893,8 @@ def final_activity_batch(image, labels):
         anchors[va] = owner
     conformances = direct_conformance_candidates(image, anchors)
     targets = set(anchors) | set(FOCUSED_CODE_VAS)
+    import_slots = set()
+    witness_code = set()
     for va in anchors:
         accessor = image.relative(va+12)
         if accessor is not None and code_section(image, accessor):
@@ -831,26 +903,44 @@ def final_activity_batch(image, labels):
         for field in ("conformance_va", "protocol_reference_va", "witness_pattern_va"):
             if row[field] is not None:
                 targets.add(int(row[field], 16))
+        if row["protocol_reference_indirect"] and row["protocol_reference_va"] is not None:
+            import_slots.add(int(row["protocol_reference_va"], 16))
         for witness in row["witnesses"]:
+            if witness["requirement_reference_indirect"] and witness["requirement_reference_va"] is not None:
+                import_slots.add(int(witness["requirement_reference_va"], 16))
+            if witness["executable_candidate_va"] is not None:
+                witness_code.add(int(witness["executable_candidate_va"], 16))
             for field in ("requirement_reference_va", "executable_candidate_va"):
                 if witness[field] is not None:
                     targets.add(int(witness[field], 16))
     if len(targets) > 1024:
         raise ValueError("Activity reference target limit")
+    imports = serialization_import_slots(image, import_slots)
+    for row in conformances["candidates"]:
+        row["serialization_protocol"] = imports["matches"].get(row["protocol_reference_va"])
+        for witness in row["witnesses"]:
+            witness["serialization_requirement"] = imports["matches"].get(witness["requirement_reference_va"])
     references = activity_reference_census(image, targets)
     # Recover linker starts for a bounded prefix of each witness/reference
     # list. Do not multiply a 671k-entry linker scan per query.
     code_targets = {v for v in targets if code_section(image, v)}
     for row in references.values():
         code_targets.update(int(x["instruction_va"], 16) for x in row["candidates"][:2])
-    selected = sorted(code_targets)
+    priority = witness_code | {v for v in FOCUSED_CODE_VAS if code_section(image, v)}
+    selected = sorted(priority) + sorted(code_targets-priority)
+    linker = function_start_index(image, selected[:64])
+    for row in linker["candidates"]:
+        if len(row.get("branches", [])) > 16:
+            row["branches"] = row["branches"][:16]
+            row["branches_truncated"] = True
     return {"format": "STRAP_IPA_ACTIVITY_DEEP_BATCH_V1",
             "program_sha256": SHA256, "binary_uuid": image.uuid,
             "model_taxonomy": labels, "conformances": conformances,
+            "serialization_imports": imports,
             "direct_reference_candidates": references,
             "linker_addresses_total": len(selected),
             "linker_addresses_truncated": len(selected) > 64,
-            "focused_linker_candidates": function_start_index(image, selected[:64]),
+            "focused_linker_candidates": linker,
             "call_chain_verified": False,
             "general_classifier_location_verified": False,
             "notes": "Static candidates only; no weights or vendor executable bytes exported."}
