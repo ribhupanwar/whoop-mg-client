@@ -33,6 +33,35 @@ LAYOUTS = {
 }
 
 
+@dataclass(frozen=True)
+class ReferenceDispatchSite:
+    gate_offset: int
+    gate_load_offset: int
+    wrapper_call_offset: int
+    handoff_call_offset: int
+    allocator_selector: int
+    additional_source_gate_offset: int | None = None
+
+
+# Complete pinned-image encoding scan followed by direct Thumb inspection.
+# These are state-relative reads, NOT writable BLE policy identifiers.
+# The 11 sites share a single inspected emission block; other producers or
+# firmware versions are not ruled out. R26 has an extra source-state gate.
+DISPATCH_SITES = {
+    (18, 0x2F): ReferenceDispatchSite(0x7A, 0x4C55E, 0x4C588, 0x4C58E, 0x4B),
+    (20, 0x2F): ReferenceDispatchSite(0x7B, 0x4C592, 0x4C5B6, 0x4C5BC, 0x4B),
+    (20, 0x2B): ReferenceDispatchSite(0x78, 0x4C5C0, 0x4C5E4, 0x4C5EA, 0x50),
+    (21, 0x2F): ReferenceDispatchSite(0x7C, 0x4C5EE, 0x4C612, 0x4C618, 0x4B),
+    (21, 0x2B): ReferenceDispatchSite(0x79, 0x4C61C, 0x4C640, 0x4C646, 0x50),
+    (22, 0x2F): ReferenceDispatchSite(0x7D, 0x4C64A, 0x4C66E, 0x4C674, 0x4B),
+    (26, 0x2F): ReferenceDispatchSite(0x7E, 0x4C678, 0x4C6A6, 0x4C6AC, 0x4B, 0x3B7),
+    (16, 0x2F): ReferenceDispatchSite(0x7F, 0x4C6B0, 0x4C6DA, 0x4C6E0, 0x4B),
+    (16, 0x2B): ReferenceDispatchSite(0x76, 0x4C6E4, 0x4C70E, 0x4C714, 0x50),
+    (17, 0x2F): ReferenceDispatchSite(0x80, 0x4C718, 0x4C73C, 0x4C742, 0x4B),
+    (17, 0x2B): ReferenceDispatchSite(0x77, 0x4C746, 0x4C76A, 0x4C770, 0x50),
+}
+
+
 def count_reference_record_layout(inner: bytes, counts: Counter) -> None:
     """Count CRC-validated known routes; retain every size discrepancy.
 
@@ -52,6 +81,11 @@ def count_reference_record_layout(inner: bytes, counts: Counter) -> None:
     counts[group + ("_matching_size" if matches else "_different_size")] += 1
     counts["reference_record_layout_matching_size" if matches else
            "reference_record_layout_different_size"] += 1
+    # Route and size are independent observations. Do not reject unexpected
+    # routes or claim that an observed route proves matching firmware.
+    dispatch = "observed_route" if (inner[1], inner[0]) in DISPATCH_SITES else "route_not_seen_in_reference_block"
+    counts["reference_dispatch_" + dispatch] += 1
+    counts[group + "_dispatch_" + dispatch] += 1
 
 
 def reference_layout_metadata() -> dict:
@@ -61,6 +95,19 @@ def reference_layout_metadata() -> dict:
         "comparison_only": True,
         "capture_provenance_verified": False,
         "complete_writer_inventory": False,
+        "dispatch_reference_scope": "one_verified_emission_block",
+        "dispatch_gate_policy_mapping_verified": False,
+        "dispatch_sites": {
+            f"r{rev}_{'live' if route == 0x2B else 'history'}": {
+                "wire_type": route,
+                "gate_offset": site.gate_offset,
+                "gate_load_offset": site.gate_load_offset,
+                "wrapper_call_offset": site.wrapper_call_offset,
+                "handoff_call_offset": site.handoff_call_offset,
+                "allocator_selector": site.allocator_selector,
+                "additional_source_gate_offset": site.additional_source_gate_offset,
+            } for (rev, route), site in DISPATCH_SITES.items()
+        },
         "layouts": {str(rev): {"frame_bytes": layout.frame_bytes,
                                 "declared_bytes": layout.declared_bytes,
                                 "inner_bytes": layout.inner_bytes}
