@@ -1847,6 +1847,7 @@ final class BandLink: NSObject, ObservableObject {
     private var historyTestPeer: String?
     private var historyBurstValidationToken: [UInt8]?
     private var historyRecoveredMarker = false
+    private var historyRecoveredMarkerSequenceCount = 0
     private var historySequenceRetryParked = false
     // Survives ordinary reconnect and cooldown expiry, but not a new band,
     // explicit idle retry or an integrity-qualified completion.
@@ -6618,6 +6619,7 @@ final class BandLink: NSObject, ObservableObject {
         historyBurstAccounting = HistoryBurstFrameAccounting()
         historyBurstValidationToken = nil
         historyRecoveredMarker = false
+        historyRecoveredMarkerSequenceCount = 0
         historicalRecordFrames = 0
         burstUniqueValidatedCount = 0
         burstCorruptBytes = false
@@ -6655,6 +6657,7 @@ final class BandLink: NSObject, ObservableObject {
         performanceMetrics.receivedRecords = 0
         performanceMetrics.durableRecords = 0
         performanceMetrics.missingPacketCount = 0
+        performanceMetrics.recoveredPacketCount = 0
         performanceMetrics.sequenceGapCount = 0
         performanceMetrics.duplicatePacketCount = 0
         performanceMetrics.richerRetransmissionCount = 0
@@ -7338,7 +7341,8 @@ final class BandLink: NSObject, ObservableObject {
                 sequenceGapCount = remaining
                 packetGapCount = missingPacketCount + remaining
                 performanceMetrics.sequenceGapCount = remaining
-                performanceMetrics.recoveredPacketCount += progress.reconciledSequenceIndices.count
+                historyRecoveredMarkerSequenceCount = progress.reconciledSequenceIndices.count
+                performanceMetrics.recoveredPacketCount = historyRecoveredPacketCount
             }
             self.syncRecoveryAuditState()
             if progress.changed > 0 || revisionHandoff.hasBatches {
@@ -7930,6 +7934,11 @@ final class BandLink: NSObject, ObservableObject {
         recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
     }
 
+    private var historyRecoveredPacketCount: Int {
+        recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+            + historyRecoveredMarkerSequenceCount
+    }
+
     private func publishHistorySequenceProgress(recordIndex: UInt32?) {
         let previousGapCount = sequenceGapCount
         let newGapCount = recordDedupTracker.sequenceGapCount
@@ -7951,7 +7960,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         let totalGapCount = missingPacketCount + newGapCount
         if packetGapCount != totalGapCount { packetGapCount = totalGapCount }
-        let recoveredCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+        let recoveredCount = historyRecoveredPacketCount
         if performanceMetrics.recoveredPacketCount != recoveredCount {
             performanceMetrics.recoveredPacketCount = recoveredCount
         }
@@ -8353,7 +8362,10 @@ final class BandLink: NSObject, ObservableObject {
                     missingPacketCount = transferIntegrityTracker.missingPacketCount
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
-                    incompleteHistoryReason = transferIntegrityTracker.incompleteReason
+                    if incompleteHistoryReason == nil || incompleteHistoryReason == priorTransferReason
+                        || incompleteHistoryReason?.hasPrefix("Unresolved sequence gap(s): ") == true {
+                        incompleteHistoryReason = transferIntegrityTracker.incompleteReason
+                    }
                     hasIncompleteHistory = true
                     UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
                     BLEDiagnosticLog.shared.log("historyBurst INCOMPLETE declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) scoped=\(transport.hasScopedBurst) decoded=\(burstUnique) deficit=\(deficit) retry=\(allowRetryRecovery) — withholding ACK")
@@ -8378,7 +8390,7 @@ final class BandLink: NSObject, ObservableObject {
                     missingPacketCount = transferIntegrityTracker.missingPacketCount
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
-                    performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                    performanceMetrics.recoveredPacketCount = historyRecoveredPacketCount
                     let transferReason = transferIntegrityTracker.incompleteReason
                     if let priorTransferReason, incompleteHistoryReason == priorTransferReason,
                        transferReason != priorTransferReason {
