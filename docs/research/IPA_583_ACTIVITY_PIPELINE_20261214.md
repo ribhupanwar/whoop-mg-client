@@ -848,3 +848,65 @@ https://developer.whoop.com/api-terms-of-use/
 No production code, BLE, firmware, raw data or physiological scoring
 changed. The prior head 9752ef910b0b65d983fce264d32726dabf396a54
 passed both tests and algorithm-freeze at fresh verification.
+
+
+## Firmware-to-cloud input provenance and STRAP consumer audit
+
+The remaining investigation must distinguish the input signal pipeline from
+the model that produces the final sport label. WHOOP's May 20 2026 product
+guide describes combined HR/motion, personal workout history, and complete-
+session classification. The September 17 2026 patent WO2026193065A1,
+paragraphs 0041–0042 and 0100–0101, explicitly describes a wearable, a phone
+communication bridge and optional remote activity-type inference. This is
+a disclosed architecture, not proof of the deployed 5.83.0 runtime graph.
+
+Current repository evidence independently reread:
+
+- docs/research/FIRMWARE_GAIT_PRODUCER_TRACE_20261214.md, PR #627 head
+  fd82edaa47451b89c8b8b29906dfb2776d8b0c06: reference firmware 50.41.1.0
+  reads the hardware pedometer activity register 0xa0 through 0x79b4c,
+  copies the packed tuple at 0x4ec4e to context+0x1a12, and serializes
+  the class at context+0x1a15 into R18 inner byte 55 and reference R22
+  tag-6 inner byte 17. Manufacturer vocabulary is unknown/walk/run,
+  not a general sport ID. Actual current firmware 50.44.1.0 and R22
+  physical emission still need separate validation.
+- docs/SENSOR_DECODING_5830_PHASE1.md (blob be12ac1d689bdcc82c9319681e2772989daa54e5):
+  observed Gen5 R21 accel and gyro ODR 100 Hz, separate count/range/flags
+  and bias metadata. This is an available high-rate motion input,
+  unlike a low-rate cadence-only heuristic. Independent counts and
+  sensor validity must be preserved.
+- docs/research/ADAPTIVE_BYTE_EVIDENCE.md (blob
+  cb3aa89afab6e1fb87fed26ebaae6da3dd150bb1): 5.83.0 reflection identifies
+  StrapSensorDataEnvelopePacket (0x10a976d78), StrapHistoricalDataPacketEntry
+  (0x10a985540), UploadSipDataRequest (0x10a985024), and R28 Spectrum
+  Information Packet category. These are existing raw-payload retention
+  and upload architecture leads, not a verified sport-specific upload
+  call chain. R28 body, actual emission, units and sport-model consumption
+  remain unresolved. No service request was sent.
+- Current main ios/Strap/Analysis/Activities.swift (blob
+  7c2757f6badd27bbecff7f513d211ef56703e2cb): ActivityMotionIntelligence
+  queries qualified session aggregates and reports V21 intensity/angular
+  velocity, V22 motion and coverage. It retains the existing session kind
+  rather than independently assigning a precise sport. Its motion-profile
+  categories are not a trained 45-sport classifier. ActivityDetect still
+  contains coarse cadence/HR/motion thresholds and a legacy gaitStill
+  constant. Audit the manufacturer unknown-class semantics and actual
+  cadence units before changing any consumer; no production change here.
+
+Priority is now input sufficiency and provenance, not trying to recover
+remote model weights from a result DTO. Establish exact R21 acquisition
+and coverage per labelled workout; investigate R22 motion and R28 spectral
+producer/retention without asserting sport-specific consumption; compare
+local feature windows against independently annotated activities. An
+independent single-placement temporal classifier must retain an unknown
+outcome when the evidence cannot distinguish sport. Use REALDISP for
+cycling/elliptical/rowing and separately qualify the actual MG acquisition
+domain. Do not infer model weights, exact feature set, or cloud execution
+location from packet names or a patent.
+
+The STRAP-PC tunnel again reported no client seen for 300 seconds. No
+new firmware/IPA decompilation, actual dataset download/training, native
+test execution, BLE operation, or algorithm change occurred in this
+follow-up. The existing public patent and already established binary
+evidence support the input-pipeline research direction, not an assertion
+that the original server classifier has been recovered.
