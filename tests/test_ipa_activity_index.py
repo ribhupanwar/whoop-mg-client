@@ -165,11 +165,29 @@ class IPAActivityIndexTests(unittest.TestCase):
         self.assertEqual(sport_result_group("WorkoutEnvelope", ["sport_name", "start", "end"]),
                          "sport_session_metadata")
         self.assertEqual(sport_result_group("WorkoutEnvelope", ["sportId", "classificationConfidence"]),
-                         "sport_prediction_metadata")
+                         "sport_classification_state_metadata")
         self.assertEqual(sport_result_group("UnknownEnvelope", ["predictedSports"]),
                          "sport_prediction_metadata")
         self.assertEqual(sport_result_group("SportCatalog", ["sport_name"]),
                          "sport_label_metadata")
+
+    def test_detected_workout_dto_does_not_prove_sport_prediction(self):
+        self.assertEqual(sport_result_group("NewWorkoutDTO",
+                         ["sportId", "autoDetected", "source", "during", "score"]),
+                         "sport_detection_metadata")
+        self.assertEqual(sport_result_group("Workout",
+                         ["sportId", "source", "score", "during", "status"]),
+                         "sport_session_metadata")
+        self.assertEqual(sport_result_group("PillarActivityModel",
+                         ["sportId", "detectedActivityMetadata", "startTime", "status"]),
+                         "sport_detection_metadata")
+        self.assertEqual(sport_result_group("ActivityDetectionPreferences",
+                         ["auto_detect_workout", "auto_classify_workout"]),
+                         "sport_preference_metadata")
+        self.assertIsNone(sport_result_group("WhoopIconography",
+                          ["autoDetectedActivity", "duration"]))
+        self.assertEqual(sport_result_group("ResultEnvelope", ["predictedSports"]),
+                         "sport_prediction_metadata")
 
     def test_sport_result_census_resolves_unrelated_owner_and_exact_fields(self):
         data = bytearray(fixture())
