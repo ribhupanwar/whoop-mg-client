@@ -711,8 +711,12 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         let source = "BAND-HYPERSYNC"
 
         for idx in 0..<4 {
+            let baseUnix = UInt32(1_797_900_000 + idx * 100)
+            let value = UInt8(idx + 1)
             let frames = (0..<60).map { j in
-                makeV26WireFrame(unix: UInt32(1_797_900_000 + idx * 100 + j), sequence: UInt32(1 + j), value: UInt8(idx + 1))
+                let unix = baseUnix + UInt32(j)
+                let sequence = UInt32(1 + j)
+                return makeV26WireFrame(unix: unix, sequence: sequence, value: value)
             }
             let file = captures.appendingPathComponent(String(format: "capture-hs-%02d.jsonl", idx))
             try wireChunkLines(frames: frames).write(to: file)
