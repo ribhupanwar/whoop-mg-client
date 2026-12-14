@@ -31,3 +31,15 @@ function fixtureTests(assert,align,describe){
   return {assertions:10,variableCycles:a.cycles.length,coverage:a.coverage,support:a.support,features:a.descriptor.length};
 }
 test("V37-V38 bounded variable cycle alignment and conservative axis consensus",()=>fixtureTests((ok,msg)=>assert.ok(ok,msg),alignment,describeCycle));
+
+test("V39 keeps legacy and variable evidence separate with explicit missingness",()=>{
+  const {combineDescriptors:h}=require("../tools/activity_gym_variable_cycle_v37.cjs");
+  const a=Array(144).fill(3),b=Array(147).fill(2);
+  assert.equal(h(null,null),null);
+  assert.equal(h(a,null).length,293);
+  assert.deepEqual(h(null,b).slice(0,2),[0,1]);
+  assert.deepEqual(h(a,b).slice(0,2),[1,1]);
+  assert.ok(h(a,null).slice(146).every(x=>x===0));
+  assert.ok(h(null,b).slice(2,146).every(x=>x===0));
+  assert.throws(()=>h([NaN],b));
+});
