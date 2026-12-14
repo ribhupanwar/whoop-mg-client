@@ -358,3 +358,53 @@ does not resolve the computation location.
 CI on d1014e48bac4b57693c8a9f18b144e7411082c4f independently reported
 tests and algorithm-freeze success. No physiological algorithm,
 band setting, user data, proprietary model or production code changed.
+
+
+## Sport-result provenance: separate metadata from actual prediction
+
+Independent Ghidra reads of remaining prior activityDetection string
+references resolved three more non-inference leads:
+
+- 0x1000dbd08 -> FUN_1000dbcec: returns ActivitySettingsItem-related
+  string identifiers conditional on an enum-like input.
+- 0x1077f6260 -> FUN_1077f6004: Foundation URL and NSBundle resource
+  resolution, including a fatal-error path if no candidate loads.
+  This is a settings-resource loading lead, not a sport model.
+- 0x102a2dd6c -> FUN_102a2dc54: inserts named registry/gallery-like
+  items alongside Activity, Add and AdvancedLabs entries. The returned
+  decompilation was bounded; no classifier computation was observed.
+- 0x10050294c: executable instruction without an indexed containing
+  function. This lookup cannot establish semantics.
+
+The current public Workout API schema documents sport_name and score_state
+and marks the older sport_id as deprecated after 2025-09-01:
+https://developer.whoop.com/docs/developing/user-data/workout/
+The 2026 support article identifies up to three predicted labels when
+classification confidence is insufficient, and the May 20, 2026
+product guide describes post-session classification separately from
+continuous HR/strain capture:
+https://support.whoop.com/s/article/Automatic-and-Manual-Activity-Detection
+https://www.whoop.com/us/en/thelocker/how-whoop-detects-and-labels-your-workouts-activities/
+
+These are public result/behavior descriptions, not internal IPA schema
+or proof that inference occurs on a server. No API calls were made.
+
+The new --sport-results-only focused scanner searches actual Swift
+metadata for sport/activity label identifiers, session fields and explicit
+prediction/classification fields. It normalizes underscore/case variants,
+retains field/name-reference VAs and qualified owner provenance, and
+separates prediction, session, label and named-type-only search leads.
+Generic confidence/status alone is not evidence of a sport model.
+Each group reports uncapped counts and capped candidate rows; unresolved
+field names are counted. Only the first eight retained owners per group
+supply bounded linker accessor candidates. Output format:
+STRAP_IPA_SPORT_RESULT_OWNERS_V1. This is not an exhaustive call graph.
+Three synthetic regression methods cover contextual matching, field
+address/owner recovery and default census compatibility.
+
+The prior owner scan is sufficient to rule out the three misleading
+AI/sync identifiers. New field families are not present in that report,
+so the focused sport-result scan has not yet been run on the actual IPA.
+The connected bridge cannot execute the Python scanner. Fresh CI and
+the new local report are still required. No band interaction, production
+thresholds, physiology, model weights or device settings changed.
