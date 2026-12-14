@@ -182,6 +182,10 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
             let eligible = qualified && raw.morphologyByte == 1
             XCTAssertEqual(summary.isStructural25Hz, qualified, name)
             XCTAssertEqual(summary.morphologyRaw, raw.morphologyByte, name)
+            XCTAssertEqual(summary.railCodeCount, raw.reconstruction.railCodeCount, name)
+            XCTAssertEqual(summary.isFlatline, raw.reconstruction.isFlatline, name)
+            XCTAssertEqual(summary.completeNonRailCodes, raw.reconstruction.hasCompleteNonRailCodes, name)
+            XCTAssertEqual(summary.isClean25Hz, raw.isClean25HzWaveform, name)
             XCTAssertEqual(summary.isClean25Hz, eligible, name)
             XCTAssertEqual(summary.isMorphologyEligible25Hz, eligible, name)
             XCTAssertEqual(readiness.structuralFrames, qualified ? 1 : 0, name)
@@ -197,6 +201,15 @@ final class OpticalAcquisitionReadinessTests: XCTestCase {
             outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: nil)
         XCTAssertFalse(unknown.isClean25Hz)
         XCTAssertFalse(unknown.isStructural25Hz)
+        var missingRail = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
+        missingRail.railCodeCount = nil
+        XCTAssertFalse(missingRail.isStructural25Hz)
+        var missingCompleteness = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
+        missingCompleteness.completeNonRailCodes = nil
+        XCTAssertFalse(missingCompleteness.isStructural25Hz)
+        var missingFlatline = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
+        missingFlatline.isFlatline = nil
+        XCTAssertFalse(missingFlatline.isStructural25Hz)
         var missingMorphology = PhysiologicalFeatureProvider.V26SecondSummary.from(record: record())
         missingMorphology.morphologyRaw = nil
         XCTAssertTrue(missingMorphology.isStructural25Hz)

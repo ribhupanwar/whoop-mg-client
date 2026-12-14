@@ -347,6 +347,25 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
             1 / Double(session.endUnix - session.startUnix), accuracy: 1e-9)
     }
 
+    func testV21RailOnlyCacheCanAcquireIndependentFeaturesWithoutFalseConflict() throws {
+        let frame = makeV21Frame(unix: 1_796_000_000, seq: 1)
+        let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: frame))
+        XCTAssertNotNil(current.qualifiedAccelerationFeatures)
+        var railOnly = current
+        railOnly.independentAccelerationFeatures = nil
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(railOnly, with: current), current)
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(current, with: railOnly), current)
+        var unassessed = current
+        unassessed.accelRailSampleCount = nil
+        XCTAssertNil(unassessed.qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(PhysiologicalFeatureProvider.V21SecondSummary.merge(unassessed, with: railOnly).qualifiedAccelerationFeatures)
+        XCTAssertNil(PhysiologicalFeatureProvider.V21SecondSummary.merge(railOnly, with: unassessed).qualifiedAccelerationFeatures)
+        var different = current
+        different.independentAccelerationFeatures = Gen5IMUBuffer.AccelerationFeatures(
+            magnitudeVariationG: 123, adjacentMagnitudeChangeRMSG: 456)
+        XCTAssertTrue(PhysiologicalFeatureProvider.V21SecondSummary.merge(current, with: different).hasConflictingFrames)
+    }
+
     func testV21IndependentAccelerationSurvivesGyroWarmupAndRejectsRailEvidence() throws {
         let base: UInt32 = 1_796_000_000
         var warmup = makeV21Frame(unix: base, seq: 1)
