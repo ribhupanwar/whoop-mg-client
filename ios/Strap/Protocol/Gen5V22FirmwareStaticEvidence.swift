@@ -81,6 +81,10 @@ enum Gen5V22FirmwareStaticEvidence: Equatable {
     /// Accept only the exact structural family. This does not require a
     /// device firmware version because it compares bytes to a reference,
     /// not because the emitting firmware's behavior is established.
+    static func compareRawLayout(_ inner: [UInt8]) -> Self? {
+        compareToReference(inner)
+    }
+
     static func compareToReference(_ inner: [UInt8]) -> Self? {
         guard inner.count == 176, inner[0] == 0x2F, inner[1] == 22,
               inner[14] == 0 else { return nil }

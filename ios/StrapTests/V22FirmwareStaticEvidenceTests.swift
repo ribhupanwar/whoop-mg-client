@@ -124,6 +124,18 @@ final class V22FirmwareStaticEvidenceTests: XCTestCase {
         XCTAssertEqual(deep.v22Frames, 1)
     }
 
+    func testReferenceComparisonCompatibilityNamesShareOneValue() throws {
+        for tag: UInt8 in [1, 2, 3, 4, 5, 6, 8, 9] {
+            let bytes = fixture(tag)
+            XCTAssertEqual(Gen5V22FirmwareStaticEvidence.compareRawLayout(bytes),
+                           Gen5V22FirmwareStaticEvidence.compareToReference(bytes))
+        }
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(fixture(3)))
+        XCTAssertNotNil(deep.tagged?.writerComparison)
+        XCTAssertEqual(deep.tagged?.writerComparison, deep.tagged?.firmwareReferenceEvidence)
+    }
+
     func testRejectsUnknownProvenanceAndLayout() {
         for tag: UInt8 in [3, 6] {
             var bytes = fixture(tag)

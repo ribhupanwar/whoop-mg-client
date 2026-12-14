@@ -95,6 +95,8 @@ struct Gen5V22Record: Equatable {
         let innerOffset: Int
         let firstADC: Int32
         let deltas: [Int16]
+        // Outside the tag-3 writer's delta loop; preserve without interpreting.
+        var unassignedTrailingWordRaw: UInt16? = nil
         var firstAmbiguousIndex: Int? {
             deltas.firstIndex { $0 == Int16.min || $0 == Int16.max }.map { $0 + 1 }
         }
@@ -134,9 +136,10 @@ struct Gen5V22Record: Equatable {
             let value = Double(Float(bitPattern: u32(inner)))
             return value.isFinite ? value : nil
         }
-        func window(_ offset: Int, _ count: Int) -> OpticalWindow {
+        func window(_ offset: Int, _ count: Int, unassignedWord: UInt16? = nil) -> OpticalWindow {
             let deltas = (0..<count).map { Int16(bitPattern: u16(offset + 4 + 2 * $0)) }
-            return OpticalWindow(innerOffset: offset, firstADC: Int32(bitPattern: u32(offset)), deltas: deltas)
+            return OpticalWindow(innerOffset: offset, firstADC: Int32(bitPattern: u32(offset)),
+                                 deltas: deltas, unassignedTrailingWordRaw: unassignedWord)
         }
         switch tag {
         case 1, 2, 4:
@@ -144,7 +147,11 @@ struct Gen5V22Record: Equatable {
                                 motionDeltaRaw: float(121), channelStateRaw: u16(137),
                                 primaryFlagsRaw: byte(143), accelerationAxesG: [])
         case 3:
-            return TaggedFields(windows: [window(15, 24), window(67, 24)], embeddedUnix: nil,
+            // Firmware 0x6893e/0x6896e writes 23 deltas per window;
+            // 0x4f7e0 copies the full tagged body into the R22 envelope.
+            // Decode only the written prefix; keep the two extra words raw.
+            return TaggedFields(windows: [window(15, 23, unassignedWord: u16(65)),
+                                          window(67, 23, unassignedWord: u16(117))], embeddedUnix: nil,
                                 motionDeltaRaw: float(123), channelStateRaw: u16(139),
                                 primaryFlagsRaw: byte(145), accelerationAxesG: [])
         case 5:

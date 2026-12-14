@@ -85,3 +85,9 @@ scales are unchanged. Unsupported subversions clear the comparison on a
 newer observation; older observations cannot overwrite the latest record.
 Two new native ingestion regressions exercise these boundaries. The newer
 integration still requires native CI and an actual captured R22 specimen.
+
+The main-branch native integration report is retained in
+[FIRMWARE_NATIVE_INTEGRATION_20261213.md](FIRMWARE_NATIVE_INTEGRATION_20261213.md).
+The reconciled native API exposes both names for the same latest comparison;
+there is no duplicate evidence state. Tags 1/2/4/5 are covered by the
+separate reference wire-fields comparison; production metrics are unchanged.
