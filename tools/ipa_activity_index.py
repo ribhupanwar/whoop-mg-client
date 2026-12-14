@@ -5,6 +5,7 @@ weights, decryption, execution of app code, network traffic or device writes.
 String/metadata/instruction matches are not proof of a classifier call chain.
 """
 import argparse
+from bisect import bisect_right
 import hashlib
 import json
 from pathlib import Path
@@ -49,6 +50,8 @@ class Image:
         self.sections = []
         self.uuid = None
         self.cryptid = None
+        self.text_base = None
+        self.function_starts_region = None
         pos = 32
         for _ in range(ncmd):
             if pos + 8 > 32 + command_bytes:
@@ -61,9 +64,20 @@ class Image:
                 self.uuid = data[pos+8:pos+24].hex()
             elif cmd == 0x2C and size >= 24:
                 self.cryptid = u32(data, pos+16)
+            elif cmd == 0x26:
+                if size != 16 or self.function_starts_region is not None:
+                    raise ValueError("Invalid function-starts command")
+                start, length = struct.unpack_from("<II", data, pos+8)
+                if start + length > len(data):
+                    raise ValueError("Function-starts data exceeds binary")
+                self.function_starts_region = (start, length)
             elif cmd == 0x19:
                 if size < 72:
                     raise ValueError("Truncated segment")
+                if data[pos+8:pos+24].split(b"\0", 1)[0] == b"__TEXT":
+                    if self.text_base is not None:
+                        raise ValueError("Duplicate __TEXT segment")
+                    self.text_base = struct.unpack_from("<Q", data, pos+24)[0]
                 nsects = u32(data, pos+64)
                 if 72 + nsects*80 > size:
                     raise ValueError("Truncated sections")
@@ -338,6 +352,141 @@ def adjacent_reference_index(image, target_vas):
                     "candidates": rows.get(t, [])} for t in sorted(target_vas)}
 
 
+
+# Known static call-site/model/accessor addresses from the independently read
+# 5.83.0 report. They are not asserted to be function starts.
+FOCUSED_CODE_VAS = (
+    0x106AC0564, 0x106AC0614, 0x106AC0640,
+    0x106AC4E50, 0x106AC5030, 0x106AC14FC,
+    0x106AC1F2C, 0x106AC23AC, 0x100EBA864, 0x1077F7240,
+)
+MAX_FUNCTION_STARTS = 2_000_000
+MAX_CANDIDATE_SPAN = 32768
+
+
+def decode_function_starts(data, base):
+    """LC_FUNCTION_STARTS uses positive ULEB128 deltas from __TEXT.vmaddr.
+
+    Treat the zero terminator and any trailing padding explicitly. Do not
+    interpret arbitrary malformed linkedit data as code boundaries.
+    """
+    result = []
+    position = 0
+    address = base
+    while position < len(data):
+        delta = 0
+        for shift in range(0, 70, 7):
+            if position >= len(data):
+                raise ValueError("Truncated function-start ULEB128")
+            b = data[position]
+            position += 1
+            if shift == 63 and b > 1:
+                raise ValueError("Function-start ULEB128 overflow")
+            delta |= (b & 127) << shift
+            if b & 128 == 0:
+                break
+        else:
+            raise ValueError("Overlong function-start ULEB128")
+        if delta == 0:
+            if any(data[position:]):
+                raise ValueError("Nonzero padding after function-start terminator")
+            return result
+        if len(result) >= MAX_FUNCTION_STARTS or address + delta >= 1 << 64:
+            raise ValueError("Function-start count/address limit")
+        address += delta
+        result.append(address)
+    raise ValueError("Missing function-start terminator")
+
+
+def code_section(image, va):
+    for seg, sec, start, size, off in image.sections:
+        if seg == "__TEXT" and sec == "__text" and start <= va < start + size:
+            return start, size, off
+    return None
+
+
+def direct_branch_target(word, pc):
+    """Recognize only ARM64 B and BL imm26 encodings, not indirect branches."""
+    op = word & 0xFC000000
+    if op not in (0x14000000, 0x94000000):
+        return None
+    delta = word & 0x03FFFFFF
+    if delta & 0x02000000:
+        delta -= 0x04000000
+    return ("BL" if op == 0x94000000 else "B", pc + delta*4)
+
+
+def function_start_index(image, addresses):
+    """Linker start candidates and bounded direct branch edges.
+
+    A span between linker entries is an upper bound, not a proved function
+    body. It may include padding, inline data, or separate unlisted code.
+    Never reconstruct/modify the Ghidra project or emit instruction bytes.
+    """
+    if image.function_starts_region is None or image.text_base is None:
+        return {"status": "function_starts_unavailable", "candidates": []}
+    off, size = image.function_starts_region
+    try:
+        starts = decode_function_starts(memoryview(image.data)[off:off+size],
+                                        image.text_base)
+    except ValueError as exc:
+        return {"status": "invalid_function_starts", "reason": str(exc),
+                "candidates": []}
+    # The starts table may contain other code sections. Do not associate a
+    # __text address with a start in another section.
+    executable_starts = [a for a in starts if a % 4 == 0 and code_section(image, a)]
+    rows = []
+    for va in sorted(set(addresses)):
+        section = code_section(image, va)
+        i = bisect_right(executable_starts, va) - 1
+        row = {"address": hex(va), "entry_candidate": None}
+        if va % 4 or section is None or i < 0:
+            row["status"] = "no_aligned_start_candidate"
+            rows.append(row)
+            continue
+        entry = executable_starts[i]
+        if code_section(image, entry) != section:
+            row["status"] = "no_start_in_section"
+            rows.append(row)
+            continue
+        section_start, section_size, section_off = section
+        next_start = executable_starts[i+1] if i+1 < len(executable_starts) else section_start+section_size
+        upper = min(next_start, section_start+section_size)
+        row.update({"status": "linker_start_candidate",
+                    "entry_candidate": hex(entry), "span_upper_bound": hex(upper),
+                    "address_offset": va-entry, "exact_start": va == entry})
+        # Scan only bounded spans. Long spans are not silently truncated or
+        # interpreted as a complete call graph.
+        if upper-entry > MAX_CANDIDATE_SPAN:
+            row["branches_status"] = "span_limit_exceeded"
+            rows.append(row)
+            continue
+        branches = []
+        count = 0
+        for pc in range(entry, upper-3, 4):
+            word = u32(image.data, section_off + pc-section_start)
+            branch = direct_branch_target(word, pc)
+            if branch is None:
+                continue
+            kind, target = branch
+            if code_section(image, target) is None:
+                continue
+            if kind == "B" and entry <= target < upper:
+                continue
+            count += 1
+            if len(branches) < LIMIT:
+                branches.append({"instruction_va": hex(pc), "kind": kind,
+                                 "target_va": hex(target)})
+        row.update({"branches_status": "bounded_encoding_candidates",
+                    "branch_count": count, "branches_truncated": count > LIMIT,
+                    "branches": branches})
+        rows.append(row)
+    return {"status": "static_linker_candidates_only",
+            "total_function_starts": len(starts),
+            "aligned_text_starts": len(executable_starts),
+            "candidates": rows}
+
+
 def model_inventory(z):
     rows = []
     for info in z.infolist():
@@ -361,19 +510,26 @@ def audit(path, field_owners_only=False):
             raise ValueError("Unexpected UUID or executable encryption state")
         models = model_inventory(z)
     types = type_index(image)
+    focused = set(FOCUSED_CODE_VAS)
+    for row in types["field_owner_candidates"]:
+        if row["accessor_candidate_va"] is not None:
+            focused.add(int(row["accessor_candidate_va"], 16))
+    linker = function_start_index(image, focused)
     if field_owners_only:
-        return {"format": "STRAP_IPA_ACTIVITY_FIELD_OWNERS_V2",
+        return {"format": "STRAP_IPA_ACTIVITY_FIELD_OWNERS_V3",
                 "program_sha256": digest, "binary_uuid": image.uuid,
                 "swift_types": {k: v for k, v in types.items() if k != "candidates"},
+                "focused_linker_candidates": linker,
                 "call_chain_verified": False,
                 "general_classifier_location_verified": False}
     strings = string_index(image)
     targets = {int(row["string_va"], 16) for group in strings.values()
                for row in group["candidates"]}
-    return {"format": "STRAP_IPA_ACTIVITY_INDEX_V3", "program_sha256": digest,
+    return {"format": "STRAP_IPA_ACTIVITY_INDEX_V4", "program_sha256": digest,
             "binary_uuid": image.uuid, "binary_bytes": len(data), "cryptid": image.cryptid,
             "model_assets": models, "strings": strings, "swift_types": types,
             "direct_reference_candidates": adjacent_reference_index(image, targets),
+            "focused_linker_candidates": linker,
             "call_chain_verified": False, "general_classifier_location_verified": False,
             "notes": "Bounded static candidates only. No model weights read or exported."}
 
@@ -382,7 +538,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ipa", required=True, type=Path)
     parser.add_argument("--field-owners-only", action="store_true",
-                        help="Skip repeat instruction census; resolve reflection field owners only")
+                        help="Skip repeat instruction census; resolve field owners and focused linker candidates")
     args = parser.parse_args()
     print(json.dumps(audit(args.ipa, field_owners_only=args.field_owners_only), indent=2))
     return 0
