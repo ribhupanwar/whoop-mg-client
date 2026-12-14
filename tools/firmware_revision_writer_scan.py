@@ -14,12 +14,21 @@ IMAGE_SIZE = 1734960
 IMAGE_SHA256 = "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80"
 STATIC_BASE = 0x49000
 REVISIONS = (16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 28)
-CONTROLS = {18: (0x4F294, 0x4F330), 26: (0x4F79E, 0x4F7E0),
-            22: (0x4F7E0, 0x4F850)}
+CONTROLS = {16: (0x4F9C8, 0x4FA04), 17: (0x4F83A, 0x4F86A),
+            18: (0x4F294, 0x4F330), 20: (0x4F56C, 0x4F5A6),
+            21: (0x4F694, 0x4F6CC), 22: (0x4F7E0, 0x4F83A),
+            26: (0x4F79E, 0x4F7E0)}
+# Direct Thumb calls, not the incomplete Ghidra xref index.
+METADATA_INITIALIZER = 0x4FBFC
+METADATA_CALL_CONTROLS = {0x4FC62: 18, 0x4FD7C: 20, 0x4FE9C: 21,
+                          0x4FFBC: 22, 0x500E2: 26, 0x50208: 16, 0x50322: 17}
 BRANCH_TARGETS = {0x4A4EC: "format1_envelope", 0x4F294: "r18_writer",
                   0x4F79E: "r26_writer", 0x4F7E0: "r22_writer",
                   0x60314: "spectral_processing", 0x628E0: "spectral_combiner",
-                  0x6B074: "spectral_result"}
+                  0x6B074: "spectral_result", METADATA_INITIALIZER: "record_metadata",
+                  0x12694: "record_payload_checksum", 0x4F56C: "r20_writer",
+                  0x4F694: "r21_writer", 0x4F9C8: "r16_writer",
+                  0x4F83A: "r17_writer"}
 LIMIT = 128
 WINDOW = 64
 
@@ -74,6 +83,7 @@ def scan_candidates(data, *, limit=LIMIT):
     rows = defaultdict(list)
     totals = defaultdict(int)
     controls = dict.fromkeys(CONTROLS, 0)
+    metadata_controls = dict.fromkeys(METADATA_CALL_CONTROLS, False)
 
     def emit(key, record):
         totals[key] += 1
@@ -124,10 +134,23 @@ def scan_candidates(data, *, limit=LIMIT):
             emit("branch_" + BRANCH_TARGETS[target], {"file_offset": hex(pos),
                  "static_address": hex(STATIC_BASE + pos), "kind": kind,
                  "target_file_offset": hex(target), "encoding": data[pos:pos + 4].hex()})
+            if target == METADATA_INITIALIZER and kind == "bl":
+                definition = next((x for x in reversed(recent)
+                                   if x[1] == 1 and x[0] + x[3] <= pos), None)
+                revision = definition[2] if definition else None
+                if pos in metadata_controls:
+                    metadata_controls[pos] = revision == METADATA_CALL_CONTROLS[pos]
+                group = f"r{revision}_metadata_arg" if revision in REVISIONS else "unknown_metadata_arg"
+                emit(group, {"call_file_offset": hex(pos), "revision_candidate": revision,
+                             "constant_file_offset": hex(definition[0]) if definition else None,
+                             "known_call_control": pos in metadata_controls})
     keys = [f"r{r}_{kind}" for r in REVISIONS for kind in ("frame", "inner")]
     keys += ["branch_" + name for name in BRANCH_TARGETS.values()]
+    keys += [f"r{r}_metadata_arg" for r in REVISIONS] + ["unknown_metadata_arg"]
     return {"positive_control_candidate_counts": {str(k): v for k, v in controls.items()},
             "all_positive_controls_hit": all(controls.values()),
+            "metadata_call_controls": {hex(k): v for k, v in metadata_controls.items()},
+            "all_metadata_call_controls_hit": all(metadata_controls.values()),
             "candidate_limit_per_kind": limit,
             "groups": {k: {"total": totals[k], "truncated": totals[k] > limit,
                            "candidates": rows[k]} for k in keys}}

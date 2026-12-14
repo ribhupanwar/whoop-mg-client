@@ -396,6 +396,30 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertIn(expected_cohort, report["firmware_marker_cohorts"])
             self.assertEqual(report["firmware_marker_cohorts"][expected_cohort]["v18_occurrences"], 1)
 
+    def test_reference_record_layout_audit_does_not_reject_size_differences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            exact = bytes([0x2B, 16]) + bytes(1570)
+            different = bytes([0x2B, 16]) + bytes(1574)
+            r28 = bytes([0x2F, 28]) + bytes(14)
+            event = bytes([0x31, 16]) + bytes(14)
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/layout.jsonl", jsonl(
+                    raw(build_frame(exact)), raw(build_frame(different)),
+                    raw(build_frame(r28)), raw(build_frame(event)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": exact.hex()},
+                ))
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["wire_crc_verified"], 4)
+            self.assertEqual(c["reference_record_layout_occurrences"], 2)
+            self.assertEqual(c["reference_r16_live_matching_size"], 1)
+            self.assertEqual(c["reference_r16_live_different_size"], 1)
+            self.assertEqual(c["r28_history_candidate_occurrences"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertFalse(result["reference_record_layout"]["complete_writer_inventory"])
+
     def test_spo2_classification_and_multirevision_wire_counters(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"

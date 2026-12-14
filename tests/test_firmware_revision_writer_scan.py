@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from tools.firmware_revision_writer_scan import (
-    audit, branch_target, immediate, scan_candidates, store,
+    CONTROLS, METADATA_CALL_CONTROLS, audit, branch_target, immediate, scan_candidates, store,
 )
 
 
@@ -48,14 +48,42 @@ class RevisionWriterScanTests(unittest.TestCase):
 
     def test_control_locations_and_spectral_tail_branch(self):
         data = bytearray(0x63400)
-        for pos, rev in ((0x4F294, 18), (0x4F79E, 26), (0x4F7E0, 22)):
+        for rev, (pos, _) in CONTROLS.items():
             data[pos:pos+4] = hw(0x2300 | rev, 0x7243)
         data[0x633CE:0x633D2] = hw(0xF7FF, 0xBA87)
         report = scan_candidates(bytes(data))
         self.assertTrue(report["all_positive_controls_hit"])
-        self.assertEqual(report["positive_control_candidate_counts"], {"18": 1, "26": 1, "22": 1})
+        self.assertEqual(report["positive_control_candidate_counts"], {str(rev): 1 for rev in CONTROLS})
         self.assertEqual(report["groups"]["branch_spectral_combiner"]["total"], 1)
         self.assertEqual(report["groups"]["r28_frame"]["total"], 0)
+
+    def test_observed_metadata_calls(self):
+        # Exact short instruction slices from the pinned image, placed at their
+        # original offsets. Not a full-image scan or executable fixture.
+        fragments = (
+            (0x4FC5E, "12210546fff7cbff"),
+            (0x4FD78, "14210546fff73eff"),
+            (0x4FE98, "15210546fff7aefe"),
+            (0x4FFB6, "162176460546fff71efe"),
+            (0x500DC, "1a2176460546fff78bfd"),
+            (0x50204, "10210546fff7f8fc"),
+            (0x5031E, "11210546fff76bfc"),
+        )
+        data = bytearray(0x50400)
+        for pos, encoded in fragments:
+            blob = bytes.fromhex(encoded)
+            data[pos:pos + len(blob)] = blob
+        result = scan_candidates(data)
+        self.assertTrue(result["all_metadata_call_controls_hit"])
+        self.assertEqual(len(result["metadata_call_controls"]), 7)
+        self.assertEqual(result["groups"]["branch_record_metadata"]["total"], 7)
+        for rev in METADATA_CALL_CONTROLS.values():
+            self.assertEqual(result["groups"][f"r{rev}_metadata_arg"]["total"], 1)
+        self.assertEqual(result["groups"]["r28_metadata_arg"]["total"], 0)
+        data[0x4FC5E:0x4FC60] = hw(0x211C)
+        changed = scan_candidates(data)
+        self.assertFalse(changed["all_metadata_call_controls_hit"])
+        self.assertEqual(changed["groups"]["r28_metadata_arg"]["total"], 1)
 
     def test_limit_and_hash_gate(self):
         data = hw(0x231C, 0x7243) * 3
