@@ -106,3 +106,14 @@ A new synthetic ZIP CRC/mirror integration test is included but
 has not been executed locally. Full native CI remains required.
 No private raw captures, firmware binaries, production scoring,
 BLE commands, archive storage or firmware security gates changed.
+
+
+## Follow-up direct R21 writer verification
+
+The previously missing direct R21 serializer is now traced at file
+0x4f694. Its fixed 200-byte array copies read input+0x155a/+0x1622/+0x16ea,
+identical to the spectral input writer and verified R22 tag-6 source.
+The full retained IMU log has now been replayed with 91 valid live
+R21 occurrences. See [R21 direct writer and complete capture](R21_DIRECT_WRITER_AND_FULL_CAPTURE_20261214.md)
+for exact offsets, rate-flag distinction, independent count evidence
+and native integration. Same-acquisition physical R22 remains pending.

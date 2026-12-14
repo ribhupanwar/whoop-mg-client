@@ -3,6 +3,37 @@ import XCTest
 @testable import Strap
 
 final class RawPipelineDiagnosticsTests: XCTestCase {
+    func testReferenceV21WriterEvidenceIsPassiveAndBackwardCompatible() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(diagnostics)) as? [String: Any])
+        legacy.removeValue(forKey: "v21ReferenceWriterEvidence")
+        XCTAssertNil(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONSerialization.data(withJSONObject: legacy)).v21ReferenceWriterEvidence)
+
+        var inner = [UInt8](repeating: 0, count: 1232)
+        inner[0] = 0x2B; inner[1] = 21; inner[2] = 0x80
+        inner[13] = 4; inner[14] = 100; inner[16] = 100; inner[18] = 3
+        inner[620] = 100; inner[624] = 5; inner[625] = 2
+        let characteristic = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+        diagnostics.recordParsedInner(characteristicUUID: characteristic, inner: inner, wroteJSONL: false)
+        inner[0] = 0x2F; inner[622] = 100
+        diagnostics.recordParsedInner(characteristicUUID: characteristic, inner: inner, wroteJSONL: true)
+        diagnostics.recordParsedInner(characteristicUUID: characteristic,
+            inner: [0x31, 21, 0, 0], wroteJSONL: true)
+        let comparison = try XCTUnwrap(diagnostics.v21ReferenceWriterEvidence)
+        XCTAssertEqual(comparison.live.received, 1)
+        XCTAssertEqual(comparison.live.zeroGyro, 1)
+        XCTAssertEqual(comparison.live.optical25WithBoth100RateFields, 1)
+        XCTAssertEqual(comparison.live.jsonlWriterAccepted, 0)
+        XCTAssertEqual(comparison.history.received, 1)
+        XCTAssertEqual(comparison.history.fullGyro, 1)
+        XCTAssertEqual(comparison.history.jsonlWriterAccepted, 1)
+        XCTAssertTrue(diagnostics.decodedByRoute.isEmpty)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diagnostics)), diagnostics)
+    }
+
     func testPassiveWireCoverageIsBackwardCompatibleAndSeparatesFailures() throws {
         var diagnostics = RawPipelineDiagnostics()
         let legacy = try JSONEncoder().encode(diagnostics)

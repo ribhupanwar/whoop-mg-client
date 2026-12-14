@@ -326,6 +326,8 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     // Dedicated IMU count-layout hypotheses and phone receipt provenance.
     // Missing in older exports; neither hypothesis proves sensor timing.
     private(set) var dedicatedIMUWireEvidence: DedicatedIMUWireEvidence? = nil
+    // Exact R21 reference-writer comparison; nil in earlier exports.
+    private(set) var v21ReferenceWriterEvidence: V21ReferenceWriterEvidence? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -494,6 +496,10 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         byteEvidence?.record(characteristic: charKey, inner: inner)
         if targetedWireCoverage == nil { targetedWireCoverage = TargetedSensorWireCoverage() }
         targetedWireCoverage?.record(characteristic: charKey, inner: inner, writerAccepted: wroteJSONL)
+        if inner.count > 1, inner[1] == 21, type == 0x2B || type == 0x2F {
+            if v21ReferenceWriterEvidence == nil { v21ReferenceWriterEvidence = V21ReferenceWriterEvidence() }
+            v21ReferenceWriterEvidence?.record(inner, writerAccepted: wroteJSONL)
+        }
         if charKey == "fd4b0005_data", type == 51 || type == 52 {
             if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
             dedicatedIMUWireEvidence?.record(inner)
