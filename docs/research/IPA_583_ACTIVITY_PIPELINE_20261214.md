@@ -297,3 +297,64 @@ Swift owner and LC_FUNCTION_STARTS caller entry candidates. The connected
 bridge is functional but its allowlisted interface cannot execute that
 script; the existing shared diagnostic is the older V1 full-index report.
 A single offline PC invocation is required, without BLE or band changes.
+
+
+## Completed focused scan: earlier sport-classifier anchors corrected
+
+Owner-generated ipa-activity-owners.log was read in full (62,369 bytes).
+Format STRAP_IPA_ACTIVITY_FIELD_OWNERS_V3; executable SHA-256 and UUID
+match the pinned 5.83.0 image. The scan reports 31,519 type records,
+126,018 field records, 0 unresolved type records and 0 incomplete field
+descriptors under its implemented checks, 16 matched field owners with
+no owner-list truncation, and 671,160 aligned __text linker starts.
+The linker count is not a count of independently analyzed functions.
+
+Three former general-classifier leads are now specifically resolved:
+
+| Identifier | Qualified Swift owner | Descriptor VA | Evidence |
+| --- | --- | --- | --- |
+| autoActivityRecs | WhoopAI.WhoopAiFeatureFlags | 0x10a94f99c | feature flag |
+| autoActivityRecs | WhoopDesign.DesignSystemFeatureFlag | 0x10a9a22f8 | feature flag |
+| autoActivityRecs | WhoopAIInsights.AIInsightsFeatureFlags | 0x10a9e8438 | feature flag |
+| saveWADActivity | WhoopDataSyncing.ProcessNowFeature | 0x10a985814 | enum case for processing/sync |
+| startGhostActivity | WhoopAI.AIConversationViewAnalyticsEvent | 0x10a94f024 | analytics enum case |
+| startGhostActivity | AIChatDomain.AIChatAnalyticsAction | 0x10a9dec40 | analytics enum case |
+| auto_classify_workout | WhoopActivityDetectionSettings.ActivityDetectionPreferences | 0x10aa42144 | preference field |
+
+The field-name reference addresses for the first three autoActivityRecs
+rows are 0x10acb92dc, 0x10ad1c840 and 0x10ad84714, matching earlier
+Ghidra xrefs exactly. The saveWADActivity name reference 0x10acf848c
+also matches. These are verified field/enum ownership results, not
+recovered classifier routines. The associated recommendation review
+models belong to WhoopAI, not an established sport inference engine.
+The earlier 5.80.2 research claim that these names establish a server
+sport-classification pipeline is not supported by this 5.83.0 evidence.
+Server/local execution location remains unresolved. Correct future
+research and implementation decisions accordingly.
+
+Linker recovery independently identifies candidate containing spans:
+- 0x106ac03bc..0x106ac05d0: BL at 0x106ac0564 to 0x106ac0640.
+- 0x106ac05d0..0x106ac0640: BL at 0x106ac0614 to 0x106ac0640.
+- 0x106ac4e04..0x106ac5228: both model/centroid resource string
+  references, five BL calls to 0x106ac4088, one BL to 0x106ac14fc,
+  and external B to 0x106abf30c.
+
+The two direct inference call sites agree with Ghidra xrefs. The first
+caller entry lookup returns instruction_without_indexed_function,
+and the resource loader candidate returns no_indexed_instruction_or_function.
+Xrefs to both caller entries and the resource-loader entry are imported
+linker data only. The linker spans are not complete recovered bodies.
+No nine-channel mapping, model loader semantics or general sport
+inference routine was newly verified.
+
+WHOOP's public Workout API model documents a sport_name result
+(https://developer.whoop.com/docs/developing/user-data/workout/).
+This is evidence of an exposed result schema, not evidence of where
+classification is computed. The public activity detection guide
+(https://www.whoop.com/us/en/thelocker/how-whoop-detects-and-labels-your-workouts-activities/)
+describes post-session classification and member-history context, but
+does not resolve the computation location.
+
+CI on d1014e48bac4b57693c8a9f18b144e7411082c4f independently reported
+tests and algorithm-freeze success. No physiological algorithm,
+band setting, user data, proprietary model or production code changed.
