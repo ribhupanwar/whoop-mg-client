@@ -585,3 +585,100 @@ or an explicit verified source-result decoding boundary; exact
 local exercise-model channel/placement provenance; independent
 labelled activity replay for STRAP. Do not claim recovery of the
 45-sport model from its public architecture or local exercise assets.
+
+
+## Completed consolidated deep batch: actual sport-result serialization
+
+Owner-run ipa-activity-deep-batch.log was retrieved in full (56,326
+bytes, STRAP_IPA_ACTIVITY_DEEP_BATCH_V1). Executable SHA-256 and UUID
+match the pinned 5.83.0 main binary. The actual plain class-name JSON
+assets both parse as lists of distinct strings:
+
+| Asset | Label strings | Cycling token matches | Elliptical token matches |
+| --- | ---: | ---: | ---: |
+| ActivityClassifier.class_names.json | 245 | 2 | 1 |
+| RepDetector.class_names.json | 206 | 1 | 0 |
+
+For both assets, running/walking/swimming/rowing token matches were
+zero, strength token matches seven, and exact matches against the
+scanner's fixed family alias sets zero. These counts do not establish
+network output dimensions, exact exercise labels, or general automatic
+sport coverage. In particular, a cycling token can occur in an
+unrelated strength-exercise name. No weights or complete taxonomy were
+exported.
+
+The batch examined 77,642 Swift conformance records, with zero
+unmapped records, 3,897 unsupported (non-direct) type references,
+14 matching direct conformances and ten executable relative-witness
+candidates. No match list truncation. Classic indirect-symbol
+resolution checked zero matching slots, so no imported protocol name
+was assigned from that parser. This is a metadata coverage limit,
+not a negative result about Codable conformances. Forty selected
+linker addresses were recovered without address-list truncation.
+
+### Verified detected-workout coding boundary
+
+Fresh Ghidra decompilation of the witness targets, rather than the
+previous unsuccessful metadata accessor lookups, establishes the
+following actual functions:
+
+| Type | Witness call site | Target | Observed operation |
+| --- | --- | --- | --- |
+| WhoopHome.ActivityDetectedModel | 0x107f4861c | 0x107f4899c | Swift keyed decoding |
+| WhoopHome.ActivityDetectedModel | 0x107f48654 | 0x107f48388 | Swift keyed encoding |
+| Whoop.NewWorkoutDTO | 0x10038bb88 | 0x10038acfc | Swift keyed encoding |
+| WhoopDesignModels.PillarActivityModel | 0x1031eac38 | 0x1031ea3d8 | Swift keyed decoding |
+| WhoopDesignModels.PillarActivityModel | 0x1031eac4c | 0x1031e9f9c | Swift keyed encoding |
+| WhoopActivities.PostActivityData | 0x106488e38 | 0x106488aa4 | Swift keyed encoding |
+
+The Home model and NewWorkoutDTO/Pillar decode or encode call sites
+noted above are corroborated by the fresh Ghidra xrefs where queried;
+the other edges are aligned BL candidates in the real linker spans
+and the target decompilations independently establish encoding.
+NewWorkoutDTO decoder candidate 0x10038b07c and PostActivityData
+decoder candidate 0x106488ff8 remain unindexed.
+
+The actual Home CodingKeys string-to-case routine at 0x107f487e8
+(probes 0x107f48840/0x107f48900) independently resolves the Swift
+small-string constants and returned case ordinals:
+
+| Case | Coding key |
+| ---: | --- |
+| 0 | during |
+| 1 | timezoneOffset |
+| 2 | sportId |
+| 3 | gpsEnabled |
+| 4 | source |
+
+Its direct caller at 0x107f48324 is corroborated by Ghidra. The
+key mapping agrees with the earlier qualified model/CodingKeys
+reflection records. FUN_107f4899c reads case 0 via generic decode,
+case 1 as String, case 2 via the standard Swift Int decode overload,
+case 3 as Bool, and case 4 as String. The case-2 value is retained
+in a local and then stored into output word 6 (offset +0x30).
+FUN_107f48388 encodes the stored word at +0x30 with case 2, using the
+standard Swift Int encode overload. This is a verified serialization
+boundary: sportId is supplied by a decoder, preserved and encoded;
+the observed routine is not the classifier assigning that value.
+Do not infer other memory layouts, transport endpoint, server-only
+inference, or sport taxonomy from these five keys.
+
+PillarActivityModel's decompiled decoder/encoder also use typed
+keyed containers, including an optional Int64 at case 10; the key
+mapping was not independently recovered for that case. No claim
+that it is a classifier output rather than an ordinary data field.
+
+The local inference BL edges 0x106ac0564/0x106ac0614 -> 0x106ac0640
+are again corroborated. No new verified path from that exercise
+model to the Home sportId producer. The helper 0x106a798ac returns
+a static metadata address; model loader helper 0x106ac4088 remains
+unindexed. The next missing evidence is the origin of the Decoder
+passed through the Home witness, including any network response
+boundary or local intermediate representation, and the actual
+45-sport inference producer. Current read-only bridge exposes no
+general project reconstruction or indirect call graph; absence of
+direct xrefs is not absence of a producer.
+
+No band connection was used, no BLE or firmware operations performed,
+and no production code or physiological algorithms changed during
+this follow-up. These findings are limited to the pinned app binary.
