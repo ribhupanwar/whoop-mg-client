@@ -2,6 +2,8 @@
 from collections import Counter
 from dataclasses import dataclass
 
+from whoop.reference_r22_policy import reference_policy_metadata
+
 
 @dataclass(frozen=True)
 class ReferenceRecordLayout:
@@ -97,6 +99,7 @@ def reference_layout_metadata() -> dict:
         "complete_writer_inventory": False,
         "dispatch_reference_scope": "one_verified_emission_block",
         "dispatch_gate_policy_mapping_verified": False,
+        "r22_r26_reference_policy": reference_policy_metadata(),
         "dispatch_sites": {
             f"r{rev}_{'live' if route == 0x2B else 'history'}": {
                 "wire_type": route,

@@ -46,6 +46,10 @@ class ReferenceRecordLayoutTests(unittest.TestCase):
         self.assertFalse(meta["complete_writer_inventory"])
         self.assertNotIn("28", meta["layouts"])
         self.assertFalse(meta["dispatch_gate_policy_mapping_verified"])
+        policy = meta["r22_r26_reference_policy"]
+        self.assertTrue(policy["reference_r22_emission_gate_mapping_verified"])
+        self.assertTrue(policy["reference_r26_emission_gate_mapping_verified"])
+        self.assertFalse(policy["physical_emission_verified"])
         self.assertEqual(len(meta["dispatch_sites"]), 11)
         self.assertNotIn("r22_live", meta["dispatch_sites"])
 
