@@ -7687,6 +7687,37 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private var historySequenceGapReason: String? {
+        recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
+    }
+
+    private func publishHistorySequenceProgress(recordIndex: UInt32) {
+        let previousGapCount = sequenceGapCount
+        let newGapCount = recordDedupTracker.sequenceGapCount
+        if newGapCount != previousGapCount {
+            sequenceGapCount = newGapCount
+            performanceMetrics.sequenceGapCount = newGapCount
+            if newGapCount > previousGapCount {
+                hasIncompleteHistory = true
+                UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+            }
+            let hasSequenceReason = incompleteHistoryReason?.hasPrefix("Unresolved sequence gap(s): ") == true
+            if newGapCount > 0, incompleteHistoryReason == nil || hasSequenceReason {
+                incompleteHistoryReason = historySequenceGapReason
+            } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0,
+                      hasSequenceReason {
+                incompleteHistoryReason = nil
+            }
+            BLEDiagnosticLog.shared.log("history sequence gapCount=\(sequenceGapCount) recovered=\(recordDedupTracker.recoveredGapCount) idx=\(recordIndex)")
+        }
+        let totalGapCount = missingPacketCount + newGapCount
+        if packetGapCount != totalGapCount { packetGapCount = totalGapCount }
+        let recoveredCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+        if performanceMetrics.recoveredPacketCount != recoveredCount {
+            performanceMetrics.recoveredPacketCount = recoveredCount
+        }
+    }
+
     private func handleFrame(_ inner: [UInt8], uuid: CBUUID,
                              captureNotificationTime: Double?, rawNotificationTime: Double?,
                              decodedHistory: HistoryNotificationDecoder.Frame? = nil) {
@@ -7911,13 +7942,8 @@ final class BandLink: NSObject, ObservableObject {
                     | (UInt32(inner[5]) << 16) | (UInt32(inner[6]) << 24)
                 let globalUnix = Int(UInt32(inner[7]) | (UInt32(inner[8]) << 8)
                     | (UInt32(inner[9]) << 16) | (UInt32(inner[10]) << 24))
-                let prevGaps = recordDedupTracker.sequenceGapCount
                 recordDedupTracker.observeGlobalSequenceHeader(recordIndex: globalIdx, unix: globalUnix)
-                if recordDedupTracker.sequenceGapCount != prevGaps {
-                    sequenceGapCount = recordDedupTracker.sequenceGapCount
-                    performanceMetrics.sequenceGapCount = sequenceGapCount
-                }
-                performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                publishHistorySequenceProgress(recordIndex: globalIdx)
             }
             // Waveform reconstruction and optical scoring use committed evidence.
             if revisionIsVerified, inner[1] == 20 || inner[1] == 26 {
@@ -7975,8 +8001,8 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             pendingPipelineDiagnostics.recordDecoded("v18")
-            let prevGapCount = recordDedupTracker.sequenceGapCount
             let dedupVerdict = recordDedupTracker.evaluate(sample)
+            publishHistorySequenceProgress(recordIndex: sample.header.recordIndex)
             switch dedupVerdict {
             case .duplicate:
                 duplicatePacketCount = recordDedupTracker.duplicateCount
@@ -7989,25 +8015,8 @@ final class BandLink: NSObject, ObservableObject {
                 richerRetransmissionCount = recordDedupTracker.richerRetransmissionCount
                 performanceMetrics.richerRetransmissionCount = richerRetransmissionCount
                 burstUniqueValidatedCount += 1
-            case .acceptNew(_, let resolvedPreviousGap):
+            case .acceptNew:
                 burstUniqueValidatedCount += 1
-                if resolvedPreviousGap {
-                    performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
-                }
-                let newGapCount = recordDedupTracker.sequenceGapCount
-                if newGapCount != prevGapCount {
-                    sequenceGapCount = newGapCount
-                    packetGapCount = missingPacketCount + sequenceGapCount
-                    performanceMetrics.sequenceGapCount = sequenceGapCount
-                    if newGapCount > prevGapCount {
-                        hasIncompleteHistory = true
-                        UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
-                        incompleteHistoryReason = recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
-                    } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0 {
-                        incompleteHistoryReason = nil
-                    }
-                    BLEDiagnosticLog.shared.log("history sequence gapCount=\(sequenceGapCount) recovered=\(recordDedupTracker.recoveredGapCount) idx=\(sample.header.recordIndex)")
-                }
             }
             guard capturedSamples.retainedCount < Self.historyPassRecordLimit,
                   capturedSamples.append(sample) else {
@@ -8066,6 +8075,7 @@ final class BandLink: NSObject, ObservableObject {
                 burstUniqueValidatedCount = 0
                 burstCorruptBytes = false
 
+                let priorTransferReason = transferIntegrityTracker.incompleteReason
                 let endDecision = transferIntegrityTracker.noteHistoryEnd(
                     token: token,
                     declaredExpectedFrames: expected,
@@ -8103,6 +8113,11 @@ final class BandLink: NSObject, ObservableObject {
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                    let transferReason = transferIntegrityTracker.incompleteReason
+                    if let priorTransferReason, incompleteHistoryReason == priorTransferReason,
+                       transferReason != priorTransferReason {
+                        incompleteHistoryReason = transferReason ?? historySequenceGapReason
+                    }
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
                     let continuityVerified = recordDedupTracker.sequenceGapCount == 0 &&
