@@ -1000,6 +1000,40 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertTrue(relaunched.nativeDeepTelemetry.hasAnyRecords)
     }
 
+    func testBandLinkEmptyCompletionWaitsForRawFlushAndNeverTrimsHistory() throws {
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletionValue = defaults.object(forKey: completionKey)
+        let previousIncompleteValue = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletionValue, forKey: completionKey)
+            defaults.set(previousIncompleteValue, forKey: incompleteKey)
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BandLinkEmpty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.json"))
+        let previousCompletion = band.lastHistorySyncAt
+        var backgroundResult: Bool?
+        band.setBackgroundSyncCompletionForTesting { backgroundResult = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        XCTAssertNil(backgroundResult)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertEqual(band.historySyncPresentation, .validating)
+        XCTAssertTrue(waitUntil { backgroundResult != nil })
+        // Without connected hardware, correlated zero-backlog range evidence,
+        // and a recent durable archive frontier, empty completion must NOT
+        // confirm the archive as up to date.
+        XCTAssertEqual(backgroundResult, false)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+    }
+
     func testBandLinkRevisionPersistenceFailureWithholdsAckRetainsFramesAcrossNewDrainAndCommitsOnRetry() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevFail-\(UUID().uuidString)")
         let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)

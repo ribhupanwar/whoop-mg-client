@@ -183,6 +183,8 @@ final class HistoryDatabase {
         var earliestChangedUnix: Int?
         var transactionDurationSeconds: TimeInterval = 0
         var insertedOpticalSources: Set<String> = []
+        // Populated only by an explicit persist-only empty-drain frontier query.
+        var verifiedEmptyDrainFrontierUnix: Int? = nil
     }
 
     struct SyncCheckpoint: Equatable {
@@ -667,6 +669,26 @@ final class HistoryDatabase {
         guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
         guard sqlite3_column_type(statement, 0) != SQLITE_NULL else { return nil }
         return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// A cold launch must not rely on hydrated samples or the unscoped
+    /// global V18 tail to prove that this band is caught up. Only use a
+    /// clean, device-attributed durable checkpoint whose exact row still
+    /// exists in SQLite. This is a frontier, not a completeness certificate.
+    func verifiedEmptyDrainFrontier(for deviceID: String) throws -> Int? {
+        guard !deviceID.isEmpty, let checkpoint = try latestSyncCheckpoint(),
+              checkpoint.deviceIdentifier == deviceID,
+              checkpoint.checkpointSequence > 0,
+              checkpoint.durableRecords > 0,
+              checkpoint.receivedRecords >= checkpoint.durableRecords,
+              checkpoint.missingPackets == 0, checkpoint.sequenceGaps == 0,
+              checkpoint.corruptFrames == 0, checkpoint.unknownRecords == 0,
+              checkpoint.incompleteReason == nil,
+              let frontier = checkpoint.contiguousDurableUnix, frontier > 0,
+              checkpoint.newestUnix == frontier,
+              let oldest = checkpoint.oldestUnix, oldest <= frontier else { return nil }
+        let rows = try samples(from: frontier, through: frontier)
+        return rows.count == 1 && rows.first?.unix == frontier ? frontier : nil
     }
 
     func samples(from start: Int, through end: Int) throws -> [V18Sample] {
