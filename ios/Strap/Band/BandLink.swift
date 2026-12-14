@@ -1784,6 +1784,7 @@ final class BandLink: NSObject, ObservableObject {
     // explicit idle retry or an integrity-qualified completion.
     private var historySilentOffloadFailures = 0
     private var historyCompletionReceived = false
+    private var decodingHistoryBatch = false
     private var hasIncompleteHistory = UserDefaults.standard.bool(forKey: Keys.incompleteHistory)
     private var lastFrameAt: Date?
     private var drainTimer: Timer?
@@ -6661,7 +6662,29 @@ final class BandLink: NSObject, ObservableObject {
 
     private func finishCompletedDrainIfReady() {
         guard historyAbortReason == nil, historyCompletionReceived, pendingHistoryFlushes == 0,
+              !decodingHistoryBatch, historyDecoder?.hasPendingNotifications != true,
               peripheral == nil || historyRequestExchange?.isConfirmed == true else { return }
+        if let decoder = historyDecoder, decoder.hasTrailingBufferBytes, let writer = captureWriter {
+            let generation = historySyncGeneration
+            let link = connectionGeneration
+            let charID = BandUUID.data.uuidString.lowercased()
+            decoder.flushTruncated { [weak self, weak decoder, weak writer] result in
+                guard let self, let decoder, let writer, self.historyDecoder === decoder,
+                      self.captureWriter === writer, self.historySyncGeneration == generation,
+                      self.connectionGeneration == link else { return }
+                self.recordReassembly(result, channel: BandUUID.data, characteristicID: charID)
+                self.decodingHistoryBatch = true
+                for frame in result.frames {
+                    guard self.historyDecoder === decoder else { break }
+                    self.handleFrame(frame.bytes, uuid: BandUUID.data, captureNotificationTime: nil,
+                                     rawNotificationTime: nil, decodedHistory: frame)
+                }
+                self.decodingHistoryBatch = false
+                self.publishPipelineDiagnostics()
+                self.finishCompletedDrainIfReady()
+            }
+            return
+        }
         if peripheral != nil {
             if historyPersistenceStalled || transferIntegrityTracker.hasUnrecoverableMissing || sequenceGapCount > 0 {
                 recoverHistoryTransfer(reason: "completion arrived with incomplete history")
@@ -7603,12 +7626,18 @@ final class BandLink: NSObject, ObservableObject {
                       self.connectionGeneration == link else { return }
                 self.recordReassembly(result, channel: uuid, characteristicID: charID)
                 let researchTime = researchWriter != nil && self.rawCaptureWriter === researchWriter ? time : nil
+                self.decodingHistoryBatch = true
                 for frame in result.frames {
                     guard self.historyDecoder === decoder else { break }
                     self.handleFrame(frame.bytes, uuid: uuid, captureNotificationTime: nil,
                                      rawNotificationTime: researchTime, decodedHistory: frame)
                 }
+                self.decodingHistoryBatch = false
                 self.publishPipelineDiagnostics()
+                // Completion may have arrived on a separate route while this
+                // notification was queued. Revisit the existing drain gate only
+                // after all decoded frames and integrity accounting are delivered.
+                self.finishCompletedDrainIfReady()
             }
             if !writer.acceptsWrites || !admitted || decoder.isUnderPressure || writer.pressure.high {
                 // Raw admission already ran. Stop while capacity remains and
@@ -7644,16 +7673,17 @@ final class BandLink: NSObject, ObservableObject {
             droppedBytesDelta: result.dropped,
             badFramesDelta: result.bad
         )
-        if channel == BandUUID.data, drainStartedAt != nil, result.dropped > 0 {
-            // The raw archive retains corrupt bytes. No affected burst can trim.
+        if channel == BandUUID.data, drainStartedAt != nil, (result.dropped > 0 || result.truncatedFrames > 0) {
+            // The raw archive retains corrupt or truncated bytes. No affected burst can trim.
             burstCorruptBytes = true
-            corruptFrameCount += result.bad
+            corruptFrameCount += max(result.bad, result.truncatedFrames)
             unknownRecordCount += result.unsupportedHeaders
             historyPersistenceStalled = true
             historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
-            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
+            let reason: QuarantineReason = result.truncatedFrames > 0 ? .truncatedPayload : .corruptFrames
+            ingestQuarantineLedger.recordUndecodedFrame(reason: reason)
             ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
-            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
+            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) truncated=\(result.truncatedFrames) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
         }
     }
 
@@ -8934,6 +8964,10 @@ final class BandLink: NSObject, ObservableObject {
 
     func feedHistoricalInnerForTesting(_ inner: [UInt8]) {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
+    }
+
+    func feedHistoricalDataChunkForTesting(_ data: Data) {
+        handleChunk(data, uuid: BandUUID.data)
     }
 
     /// Test seam for the real range-reply handler without a CoreBluetooth radio.
