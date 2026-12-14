@@ -29,3 +29,13 @@ jobs:
       # The protocol tests need no Bluetooth radio and no third-party packages,
       # so they run on any CI runner. BLE behaviour is validated locally instead.
       - run: python -m unittest discover -s tests -t . -v
+  
+  activity-research-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test tests/activity_gym*.test.cjs
