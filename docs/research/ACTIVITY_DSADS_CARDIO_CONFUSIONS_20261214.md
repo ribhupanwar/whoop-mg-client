@@ -39,3 +39,26 @@ All eight people appeared in the original DSADS corpus. The split
 measures generalization across participants within this dataset.
 Independent participants, MG placement and free-living performance
 require additional validation.
+
+## Independent REALDISP transfer protocol
+
+The official [REALDISP dataset](https://archive.ics.uci.edu/dataset/305/realdisp+activity+recognition+dataset)
+(Banos et al., DOI 10.24432/C5GP6D) supplies independent participants
+and all three target activities. Use all 17 ideal-placement logs.
+The dataset manual specifies 120 tabular columns, 50 Hz, seconds plus
+microseconds, right lower arm first, and accelerometer then gyroscope.
+Use those six channels in source units. For each uninterrupted run
+of one activity, use consecutive non-overlapping 250-sample windows
+with a 20,000 µs sample interval. Drop incomplete windows and
+reset on label transitions or timestamp discontinuities. Average
+adjacent pairs onto 25 Hz before the shared descriptor. Label 0 has
+no annotation and is excluded. Map labels 31, 32, 33 to rowing,
+elliptical and cycling, respectively. Labels 1–30 are non-targets.
+REALDISP has no stepper class and does not split the cycling posture.
+
+For each of the four predefined variants, train on DSADS participants
+1–6 and calibrate on DSADS participants 7–8, using the same fresh
+segments and calibration rules. Evaluate the frozen fit on every
+eligible REALDISP window, with no REALDISP adaptation or selection.
+Report pooled and per-participant results. This is a transfer test
+between lab datasets and sensor setups, with MG validation separate.
