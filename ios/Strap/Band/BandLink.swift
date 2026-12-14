@@ -2625,6 +2625,9 @@ final class BandLink: NSObject, ObservableObject {
             let excludedSleepIDs = fresh.unscoredSleepSessionIDs
             var scoredSessions = (fresh.sleepSessions ?? []).filter { !excludedSleepIDs.contains($0.lifecycleID) }
             var reusedDays = 0
+            var collectedCheckpoints: [HistoryAnalysisCache.DailyIncrementalCheckpoint] = []
+            var reusedCheckpoints = 0
+            var builtCheckpoints = 0
             let daysBegan = Date()
             var freshDays = DailyAnalysis.metrics(
                 from: samples, sex: sexSnapshot, maxHR: maxSnapshot,
@@ -2638,6 +2641,14 @@ final class BandLink: NSObject, ObservableObject {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.metricsRequest == request else { return }
                         self.historyProgress = snapshot
+                    }
+                },
+                checkpointObserver: { checkpoint, reusedFromCache in
+                    collectedCheckpoints.append(checkpoint)
+                    if reusedFromCache {
+                        reusedCheckpoints += 1
+                    } else {
+                        builtCheckpoints += 1
                     }
                 }
             )
@@ -2853,6 +2864,18 @@ final class BandLink: NSObject, ObservableObject {
             let sleepBaseline = DailyAnalysis.baseline(
                 from: Array(allDays.filter { $0.state == "sleep" }.suffix(DailyAnalysis.rollingBaselineDays))
             )
+            let rollingSeries = DailyAnalysis.rollingAwakeBaselines(from: allDays)
+            let archiveSummary = DailyAnalysis.summarizeIncrementalCheckpoints(
+                collectedCheckpoints,
+                reusedCount: reusedCheckpoints,
+                builtCount: builtCheckpoints
+            )
+            fresh.incrementalHydrationSummary = archiveSummary
+            if let cacheStats = cache?.telemetrySnapshot() {
+                BLEDiagnosticLog.shared.log(
+                    "incrementalHydration days=\(allDays.count) checkpointsReused=\(reusedCheckpoints) checkpointsBuilt=\(builtCheckpoints) rollingAwake=\(rollingSeries.count) pooledBeats=\(archiveSummary.totalSleepBeats) l1=\(cacheStats.l1Hits) l2=\(cacheStats.l2Hits) miss=\(cacheStats.misses) store=\(cacheStats.stores)"
+                )
+            }
             func target(for session: SleepSession) -> SleepNeedBreakdown {
                 SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: allDays,
                     sessions: scoredSessions, imported: importedNights, corrections: corrections,
