@@ -89,7 +89,8 @@ function scoreSession(s, p) {
     if(delay<0){out.early++;out.earlyLeadMs-=delay;}else{out.onTimeOrLate++;out.lateDelayMs+=delay;}
     out.startAbsMs+=Math.abs(a.startT-b.startT);out.endAbsMs+=Math.abs(a.endT-b.endT);
     out.endConfirmAbsMs+=Math.abs(a.endConfirmT-b.endT);out.iouSum+=q.iou;
-    if(prev&&q.i===prev.i+1&&q.j===prev.j+1&&a.block===events[prev.i].block&&b.block===truth[prev.j].block){
+    if(prev&&q.i===prev.i+1&&q.j===prev.j+1&&a.block===events[prev.i].block&&b.block===truth[prev.j].block&&
+        coverage.some(c=>c.block===a.block&&c.start<=events[prev.i].start&&c.end>=a.end)){
       out.restPairs++;out.restAbsMs+=Math.abs((a.startT-events[prev.i].endT)-(b.startT-truth[prev.j].endT));
     }
     prev=q;

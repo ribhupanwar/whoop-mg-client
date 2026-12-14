@@ -32,9 +32,10 @@ function selfTests(api) {
     throws(()=>decodeSets([], {...p,exit:1}));
   });
   test("maximum-cardinality match avoids greedy false miss",()=>{
-    const e=[{block:0,start:0,end:9},{block:0,start:10,end:17}];
-    const q=[{block:0,start:0,end:4},{block:0,start:5,end:12}];
-    eq(matchSets(e,q,.2).map(x=>[x.i,x.j]),[[0,0],[1,1]]);
+    const e=[{block:0,start:0,end:19},{block:0,start:20,end:25}];
+    const q=[{block:0,start:0,end:5},{block:0,start:6,end:25}];
+    // Greedy highest IoU chooses (0,1), leaving only one pair; DP retains two.
+    eq(matchSets(e,q,.3).map(x=>[x.i,x.j]),[[0,0],[1,1]]);
     eq(matchSets(e,[{block:1,start:0,end:9}]),[]);
   });
   test("early confirmation is not negative latency cancellation",()=>{
@@ -44,6 +45,10 @@ function selfTests(api) {
   test("rest duration is measured only for consecutive matched pairs",()=>{
     const s={windows:[.1,.95,.95,.1,.1,.95,.95,.1,.1].map((x,i)=>w(i,x)),truth:[t(1,2),t(5,6)]};
     const m=scoreSession(s,p);eq(m.matched,2);eq(m.restPairs,1);eq(m.restAbsMs,0);
+  });
+  test("rest timing excludes gaps even within a receipt block",()=>{
+    const s={windows:[w(0,.95),w(1,.95),w(2,.1),w(3,.1),w(6,.95),w(7,.95),w(8,.1),w(9,.1)],truth:[t(0,1),t(6,7)]};
+    const m=scoreSession(s,p);eq(m.matched,2);eq(m.restPairs,0);
   });
   test("test cohort cannot tune policy; overlapping participants rejected",()=>{
     const s=(id,x)=>({id,windows:[.1,.95,.95,.1,.1,.1].map((v,i)=>w(i,v*x,i===1||i===2?0:15)),truth:[t(1,2)]});
@@ -57,4 +62,4 @@ function selfTests(api) {
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const api=require('../tools/activity_gym_set_decoder.cjs');
-test('eight causal decoder regressions',()=>assert.equal(selfTests(api),8));
+test('nine causal decoder regressions',()=>assert.equal(selfTests(api),9));
