@@ -1784,6 +1784,7 @@ final class BandLink: NSObject, ObservableObject {
     // explicit idle retry or an integrity-qualified completion.
     private var historySilentOffloadFailures = 0
     private var historyCompletionReceived = false
+    private var decodingHistoryBatch = false
     private var hasIncompleteHistory = UserDefaults.standard.bool(forKey: Keys.incompleteHistory)
     private var lastFrameAt: Date?
     private var drainTimer: Timer?
@@ -6661,7 +6662,29 @@ final class BandLink: NSObject, ObservableObject {
 
     private func finishCompletedDrainIfReady() {
         guard historyAbortReason == nil, historyCompletionReceived, pendingHistoryFlushes == 0,
+              !decodingHistoryBatch, historyDecoder?.hasPendingNotifications != true,
               peripheral == nil || historyRequestExchange?.isConfirmed == true else { return }
+        if let decoder = historyDecoder, decoder.hasTrailingBufferBytes, let writer = captureWriter {
+            let generation = historySyncGeneration
+            let link = connectionGeneration
+            let charID = BandUUID.data.uuidString.lowercased()
+            decoder.flushTruncated { [weak self, weak decoder, weak writer] result in
+                guard let self, let decoder, let writer, self.historyDecoder === decoder,
+                      self.captureWriter === writer, self.historySyncGeneration == generation,
+                      self.connectionGeneration == link else { return }
+                self.recordReassembly(result, channel: BandUUID.data, characteristicID: charID)
+                self.decodingHistoryBatch = true
+                for frame in result.frames {
+                    guard self.historyDecoder === decoder else { break }
+                    self.handleFrame(frame.bytes, uuid: BandUUID.data, captureNotificationTime: nil,
+                                     rawNotificationTime: nil, decodedHistory: frame)
+                }
+                self.decodingHistoryBatch = false
+                self.publishPipelineDiagnostics()
+                self.finishCompletedDrainIfReady()
+            }
+            return
+        }
         if peripheral != nil {
             if historyPersistenceStalled || transferIntegrityTracker.hasUnrecoverableMissing || sequenceGapCount > 0 {
                 recoverHistoryTransfer(reason: "completion arrived with incomplete history")
@@ -7603,12 +7626,18 @@ final class BandLink: NSObject, ObservableObject {
                       self.connectionGeneration == link else { return }
                 self.recordReassembly(result, channel: uuid, characteristicID: charID)
                 let researchTime = researchWriter != nil && self.rawCaptureWriter === researchWriter ? time : nil
+                self.decodingHistoryBatch = true
                 for frame in result.frames {
                     guard self.historyDecoder === decoder else { break }
                     self.handleFrame(frame.bytes, uuid: uuid, captureNotificationTime: nil,
                                      rawNotificationTime: researchTime, decodedHistory: frame)
                 }
+                self.decodingHistoryBatch = false
                 self.publishPipelineDiagnostics()
+                // Completion may have arrived on a separate route while this
+                // notification was queued. Revisit the existing drain gate only
+                // after all decoded frames and integrity accounting are delivered.
+                self.finishCompletedDrainIfReady()
             }
             if !writer.acceptsWrites || !admitted || decoder.isUnderPressure || writer.pressure.high {
                 // Raw admission already ran. Stop while capacity remains and
@@ -7644,16 +7673,48 @@ final class BandLink: NSObject, ObservableObject {
             droppedBytesDelta: result.dropped,
             badFramesDelta: result.bad
         )
-        if channel == BandUUID.data, drainStartedAt != nil, result.dropped > 0 {
-            // The raw archive retains corrupt bytes. No affected burst can trim.
+        if channel == BandUUID.data, drainStartedAt != nil, (result.dropped > 0 || result.truncatedFrames > 0) {
+            // The raw archive retains corrupt or truncated bytes. No affected burst can trim.
             burstCorruptBytes = true
-            corruptFrameCount += result.bad
+            corruptFrameCount += max(result.bad, result.truncatedFrames)
             unknownRecordCount += result.unsupportedHeaders
             historyPersistenceStalled = true
             historySyncError = "A WHOOP history frame failed integrity validation. Retry sync to replay the chunk."
-            ingestQuarantineLedger.recordUndecodedFrame(reason: .corruptFrames)
+            let reason: QuarantineReason = result.truncatedFrames > 0 ? .truncatedPayload : .corruptFrames
+            ingestQuarantineLedger.recordUndecodedFrame(reason: reason)
             ingestQuarantined = ingestQuarantineLedger.shouldRefuseBackfill
-            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
+            BLEDiagnosticLog.shared.log("history frame integrity failed bad=\(corruptFrameCount) truncated=\(result.truncatedFrames) unknownFmt=\(unknownRecordCount) gen=\(linkGeneration)")
+        }
+    }
+
+    private var historySequenceGapReason: String? {
+        recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
+    }
+
+    private func publishHistorySequenceProgress(recordIndex: UInt32) {
+        let previousGapCount = sequenceGapCount
+        let newGapCount = recordDedupTracker.sequenceGapCount
+        if newGapCount != previousGapCount {
+            sequenceGapCount = newGapCount
+            performanceMetrics.sequenceGapCount = newGapCount
+            if newGapCount > previousGapCount {
+                hasIncompleteHistory = true
+                UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
+            }
+            let hasSequenceReason = incompleteHistoryReason?.hasPrefix("Unresolved sequence gap(s): ") == true
+            if newGapCount > 0, incompleteHistoryReason == nil || hasSequenceReason {
+                incompleteHistoryReason = historySequenceGapReason
+            } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0,
+                      hasSequenceReason {
+                incompleteHistoryReason = nil
+            }
+            BLEDiagnosticLog.shared.log("history sequence gapCount=\(sequenceGapCount) recovered=\(recordDedupTracker.recoveredGapCount) idx=\(recordIndex)")
+        }
+        let totalGapCount = missingPacketCount + newGapCount
+        if packetGapCount != totalGapCount { packetGapCount = totalGapCount }
+        let recoveredCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+        if performanceMetrics.recoveredPacketCount != recoveredCount {
+            performanceMetrics.recoveredPacketCount = recoveredCount
         }
     }
 
@@ -7880,13 +7941,8 @@ final class BandLink: NSObject, ObservableObject {
                     | (UInt32(inner[5]) << 16) | (UInt32(inner[6]) << 24)
                 let globalUnix = Int(UInt32(inner[7]) | (UInt32(inner[8]) << 8)
                     | (UInt32(inner[9]) << 16) | (UInt32(inner[10]) << 24))
-                let prevGaps = recordDedupTracker.sequenceGapCount
                 recordDedupTracker.observeGlobalSequenceHeader(recordIndex: globalIdx, unix: globalUnix)
-                if recordDedupTracker.sequenceGapCount != prevGaps {
-                    sequenceGapCount = recordDedupTracker.sequenceGapCount
-                    performanceMetrics.sequenceGapCount = sequenceGapCount
-                }
-                performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                publishHistorySequenceProgress(recordIndex: globalIdx)
             }
             // Waveform reconstruction and optical scoring use committed evidence.
             if revisionIsVerified, inner[1] == 20 || inner[1] == 26 {
@@ -7944,8 +8000,8 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             pendingPipelineDiagnostics.recordDecoded("v18")
-            let prevGapCount = recordDedupTracker.sequenceGapCount
             let dedupVerdict = recordDedupTracker.evaluate(sample)
+            publishHistorySequenceProgress(recordIndex: sample.header.recordIndex)
             switch dedupVerdict {
             case .duplicate:
                 duplicatePacketCount = recordDedupTracker.duplicateCount
@@ -7958,25 +8014,8 @@ final class BandLink: NSObject, ObservableObject {
                 richerRetransmissionCount = recordDedupTracker.richerRetransmissionCount
                 performanceMetrics.richerRetransmissionCount = richerRetransmissionCount
                 burstUniqueValidatedCount += 1
-            case .acceptNew(_, let resolvedPreviousGap):
+            case .acceptNew:
                 burstUniqueValidatedCount += 1
-                if resolvedPreviousGap {
-                    performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
-                }
-                let newGapCount = recordDedupTracker.sequenceGapCount
-                if newGapCount != prevGapCount {
-                    sequenceGapCount = newGapCount
-                    packetGapCount = missingPacketCount + sequenceGapCount
-                    performanceMetrics.sequenceGapCount = sequenceGapCount
-                    if newGapCount > prevGapCount {
-                        hasIncompleteHistory = true
-                        UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
-                        incompleteHistoryReason = recordDedupTracker.openGapSummary.map { "Unresolved sequence gap(s): \($0)" }
-                    } else if newGapCount == 0 && missingPacketCount == 0 && corruptFrameCount == 0 {
-                        incompleteHistoryReason = nil
-                    }
-                    BLEDiagnosticLog.shared.log("history sequence gapCount=\(sequenceGapCount) recovered=\(recordDedupTracker.recoveredGapCount) idx=\(sample.header.recordIndex)")
-                }
             }
             guard capturedSamples.retainedCount < Self.historyPassRecordLimit,
                   capturedSamples.append(sample) else {
@@ -8035,6 +8074,7 @@ final class BandLink: NSObject, ObservableObject {
                 burstUniqueValidatedCount = 0
                 burstCorruptBytes = false
 
+                let priorTransferReason = transferIntegrityTracker.incompleteReason
                 let endDecision = transferIntegrityTracker.noteHistoryEnd(
                     token: token,
                     declaredExpectedFrames: expected,
@@ -8072,6 +8112,11 @@ final class BandLink: NSObject, ObservableObject {
                     packetGapCount = missingPacketCount + sequenceGapCount
                     performanceMetrics.missingPacketCount = missingPacketCount
                     performanceMetrics.recoveredPacketCount = recordDedupTracker.recoveredGapCount + transferIntegrityTracker.recoveredMissingCount
+                    let transferReason = transferIntegrityTracker.incompleteReason
+                    if let priorTransferReason, incompleteHistoryReason == priorTransferReason,
+                       transferReason != priorTransferReason {
+                        incompleteHistoryReason = transferReason ?? historySequenceGapReason
+                    }
                     BLEDiagnosticLog.shared.log("historyBurst VALID declared=\(expected) observed=\(observed) distinct=\(transport.distinctFrames) records=\(transport.historicalRecords) events=\(transport.hardwareEvents) logs=\(transport.consoleLogs) puffin=\(transport.puffinEvents) candidateTotal=\(transport.candidateTotal) \(transport.typeSummary) decoded=\(burstUnique) allowAck=\(allowHardwareAck) gen=\(historySyncGeneration)")
                     guard let writer = captureWriter else { return }
                     let continuityVerified = recordDedupTracker.sequenceGapCount == 0 &&
@@ -8933,6 +8978,10 @@ final class BandLink: NSObject, ObservableObject {
 
     func feedHistoricalInnerForTesting(_ inner: [UInt8]) {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
+    }
+
+    func feedHistoricalDataChunkForTesting(_ data: Data) {
+        handleChunk(data, uuid: BandUUID.data)
     }
 
     /// Test seam for the real range-reply handler without a CoreBluetooth radio.

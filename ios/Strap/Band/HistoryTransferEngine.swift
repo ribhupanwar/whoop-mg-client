@@ -214,6 +214,7 @@ struct HistoryRecordDedupTracker: Equatable {
     private(set) var recoveredGapCount: Int = 0
     private(set) var openSequenceGaps: Set<GapKey> = []
     private var exceededSequenceGapBudget = false
+    private var sequenceEpochStartUnix: Int?
     private static let maximumTrackedGaps = 8192
 
     var sequenceGapCount: Int { openSequenceGaps.count + (exceededSequenceGapBudget ? 1 : 0) }
@@ -245,6 +246,7 @@ struct HistoryRecordDedupTracker: Equatable {
         }
         highestRecordIndexInEpoch = nil
         lastObservedUnix = nil
+        sequenceEpochStartUnix = nil
         duplicateCount = 0
         firmwareResetCount = 0
         richerRetransmissionCount = 0
@@ -256,29 +258,48 @@ struct HistoryRecordDedupTracker: Equatable {
         ringCursor = 0
     }
 
-    /// Every `0x2F` frame header (`v18`, `v20`, `v21`, `v22`, `v26`, etc.) shares the strap's
-    /// global flash sequence space. Observing non-V18 frame headers prevents misclassifying
-    /// interleaved deep telemetry packets as missing V18 gaps.
-    mutating func observeGlobalSequenceHeader(recordIndex idx: UInt32, unix: Int) {
-        let gapKey = GapKey(epoch: currentEpoch, recordIndex: idx)
-        if openSequenceGaps.remove(gapKey) != nil {
+    private func precedesCurrentSequenceEpoch(unix: Int) -> Bool {
+        sequenceEpochStartUnix.map { unix < $0 } ?? false
+    }
+
+    private func startsNewSequenceEpoch(recordIndex idx: UInt32, unix: Int) -> Bool {
+        guard let prevHigh = highestRecordIndexInEpoch,
+              lastObservedUnix.map({ unix >= $0 }) ?? true else { return false }
+        let isLikely24BitWrap = prevHigh > 0x00F0_0000 && prevHigh <= 0x00FF_FFFF && idx < 0x0001_0000
+        let isLikely32BitWrap = prevHigh > 0xFFF0_0000 && idx < 0x0010_0000
+        let isRebootReset = idx < prevHigh && (prevHigh - idx) > 32
+        return isLikely24BitWrap || isLikely32BitWrap || isRebootReset
+    }
+
+    @discardableResult
+    private mutating func recoverCurrentSequenceGap(recordIndex idx: UInt32, unix: Int) -> Bool {
+        guard !precedesCurrentSequenceEpoch(unix: unix),
+              !startsNewSequenceEpoch(recordIndex: idx, unix: unix) else { return false }
+        if openSequenceGaps.remove(GapKey(epoch: currentEpoch, recordIndex: idx)) != nil {
             recoveredGapCount += 1
+            return true
         }
+        return false
+    }
+
+    /// Track shared historical index observations, not individual revision counts.
+    /// A record older than an observed in-pass epoch boundary may still be
+    /// retained by its own timestamp, but cannot move the current cursor or
+    /// settle a current-epoch gap. Earlier-epoch gaps remain unresolved until
+    /// independently validated; a reset candidate cannot close an old gap.
+    mutating func observeGlobalSequenceHeader(recordIndex idx: UInt32, unix: Int) {
+        guard !precedesCurrentSequenceEpoch(unix: unix) else { return }
+        if startsNewSequenceEpoch(recordIndex: idx, unix: unix) {
+            currentEpoch &+= 1
+            firmwareResetCount += 1
+            highestRecordIndexInEpoch = idx
+            lastObservedUnix = unix
+            sequenceEpochStartUnix = unix
+            return
+        }
+        recoverCurrentSequenceGap(recordIndex: idx, unix: unix)
 
         if let prevHigh = highestRecordIndexInEpoch {
-            let isLikely24BitWrap = prevHigh > 0x00F0_0000 && prevHigh <= 0x00FF_FFFF && idx < 0x0001_0000
-            let isLikely32BitWrap = prevHigh > 0xFFF0_0000 && idx < 0x0010_0000
-            let unixNotEarlier = lastObservedUnix.map { unix >= $0 } ?? true
-            let isRebootReset = idx < prevHigh && (prevHigh - idx) > 32 && unixNotEarlier
-
-            if isLikely24BitWrap || isLikely32BitWrap || isRebootReset {
-                currentEpoch &+= 1
-                firmwareResetCount += 1
-                highestRecordIndexInEpoch = idx
-                lastObservedUnix = unix
-                return
-            }
-
             if prevHigh < UInt32.max && idx > prevHigh &+ 1 {
                 let delta = Int(idx - prevHigh - 1)
                 if delta > 4_096 || delta > Self.maximumTrackedGaps - openSequenceGaps.count {
@@ -316,10 +337,7 @@ struct HistoryRecordDedupTracker: Equatable {
         let candidateSig = SlotQualitySignature(sample, digest64: digest)
         let key = TimeSlotKey(unix: unix, subsecQ15: UInt16(truncatingIfNeeded: subsec))
 
-        let wasGap = openSequenceGaps.remove(GapKey(epoch: currentEpoch, recordIndex: idx)) != nil
-        if wasGap {
-            recoveredGapCount += 1
-        }
+        let wasGap = recoverCurrentSequenceGap(recordIndex: idx, unix: unix)
 
         if let existing = slotsByTime[key] {
             if existing.digest64 == digest {
@@ -500,10 +518,20 @@ struct HistoryTransferIntegrityTracker: Equatable {
         let unclassifiedTypeCounts: [UInt8: Int]
         let missingDeficit: Int
         let attempts: Int
+
+        var reason: String {
+            if !unclassifiedTypeCounts.isEmpty {
+                return "Unclassified history-route packets (\(HistoryBurstFrameAccounting.describe(unclassifiedTypeCounts))); \(missingDeficit) unverified expected frame(s); trim ACK withheld"
+            }
+            return missingDeficit > 0
+                ? "Unvalidated burst (missing \(missingDeficit) packet(s)); trim ACK withheld"
+                : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
+        }
     }
 
     let maxGapRetries: Int
     private var tokenStates: [[UInt8]: TokenLifecycle] = [:]
+    private var reportedIncompleteToken: [UInt8]?
     private(set) var incompleteBursts: [[UInt8]: IncompleteBurstRecord] = [:]
 
     private(set) var duplicateHistoryEndCount: Int = 0
@@ -529,6 +557,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
         corruptBurstCount = 0
         retryExhaustedBursts = 0
         incompleteReason = nil
+        reportedIncompleteToken = nil
     }
 
     // Production passes the complete evidence object, so future packet-role
@@ -618,7 +647,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
             // multiple reports of the same incomplete transfer.
             missingPacketCount = max(0, missingPacketCount - (previous?.missingDeficit ?? 0)) + deficit
             let hex = token.map { String(format: "%02x", $0) }.joined()
-            incompleteBursts[token] = IncompleteBurstRecord(
+            let record = IncompleteBurstRecord(
                 tokenHex: hex,
                 expected: declaredExpectedFrames,
                 observedRaw: markerOnlyRetry ? (previous?.observedRaw ?? observedRawFrames) : observedRawFrames,
@@ -627,13 +656,9 @@ struct HistoryTransferIntegrityTracker: Equatable {
                 missingDeficit: deficit,
                 attempts: nextAttempts
             )
-            if !unresolvedTypes.isEmpty {
-                incompleteReason = "Unclassified history-route packets (\(HistoryBurstFrameAccounting.describe(unresolvedTypes))); \(deficit) unverified expected frame(s); trim ACK withheld"
-            } else {
-                incompleteReason = deficit > 0
-                    ? "Unvalidated burst (missing \(deficit) packet(s)); trim ACK withheld"
-                    : "Unvalidated burst framing, duplicate packets or corrupt data; trim ACK withheld"
-            }
+            incompleteBursts[token] = record
+            reportedIncompleteToken = token
+            incompleteReason = record.reason
             return .persistOnlyIncomplete(deficit: deficit, allowRetryRecovery: canRetry)
         }
 
@@ -641,8 +666,13 @@ struct HistoryTransferIntegrityTracker: Equatable {
         if let recovered = incompleteBursts.removeValue(forKey: token) {
             recoveredMissingCount += recovered.missingDeficit
             missingPacketCount = max(0, missingPacketCount - recovered.missingDeficit)
-            if incompleteBursts.isEmpty && corruptBurstCount == 0 {
-                incompleteReason = nil
+            if reportedIncompleteToken == token {
+                let remaining = incompleteBursts.min { $0.value.tokenHex < $1.value.tokenHex }
+                reportedIncompleteToken = remaining?.key
+                incompleteReason = remaining?.value.reason
+                if incompleteReason == nil, corruptBurstCount > 0 {
+                    incompleteReason = "Corrupt history burst data recorded during this transfer; trim ACK withheld"
+                }
             }
         }
 
@@ -656,6 +686,7 @@ struct HistoryTransferIntegrityTracker: Equatable {
 
     mutating func markTokenPersistenceOrAckFailed(_ token: [UInt8], reason: String) {
         tokenStates[token] = .ackFailed
+        reportedIncompleteToken = nil
         incompleteReason = reason
     }
 

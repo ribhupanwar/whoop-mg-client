@@ -267,6 +267,306 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
 
     // MARK: - 5. Bit-Exact Canonical Fingerprint, Cross-Version Sequences, Resolved Gaps & Token Retry
 
+    func testDelayedLowIndexCannotManufacture24Or32BitWrap() {
+        for high: UInt32 in [0x00FF_FFFE, 0xFFFF_FFFE] {
+            var tracker = HistoryRecordDedupTracker()
+            tracker.observeGlobalSequenceHeader(recordIndex: high, unix: base + 100)
+            tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base)
+            XCTAssertEqual(tracker.currentEpoch, 1)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, high)
+            XCTAssertEqual(tracker.lastObservedUnix, base + 100)
+            XCTAssertEqual(tracker.firmwareResetCount, 0)
+            tracker.observeGlobalSequenceHeader(recordIndex: high + 1, unix: base + 101)
+            XCTAssertEqual(tracker.currentEpoch, 1)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, high + 1)
+            XCTAssertEqual(tracker.sequenceGapCount, 0)
+        }
+    }
+
+    func testForwardOrSameSecondWrapStillStartsNewEpoch() {
+        for high: UInt32 in [0x00FF_FFFE, 0xFFFF_FFFE] {
+            for elapsed in [0, 1] {
+                var tracker = HistoryRecordDedupTracker()
+                tracker.observeGlobalSequenceHeader(recordIndex: high, unix: base)
+                tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + elapsed)
+                XCTAssertEqual(tracker.currentEpoch, 2)
+                XCTAssertEqual(tracker.firmwareResetCount, 1)
+                XCTAssertEqual(tracker.highestRecordIndexInEpoch, 1)
+            }
+        }
+    }
+
+    func testSamePublicationIndexDoesNotCreateGapOrReset() {
+        var tracker = HistoryRecordDedupTracker()
+        tracker.observeGlobalSequenceHeader(recordIndex: 100, unix: base)
+        tracker.observeGlobalSequenceHeader(recordIndex: 103, unix: base + 3)
+        tracker.observeGlobalSequenceHeader(recordIndex: 101, unix: base + 1)
+        XCTAssertEqual(tracker.sequenceGapCount, 1)
+        tracker.observeGlobalSequenceHeader(recordIndex: 102, unix: base + 2)
+        tracker.observeGlobalSequenceHeader(recordIndex: 103, unix: base + 3)
+        XCTAssertEqual(tracker.sequenceGapCount, 0)
+        XCTAssertEqual(tracker.recoveredGapCount, 2)
+        XCTAssertEqual(tracker.currentEpoch, 1)
+        tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + 4)
+        XCTAssertEqual(tracker.currentEpoch, 2)
+        XCTAssertEqual(tracker.firmwareResetCount, 1)
+    }
+
+    func testDelayedHighIndexAfterWrapCannotCorruptNewEpoch() {
+        for high: UInt32 in [0x00FF_FFFE, 0xFFFF_FFFE] {
+            for elapsed in [0, 1] {
+                var tracker = HistoryRecordDedupTracker()
+                tracker.observeGlobalSequenceHeader(recordIndex: high, unix: base + 100)
+                tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + 100 + elapsed)
+                XCTAssertEqual(tracker.currentEpoch, 2)
+                tracker.observeGlobalSequenceHeader(recordIndex: high - 1, unix: base + 99)
+                XCTAssertEqual(tracker.highestRecordIndexInEpoch, 1)
+                XCTAssertEqual(tracker.firmwareResetCount, 1)
+                XCTAssertEqual(tracker.sequenceGapCount, 0)
+                tracker.observeGlobalSequenceHeader(recordIndex: 2, unix: base + 102)
+                XCTAssertEqual(tracker.currentEpoch, 2)
+                XCTAssertEqual(tracker.highestRecordIndexInEpoch, 2)
+                XCTAssertEqual(tracker.firmwareResetCount, 1)
+                XCTAssertEqual(tracker.sequenceGapCount, 0)
+            }
+        }
+    }
+
+    func testOldEpochIndexCannotResolveNewEpochGap() {
+        for useSample in [false, true] {
+            var tracker = HistoryRecordDedupTracker()
+            tracker.observeGlobalSequenceHeader(recordIndex: 1000, unix: base)
+            tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: base + 1)
+            tracker.observeGlobalSequenceHeader(recordIndex: 3, unix: base + 3)
+            XCTAssertEqual(tracker.sequenceGapCount, 1)
+            if useSample {
+                let old = sample(unix: base - 1, index: 2)
+                XCTAssertEqual(tracker.evaluate(old), .acceptNew(epoch: 2, resolvedPreviousGap: false))
+                XCTAssertEqual(tracker.evaluate(old), .duplicate)
+            } else {
+                tracker.observeGlobalSequenceHeader(recordIndex: 2, unix: base - 1)
+            }
+            XCTAssertEqual(tracker.sequenceGapCount, 1)
+            XCTAssertEqual(tracker.recoveredGapCount, 0)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, 3)
+            if useSample {
+                XCTAssertEqual(tracker.evaluate(sample(unix: base + 2, index: 2)),
+                               .acceptNew(epoch: 2, resolvedPreviousGap: true))
+            } else {
+                tracker.observeGlobalSequenceHeader(recordIndex: 2, unix: base + 2)
+            }
+            XCTAssertEqual(tracker.sequenceGapCount, 0)
+            XCTAssertEqual(tracker.recoveredGapCount, 1)
+            XCTAssertEqual(tracker.currentEpoch, 2)
+        }
+    }
+
+    func testResetCandidateCannotSettlePreviousEpochGap() {
+        for useSample in [false, true] {
+            var tracker = HistoryRecordDedupTracker()
+            tracker.observeGlobalSequenceHeader(recordIndex: 100, unix: base)
+            tracker.observeGlobalSequenceHeader(recordIndex: 140, unix: base + 40)
+            XCTAssertEqual(tracker.sequenceGapCount, 39)
+            if useSample {
+                XCTAssertEqual(tracker.evaluate(sample(unix: base + 41, index: 105)),
+                               .acceptNew(epoch: 2, resolvedPreviousGap: false))
+            } else {
+                tracker.observeGlobalSequenceHeader(recordIndex: 105, unix: base + 41)
+            }
+            XCTAssertEqual(tracker.currentEpoch, 2)
+            XCTAssertEqual(tracker.sequenceGapCount, 39)
+            XCTAssertEqual(tracker.recoveredGapCount, 0)
+            tracker.observeGlobalSequenceHeader(recordIndex: 106, unix: base + 42)
+            XCTAssertEqual(tracker.sequenceGapCount, 39)
+            tracker.beginNewPass()
+            XCTAssertEqual(tracker.currentEpoch, 3)
+            XCTAssertEqual(tracker.sequenceGapCount, 0)
+            tracker.observeGlobalSequenceHeader(recordIndex: 5, unix: base - 100)
+            XCTAssertEqual(tracker.highestRecordIndexInEpoch, 5)
+            XCTAssertEqual(tracker.lastObservedUnix, base - 100)
+        }
+    }
+
+    private func makeSequencePublicationFixture(
+        index: UInt32, unix: Int, revision: UInt8 = 18, hr: UInt8 = 62
+    ) -> [UInt8] {
+        var inner = [UInt8](repeating: 0, count: revision == 26 ? 76 : 112)
+        inner[0] = 0x2F
+        inner[1] = revision
+        inner[2] = 0x80
+        for i in 0..<4 {
+            inner[3 + i] = UInt8(truncatingIfNeeded: index >> (8 * i))
+            inner[7 + i] = UInt8(truncatingIfNeeded: UInt32(unix) >> (8 * i))
+        }
+        if revision == 18 { inner[14] = hr }
+        return inner
+    }
+
+    private func makeHistoryEndFixture(expected: UInt8, tokenStart: UInt8) -> [UInt8] {
+        var end = [UInt8](repeating: 0, count: 21)
+        end[0] = BandPacket.metadata
+        end[2] = BandPacket.historyEnd
+        for i in 0..<4 {
+            end[3 + i] = UInt8(truncatingIfNeeded: UInt32(base) >> (8 * i))
+        }
+        end[9] = expected
+        for i in 0..<8 { end[13 + i] = tokenStart + UInt8(i) }
+        return end
+    }
+
+    func testBandLinkPublishesRecoveredGapForSameSlotDuplicateAndRicherRetransmission() throws {
+        for richer in [false, true] {
+            let subdirectory = directory.appendingPathComponent(richer ? "richer" : "duplicate")
+            let captures = subdirectory.appendingPathComponent("captures")
+            try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+            let band = BandLink(restoreIdentifier: nil, captureDirectory: captures,
+                                archiveURL: subdirectory.appendingPathComponent("history.json"))
+            band.setPreferredBandIDForTesting("SEQUENCE-PUBLICATION-TEST")
+            band.beginAuthenticatedHistoricalDrainForTesting()
+            let initial = makeSequencePublicationFixture(index: 100, unix: base, hr: richer ? 0 : 62)
+            XCTAssertNotNil(V18Decoder.decode(initial))
+            band.feedHistoricalInnerForTesting(initial)
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 103, unix: base + 3))
+            XCTAssertEqual(band.sequenceGapCount, 2)
+            XCTAssertEqual(band.packetGapCount, 2)
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base))
+            XCTAssertEqual(band.sequenceGapCount, 1)
+            XCTAssertEqual(band.packetGapCount, 1)
+            XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 1)
+            XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 1)
+            XCTAssertTrue(band.incompleteHistoryReason?.contains("#102") == true)
+            XCTAssertFalse(band.incompleteHistoryReason?.contains("#101") == true)
+            if richer {
+                XCTAssertEqual(band.richerRetransmissionCount, 1)
+            } else {
+                XCTAssertEqual(band.duplicatePacketCount, 1)
+            }
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base))
+            XCTAssertEqual(band.sequenceGapCount, 0)
+            XCTAssertEqual(band.packetGapCount, 0)
+            XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 0)
+            XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 2)
+            XCTAssertNil(band.incompleteHistoryReason)
+            XCTAssertTrue(band.hasIncompleteHistoryForContract)
+            XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+                $0.opcode == BandCommand.historicalDataResult.rawValue
+            })
+        }
+    }
+
+    func testBandLinkPublishesMixedRevisionSequenceGapsAndRecovery() throws {
+        let captures = directory.appendingPathComponent("mixed-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("SEQUENCE-MIXED-TEST")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 100, unix: base))
+        let optical = makeSequencePublicationFixture(index: 103, unix: base + 3, revision: 26)
+        XCTAssertTrue(HistoryDatabase.isPersistableRevisionFrame(optical))
+        band.feedHistoricalInnerForTesting(optical)
+        XCTAssertEqual(band.sequenceGapCount, 2)
+        XCTAssertEqual(band.packetGapCount, 2)
+        XCTAssertEqual(band.performanceMetrics.sequenceGapCount, 2)
+        XCTAssertTrue(band.hasIncompleteHistoryForContract)
+        XCTAssertNotNil(band.incompleteHistoryReason)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base + 1, revision: 26))
+        XCTAssertEqual(band.sequenceGapCount, 1)
+        XCTAssertEqual(band.packetGapCount, 1)
+        XCTAssertTrue(band.incompleteHistoryReason?.contains("#102") == true)
+        XCTAssertFalse(band.incompleteHistoryReason?.contains("#101") == true)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base + 2))
+        XCTAssertEqual(band.sequenceGapCount, 0)
+        XCTAssertEqual(band.packetGapCount, 0)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 2)
+        XCTAssertNil(band.incompleteHistoryReason)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+    }
+
+    func testBandLinkKeepsTransferFailureReasonUntilBurstRetryRecovers() throws {
+        let captures = directory.appendingPathComponent("reason-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("SEQUENCE-REASON-TEST")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart, 0])
+        let end = makeHistoryEndFixture(expected: 10, tokenStart: 0xB0)
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertEqual(band.missingPacketCount, 10)
+        let transferReason = try XCTUnwrap(band.incompleteHistoryReason)
+        XCTAssertFalse(transferReason.hasPrefix("Unresolved sequence gap(s): "))
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart, 0])
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 100, unix: base))
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 103, unix: base + 3))
+        XCTAssertEqual(band.sequenceGapCount, 2)
+        XCTAssertEqual(band.packetGapCount, 12)
+        XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 101, unix: base + 1))
+        XCTAssertEqual(band.sequenceGapCount, 1)
+        XCTAssertEqual(band.packetGapCount, 11)
+        XCTAssertEqual(band.incompleteHistoryReason, transferReason)
+        for offset in 4...10 {
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: UInt32(100 + offset), unix: base + offset))
+        }
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertEqual(band.missingPacketCount, 0)
+        XCTAssertEqual(band.sequenceGapCount, 1)
+        XCTAssertEqual(band.packetGapCount, 1)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 11)
+        XCTAssertTrue(band.incompleteHistoryReason?.contains("#102") == true)
+        band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: 102, unix: base + 2))
+        XCTAssertEqual(band.sequenceGapCount, 0)
+        XCTAssertEqual(band.packetGapCount, 0)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 12)
+        XCTAssertNil(band.incompleteHistoryReason)
+        XCTAssertTrue(band.hasIncompleteHistoryForContract)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+    }
+
+    func testBandLinkDisplaysRemainingBurstDeficitWhenLatestTokenRecovers() throws {
+        let captures = directory.appendingPathComponent("burst-retry-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BURST-RETRY-TEST")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart, 0]
+        let firstEnd = makeHistoryEndFixture(expected: 2, tokenStart: 0xA0)
+        let secondEnd = makeHistoryEndFixture(expected: 4, tokenStart: 0xB0)
+        band.feedHistoricalInnerForTesting(start)
+        band.feedHistoricalInnerForTesting(firstEnd)
+        let firstReason = try XCTUnwrap(band.incompleteHistoryReason)
+        band.feedHistoricalInnerForTesting(start)
+        band.feedHistoricalInnerForTesting(secondEnd)
+        XCTAssertEqual(band.missingPacketCount, 6)
+        XCTAssertTrue(band.incompleteHistoryReason?.contains("missing 4") == true)
+
+        band.feedHistoricalInnerForTesting(start)
+        for offset in 0..<4 {
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: UInt32(100 + offset), unix: base + offset))
+        }
+        band.feedHistoricalInnerForTesting(secondEnd)
+        XCTAssertEqual(band.missingPacketCount, 2)
+        XCTAssertEqual(band.packetGapCount, 2)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 4)
+        XCTAssertEqual(band.incompleteHistoryReason, firstReason)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+
+        band.feedHistoricalInnerForTesting(start)
+        for offset in 4..<6 {
+            band.feedHistoricalInnerForTesting(makeSequencePublicationFixture(index: UInt32(100 + offset), unix: base + offset))
+        }
+        band.feedHistoricalInnerForTesting(firstEnd)
+        XCTAssertEqual(band.missingPacketCount, 0)
+        XCTAssertEqual(band.packetGapCount, 0)
+        XCTAssertEqual(band.performanceMetrics.recoveredPacketCount, 6)
+        XCTAssertNil(band.incompleteHistoryReason)
+    }
+
     func testMissingSequenceSpaceIsBoundedAndCannotReportContinuity() {
         var tracker = HistoryRecordDedupTracker()
         tracker.observeGlobalSequenceHeader(recordIndex: 1, unix: 1000)
