@@ -889,7 +889,9 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         ]
         let v26 = PhysiologicalFeatureProvider.V26SecondSummary(unix: start + 1,
             sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
-            outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true, morphologyRaw: 1)
+            outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01,
+                structuralWaveformQualified: true, morphologyRaw: 1,
+                railCodeCount: 0, isFlatline: false, completeNonRailCodes: true)
         let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-OXY",
             archiveRevision: 3, hydrationGeneration: 1, builtAtUnix: start + 10,
             clockReliable: true, droppedImplausibleClockRecords: 0,
@@ -1257,7 +1259,9 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         let v26 = Dictionary(uniqueKeysWithValues: (start..<(start + 40)).map { unix in
             (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
                 sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
-                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true, morphologyRaw: 1))
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01,
+                structuralWaveformQualified: true, morphologyRaw: 1,
+                railCodeCount: 0, isFlatline: false, completeNonRailCodes: true))
         })
         let candidate = V26RespiratoryEvidence.Candidate(endUnix: UInt32(start + 39),
             breathsPerMinute: 15, intensityConcentration: 0.9, amplitudeConcentration: 0.9)
@@ -1266,7 +1270,9 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             centeredAccelerationRMSG: 0.2, angularVelocityRMSDPS: 10,
             magnitudeVariationG: nil, adjacentChangeRMSG: nil,
             meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
-            accelSampleCount: 100, gyroSampleCount: 100)
+            accelSampleCount: 100, gyroSampleCount: 100,
+            gyroRailSampleCount: 0, accelRailSampleCount: 0)
+        XCTAssertEqual(moving.qualifiedCenteredAccelerationRMSG, 0.2)
         func assess(_ imu: [Int: PhysiologicalFeatureProvider.V21SecondSummary],
                     _ v22: [Int: PhysiologicalFeatureProvider.V22SecondSummary] = [:]) throws -> RespiratoryEvidenceSummary {
             let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-RESP-SUMMARY",
@@ -1314,7 +1320,9 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         let v26 = Dictionary(uniqueKeysWithValues: range.map { unix in
             (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
                 sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
-                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01, structuralWaveformQualified: true, morphologyRaw: 1))
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01,
+                structuralWaveformQualified: true, morphologyRaw: 1,
+                railCodeCount: 0, isFlatline: false, completeNonRailCodes: true))
         })
         func assess(v20Ends: [Int], v26Ends: [Int], v26Rate: Double) throws -> RespiratoryEvidenceSummary {
             let a = v20Ends.map { end in

@@ -274,8 +274,13 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(deep.v22WriterCoverage.tag3WriterCandidateSamples, 48)
         XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenNonzeroWords, 2)
         XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 1)
-        // General decoder stays unchanged until firmware equivalence is proven.
-        XCTAssertEqual(Gen5V22Record.decode(optical)?.taggedFields?.windows.first?.deltas.count, 24)
+        // The primary writer-prefix view excludes the unwritten word;
+        // the historical interpretation remains available as raw evidence.
+        let decoded = try XCTUnwrap(Gen5V22Record.decode(optical))
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.unassignedTrailingWordRaw }, [0x7FFF, 0x0001])
+        XCTAssertEqual(decoded.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
+        XCTAssertEqual(decoded.legacyTag3Windows?.first?.deltas.last, Int16.max)
         optical[14] = 1
         XCTAssertTrue(deep.ingest(optical))
         XCTAssertEqual(deep.unknownV22Frames, 1)
