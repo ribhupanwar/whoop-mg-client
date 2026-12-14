@@ -175,17 +175,31 @@ function runDatabase(db,ivs){
  return report;
 }
 function sqlFixture(DatabaseSync){
- const db=new DatabaseSync(":memory:");
+ // Separate synthetic fixtures; runDatabase permanently enables query_only
+ // on its connection. Never turn that protection off on a real snapshot.
+ const schema="CREATE TABLE history_sample(unix INTEGER PRIMARY KEY,payload BLOB NOT NULL);CREATE TABLE revision_evidence(source TEXT,revision INTEGER,epoch INTEGER,subsec INTEGER,sequence INTEGER,payload BLOB);CREATE TABLE revision_evidence_conflict(source TEXT,revision INTEGER,epoch INTEGER,subsec INTEGER,sequence INTEGER)";
+ const empty=new DatabaseSync(":memory:");
  try{
- db.exec("CREATE TABLE history_sample(unix INTEGER PRIMARY KEY,payload BLOB NOT NULL);CREATE TABLE revision_evidence(source TEXT,revision INTEGER,epoch INTEGER,subsec INTEGER,sequence INTEGER,payload BLOB);CREATE TABLE revision_evidence_conflict(source TEXT,revision INTEGER,epoch INTEGER,subsec INTEGER,sequence INTEGER)");
- db.prepare("INSERT INTO history_sample VALUES (?,?)").run(100,'{"heartRate":81}');
- const a=runDatabase(db,[{start:100,end:101}]);check(a.hr_unscoped_availability.valid_hr_seconds===1&&a.stored_motion_source_count===0&&a.motion_temporal_availability.length===0,"SQLite fixture");
- const insert=db.prepare("INSERT INTO revision_evidence VALUES (?,?,?,?,?)");
+ empty.exec(schema);
+ empty.prepare("INSERT INTO history_sample VALUES (?,?)").run(100,'{"heartRate":81}');
+ const a=runDatabase(empty,[{start:100,end:101}]);
+ check(a.hr_unscoped_availability.valid_hr_seconds===1&&a.stored_motion_source_count===0&&a.motion_temporal_availability.length===0,"SQLite fixture");
+ check(empty.prepare("PRAGMA query_only").get().query_only===1,"empty fixture read-only guard");
+ }finally{empty.close();}
+ const populated=new DatabaseSync(":memory:");
+ try{
+ populated.exec(schema);
+ const insert=populated.prepare("INSERT INTO revision_evidence VALUES (?,?,?,?,?,?)");
  for(const epoch of [90,105,115,125,130])insert.run("fixture",21,epoch,0,epoch,new Uint8Array([43,21]));
  insert.run("fixture",20,105,0,105,new Uint8Array([43,20]));
- const b=runDatabase(db,[{start:100,end:110},{start:120,end:130}]),t=b.motion_temporal_availability[0];
+ const b=runDatabase(populated,[{start:100,end:110},{start:120,end:130}]),t=b.motion_temporal_availability[0];
  check(b.stored_motion_source_count===1&&b.motion_by_unverified_source_key[0].stored_rows===2&&t.total_rows===5&&t.before_reference_span===1&&t.inside_reference_span===3&&t.after_reference_span===1&&t.inside_span_outside_workout_rows===1&&t.partition_verified,"SQLite temporal fixture");
- }finally{db.close();}
+ check(populated.prepare("PRAGMA query_only").get().query_only===1,"populated fixture read-only guard");
+ let blocked=false;
+ try{insert.run("fixture",21,140,0,140,new Uint8Array([43,21]));}catch(e){if(e.code!=="ERR_SQLITE_ERROR"||!/readonly database/i.test(e.message))throw e;blocked=true;}
+ check(blocked,"read-only fixture accepted write");
+ check(populated.prepare("SELECT COUNT(*) AS n FROM revision_evidence").get().n===6,"fixture rows changed");
+ }finally{populated.close();}
 }
 module.exports={tests,intervals,summary,runDatabase,sqlFixture,temporalBreakdown};
 if(require.main===module){
