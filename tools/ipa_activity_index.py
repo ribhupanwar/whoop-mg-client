@@ -595,6 +595,264 @@ def function_start_index(image, addresses):
             "candidates": rows}
 
 
+
+# Exact type descriptors independently located in the pinned 5.83.0 scans.
+# An entry is a metadata anchor, NOT a recovered decoder or sport producer.
+SPORT_ANCHORS = {
+    0x10A91CEA4: "Whoop.Workout",
+    0x10A92205C: "Whoop.NewWorkoutDTO",
+    0x10A9B67EC: "WhoopDesignModels.PillarActivityModel",
+    0x10AA13B20: "WhoopActivities.PostActivityData",
+    0x10AA578B0: "WhoopHome.ActivityDetectedModel",
+    0x10AA42144: "WhoopActivityDetectionSettings.ActivityDetectionPreferences",
+    0x10AA27B54: "ActivityClassifierCoreML",
+    0x10AA27B90: "RepDetectorCoreML",
+}
+MODEL_LABEL_MEMBERS = ("ActivityClassifier.class_names.json", "RepDetector.class_names.json")
+LABEL_TERMS = {
+    "running": ("run", "running", "treadmill"),
+    "walking": ("walk", "walking"),
+    "cycling": ("cycling", "cycle", "bicycle", "bike", "spinning", "spin"),
+    "elliptical": ("elliptical", "crosstrainer", "cross trainer", "cross-training", "cross trainer"),
+    "swimming": ("swim", "swimming"),
+    "rowing": ("rowing", "rower"),
+    "strength": ("squat", "deadlift", "bench press", "shoulder press", "curl", "push press"),
+}
+MAX_LABEL_FILE = 65536
+
+
+def model_labels(value):
+    """Recognize a few explicit JSON class-list forms; never guess a schema."""
+    if isinstance(value, list) and all(isinstance(x, str) for x in value):
+        return "string_list", value
+    if isinstance(value, dict) and value:
+        if all(isinstance(k, str) and k.isdecimal() and isinstance(v, str)
+               for k, v in value.items()):
+            return "id_to_label", list(value.values())
+        if all(isinstance(k, str) and type(v) is int for k, v in value.items()):
+            return "label_to_id", list(value)
+        for key in ("classes", "class_names", "labels"):
+            child = value.get(key)
+            if isinstance(child, list) and all(isinstance(x, str) for x in child):
+                return "wrapped_" + key, child
+    return None, []
+
+
+def model_label_audit(z):
+    """Report only taxonomy counts and fixed target matches, never weights."""
+    rows = []
+    for name in MODEL_LABEL_MEMBERS:
+        try:
+            info = z.getinfo(MODEL_ROOT + name)
+        except KeyError:
+            rows.append({"member": name, "status": "missing"})
+            continue
+        if info.file_size > MAX_LABEL_FILE:
+            rows.append({"member": name, "status": "size_limit"})
+            continue
+        try:
+            value = json.loads(z.read(info))
+        except (ValueError, UnicodeError, OSError, RuntimeError, zipfile.BadZipFile):
+            rows.append({"member": name, "status": "unreadable_json"})
+            continue
+        schema, labels = model_labels(value)
+        if schema is None:
+            rows.append({"member": name, "status": "unrecognized_schema"})
+            continue
+        if len(labels) > 4096 or any(len(label) > 256 for label in labels):
+            rows.append({"member": name, "status": "label_limit"})
+            continue
+        # Use token boundaries, not arbitrary substrings ("row" is not a
+        # rowing-machine class). Underscores/hyphens are label separators.
+        canonical = [" ".join(re.findall(r"[a-z0-9]+", label.lower())) for label in labels]
+        matches_by_term = {}
+        for group, aliases in LABEL_TERMS.items():
+            terms = [" ".join(re.findall(r"[a-z0-9]+", a.lower())) for a in aliases]
+            matches_by_term[group] = sum(any(" " + term + " " in " " + label + " "
+                                             for term in terms) for label in canonical)
+        rows.append({"member": name, "status": "taxonomy_only", "schema": schema,
+                     "label_count": len(labels), "distinct_label_count": len(set(labels)),
+                     "target_label_match_counts": matches_by_term})
+    return rows
+
+
+def direct_conformance_candidates(image, targets):
+    """Swift ABI fixed descriptor fields and narrowly supported resilient witnesses.
+
+    ABI reference: swiftlang/swift include/swift/ABI/Metadata.h and
+    MetadataValues.h. Only direct nominal type references are matched.
+    Imported protocol/requirement pointers are reported as slots, not
+    guessed names. Unknown flags, packed requirements, indirect types,
+    chained-fixup witness patterns and async layouts are left unresolved.
+    """
+    rows = []
+    counts = {"records_examined": 0, "unmapped_records": 0,
+              "unsupported_type_refs": 0, "matched": 0}
+    for _, sec, va, size, off in image.sections:
+        if sec not in ("__swift5_proto", "__swift5_proto2"):
+            continue
+        for p in range(off, off+size-3, 4):
+            counts["records_examined"] += 1
+            record = va+p-off
+            conf = image.relative(record)
+            q = image.locate(conf, 16) if conf is not None else None
+            if q is None:
+                counts["unmapped_records"] += 1
+                continue
+            flags = u32(image.data, q+12)
+            if (flags >> 3) & 7:
+                counts["unsupported_type_refs"] += 1
+                continue
+            typ = image.relative(conf+4)
+            if typ not in targets:
+                continue
+            counts["matched"] += 1
+            if len(rows) >= LIMIT:
+                continue
+            proto_rel = i32(image.data, q)
+            proto_addr = conf + (proto_rel & ~1) if proto_rel else None
+            pattern = image.relative(conf+8)
+            row = {"owner": targets[typ], "type_descriptor_va": hex(typ),
+                   "conformance_va": hex(conf), "record_va": hex(record),
+                   "protocol_reference_va": hex(proto_addr) if proto_addr is not None else None,
+                   "protocol_reference_indirect": bool(proto_rel & 1),
+                   "witness_pattern_va": hex(pattern) if pattern is not None else None,
+                   "flags": hex(flags), "witnesses": []}
+            # A local, direct protocol descriptor can be named without
+            # interpreting a raw pointer as an imported symbol.
+            if proto_addr is not None and not proto_rel & 1:
+                h = image.locate(proto_addr, 12)
+                if h is not None and u32(image.data, h) & 31 == 3:
+                    name_va = image.relative(proto_addr+8)
+                    row["local_protocol_name"] = image.identifier(name_va) if name_va is not None else None
+            # Known flags with simple trailing layout. In particular,
+            # reject pack-shape/global-actor/other unfamiliar layouts.
+            allowed = 0x0003FFFF
+            if flags & ~allowed or flags & 7:
+                row["witness_status"] = "unsupported_conformance_flags"
+            elif flags & (1 << 16):
+                tail = conf+16 + (4 if flags & (1 << 6) else 0) + ((flags >> 8) & 255)*12
+                h = image.locate(tail, 4)
+                n = u32(image.data, h) if h is not None else None
+                if n is None or n > 128 or image.locate(tail, 4+n*8) is None:
+                    row["witness_status"] = "invalid_resilient_witness_span"
+                else:
+                    row["witness_status"] = "resilient_relative_candidates"
+                    for index in range(n):
+                        rec = tail+4+8*index
+                        rp = image.locate(rec, 8)
+                        rr = i32(image.data, rp)
+                        req = rec+(rr & ~1) if rr else None
+                        impl = image.relative(rec+4)
+                        row["witnesses"].append({
+                            "slot": index, "requirement_reference_va": hex(req) if req is not None else None,
+                            "requirement_reference_indirect": bool(rr & 1),
+                            "executable_candidate_va": hex(impl) if impl is not None and
+                                impl % 4 == 0 and code_section(image, impl) else None})
+            else:
+                # A non-resilient table pattern may contain dyld fixups.
+                # Without a verified fixup mapping do not guess its slots.
+                row["witness_status"] = "pattern_not_decoded"
+            rows.append(row)
+    return {**counts, "truncated": counts["matched"] > LIMIT, "candidates": rows,
+            "coverage": "direct nominal conformances only; witness protocol identity unresolved for indirect refs"}
+
+
+def activity_reference_census(image, targets):
+    """One ARM64 aligned encoding pass for code/data anchor references.
+
+    Covers direct B/BL, ADR, adjacent ADRP+ADD and adjacent 64-bit
+    ADRP+LDR unsigned-immediate address materialization. No reachability,
+    indirect dispatch, nonadjacent register tracking or executable bytes.
+    """
+    targets = set(targets)
+    pages = {v & ~0xFFF for v in targets}
+    rows = {hex(v): {"total": 0, "candidates": []} for v in sorted(targets)}
+    for _, sec, va, size, off in image.sections:
+        if sec != "__text":
+            continue
+        words = memoryview(image.data)[off:off+(size//4)*4]
+        for i, (word,) in enumerate(struct.iter_unpack("<I", words)):
+            pc = va+4*i
+            branch = direct_branch_target(word, pc)
+            if branch is not None:
+                kind, target = branch
+            else:
+                target = adr_target(word, pc)
+                if target is None:
+                    continue
+                kind = "ADR"
+                if word & 0x80000000:
+                    if target not in pages or 4*i+8 > size:
+                        continue
+                    nxt = u32(image.data, off+4*i+4)
+                    if (nxt >> 5) & 31 != word & 31 or word & 31 == 31:
+                        continue
+                    if nxt & 0xFF800000 == 0x91000000:
+                        target += ((nxt >> 10) & 0xFFF) << (12 if nxt & (1 << 22) else 0)
+                        kind = "ADRP_ADD_adjacent"
+                    elif nxt & 0xFFC00000 == 0xF9400000:
+                        target += ((nxt >> 10) & 0xFFF)*8
+                        kind = "ADRP_LDR64_adjacent_slot"
+                    else:
+                        continue
+            if target not in targets:
+                continue
+            row = rows[hex(target)]
+            row["total"] += 1
+            if len(row["candidates"]) < 32:
+                row["candidates"].append({"instruction_va": hex(pc), "kind": kind})
+    for row in rows.values():
+        row["truncated"] = row["total"] > len(row["candidates"])
+    return rows
+
+
+def final_activity_batch(image, labels):
+    # All anchors must still point to named type descriptors in the pinned
+    # binary. Fail closed rather than scan arbitrary addresses.
+    anchors = {}
+    for va, owner in SPORT_ANCHORS.items():
+        p = image.locate(va, 20)
+        name_va = image.relative(va+8) if p is not None else None
+        actual = image.identifier(name_va) if name_va is not None else None
+        if p is None or u32(image.data, p) & 31 not in (16,17,18) or actual != owner.split(".")[-1]:
+            raise ValueError("Pinned activity descriptor mismatch: " + owner)
+        anchors[va] = owner
+    conformances = direct_conformance_candidates(image, anchors)
+    targets = set(anchors) | set(FOCUSED_CODE_VAS)
+    for va in anchors:
+        accessor = image.relative(va+12)
+        if accessor is not None and code_section(image, accessor):
+            targets.add(accessor)
+    for row in conformances["candidates"]:
+        for field in ("conformance_va", "protocol_reference_va", "witness_pattern_va"):
+            if row[field] is not None:
+                targets.add(int(row[field], 16))
+        for witness in row["witnesses"]:
+            for field in ("requirement_reference_va", "executable_candidate_va"):
+                if witness[field] is not None:
+                    targets.add(int(witness[field], 16))
+    if len(targets) > 1024:
+        raise ValueError("Activity reference target limit")
+    references = activity_reference_census(image, targets)
+    # Recover linker starts for a bounded prefix of each witness/reference
+    # list. Do not multiply a 671k-entry linker scan per query.
+    code_targets = {v for v in targets if code_section(image, v)}
+    for row in references.values():
+        code_targets.update(int(x["instruction_va"], 16) for x in row["candidates"][:2])
+    selected = sorted(code_targets)
+    return {"format": "STRAP_IPA_ACTIVITY_DEEP_BATCH_V1",
+            "program_sha256": SHA256, "binary_uuid": image.uuid,
+            "model_taxonomy": labels, "conformances": conformances,
+            "direct_reference_candidates": references,
+            "linker_addresses_total": len(selected),
+            "linker_addresses_truncated": len(selected) > 64,
+            "focused_linker_candidates": function_start_index(image, selected[:64]),
+            "call_chain_verified": False,
+            "general_classifier_location_verified": False,
+            "notes": "Static candidates only; no weights or vendor executable bytes exported."}
+
+
 def model_inventory(z):
     rows = []
     for info in z.infolist():
@@ -604,8 +862,8 @@ def model_inventory(z):
     return rows
 
 
-def audit(path, field_owners_only=False, sport_results_only=False):
-    if field_owners_only and sport_results_only:
+def audit(path, field_owners_only=False, sport_results_only=False, deep_batch=False):
+    if sum((field_owners_only, sport_results_only, deep_batch)) > 1:
         raise ValueError("Choose only one focused scan")
     with zipfile.ZipFile(path) as z:
         info = z.getinfo(BINARY)
@@ -618,7 +876,11 @@ def audit(path, field_owners_only=False, sport_results_only=False):
         image = Image(data)
         if image.uuid != UUID or image.cryptid != 0:
             raise ValueError("Unexpected UUID or executable encryption state")
+        if deep_batch:
+            labels = model_label_audit(z)
         models = model_inventory(z)
+    if deep_batch:
+        return final_activity_batch(image, labels)
     types = type_index(image, sport_results=sport_results_only)
     if sport_results_only:
         # Bound executable candidates separately from metadata census. The
@@ -668,9 +930,12 @@ def main():
                        help="Skip repeat instruction census; resolve field owners and focused linker candidates")
     group.add_argument("--sport-results-only", action="store_true",
                        help="Search sport label, session and prediction metadata independently of AI Coach names")
+    group.add_argument("--deep-batch", action="store_true",
+                       help="Batch sport DTO conformances, direct references and local model taxonomy counts")
     args = parser.parse_args()
     print(json.dumps(audit(args.ipa, field_owners_only=args.field_owners_only,
-                           sport_results_only=args.sport_results_only), indent=2))
+                           sport_results_only=args.sport_results_only,
+                           deep_batch=args.deep_batch), indent=2))
     return 0
 
 
