@@ -126,7 +126,7 @@ function scoreSession(result,truth,annotations=[]){
   return out;
 }
 
-function run(root){
+function run(root,predict=predictSession){
   const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
   const {entries,parseSession,pilot}=require("./benchmark_activity_gym_pilot.cjs");
   const {fit}=require("./benchmark_activity_gym_v15.cjs");
@@ -170,7 +170,7 @@ function run(root){
   const evaluate=labeler=>{
     const output={};
     for(const s of fusion.withWork(scored.filter(s=>s.id>=16),sets.mix)){
-      const r=predictSession(s.windows,rawById.get(s.id),sets,labeler);
+      const r=predict(s.windows,rawById.get(s.id),sets,labeler);
       const metric=scoreSession(r,s.truth,annotations.get(s.id)??[]);
       for(const [k,v] of Object.entries(metric))output[k]=(output[k]??0)+v;
     }
