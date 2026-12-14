@@ -411,6 +411,10 @@ class TestV26(unittest.TestCase):
         self.assertAlmostEqual(wave.dynamic_accel_g, 0.00679076, places=6)
         self.assertEqual(wave.channel_state, 2640)
         self.assertEqual(wave.morphology_pass, 1)
+        self.assertTrue(wave.is_clean_25hz_waveform)
+        self.assertEqual(wave.approximate_codes, tuple(wave.samples))
+        self.assertEqual(len(wave.raw_deltas), 24)
+        self.assertEqual(wave.anchor_bits_raw, 365169)
 
     def test_one_record_is_exactly_one_second_at_25_hz(self):
         # 25 samples at the flagged 25 Hz is what makes v26 a 1 Hz record stream.
@@ -459,6 +463,31 @@ class TestV26(unittest.TestCase):
                 self.assertEqual(len(wave.samples), 6)
                 good = decode_v26(REAL_V26)
                 self.assertEqual(wave.samples, good.samples[:6])
+                self.assertEqual(wave.first_ambiguous_index, 6)
+                self.assertEqual(wave.raw_deltas[5], rail)
+                self.assertEqual(len(wave.raw_deltas), 24)
+                self.assertEqual(len(wave.approximate_codes), 25)
+                self.assertFalse(wave.is_clean_25hz_waveform)
+
+    def test_qualified_waveform_excludes_rails_flatline_and_failed_morphology(self):
+        raw = bytearray(REAL_V26)
+        raw[74] = 0
+        self.assertFalse(decode_v26(bytes(raw)).is_clean_25hz_waveform)
+        raw[74] = 1
+        raw[19:67] = bytes(48)
+        self.assertFalse(decode_v26(bytes(raw)).is_clean_25hz_waveform)
+        struct.pack_into("<I", raw, 15, 524287)
+        struct.pack_into("<24h", raw, 19, *([1] * 24))
+        wave = decode_v26(bytes(raw))
+        self.assertEqual(wave.rail_code_count, 1)
+        self.assertEqual(wave.out_of_range_count, 24)
+        self.assertFalse(wave.has_complete_non_rail_codes)
+        self.assertFalse(wave.is_clean_25hz_waveform)
+        raw[73] = 4
+        raw[75] = 0xAA
+        wave = decode_v26(bytes(raw))
+        self.assertFalse(wave.writer_state_field_compatible)
+        self.assertEqual(wave.aligned_tail_byte, 0xAA)
 
     def test_unsaturated_record_keeps_all_samples(self):
         self.assertEqual(len(decode_v26(REAL_V26).samples), V26_SAMPLE_COUNT)

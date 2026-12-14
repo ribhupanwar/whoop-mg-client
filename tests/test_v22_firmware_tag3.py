@@ -41,9 +41,12 @@ class FirmwareTag3Tests(unittest.TestCase):
         self.assertEqual(candidate.flags_raw, (0xA1, 0x5A))
         self.assertEqual(candidate.opaque_tail, bytes(range(1, 30)))
         self.assertEqual(record.raw_body, bytes(frame[13:]))
-        # Existing reference-based fields remain unchanged until physical validation.
-        self.assertEqual([len(w.deltas) for w in record.tagged_fields.windows], [24, 24])
-        self.assertEqual([w.first_ambiguous_index for w in record.tagged_fields.windows],
+        # Preserve both hypotheses: the current main writer-prefix view and
+        # the separate raw legacy interpretation of the unwritten words.
+        self.assertEqual([len(w.deltas) for w in record.tagged_fields.windows], [23, 23])
+        self.assertEqual([w.first_ambiguous_index for w in record.tagged_fields.windows], [None, None])
+        self.assertEqual([len(w.deltas) for w in record.legacy_tag3_windows], [24, 24])
+        self.assertEqual([w.first_ambiguous_index for w in record.legacy_tag3_windows],
                          [24, 24])
 
     def test_real_writer_rail_is_still_ambiguous(self):

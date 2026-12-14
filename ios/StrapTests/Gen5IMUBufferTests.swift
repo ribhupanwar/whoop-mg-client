@@ -39,6 +39,7 @@ final class Gen5IMUBufferTests: XCTestCase {
             let metadata = try XCTUnwrap(decoded.rawMetadata)
             XCTAssertEqual(metadata.accelPrefix, accel)
             XCTAssertEqual(metadata.gyroPrefix, gyro)
+            XCTAssertEqual(metadata.writerFixedFieldsMatch, false)
             XCTAssertEqual(NativeDeepTelemetry.Motion(decoded).rawMetadata, metadata)
             XCTAssertTrue(metadata.summary.contains("FF 7F 00 80 12 34"))
         }
@@ -134,6 +135,7 @@ final class Gen5IMUBufferTests: XCTestCase {
         let stable = try record(0)
         XCTAssertEqual(stable.rawMetadata?.accelCountRaw, 100)
         XCTAssertEqual(stable.rawMetadata?.gyroCountRaw, 100)
+        XCTAssertEqual(stable.rawMetadata?.writerFixedFieldsMatch, true)
         XCTAssertEqual(stable.accelRailSampleCount, 0)
         XCTAssertTrue(stable.hasNominal100HzRhythmEvidence)
         XCTAssertEqual(try record(0, clip: true).accelRailSampleCount, 2)
@@ -165,6 +167,25 @@ final class Gen5IMUBufferTests: XCTestCase {
             independent.ingest(try record(i, gyroFlags: UInt8(i)))
         }
         XCTAssertNotNil(independent.candidate)
+    }
+
+    func testClippedAccelerationBreaksLiveGaitWindowWithoutStitching() throws {
+        var accumulator = LiveWorkoutStepAccumulator()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for second in UInt32(0)..<21 {
+            var bytes = [UInt8](repeating: 0, count: 1232)
+            bytes[0] = 0x2B; bytes[1] = 21
+            for i in 0..<4 {
+                bytes[3+i] = UInt8(truncatingIfNeeded: second >> (8*i))
+                bytes[7+i] = UInt8(truncatingIfNeeded: (1_800_000_000 + second) >> (8*i))
+            }
+            bytes[16] = 100; bytes[622] = 100
+            for i in 0..<100 { bytes[421 + i*2] = 0x10 }
+            if second == 10 { bytes[20] = 0; bytes[21] = 0x80 }
+            let block = try XCTUnwrap(Gen5IMUBuffer.decode(bytes))
+            XCTAssertNil(accumulator.ingest(block, at: now.addingTimeInterval(Double(second))))
+        }
+        XCTAssertEqual(accumulator.gaitObservedSeconds, 0)
     }
 
     func testLiveWorkoutStepAccumulatorReplayAndDiscontinuity() {

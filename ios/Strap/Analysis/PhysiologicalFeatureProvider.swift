@@ -132,11 +132,9 @@ enum PhysiologicalFeatureProvider {
         }
 
         var qualifiedCenteredAccelerationRMSG: Double? {
-            // Keep legacy RMS compatibility until the existing raw backfill
-            // requalifies it. A known clipped block is never valid stillness.
+            // Unassessed legacy rows must be requalified by raw replay.
             guard !hasConflictingFrames, accelSampleCount > 1,
-                  (accelRailSampleCount ?? 0) == 0,
-                  centeredAccelerationRMSG.isFinite,
+                  accelRailSampleCount == 0, centeredAccelerationRMSG.isFinite,
                   centeredAccelerationRMSG >= 0 else { return nil }
             return centeredAccelerationRMSG
         }
@@ -188,7 +186,8 @@ enum PhysiologicalFeatureProvider {
                 && left.gyroRailSampleCount != right.gyroRailSampleCount
             let accelQualityDisagrees = left.accelRailSampleCount != nil && right.accelRailSampleCount != nil
                 && (left.accelRailSampleCount != right.accelRailSampleCount
-                    || left.independentAccelerationFeatures != right.independentAccelerationFeatures)
+                    || (left.independentAccelerationFeatures != nil && right.independentAccelerationFeatures != nil
+                        && left.independentAccelerationFeatures != right.independentAccelerationFeatures))
             left.gyroRailSampleCount = nil
             right.gyroRailSampleCount = nil
             left.accelRailSampleCount = nil
@@ -205,13 +204,9 @@ enum PhysiologicalFeatureProvider {
                 // Matching legacy summaries may acquire either assessment
                 // independently, without dropping the other or hiding a conflict.
                 winner.gyroRailSampleCount = existing.gyroRailSampleCount ?? candidate.gyroRailSampleCount
-                if existing.accelRailSampleCount != nil {
-                    winner.accelRailSampleCount = existing.accelRailSampleCount
-                    winner.independentAccelerationFeatures = existing.independentAccelerationFeatures
-                } else {
-                    winner.accelRailSampleCount = candidate.accelRailSampleCount
-                    winner.independentAccelerationFeatures = candidate.independentAccelerationFeatures
-                }
+                winner.accelRailSampleCount = existing.accelRailSampleCount ?? candidate.accelRailSampleCount
+                winner.independentAccelerationFeatures = existing.independentAccelerationFeatures
+                    ?? candidate.independentAccelerationFeatures
             }
             winner.hasConflictingFrames = conflicted
             return winner
@@ -388,15 +383,20 @@ enum PhysiologicalFeatureProvider {
         let outOfRangeCount: Int
         let hasAmbiguousDeltas: Bool
         let accelDeltaG: Double?
+        let railCodeCount: Int
+        let isFlatline: Bool
+        let morphologyPassed: Bool
+        let completeNonRailCodes: Bool
         var hasConflictingFrames: Bool = false
         // Missing raw-shape evidence must never qualify a summary.
         var structuralWaveformQualified: Bool = false
         var morphologyRaw: UInt8? = nil
         var isStructural25Hz: Bool {
             structuralWaveformQualified && sampleRateHz == 25 && outOfRangeCount == 0
+                && completeNonRailCodes && !isFlatline
                 && !hasAmbiguousDeltas && !hasConflictingFrames
         }
-        var isMorphologyEligible25Hz: Bool { isStructural25Hz && morphologyRaw == 1 }
+        var isMorphologyEligible25Hz: Bool { isStructural25Hz && morphologyRaw == 1 && morphologyPassed }
         // Legacy consumers include respiratory qualification and quality
         // comparisons. Keep their existing gate, not the broader raw coverage.
         var isClean25Hz: Bool { isMorphologyEligible25Hz }
@@ -410,7 +410,10 @@ enum PhysiologicalFeatureProvider {
                 pipStateCounter: record.pipStateCounter, deltaRMSADC: rms,
                 outOfRangeCount: decoded.outOfRangeCount,
                 hasAmbiguousDeltas: decoded.firstAmbiguousIndex != nil,
-                accelDeltaG: record.accelDeltaG, structuralWaveformQualified: quality.isStructural25Hz,
+                accelDeltaG: record.accelDeltaG, railCodeCount: decoded.railCodeCount,
+                isFlatline: decoded.isFlatline, morphologyPassed: record.morphologyByte == 1,
+                completeNonRailCodes: decoded.hasCompleteNonRailCodes,
+                structuralWaveformQualified: quality.isStructural25Hz,
                 morphologyRaw: quality.morphologyRaw)
         }
     }
@@ -755,12 +758,15 @@ enum PhysiologicalFeatureProvider {
                 return scores.isEmpty ? nil : Stats.mean(scores)
             }()
             let opticalHasSaturation = v20Rows.contains { $0.saturatedSamples > 0 || $0.hasConflictingFrames }
-                || v26Rows.contains { $0.outOfRangeCount > 0 || $0.hasConflictingFrames }
+                || v26Rows.contains { $0.outOfRangeCount > 0 || $0.railCodeCount > 0 || $0.hasAmbiguousDeltas || $0.hasConflictingFrames }
+            let opticalHasFlatline = v26Rows.contains { $0.isFlatline }
+            let opticalHasUnqualifiedMorphology = v26Rows.contains { !$0.morphologyPassed }
             let opticalHasNon25 = v20Rows.contains { $0.sampleRateHz != 25 } || v26Rows.contains { $0.sampleRateHz != 25 }
             let optCov = Double(Set(v20Rows.map(\.unix)).union(v26Rows.map(\.unix)).count) / Double(width)
             let optArtifact: FeatureArtifactStatus = opticalQualityScore == nil
                 ? .missingData
-                : (opticalHasNon25 ? .unsupportedSampleRate : (opticalHasSaturation ? .opticalSaturation : .clean))
+                : (opticalHasNon25 ? .unsupportedSampleRate : (opticalHasSaturation ? .opticalSaturation :
+                    (opticalHasFlatline ? .flatline : (opticalHasUnqualifiedMorphology ? .missingData : .clean))))
             let opticalFeature = PhysiologicalFeature<Double>(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,

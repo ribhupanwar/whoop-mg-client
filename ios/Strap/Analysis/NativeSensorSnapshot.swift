@@ -26,6 +26,53 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let spo2CandidateKind: Spo2CandidateKind
     var batteryVoltageMV: Int? = nil
 
+    /// Raw R18 wire fields traced to the 50.41.1.0 writer. This does not
+    /// establish sample firmware provenance or qualify a physiological unit.
+    /// Keep the explicit signed sentinel and the original sample timestamp.
+    struct WriterFields: Equatable, Codable {
+        let byte97Raw: Int
+        let unsigned98Raw: Int
+        let unsigned99Raw: Int
+        let signed100Raw: Int?
+        let signed101Raw: Int?
+        let statusWordsRaw: [Int?]
+        let stateGroupsRaw: [Int]?
+
+        var opticalStatusWords: [V18OpticalStatusWord?] {
+            statusWordsRaw.map { V18OpticalStatusWord($0) }
+        }
+        var opticalSaturationAssessment: Bool? {
+            V18OpticalStatusWord.saturationAssessment(opticalStatusWords)
+        }
+        var nonReportingCompatibleWordCount: Int {
+            opticalStatusWords.enumerated().filter { index, word in
+                guard let word, word.channelIndex == index else { return false }
+                return word.writerNonReportingPatternCompatible
+            }.count
+        }
+        var opticalMeanQuantizations: [V18OpticalMeanQuantization?] {
+            [unsigned98Raw, unsigned99Raw].map { V18OpticalMeanQuantization($0) }
+        }
+
+        init?(sample: V18Sample) {
+            guard let aux = sample.auxiliaryDiagnostics,
+                  let b97 = aux.rawByte(at: 97),
+                  let b98 = aux.rawByte(at: 98),
+                  let b99 = aux.rawByte(at: 99) else { return nil }
+            byte97Raw = b97
+            unsigned98Raw = b98
+            unsigned99Raw = b99
+            signed100Raw = sample.psnrB
+            signed101Raw = sample.psnrA
+            statusWordsRaw = [sample.statusWord, sample.statusWord1, sample.statusWord2]
+            stateGroupsRaw = sample.sleepStateByte.map { byte in
+                [0, 2, 4, 6].map { (byte >> $0) & 3 }
+            }
+        }
+    }
+
+    var writerFields: WriterFields? = nil
+
     /// Retained V18 wire evidence from the same measured sample as the
     /// snapshot. Not a calibrated metric; missing legacy fields stay nil.
     struct WireEvidence: Equatable, Codable {
@@ -215,6 +262,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
             batteryVoltageMV: statusPacket?.batteryMV,
+            writerFields: latestSample.flatMap { WriterFields(sample: $0) },
             wireEvidence: latestSample.map { WireEvidence($0) }
         )
     }
@@ -316,6 +364,9 @@ struct NativeDeepTelemetry: Equatable {
         let channelStateRaw: UInt16?
         let primaryFlagsRaw: UInt8?
         let ambiguousWindowCount: Int?
+        var legacyTag3AmbiguousWindowCount: Int? = nil
+        // Bounded latest-record comparison, never a provenance or metric assertion.
+        var writerComparison: Gen5V22FirmwareStaticEvidence? = nil
     }
 
     /// Bounded telemetry consumed by every validated V22 history route.
@@ -373,6 +424,12 @@ struct NativeDeepTelemetry: Equatable {
         let reconstructedCount: Int
         let firstAmbiguousIndex: Int?
         let outOfRangeCount: Int
+        let unambiguousPrefixCount: Int
+        let railCodeCount: Int
+        let isFlatline: Bool
+        let clean25HzWaveform: Bool
+        let writerStateFieldCompatible: Bool
+        let alignedTailByte: UInt8
 
         init(_ record: Gen5V26Record) {
             unix = record.header.unix
@@ -392,6 +449,12 @@ struct NativeDeepTelemetry: Equatable {
             reconstructedCount = decoded.codes.count
             firstAmbiguousIndex = decoded.firstAmbiguousIndex
             outOfRangeCount = decoded.outOfRangeCount
+            unambiguousPrefixCount = decoded.unambiguousPrefixCount
+            railCodeCount = decoded.railCodeCount
+            isFlatline = decoded.isFlatline
+            clean25HzWaveform = record.isClean25HzWaveform
+            writerStateFieldCompatible = record.writerStateFieldCompatible
+            alignedTailByte = record.alignedTailByte
         }
     }
 
@@ -412,7 +475,9 @@ struct NativeDeepTelemetry: Equatable {
         let hasCandidateRhythmVerdict: Bool
         let unreadableReasons: [String]
         let averageHR: UInt8
-        let liveHR: UInt8
+        // The examined R16 writer skips inner byte 20. Only R17 assigns it.
+        let liveHR: UInt8?
+        let statusByte20Raw: UInt8
         let heartKeyStressRaw: UInt8
         let variabilityRaw: UInt16?
         let variabilityCandidateMatches: Bool?
@@ -447,7 +512,8 @@ struct NativeDeepTelemetry: Equatable {
             self.hasCandidateRhythmVerdict = status.hasCandidateRhythmVerdict
             self.unreadableReasons = status.unreadableReasons
             self.averageHR = status.hrRelatedRaw
-            self.liveHR = status.additionalHRRaw
+            self.statusByte20Raw = status.additionalHRRaw
+            self.liveHR = revision == 17 ? status.additionalHRRaw : nil
             self.heartKeyStressRaw = status.heartKeyStressRaw
             self.variabilityRaw = status.variabilityRaw
             self.variabilityCandidateMatches = variabilityCandidateMatches
@@ -597,7 +663,9 @@ struct NativeDeepTelemetry: Equatable {
                     motionDeltaRaw: fields?.motionDeltaRaw,
                     channelStateRaw: fields?.channelStateRaw,
                     primaryFlagsRaw: fields?.primaryFlagsRaw,
-                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count
+                    ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count,
+                    legacyTag3AmbiguousWindowCount: record.legacyTag3Windows?.filter { $0.firstAmbiguousIndex != nil }.count,
+                    writerComparison: Gen5V22FirmwareStaticEvidence.compareRawLayout(inner)
                 )
             }
         } else {

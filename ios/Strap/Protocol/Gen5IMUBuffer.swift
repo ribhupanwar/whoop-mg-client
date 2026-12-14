@@ -49,12 +49,22 @@ struct Gen5IMUBuffer: Equatable {
         }
         var gyroRangeRaw: UInt8? { gyroPrefix.count >= 5 ? gyroPrefix[4] : nil }
         var gyroFlagsRaw: UInt8? { gyroPrefix.count >= 6 ? gyroPrefix[5] : nil }
+        /// Legacy name: the examined writer zeroes these six bytes.
+        /// Nonzero values remain raw, never a second bias correction.
         var gyroBiasRaw: (x: Int16, y: Int16, z: Int16)? {
             guard gyroPrefix.count >= 12 else { return nil }
             func i16(_ offset: Int) -> Int16 {
                 Int16(bitPattern: UInt16(gyroPrefix[offset]) | (UInt16(gyroPrefix[offset + 1]) << 8))
             }
             return (i16(6), i16(8), i16(10))
+        }
+
+        /// Fixed fields of writer 0x4f694; not physical calibration or provenance.
+        var writerFixedFieldsMatch: Bool? {
+            guard accelPrefix.count == 7, gyroPrefix.count == 12 else { return nil }
+            return imuPeripheral == 4 && accelODRHz == 100 && accelRangeRaw == 3
+                && gyroODRHz == 100 && gyroRangeRaw == 5
+                && gyroPrefix[6..<12].allSatisfy { $0 == 0 }
         }
 
         var summary: String {
@@ -355,7 +365,7 @@ struct NativeIMUClassifierEvidence: Equatable {
         let meanRotation: Double?
 
         init?(_ record: Gen5IMUBuffer) {
-            guard record.hasNominal100HzRhythmEvidence,
+            guard record.hasNominal100HzRhythmEvidence, record.accelRailSampleCount == 0,
                   let features = record.accelerationFeatures else { return nil }
             unix = Int(record.unix)
             recordIndex = record.recordIndex

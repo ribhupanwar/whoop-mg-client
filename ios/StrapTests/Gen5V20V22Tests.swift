@@ -380,7 +380,8 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(deep.v22ReferenceOpticalCoverage.writtenPositions, 48)
         XCTAssertEqual(deep.v22ReferenceOpticalCoverage.unambiguousPrefixPositions, 48)
         XCTAssertEqual(deep.v22ReferenceOpticalCoverage.byTag[3]?.statusCodeCounts, [2: 1])
-        XCTAssertEqual(deep.tagged?.ambiguousWindowCount, 2)
+        XCTAssertEqual(deep.tagged?.ambiguousWindowCount, 0)
+        XCTAssertEqual(deep.tagged?.legacyTag3AmbiguousWindowCount, 2)
         XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 2)
         inner[14] = 1
         XCTAssertTrue(deep.ingest(inner))
@@ -431,7 +432,8 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(layout.flagsRaw, [0xA1, 0x5A])
         XCTAssertEqual(layout.opaqueTail, tail)
         XCTAssertEqual(record.rawBody, Array(bytes[13...]))
-        XCTAssertEqual(record.taggedFields?.windows.map { $0.deltas.count }, [24, 24])
+        XCTAssertEqual(record.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(record.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
 
         put16(19, 0x8000)
         XCTAssertEqual(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout?.windows[0].firstAmbiguousIndex, 1)
@@ -558,8 +560,9 @@ extension Gen5V20V22Tests {
                                 darkBlocks: Set<Int> = [],
                                 respiratoryModulation: Bool = false,
                                 afe: UInt8 = 0, collection: UInt8 = 0,
-                                fourthBlockFlags: UInt8 = 0) -> Gen5V20Record {
-        let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
+                                fourthBlockFlags: UInt8 = 0,
+                                headerFlags: Int = 0x80) -> Gen5V20Record {
+        let header = BandRecordHeader(version: 20, flags: headerFlags, recordIndex: second,
                                       unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
             var samples: [Int32?] = []
@@ -638,13 +641,14 @@ extension Gen5V20V22Tests {
     }
 
     func testV20RawRoutingAndAcquisitionChangesCannotStitchWindows() throws {
-        // The fourth block's fallback marker changes even if the numeric
-        // emitter, detector and waveform are otherwise exactly identical.
+        // The block marker and writer's header fallback route are separate.
         XCTAssertEqual(opticalFixture(0).fourthBlockFallbackMarkerRaw, false)
         XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 1).fourthBlockFallbackMarkerRaw, true)
         XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 0x80).fourthBlockFallbackMarkerRaw, false)
 
-        for field in 0..<4 {
+        XCTAssertFalse(opticalFixture(0, fourthBlockFlags: 1).writerFallbackRouteRaw)
+        XCTAssertTrue(opticalFixture(0, headerFlags: 0x81).writerFallbackRouteRaw)
+        for field in 0..<5 {
             var pulse = V20MultiChannelPulseEvidence()
             var respiration = V20OpticalRespiratoryEvidence()
             for i in UInt32(0)..<40 {
@@ -652,13 +656,14 @@ extension Gen5V20V22Tests {
                 let afe: UInt8 = changed && field == 0 ? 4 : 0
                 let collection: UInt8 = changed && field == 1 ? 1 : 0
                 let marker: UInt8 = changed && field == 2 ? 1 : (changed && field == 3 ? 0x80 : 0)
+                let headerFlags = changed && field == 4 ? 0x81 : 0x80
                 if i < 12 {
                     pulse.ingest(opticalFixture(i, afe: afe, collection: collection,
-                                               fourthBlockFlags: marker))
+                                               fourthBlockFlags: marker, headerFlags: headerFlags))
                 }
                 respiration.ingest(opticalFixture(i, respiratoryModulation: true,
                                                 afe: afe, collection: collection,
-                                                fourthBlockFlags: marker))
+                                                fourthBlockFlags: marker, headerFlags: headerFlags))
             }
             XCTAssertEqual(pulse.attemptedWindows, 1)
             XCTAssertNil(pulse.lastAccepted)
@@ -705,6 +710,33 @@ extension Gen5V20V22Tests {
         quality.record(dark)
         XCTAssertEqual(quality.darkActiveBlocks, 2)
         XCTAssertEqual(quality.declaredSamples, 100)
+    }
+
+    func testLivePulseVerificationPublishesBoundedSummaryAndClearsOnMalformedInput() throws {
+        var verifier = V20MultiChannelPulseEvidence()
+        var diagnostics = RawPipelineDiagnostics()
+        for i in UInt32(0)..<12 {
+            let frame = opticalFixture(i)
+            verifier.ingest(frame)
+            diagnostics.recordLiveOptical(frame, pulse: verifier)
+        }
+        let pulse = try XCTUnwrap(diagnostics.liveOpticalEvidence?.pulseVerification)
+        XCTAssertEqual(pulse.attemptedWindows, 1)
+        XCTAssertEqual(pulse.acceptedWindows, 1)
+        XCTAssertEqual(pulse.lastAccepted?.endUnix, 1_800_000_011)
+        XCTAssertEqual(pulse.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diagnostics)).liveOpticalEvidence?.pulseVerification, pulse)
+        verifier.interruptLiveStream()
+        diagnostics.recordLiveOpticalInterruption(verifier)
+        XCTAssertNil(diagnostics.liveOpticalEvidence?.pulseVerification?.lastAccepted)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.pulseVerification?.acceptedWindows, 1)
+        for i in UInt32(12)..<23 {
+            verifier.ingest(opticalFixture(i))
+        }
+        XCTAssertNil(verifier.lastAccepted)
+        verifier.ingest(opticalFixture(23))
+        XCTAssertEqual(verifier.acceptedWindows, 2)
     }
 
     func testV20MultiBlockPulseConsensusAndReplay() throws {

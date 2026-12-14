@@ -169,6 +169,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
     let confidence: FeatureConfidence
     let wavelengthMappingVerified: Bool
     let blocker: String
+    // Optional for backward-compatible decoding of existing assessments.
+    var writerCensus: V18OxygenWriterCensus? = nil
 
     /// Coverage and rejection evidence, not a calibrated oxygen measurement.
     /// Optional on the outer assessment to retain older Codable compatibility.
@@ -237,6 +239,9 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         }
         let highSignal = OxygenHighSignalEvidence.calculate(sessionSamples)
         let raw98Seconds = Set(sessionSamples.lazy.filter { $0.spo2CandidateRaw == 98 }.map(\.unix)).count
+        let writerCensus = V18OxygenWriterCensus(observations: sessionSamples.lazy.map {
+            V18OxygenWriterCensus.Observation(unix: $0.unix, raw: $0.spo2CandidateRaw, wearing: $0.wearing)
+        })
 
         var v20Active = 0
         var maxEmitterConfigs = 0
@@ -336,7 +341,8 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             calibrationProvenance: provenance,
             confidence: confidence,
             wavelengthMappingVerified: false,
-            blocker: blocker,
+            blocker: writerCensus.observedSeconds > 0 ? blocker + " · " + writerCensus.diagnosticText : blocker,
+            writerCensus: writerCensus,
             evidenceCounts: EvidenceCounts(
                 v18EligibleSeconds: highSignal.eligibleSeconds,
                 v18QualityAcceptedSeconds: highSignal.acceptedSeconds,

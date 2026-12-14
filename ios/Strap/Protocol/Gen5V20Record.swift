@@ -65,6 +65,10 @@ struct Gen5V20Record: Equatable {
         return header.flags & 1 != 0
     }
 
+    /// Writer 0x4f67a/0x4f686 marks an alternate fourth-block source.
+    /// Preserve this independently of per-block flags; no wavelength claim.
+    var writerFallbackRouteRaw: Bool { (header.flags & 1) != 0 }
+
     /// Zero configured emitter drive is a dark/ambient candidate, not
     /// independent evidence of an illuminated PPG channel. Keep those raw
     /// samples and their quality counters; require a driven clean slot for
@@ -205,7 +209,7 @@ struct Gen5V20DrainQuality: Equatable, Codable {
 struct V20MultiChannelPulseEvidence: Equatable {
     static let seconds = 12
     static let rate = 25
-    struct Candidate: Equatable {
+    struct Candidate: Equatable, Codable {
         let endUnix: UInt32
         let bpm: Double
         let agreeingBlocks: Int
@@ -240,6 +244,14 @@ struct V20MultiChannelPulseEvidence: Equatable {
     private mutating func resetWindow() {
         slots = Array(repeating: nil, count: 10)
         secondsInWindow = 0
+    }
+
+    /// Used only by the live route on malformed input or transport interruption.
+    /// Keep aggregate totals, but never retain the old candidate or waveform.
+    mutating func interruptLiveStream() {
+        resetWindow()
+        lastHeader = nil
+        lastAccepted = nil
     }
 
     mutating func ingest(_ record: Gen5V20Record) {
