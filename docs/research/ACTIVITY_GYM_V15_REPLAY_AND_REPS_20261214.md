@@ -27,3 +27,15 @@ Run:
 - repeat for 7 and 10.
 
 No production BLE, Sleep, Recovery, Strain, HRV, native detector, or existing production thresholds changed. Keep draft.
+
+## Executed annotated repetition pilot
+
+Exact checked-in counter at 738a5a1cc81db5e0a591316a4c31292d69cd8c3e executed in the connector JS runtime for each target label using the six original training subjects and two original held-out subjects (IDs 1 and 6). Each CSV and annotation blob hash independently recomputed: 48 verified blobs, 24 segments, 56,027 sensor samples, zero receipt clock breaks. No calibration or final cohort data used. The deterministic search considered 288 train-only policies per exercise. Report the two held-out sets per exercise without tuning on their counts.
+
+| Exercise | Training absolute error (6 sets) | True counts (2 sets) | Predicted counts | Mean absolute error per set | Exact |
+|---|---:|---|---|---:|---:|
+| Squat | 4 | 10, 10 | 16, 0 | 8.0 | 0/2 |
+| Push press | 5 | 1, 1 | 2, 2 | 1.0 | 0/2 |
+| Military press | 1 | 10, 10 | 10, 10 | 0.0 | 2/2 |
+
+Combined held-out MAE 3.0, 2/6 exact and 4/6 within one. These six sets are a small oracle-label/oracle-boundary pilot, not continuous automatic rep-count accuracy. Squat count failure and push-press overcount are hard blockers; military press exact counts on two sets do not establish generalization. No set count is inferred from class marker frequency. The two calibration subjects for each exercise (12 blobs), additional segments, independent final fifteen participants, end-to-end causal activity labeling, and native MG validation remain outstanding. Keep production gates closed. Next: exercise-specific recurrence and cadence consistency with an explicit ambiguity/abstention output, evaluate on separate development participants before freezing the final cohort. No raw sensor or demographic data committed.
