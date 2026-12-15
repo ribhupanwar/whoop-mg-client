@@ -378,6 +378,33 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertEqual(reopened.load([Double].self, ticket: old), [59.0])
     }
 
+    func testBoundedSampleCursorPreservesInclusiveRangeAndStopsOnConsumerError() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("history.sqlite")
+        let writer = try HistoryDatabase(url: url)
+        let expected = (1000..<5003).map { historySample($0) }
+        _ = try writer.commit(Array(expected.reversed()))
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+        var sizes: [Int] = []
+        var actual: [V18Sample] = []
+        try reader.forEachSampleBatch(from: 1000, through: 5002, batchSize: 2000) { batch in
+            sizes.append(batch.count)
+            actual.append(contentsOf: batch)
+        }
+        XCTAssertEqual(sizes, [2000, 2000, 3])
+        XCTAssertEqual(actual, expected)
+        try reader.forEachSampleBatch(from: 5003, through: 6000) { _ in
+            XCTFail("Empty range must not emit a batch")
+        }
+        enum Stop: Error { case requested }
+        XCTAssertThrowsError(try reader.forEachSampleBatch(from: 1000, through: 5002) { _ in
+            throw Stop.requested
+        })
+        XCTAssertEqual(try reader.historySampleCount(), 4003)
+        XCTAssertEqual(try reader.samples(from: 5001, through: 5002), Array(expected.suffix(2)))
+    }
+
     func testAnalysisCacheRequiresMatchingFingerprint() throws {
         let database = try HistoryDatabase(url: url)
         try database.cache([1, 2, 3], key: "test", fingerprint: "input-a")
