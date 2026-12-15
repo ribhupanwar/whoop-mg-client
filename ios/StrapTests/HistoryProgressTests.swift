@@ -2,6 +2,66 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testForegroundIntentSurvivesStartupUntilTheDrainActuallyBegins() {
+        var intent = ForegroundHistoryIntent()
+        let launch = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(intent.activate(at: launch))
+        // Connection and notification readiness can arrive as separate events.
+        XCTAssertFalse(intent.activate(at: launch.addingTimeInterval(0.1)))
+        XCTAssertEqual(intent.pendingAt, launch)
+        XCTAssertEqual(intent.beginDrain(), launch)
+        XCTAssertNil(intent.beginDrain())
+        XCTAssertFalse(intent.activate(at: launch.addingTimeInterval(1)))
+        XCTAssertNil(intent.pendingAt)
+    }
+
+    func testWarmActivationQueuesOneSyncDuringAnExistingDrainOrSave() {
+        var intent = ForegroundHistoryIntent()
+        let now = Date(timeIntervalSince1970: 1000)
+        intent.activate(at: now)
+        XCTAssertEqual(intent.beginDrain(), now)
+        intent.deactivate()
+        let resumedAt = now.addingTimeInterval(2)
+        XCTAssertTrue(intent.activate(at: resumedAt))
+        XCTAssertFalse(intent.activate(at: resumedAt.addingTimeInterval(0.1)))
+        XCTAssertEqual(intent.pendingAt, resumedAt)
+        XCTAssertEqual(intent.beginDrain(), resumedAt)
+        intent.deactivate()
+        XCTAssertNil(intent.pendingAt)
+    }
+
+    func testInactiveSceneCanResumeWithoutDroppingAnOutstandingIntent() {
+        var intent = ForegroundHistoryIntent()
+        let launch = Date(timeIntervalSince1970: 1000)
+        intent.activate(at: launch)
+        intent.sceneBecameInactive()
+        XCTAssertTrue(intent.isActive, "A transient inactive scene still has foreground execution budget")
+        XCTAssertTrue(intent.activate(at: launch.addingTimeInterval(1)))
+        XCTAssertEqual(intent.beginDrain(), launch)
+        intent.sceneBecameInactive()
+        let resumedAt = launch.addingTimeInterval(2)
+        XCTAssertTrue(intent.activate(at: resumedAt))
+        XCTAssertEqual(intent.beginDrain(), resumedAt)
+    }
+
+    func testDurableCompletionCannotAppearAlongsideNewerWorkOrFailure() {
+        func stage(preparing: Bool = false, receiving: Bool = false, validating: Bool = false,
+                   saving: Bool = false, analyzing: Bool = false, failed: Bool = false,
+                   incomplete: Bool = false) -> HistorySyncPresentation {
+            HistorySyncPresentation(preparing: preparing, receiving: receiving, validating: validating,
+                saving: saving, analyzing: analyzing, failed: failed, incomplete: incomplete,
+                hasDurableCompletion: true)
+        }
+        XCTAssertEqual(stage(), .complete)
+        XCTAssertEqual(stage(preparing: true), .preparing)
+        XCTAssertEqual(stage(receiving: true, failed: true), .receiving)
+        XCTAssertEqual(stage(receiving: true, validating: true), .validating)
+        XCTAssertEqual(stage(saving: true, analyzing: true), .saving)
+        XCTAssertEqual(stage(analyzing: true), .analyzing)
+        XCTAssertEqual(stage(failed: true), .failed)
+        XCTAssertEqual(stage(incomplete: true), .idle)
+    }
+
     func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
         let start = Date(timeIntervalSince1970: 1000)
         func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,
@@ -28,6 +88,97 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(95, queued: 24, written: 70), .firmwareResponse)
         XCTAssertNil(timeout(104.9, queued: 24, written: 70, accepted: 80))
         XCTAssertEqual(timeout(105, queued: 24, written: 70, accepted: 80), .firstFrame)
+    }
+
+    func testEmptyDrainRecentFrontierConfirmationRequiresRecentFrontierClockAndZeroBacklog() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let recent = Int(now.timeIntervalSince1970) - 1800
+        let thirtySixHoursOld = Int(now.timeIntervalSince1970) - 36 * 3600
+        let futureFrontier = Int(now.timeIntervalSince1970) + 1800
+
+        XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        // OpenStrap kDrainedEmptyGapSec (300s) allows small clock/buffer lead <= 300s.
+        XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent + 240, durableFrontierUnix: recent
+        ))
+        // A 36-hour-old archive or absent/future frontier must never confirm up-to-date.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: thirtySixHoursOld, durableFrontierUnix: thirtySixHoursOld
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: futureFrontier
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: nil
+        ))
+        // Missing range preflight correlation, missing pages, missing strap newest,
+        // or unauthenticated hardware must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: false, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: nil,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: nil, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: false, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        // Contradictory backlog or clock/generation mismatch or >300s strap lead must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 5,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: false,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: false, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent + 301, durableFrontierUnix: recent
+        ))
     }
 
     func testMatchingPendingRangeDoesNotSettleOrReleaseFallback() {
