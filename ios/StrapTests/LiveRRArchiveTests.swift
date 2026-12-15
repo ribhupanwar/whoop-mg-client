@@ -57,6 +57,27 @@ final class LiveRRArchiveTests: XCTestCase {
         XCTAssertEqual(Set(try db.liveRR(from: 100, through: 100).map(\.id)), ["first", "second"])
         XCTAssertEqual(try db.liveRRCount(), 2)
     }
+    func testBoundedLiveRRCursorKeepsSameSecondNotificationsAcrossBatchBoundaries() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("history.sqlite")
+        let writer = try HistoryDatabase(url: url)
+        let rows = (0..<4003).map { record(1000 + $0 / 3, id: "rr-\($0)") }
+        _ = try writer.commitLiveRR(Array(rows.reversed()))
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+        let expected = try reader.liveRR(from: 1000, through: 3000)
+        var sizes: [Int] = []
+        var actual: [LiveRRRecord] = []
+        try reader.forEachLiveRRBatch(from: 1000, through: 3000, batchSize: 9000) { batch in
+            sizes.append(batch.count)
+            actual.append(contentsOf: batch)
+        }
+        XCTAssertEqual(sizes, [2000, 2000, 3])
+        XCTAssertEqual(actual, expected)
+        XCTAssertEqual(Set(actual.map(\.id)).count, rows.count)
+        XCTAssertEqual(try reader.liveRRCount(), rows.count)
+    }
+
     func testExistingNotificationNeverGetsOverwrittenByAConflictingRestore() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
