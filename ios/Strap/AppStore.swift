@@ -417,9 +417,10 @@ final class AppStore: ObservableObject {
             }
             if fresh.latestSleepWakePending, !fresh.latestSleepOnsetPending {
                 self.sleepLifecycle.confirm(sessionID: sessionID, startUnix: session.startUnix)
-                if isOngoing || SleepQuickModeStore.shouldHoldAutomaticWakePrompt() {
-                    // Ongoing sleep — or an active user Stay Awake hold — stays in
-                    // .detected without advancing to automatic provisionalWake prompts.
+                if isOngoing {
+                    // Ongoing sleep stays in .detected (CONFIRMED_SLEEP); do not
+                    // advance to .provisionalWake (PENDING_WAKE) while the night
+                    // is still in progress. resume() is idempotent from .detected.
                     self.sleepLifecycle.resume(sessionID: sessionID)
                 } else {
                     self.sleepLifecycle.observeProvisionalWake(sessionID: sessionID)
