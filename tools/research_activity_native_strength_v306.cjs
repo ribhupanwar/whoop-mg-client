@@ -240,7 +240,7 @@ const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypt
 const native=require("./research_activity_native_domain_v300.cjs"),features=require("./research_activity_orientation_features_v243.cjs"),continuous=require("./research_activity_continuous_v264.cjs"),cycles=require("./research_activity_events_v276.cjs");
 const digest=b=>crypto.createHash("sha256").update(Buffer.from(b)).digest("hex");
 const api=research(native,features,continuous,cycles,digest);
-function run(file,qualifyOnly=false){
+function loadPrivate(file){
  const m=api.validateManifest(JSON.parse(fs.readFileSync(file,"utf8"))),root=fs.realpathSync(path.dirname(path.resolve(file))),seen=new Set(),sessions=[];
  for(const c of m.captures){
    const p=fs.realpathSync(path.resolve(root,c.capture)),relative=path.relative(root,p);
@@ -252,10 +252,14 @@ function run(file,qualifyOnly=false){
  }
  const acquisition={captures:sessions.length,crcValidFrames:sessions.reduce((n,s)=>n+s.frames,0),qualifiedRows:sessions.reduce((n,s)=>n+s.totalRows,0),
    qualification:sessions.reduce((o,s)=>{for(const [k,v] of Object.entries(s.counts))o[k]=(o[k]??0)+v;return o;},{})};
- const result=qualifyOnly?{productionEligible:false,modelFitted:false,readiness:api.ready(sessions,m.targets)}:api.evaluate(sessions,m.targets);
+ return {sessions,targets:m.targets,acquisition};
+}
+function run(file,qualifyOnly=false){
+ const {sessions,targets,acquisition}=loadPrivate(file);
+ const result=qualifyOnly?{productionEligible:false,modelFitted:false,readiness:api.ready(sessions,targets)}:api.evaluate(sessions,targets);
  return {scope:"Private native WHOOP MG strength research; no public fitted weights, no persistence; independent annotation provenance declared by author",acquisition,...result};
 }
-module.exports={...api,run};
+module.exports={...api,run,loadPrivate,createResearch:research};
 if(require.main===module){
  const [file,mode]=process.argv.slice(2);
  if(!file||![undefined,"--qualify-only"].includes(mode)||process.argv.length>4)throw Error("usage: node tools/research_activity_native_strength_v306.cjs PRIVATE_MANIFEST.json [--qualify-only]");
