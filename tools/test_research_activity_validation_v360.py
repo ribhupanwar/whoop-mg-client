@@ -15,6 +15,17 @@ class ResearchChecks(unittest.TestCase):
         r=cycles.cycle_candidates(motion())
         self.assertEqual(r["accel_principal"]["count"],8)
         self.assertEqual(r["gyro_principal"]["count"],8)
+    def test_variable_cadence_excursions(self):
+        periods=[1.2,2.6]*4
+        x=np.concatenate([np.sin(2*np.pi*np.arange(round(p*50))/round(p*50)) for p in periods])
+        raw=np.column_stack([x,np.zeros_like(x),np.ones_like(x),x,np.zeros_like(x),np.zeros_like(x)])
+        r=cycles.cycle_candidates(raw)
+        self.assertEqual(r["accel_excursion"]["count"],8)
+        self.assertEqual(r["gyro_excursion"]["count"],8)
+    def test_excursion_gap_and_partial(self):
+        s=np.sin(2*np.pi*np.arange(80)/20)
+        self.assertIsNone(cycles.excursion_count(np.r_[s,np.zeros(50),s]))
+        self.assertIsNone(cycles.excursion_count(s[:55]))
     def test_stationary_and_nonfinite(self):
         self.assertEqual(cycles.cycle_candidates(np.ones((800,6))),{})
         a=motion()
