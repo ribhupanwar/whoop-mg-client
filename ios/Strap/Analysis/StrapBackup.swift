@@ -103,8 +103,8 @@ enum StrapBackup {
         var paths = Set<String>()
         for record in manifest.files where !record.path.hasPrefix("source-inventory/") {
             guard allowedPath(record.path), paths.insert(record.path).inserted else { throw failure("Invalid backup manifest path.") }
-            let data = try Data(contentsOf: folder.appendingPathComponent(record.path), options: .mappedIfSafe)
-            guard data.count == record.bytes, PersistenceDiagnostics.digest(data) == record.sha256 else {
+            let actual = try PersistenceDiagnostics.fileRecord(folder.appendingPathComponent(record.path), relativePath: record.path)
+            guard actual.bytes == record.bytes, actual.sha256 == record.sha256 else {
                 throw failure("Backup checksum mismatch: " + record.path)
             }
         }
@@ -220,7 +220,8 @@ enum StrapBackup {
                 let target = destination(file.path)
                 if fm.fileExists(atPath: target.path) {
                     // Startup owns these files; refuse to erase unexpected edits.
-                    guard PersistenceDiagnostics.digest(try Data(contentsOf: target)) == file.sha256 else {
+                    let actual = try PersistenceDiagnostics.fileRecord(target, relativePath: file.path)
+                    guard actual.bytes == file.bytes, actual.sha256 == file.sha256 else {
                         throw failure("Restore rollback found changed evidence; original files preserved.")
                     }
                     try fm.removeItem(at: target)
