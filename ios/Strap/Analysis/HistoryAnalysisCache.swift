@@ -109,6 +109,12 @@ final class HistoryAnalysisCache {
         }
     }
 
+    /// Reuse a fingerprint only for another checkpoint with precisely the
+    /// same samples and encoded dependency context. Keys are not hash inputs.
+    static func ticketForIdenticalInputs(_ ticket: Ticket?, key: String) -> Ticket? {
+        ticket.map { Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: $0.fingerprint) }
+    }
+
     func load<T: Decodable>(_ type: T.Type, ticket: Ticket?) -> T? {
         guard let ticket else { return nil }
         lock.lock()
