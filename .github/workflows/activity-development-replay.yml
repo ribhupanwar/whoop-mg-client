@@ -1,0 +1,57 @@
+name: activity-development-replay
+# Research branch only. No production release or final-cohort data access.
+on:
+  push:
+    branches: [fix/activity-confirmed-sleep-boundary-20261214]
+    paths:
+      - '.github/workflows/activity-development-replay.yml'
+      - 'tools/*activity*gym*'
+      - 'tests/*activity*gym*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: activity-development-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  development-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Focused research regressions
+        run: node --test tests/activity_gym_variable_cycle_v37.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs
+      - name: Prepare only pinned development inputs
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/v40-report"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --plan > "$RUNNER_TEMP/v40-report/input-plan.json"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --fetch > "$RUNNER_TEMP/v40-report/input-fetch.json"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --verify > "$RUNNER_TEMP/v40-report/input-verification.json"
+      - name: Reproduce V40 development benchmark
+        run: node tools/benchmark_activity_gym_variable_cycle_v40.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v40.json"
+      - name: V41-V44 qualification audit
+        shell: bash
+        run: |
+          status=0
+          node tools/audit_activity_gym_v44.cjs "$RUNNER_TEMP/v40-report/v40.json" "$(git rev-parse HEAD)" > "$RUNNER_TEMP/v40-report/v44.json" || status=$?
+          if [ "$status" -eq 2 ]; then
+            echo "::notice::Research candidate not ready for model-lock review; no promotion."
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          cat "$RUNNER_TEMP/v40-report/v44.json"
+      - name: Preserve only research reports, not raw input data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: activity-development-report-${{ github.sha }}
+          path: ${{ runner.temp }}/v40-report/*.json
+          if-no-files-found: ignore
+          retention-days: 14
