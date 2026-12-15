@@ -64,36 +64,51 @@ enum PersistenceDiagnostics {
         let message: String
         var errorDescription: String? { message }
     }
+    // A manual export and a scheduled backup must never package simultaneously.
+    private static let exportLock = NSLock()
+    // Inventory is descriptive metadata, not the authoritative persisted bytes.
+    // Avoid a second large JSON object graph; the original bytes remain in the plist.
+    static let maximumInventoryJSONBytes = 8 * 1024 * 1024
+
     static func inventory(_ values: [String: Any]) -> [RecordInventory] {
         values.keys.sorted().compactMap { key in
-            guard var decoded = values[key] else { return nil }
-            var status = "property list"
-            if let data = decoded as? Data {
-                if let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
-                    decoded = json; status = "JSON decoded"
-                } else { status = "undecodable JSON; original bytes preserved" }
-            }
-            var counts: [String: Int] = [:]
-            var starts: [Int] = [], ends: [Int] = [], versions: [Int] = []
-            func inspect(_ object: [String: Any]) {
-                if let start = object["startUnix"] as? Int ?? object["firstUnix"] as? Int ?? object["unix"] as? Int { starts.append(start) }
-                if let end = object["endUnix"] as? Int ?? object["lastUnix"] as? Int ?? object["unix"] as? Int { ends.append(end) }
-            }
-            if let rows = decoded as? [[String: Any]] {
-                counts["records"] = rows.count
-                rows.forEach(inspect)
-            } else if let object = decoded as? [String: Any] {
-                counts["entries"] = object.count
-                inspect(object)
-                for field in ["sleepSessions", "sleepPeriods", "activities"] {
-                    if let rows = object[field] as? [[String: Any]] {
-                        counts[field] = rows.count
-                        if field == "sleepSessions" { versions = rows.compactMap { $0["version"] as? Int } }
+            autoreleasepool { () -> RecordInventory? in
+                guard var decoded = values[key] else { return nil }
+                var status = "property list"
+                if let data = decoded as? Data {
+                    guard data.count <= maximumInventoryJSONBytes else {
+                        return RecordInventory(key: key, decoding: "JSON inventory deferred (size limit); original bytes preserved",
+                            counts: [:], oldestUnix: nil, latestUnix: nil, sleepAlgorithmVersions: [])
+                    }
+                    if let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                        decoded = json; status = "JSON decoded"
+                    } else { status = "undecodable JSON; original bytes preserved" }
+                }
+                var counts: [String: Int] = [:]
+                var oldest: Int?, latest: Int?
+                var versions = Set<Int>()
+                func inspect(_ object: [String: Any]) {
+                    if let start = object["startUnix"] as? Int ?? object["firstUnix"] as? Int ?? object["unix"] as? Int { oldest = min(oldest ?? start, start) }
+                    if let end = object["endUnix"] as? Int ?? object["lastUnix"] as? Int ?? object["unix"] as? Int { latest = max(latest ?? end, end) }
+                }
+                if let rows = decoded as? [[String: Any]] {
+                    counts["records"] = rows.count
+                    rows.forEach(inspect)
+                } else if let object = decoded as? [String: Any] {
+                    counts["entries"] = object.count
+                    inspect(object)
+                    for field in ["sleepSessions", "sleepPeriods", "activities"] {
+                        if let rows = object[field] as? [[String: Any]] {
+                            counts[field] = rows.count
+                            if field == "sleepSessions" {
+                                for row in rows { if let version = row["version"] as? Int { versions.insert(version) } }
+                            }
+                        }
                     }
                 }
+                return RecordInventory(key: key, decoding: status, counts: counts,
+                    oldestUnix: oldest, latestUnix: latest, sleepAlgorithmVersions: versions.sorted())
             }
-            return RecordInventory(key: key, decoding: status, counts: counts,
-                oldestUnix: starts.min(), latestUnix: ends.max(), sleepAlgorithmVersions: Array(Set(versions)).sorted())
         }
     }
 
@@ -108,15 +123,19 @@ enum PersistenceDiagnostics {
         var size = 0
         while true {
             if cancellation?.isCancelled == true { throw CancellationError() }
-            guard let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty else { break }
-            hash.update(data: chunk)
-            size += chunk.count
+            let count = try autoreleasepool { () -> Int in
+                guard let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty else { return 0 }
+                hash.update(data: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+            size += count
         }
         return FileRecord(path: relativePath, bytes: size,
                           sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
     }
     // Explicit data keys only: never export arbitrary strap.* tokens/credentials.
-    static func permittedKey(_ key: String) -> Bool {
+    private static var permittedKeys: Set<String> {
         let exact: Set<String> = [
             "strap.days.v1", "strap.capture.summary.v1", "strap.sleep.analysis.v1",
             "strap.live.rr.samples.v1", "strap.history.retained.count.v1", "strap.history.lastComplete.v1",
@@ -134,7 +153,20 @@ enum PersistenceDiagnostics {
             "strap.lowBatteryNoticeEnabled", "strap.recoveryRecapNoticeEnabled",
             "strap.workoutSavedNoticeEnabled"
         ]
-        return exact.contains(key) || ["physiological_cycles", "sleeps", "workouts", "journal_entries"].contains { key == "strap.whoop.import." + $0 + ".v1" }
+        return exact.union(["physiological_cycles", "sleeps", "workouts", "journal_entries"].map { "strap.whoop.import." + $0 + ".v1" })
+    }
+
+    static func permittedKey(_ key: String) -> Bool { permittedKeys.contains(key) }
+
+    /// Capture only the allowlisted records and the identity hash input.
+    static func capturePreferences(_ defaults: UserDefaults = .standard) -> [String: Any] {
+        var values: [String: Any] = [:]
+        for key in permittedKeys.union([DeviceIdentityEvidence.preferredBandIDKey]) {
+            autoreleasepool {
+                if let value = defaults.object(forKey: key) { values[key] = value }
+            }
+        }
+        return values
     }
 
     static func write(support: URL, documents: URL, preferences: [String: Any],
@@ -147,6 +179,8 @@ enum PersistenceDiagnostics {
             if cancellation?.isCancelled == true { throw CancellationError() }
         }
         try checkCancellation()
+        guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
+        defer { exportLock.unlock() }
         let fm = FileManager.default
         let folder = destinationDirectory.appendingPathComponent("STRAP-\(fullBackup ? "backup" : "diagnostics")-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -154,12 +188,16 @@ enum PersistenceDiagnostics {
         var files: [FileRecord] = []
         var missing: [String] = []
         func record(_ relative: String) throws {
-            files.append(try fileRecord(folder.appendingPathComponent(relative),
-                                        relativePath: relative, cancellation: cancellation))
+            try autoreleasepool {
+                files.append(try fileRecord(folder.appendingPathComponent(relative),
+                                            relativePath: relative, cancellation: cancellation))
+            }
         }
         let safe = preferences.filter { permittedKey($0.key) }
-        let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
-        try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
+        try autoreleasepool {
+            let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
+            try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
+        }
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
@@ -257,8 +295,10 @@ enum PersistenceDiagnostics {
             let archive = try Archive(url: destination, accessMode: .create)
             for file in manifest.files where !file.path.hasPrefix("source-inventory/") {
                 try checkCancellation()
-                try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
-                                     progress: cancellation)
+                try autoreleasepool {
+                    try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
+                                         progress: cancellation)
+                }
             }
             try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate,
                                  progress: cancellation)
