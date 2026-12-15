@@ -90,7 +90,7 @@ function realAPI(v243,v246,v264,v282,v312,tug){
    return {productionEligible:false,shapeTraining:{train:groups.train.filter(r=>r.shape).length,cal:groups.cal.filter(r=>r.shape).length,dev:groups.dev.filter(r=>r.shape).length},nameGates:m.rank.gates,countPolicies:m.standalone,countFallback:gates.rescue,
      calibration:cal,selection,isolated:isolated(groups.dev,m),byExercise:by(labels,l=>isolated(groups.dev.filter(r=>r.label===l),m)),stitchedDevelopment:by(arms,k=>score(de,m,k,gates[k])),trial1:neg,trial4:negatives(fourth,m,gates)};
  }
- return {describe,choose,evaluate};
+ return {describe,choose,evaluate,train,sessions,countGate,count,score};
 }
 const v243=require("./research_activity_orientation_features_v243.cjs"),v246=require("./research_activity_paired_ablation_v246.cjs"),v264=require("./research_activity_continuous_v264.cjs"),v282=require("./research_activity_consolidation_v282.cjs"),v312=require("./research_activity_native_trajectory_v312.cjs"),tug=require("./research_activity_wrist_tug_v192.cjs");
 const api=realAPI(v243,v246,v264,v282,v312,tug);
