@@ -4,6 +4,25 @@ No production inference or calorie estimates.
 """
 import numpy as np
 
+def excursion_count(signal):
+    """Count alternating completed signed lobes; decline incomplete pairs."""
+    scale=float(np.quantile(np.abs(signal),.9))
+    if scale<=1e-9:return None
+    enter=.5*scale; release=.35*scale
+    lobes=[]; side=0; ready=False; start=0
+    for i,value in enumerate(signal):
+        if side and side*value<=release:
+            lobes.append((side,start,i));side=0;ready=True
+        if not side:
+            if abs(value)<=release:ready=True
+            if ready and abs(value)>=enter:
+                side=1 if value>0 else -1;start=i;ready=False
+    if side or len(lobes)<4 or len(lobes)%2:return None
+    if any(a[0]==b[0] or b[1]-a[2]>30 for a,b in zip(lobes,lobes[1:])):return None
+    if any(not 5<=b[2]-a[1]<=60 for a,b in zip(lobes[::2],lobes[1::2])):return None
+    return len(lobes)//2
+
+
 def cycle_candidates(raw):
     a=np.asarray(raw,dtype=float)
     if a.ndim!=2 or a.shape[1]!=6 or not np.isfinite(a).all() or not 250<=len(a)<=15000:
@@ -17,6 +36,10 @@ def cycle_candidates(raw):
             signal=signal-np.mean(signal)
             power=float(signal@signal)
             if power<=1e-12:continue
+            if mode=="principal":
+                count=excursion_count(signal)
+                if count is not None:
+                    result[name+"_excursion"]={"count":count,"method":"signed_excursion_pairs"}
             lo,hi=8,min(60,len(signal)//3)
             if hi<=lo:continue
             corr=np.array([np.dot(signal[:-k],signal[k:])/power for k in range(lo,hi+1)])
