@@ -22,10 +22,21 @@ from pathlib import Path
 from typing import Any
 
 REBASE_OFFSET = 0x49000
+EXECUTABLE_CODE_START_OFFSET = 0x000000
+EXECUTABLE_CODE_END_OFFSET = 0x0ADBDC  # Max verified function VA 0x000f6bdb -> 0x0adbdb + 1
+EXECUTABLE_CODE_START_VA = REBASE_OFFSET + EXECUTABLE_CODE_START_OFFSET
+EXECUTABLE_CODE_END_VA = REBASE_OFFSET + EXECUTABLE_CODE_END_OFFSET
+NON_CODE_START_OFFSET = 0x0ADC00
+NON_CODE_END_OFFSET = 0x1A7930
 EXPECTED_BIN_SIZE = 1_734_960
 EXPECTED_BIN_SHA256 = "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80"
 EXPECTED_ZBIN_SIZE = 1_152_584
 EXPECTED_ZBIN_SHA256 = "1eddf82b2f97d28cad36baf494eae250130e2bd0fe54a538fca68593f8ff0c04"
+
+PCONF_TABLE_FILE_OFFSET = 0x166FC0
+PCONF_ENTRY_STRIDE = 0x28
+PCONF_ENTRY_COUNT = 31
+PCONF_OMITTED_FEATURE_IDS = (12, 13, 16)
 
 # Common packet header builder in maverick-50.41.1.0.bin
 PACKET_HEADER_BUILDER_VA = 0x00098BFC  # file offset 0x4fbfc
@@ -229,17 +240,60 @@ def find_bl_callers(
     return hits
 
 
+def scan_indirect_blx_sites(
+    image: bytes,
+    rebase_offset: int = REBASE_OFFSET,
+    scan_end: int = EXECUTABLE_CODE_END_OFFSET,
+) -> dict[str, Any]:
+    """Scan executable Thumb bytes sequentially for 16-bit ``BLX Rm`` instructions.
+
+    Distinguishes 32-bit Thumb-2 opcodes (where ``hw1 & 0xE000 == 0xE000`` and
+    ``hw1 & 0x1800 != 0``) from 16-bit halfwords so the second halfword of a
+    32-bit instruction is not misclassified as a ``BLX Rm`` opcode. Note that
+    inline literal pools within `.text` remain included in linear instruction scans
+    unless filtered by full CFG disassembly (e.g., Ghidra/Capstone).
+    """
+    limit = min(scan_end, len(image))
+    hits: list[dict[str, Any]] = []
+    pos = 0
+    while pos + 2 <= limit:
+        hw = struct.unpack_from("<H", image, pos)[0]
+        # 32-bit Thumb-2 instruction prefix: 0b11101, 0b11110, 0b11111
+        if (hw & 0xE000) == 0xE000 and (hw & 0x1800) != 0 and pos + 4 <= limit:
+            pos += 4
+            continue
+        # 16-bit Thumb BLX Rm encoding: 0100 0111 1 Rm(4) SBZ(3)
+        if (hw & 0xFF87) == 0x4780:
+            reg = (hw >> 3) & 0xF
+            if reg != 15:
+                hits.append(
+                    {
+                        "file_offset": pos,
+                        "va": pos + rebase_offset,
+                        "register": f"r{reg}",
+                    }
+                )
+        pos += 2
+    return {
+        "scan_range_file_offsets": f"0x{0:06x}..0x{limit:06x}",
+        "scan_range_vas": f"0x{rebase_offset:06x}..0x{rebase_offset + limit:06x}",
+        "site_count": len(hits),
+        "sample_sites": hits[:10],
+    }
+
+
 def verify_sensor_packet_census(
     image: bytes,
     rebase_offset: int = REBASE_OFFSET,
-    code_limit: int = 0x100000,
+    code_limit: int = EXECUTABLE_CODE_END_OFFSET,
 ) -> dict[str, Any]:
     """Verify the exact 7 callers of common packet header builder 0x00098bfc."""
+    actual_limit = min(code_limit, len(image))
     call_sites = find_bl_callers(
         image,
         PACKET_HEADER_BUILDER_VA,
         rebase_offset=rebase_offset,
-        scan_end=code_limit,
+        scan_end=actual_limit,
     )
     found_vas = {c["va"] for c in call_sites}
     wrapper_results: list[dict[str, Any]] = []
@@ -272,6 +326,11 @@ def verify_sensor_packet_census(
     return {
         "header_builder_va": PACKET_HEADER_BUILDER_VA,
         "header_builder_file_offset": PACKET_HEADER_BUILDER_VA - rebase_offset,
+        "scan_range_file_offsets": f"0x{0:06x}..0x{actual_limit:06x}",
+        "scan_range_vas": f"0x{rebase_offset:06x}..0x{rebase_offset + actual_limit:06x}",
+        "uncovered_non_code_file_offsets": (
+            f"0x{actual_limit:06x}..0x{len(image):06x}" if actual_limit < len(image) else None
+        ),
         "total_bl_callers": len(call_sites),
         "call_sites": call_sites,
         "wrappers": wrapper_results,
@@ -313,12 +372,18 @@ def verify_r18_and_r22_constants(
     image: bytes,
     rebase_offset: int = REBASE_OFFSET,
 ) -> dict[str, Any]:
-    """Verify key literal constants in R18/motion spectral DSP/STRAP_FIT paths."""
+    """Verify key literal constants in R18/motion spectral DSP/STRAP_FIT/orientation paths."""
     checks = {
         "b4074_ratio_thresh_1_666": (0x06CAB0, 1.6660000085830688),
         "b4074_low_freq_thresh_0_6": (0x06CAB4, 0.6000000238418579),
         "b4074_harmonic_cap_573_bpm": (0x06CDD0, 573.0),
         "b4074_fallback_zero": (0x06CDDC, 0.0),
+        "r18_accel_scale_1_over_4096": (0x05941C, 1.0 / 4096.0),
+        "b2574_orient_delta_x_0_20": (0x069684, 0.20000000298023224),
+        "b2574_orient_delta_y_0_12": (0x069688, 0.11999999731779099),
+        "b2574_stationary_flat_x_0_10": (0x06968C, 0.10000000149011612),
+        "sw_step_mlp_alpha_0_70": (0x073600, 0.699999988079071),
+        "sw_step_mlp_thresh_0_24": (0x073604, 0.23999999463558197),
     }
     out: dict[str, Any] = {}
     for name, (off, expected) in checks.items():
@@ -333,6 +398,86 @@ def verify_r18_and_r22_constants(
         else:
             out[name] = {"file_offset": off, "va": off + rebase_offset, "matches": False}
     return out
+
+
+def verify_pconf_table(
+    image: bytes,
+    rebase_offset: int = REBASE_OFFSET,
+) -> dict[str, Any]:
+    """Parse PCONF table entries (0x166fc0..0x167498) and verify A/B flag descriptors."""
+    expected_flags = {
+        0: "sigproc_wear_detect",
+        8: "general_ab_test",
+        9: "enable_r22_packets",
+        20: "enable_pdaf_walk_det",
+        21: "enable_maverick_model",
+        24: "enable_passive_strap_fit_gen5",
+        30: "enable_rocky2",
+    }
+    entries: list[dict[str, Any]] = []
+    for i in range(PCONF_ENTRY_COUNT):
+        off = PCONF_TABLE_FILE_OFFSET + i * PCONF_ENTRY_STRIDE
+        if off + PCONF_ENTRY_STRIDE > len(image):
+            break
+        raw_name = image[off : off + 32].split(b"\x00", 1)[0]
+        name = raw_name.decode("ascii", "replace")
+        w0, w1 = struct.unpack_from("<II", image, off + 32)
+        entries.append(
+            {
+                "index": i,
+                "ab_feature_id": i - 8 if i >= 8 else None,
+                "file_offset": off,
+                "va": off + rebase_offset,
+                "name": name,
+                "word0": w0,
+                "word1": w1,
+            }
+        )
+    by_idx = {e["index"]: e for e in entries}
+    expected_matched = all(
+        idx in by_idx and by_idx[idx]["name"] == exp_name
+        for idx, exp_name in expected_flags.items()
+    )
+    return {
+        "table_file_offset": PCONF_TABLE_FILE_OFFSET,
+        "table_va": PCONF_TABLE_FILE_OFFSET + rebase_offset,
+        "parsed_count": len(entries),
+        "expected_flags_matched": expected_matched,
+        "omitted_ab_feature_ids_in_000b1580": list(PCONF_OMITTED_FEATURE_IDS),
+        "sample_entries": [by_idx[i] for i in sorted(expected_flags) if i in by_idx],
+    }
+
+
+def verify_embedded_models(
+    image: bytes,
+    rebase_offset: int = REBASE_OFFSET,
+) -> dict[str, Any]:
+    """Verify embedded float/int8 parameter blocks for known non-sport firmware models."""
+    mlp_off = 0x162010
+    mlp_ok = False
+    if mlp_off + 24 <= len(image):
+        vals = struct.unpack_from("<6f", image, mlp_off)
+        mlp_ok = abs(vals[0] - (-6.336701)) < 1e-3 and abs(vals[1] - (-0.132917)) < 1e-3
+
+    qnn_off = 0x10B1A8
+    qnn_ok = False
+    if qnn_off + 16 <= len(image):
+        qvals = struct.unpack_from("<4f", image, qnn_off)
+        qnn_ok = abs(qvals[0] - (-1.1332254)) < 1e-4 and abs(qvals[1] - 0.4344278) < 1e-4
+
+    return {
+        "sw_step_selector_51_32_32_1": {
+            "weights_file_offset": mlp_off,
+            "weights_va": mlp_off + rebase_offset,
+            "signature_matched": mlp_ok,
+        },
+        "hr_adaptive_weight_45_15_10_10_1": {
+            "scales_file_offset": qnn_off,
+            "scales_va": qnn_off + rebase_offset,
+            "signature_matched": qnn_ok,
+        },
+        "all_verified_models_matched": mlp_ok and qnn_ok,
+    }
 
 
 def generate_ghidra_command(
@@ -365,31 +510,53 @@ def audit_firmware(
     """Execute complete read-only static verification report on Maverick 50.41.1.0."""
     raw = firmware_path.read_bytes()
     actual_sha = sha256_bytes(raw)
+    packet_census = verify_sensor_packet_census(raw)
+    indirect_blx_scan = scan_indirect_blx_sites(raw)
+    string_anchors = verify_string_anchors(raw)
+    dsp_constants = verify_r18_and_r22_constants(raw)
+    pconf_table = verify_pconf_table(raw)
+    embedded_models = verify_embedded_models(raw)
     report: dict[str, Any] = {
         "firmware_path": str(firmware_path),
         "firmware_version": "50.41.1.0",
         "rebase_offset": REBASE_OFFSET,
+        "executable_range_file_offsets": f"0x{EXECUTABLE_CODE_START_OFFSET:06x}..0x{EXECUTABLE_CODE_END_OFFSET:06x}",
+        "executable_range_vas": f"0x{EXECUTABLE_CODE_START_VA:06x}..0x{EXECUTABLE_CODE_END_VA:06x}",
+        "non_code_rodata_file_offsets": f"0x{NON_CODE_START_OFFSET:06x}..0x{NON_CODE_END_OFFSET:06x}",
         "size_bytes": len(raw),
         "size_matches": len(raw) == EXPECTED_BIN_SIZE,
         "sha256": actual_sha,
         "sha256_matches": actual_sha == EXPECTED_BIN_SHA256,
-        "packet_census": verify_sensor_packet_census(raw),
-        "string_anchors": verify_string_anchors(raw),
-        "dsp_constants": verify_r18_and_r22_constants(raw),
+        "packet_census": packet_census,
+        "indirect_blx_scan": indirect_blx_scan,
+        "string_anchors": string_anchors,
+        "dsp_constants": dsp_constants,
+        "pconf_table": pconf_table,
+        "embedded_models": embedded_models,
         "classification_boundary": {
-            "firmware_general_sport_classifier_present": False,
-            "on_band_classifiers_present": [
+            "verdict_status": "evidence_qualified_no_direct_sport_classifier_found",
+            "direct_bl_general_sport_producer_found": False,
+            "verified_models_all_non_sport": True,
+            "confirmed_non_sport_on_band_models": [
                 "ICM-45686 EDMP hardware step/gait (0..2, fallback 0xff -> R18[55] / R22 v4)",
-                "STRAP_FIT_DETECTOR XGBoost fit quality (0..3 -> 0x0af1dc / 0x0af7e0)",
-                "SLEEPFLAG 4-state motion/sleep FSM (WAKE/STILL/SLEEP/UP -> 0x0afbbc -> R18[27] bits 5..6)",
-                "Optical signal-quality 29-tree ensemble (0x0aeaec -> 0x0ad668 -> R18[32])",
-                "HR LSTM/CNN estimator (0x0babc8 <- 0x0ac6ec)",
+                "51->32->32->1 SW step-selector MLP (0x000bc030 -> R18[49:51] + R18[56]|=0x10)",
+                "45->15->10->10->1 quantized int8 HR motion-weight MLP (0x000b1234 -> HR tracker)",
+                "STRAP_FIT_DETECTOR XGBoost fit quality (0..3 -> 0x000af1dc / 0x000af7e0)",
+                "SLEEPFLAG 4-state motion/sleep FSM (WAKE/STILL/SLEEP/UP -> 0x000afbbc -> R18[27] bits 5..6)",
+                "Optical signal-quality 29-tree ensemble (0x000aeaec -> 0x000ad668 -> R18[32])",
+                "HR CNN/LSTM estimator (0x000babc8 <- 0x000ac6ec -> 0x100ae914)",
             ],
             "outbound_motion_evidence": [
-                "R18 (0x098294): HW step/cadence/gait + spectral motion feature inner[97]",
+                "R18 (0x098294): maxAdjacentMagnitudeDelta dynamic_accel_g, 100-sample gravity_g, HW/SW step+cadence+gait, spectral inner[97]",
                 "R21 (0x098694): raw 100 Hz 3-axis accel + 3-axis gyro (verified on physical MG 50.44.1.0)",
-                "R22 (0x0b17ec..0x0b1bec -> 0x0987e0): compressed IBIs, tag2 motion code, tag4 steps",
+                "R22 (0x0b17ec..0x0b1bec -> 0x0987e0): compressed IBIs, tag2 motion code, tag4 steps, tag5 PIP copy, tag6 25 Hz accel",
             ],
+            "unresolved_paths_disclosed": {
+                "indirect_blx_sites_not_exhaustively_traced": indirect_blx_scan["site_count"],
+                "pconf_feature_ids_omitted_in_000b1580": list(PCONF_OMITTED_FEATURE_IDS),
+                "installed_mg_50_44_1_0_binary_unavailable_locally": True,
+                "non_code_region_not_disassembled": f"0x{EXECUTABLE_CODE_END_OFFSET:06x}..0x{len(raw):06x}",
+            },
         },
     }
     if zbin_path is not None and zbin_path.exists():
@@ -451,12 +618,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"String anchors matched: {anchor_ok}/{len(report['string_anchors'])}")
         const_ok = sum(1 for v in report["dsp_constants"].values() if v["matches"])
         print(f"DSP constants matched:  {const_ok}/{len(report['dsp_constants'])}")
+        print(
+            f"Indirect BLX scan:      {report['indirect_blx_scan']['site_count']} candidates in "
+            f"{report['indirect_blx_scan']['scan_range_file_offsets']}"
+        )
+        print(
+            f"PCONF table matched:    {report['pconf_table']['expected_flags_matched']} "
+            f"(omitted_ids={report['pconf_table']['omitted_ab_feature_ids_in_000b1580']})"
+        )
     ok = (
         report["size_matches"]
         and report["sha256_matches"]
         and report["packet_census"]["exact_7_revision_match"]
         and all(v["matched_at_expected_offset"] for v in report["string_anchors"].values())
         and all(v["matches"] for v in report["dsp_constants"].values())
+        and report["pconf_table"]["expected_flags_matched"]
+        and report["embedded_models"]["all_verified_models_matched"]
     )
     return 0 if ok else 1
 

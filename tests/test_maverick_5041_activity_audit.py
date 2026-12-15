@@ -28,13 +28,38 @@ def _build_synthetic_firmware() -> bytearray:
         needle = spec["needle"]
         img[off : off + len(needle) + 1] = needle + b"\x00"
 
-    # Plant DSP float32 literals
+    # Plant DSP, orientation, and SW-step float32 literals
     import struct
 
     struct.pack_into("<f", img, 0x06CAB0, 1.6660000085830688)
     struct.pack_into("<f", img, 0x06CAB4, 0.6000000238418579)
     struct.pack_into("<f", img, 0x06CDD0, 573.0)
     struct.pack_into("<f", img, 0x06CDDC, 0.0)
+    struct.pack_into("<f", img, 0x05941C, 1.0 / 4096.0)
+    struct.pack_into("<f", img, 0x069684, 0.20000000298023224)
+    struct.pack_into("<f", img, 0x069688, 0.11999999731779099)
+    struct.pack_into("<f", img, 0x06968C, 0.10000000149011612)
+    struct.pack_into("<f", img, 0x073600, 0.699999988079071)
+    struct.pack_into("<f", img, 0x073604, 0.23999999463558197)
+
+    # Plant PCONF entries
+    pconf_entries = {
+        0: b"sigproc_wear_detect",
+        8: b"general_ab_test",
+        9: b"enable_r22_packets",
+        20: b"enable_pdaf_walk_det",
+        21: b"enable_maverick_model",
+        24: b"enable_passive_strap_fit_gen5",
+        30: b"enable_rocky2",
+    }
+    for idx, label in pconf_entries.items():
+        off = audit.PCONF_TABLE_FILE_OFFSET + idx * audit.PCONF_ENTRY_STRIDE
+        img[off : off + len(label) + 1] = label + b"\x00"
+
+    # Plant 51->32->32->1 & 45->15->10->10->1 parameter signatures + a BLX r3 site
+    struct.pack_into("<2f", img, 0x162010, -6.336701, -0.132917)
+    struct.pack_into("<2f", img, 0x10B1A8, -1.1332254, 0.4344278)
+    struct.pack_into("<H", img, 0x001000, 0x4798)  # BLX r3
     return img
 
 
@@ -68,6 +93,36 @@ class Maverick5041ActivityAuditTests(unittest.TestCase):
         consts = audit.verify_r18_and_r22_constants(synthetic)
         assert all(v["matches"] for v in consts.values())
 
+        pconf = audit.verify_pconf_table(synthetic)
+        assert pconf["expected_flags_matched"] is True
+
+        models = audit.verify_embedded_models(synthetic)
+        assert models["all_verified_models_matched"] is True
+
+        blx = audit.scan_indirect_blx_sites(synthetic, scan_end=0x002000)
+        assert any(s["file_offset"] == 0x001000 and s["register"] == "r3" for s in blx["sample_sites"])
+
+
+    def test_negative_fixtures_reject_tampered_bl_blx_and_pconf(self) -> None:
+        tampered = _build_synthetic_firmware()
+        # Overwrite R18 packet header BL with NOPs -> breaks exact 7 revision match
+        tampered[0x00098C62 - audit.REBASE_OFFSET : 0x00098C62 - audit.REBASE_OFFSET + 4] = b"\x00\xbf\x00\xbf"
+        census = audit.verify_sensor_packet_census(bytes(tampered))
+        assert census["exact_7_revision_match"] is False
+        assert census["total_bl_callers"] == 6
+
+        # Place 0x4798 inside second halfword of 32-bit Thumb-2 BL -> must NOT false-trigger BLX scanner
+        buf = bytearray(0x200)
+        buf[0:4] = bytes.fromhex("00f09847")  # 32-bit opcode hw1=0xF000, hw2=0x4798
+        blx = audit.scan_indirect_blx_sites(bytes(buf), scan_end=0x200)
+        assert blx["site_count"] == 0
+
+        # Corrupt PCONF entry name -> must fail expected_flags_matched
+        tampered_pconf = _build_synthetic_firmware()
+        off = audit.PCONF_TABLE_FILE_OFFSET + 21 * audit.PCONF_ENTRY_STRIDE
+        tampered_pconf[off : off + 6] = b"broken"
+        assert audit.verify_pconf_table(bytes(tampered_pconf))["expected_flags_matched"] is False
+
 
     def test_generate_ghidra_command_includes_readonly_flags(self) -> None:
         cmd = audit.generate_ghidra_command(
@@ -93,6 +148,13 @@ class Maverick5041ActivityAuditTests(unittest.TestCase):
         assert report["packet_census"]["exact_7_revision_match"] is True
         assert all(v["matched_at_expected_offset"] for v in report["string_anchors"].values())
         assert all(v["matches"] for v in report["dsp_constants"].values())
+        assert report["pconf_table"]["expected_flags_matched"] is True
+        assert report["embedded_models"]["all_verified_models_matched"] is True
+        assert report["indirect_blx_scan"]["site_count"] > 0
+        boundary = report["classification_boundary"]
+        assert boundary["verdict_status"] == "evidence_qualified_no_direct_sport_classifier_found"
+        assert boundary["direct_bl_general_sport_producer_found"] is False
+        assert "firmware_general_sport_classifier_present" not in boundary
         if "zbin" in report:
             assert report["zbin"]["size_matches"] is True
             assert report["zbin"]["sha256_matches"] is True
