@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from tools.research_activity_recofit_continuous_v330 import align, choose, TARGETS
+from tools.research_activity_recofit_continuous_v330 import align, choose, annotations, TARGETS
 
 class ContinuousTests(unittest.TestCase):
     def test_pair_and_split(self):
@@ -22,3 +22,13 @@ class ContinuousTests(unittest.TestCase):
     def test_metadata_only_disjoint(self):
         v=[{"annotations":[{"label":next(iter(TARGETS))}]}]
         self.assertEqual(choose([(1,"old",v),(2,"old",v),(3,"new",v)],{1:"old"}),[(3,v)])
+
+    def test_annotation_conflicts_are_not_negative_truth(self):
+        rec=np.empty(1,dtype=[("activityStartMatrix","O")])
+        rec[0]["activityStartMatrix"]=np.array([
+            ["non-exercise",0.,10.,"",0],
+            ["Chest Press (rack)",2.,8.,"",5],
+            ["non-exercise",10.,10.,"",0]],dtype=object)
+        self.assertEqual(annotations(rec[0]),[{"label":"Chest Press (rack)","start":2.,"end":8.,"reps":5}])
+        rec[0]["activityStartMatrix"]=np.array([["Chest Press (rack)",2.,8.,"",5],["Lateral Raise",4.,9.,"",5]],dtype=object)
+        with self.assertRaisesRegex(ValueError,"overlapping_targets"): annotations(rec[0])

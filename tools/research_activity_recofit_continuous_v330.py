@@ -83,16 +83,43 @@ def prior_subjects(path):
     return rows
 
 
-def annotations(rec):
+def annotation_census(rec, raw_labels, shapes, errors):
+    a = field(rec, "activityStartMatrix")
+    shapes[str(getattr(a, "shape", None))] += 1
+    if not isinstance(a, np.ndarray) or a.ndim != 2 or a.shape[1] != 5:
+        errors["annotation_schema"] += 1
+        return
+    for row in a:
+        try:
+            label = scalar(row[0])
+            if isinstance(label, str):
+                raw_labels[label.strip() or "(empty)"] += 1
+            else:
+                raw_labels["(non-string)"] += 1
+        except (ValueError, TypeError):
+            raw_labels["(invalid-scalar)"] += 1
+
+
+def annotations(rec, repairs=None):
+    if repairs is None:
+        repairs = Counter()
     a = field(rec, "activityStartMatrix")
     if not isinstance(a, np.ndarray) or a.ndim != 2 or a.shape[1] != 5:
-        raise ValueError("annotation schema")
+        raise ValueError("annotation_schema")
     out = []
+    canonical = {" ".join(k.split()).casefold(): k for k in TARGETS}
     for label, start, end, notes, reps in a:
         label = scalar(label)
         start, end = float(scalar(start)), float(scalar(end))
-        if not isinstance(label, str) or not label or not np.isfinite([start, end]).all() or end <= start:
-            raise ValueError("annotation value")
+        if not isinstance(label, str) or not label.strip() or not np.isfinite([start, end]).all() or end < start:
+            raise ValueError("annotation_value")
+        label = " ".join(label.split())
+        label = canonical.get(label.casefold(), label)
+        if end == start:
+            if label in TARGETS:
+                raise ValueError("zero_duration_target")
+            repairs["zero_duration_non_target"] += 1
+            continue
         n = scalar(reps)
         count = None
         if n is not None:
@@ -104,9 +131,28 @@ def annotations(rec):
                 pass
         out.append({"label": label, "start": start, "end": end, "reps": count})
     out.sort(key=lambda a: (a["start"], a["end"]))
-    if any(b["start"] < a["end"] - 1e-6 for a,b in zip(out,out[1:])):
-        raise ValueError("overlapping source annotations")
-    return out
+    # A non-exercise interval can share a boundary with an exercise. Preserve
+    # target truth, but discard any ambiguous negative-only coverage. Never
+    # turn an overlapping target interval into a confident exercise label.
+    targets = [x for x in out if x["label"] in TARGETS]
+    if any(b["start"] < a["end"] - 1e-6 for a,b in zip(targets,targets[1:])):
+        raise ValueError("overlapping_targets")
+    clean = []
+    for x in out:
+        if x["label"] in TARGETS:
+            # Conflicting exercise annotations invalidate the whole visit.
+            if any(y["label"] not in TARGETS and y["label"].casefold() != "non-exercise"
+                   and min(x["end"],y["end"])-max(x["start"],y["start"]) > 1e-6 for y in out):
+                raise ValueError("target_other_exercise_overlap")
+            clean.append(x)
+            continue
+        # Remove entire non-target intervals which overlap any other
+        # annotation, rather than fabricating negative truth.
+        if any(y is not x and min(x["end"],y["end"])-max(x["start"],y["start"]) > 1e-6 for y in out):
+            repairs["ambiguous_negative_interval_removed"] += 1
+            continue
+        clean.append(x)
+    return clean
 
 
 def align(a, g):
@@ -167,7 +213,7 @@ def export(mat_path, metadata, out):
     data=loadmat(mat_path,variable_names=["subject_data"],squeeze_me=False,struct_as_record=True)["subject_data"]
     if data.ndim!=2 or data.shape[1]!=1:
         raise ValueError("expected continuous subject_data Nx1")
-    records=[]; identities=set(); errors=Counter(); seen_old=set()
+    records=[]; identities=set(); errors=Counter(); seen_old=set(); raw_labels=Counter(); shapes=Counter(); repairs=Counter()
     for i in range(data.shape[0]):
         cell=unwrap(data[i,0])
         if not isinstance(cell,np.ndarray) or not cell.size:
@@ -180,9 +226,13 @@ def export(mat_path, metadata, out):
             if who is None: who=identity
             if identity!=who: raise ValueError("inconsistent original row identity")
             try:
-                ann=annotations(rec)
-            except (ValueError,TypeError,OverflowError):
-                errors["annotation_integrity"]+=1;continue
+                annotation_census(rec,raw_labels,shapes,errors)
+                ann=annotations(rec,repairs)
+            except (ValueError,TypeError,OverflowError) as exc:
+                reason=str(exc)
+                known={"annotation_schema","annotation_value","zero_duration_target","overlapping_targets","target_other_exercise_overlap"}
+                errors[reason if reason in known else "annotation_integrity"]+=1
+                continue
             visits.append({"visit":j,"record":rec,"annotations":ann})
         if who is None: continue
         if who in identities: raise ValueError("duplicate original subject identity")
@@ -194,9 +244,26 @@ def export(mat_path, metadata, out):
         records.append((person,who,visits))
     if seen_old!=set(previous): raise ValueError("cannot establish disjoint cohort mapping")
     chosen=choose(records,previous)
-    if not chosen: raise ValueError("no unseen target participants")
-    summary={"sourceSha256":SOURCE_SHA,"sourceBytes":SOURCE_SIZE,"sourceSubjectRows":int(data.shape[0]),"sourceIdentities":len(identities),"priorPeopleExcluded":len(seen_old),
-             "selectedPeople":len(chosen),"visits":0,"qualifiedPeople":0,"samples":{"accel":0,"gyro":0,"paired":0},"targetSets":0,"otherExerciseIntervals":0,"nonExerciseIntervals":0,"excludedVisits":dict(errors),"targetClasses":{}}
+    # Keep the original unseen-person criterion. A separate secondary arm
+    # may use prior dev subjects ONLY (never prior train or calibration).
+    # It is explicitly reused-person evidence, not independent validation.
+    mode="unseen"
+    eligible_people=sum(any(any(a["label"] in TARGETS for a in v["annotations"]) for v in vs) for _,_,vs in records)
+    raw_target_counts={k:sum(v for label,v in raw_labels.items() if " ".join(label.split()).casefold()==k.casefold()) for k in sorted(TARGETS)}
+    census={"subjectRows":int(data.shape[0]),"subjectIdentities":len(identities),
+            "previousIdentitiesVerified":len(seen_old),"validAnnotatedVisits":sum(len(vs) for _,_,vs in records),
+            "peopleWithValidTargetAnnotations":eligible_people,"annotationMatrixShapes":dict(shapes),
+            "rawTargetLabelCounts":raw_target_counts,"annotationErrors":dict(errors),"annotationRepairs":dict(repairs),
+            "rawLabelCensus":dict(raw_labels.most_common(100))}
+    print("SOURCE_CENSUS "+json.dumps(census,sort_keys=True),file=__import__("sys").stderr)
+    if not chosen:
+        mode="reused-development"
+        chosen=[(p,vs) for p,identity,vs in records if p in previous and p%5==0
+                and any(any(a["label"] in TARGETS for a in v["annotations"]) for v in vs)][:MAX_PEOPLE]
+    if not chosen:
+        raise ValueError("no valid target visits after source census")
+    summary={"sourceSha256":SOURCE_SHA,"sourceBytes":SOURCE_SIZE,"sourceSubjectRows":int(data.shape[0]),"sourceIdentities":len(identities),"priorIdentitiesVerified":len(seen_old),"priorTrainCalExcluded":sum(p%5!=0 for p in previous),
+             "cohortMode":mode,"sourceCensus":census,"selectedPeople":len(chosen),"visits":0,"qualifiedPeople":0,"samples":{"accel":0,"gyro":0,"paired":0},"targetSets":0,"otherExerciseIntervals":0,"nonExerciseIntervals":0,"excludedVisits":dict(errors),"targetClasses":{}}
     emitted=set()
     with out.open("x",encoding="utf-8") as f:
         for person,visits in chosen:
@@ -215,7 +282,7 @@ def export(mat_path, metadata, out):
                 if not runs:
                     errors["empty_sensor_pairing"]+=1;continue
                 ann=v["annotations"]
-                row={"person":person,"visit":v["visit"],"runs":runs,"annotations":ann}
+                row={"person":person,"visit":v["visit"],"cohortMode":mode,"runs":runs,"annotations":ann}
                 f.write(json.dumps(row,separators=(",",":"),allow_nan=False)+"\n")
                 emitted.add(person);summary["visits"]+=1
                 for k in n: summary["samples"][k]+=int(n[k])

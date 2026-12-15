@@ -48,17 +48,20 @@ function replayAPI(v243,v264,v324){
  }
  function evaluate(groups,visits){
    const m=v324.train(groups,labels),cal=v324.sessions(v264.streams(groups.cal),m),gates={baseline:{},rescue:v324.countGate(cal,m,labels,"rescue")};
-   const prior=new Set([...groups.train,...groups.cal,...groups.dev].map(r=>r.person)),ids=new Set();
+   const trainCal=new Set([...groups.train,...groups.cal].map(r=>r.person)),priorDev=new Set(groups.dev.map(r=>r.person)),prior=new Set([...trainCal,...priorDev]),ids=new Set();
+   let mode=null;
    const totals=by(arms,()=>null),people=new Set(),perClass=by(labels,()=>0);let count=0;
    for(const s of visits){
      const id=s.person+"/"+s.visit;
-     if(prior.has(s.person)||ids.has(id))throw Error("overlap or duplicate visit");
+     if(!["unseen","reused-development"].includes(s.cohortMode)||mode!==null&&mode!==s.cohortMode)throw Error("mixed or missing cohort mode");
+     mode=s.cohortMode;
+     if(trainCal.has(s.person)||mode==="unseen"&&prior.has(s.person)||mode==="reused-development"&&s.person%5!==0||ids.has(id))throw Error("overlap or duplicate visit");
      ids.add(id);people.add(s.person);count++;
      const r=predict(s,m,gates);for(const t of r.truth)perClass[t.label]++;
      for(const k of arms){const z=score(r,k);if(!totals[k])totals[k]=z;else for(const [key,v] of Object.entries(z))totals[k][key]+=v;}
    }
    if(!count)throw Error("empty original replay");
-   return {productionEligible:false,selectionFrozenBeforeOriginalReplay:true,people:people.size,visits:count,targetClasses:perClass,metrics:totals};
+   return {productionEligible:false,selectionFrozenBeforeOriginalReplay:true,cohortMode:mode,people:people.size,visits:count,targetClasses:perClass,metrics:totals};
  }
  return {covered,fullTruth,score,evaluate};
 }
@@ -70,7 +73,7 @@ function run(root,file){
  const p=v243.parse(read("recordings.csv","bc7179fcec292eb46aadf4d3988e07eaaa6667f8"),read("samples.csv","68ef6b4aa2d482b1c8e6d4b3cdd73fed7a5dc8d7"),v324.describe);
  assert.equal(p.samples,232046);assert.equal(p.sets,99);assert.equal(p.excluded,5);
  const visits=fs.readFileSync(file,"utf8").trim().split(/\r?\n/).map(JSON.parse);
- return {scope:"Original continuous RecoFit; previously unseen subject identities; no per-rep timing truth or native MG",...api.evaluate(p.groups,visits)};
+ return {scope:"Original continuous RecoFit; explicit unseen or reused-development cohort; no per-rep timing truth or native MG",...api.evaluate(p.groups,visits)};
 }
 module.exports={...api,run};
 if(require.main===module){if(process.argv.length!==4)throw Error("RECOFIT_ROOT PRIVATE_VISITS_JSONL");console.log(JSON.stringify(run(process.argv[2],process.argv[3]),null,2));}
