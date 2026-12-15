@@ -114,6 +114,121 @@ enum HistoricalCaptureRecovery {
         return V18Decoder.decode(bytes)
     }
 
+    private static let sequenceReplayByteLimit = 16 * 1024 * 1024
+    // END-only retries can create many short captures ahead of the original
+    // complete bursts. Retain the byte budget while looking past those files.
+    private static let sequenceReplayCaptureLimit = 256
+
+    private static func readSequenceCapture(
+        directory: URL, filename: String, maxBytes: Int, registeredSize: Int64? = nil
+    ) throws -> Data? {
+        guard filename.hasSuffix("." + CaptureRecord.fileExtension),
+              filename == URL(fileURLWithPath: filename).lastPathComponent else { return nil }
+        let file = directory.appendingPathComponent(filename)
+        guard let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size > 0, size <= maxBytes,
+              registeredSize == nil || registeredSize == 0 || registeredSize == Int64(size),
+              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let bytes = try handle.read(upToCount: size), bytes.count == size else { return nil }
+        return bytes
+    }
+
+    /// Search already attributed captures for gap candidates without importing
+    /// rows or trusting decoded mirrors. SQLite separately compares every field.
+    static func sequenceCandidates(
+        directory: URL, inventory: [HistoryDatabase.CaptureInventoryEntry],
+        receipt: HistoryBurstReceipt
+    ) throws -> Set<Data> {
+        var remaining = sequenceReplayByteLimit
+        var candidates = Set<Data>()
+        for entry in inventory.lazy.filter({
+            $0.source == receipt.device && $0.sourceConfidence == "explicit_runtime" &&
+            $0.filename != receipt.capture && $0.filename.hasSuffix("." + CaptureRecord.fileExtension)
+        }).prefix(sequenceReplayCaptureLimit) {
+            guard remaining > 0 else { break }
+            guard let bytes = try readSequenceCapture(directory: directory, filename: entry.filename,
+                                                      maxBytes: remaining, registeredSize: entry.fileSize)
+            else { continue }
+            remaining -= bytes.count
+            candidates.formUnion(sequenceCandidates(in: bytes, gaps: receipt.gaps))
+        }
+        return candidates
+    }
+
+    static func containsBurstReceipt(directory: URL, receipt: HistoryBurstReceipt) throws -> Bool {
+        guard let bytes = try readSequenceCapture(directory: directory, filename: receipt.capture,
+                                                   maxBytes: sequenceReplayByteLimit) else { return false }
+        return containsBurstReceipt(in: bytes, receipt: receipt)
+    }
+
+    static func containsBurstReceipt(in bytes: Data, receipt: HistoryBurstReceipt) -> Bool {
+        var found = false
+        scanVerifiedBursts(in: bytes) { end, transport in
+            found = end == receipt.end && transport.frameDigests == receipt.frameDigests
+            return !found
+        }
+        return found
+    }
+
+    static func sequenceCandidates(in bytes: Data, gaps: [UInt32: HistorySequenceWindow]) -> Set<Data> {
+        var candidates = Set<Data>()
+        scanVerifiedBursts(in: bytes) { _, transport in
+            for payload in transport.v18Frames {
+                guard let header = V18Decoder.header(of: Array(payload)),
+                      gaps[header.recordIndex]?.matchesArchive(unix: Int(header.unix), subsecQ15: header.subsecQ15) == true else { continue }
+                candidates.insert(payload)
+            }
+            return true
+        }
+        return candidates
+    }
+
+    private static func scanVerifiedBursts(
+        in bytes: Data, visit: (Data, HistoryBurstFrameAccounting.Evidence) -> Bool
+    ) {
+        guard bytes.starts(with: CaptureRecord.fileHeader) else { return }
+        var offset = CaptureRecord.fileHeader.count
+        let reassembler = FrameReassembler()
+        var accounting = HistoryBurstFrameAccounting()
+        var clean = false
+        while offset < bytes.endIndex {
+            guard case .entry(let record) = CaptureRecord.read(bytes, at: &offset) else { return }
+            // Data notifications contain the original wire bytes. Mirrors,
+            // control traffic and capture markers cannot establish membership.
+            guard record.kind == .chunk, record.channel.lowercased() == "fd4b0005-cce1-4033-93ce-002d5875f58a"
+            else { continue }
+            let previousDropped = reassembler.droppedBytes
+            let frames = reassembler.feed(record.payload,
+                now: Date(timeIntervalSinceReferenceDate: Double(record.elapsedTicks) / 10_000))
+            let chunkClean = previousDropped == reassembler.droppedBytes
+            if !chunkClean { clean = false }
+            for frame in frames {
+                if frame.count >= 3, frame[0] == BandPacket.metadata {
+                    switch frame[2] {
+                    case BandPacket.historyStart:
+                        accounting.begin()
+                        clean = chunkClean
+                    case BandPacket.historyEnd:
+                        let transport = accounting.seal()
+                        let end = Data(frame)
+                        if clean, transport.hasScopedBurst, transport.unclassifiedFrames == 0,
+                           let count = HistoryBurstReceipt.frameCount(in: end),
+                           count > 0, transport.total == count, transport.distinctFrames == count,
+                           !visit(end, transport) { return }
+                        clean = false
+                    default: break
+                    }
+                } else if accounting.observe(frame, onDataCharacteristic: true),
+                          frame.first == BandPacket.historicalData,
+                          !HistoryDatabase.isPersistableRevisionFrame(frame) {
+                    clean = false
+                }
+            }
+        }
+    }
+
     private static func decodeHex(_ hex: String) -> [UInt8]? {
         // V20 optical buffers are 2,128 bytes (4,256 hex chars); 8,192 allows all known Gen5 records safely.
         guard hex.count <= 8192, hex.count.isMultiple(of: 2) else { return nil }
@@ -320,6 +435,7 @@ enum HistoricalCaptureRecovery {
                                   budget: ReplayBudget = .unbounded,
                                   scope: ReplayScope = .all,
                                   rebuildOpticalBeforeReturn: Bool = true,
+                                  adaptiveBatching: Bool = false,
                                   sourceResolver: (String) -> String? = { CaptureSourceRegistry.source(for: $0) },
                                   shouldContinue: () -> Bool = { true }) throws -> ReplayAudit {
         let manager = FileManager.default
@@ -333,7 +449,9 @@ enum HistoricalCaptureRecovery {
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         let files = try manager.contentsOfDirectory(at: directory,
             includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
-        let limit = min(4096, max(1, batchSize))
+        var sizer = AdaptiveBatchSizer(initial: min(4096, max(1, batchSize)), maximum: 4096,
+                                       enabled: adaptiveBatching)
+        var limit = sizer.size
         let passStart = Date()
 
         func signature(size: Int, modified: Date) -> String {
@@ -682,6 +800,8 @@ enum HistoricalCaptureRecovery {
                 if let finalStatus { checkpoint.status = finalStatus }
 
                 do {
+                    let began = ProcessInfo.processInfo.systemUptime
+                    let flushed = batch.count
                     let result = try database.commitReplayBatchAtomically(
                         v18Samples: batch,
                         revisionSource: resolvedSource,
@@ -689,6 +809,8 @@ enum HistoricalCaptureRecovery {
                         inventoryCheckpoint: checkpoint,
                         completionMetaKeys: completionMetaKeys
                     )
+                    sizer.record(count: flushed, seconds: ProcessInfo.processInfo.systemUptime - began)
+                    limit = sizer.size
                     totalSamplesRecovered += batch.count
                     totalRevisionsRecovered += result.revisionOutcome.structurallyValidRecords
                     totalAttempted += result.revisionOutcome.attemptedRecords
@@ -811,9 +933,12 @@ enum HistoricalCaptureRecovery {
                     let trailingFrames = decodedFrames(in: pending, reassemblers: &reassemblers,
                                                        requireWireCRCForRevisions: ownerConfirmed)
                     let trimmedPending = pending.filter { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A }
-                    hadTruncatedTrailingLine = !trimmedPending.isEmpty && trailingFrames.isEmpty
+                    hadTruncatedTrailingLine = !trimmedPending.isEmpty
+                        && (try? JSONSerialization.jsonObject(with: pending)) == nil
                     accept(trailingFrames)
-                    promoteSafeCounters()
+                    if !hadTruncatedTrailingLine && reassemblers.values.allSatisfy({ $0.pending == 0 }) {
+                        promoteSafeCounters()
+                    }
                 }
             }
             // A valid final JSON mirror/marker need not produce a frame.
@@ -823,7 +948,10 @@ enum HistoricalCaptureRecovery {
             let ownerWireIncomplete = ownerConfirmed && (
                 ownerTrailingJSONInvalid || reassemblers.values.contains { $0.pending != 0 }
             )
-            let replayIncomplete = ownerConfirmed ? ownerWireIncomplete : hadTruncatedTrailingLine
+            // An open fragment is not a completed file. Resume at the last
+            // durable boundary where every channel's reassembler was empty.
+            let fragmentOpen = !compact && reassemblers.values.contains { $0.pending != 0 }
+            let replayIncomplete = hadTruncatedTrailingLine || fragmentOpen || ownerWireIncomplete
             if replayIncomplete { partialFiles.append(filename) }
             if sawUntaggedNonV18Revision || currentEntry.unattributedRecords > 0 || pendingUnattributedSafe > 0 {
                 skippedUntaggedFiles.append(filename)
@@ -835,7 +963,7 @@ enum HistoricalCaptureRecovery {
             let afterSize = after.fileSize ?? Int(candidate.fileSize)
             let afterMod = after.contentModificationDate ?? candidate.modified
             let unchanged = signature(size: afterSize, modified: afterMod) == candidate.fingerprint
-            let fileStable = unchanged && (!compact || !hadTruncatedTrailingLine)
+            let fileStable = unchanged && !replayIncomplete
             if !unchanged && !replayIncomplete {
                 partialFiles.append(filename)
             }

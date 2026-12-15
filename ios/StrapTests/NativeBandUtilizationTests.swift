@@ -211,6 +211,87 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(deep.v26Frames, 1)
     }
 
+    func testFirmwareR22FieldsReachNativeDrainDiagnostics() throws {
+        func frame(_ tag: UInt8, _ unix: UInt8, _ index: UInt8 = 0) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 176)
+            bytes[0] = 0x2F
+            bytes[1] = 22
+            bytes[3] = index
+            bytes[7] = unix
+            bytes[13] = tag
+            return bytes
+        }
+        var deep = NativeDeepTelemetry()
+        var accel = frame(6, 100, 2)
+        accel[15] = 0xEF
+        accel[16] = 0xBE
+        accel[17] = 0xA2
+        accel.replaceSubrange(168..<176, with: [4, 9, 21, 0xAB, 0xFE, 0, 0xA5, 0x5A])
+        XCTAssertTrue(deep.ingest(accel))
+        let observed = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(observed.unix, 100)
+        XCTAssertEqual(observed.fields.prefixHalfwordRaw, 0xBEEF)
+        XCTAssertEqual(observed.fields.axisActivityCountersRaw, [4, 9, 21])
+        XCTAssertEqual(observed.fields.opaqueTail, [0xA5, 0x5A])
+
+        // Replay or an older record counts as an observation, not the newest metadata.
+        var older = accel
+        older[7] = 99
+        older[173] = 0xAB
+        older[168] = 99
+        XCTAssertTrue(deep.ingest(older))
+        older[7] = 100
+        older[3] = 1
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 3)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Equal-key contradictory replay is not a newer observation.
+        older[3] = 2
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Band fractional time wins over a lower record index in the same second.
+        var later = accel
+        later[11] = 1
+        later[3] = 1
+        later[168] = 42
+        XCTAssertTrue(deep.ingest(later))
+        let latest = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(latest.subsecQ15, 1)
+        XCTAssertEqual(latest.fields.axisActivityCountersRaw, [42, 9, 21])
+
+        // A newer optical tag must not erase the independent tag-6 observation.
+        var optical = frame(3, 101)
+        optical[65] = 0xFF
+        optical[66] = 0x7F
+        optical[117] = 0x01
+        XCTAssertTrue(deep.ingest(optical))
+        XCTAssertEqual(deep.tagged?.tag, 3)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, latest)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3WriterCandidateSamples, 48)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenNonzeroWords, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 1)
+        // The primary writer-prefix view excludes the unwritten word;
+        // the historical interpretation remains available as raw evidence.
+        let decoded = try XCTUnwrap(Gen5V22Record.decode(optical))
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.unassignedTrailingWordRaw }, [0x7FFF, 0x0001])
+        XCTAssertEqual(decoded.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
+        XCTAssertEqual(decoded.legacyTag3Windows?.first?.deltas.last, Int16.max)
+        optical[14] = 1
+        XCTAssertTrue(deep.ingest(optical))
+        XCTAssertEqual(deep.unknownV22Frames, 1)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
+        XCTAssertFalse(deep.ingest(Array(accel.dropLast())))
+        XCTAssertEqual(deep.v22Frames, 7)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 5)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 3)
+        XCTAssertNil(V18Decoder.decode(accel))
+    }
+
     func testDeepWaveformAndMotionFeatures() throws {
         var v26 = [UInt8](repeating: 0, count: 76)
         v26[0] = 0x2F; v26[1] = 26; v26[15] = 100
@@ -295,7 +376,8 @@ final class NativeBandUtilizationTests: XCTestCase {
         bytes[19] = 0xFF; bytes[20] = 0x7F
         let dual = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
         XCTAssertEqual(dual.windows.map(\.firstADC), [10, 20])
-        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [25, 25])
+        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertEqual(dual.windows.map(\.unassignedTrailingWordRaw), [0, 0])
         XCTAssertEqual(dual.windows[0].firstAmbiguousIndex, 1)
         bytes[13] = 5; bytes[15] = 42; bytes[23] = 8; bytes[81] = 1; bytes[143] = 99
         let pip = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
@@ -322,7 +404,8 @@ final class NativeBandUtilizationTests: XCTestCase {
             }
             let zero = Array(repeating: 0.0, count: 100)
             return Gen5IMUBuffer(version: 21, recordIndex: second, unix: second, rawSubsecond: 0,
-                                 accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                                 accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                                 rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0], gyroPrefix: []))
         }
         var rhythm = IMURhythmWindow()
         for second in 0..<5 { rhythm.ingest(block(UInt32(second))) }
@@ -340,7 +423,8 @@ final class NativeBandUtilizationTests: XCTestCase {
     }
 
     func testV26ShadowPulseRequiresContinuousClean25HzBlocks() throws {
-        func record(_ second: UInt32, flags: Int = 0x80, clipped: Bool = false) -> Gen5V26Record {
+        func record(_ second: UInt32, flags: Int = 0x80, clipped: Bool = false,
+                    burst: UInt16 = 0, state: UInt16 = 0) -> Gen5V26Record {
             let codes = (0..<25).map { i -> Int32 in
                 let time = Double(second) + Double(i) / 25
                 return Int32((1000 * sin(2 * Double.pi * 1.25 * time)).rounded())
@@ -349,9 +433,9 @@ final class NativeBandUtilizationTests: XCTestCase {
             for i in 1..<codes.count { deltas.append(Int16(codes[i] - codes[i - 1])) }
             if clipped { deltas[0] = Int16.max }
             return Gen5V26Record(header: BandRecordHeader(version: 26, flags: flags,
-                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: 0,
+                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: burst,
                 firstSampleADC: codes[0], opticalDeltas: deltas,
-                channelStateWord: 0, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
+                channelStateWord: state, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
         }
         var evidence = V26PulseEvidence()
         for i in 0..<7 { evidence.ingest(record(UInt32(i))) }
@@ -364,10 +448,30 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNil(evidence.candidate)
         for i in 9...16 { evidence.ingest(record(UInt32(i), flags: 0)) }
         XCTAssertNil(evidence.candidate)
+
+        // A continuous synthetic waveform must not bridge acquisition identity.
+        var wrapped = V26PulseEvidence()
+        var changedState = V26PulseEvidence()
+        for i in UInt32(0)..<8 {
+            wrapped.ingest(record(i, burst: UInt16.max))
+            changedState.ingest(record(i, state: 1))
+        }
+        XCTAssertNotNil(wrapped.candidate)
+        XCTAssertNotNil(changedState.candidate)
+        for i in UInt32(8)..<15 {
+            wrapped.ingest(record(i, burst: 0))
+            changedState.ingest(record(i, state: 2))
+            XCTAssertNil(wrapped.candidate)
+            XCTAssertNil(changedState.candidate)
+        }
+        wrapped.ingest(record(15, burst: 0))
+        changedState.ingest(record(15, state: 2))
+        XCTAssertEqual(try XCTUnwrap(wrapped.candidate).bpm, 75, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(changedState.candidate).bpm, 75, accuracy: 2)
     }
 
     func testV26RespiratoryEvidenceRequiresCleanFullBurst() throws {
-        func block(_ second: UInt32, moving: Bool = false) -> Gen5V26Record {
+        func block(_ second: UInt32, moving: Bool = false, burst: UInt16 = 0) -> Gen5V26Record {
             let modulation = sin(2 * Double.pi * Double(second) / 4)
             let baseline = 5000 + 200 * modulation
             let amplitude = 1000 + 300 * modulation
@@ -378,7 +482,7 @@ final class NativeBandUtilizationTests: XCTestCase {
             var deltas: [Int16] = []
             for j in 1..<codes.count { deltas.append(Int16(codes[j] - codes[j - 1])) }
             return Gen5V26Record(header: BandRecordHeader(version: 26, flags: 0x80,
-                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: 0,
+                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: burst,
                 firstSampleADC: codes[0], opticalDeltas: deltas, accelDeltaG: moving ? 1 : 0.01,
                 channelStateWord: 0, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
         }
@@ -393,6 +497,16 @@ final class NativeBandUtilizationTests: XCTestCase {
         for i in 41..<79 { evidence.ingest(block(UInt32(i))) }
         evidence.ingest(block(80))
         XCTAssertNil(evidence.candidate)
+
+        var acquisition = V26RespiratoryEvidence()
+        for i in UInt32(0)..<20 { acquisition.ingest(block(i, burst: 7)) }
+        for i in UInt32(20)..<59 { acquisition.ingest(block(i, burst: 8)) }
+        XCTAssertEqual(acquisition.attemptedBursts, 0)
+        XCTAssertNil(acquisition.candidate)
+        XCTAssertEqual(acquisition.resetCounters.channelOrConfigChangeResets, 1)
+        acquisition.ingest(block(59, burst: 8))
+        XCTAssertEqual(acquisition.attemptedBursts, 1)
+        XCTAssertEqual(try XCTUnwrap(acquisition.candidate).breathsPerMinute, 15, accuracy: 0.01)
     }
 
     func testDedicatedIMUCountsDoNotReadPaddingOrTrailer() throws {
@@ -508,7 +622,9 @@ final class NativeBandUtilizationTests: XCTestCase {
         let one = Array(repeating: 1.0, count: 100)
         func block(_ unix: UInt32, index: UInt32? = nil) -> Gen5IMUBuffer {
             Gen5IMUBuffer(version: 21, recordIndex: index ?? unix, unix: unix, rawSubsecond: 0,
-                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                          rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0],
+                                             gyroPrefix: [100, 0, 100, 0, 5, 2, 0, 0, 0, 0, 0, 0]))
         }
         let samples = (100..<400).map { sec in
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: UInt32(sec),
@@ -967,6 +1083,46 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertTrue(relaunched.nativeDeepTelemetry.hasAnyRecords)
     }
 
+    func testBandLinkEmptyCompletionWaitsForRawFlushAndNeverTrimsHistory() throws {
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletionValue = defaults.object(forKey: completionKey)
+        let previousIncompleteValue = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletionValue, forKey: completionKey)
+            defaults.set(previousIncompleteValue, forKey: incompleteKey)
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BandLinkEmpty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.json"))
+        let previousCompletion = band.lastHistorySyncAt
+        var backgroundResult: Bool?
+        var completionCount = 0
+        band.setBackgroundSyncCompletionForTesting {
+            completionCount += 1
+            backgroundResult = $0
+        }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        XCTAssertNil(backgroundResult)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertEqual(band.historySyncPresentation, .validating)
+        XCTAssertTrue(waitUntil { backgroundResult != nil })
+        // Without connected hardware, correlated zero-backlog range evidence,
+        // and a recent durable archive frontier, empty completion must NOT
+        // confirm the archive as up to date.
+        XCTAssertEqual(backgroundResult, false)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+    }
+
     func testBandLinkRevisionPersistenceFailureWithholdsAckRetainsFramesAcrossNewDrainAndCommitsOnRetry() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevFail-\(UUID().uuidString)")
         let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
@@ -1005,8 +1161,17 @@ final class NativeBandUtilizationTests: XCTestCase {
         // Unblock SQLite and retry archive persistence.
         try FileManager.default.removeItem(at: sqliteURL)
         var retryDone = false
-        band.retryArchivePersistenceForTesting { retryDone = true }
+        var retryCompletions = 0
+        band.retryArchivePersistenceForTesting {
+            retryCompletions += 1
+            retryDone = true
+        }
         XCTAssertTrue(waitUntil { retryDone && !band.hasPendingRevisionEntriesForTesting })
+        XCTAssertEqual(retryCompletions, 1)
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Local retry after a new drain must not authorize trim of the failed burst"
+        )
 
         let db = try HistoryDatabase(url: sqliteURL)
         let counts = try db.revisionEvidenceCounts(source: "BAND-FAIL-A")

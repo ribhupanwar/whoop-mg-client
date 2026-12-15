@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
+from whoop.accuracy.v18_writer_evidence import SOURCE_IMAGE_SHA256, accumulate_writer_evidence
 
 # Full fixed-layout census; unlabelled bytes remain opaque.
 OFFSETS = tuple(range(112))
@@ -67,6 +68,7 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
     if len(inner) != 112 or inner[:2] != b"\x2f\x12":
         return
     counts["v18_occurrences"] += 1
+    accumulate_writer_evidence(inner, counts)
     for name, a, b in (
         ("b24_b28_bit6", (inner[24] >> 6) & 1, (inner[28] >> 6) & 1),
         ("b25_b73_bit0", inner[25] & 1, inner[73] & 1),
@@ -346,6 +348,8 @@ def audit_archive(path):
                 histograms[offset].update(result.histograms[offset])
     return {
         "scope": "ZIP JSONL and compact members; verified wire occurrences only",
+        "static_writer_reference": {"firmware": "50.41.1.0", "sha256": SOURCE_IMAGE_SHA256,
+                                    "comparison_only": True, "record_provenance_verified": False},
         "totals": dict(totals),
         "firmware_marker_cohorts": {key: dict(value) for key, value in sorted(cohorts.items())},
         "target_byte_histograms": {str(k): dict(v) for k, v in histograms.items()},

@@ -182,7 +182,7 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertEqual(s.status_word, 0x0B40)
         self.assertEqual(s.status_word_1, 0x0C01)
         self.assertEqual(s.status_word_2, 0x0C06)
-        self.assertFalse(s.optical_saturated)
+        self.assertIsNone(s.optical_saturated)
         self.assertEqual(s.strap_fit_state_raw, 0)
         self.assertEqual(s.primary_flags_raw, 1)
 
@@ -193,6 +193,60 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertTrue(s2.optical_saturated)
         self.assertEqual(s2.strap_fit_state_raw, 1)
         self.assertEqual(s2.primary_flags_raw, 2)
+
+    def test_v18_optical_status_all_channels_and_missing_words(self):
+        from dataclasses import replace
+        sample = decode_v18(REAL_V18)
+        self.assertIsNone(sample.optical_saturated)
+        self.assertEqual([w.writer_non_reporting_pattern_compatible for w in sample.optical_status_words], [False, True, True])
+        self.assertIs(replace(sample, status_word_1=0x0B01, status_word_2=0x0B06).optical_saturated, False)
+        self.assertEqual([w.channel_index for w in sample.optical_status_words], [0, 1, 2])
+        self.assertEqual(sample.optical_status_words[2].auxiliary_bits_raw, 1)
+        self.assertEqual(sample.optical_status_words[0].led_current_index_raw, 11)
+        for offset in (67, 69, 71):
+            data = bytearray(REAL_V18)
+            original = struct.unpack_from("<H", data, offset)[0]
+            struct.pack_into("<H", data, offset, original | 0x2000)
+            self.assertTrue(decode_v18(bytes(data)).optical_saturated)
+        self.assertIsNone(replace(sample, status_word=None).optical_saturated)
+        self.assertIsNone(replace(sample, status_word_1=0x0C00).optical_saturated)
+        self.assertTrue(replace(sample, status_word=None, status_word_1=0x2C01).optical_saturated)
+        self.assertIsNone(replace(sample, status_word=65536).optical_saturated)
+
+    def test_v18_writer_optical_groups_and_quantization(self):
+        from whoop.records import V18OpticalStatusWord, V18OpticalMeanQuantization
+        word = V18OpticalStatusWord(0xAB90)
+        self.assertEqual((word.writer_bits_4_to_5_raw, word.writer_bits_6_to_7_raw,
+                          word.agc_offset_index_raw), (1, 2, 9))
+        for raw in (0xC00, 0xC01, 0xC02, 0xC06):
+            self.assertTrue(V18OpticalStatusWord(raw).writer_non_reporting_pattern_compatible)
+        for raw in (0xC03, 0xC04, 0xC05, 0xC0A, 0xC42, 0x2C06):
+            self.assertFalse(V18OpticalStatusWord(raw).writer_non_reporting_pattern_compatible)
+        for code in range(1, 255):
+            q = V18OpticalMeanQuantization(code)
+            self.assertEqual((q.source_lower_inclusive, q.source_upper_exclusive),
+                             (code / 8, (code + 1) / 8))
+        self.assertIsNone(V18OpticalMeanQuantization(0).source_lower_inclusive)
+        self.assertEqual(V18OpticalMeanQuantization(0).source_upper_exclusive, 0.125)
+        self.assertEqual(V18OpticalMeanQuantization(255).source_lower_inclusive, 31.875)
+        self.assertIsNone(V18OpticalMeanQuantization(255).source_upper_exclusive)
+        for code in (-1, 256, None, True):
+            with self.assertRaises(ValueError):
+                V18OpticalMeanQuantization(code)
+        data = bytearray(REAL_V18)
+        data[98:100] = bytes([0, 255])
+        decoded = decode_v18(bytes(data))
+        self.assertEqual(decoded.writer_mean_b_quantization.raw_code, 0)
+        self.assertEqual(decoded.writer_mean_a_quantization.raw_code, 255)
+
+    def test_v18_packed_cardiac_state_preserves_unmapped_bits(self):
+        data = bytearray(REAL_V18)
+        struct.pack_into("<H", data, 26, 0xC123)
+        sample = decode_v18(bytes(data))
+        self.assertEqual(sample.packed_cardiac_state_word_raw, 0xC123)
+        self.assertEqual(sample.mirrored_band_state_raw, 2)
+        self.assertEqual(sample.unmapped_cardiac_word_low13_raw, 0x123)
+        self.assertEqual(sample.cardiac_word_high_bit_raw, 1)
 
     def test_v26_firmware_32bit_sign_extension_and_corrupt_upper12_rejection(self):
         # 32-bit sign-extended negative anchor from genuine Gen5 firmware (upper12 == 0xFFF)
@@ -276,8 +330,34 @@ class TestExtendedHistoricalDecoders(unittest.TestCase):
         self.assertFalse(pkt16.is_live)
         self.assertEqual(pkt16.samples[0].code, -1)
         self.assertEqual(pkt16.samples[0].flags_and_reserved, 0xA4)
+        self.assertFalse(pkt16.samples[0].sample_flag6_raw)
+        self.assertTrue(pkt16.samples[0].lead_state_flag7_raw)
+        self.assertEqual(pkt16.samples[0].reserved_bits_raw, 0x24)
         self.assertEqual(pkt16.lead_i, (321,))
         self.assertEqual(pkt16.lead_q, (-654,))
+
+    def test_r16_flags_preserve_sample_and_shared_state_bits(self):
+        inner = bytearray(1572)
+        inner[0:2] = b"\x2b\x10"
+        inner[14] = 0xaf
+        struct.pack_into("<H", inner, 21, 0xffff)
+        struct.pack_into("<H", inner, 24, 4)
+        for index, flags in enumerate((0, 0x40, 0x80, 0xc0)):
+            inner[26+3*index:29+3*index] = bytes((flags | 0x17, 0xff, 0xff))
+        packet = decode_r16(bytes(inner))
+        self.assertIsNotNone(packet)
+        self.assertEqual([sample.code for sample in packet.samples], [-1]*4)
+        self.assertEqual([sample.sample_flag6_raw for sample in packet.samples],
+                         [False, True, False, True])
+        self.assertEqual([sample.lead_state_flag7_raw for sample in packet.samples],
+                         [False, False, True, True])
+        self.assertEqual([sample.reserved_bits_raw for sample in packet.samples], [0x14]*4)
+        self.assertTrue(packet.status.entered_state_one_bit_raw)
+        self.assertTrue(packet.status.state_one_bit_raw)
+        self.assertTrue(packet.status.one_to_two_transition_bit_raw)
+        self.assertTrue(packet.status.presence_bit_raw)
+        self.assertEqual(packet.status.state_reserved_bits_raw, 0xa0)
+        self.assertIsNone(packet.status.variability_raw)
 
 
 if __name__ == "__main__":

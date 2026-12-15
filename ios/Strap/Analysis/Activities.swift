@@ -418,6 +418,10 @@ enum ActivityMotionIntelligence {
         let imuPairedSeconds: Int
         let profile: MotionProfile
         let confidence: FeatureConfidence
+        // Optional for decoding older assessments; not activity scoring inputs.
+        var v21QualifiedAccelerationSeconds: Int? = nil
+        var v21MagnitudeVariationG: Double? = nil
+        var v21AdjacentChangeRMSG: Double? = nil
     }
 
     struct Report: Equatable {
@@ -465,7 +469,9 @@ enum ActivityMotionIntelligence {
                 return .sedentaryOrPostural
             }()
             let confidence: FeatureConfidence = {
-                if query.imuSecondCount >= 60 && query.meanHRBPM.value != nil { return .high }
+                // Retain the existing 60-second threshold, but require
+                // actual simultaneous valid HR and IMU support.
+                if query.pairedSecondCount >= 60 { return .high }
                 if query.imuSecondCount > 0 || query.v22MovementG.value != nil { return .moderate }
                 return query.meanHRBPM.value != nil ? .low : .unavailable
             }()
@@ -481,7 +487,10 @@ enum ActivityMotionIntelligence {
                 motionArtifactFraction: query.motionArtifactFraction,
                 imuPairedSeconds: query.pairedSecondCount,
                 profile: profile,
-                confidence: confidence
+                confidence: confidence,
+                v21QualifiedAccelerationSeconds: query.independentAccelerationSeconds,
+                v21MagnitudeVariationG: query.meanMagnitudeVariationG,
+                v21AdjacentChangeRMSG: query.meanAdjacentChangeRMSG
             ))
         }
 
@@ -490,9 +499,9 @@ enum ActivityMotionIntelligence {
         var imuSleepQuiescent = 0
         for sleep in sleepSessions where sleep.endUnix > sleep.startUnix {
             for unix in sleep.startUnix..<sleep.endUnix {
-                if let imu = provider.imuByUnix[unix] {
+                if let acceleration = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG {
                     imuSleepTotal += 1
-                    if imu.centeredAccelerationRMSG <= 0.025 {
+                    if acceleration <= 0.025 {
                         imuSleepQuiescent += 1
                     }
                 }

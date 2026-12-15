@@ -121,6 +121,108 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(quality.validSampleFraction, 1)
     }
 
+    func testLiveV20ExplicitRouteAndSeparateQualityEvidence() throws {
+        var wire = [UInt8](repeating: 0, count: 2128)
+        wire[0] = 0x2B
+        wire[1] = 20
+        wire[15] = 25
+        wire[18] = 25
+        wire[19] = 1
+        wire[20] = 100
+        for i in 0..<25 { wire[39 + 4 * i] = UInt8(i) }
+        let live = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertNil(Gen5V20Record.decode(wire))
+        XCTAssertEqual(live.blocks[0].detectorA.samples.count, 25)
+        XCTAssertTrue(live.hasCleanDriven25HzChannel)
+        var history = wire
+        history[0] = 0x2F
+        XCTAssertNil(Gen5V20Record.decodeLive(history))
+        XCTAssertEqual(Gen5V20Record.decode(history), live)
+        var tooMany = wire
+        tooMany[18] = 51
+        XCTAssertNil(Gen5V20Record.decodeLive(tooMany))
+        XCTAssertNil(Gen5V20Record.decodeLive(Array(wire.dropLast())))
+        var wrongRevision = wire
+        wrongRevision[1] = 21
+        XCTAssertNil(Gen5V20Record.decodeLive(wrongRevision))
+        var diagnostics = RawPipelineDiagnostics()
+        XCTAssertNil(diagnostics.liveOpticalEvidence)
+        diagnostics.recordLiveOptical(live)
+        XCTAssertEqual(diagnostics.decodedByRoute["type43_v20"], 1)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.quality.declaredSamples, 50)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.cleanDriven25HzFrames, 1)
+        XCTAssertNotEqual(diagnostics.diagnoseRawIMUPipeline(), .observed)
+        let encoded = try JSONEncoder().encode(diagnostics)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self, from: encoded), diagnostics)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "liveOpticalEvidence")
+        XCTAssertNil(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONSerialization.data(withJSONObject: legacy)).liveOpticalEvidence)
+    }
+
+    func testLiveV20CoverageSeparatesDrivenBlocksFromDarkControlAndLegacyTotals() throws {
+        var wire = [UInt8](repeating: 0, count: 2128)
+        wire[0] = 0x2B
+        wire[1] = 20
+        wire[15] = 25
+        // Synthetic layout matching the observed three populated groups.
+        // Raw personal ADC samples are not copied into fixtures.
+        for block in [0, 3, 4] {
+            let start = 17 + 422 * block
+            wire[start + 1] = 25
+            wire[start + 3] = block == 3 ? 0 : 100
+            for i in 0..<25 {
+                wire[start + 22 + i * 4] = UInt8(100 + i)
+                wire[start + 222 + i * 4] = UInt8(200 + i)
+            }
+        }
+        // One detector rails; its paired detector remains qualified.
+        wire.replaceSubrange(239..<243, with: [0xFF, 0xFF, 0x07, 0])
+        let driven = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertEqual(driven.clean25HzCoverage.drivenSlots, 3)
+        XCTAssertEqual(driven.clean25HzCoverage.drivenBlocks, 2)
+        XCTAssertEqual(driven.clean25HzCoverage.darkSlots, 2)
+        XCTAssertTrue(driven.hasCleanDriven25HzChannel)
+
+        var diagnostics = RawPipelineDiagnostics()
+        diagnostics.recordLiveOptical(driven)
+        wire[17 + 422 * 4 + 3] = 0
+        let oneBlock = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertEqual(oneBlock.clean25HzCoverage.drivenBlocks, 1)
+        diagnostics.recordLiveOptical(oneBlock)
+        wire[17 + 3] = 0
+        let darkOnly = try XCTUnwrap(Gen5V20Record.decodeLive(wire))
+        XCTAssertFalse(darkOnly.hasCleanDriven25HzChannel)
+        XCTAssertEqual(darkOnly.clean25HzCoverage.darkSlots, 5)
+        diagnostics.recordLiveOptical(darkOnly)
+        wire[15] = 50
+        diagnostics.recordLiveOptical(try XCTUnwrap(Gen5V20Record.decodeLive(wire)))
+
+        let evidence = try XCTUnwrap(diagnostics.liveOpticalEvidence)
+        let coverage = try XCTUnwrap(evidence.slotCoverage)
+        XCTAssertEqual(coverage.observedFrames, 4)
+        XCTAssertEqual(coverage.frames25Hz, 3)
+        XCTAssertEqual(coverage.cleanDrivenSlots, 4)
+        XCTAssertEqual(coverage.cleanDarkSlots, 11)
+        XCTAssertEqual(coverage.framesWithTwoDrivenBlocks, 1)
+        XCTAssertEqual(evidence.cleanDriven25HzFrames, 2)
+        let encoded = try JSONEncoder().encode(diagnostics)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self, from: encoded), diagnostics)
+
+        var oldJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var oldOptical = try XCTUnwrap(oldJSON["liveOpticalEvidence"] as? [String: Any])
+        oldOptical.removeValue(forKey: "slotCoverage")
+        oldJSON["liveOpticalEvidence"] = oldOptical
+        var restored = try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONSerialization.data(withJSONObject: oldJSON))
+        XCTAssertNil(restored.liveOpticalEvidence?.slotCoverage)
+        restored.recordLiveOptical(driven)
+        XCTAssertEqual(restored.liveOpticalEvidence?.quality.frames, 5)
+        XCTAssertEqual(restored.liveOpticalEvidence?.cleanDriven25HzFrames, 3)
+        XCTAssertEqual(restored.liveOpticalEvidence?.slotCoverage?.observedFrames, 1)
+        XCTAssertEqual(restored.liveOpticalEvidence?.slotCoverage?.cleanDrivenSlots, 3)
+    }
+
     func testGen5V20RejectsInvalidLengthOrVersion() {
         var bytes = [UInt8](repeating: 0, count: 2128)
         bytes[0] = 0x2F
@@ -263,6 +365,178 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(Gen5V22Record.decode(bytes))
     }
 
+    func testNativeDeepTelemetryRetainsSeparateR22ReferenceStatusCoverage() throws {
+        var inner = [UInt8](repeating: 0, count: 176)
+        inner[0] = 0x2F; inner[1] = 22; inner[7] = 20; inner[13] = 3
+        // The reference writer leaves these halfwords unwritten. Legacy
+        // decoding still observes both; the separate reference view must not.
+        inner[65] = 0x00; inner[66] = 0x80
+        inner[117] = 0xFF; inner[118] = 0x7F
+        inner[122] = 0x40
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(inner))
+        XCTAssertEqual(deep.v22Frames, 1)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.observations, 1)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.writtenPositions, 48)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.unambiguousPrefixPositions, 48)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.byTag[3]?.statusCodeCounts, [2: 1])
+        XCTAssertEqual(deep.tagged?.ambiguousWindowCount, 0)
+        XCTAssertEqual(deep.tagged?.legacyTag3AmbiguousWindowCount, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 2)
+        inner[14] = 1
+        XCTAssertTrue(deep.ingest(inner))
+        XCTAssertEqual(deep.v22Frames, 2)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.observations, 1)
+    }
+
+    func testFirmwareTag3CandidateExcludesUnwrittenRailWords() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47
+        bytes[1] = 22
+        bytes[7] = 20
+        bytes[13] = 3
+        func put16(_ offset: Int, _ value: UInt16) {
+            bytes[offset] = UInt8(truncatingIfNeeded: value)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            put16(offset, UInt16(truncatingIfNeeded: value))
+            put16(offset + 2, UInt16(truncatingIfNeeded: value >> 16))
+        }
+        for (offset, anchor, delta) in [(15, -12345, -2), (67, 67890, 3)] {
+            put32(offset, UInt32(bitPattern: Int32(anchor)))
+            for i in 0..<23 {
+                put16(offset + 4 + i * 2, UInt16(bitPattern: Int16(delta)))
+            }
+            put16(offset + 50, 0x7FFF)
+        }
+        let signalWords: [UInt32] = [0x10203040, 0x11223344, 0x89ABCDEF, 0xFFFFFFFF, 0x80000000]
+        for (i, word) in signalWords.enumerated() { put32(119 + 4 * i, word) }
+        put16(139, 0xCAFE)
+        put16(141, 0xBEEF)
+        put16(143, 0xABCD)
+        bytes[145] = 0xA1
+        bytes[146] = 0x5A
+        let tail = (1...29).map { UInt8($0) }
+        bytes.replaceSubrange(147..<176, with: tail)
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let layout = try XCTUnwrap(record.tag3FirmwareLayout)
+        XCTAssertEqual(layout.windows.map(\.innerOffset), [15, 67])
+        XCTAssertEqual(layout.windows.map(\.firstADC), [-12345, 67890])
+        XCTAssertEqual(layout.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(layout.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertTrue(layout.windows.allSatisfy { $0.firstAmbiguousIndex == nil })
+        XCTAssertEqual(layout.unwrittenWordsRaw, [0x7FFF, 0x7FFF])
+        XCTAssertEqual(layout.signalWordsRaw, signalWords)
+        XCTAssertEqual(layout.metadataWordsRaw, [0xCAFE, 0xBEEF, 0xABCD])
+        XCTAssertEqual(layout.flagsRaw, [0xA1, 0x5A])
+        XCTAssertEqual(layout.opaqueTail, tail)
+        XCTAssertEqual(record.rawBody, Array(bytes[13...]))
+        XCTAssertEqual(record.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(record.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
+
+        put16(19, 0x8000)
+        XCTAssertEqual(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout?.windows[0].firstAmbiguousIndex, 1)
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout)
+        bytes[14] = 0
+        bytes[13] = 6
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout)
+        XCTAssertNil(Gen5V22Record.decode(Array(bytes.dropLast())))
+    }
+
+    func testFirmwareTag5RawRingCopyAndOpaqueTail() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47; bytes[1] = 22; bytes[7] = 20; bytes[13] = 5
+        func put16(_ offset: Int, _ value: UInt16) {
+            bytes[offset] = UInt8(truncatingIfNeeded: value)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            put16(offset, UInt16(truncatingIfNeeded: value))
+            put16(offset + 2, UInt16(truncatingIfNeeded: value >> 16))
+        }
+        put32(15, 0x12345678); put16(19, 0xABCD); put16(21, 0xBEEF)
+        put32(23, 0xFFFFFFFF)
+        let deltas: [Int16] = [Int16.min, Int16.max] + (0..<22).map { Int16($0) }
+        for (i, delta) in deltas.enumerated() {
+            put16(27 + 2 * i, UInt16(bitPattern: delta))
+        }
+        put32(75, 0x01020304); put16(79, 0xFEDC)
+        bytes[81] = 0xA5; bytes[82] = 0xFE
+        for i in 83..<176 { bytes[i] = UInt8(i - 83) }
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let fields = try XCTUnwrap(record.tag5WireFields)
+        XCTAssertEqual(fields.embeddedWordRaw, 0x12345678)
+        XCTAssertEqual(fields.prefixHalfwordsRaw, [0xABCD, 0xBEEF])
+        XCTAssertEqual(fields.anchorBits, 0xFFFFFFFF)
+        XCTAssertEqual(fields.deltasRaw, deltas)
+        XCTAssertEqual(fields.suffixWordRaw, 0x01020304)
+        XCTAssertEqual(fields.suffixHalfwordRaw, 0xFEDC)
+        XCTAssertEqual(fields.sourceFlagRaw, 0xA5)
+        XCTAssertEqual(fields.sourceProcessingResultRaw, 0xFE)
+        XCTAssertEqual(fields.copiedRingSuffixRaw, Array(bytes[15..<83]))
+        XCTAssertEqual(fields.opaqueTail, Array(bytes[83..<176]))
+        XCTAssertTrue(record.hasKnownLayout)
+        for value in [UInt8(0), 1, 2, 255] {
+            bytes[82] = value
+            XCTAssertEqual(Gen5V22Record.decode(bytes)?.tag5WireFields?.sourceProcessingResultRaw, value)
+        }
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag5WireFields)
+        bytes[14] = 0; bytes[13] = 4
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag5WireFields)
+    }
+
+    func testFirmwareTag6RawWordsAndCounters() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[7] = 20
+        bytes[13] = 6
+        bytes[15] = 0xEF
+        bytes[16] = 0xBE
+        bytes[17] = 0xA2
+        let axes: [[Int16]] = [
+            (-12...12).map { Int16($0) },
+            (100..<125).map { Int16($0) },
+            [Int16.min, Int16.max] + Array(repeating: 0, count: 23)
+        ]
+        for (start, axis) in zip([18, 68, 118], axes) {
+            for (index, value) in axis.enumerated() {
+                let raw = UInt16(bitPattern: value)
+                bytes[start + 2 * index] = UInt8(truncatingIfNeeded: raw)
+                bytes[start + 2 * index + 1] = UInt8(truncatingIfNeeded: raw >> 8)
+            }
+        }
+        bytes.replaceSubrange(168..<176, with: [4, 9, 21, 0xAB, 0xFE, 0, 0xA5, 0x5A])
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let fields = try XCTUnwrap(record.tag6WireFields)
+        XCTAssertEqual(fields.prefixHalfwordRaw, 0xBEEF)
+        XCTAssertEqual(fields.prefixByteRaw, 0xA2)
+        XCTAssertEqual(fields.accelerationAxesRaw, axes)
+        XCTAssertEqual(fields.axisActivityCountersRaw, [4, 9, 21])
+        XCTAssertEqual(fields.suffixByteRaw, 0xAB)
+        XCTAssertEqual(fields.suffixHalfwordRaw, 0xFE)
+        XCTAssertTrue(fields.suffixHighByteZero)
+        XCTAssertEqual(fields.opaqueTail, [0xA5, 0x5A])
+        XCTAssertEqual(record.rawBody, Array(bytes[13...]))
+        XCTAssertEqual(record.taggedFields?.accelerationAxesG,
+                       axes.map { $0.map { Double($0) / 4096.0 } })
+
+        bytes[173] = 0xAB
+        let other = try XCTUnwrap(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        XCTAssertEqual(other.suffixHalfwordRaw, 0xABFE)
+        XCTAssertFalse(other.suffixHighByteZero)
+        XCTAssertEqual(other.opaqueTail, [0xA5, 0x5A])
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        bytes[14] = 0
+        bytes[13] = 5
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        XCTAssertNil(Gen5V22Record.decode(Array(bytes.dropLast())))
+    }
+
     func testGen5V26IncludesAccelDeltaG() {
         var bytes = [UInt8](repeating: 0, count: 76)
         bytes[0] = 0x2F
@@ -282,25 +556,187 @@ final class Gen5V20V22Tests: XCTestCase {
 
 extension Gen5V20V22Tests {
     private func opticalFixture(_ second: UInt32, activeBlocks: Set<Int> = [0, 3],
-                                changedRange: Bool = false, corruptBlock: Int? = nil) -> Gen5V20Record {
-        let header = BandRecordHeader(version: 20, flags: 0x80, recordIndex: second,
+                                changedRange: Bool = false, corruptBlock: Int? = nil,
+                                darkBlocks: Set<Int> = [],
+                                respiratoryModulation: Bool = false,
+                                afe: UInt8 = 0, collection: UInt8 = 0,
+                                fourthBlockFlags: UInt8 = 0,
+                                headerFlags: Int = 0x80) -> Gen5V20Record {
+        let header = BandRecordHeader(version: 20, flags: headerFlags, recordIndex: second,
                                       unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
             var samples: [Int32?] = []
             if activeBlocks.contains(index) {
                 for i in 0..<25 {
-                    let phase = Double(Int(second) * 25 + i) * 2 * Double.pi / 20
-                    samples.append(Int32((1000 * sin(phase)).rounded()))
+                    if respiratoryModulation {
+                        // Synthetic 12 rpm envelope on both baseline and amplitude.
+                        let envelope = sin(2 * Double.pi * Double(second) * 8 / 40)
+                        let phase = 2 * Double.pi * Double(i) / 25
+                        let value = 10_000 + 1_000 * envelope
+                            + (1_000 + 300 * envelope) * sin(phase)
+                        samples.append(Int32(value.rounded()))
+                    } else {
+                        let phase = Double(Int(second) * 25 + i) * 2 * Double.pi / 20
+                        samples.append(Int32((1000 * sin(phase)).rounded()))
+                    }
                 }
                 if corruptBlock == index { samples[0] = nil }
             }
             let detector = Gen5V20Record.Detector(selector: 1, range: changedRange ? 33 : 32,
                                                   offset: 0, samples: samples)
-            return Gen5V20Record.Block(sourceA: 1, driveA: 100, sourceB: 0, driveB: 0,
-                                       detectorA: detector, detectorB: detector, flags: 0)
+            return Gen5V20Record.Block(sourceA: 1, driveA: darkBlocks.contains(index) ? 0 : 100,
+                                       sourceB: 0, driveB: 0,
+                                       detectorA: detector, detectorB: detector,
+                                       flags: index == 3 ? fourthBlockFlags : 0)
         }
         return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks,
-                             afePeripheral: 0, collectionConfiguration: 0, padding: 0)
+                             afePeripheral: afe, collectionConfiguration: collection, padding: 0)
+    }
+
+    func testV20PulseConsensusExcludesDarkBlocksAndDoesNotRestartFailedSlots() throws {
+        var darkOnly = V20MultiChannelPulseEvidence()
+        var oneDriven = V20MultiChannelPulseEvidence()
+        var twoDriven = V20MultiChannelPulseEvidence()
+        var interrupted = V20MultiChannelPulseEvidence()
+        for i in UInt32(0)..<12 {
+            darkOnly.ingest(opticalFixture(i, darkBlocks: [0, 3]))
+            oneDriven.ingest(opticalFixture(i, darkBlocks: [3]))
+            twoDriven.ingest(opticalFixture(i, activeBlocks: [0, 3, 4], darkBlocks: [3]))
+            interrupted.ingest(opticalFixture(i, darkBlocks: i == 5 ? [3] : []))
+        }
+        XCTAssertNil(darkOnly.lastAccepted)
+        XCTAssertNil(oneDriven.lastAccepted)
+        XCTAssertNil(interrupted.lastAccepted)
+        let candidate = try XCTUnwrap(twoDriven.lastAccepted)
+        XCTAssertEqual(candidate.agreeingBlocks, 2)
+        XCTAssertEqual(candidate.agreeingSlots, 4)
+        XCTAssertEqual(candidate.bpm, 75, accuracy: 1)
+    }
+
+    func testV20RespiratoryConsensusExcludesDarkBlocksAndRetainsDrivenEvidence() throws {
+        var darkOnly = V20OpticalRespiratoryEvidence()
+        var oneDriven = V20OpticalRespiratoryEvidence()
+        var twoDriven = V20OpticalRespiratoryEvidence()
+        var interrupted = V20OpticalRespiratoryEvidence()
+        for i in UInt32(0)..<40 {
+            darkOnly.ingest(opticalFixture(i, darkBlocks: [0, 3], respiratoryModulation: true))
+            oneDriven.ingest(opticalFixture(i, darkBlocks: [3], respiratoryModulation: true))
+            twoDriven.ingest(opticalFixture(i, activeBlocks: [0, 3, 4],
+                                             darkBlocks: [3], respiratoryModulation: true))
+            interrupted.ingest(opticalFixture(i, darkBlocks: i == 20 ? [3] : [],
+                                               respiratoryModulation: true))
+        }
+        XCTAssertTrue(darkOnly.acceptedBursts.isEmpty)
+        let single = try XCTUnwrap(oneDriven.lastAccepted)
+        XCTAssertEqual(single.agreeingBlocks, 1)
+        XCTAssertEqual(single.agreeingSlots, 2)
+        let multiple = try XCTUnwrap(twoDriven.lastAccepted)
+        XCTAssertEqual(multiple.agreeingBlocks, 2)
+        XCTAssertEqual(multiple.agreeingSlots, 4)
+        XCTAssertEqual(multiple.breathsPerMinute, 12, accuracy: 0.001)
+        let remaining = try XCTUnwrap(interrupted.lastAccepted)
+        XCTAssertEqual(remaining.agreeingBlocks, 1)
+        XCTAssertEqual(remaining.agreeingSlots, 2)
+        XCTAssertEqual(interrupted.resetCounters.channelOrConfigChangeResets, 1)
+    }
+
+    func testV20RawRoutingAndAcquisitionChangesCannotStitchWindows() throws {
+        // The block marker and writer's header fallback route are separate.
+        XCTAssertEqual(opticalFixture(0).fourthBlockFallbackMarkerRaw, false)
+        XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 1).fourthBlockFallbackMarkerRaw, true)
+        XCTAssertEqual(opticalFixture(0, fourthBlockFlags: 0x80).fourthBlockFallbackMarkerRaw, false)
+
+        XCTAssertFalse(opticalFixture(0, fourthBlockFlags: 1).writerFallbackRouteRaw)
+        XCTAssertTrue(opticalFixture(0, headerFlags: 0x81).writerFallbackRouteRaw)
+        for field in 0..<5 {
+            var pulse = V20MultiChannelPulseEvidence()
+            var respiration = V20OpticalRespiratoryEvidence()
+            for i in UInt32(0)..<40 {
+                let changed = i >= 6
+                let afe: UInt8 = changed && field == 0 ? 4 : 0
+                let collection: UInt8 = changed && field == 1 ? 1 : 0
+                let marker: UInt8 = changed && field == 2 ? 1 : (changed && field == 3 ? 0x80 : 0)
+                let headerFlags = changed && field == 4 ? 0x81 : 0x80
+                if i < 12 {
+                    pulse.ingest(opticalFixture(i, afe: afe, collection: collection,
+                                               fourthBlockFlags: marker, headerFlags: headerFlags))
+                }
+                respiration.ingest(opticalFixture(i, respiratoryModulation: true,
+                                                afe: afe, collection: collection,
+                                                fourthBlockFlags: marker, headerFlags: headerFlags))
+            }
+            XCTAssertEqual(pulse.attemptedWindows, 1)
+            XCTAssertNil(pulse.lastAccepted)
+            XCTAssertEqual(respiration.attemptedWindows, 1)
+            XCTAssertEqual(respiration.resetCounters.channelOrConfigChangeResets, 1)
+            if field < 2 {
+                XCTAssertTrue(respiration.acceptedBursts.isEmpty)
+            } else {
+                // Only the unchanged first block can still supply a
+                // research respiratory candidate; never borrow block 3.
+                let candidate = try XCTUnwrap(respiration.lastAccepted)
+                XCTAssertEqual(candidate.agreeingBlocks, 1)
+                XCTAssertEqual(candidate.agreeingSlots, 2)
+            }
+        }
+        var stablePulse = V20MultiChannelPulseEvidence()
+        var stableRespiration = V20OpticalRespiratoryEvidence()
+        for i in UInt32(0)..<40 {
+            if i < 12 {
+                stablePulse.ingest(opticalFixture(i, afe: 4, collection: 1, fourthBlockFlags: 1))
+            }
+            stableRespiration.ingest(opticalFixture(i, respiratoryModulation: true,
+                afe: 4, collection: 1, fourthBlockFlags: 1))
+        }
+        XCTAssertEqual(stablePulse.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(stableRespiration.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(stableRespiration.resetCounters.channelOrConfigChangeResets, 0)
+    }
+
+    func testV20CleanDrivenChannelRejectsDarkOnlyWithoutDroppingSamples() {
+        let record = opticalFixture(0)
+        XCTAssertTrue(record.hasCleanDriven25HzChannel)
+        let blocks = record.blocks.map { block in
+            Gen5V20Record.Block(sourceA: block.sourceA, driveA: 0,
+                sourceB: block.sourceB, driveB: 0, detectorA: block.detectorA,
+                detectorB: block.detectorB, flags: block.flags)
+        }
+        let dark = Gen5V20Record(header: record.header, rawBody: record.rawBody,
+            sampleRateHz: record.sampleRateHz, blocks: blocks,
+            afePeripheral: record.afePeripheral,
+            collectionConfiguration: record.collectionConfiguration, padding: record.padding)
+        XCTAssertFalse(dark.hasCleanDriven25HzChannel)
+        var quality = Gen5V20DrainQuality()
+        quality.record(dark)
+        XCTAssertEqual(quality.darkActiveBlocks, 2)
+        XCTAssertEqual(quality.declaredSamples, 100)
+    }
+
+    func testLivePulseVerificationPublishesBoundedSummaryAndClearsOnMalformedInput() throws {
+        var verifier = V20MultiChannelPulseEvidence()
+        var diagnostics = RawPipelineDiagnostics()
+        for i in UInt32(0)..<12 {
+            let frame = opticalFixture(i)
+            verifier.ingest(frame)
+            diagnostics.recordLiveOptical(frame, pulse: verifier)
+        }
+        let pulse = try XCTUnwrap(diagnostics.liveOpticalEvidence?.pulseVerification)
+        XCTAssertEqual(pulse.attemptedWindows, 1)
+        XCTAssertEqual(pulse.acceptedWindows, 1)
+        XCTAssertEqual(pulse.lastAccepted?.endUnix, 1_800_000_011)
+        XCTAssertEqual(pulse.lastAccepted?.agreeingBlocks, 2)
+        XCTAssertEqual(try JSONDecoder().decode(RawPipelineDiagnostics.self,
+            from: JSONEncoder().encode(diagnostics)).liveOpticalEvidence?.pulseVerification, pulse)
+        verifier.interruptLiveStream()
+        diagnostics.recordLiveOpticalInterruption(verifier)
+        XCTAssertNil(diagnostics.liveOpticalEvidence?.pulseVerification?.lastAccepted)
+        XCTAssertEqual(diagnostics.liveOpticalEvidence?.pulseVerification?.acceptedWindows, 1)
+        for i in UInt32(12)..<23 {
+            verifier.ingest(opticalFixture(i))
+        }
+        XCTAssertNil(verifier.lastAccepted)
+        verifier.ingest(opticalFixture(23))
+        XCTAssertEqual(verifier.acceptedWindows, 2)
     }
 
     func testV20MultiBlockPulseConsensusAndReplay() throws {
