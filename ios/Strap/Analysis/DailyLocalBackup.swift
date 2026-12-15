@@ -76,11 +76,17 @@ actor DailyLocalBackup {
             let recorded = UserDefaults.standard.object(forKey: Self.lastSuccessKey) as? Date
             let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
             guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return }
+            // An unverified archive must not count as the newest successful backup.
+            // Keep it in a hidden sibling directory until verification succeeds.
+            let staging = directory.appendingPathComponent(".pending-" + UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
             let output = try PersistenceDiagnostics.write(
                 support: support, documents: documents, preferences: preferences,
-                destinationDirectory: directory, fullBackup: true)
+                destinationDirectory: staging, fullBackup: true)
             let preview = try StrapBackup.inspect(output)
-            try? fm.removeItem(at: preview.folder)
+            defer { try? fm.removeItem(at: preview.folder) }
+            try fm.moveItem(at: output, to: directory.appendingPathComponent(output.lastPathComponent))
             let all = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])
                 .filter { $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-") }
                 .sorted {
