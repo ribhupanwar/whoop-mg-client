@@ -6,6 +6,21 @@ import ZIPFoundation
 /// Reads the installed container without opening the application's migrating writer.
 /// A SQLite online backup includes committed WAL rows without checkpointing the source.
 enum PersistenceDiagnostics {
+    enum Stage: Equatable {
+        case database(copied: Int32, total: Int32)
+        case collectingFiles
+        case packaging
+
+        var label: String {
+            switch self {
+            case let .database(copied, total) where total > 0:
+                return "Copying committed history · \(copied) of \(total) pages"
+            case .database: return "Copying committed history"
+            case .collectingFiles: return "Collecting diagnostic files"
+            case .packaging: return "Compressing archive"
+            }
+        }
+    }
     struct FileRecord: Codable {
         let path: String
         let bytes: Int
@@ -85,6 +100,21 @@ enum PersistenceDiagnostics {
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+
+    static func fileRecord(_ url: URL, relativePath: String, cancellation: Progress? = nil) throws -> FileRecord {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        var size = 0
+        while true {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            guard let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty else { break }
+            hash.update(data: chunk)
+            size += chunk.count
+        }
+        return FileRecord(path: relativePath, bytes: size,
+                          sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+    }
     // Explicit data keys only: never export arbitrary strap.* tokens/credentials.
     static func permittedKey(_ key: String) -> Bool {
         let exact: Set<String> = [
@@ -110,7 +140,13 @@ enum PersistenceDiagnostics {
     static func write(support: URL, documents: URL, preferences: [String: Any],
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
                       fullBackup: Bool = false,
-                      defaults: UserDefaults = .standard) throws -> URL {
+                      defaults: UserDefaults = .standard,
+                      cancellation: Progress? = nil,
+                      report: (Stage) -> Void = { _ in }) throws -> URL {
+        func checkCancellation() throws {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+        }
+        try checkCancellation()
         let fm = FileManager.default
         let folder = destinationDirectory.appendingPathComponent("STRAP-\(fullBackup ? "backup" : "diagnostics")-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -118,8 +154,8 @@ enum PersistenceDiagnostics {
         var files: [FileRecord] = []
         var missing: [String] = []
         func record(_ relative: String) throws {
-            let bytes = try Data(contentsOf: folder.appendingPathComponent(relative), options: .mappedIfSafe)
-            files.append(FileRecord(path: relative, bytes: bytes.count, sha256: digest(bytes)))
+            files.append(try fileRecord(folder.appendingPathComponent(relative),
+                                        relativePath: relative, cancellation: cancellation))
         }
         let safe = preferences.filter { permittedKey($0.key) }
         let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
@@ -129,7 +165,9 @@ enum PersistenceDiagnostics {
         var database: DatabaseRecord?
         var checkpoint: DeviceIdentityEvidence.CheckpointIdentity?
         if fm.fileExists(atPath: databaseURL.path) {
-            database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"))
+            report(.database(copied: 0, total: 0))
+            database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"),
+                                    cancellation: cancellation, report: report)
             // Read checkpoint identity from the standalone copy, never the live file.
             checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
@@ -138,12 +176,13 @@ enum PersistenceDiagnostics {
             for suffix in ["", "-wal", "-shm"] {
                 let url = URL(fileURLWithPath: databaseURL.path + suffix)
                 if fm.fileExists(atPath: url.path) {
-                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
-                    files.append(FileRecord(path: "source-inventory/" + url.lastPathComponent,
-                                            bytes: data.count, sha256: digest(data)))
+                    files.append(try fileRecord(url, relativePath: "source-inventory/" + url.lastPathComponent,
+                                                cancellation: cancellation))
                 } else { missing.append(url.lastPathComponent) }
             }
         } else { missing.append(databaseURL.lastPathComponent) }
+        report(.collectingFiles)
+        try checkCancellation()
         let legacy = support.appendingPathComponent("strap-history-v18.json")
         if fm.fileExists(atPath: legacy.path) {
             try fm.copyItem(at: legacy, to: folder.appendingPathComponent(legacy.lastPathComponent))
@@ -152,6 +191,7 @@ enum PersistenceDiagnostics {
         let captures = documents.appendingPathComponent("captures", isDirectory: true)
         if let entries = fm.enumerator(at: captures, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
             for case let url as URL in entries {
+                try checkCancellation()
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
                       ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) else { continue }
@@ -173,6 +213,7 @@ enum PersistenceDiagnostics {
             let shadow = WorkoutCalorieShadowCapture.directory(support: support)
             if let entries = try? fm.contentsOfDirectory(at: shadow, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) {
                 for url in entries where url.pathExtension == "json" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+                    try checkCancellation()
                     let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
                     guard values.isRegularFile == true, values.isSymbolicLink != true,
                           let size = values.fileSize, size <= 32_000_000 else { continue }
@@ -208,19 +249,26 @@ enum PersistenceDiagnostics {
         try encoder.encode(manifest).write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
         let destination = destinationDirectory.appendingPathComponent(folder.lastPathComponent + ".zip")
         do {
+            try checkCancellation()
+            report(.packaging)
             // Package only checksum-manifest entries. Platform-generated SQLite
             // sidecars or filesystem metadata must not leak into the ZIP and
             // produce a backup its own strict restore preflight cannot accept.
             let archive = try Archive(url: destination, accessMode: .create)
             for file in manifest.files where !file.path.hasPrefix("source-inventory/") {
-                try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate)
+                try checkCancellation()
+                try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
+                                     progress: cancellation)
             }
-            try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate)
+            try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate,
+                                 progress: cancellation)
+            try checkCancellation()
             return destination
         } catch { try? fm.removeItem(at: destination); throw error }
     }
 
-    static func snapshot(_ source: URL, to destination: URL) throws -> DatabaseRecord {
+    static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
+                         report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
         var input: OpaquePointer?, output: OpaquePointer?
         guard sqlite3_open_v2(source.path, &input, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             sqlite3_close(input); throw Failure(message: "Cannot read retained SQLite history; original files preserved.")
@@ -233,8 +281,28 @@ enum PersistenceDiagnostics {
         guard let backup = sqlite3_backup_init(output, "main", input, "main") else {
             throw Failure(message: "Cannot initialize read-only history snapshot.")
         }
-        let status = sqlite3_backup_step(backup, -1)
+        var status = SQLITE_OK
+        var bestRemaining = Int32.max
+        var lastReportedRemaining = Int32.max
+        var lastProgress = ProcessInfo.processInfo.systemUptime
+        while status == SQLITE_OK || status == SQLITE_BUSY || status == SQLITE_LOCKED {
+            if cancellation?.isCancelled == true { break }
+            status = sqlite3_backup_step(backup, 512)
+            let remaining = sqlite3_backup_remaining(backup)
+            let total = sqlite3_backup_pagecount(backup)
+            if total > 0 && remaining < bestRemaining {
+                bestRemaining = remaining
+                lastProgress = ProcessInfo.processInfo.systemUptime
+                if remaining == 0 || lastReportedRemaining - remaining >= max(1, total / 100) {
+                    report(.database(copied: total - remaining, total: total))
+                    lastReportedRemaining = remaining
+                }
+            }
+            if ProcessInfo.processInfo.systemUptime - lastProgress > 10 { break }
+            if status == SQLITE_BUSY || status == SQLITE_LOCKED { Thread.sleep(forTimeInterval: 0.05) }
+        }
         let finished = sqlite3_backup_finish(backup)
+        if cancellation?.isCancelled == true { throw CancellationError() }
         guard status == SQLITE_DONE, finished == SQLITE_OK else {
             throw Failure(message: "History changed or is busy; retry diagnostics after sync finishes.")
         }
@@ -244,6 +312,13 @@ enum PersistenceDiagnostics {
         guard sqlite3_exec(output, "PRAGMA journal_mode=DELETE", nil, nil, nil) == SQLITE_OK else {
             throw Failure(message: "Cannot finalize portable diagnostic snapshot.")
         }
+        if let cancellation {
+            sqlite3_progress_handler(output, 4096, { context in
+                guard let context else { return 0 }
+                return Unmanaged<Progress>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
+            }, Unmanaged.passUnretained(cancellation).toOpaque())
+        }
+        defer { sqlite3_progress_handler(output, 0, nil, nil) }
         func query(_ sql: String) throws -> [[String?]] {
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(output, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -254,6 +329,7 @@ enum PersistenceDiagnostics {
             while true {
                 let result = sqlite3_step(statement)
                 if result == SQLITE_DONE { return rows }
+                if result == SQLITE_INTERRUPT, cancellation?.isCancelled == true { throw CancellationError() }
                 guard result == SQLITE_ROW else { throw Failure(message: "Cannot inspect history rows.") }
                 rows.append((0..<sqlite3_column_count(statement)).map { column in
                     sqlite3_column_text(statement, column).map { String(cString: $0) }
@@ -261,11 +337,21 @@ enum PersistenceDiagnostics {
             }
         }
         let schema = try query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name").compactMap { $0[0] }
-        let bounds = try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM history_sample")[0]
+        // Separate COUNT from the bound lookups so SQLite can use the integer
+        // B-tree endpoints rather than aggregating across every payload row.
+        func bounds(_ table: String) throws -> [String?] {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            return try query("""
+                SELECT (SELECT COUNT(*) FROM \(table)),
+                    (SELECT MIN(unix) FROM \(table)),
+                    (SELECT MAX(unix) FROM \(table))
+                """)[0]
+        }
+        let history = try bounds("history_sample")
         let hasRR = !(try query("SELECT name FROM sqlite_master WHERE type='table' AND name='live_rr_record'")).isEmpty
-        let rr = hasRR ? try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM live_rr_record")[0] : [nil, nil, nil]
-        return DatabaseRecord(schema: schema, rows: Int64(bounds[0] ?? "0") ?? 0,
-            oldestUnix: bounds[1].flatMap(Int64.init), latestUnix: bounds[2].flatMap(Int64.init),
+        let rr = hasRR ? try bounds("live_rr_record") : [nil, nil, nil]
+        return DatabaseRecord(schema: schema, rows: Int64(history[0] ?? "0") ?? 0,
+            oldestUnix: history[1].flatMap(Int64.init), latestUnix: history[2].flatMap(Int64.init),
             liveRRRecords: rr[0].flatMap(Int64.init), liveRROldestUnix: rr[1].flatMap(Int64.init),
             liveRRLatestUnix: rr[2].flatMap(Int64.init))
     }

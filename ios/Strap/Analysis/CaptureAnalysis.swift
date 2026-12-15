@@ -117,6 +117,7 @@ struct CaptureSummary: Codable, Equatable {
     /// Versioned research report; optional so older snapshots still decode.
     var stressEngineV3: StressEngineV3.Report? = nil
     var stressCalibration: Baseline? = nil
+    var incrementalHydrationSummary: DailyAnalysis.IncrementalArchiveSummary? = nil
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
@@ -415,7 +416,8 @@ enum DailyAnalysis {
         analysisCache: HistoryAnalysisCache? = nil,
         shouldContinue: () -> Bool = { true },
         diagnostic: ((String, String, Int) -> Void)? = nil,
-        progress: ((Int, Int, Bool) -> Void)? = nil
+        progress: ((Int, Int, Bool) -> Void)? = nil,
+        checkpointObserver: ((HistoryAnalysisCache.DailyIncrementalCheckpoint, Bool) -> Void)? = nil
     ) -> [DayMetrics] {
         let ordered = CaptureSummary.chronological(samples)
         guard !ordered.isEmpty, shouldContinue() else { return [] }
@@ -455,6 +457,21 @@ enum DailyAnalysis {
             let end = Date(timeIntervalSince1970: TimeInterval(session.endUnix - 1))
             let key = JournalStore.dayKey(for: end, calendar: calendar)
             if byDay[key] == nil { byDay[key] = [] }
+        }
+
+        // Lazy ENMO accumulator: skipped completely when all unchanged days hit checkpoints.
+        var lazyEnmoAccumulator: IncrementalEnmoAccumulator?
+        func enmoSummary(from startUnix: Int, through endUnix: Int) -> (count: Int, meanEnmoG: Double?, immobileFraction: Double?) {
+            if lazyEnmoAccumulator == nil {
+                var built = IncrementalEnmoAccumulator()
+                for sample in ordered {
+                    if let accel = sample.dynamicAccelG, accel.isFinite, accel >= 0 {
+                        built.append(unix: sample.unix, enmoG: accel)
+                    }
+                }
+                lazyEnmoAccumulator = built
+            }
+            return lazyEnmoAccumulator!.summary(from: startUnix, through: endUnix)
         }
 
         var result: [DayMetrics] = []
@@ -504,7 +521,7 @@ enum DailyAnalysis {
                 (session.startUnix <= last && first < session.endUnix)
                     || dayPeriods.contains { $0.startUnix == session.startUnix && $0.endUnix == session.endUnix - 1 }
             }
-            let ticket = analysisCache.flatMap { cache in
+            let dayTicketInputs: (inputs: [V18Sample], context: DayContext)? = analysisCache.map { _ in
                 let lower = min(first, dayPeriods.map(\.startUnix).min() ?? first)
                 let upper = max(last, dayPeriods.map(\.endUnix).max() ?? last)
                 let inputs = rows(in: ordered, from: lower, through: upper).filter { row in
@@ -515,9 +532,42 @@ enum DailyAnalysis {
                                          calendar: String(describing: calendar.identifier),
                                          zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 2,
                                          excludedSleepIDs: related.map(\.lifecycleID).filter { excluded.contains($0) }.sorted())
-                return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: inputs, context: context)
+                return (inputs, context)
+            }
+            let ticket = analysisCache.flatMap { cache in
+                dayTicketInputs.flatMap {
+                    cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: $0.inputs, context: $0.context)
+                }
+            }
+            let incrementalTicket = analysisCache.flatMap { cache in
+                dayTicketInputs.flatMap {
+                    cache.ticket(key: HistoryAnalysisCache.incrementalDailyKey(key), samples: $0.inputs, context: $0.context)
+                }
             }
             if let saved = analysisCache?.load(DayMetrics.self, ticket: ticket) {
+                if let incrementalTicket,
+                   let reusedCheckpoint = analysisCache?.load(HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket) {
+                    checkpointObserver?(reusedCheckpoint, true)
+                } else {
+                    let enmo = daySamples.isEmpty ? (0, nil, nil) : enmoSummary(from: first, through: last)
+                    let daySleep = scoredSessions.filter {
+                        JournalStore.dayKey(
+                            for: Date(timeIntervalSince1970: TimeInterval($0.endUnix - 1)),
+                            calendar: calendar
+                        ) == key
+                    }
+                    let sleepRows = primaryNight(daySleep).map {
+                        Array(rows(in: ordered, from: $0.startUnix, through: $0.endUnix - 1))
+                    } ?? []
+                    let checkpoint = Self.buildIncrementalCheckpoint(
+                        key: key, daySamples: daySamples, sleepRows: sleepRows,
+                        relatedSessions: related, enmoSummary: enmo
+                    )
+                    if let incrementalTicket {
+                        analysisCache?.save(checkpoint, ticket: incrementalTicket)
+                    }
+                    checkpointObserver?(checkpoint, false)
+                }
                 mark("cache hit")
                 result.append(saved)
                 progress?(result.count, byDay.count, true)
@@ -620,7 +670,18 @@ enum DailyAnalysis {
                 )
             )
             mark("daily metrics; saving checkpoint")
-            if let day = result.last { analysisCache?.save(day, ticket: ticket) }
+            if let day = result.last {
+                analysisCache?.save(day, ticket: ticket)
+                let enmo = daySamples.isEmpty ? (0, nil, nil) : enmoSummary(from: first, through: last)
+                let checkpoint = Self.buildIncrementalCheckpoint(
+                    key: key, daySamples: daySamples, sleepRows: primaryRows,
+                    relatedSessions: related, enmoSummary: enmo
+                )
+                if let incrementalTicket {
+                    analysisCache?.save(checkpoint, ticket: incrementalTicket)
+                }
+                checkpointObserver?(checkpoint, false)
+            }
             mark("checkpoint complete")
             progress?(result.count, byDay.count, false)
         }
@@ -789,22 +850,156 @@ enum DailyAnalysis {
         return merged
     }
 
-    /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
-    static func awakeBaseline(from days: [DayMetrics], before dateKey: String? = nil) -> Baseline? {
-        // Never let the day being scored or duplicated dates build its norm.
+    struct IncrementalArchiveSummary: Codable, Equatable {
+        let dayCount: Int
+        let checkpointReusedCount: Int
+        let checkpointBuiltCount: Int
+        let sampleCount: Int
+        let totalSleepBeats: Int
+        let pooledSleepPairs: Int
+        let pooledRMSSDMS: Double?
+        let pooledHRMoments: RunningMoments
+        let enmoSampleCount: Int
+        let meanEnmoG: Double?
+        let immobileFraction: Double?
+    }
+
+    static func summarizeIncrementalCheckpoints(
+        _ checkpoints: [HistoryAnalysisCache.DailyIncrementalCheckpoint],
+        reusedCount: Int = 0,
+        builtCount: Int = 0
+    ) -> IncrementalArchiveSummary {
+        var hrMoments = RunningMoments()
+        var totalSamples = 0
+        var totalBeats = 0
+        var totalPairs = 0
+        var sumSqDiffs = 0.0
+        var enmoCount = 0
+        var enmoWeightedSum = 0.0
+        var immobileWeightedSum = 0.0
+        var immobileCount = 0
+
+        for cp in checkpoints {
+            totalSamples += cp.sampleCount
+            hrMoments.merge(cp.hrMoments)
+            totalBeats += cp.nightlyHRV.beats
+            totalPairs += cp.nightlyHRV.pairs
+            if cp.nightlyHRV.pairs > 0, let rmssd = cp.nightlyHRV.rmssdMS, rmssd.isFinite {
+                sumSqDiffs += rmssd * rmssd * Double(cp.nightlyHRV.pairs)
+            }
+            if cp.enmoSampleCount > 0 {
+                if let meanEnmo = cp.enmoMeanG, meanEnmo.isFinite {
+                    enmoWeightedSum += meanEnmo * Double(cp.enmoSampleCount)
+                    enmoCount += cp.enmoSampleCount
+                }
+                if let immobile = cp.immobileFraction, immobile.isFinite {
+                    immobileWeightedSum += immobile * Double(cp.enmoSampleCount)
+                    immobileCount += cp.enmoSampleCount
+                }
+            }
+        }
+        let pooledRMSSD: Double? = totalPairs > 0 ? sqrt(sumSqDiffs / Double(totalPairs)) : nil
+        return IncrementalArchiveSummary(
+            dayCount: checkpoints.count,
+            checkpointReusedCount: reusedCount,
+            checkpointBuiltCount: builtCount,
+            sampleCount: totalSamples,
+            totalSleepBeats: totalBeats,
+            pooledSleepPairs: totalPairs,
+            pooledRMSSDMS: pooledRMSSD,
+            pooledHRMoments: hrMoments,
+            enmoSampleCount: enmoCount,
+            meanEnmoG: enmoCount > 0 ? (enmoWeightedSum / Double(enmoCount)) : nil,
+            immobileFraction: immobileCount > 0 ? (immobileWeightedSum / Double(immobileCount)) : nil
+        )
+    }
+
+    private static func buildIncrementalCheckpoint(
+        key: String,
+        daySamples: [V18Sample],
+        sleepRows: [V18Sample],
+        relatedSessions: [SleepSession],
+        enmoSummary: (count: Int, meanEnmoG: Double?, immobileFraction: Double?)
+    ) -> HistoryAnalysisCache.DailyIncrementalCheckpoint {
+        var hrvAcc = IncrementalHrvAccumulator()
+        var beatTimeMS = 0.0
+        var lastSecond = Int.min
+        for sample in sleepRows where sample.wearing && (35...220).contains(sample.heartRate) {
+            let sampleBaseMS = Double(sample.unix) * 1000.0
+            if sample.unix > lastSecond {
+                beatTimeMS = max(beatTimeMS, sampleBaseMS)
+                lastSecond = sample.unix
+            }
+            for rr in sample.rrIntervalsMS where (300...2000).contains(rr) {
+                beatTimeMS += Double(rr)
+                hrvAcc.append(nnMS: Double(rr), beatTimeMS: beatTimeMS)
+            }
+        }
+        var hrMoments = RunningMoments()
+        for sample in daySamples where sample.wearing && (35...220).contains(sample.heartRate) {
+            hrMoments.add(Double(sample.heartRate))
+        }
+        let dependencies = relatedSessions.map {
+            "\($0.lifecycleID):\($0.startUnix)-\($0.endUnix)"
+        }.sorted()
+        return HistoryAnalysisCache.DailyIncrementalCheckpoint(
+            dateKey: key,
+            sampleCount: daySamples.count,
+            firstUnix: daySamples.first?.unix,
+            lastUnix: daySamples.last?.unix,
+            sleepDependencies: dependencies,
+            nightlyHRV: hrvAcc.summary(),
+            enmoSampleCount: enmoSummary.count,
+            enmoMeanG: enmoSummary.meanEnmoG,
+            immobileFraction: enmoSummary.immobileFraction,
+            hrMoments: hrMoments
+        )
+    }
+
+    /// Sliding-window O(1)-update rolling awake baselines built via `RunningMoments`
+    /// (`add`/`remove`) across `windowDays`, matching `Baseline.fromDaily` within `1e-10`.
+    static func rollingAwakeBaselines(
+        from days: [DayMetrics],
+        before dateKey: String? = nil,
+        windowDays: Int = rollingBaselineDays
+    ) -> [(dateKey: String, baseline: Baseline)] {
         let groups = Dictionary(grouping: days.filter { day in
             dateKey.map { day.dateKey < $0 } ?? true
         }, by: \.dateKey)
-        let distinct = groups.keys.sorted().compactMap { key -> DayMetrics? in
-            guard let rows = groups[key], rows.count == 1 else { return nil }
-            return rows.first
-        }
-        let pairs = distinct.compactMap { day -> (Double, Double)? in
-            guard let ln = day.awakeLnRMSSD, ln.isFinite,
+        let eligible: [(dateKey: String, ln: Double, rhr: Double)] = groups.keys.sorted().compactMap { key in
+            guard let rows = groups[key], rows.count == 1, let day = rows.first,
+                  let ln = day.awakeLnRMSSD, ln.isFinite,
                   let rhr = day.awakeRestingHR, rhr.isFinite, rhr > 0 else { return nil }
-            return (ln, rhr)
-        }.suffix(rollingBaselineDays)
-        return Baseline.fromDaily(lnRMSSD: pairs.map { $0.0 }, rhr: pairs.map { $0.1 })
+            return (key, ln, rhr)
+        }
+        guard eligible.count >= 2 else { return [] }
+        let limit = max(2, windowDays)
+        var hrvMoments = RunningMoments()
+        var rhrMoments = RunningMoments()
+        var out: [(String, Baseline)] = []
+        for idx in eligible.indices {
+            hrvMoments.add(eligible[idx].ln)
+            rhrMoments.add(eligible[idx].rhr)
+            if idx >= limit {
+                let evicted = eligible[idx - limit]
+                hrvMoments.remove(evicted.ln)
+                rhrMoments.remove(evicted.rhr)
+            }
+            if hrvMoments.count >= 2,
+               let hMean = hrvMoments.mean, let hSD = hrvMoments.sampleSD,
+               let rMean = rhrMoments.mean, let rSD = rhrMoments.sampleSD {
+                out.append((
+                    eligible[idx].dateKey,
+                    Baseline(lnRMSSDMean: hMean, lnRMSSDSD: hSD, rhrMean: rMean, rhrSD: rSD, days: hrvMoments.count)
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
+    static func awakeBaseline(from days: [DayMetrics], before dateKey: String? = nil) -> Baseline? {
+        rollingAwakeBaselines(from: days, before: dateKey, windowDays: rollingBaselineDays).last?.baseline
     }
 
     /// Shared by Home and Health. Stage coverage is independent of a validated

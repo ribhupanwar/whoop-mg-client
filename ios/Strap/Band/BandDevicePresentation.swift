@@ -123,9 +123,12 @@ struct BandBatteryPresentation: Equatable {
     let observedAt: Date?
     let currentUntil: Date?
     let isCurrent: Bool
+    let source: BandBatteryEvidence.Source?
 
-    init(percent: Int?, currentLinkObservedAt: Date?, cachedObservedAt: Date?, connected: Bool, now: Date) {
+    init(percent: Int?, currentLinkObservedAt: Date?, cachedObservedAt: Date?, connected: Bool, now: Date,
+         source: BandBatteryEvidence.Source? = nil) {
         self.percent = percent
+        self.source = percent == nil ? nil : source
         observedAt = percent == nil ? nil : currentLinkObservedAt ?? cachedObservedAt
         currentUntil = percent != nil && connected
             ? currentLinkObservedAt?.addingTimeInterval(Self.currentInterval) : nil
@@ -145,6 +148,28 @@ struct BandBatteryPresentation: Equatable {
         guard let percent else { return "Battery level unavailable" }
         return isCurrent ? "Battery \(percent) percent" : "Last battery reading \(percent) percent"
     }
+
+    var sourceLabel: String? {
+        switch source {
+        case .hello: return "Band handshake"
+        case .statusPacket: return "Band status packet"
+        case .standardGATT: return "Standard Bluetooth battery service"
+        case nil: return nil
+        }
+    }
+}
+
+struct LastBandBatteryReading: Codable, Equatable {
+    static let storageKey = "strap.band.last-verified-battery.v1"
+    let deviceID: String
+    let percent: Int
+    let observedAt: Date
+    let source: BandBatteryEvidence.Source
+
+    func belongs(to candidate: String?, at now: Date) -> Bool {
+        candidate == deviceID && !deviceID.isEmpty && (0...100).contains(percent)
+            && observedAt.timeIntervalSince1970 > 0 && observedAt <= now
+    }
 }
 
 extension BandLink {
@@ -160,9 +185,12 @@ extension BandLink {
     var batteryPresentation: BandBatteryPresentation { batteryPresentation(at: Date()) }
 
     func batteryPresentation(at now: Date) -> BandBatteryPresentation {
-        let percent = preferredBandID != nil || isConnected ? batteryPercent : nil
-        return BandBatteryPresentation(percent: percent, currentLinkObservedAt: batteryObservedAt,
-                               cachedObservedAt: nil, connected: isConnected, now: now)
+        let cached = lastBandBatteryReading.flatMap { $0.belongs(to: preferredBandID, at: now) ? $0 : nil }
+        let current = isConnected && hrBondConfirmed && batteryObservedAt.map { $0 <= now } == true
+            && (cached.map { $0.observedAt <= (batteryObservedAt ?? .distantPast) } ?? true)
+        return BandBatteryPresentation(percent: current ? batteryPercent : cached?.percent,
+            currentLinkObservedAt: current ? batteryObservedAt : nil, cachedObservedAt: cached?.observedAt,
+            connected: isConnected, now: now, source: current ? batterySource : cached?.source)
     }
 
     var chargingPresentation: Bool? {
