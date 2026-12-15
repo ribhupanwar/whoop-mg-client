@@ -8,6 +8,8 @@ on:
       - 'tests/activity_native_strength_v306.test.cjs'
       - 'tools/research_activity_native_trajectory_v312.cjs'
       - 'tests/activity_native_trajectory_v312.test.cjs'
+      - 'tools/research_activity_native_capture_v318.cjs'
+      - 'tests/activity_native_capture_v318.test.cjs'
       - 'tools/research_activity_native_domain_v300.cjs'
   workflow_dispatch:
 permissions:
@@ -22,4 +24,4 @@ jobs:
         with:
           node-version: '22'
       - name: Private-input contract and synthetic held-out replay
-        run: node --test tests/activity_native_domain_v300.test.cjs tests/activity_native_strength_v306.test.cjs tests/activity_native_trajectory_v312.test.cjs
+        run: node --test tests/activity_native_domain_v300.test.cjs tests/activity_native_strength_v306.test.cjs tests/activity_native_trajectory_v312.test.cjs tests/activity_native_capture_v318.test.cjs
