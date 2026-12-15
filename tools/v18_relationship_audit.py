@@ -128,7 +128,8 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
 
 
 class MemberAudit:
-    def __init__(self):
+    def __init__(self, *, wire_observer=None):
+        self.wire_observer = wire_observer
         self.counts = Counter()
         self.histograms = {offset: Counter() for offset in OFFSETS}
         self.reassemblers = {}
@@ -179,6 +180,8 @@ class MemberAudit:
             self.reassemblers[route] = FrameReassembler(GEN5_PROFILE)
         for inner in self.reassemblers[route].feed(payload):
             self.counts["wire_crc_verified"] += 1
+            if self.wire_observer is not None:
+                self.wire_observer(route, inner)
             hs = decode_history_start_wire(inner)
             if hs is not None:
                 self.counts["history_start_wire_frames"] += 1
@@ -232,8 +235,8 @@ class MemberAudit:
         self.counts["partial_wire_bytes"] += sum(r.pending for r in self.reassemblers.values())
 
 
-def read_member(stream, suffix):
-    audit = MemberAudit()
+def read_member(stream, suffix, *, wire_observer=None):
+    audit = MemberAudit(wire_observer=wire_observer)
     if suffix == ".strapcap":
         for kind, channel, _, payload in compact_capture.records_from_stream(stream, strict=True):
             if kind == compact_capture.CHUNK:
