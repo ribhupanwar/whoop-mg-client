@@ -521,7 +521,7 @@ enum DailyAnalysis {
                 (session.startUnix <= last && first < session.endUnix)
                     || dayPeriods.contains { $0.startUnix == session.startUnix && $0.endUnix == session.endUnix - 1 }
             }
-            let dayTicketInputs: (inputs: [V18Sample], context: DayContext)? = analysisCache.map { _ in
+            let ticket = analysisCache.flatMap { cache -> HistoryAnalysisCache.Ticket? in
                 let lower = min(first, dayPeriods.map(\.startUnix).min() ?? first)
                 let upper = max(last, dayPeriods.map(\.endUnix).max() ?? last)
                 let inputs = rows(in: ordered, from: lower, through: upper).filter { row in
@@ -532,18 +532,13 @@ enum DailyAnalysis {
                                          calendar: String(describing: calendar.identifier),
                                          zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 2,
                                          excludedSleepIDs: related.map(\.lifecycleID).filter { excluded.contains($0) }.sorted())
-                return (inputs, context)
+                return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: inputs, context: context)
             }
-            let ticket = analysisCache.flatMap { cache in
-                dayTicketInputs.flatMap {
-                    cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: $0.inputs, context: $0.context)
-                }
-            }
-            let incrementalTicket = analysisCache.flatMap { cache in
-                dayTicketInputs.flatMap {
-                    cache.ticket(key: HistoryAnalysisCache.incrementalDailyKey(key), samples: $0.inputs, context: $0.context)
-                }
-            }
+            // Both checkpoints have byte-identical dependency inputs.
+            // Do not hash every second twice or hold the fingerprint input
+            // array for the rest of the day calculation.
+            let incrementalTicket = HistoryAnalysisCache.ticketForIdenticalInputs(
+                ticket, key: HistoryAnalysisCache.incrementalDailyKey(key))
             if let saved = analysisCache?.load(DayMetrics.self, ticket: ticket) {
                 if let incrementalTicket,
                    let reusedCheckpoint = analysisCache?.load(HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket) {
