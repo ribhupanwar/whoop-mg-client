@@ -10,3 +10,5 @@ V330 real result on 12 natural visits from 8 reused development people: 1,366,55
 - V336: full annotation denominators, IoU matches, correct/wrong labels, explicit background and unsupported-exercise false names, unscored intervals and joint counts. Both arms reported; selection from calibration only. No production model export or MG accuracy claim.
 
 Scientific dependency fix: generic protocol tests run without numpy/scipy; the V330 and V336 scientific tests skip only for those missing optional packages in that generic suite. Focused CI explicitly imports and tests the pinned dependencies. Prior iOS cancellation is not a diagnosed compiler error. Full real replay pending.
+
+Follow-up integrity guard: an inferred segment can match a partially observed annotation geometrically, but count calibration and scoring require the entire annotated set to lie in the same qualified sensor run. Added a regression test.

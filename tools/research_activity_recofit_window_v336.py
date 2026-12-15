@@ -227,7 +227,8 @@ def segments(run,targets,gates,minimum):
             lo=int(starts[i]+WINDOW//2-STRIDE//2)
             hi=int(starts[j-1]+WINDOW//2+STRIDE//2)
             out.append({"start":float(ts[lo]),"end":float(ts[hi-1]+.02),
-                        "label":str(accepted[i]),"raw":run["rows"][lo:hi]})
+                        "label":str(accepted[i]),"raw":run["rows"][lo:hi],
+                        "runStart":float(ts[0]),"runEnd":float(ts[-1]+.02)})
         i=j
     return out
 
@@ -260,6 +261,9 @@ def collected(sessions,targets,gates,minimum):
         known=[a for a in s["annotations"] if source_label(a["label"]) is not None]
         for i,a in enumerate(pred):
             a["truth"]=pairs.get(i)
+            t=a["truth"]
+            a["completeTruth"]=bool(t is not None and a["runStart"]<=t["start"]+.025
+                                    and a["runEnd"]>=t["end"]-.025)
             duration=a["end"]-a["start"]
             a["scored"]=i in pairs or sum(intersect(a,b) for b in known)>=.8*duration
             a["negative"]=sum(intersect(a,b) for b in known if source_label(b["label"])==BG)>=.5*duration
@@ -319,7 +323,7 @@ def calibrate_counts(ss,policies):
                 n=count_candidates(p["raw"])[k]
                 if n is None:continue
                 t=p["truth"]
-                if t is None or t["label"]!=label or not isinstance(t["reps"],int) or t["reps"]<3:
+                if t is None or t["label"]!=label or not p["completeTruth"] or not isinstance(t["reps"],int) or t["reps"]<3:
                     bad+=1;continue
                 good+=1;people.add(s["person"]);miss+=abs(n-t["reps"])>1
         if good>=3 and len(people)>=2 and not bad and not miss:
@@ -355,7 +359,7 @@ def metrics(ss,targets,counts=None):
             if counts is None or p["label"] not in counts:continue
             n=count_candidates(p["raw"])[counts[p["label"]]]
             if n is None:continue
-            if not ok or not isinstance(t["reps"],int) or t["reps"]<3:
+            if not ok or not p["completeTruth"] or not isinstance(t["reps"],int) or t["reps"]<3:
                 m["wrongCounts"]+=1;continue
             m["qualifiedCounts"]+=1
             m["exactCounts"]+=n==t["reps"];m["withinOneCounts"]+=abs(n-t["reps"])<=1

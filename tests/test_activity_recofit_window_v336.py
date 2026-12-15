@@ -43,3 +43,17 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(q["unscoredPredictions"],1)
         self.assertEqual(q["wrongOrUnmatchedNames"],0)
         self.assertEqual(count_candidates(np.zeros((250,6))),[None]*12)
+
+    def test_partial_truth_never_qualifies_count(self):
+        from tools.research_activity_recofit_window_v336 import collected
+        # Eight seconds of observed motion overlap a ten-second label,
+        # but the annotation begins outside this particular sensor run.
+        ts=3.+np.arange(400)*.02
+        run={"starts":np.arange(5)*50,"times":ts,
+             "rows":np.ones((400,6)),"rank":np.array(["Squat"]*5),
+             "confidence":np.ones(5),"margin":np.ones(5)}
+        s={"person":1,"runs":[run],"annotations":[{"label":"Squat","start":2.,"end":11.,"reps":5}]}
+        out=collected([s],["Squat"],{"Squat":{"floor":.8,"margin":.1}},2)
+        self.assertEqual(len(out[0]["pred"]),1)
+        self.assertIsNotNone(out[0]["pred"][0]["truth"])
+        self.assertFalse(out[0]["pred"][0]["completeTruth"])
