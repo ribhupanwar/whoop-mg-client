@@ -43,3 +43,5 @@ node --test tests/activity_native_strength_v306.test.cjs
 ```
 
 At authoring 12 direct synthetic JS checks passed. Automated fixture tests are synthetic, not native physical recognition validation. No independently labelled native strength cohort was available for actual replay. The user must provide consented captures and independent labels; no live BLE writes or capture command is part of this batch.
+
+Follow-up hardening: retain the last valid header tick through invalid-header barriers; an older clock cannot reopen a run. Partially matched truth intervals remain visible in geometric/name diagnostics but cannot qualify a repetition count. Calibration rejects gates with incomplete matched count evidence. Negative-only predictions are distinguished from unmatched predictions spanning exercise boundaries. Two additional focused regression tests cover these cases.

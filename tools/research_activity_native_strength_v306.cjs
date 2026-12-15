@@ -31,14 +31,15 @@ function research(native,features,continuous,cycles,digest){
  }
  function capture(records,seen=new Set()){
    if(!Array.isArray(records)||records.some(r=>!r||r.type==="marker"||Object.prototype.hasOwnProperty.call(r,"marker")))throw Error("split recording markers first");
-   const frames=native.reassemble(records),counts={},runs=[];let origin=null,last=null,current=null,totalRows=0;
+   const frames=native.reassemble(records),counts={},runs=[];let origin=null,last=null,lastHeaderTick=null,current=null,totalRows=0;
    for(const f of frames){
      if(f.bytes[0]!==43||f.bytes[1]!==21)continue;
      const h=digest(f.bytes);if(seen.has(h))throw Error("duplicate live R21 frame across or within captures");seen.add(h);
      const x=native.decode(f.bytes);counts[x.reason]=(counts[x.reason]??0)+1;
      if(x.tick===undefined){current=null;last=null;continue;}
      if(origin===null)origin=x.tick;
-     if(x.tick<origin||last&&x.tick<=last.tick)throw Error("nonmonotonic native clock");
+     if(x.tick<origin||lastHeaderTick!==null&&x.tick<=lastHeaderTick)throw Error("nonmonotonic native clock");
+     lastHeaderTick=x.tick;
      if(x.reason!=="qualified"){current=null;last=x;continue;}
      if(!current||!last||last.reason!=="qualified"||x.tick!==last.tick+Q||x.index!==((last.index+1)>>>0)){
        current={start_ms:(x.tick-origin)*1000/Q,rows:[]};runs.push(current);
@@ -131,7 +132,12 @@ function research(native,features,continuous,cycles,digest){
    const truth=s.annotations.filter(a=>targets.includes(a.label));
    const toRange=x=>({start:x.start_ms,end:x.end_ms});
    const matches=continuous.match(p.map(toRange),truth.map(toRange)),map=new Map(matches.map(x=>[x.i,truth[x.j]]));
-   return {truth,rows:p.map((x,i)=>({...x,truth:map.get(i)??null,scored:map.has(i)||fullyAnnotated(x,s.annotations)})),matches};
+   return {truth,rows:p.map((x,i)=>{
+     const t=map.get(i)??null,run=s.runs[x.runIndex];
+     const completeTruth=!!(t&&run&&completeRows(t,run));
+     const negativeOnly=!t&&fullyAnnotated(x,s.annotations.filter(a=>NEGATIVE.includes(a.label)));
+     return {...x,truth:t,completeTruth,negativeOnly,scored:!!t||fullyAnnotated(x,s.annotations)};
+   }),matches};
  }
  function collect(sessions,policy,model,targets){return sessions.map(s=>({person:s.person,...paired(s,predictions(s,policy,model),targets)}));}
  function geometry(collected){
@@ -143,7 +149,7 @@ function research(native,features,continuous,cycles,digest){
    const rows=collected.flatMap(s=>s.rows.filter(r=>r.scored).map(r=>({...r,person:s.person})));
    const gates={};
    for(const label of targets){
-     const a=rows.filter(r=>r.rank?.label===label&&r.rank.margin>0),good=a.filter(r=>r.truth?.label===label),bad=a.filter(r=>r.truth?.label!==label);
+     const a=rows.filter(r=>r.rank?.label===label&&r.rank.margin>0),good=a.filter(r=>r.truth?.label===label&&r.completeTruth),bad=a.filter(r=>r.truth?.label!==label||!r.completeTruth);
      let best=null;
      for(const d of [...new Set(good.map(r=>r.rank.d))]){
        const floor=Math.max(0,...bad.filter(r=>r.rank.d<=d).map(r=>r.rank.margin)),ok=good.filter(r=>r.rank.d<=d&&r.rank.margin>floor),people=new Set(ok.map(r=>r.person)).size;
@@ -175,8 +181,8 @@ function research(native,features,continuous,cycles,digest){
    return by(targets,l=>{
      const p=trained[l];if(!p)return {passed:false,support:0,people:0,wrong:0,misses:0,key:null};
      const a=rows.filter(r=>r.label===l).map(r=>({...r,c:countEvidence(r.raw)[p.key]})).filter(r=>r.c);
-     const ok=a.filter(r=>r.truth?.label===l),people=new Set(ok.map(r=>r.person)).size,wrong=a.length-ok.length,misses=ok.filter(r=>Math.abs(r.c.length-r.truth.reps)>1).length;
-     return {key:p.key,support:ok.length,people,wrong,misses,passed:ok.length>=3&&people>=3&&!wrong&&!misses};
+     const ok=a.filter(r=>r.truth?.label===l&&r.completeTruth),people=new Set(ok.map(r=>r.person)).size,wrong=a.filter(r=>r.truth?.label!==l).length,incomplete=a.filter(r=>r.truth?.label===l&&!r.completeTruth).length,misses=ok.filter(r=>Math.abs(r.c.length-r.truth.reps)>1).length;
+     return {key:p.key,support:ok.length,people,wrong,incomplete,misses,passed:ok.length>=3&&people>=3&&!wrong&&!incomplete&&!misses};
    });
  }
  // Rep completion alignment is monotonic, one-to-one and fixed tolerance.
@@ -193,17 +199,18 @@ function research(native,features,continuous,cycles,digest){
  function score(collected,gates,counts){
    const g=geometry(collected);
    const m={...g,named:0,correctNames:0,wrongOrUnmatchedNames:0,unscoredNames:0,qualifiedCounts:0,exact:0,withinOne:0,wrongOrUnmatchedCounts:0,
-     annotatedRepEvents:0,matchedRepEvents:0,predictedRepEventsOnCorrectName:0,eventTimingAbsoluteErrorMs:0,negativeNamedSegments:0};
+     annotatedRepEvents:0,matchedRepEvents:0,predictedRepEventsOnCorrectName:0,eventTimingAbsoluteErrorMs:0,negativeNamedSegments:0,countsOnIncompleteTruth:0};
    for(const s of collected){
      m.annotatedRepEvents+=s.truth.reduce((n,t)=>n+(t.rep_events_ms?.length??0),0);
      for(const p of s.rows){
        const l=name(p,gates);if(l===null)continue;
        if(!p.scored){m.unscoredNames++;continue;}
        m.named++;const ok=p.truth?.label===l;
-       if(ok)m.correctNames++;else{m.wrongOrUnmatchedNames++;if(!p.truth)m.negativeNamedSegments++;}
+       if(ok)m.correctNames++;else{m.wrongOrUnmatchedNames++;if(p.negativeOnly)m.negativeNamedSegments++;}
        const gate=counts[l],e=gate?.passed?countEvidence(p.raw)[gate.key]:null;
        if(!e)continue;
        if(!ok){m.wrongOrUnmatchedCounts++;continue;}
+       if(!p.completeTruth){m.countsOnIncompleteTruth++;continue;}
        m.qualifiedCounts++;m.exact+=Number(e.length===p.truth.reps);m.withinOne+=Number(Math.abs(e.length-p.truth.reps)<=1);
        if(Array.isArray(p.truth.rep_events_ms)){
          const z=matchEvents(e.map(x=>p.start_ms+x.end*ROW),p.truth.rep_events_ms);
@@ -227,7 +234,7 @@ function research(native,features,continuous,cycles,digest){
    return {productionEligible:false,modelFitted:true,readiness,training:{people:model.people,rows:model.trainingRows},selection:{policy:selected,trainGeometry,calGeometry,eligible,nameGates:gates,trainedCounters:trained,countGates:counts},
      calibration:score(cal[selected],gates,counts),test:score(heldout,gates,counts)};
  }
- return {validateManifest,capture,completeRows,annotationRows,ready,fullyAnnotated,matchEvents,evaluate};
+ return {validateManifest,capture,completeRows,annotationRows,ready,fullyAnnotated,paired,matchEvents,evaluate};
 }
 const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
 const native=require("./research_activity_native_domain_v300.cjs"),features=require("./research_activity_orientation_features_v243.cjs"),continuous=require("./research_activity_continuous_v264.cjs"),cycles=require("./research_activity_events_v276.cjs");

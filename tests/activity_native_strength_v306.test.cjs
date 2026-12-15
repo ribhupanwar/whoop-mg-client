@@ -61,3 +61,16 @@ test("synthetic fully labelled native cohort exercises training, frozen calibrat
  assert.ok(r.test.matchedRepEvents<=r.test.annotatedRepEvents);
  assert.ok(r.test.qualifiedCounts<=r.test.correctNames);
 });
+
+test("an invalid header never permits the clock to regress across a run barrier",()=>{
+ const bad=block(3,80);bad.writeUInt16LE(32768,11);
+ assert.throws(()=>m.capture([block(0,80),block(2,80),bad,block(1,80)].flatMap(records)),/nonmonotonic/);
+});
+test("a partially matched set cannot qualify a repetition count; negative-only scoring is distinct",()=>{
+ const rows=Array.from({length:250},()=>[0,0,1,0,0,0]),runs=[{start_ms:0,end_ms:5000,rows},{start_ms:6000,end_ms:11000,rows}];
+ const annotations=[{start_ms:0,end_ms:9000,label:"squat",reps:5},{start_ms:9000,end_ms:11000,label:"rest"}];
+ const a=m.paired({runs,annotations},[{runIndex:0,start_ms:0,end_ms:5000},{runIndex:1,start_ms:6000,end_ms:11000}],fixture.targets);
+ assert.equal(a.matches.length,1);assert.equal(a.rows[0].completeTruth,false);assert.equal(a.rows[1].negativeOnly,false);
+ const b=m.paired({runs,annotations:[{start_ms:0,end_ms:5000,label:"rest"}]},[{runIndex:0,start_ms:0,end_ms:5000}],fixture.targets);
+ assert.equal(b.rows[0].negativeOnly,true);
+});
