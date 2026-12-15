@@ -70,6 +70,84 @@ enum PersistenceDiagnostics {
     // Avoid a second large JSON object graph; the original bytes remain in the plist.
     static let maximumInventoryJSONBytes = 8 * 1024 * 1024
 
+    /// Bounded, private breadcrumbs: no health records, filenames, hardware IDs or error strings.
+    /// A running marker after relaunch is evidence of interruption, not proof of a crash.
+    struct ExportCheckpoint: Codable {
+        let operation: String
+        let build: String
+        let startedAt: Date
+        var updatedAt: Date
+        var stage: String
+        var outcome: String
+        var sampledFootprintBytes: UInt64?
+        var peakSampledFootprintBytes: UInt64?
+        var processedFiles: Int
+    }
+
+    private static let checkpointName = "last-export-operation.json"
+    private static let interruptedName = "previous-interrupted-export.json"
+
+    private final class ExportJournal {
+        let url: URL
+        var state: ExportCheckpoint
+        var lastSampleUptime: TimeInterval = -Double.infinity
+
+        init(support: URL, fullBackup: Bool) {
+            let fm = FileManager.default
+            url = support.appendingPathComponent(PersistenceDiagnostics.checkpointName)
+            if let bytes = try? Data(contentsOf: url),
+               bytes.count <= 16_384,
+               let previous = try? JSONDecoder().decode(ExportCheckpoint.self, from: bytes),
+               previous.outcome == "running" {
+                try? bytes.write(to: support.appendingPathComponent(PersistenceDiagnostics.interruptedName), options: .atomic)
+            }
+            let now = Date()
+            state = ExportCheckpoint(operation: fullBackup ? "backup" : "diagnostics",
+                build: BuildInfo.revision, startedAt: now, updatedAt: now,
+                stage: "starting", outcome: "running", sampledFootprintBytes: nil,
+                peakSampledFootprintBytes: nil, processedFiles: 0)
+            try? fm.createDirectory(at: support, withIntermediateDirectories: true)
+            update("starting", force: true)
+        }
+
+        func update(_ stage: String, files: Int? = nil, force: Bool = false) {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if let files { state.processedFiles = files }
+            guard force || stage != state.stage || uptime - lastSampleUptime >= 2 else { return }
+            lastSampleUptime = uptime
+            state.stage = stage
+            state.updatedAt = Date()
+            if let sample = HistoryProcessResources.read() {
+                state.sampledFootprintBytes = sample.footprintBytes
+                state.peakSampledFootprintBytes = max(state.peakSampledFootprintBytes ?? 0, sample.footprintBytes)
+            }
+            if let bytes = try? JSONEncoder().encode(state) { try? bytes.write(to: url, options: .atomic) }
+        }
+
+        func finish(_ outcome: String) {
+            state.outcome = outcome
+            update(state.stage, force: true)
+        }
+    }
+
+    /// Snapshot only small operation records; never starts a database or capture export.
+    static func exportOperationReport(support: URL, destinationDirectory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        var records: [String: ExportCheckpoint] = [:]
+        for (label, name) in [("latest", checkpointName), ("previousInterrupted", interruptedName)] {
+            let url = support.appendingPathComponent(name)
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= 16_384, let data = try? Data(contentsOf: url),
+                  let record = try? JSONDecoder().decode(ExportCheckpoint.self, from: data) else { continue }
+            records[label] = record
+        }
+        let output = destinationDirectory.appendingPathComponent("STRAP-export-operation-" + UUID().uuidString + ".json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(records).write(to: output, options: .atomic)
+        return output
+    }
+
     static func inventory(_ values: [String: Any]) -> [RecordInventory] {
         values.keys.sorted().compactMap { key in
             autoreleasepool { () -> RecordInventory? in
@@ -181,6 +259,9 @@ enum PersistenceDiagnostics {
         try checkCancellation()
         guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
         defer { exportLock.unlock() }
+        let journal = ExportJournal(support: support, fullBackup: fullBackup)
+        var outcome = "failed"
+        defer { journal.finish(cancellation?.isCancelled == true && outcome != "completed" ? "cancelled" : outcome) }
         let fm = FileManager.default
         let folder = destinationDirectory.appendingPathComponent("STRAP-\(fullBackup ? "backup" : "diagnostics")-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -192,7 +273,9 @@ enum PersistenceDiagnostics {
                 files.append(try fileRecord(folder.appendingPathComponent(relative),
                                             relativePath: relative, cancellation: cancellation))
             }
+            if journal.state.stage == "collectingFiles" { journal.update("collectingFiles", files: files.count) }
         }
+        journal.update("preferences", force: true)
         let safe = preferences.filter { permittedKey($0.key) }
         try autoreleasepool {
             let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
@@ -203,9 +286,13 @@ enum PersistenceDiagnostics {
         var database: DatabaseRecord?
         var checkpoint: DeviceIdentityEvidence.CheckpointIdentity?
         if fm.fileExists(atPath: databaseURL.path) {
+            journal.update("database", force: true)
             report(.database(copied: 0, total: 0))
             database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"),
-                                    cancellation: cancellation, report: report)
+                                    cancellation: cancellation) { stage in
+                journal.update("database")
+                report(stage)
+            }
             // Read checkpoint identity from the standalone copy, never the live file.
             checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
@@ -219,6 +306,7 @@ enum PersistenceDiagnostics {
                 } else { missing.append(url.lastPathComponent) }
             }
         } else { missing.append(databaseURL.lastPathComponent) }
+        journal.update("collectingFiles", force: true)
         report(.collectingFiles)
         try checkCancellation()
         let legacy = support.appendingPathComponent("strap-history-v18.json")
@@ -270,6 +358,7 @@ enum PersistenceDiagnostics {
                 try record("sleep-recovery/" + url.lastPathComponent)
             }
         }
+        journal.update("manifest", files: files.count, force: true)
         // Optional identity evidence for the upgrade verifier. Contains only a
         // salted SHA-256 of the paired-band identifier, never the raw value.
         let deviceIdentity = DeviceIdentityEvidence.make(
@@ -288,21 +377,26 @@ enum PersistenceDiagnostics {
         let destination = destinationDirectory.appendingPathComponent(folder.lastPathComponent + ".zip")
         do {
             try checkCancellation()
+            journal.update("packaging", files: 0, force: true)
             report(.packaging)
             // Package only checksum-manifest entries. Platform-generated SQLite
             // sidecars or filesystem metadata must not leak into the ZIP and
             // produce a backup its own strict restore preflight cannot accept.
             let archive = try Archive(url: destination, accessMode: .create)
+            var packaged = 0
             for file in manifest.files where !file.path.hasPrefix("source-inventory/") {
                 try checkCancellation()
                 try autoreleasepool {
                     try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
                                          progress: cancellation)
                 }
+                packaged += 1
+                journal.update("packaging", files: packaged)
             }
             try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate,
                                  progress: cancellation)
             try checkCancellation()
+            outcome = "completed"
             return destination
         } catch { try? fm.removeItem(at: destination); throw error }
     }
