@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: '22'
       - name: Focused research regressions
-        run: node --test tests/activity_gym_variable_cycle_v37.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs
+        run: node --test tests/activity_gym_variable_cycle_v37.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs tests/activity_gym_vector_v48.test.cjs
       - name: Prepare only pinned development inputs
         shell: bash
         run: |
@@ -47,6 +47,8 @@ jobs:
             exit "$status"
           fi
           cat "$RUNNER_TEMP/v40-report/v44.json"
+      - name: Compare V48 vector fallback with V31 and V40
+        run: node tools/benchmark_activity_gym_vector_v52.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v52.json"
       - name: Preserve only research reports, not raw input data
         if: always()
         uses: actions/upload-artifact@v4
