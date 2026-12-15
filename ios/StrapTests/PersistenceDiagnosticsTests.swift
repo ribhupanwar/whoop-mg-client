@@ -36,11 +36,19 @@ final class PersistenceDiagnosticsTests: XCTestCase {
         defaults.set(Data("[]".utf8), forKey: "strap.days.v1")
         defaults.set("private", forKey: "strap.auth.token")
         defaults.set("test-band", forKey: DeviceIdentityEvidence.preferredBandIDKey)
-        let captured = PersistenceDiagnostics.capturePreferences(defaults)
+        let captured = try PersistenceDiagnostics.capturePreferences(defaults)
         XCTAssertEqual(captured["strap.days.v1"] as? Data, Data("[]".utf8))
         XCTAssertNil(captured["strap.auth.token"])
         XCTAssertEqual(captured[DeviceIdentityEvidence.preferredBandIDKey] as? String, "test-band")
         XCTAssertFalse(PersistenceDiagnostics.permittedKey(DeviceIdentityEvidence.preferredBandIDKey))
+    }
+
+    func testMemoryHeadroomRejectsUnsafeExportBudget() throws {
+        let reserve = PersistenceDiagnostics.minimumExportHeadroom
+        XCTAssertThrowsError(try PersistenceDiagnostics.requireMemoryHeadroom(0))
+        XCTAssertThrowsError(try PersistenceDiagnostics.requireMemoryHeadroom(reserve - 1))
+        XCTAssertNoThrow(try PersistenceDiagnostics.requireMemoryHeadroom(reserve))
+        XCTAssertNoThrow(try PersistenceDiagnostics.requireMemoryHeadroom(nil))
     }
 
     func testNestedExportFailsWithoutTouchingSource() throws {
@@ -48,16 +56,21 @@ final class PersistenceDiagnosticsTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         var nestedRejected = false
+        var nestedPreferencesLoaded = false
         let output = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
             destinationDirectory: root) { stage in
                 if stage == .collectingFiles {
                     XCTAssertThrowsError(try PersistenceDiagnostics.write(support: root, documents: root,
-                        preferences: [:], destinationDirectory: root)) { error in
+                        preferencesProvider: {
+                            nestedPreferencesLoaded = true
+                            return [:]
+                        }, destinationDirectory: root)) { error in
                         nestedRejected = error.localizedDescription.contains("Another diagnostics")
                     }
                 }
             }
         XCTAssertTrue(nestedRejected)
+        XCTAssertFalse(nestedPreferencesLoaded)
         XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
     }
 
