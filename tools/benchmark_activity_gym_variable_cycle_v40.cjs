@@ -76,12 +76,10 @@ function prepare(original,calibration,development,rawById,annotations=new Map())
     gate:{...gate,originalSafe,observedRepEvidence,eligible:gate.eligible&&originalSafe&&observedRepEvidence&&Object.keys(models.cycle.gates).length>0}};
   return {report,model:m,models,threshold:p.threshold,labeler,policy};
 }
-function main(){
+function loadInputs(root){
   const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
   const {execFileSync}=require("node:child_process");
-  const [root,mode]=process.argv.slice(2);
-  if(!root||mode!=="--develop"||process.argv.length!==4)
-    throw Error("usage: node tools/benchmark_activity_gym_variable_cycle_v40.cjs DATA_ROOT --develop");
+  if(!root)throw Error("data root required");
   const repo=path.resolve(__dirname,"..");
   const git=(...args)=>execFileSync("git",args,{cwd:repo,encoding:"utf8"}).trim();
   const revision=git("rev-parse","HEAD");
@@ -108,9 +106,16 @@ function main(){
     const link=v24.linkAnnotation(rawById.get(a.id),dev.find(s=>s.id===a.id).truth,load(a.csv,a.csvSha),a.label,reps);
     if(link){if(!annotations.has(a.id))annotations.set(a.id,[]);annotations.get(a.id).push(link);}
   }
+  return {original,extra,dev,rawById,annotations,revision,verifiedInputBlobs:recorded.length};
+}
+function main(){
+  const [root,mode]=process.argv.slice(2);
+  if(!root||mode!=="--develop"||process.argv.length!==4)
+    throw Error("usage: node tools/benchmark_activity_gym_variable_cycle_v40.cjs DATA_ROOT --develop");
+  const {original,extra,dev,rawById,annotations,revision,verifiedInputBlobs}=loadInputs(root);
   const result=prepare(original,extra,dev,rawById,annotations);
-  const report={...result.report,revision,verifiedInputBlobs:recorded.length,finalCohortAccess:false};
+  const report={...result.report,revision,verifiedInputBlobs,finalCohortAccess:false};
   console.log(JSON.stringify(report,null,2));
 }
-module.exports={checkCohort,selection,score,aggregate,prepare};
+module.exports={checkCohort,selection,score,aggregate,prepare,loadInputs};
 if(require.main===module)main();
