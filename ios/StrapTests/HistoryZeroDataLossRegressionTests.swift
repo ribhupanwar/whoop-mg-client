@@ -772,6 +772,8 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             }
             XCTAssertEqual(band.historyDurableRecords, 22)
             XCTAssertEqual(band.sequenceGapCount, exactMatch ? 0 : 1)
+            XCTAssertFalse(band.historyPersistenceStalledForContract,
+                           "A durable burst with a missing sequence is not a revision persistence failure")
             XCTAssertEqual(try db.revisionEvidenceCounts(source: device)[26], 23)
             let acks = band.commandEmissionLogForTesting.filter { $0.opcode == BandCommand.historicalDataResult.rawValue }
             XCTAssertEqual(acks.map { $0.body }, exactMatch ? [[0x01] + Array(archiveEnd[13..<21])] : [])

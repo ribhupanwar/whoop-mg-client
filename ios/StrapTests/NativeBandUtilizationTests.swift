@@ -211,6 +211,87 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(deep.v26Frames, 1)
     }
 
+    func testFirmwareR22FieldsReachNativeDrainDiagnostics() throws {
+        func frame(_ tag: UInt8, _ unix: UInt8, _ index: UInt8 = 0) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 176)
+            bytes[0] = 0x2F
+            bytes[1] = 22
+            bytes[3] = index
+            bytes[7] = unix
+            bytes[13] = tag
+            return bytes
+        }
+        var deep = NativeDeepTelemetry()
+        var accel = frame(6, 100, 2)
+        accel[15] = 0xEF
+        accel[16] = 0xBE
+        accel[17] = 0xA2
+        accel.replaceSubrange(168..<176, with: [4, 9, 21, 0xAB, 0xFE, 0, 0xA5, 0x5A])
+        XCTAssertTrue(deep.ingest(accel))
+        let observed = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(observed.unix, 100)
+        XCTAssertEqual(observed.fields.prefixHalfwordRaw, 0xBEEF)
+        XCTAssertEqual(observed.fields.axisActivityCountersRaw, [4, 9, 21])
+        XCTAssertEqual(observed.fields.opaqueTail, [0xA5, 0x5A])
+
+        // Replay or an older record counts as an observation, not the newest metadata.
+        var older = accel
+        older[7] = 99
+        older[173] = 0xAB
+        older[168] = 99
+        XCTAssertTrue(deep.ingest(older))
+        older[7] = 100
+        older[3] = 1
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 3)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Equal-key contradictory replay is not a newer observation.
+        older[3] = 2
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Band fractional time wins over a lower record index in the same second.
+        var later = accel
+        later[11] = 1
+        later[3] = 1
+        later[168] = 42
+        XCTAssertTrue(deep.ingest(later))
+        let latest = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(latest.subsecQ15, 1)
+        XCTAssertEqual(latest.fields.axisActivityCountersRaw, [42, 9, 21])
+
+        // A newer optical tag must not erase the independent tag-6 observation.
+        var optical = frame(3, 101)
+        optical[65] = 0xFF
+        optical[66] = 0x7F
+        optical[117] = 0x01
+        XCTAssertTrue(deep.ingest(optical))
+        XCTAssertEqual(deep.tagged?.tag, 3)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, latest)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3WriterCandidateSamples, 48)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenNonzeroWords, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 1)
+        // The primary writer-prefix view excludes the unwritten word;
+        // the historical interpretation remains available as raw evidence.
+        let decoded = try XCTUnwrap(Gen5V22Record.decode(optical))
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.unassignedTrailingWordRaw }, [0x7FFF, 0x0001])
+        XCTAssertEqual(decoded.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
+        XCTAssertEqual(decoded.legacyTag3Windows?.first?.deltas.last, Int16.max)
+        optical[14] = 1
+        XCTAssertTrue(deep.ingest(optical))
+        XCTAssertEqual(deep.unknownV22Frames, 1)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
+        XCTAssertFalse(deep.ingest(Array(accel.dropLast())))
+        XCTAssertEqual(deep.v22Frames, 7)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 5)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 3)
+        XCTAssertNil(V18Decoder.decode(accel))
+    }
+
     func testDeepWaveformAndMotionFeatures() throws {
         var v26 = [UInt8](repeating: 0, count: 76)
         v26[0] = 0x2F; v26[1] = 26; v26[15] = 100
@@ -541,7 +622,9 @@ final class NativeBandUtilizationTests: XCTestCase {
         let one = Array(repeating: 1.0, count: 100)
         func block(_ unix: UInt32, index: UInt32? = nil) -> Gen5IMUBuffer {
             Gen5IMUBuffer(version: 21, recordIndex: index ?? unix, unix: unix, rawSubsecond: 0,
-                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                          rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0],
+                                             gyroPrefix: [100, 0, 100, 0, 5, 2, 0, 0, 0, 0, 0, 0]))
         }
         let samples = (100..<400).map { sec in
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: UInt32(sec),

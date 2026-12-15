@@ -493,6 +493,8 @@ struct HistoryBurstFrameAccounting {
     private(set) var hasOpenBurst = false
     private var boundaryInvalid = false
     private var hasUnscopedPayload = false
+    // Completion also needs to reject historical data received without START.
+    var hasUnsealedEvidence: Bool { hasOpenBurst || boundaryInvalid }
     private var candidateCount = 0
     private var archivedTypeCounts: [UInt8: Int] = [:]
     private var unclassifiedTypeCounts: [UInt8: Int] = [:]
@@ -761,6 +763,11 @@ struct HistoryTransferIntegrityTracker: Equatable {
         tokenStates[token] = .ackFailed
         reportedIncompleteToken = nil
         incompleteReason = reason
+    }
+
+    // A zero packet deficit does not establish firmware ACK settlement.
+    var hasUnacknowledgedTokens: Bool {
+        tokenStates.values.contains { $0 != .acknowledged }
     }
 
     var unrecoverableMissingCount: Int {

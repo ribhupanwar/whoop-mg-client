@@ -38,6 +38,142 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         )
     }
 
+    func testECGPairedRevisionsRetainIndependentEvidenceAndDetectPayloadConflict() throws {
+        let start = 1_769_800_000
+        var raw = [UInt8](repeating: 0, count: 1572)
+        raw[0] = 43; raw[1] = 16; raw[13] = 80; raw[14] = 8; raw[17] = 50
+        raw[21] = 255; raw[22] = 255
+        writeU32(1, into: &raw, offset: 3)
+        writeU32(UInt32(start), into: &raw, offset: 7)
+        writeU16(2, into: &raw, offset: 24)
+        raw[31] = 1
+        var filtered = [UInt8](repeating: 0, count: 228)
+        filtered[0] = 43; filtered[1] = 17; filtered[13] = 81; filtered[14] = 8; filtered[17] = 50
+        filtered[21] = 255; filtered[22] = 255
+        writeU32(2, into: &filtered, offset: 3)
+        writeU32(UInt32(start), into: &filtered, offset: 7)
+        writeU16(2, into: &filtered, offset: 24)
+        writeU16(10, into: &filtered, offset: 28)
+        var archived = filtered
+        archived[0] = 47
+        func snapshot(_ frames: [[UInt8]]) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG", archiveRevision: 1,
+                hydrationGeneration: 1, samples: [], deepFrames: frames,
+                now: Date(timeIntervalSince1970: Double(start + 2)))
+        }
+        let a = snapshot([raw, filtered, archived])
+        let b = snapshot([archived, filtered, raw])
+        XCTAssertEqual(a.rawECGByUnix, b.rawECGByUnix)
+        XCTAssertEqual(a.filteredECGByUnix, b.filteredECGByUnix)
+        XCTAssertEqual(a.ecgByUnix, b.ecgByUnix)
+        XCTAssertEqual(a.rawECGByUnix[start]?.hasConflictingFrames, false)
+        XCTAssertEqual(a.filteredECGByUnix[start]?.hasConflictingFrames, false)
+        XCTAssertEqual(a.ecgByUnix[start]?.revision, 17)
+        XCTAssertEqual(a.ecgByUnix[start]?.wireSignalShape, .varying)
+        var conflict = filtered
+        conflict[28] = 11
+        let quarantined = snapshot([raw, filtered, conflict])
+        XCTAssertEqual(quarantined.filteredECGByUnix[start]?.hasConflictingFrames, true)
+        XCTAssertEqual(quarantined.rawECGByUnix[start]?.hasConflictingFrames, false)
+        XCTAssertEqual(quarantined.ecgByUnix[start]?.revision, 16)
+        let onlyConflict = snapshot([filtered, conflict]).querySleepEpoch(expectedDeviceID: "BAND-ECG",
+            sleepSessionID: "ecg-conflict", epochStartUnix: start, epochEndUnixExclusive: start + 1)
+        XCTAssertNil(onlyConflict.ecgQualityCode.value)
+        XCTAssertEqual(onlyConflict.ecgQualityCode.coverageFraction, 0)
+        XCTAssertNil(onlyConflict.ecgQualityCode.signalQuality)
+
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(filtered))
+        XCTAssertTrue(deep.ingest(raw))
+        XCTAssertEqual(deep.ecgSummary?.revision, 17)
+        XCTAssertEqual(deep.latestRawECGSummary?.sampleCount, 2)
+        XCTAssertEqual(deep.latestFilteredECGSummary?.sampleCount, 2)
+        XCTAssertNil(deep.latestFilteredECGSummary?.variabilityCandidateMatches)
+    }
+
+    func testExactPairedECGDoesNotHideVaryingRawBehindFilteredFlatline() throws {
+        let start = 1_769_800_000
+        var raw = [UInt8](repeating: 0, count: 1572)
+        raw[0] = 43; raw[1] = 16; raw[13] = 80; raw[14] = 8
+        raw[21] = 255; raw[22] = 255
+        writeU32(1, into: &raw, offset: 3)
+        writeU32(UInt32(start), into: &raw, offset: 7)
+        writeU16(2, into: &raw, offset: 24)
+        raw[31] = 1
+        var filtered = [UInt8](repeating: 0, count: 228)
+        filtered[0] = 43; filtered[1] = 17
+        filtered.replaceSubrange(3..<24, with: raw[3..<24])
+        writeU16(2, into: &filtered, offset: 24)
+        func snapshot(_ frames: [[UInt8]]) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG",
+                archiveRevision: 1, hydrationGeneration: 1, samples: [], deepFrames: frames,
+                now: Date(timeIntervalSince1970: Double(start + 2)))
+        }
+        let a = snapshot([raw, filtered])
+        XCTAssertEqual(a.ecgByUnix, snapshot([filtered, raw]).ecgByUnix)
+        XCTAssertEqual(a.rawECGByUnix[start]?.wireSignalShape, .varying)
+        XCTAssertEqual(a.filteredECGByUnix[start]?.wireSignalShape, .flatline)
+        XCTAssertEqual(a.ecgByUnix[start]?.revision, 16)
+        let query = a.querySleepEpoch(expectedDeviceID: "BAND-ECG",
+            sleepSessionID: "paired", epochStartUnix: start, epochEndUnixExclusive: start + 1)
+        XCTAssertEqual(query.ecgQualityCode.revision, .v16RawECG)
+        XCTAssertEqual(query.ecgQualityCode.artifactStatus, .clean)
+        XCTAssertNil(query.ecgQualityCode.signalQuality)
+        var varying = filtered; varying[28] = 1
+        XCTAssertEqual(snapshot([raw, varying]).ecgByUnix[start]?.revision, 17)
+        var otherIdentity = filtered; otherIdentity[3] = 2
+        XCTAssertEqual(snapshot([raw, otherIdentity]).ecgByUnix[start]?.revision, 17)
+        var otherStatus = filtered; otherStatus[14] = 0
+        XCTAssertEqual(snapshot([raw, otherStatus]).ecgByUnix[start]?.revision, 17)
+        var conflictingRaw = raw; conflictingRaw[31] = 2
+        XCTAssertEqual(snapshot([raw, conflictingRaw, filtered]).ecgByUnix[start]?.revision, 17)
+        var empty = filtered; empty[24] = 0
+        XCTAssertEqual(snapshot([raw, empty]).ecgByUnix[start]?.revision, 16)
+    }
+
+    func testECGLiveEvidenceRejectsHistoricalStaleFutureAndUnreliableClock() throws {
+        let start = 1_769_800_000
+        var frame = [UInt8](repeating: 0, count: 228)
+        frame[0] = 43; frame[1] = 17; frame[14] = 8
+        frame[17] = 50; frame[21] = 42
+        writeU32(UInt32(start), into: &frame, offset: 7)
+        func summary(_ bytes: [UInt8]) throws -> NativeDeepTelemetry.ECGSummary {
+            var deep = NativeDeepTelemetry()
+            XCTAssertTrue(deep.ingest(bytes))
+            return try XCTUnwrap(deep.ecgSummary)
+        }
+        let live = try summary(frame)
+        XCTAssertEqual(live.wireSignalShape, .empty)
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [frame],
+            now: Date(timeIntervalSince1970: Double(start + 30)))
+        let fresh = provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 1, ecgSummary: live)
+        XCTAssertEqual(fresh.electrodeContact.value, true)
+        XCTAssertEqual(fresh.ecgVariabilityRaw.value, 42)
+        XCTAssertNil(fresh.ecgVariabilityRaw.signalQuality)
+        let epoch = provider.querySleepEpoch(expectedDeviceID: "BAND-ECG",
+            sleepSessionID: "status-only", epochStartUnix: start, epochEndUnixExclusive: start + 1)
+        XCTAssertEqual(epoch.ecgQualityCode.artifactStatus, .missingData)
+        XCTAssertNil(epoch.ecgQualityCode.signalQuality)
+        var historical = frame
+        historical[0] = 47
+        let historic = try summary(historical)
+        let unreliable = PhysiologicalFeatureProvider.build(deviceID: "BAND-ECG", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [], clockReliable: false,
+            now: Date(timeIntervalSince1970: Double(start + 1)))
+        for result in [
+            provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 16, ecgSummary: live),
+            provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start - 1, ecgSummary: live),
+            provider.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 1, ecgSummary: historic),
+            unreliable.queryLiveMeasurement(expectedDeviceID: "BAND-ECG", nowUnix: start + 1, ecgSummary: live)
+        ] {
+            XCTAssertNil(result.electrodeContact.value)
+            XCTAssertNil(result.ecgVariabilityRaw.value)
+            XCTAssertEqual(result.electrodeContact.coverageFraction, 0)
+            XCTAssertEqual(result.ecgVariabilityRaw.confidence, .unavailable)
+        }
+    }
+
     // MARK: - 1. Phase 1 Sensor Pipeline Completion: R16, R17, V20, V22, V26 Decoded Fields
 
     func testNativeDeepTelemetryPreservesDecodedR16R17V20V22AndV26MetadataWithoutInventingMetrics() throws {
@@ -202,8 +338,13 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
             v21[2] = 0x80
             writeU32(UInt32(100 + offset), into: &v21, offset: 3)
             writeU32(UInt32(baseUnix + offset), into: &v21, offset: 7)
+            v21[13] = 4
+            writeU16(100, into: &v21, offset: 14)
             writeU16(100, into: &v21, offset: 16)
-            writeU16(100, into: &v21, offset: 622)
+            v21[18] = 3
+            writeU16(100, into: &v21, offset: 620)
+            writeU16(offset < 10 ? 0 : 100, into: &v21, offset: 622)
+            v21[624] = 5; v21[625] = 2
             // Z axis = 4096 (+1.0g resting flat) for every sample -> clean magnitude 1.0g & stable zAngle.
             for s in 0..<100 {
                 writeU16(4096, into: &v21, offset: 420 + s * 2)
@@ -309,6 +450,8 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertGreaterThanOrEqual(band.nativeIMUClassifierReport?.sleepAngleWindows ?? 0, 1,
             "Hydrating >= 240 V21 frames must restore complete 5-minute sleepAngleWindows after relaunch")
         XCTAssertEqual(band.nativeIMUClassifierReport?.sleepPairedSeconds, 250)
+        XCTAssertEqual(band.nativeIMUClassifierReport?.pairedGyroSeconds, 240,
+            "Gyro warmup must not erase independently qualified acceleration after relaunch")
         XCTAssertEqual(band.opticalRRComparison?.opticalRPM ?? 0, 15.0, accuracy: 0.2)
         if ownerConfirmedLegacyReplay {
             XCTAssertEqual(band.durableRevisionFrameCounts[20], 40)
@@ -670,6 +813,106 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         XCTAssertEqual(actReport?.assessedActivities.first?.confidence, .high)
     }
 
+    func testOxygenAssessmentRejectsUnscopedClockAndCrossDeviceEvidence() throws {
+        let start = 1_769_800_000
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 6,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let rows = (0..<6).map { offset in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: UInt32(offset), unix: UInt32(start + offset), subsecQ15: 0),
+                heartRate: 60, dynamicAccelG: 0.01,
+                spo2CandidateRaw: 98, spo2CandidatePct: 98, spo2CandidateKind: .pct, psnrA: 42)
+        }
+        func provider(_ reliable: Bool) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "BAND-OXY", archiveRevision: 3,
+                hydrationGeneration: 1, samples: rows, deepFrames: [],
+                clockReliable: reliable, now: Date(timeIntervalSince1970: Double(start + 6)))
+        }
+        let valid = OxygenPipelineAssessment.assess(day: nil, session: session,
+            samples: rows + [rows[0]], provider: provider(true), deviceID: "BAND-OXY")
+        XCTAssertEqual(valid.v18CandidatePct, 98)
+        XCTAssertEqual(valid.v18QualifiedSeconds, 6)
+        XCTAssertEqual(valid.evidenceCounts?.v18ObservedRaw98Seconds, 6)
+        XCTAssertEqual(valid.evidenceCounts?.v18AcceptedWindows, 1)
+        XCTAssertEqual(valid.calibrationProvenance, .hardwareDerivedCandidate)
+        XCTAssertFalse(valid.wavelengthMappingVerified)
+        let blocked = [
+            OxygenPipelineAssessment.assess(day: nil, session: session, samples: rows,
+                provider: provider(false), deviceID: "BAND-OXY"),
+            OxygenPipelineAssessment.assess(day: nil, session: session, samples: rows,
+                provider: provider(true), deviceID: "OTHER-BAND"),
+            OxygenPipelineAssessment.assess(day: nil, session: session, samples: rows,
+                provider: provider(true), deviceID: nil),
+            OxygenPipelineAssessment.assess(day: nil, session: nil, samples: rows,
+                provider: provider(true), deviceID: "BAND-OXY")
+        ]
+        for item in blocked {
+            XCTAssertNil(item.v18CandidatePct)
+            XCTAssertEqual(item.v18QualifiedSeconds, 0)
+            XCTAssertNil(item.evidenceCounts)
+            XCTAssertEqual(item.calibrationProvenance, .blockedNoQualifiedOpticalSignal)
+            XCTAssertEqual(item.confidence, .unavailable)
+        }
+        XCTAssertNotEqual(blocked[0].blocker, blocked[1].blocker)
+        let reopened = try JSONDecoder().decode(OxygenPipelineAssessment.self,
+            from: JSONEncoder().encode(valid))
+        XCTAssertEqual(reopened, valid)
+        var legacy = valid
+        legacy.evidenceCounts = nil
+        XCTAssertNil(try JSONDecoder().decode(OxygenPipelineAssessment.self,
+            from: JSONEncoder().encode(legacy)).evidenceCounts)
+    }
+
+    func testOxygenAssessmentSeparatesReceivedOpticalFromQualifiedSameSecondSupport() throws {
+        let start = 1_769_800_000
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 10,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let rows = (0..<9).map { offset in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: UInt32(offset), unix: UInt32(start + offset), subsecQ15: 0),
+                heartRate: 60, dynamicAccelG: 0.01)
+        }
+        func row(_ offset: Int, rate: UInt16 = 25, configs: Int = 2, fraction: Double? = 1,
+                 saturated: Int = 0, flat: Int = 0, conflict: Bool = false)
+                -> PhysiologicalFeatureProvider.V20SecondSummary {
+            .init(unix: start + offset, sampleRateHz: rate, activeBlockCount: 2,
+                distinctEmitterConfigs: configs, validFraction: fraction,
+                saturatedSamples: saturated, flatlineSlots: flat,
+                hasClean25HzChannel: true, hasConflictingFrames: conflict)
+        }
+        let optical = [
+            row(0), row(1, configs: 1), row(2, rate: 50), row(3, fraction: 0.89),
+            row(4, fraction: nil), row(5, saturated: 1), row(6, flat: 1),
+            row(7, conflict: true), row(8, configs: 0), row(9)
+        ]
+        let v26 = PhysiologicalFeatureProvider.V26SecondSummary(unix: start + 1,
+            sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
+            outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01,
+                structuralWaveformQualified: true, morphologyRaw: 1,
+                railCodeCount: 0, isFlatline: false, completeNonRailCodes: true)
+        let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-OXY",
+            archiveRevision: 3, hydrationGeneration: 1, builtAtUnix: start + 10,
+            clockReliable: true, droppedImplausibleClockRecords: 0,
+            v18ByUnix: Dictionary(uniqueKeysWithValues: rows.map { ($0.unix, $0) }),
+            imuByUnix: [:], v20ByUnix: Dictionary(uniqueKeysWithValues: optical.map { ($0.unix, $0) }),
+            v22ByUnix: [:], v26ByUnix: [v26.unix: v26], ecgByUnix: [:],
+            v20RespiratoryBursts: [], v26RespiratoryBursts: [])
+        let assessment = OxygenPipelineAssessment.assess(day: nil, session: session,
+            samples: rows, provider: provider, deviceID: "BAND-OXY")
+        let evidence = try XCTUnwrap(assessment.evidenceCounts)
+        XCTAssertEqual(assessment.v20ActiveSeconds, 10)
+        XCTAssertEqual(evidence.v20QualifiedSeconds, 3)
+        XCTAssertEqual(assessment.quietContactConfirmedSeconds, 2)
+        XCTAssertEqual(evidence.quietMultiConfigSeconds, 1)
+        XCTAssertEqual(assessment.v20SaturatedOrFlatlineSeconds, 3)
+        XCTAssertEqual(evidence.v26Structural25HzSeconds, 1)
+        XCTAssertNil(assessment.v18CandidatePct)
+        XCTAssertEqual(assessment.calibrationProvenance, .multipleEmitterConfigsUnverifiedWavelengths)
+        XCTAssertFalse(assessment.wavelengthMappingVerified)
+    }
+
     // MARK: - 7. Database Self-Healing Safety Edge Cases: Partial, Untagged, Gaps, LiveRR & Locks
 
     func testDatabaseRecoveryHandlesPartialUntaggedGapCapturesAndPreservesLiveRR() throws {
@@ -950,6 +1193,169 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         )
         let clippedQuery = clippedProvider.querySleepSession(expectedDeviceID: "BAND-BOUND", session: shiftedSession)
         XCTAssertTrue(clippedQuery.v20RespiratoryBursts.isEmpty, "Burst starting before session.startUnix must be excluded")
+    }
+
+    func testV26SnapshotStructuralCoverageRejectsWireArtifacts() throws {
+        let start = 1_769_800_000
+        func frame(_ second: Int, anchor: Int32 = 0, delta: Int16 = 1,
+                   morphology: UInt8 = 1, flags: UInt8 = 0x80) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 76)
+            bytes[0] = 0x2F; bytes[1] = 26; bytes[2] = flags
+            writeU32(UInt32(second), into: &bytes, offset: 3)
+            writeU32(UInt32(start + second), into: &bytes, offset: 7)
+            writeU32(UInt32(bitPattern: anchor), into: &bytes, offset: 15)
+            for i in 0..<24 { writeU16(UInt16(bitPattern: delta), into: &bytes, offset: 19 + i * 2) }
+            bytes[74] = morphology
+            return bytes
+        }
+        let frames = [frame(0), frame(1, anchor: -524_288), frame(2, delta: 0),
+                      frame(3, morphology: 0), frame(4, flags: 0),
+                      frame(5, delta: Int16.max), frame(6, anchor: 524_280),
+                      frame(7, morphology: 2)]
+        let snapshot = PhysiologicalFeatureProvider.build(deviceID: "BAND-V26",
+            archiveRevision: 1, hydrationGeneration: 1, samples: [], deepFrames: frames,
+            now: Date(timeIntervalSince1970: Double(start + 10)))
+        XCTAssertEqual(snapshot.v26ByUnix.count, frames.count)
+        XCTAssertEqual(snapshot.v26ByUnix.values.filter { $0.isClean25Hz }.map { $0.unix }, [start])
+        XCTAssertEqual(snapshot.v26ByUnix.values.filter { $0.isStructural25Hz }.map { $0.unix }.sorted(),
+                       [start, start + 3, start + 7])
+        XCTAssertEqual(snapshot.v26ByUnix[start + 3]?.morphologyRaw, 0)
+        XCTAssertEqual(snapshot.v26ByUnix[start + 7]?.morphologyRaw, 2)
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 8,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let coverage = snapshot.querySleepSession(expectedDeviceID: "BAND-V26", session: session)
+        XCTAssertEqual(coverage.v26Structural25HzCoverageFraction, 3.0 / 8)
+        XCTAssertEqual(coverage.v26Valid25HzCoverageFraction, 1.0 / 8)
+        let oxygen = OxygenPipelineAssessment.assess(day: nil, session: session,
+            samples: [], provider: snapshot, deviceID: "BAND-V26")
+        XCTAssertEqual(oxygen.evidenceCounts?.v26Structural25HzSeconds, 3)
+        XCTAssertEqual(oxygen.evidenceCounts?.v26MorphologyEligible25HzSeconds, 1)
+        var deep = NativeDeepTelemetry()
+        for item in frames { XCTAssertTrue(deep.ingest(item)) }
+        XCTAssertEqual(deep.v26AcquisitionReadiness.structuralFrames, 3)
+        XCTAssertEqual(deep.v26AcquisitionReadiness.morphologyEligibleFrames, 1)
+        XCTAssertEqual(deep.v26AcquisitionReadiness.observedFrames, frames.count)
+        let conflict = PhysiologicalFeatureProvider.build(deviceID: "BAND-V26",
+            archiveRevision: 1, hydrationGeneration: 1, samples: [],
+            deepFrames: [frame(0), frame(0, delta: 2)],
+            now: Date(timeIntervalSince1970: Double(start + 10)))
+        XCTAssertEqual(conflict.v26ByUnix[start]?.hasConflictingFrames, true)
+        XCTAssertEqual(conflict.v26ByUnix[start]?.isClean25Hz, false)
+        XCTAssertEqual(conflict.v26ByUnix[start]?.isStructural25Hz, false)
+    }
+
+    func testOpticalRespirationSummaryCountsV26CoverageAndRejectsMotionInMissingWearSeconds() throws {
+        let start = 1_769_800_000
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 40,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let rows = (0..<32).map { offset in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: UInt32(offset), unix: UInt32(start + offset), subsecQ15: 0),
+                heartRate: 60, rrIntervalsMS: [], dynamicAccelG: 0.01)
+        }
+        let v18 = Dictionary(uniqueKeysWithValues: rows.map { ($0.unix, $0) })
+        let v26 = Dictionary(uniqueKeysWithValues: (start..<(start + 40)).map { unix in
+            (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
+                sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01,
+                structuralWaveformQualified: true, morphologyRaw: 1,
+                railCodeCount: 0, isFlatline: false, completeNonRailCodes: true))
+        })
+        let candidate = V26RespiratoryEvidence.Candidate(endUnix: UInt32(start + 39),
+            breathsPerMinute: 15, intensityConcentration: 0.9, amplitudeConcentration: 0.9)
+        let motionSecond = start + 35
+        let moving = PhysiologicalFeatureProvider.V21SecondSummary(unix: motionSecond,
+            centeredAccelerationRMSG: 0.2, angularVelocityRMSDPS: 10,
+            magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+            meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+            accelSampleCount: 100, gyroSampleCount: 100,
+            gyroRailSampleCount: 0, accelRailSampleCount: 0)
+        XCTAssertEqual(moving.qualifiedCenteredAccelerationRMSG, 0.2)
+        func assess(_ imu: [Int: PhysiologicalFeatureProvider.V21SecondSummary],
+                    _ v22: [Int: PhysiologicalFeatureProvider.V22SecondSummary] = [:]) throws -> RespiratoryEvidenceSummary {
+            let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-RESP-SUMMARY",
+                archiveRevision: 1, hydrationGeneration: 1, builtAtUnix: start + 40,
+                clockReliable: true, droppedImplausibleClockRecords: 0,
+                v18ByUnix: v18, imuByUnix: imu, v20ByUnix: [:], v22ByUnix: v22,
+                v26ByUnix: v26, ecgByUnix: [:], v20RespiratoryBursts: [],
+                v26RespiratoryBursts: [candidate])
+            return try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(provider: provider,
+                deviceID: "BAND-RESP-SUMMARY", samples: rows, session: session))
+        }
+        let clean = try assess([:])
+        XCTAssertEqual(clean.coverageFraction, 1, accuracy: 1e-9)
+        XCTAssertEqual(clean.v26ValidBursts, 1)
+        XCTAssertEqual(clean.v26OpticalRPM, 15)
+        XCTAssertNil(clean.v18ProductionRPM)
+        let rejected = try assess([motionSecond: moving])
+        XCTAssertEqual(rejected.v26ValidBursts, 0)
+        XCTAssertNil(rejected.v26OpticalRPM)
+        XCTAssertEqual(rejected.motionArtifactRejectedWindows, 1)
+        let movingV22 = PhysiologicalFeatureProvider.V22SecondSummary(unix: motionSecond,
+            tag: 6, hasKnownLayout: true, hasOpticalWindow: false,
+            ambiguousOpticalWindows: 0, accelCenteredRMSG: 0.2, motionDeltaRaw: nil,
+            channelStateRaw: nil, primaryFlagsRaw: nil)
+        XCTAssertEqual(try assess([:], [motionSecond: movingV22]).v26ValidBursts, 0)
+    }
+
+    func testOpticalRespirationSummaryDoesNotInflateOverlappingOrDiscordantEvidence() throws {
+        let start = 1_769_800_000
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: start + 120,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: false)
+        let rows = (0..<120).map { offset in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80,
+                recordIndex: UInt32(offset), unix: UInt32(start + offset), subsecQ15: 0),
+                heartRate: 60, rrIntervalsMS: [], dynamicAccelG: 0.01)
+        }
+        let range = start..<(start + 120)
+        let v18 = Dictionary(uniqueKeysWithValues: rows.map { ($0.unix, $0) })
+        let v20 = Dictionary(uniqueKeysWithValues: range.map { unix in
+            (unix, PhysiologicalFeatureProvider.V20SecondSummary(unix: unix,
+                sampleRateHz: 25, activeBlockCount: 2, distinctEmitterConfigs: 2,
+                validFraction: 1, saturatedSamples: 0, flatlineSlots: 0, hasClean25HzChannel: true))
+        })
+        let v26 = Dictionary(uniqueKeysWithValues: range.map { unix in
+            (unix, PhysiologicalFeatureProvider.V26SecondSummary(unix: unix,
+                sampleRateHz: 25, pipStateCounter: 0, deltaRMSADC: 10,
+                outOfRangeCount: 0, hasAmbiguousDeltas: false, accelDeltaG: 0.01,
+                structuralWaveformQualified: true, morphologyRaw: 1,
+                railCodeCount: 0, isFlatline: false, completeNonRailCodes: true))
+        })
+        func assess(v20Ends: [Int], v26Ends: [Int], v26Rate: Double) throws -> RespiratoryEvidenceSummary {
+            let a = v20Ends.map { end in
+                V20OpticalRespiratoryEvidence.Candidate(endUnix: UInt32(start + end),
+                    breathsPerMinute: 15, agreeingSlots: 4, agreeingBlocks: 2,
+                    intensityConcentration: 0.9, amplitudeConcentration: 0.9)
+            }
+            let b = v26Ends.map { end in
+                V26RespiratoryEvidence.Candidate(endUnix: UInt32(start + end),
+                    breathsPerMinute: v26Rate, intensityConcentration: 0.9, amplitudeConcentration: 0.9)
+            }
+            let provider = PhysiologicalFeatureProvider.Snapshot(deviceID: "BAND-RESP-OVERLAP",
+                archiveRevision: 1, hydrationGeneration: 1, builtAtUnix: start + 120,
+                clockReliable: true, droppedImplausibleClockRecords: 0,
+                v18ByUnix: v18, imuByUnix: [:], v20ByUnix: v20, v22ByUnix: [:],
+                v26ByUnix: v26, ecgByUnix: [:], v20RespiratoryBursts: a,
+                v26RespiratoryBursts: b)
+            return try XCTUnwrap(RespiratoryEvidenceSummary.evaluate(provider: provider,
+                deviceID: "BAND-RESP-OVERLAP", samples: rows, session: session))
+        }
+        let overlapping = try assess(v20Ends: [39, 79], v26Ends: [39, 79], v26Rate: 15)
+        XCTAssertEqual(overlapping.v20ValidBursts, 2)
+        XCTAssertEqual(overlapping.v26ValidBursts, 2)
+        XCTAssertEqual(overlapping.agreement, .singleSourceOptical)
+        XCTAssertEqual(overlapping.confidence, .low)
+        let independent = try assess(v20Ends: [39, 79], v26Ends: [119], v26Rate: 15)
+        XCTAssertEqual(independent.confidence, .moderate)
+        let discordant = try assess(v20Ends: [39, 79], v26Ends: [119], v26Rate: 21)
+        XCTAssertEqual(discordant.agreement, .discordant)
+        XCTAssertEqual(discordant.confidence, .low)
+        XCTAssertNil(discordant.v18ProductionRPM)
+        XCTAssertEqual(discordant.safeFallbackReason,
+            "V20 and V26 optical estimates differ >1.5 rpm; no corroborated respiratory estimate")
     }
 
     // MARK: - 11. Large Multi-Day Archive Bounded Memory & 72h Retention Overhead
