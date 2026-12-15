@@ -2,6 +2,9 @@ import Foundation
 import CryptoKit
 import SQLite3
 import ZIPFoundation
+#if os(iOS) && !targetEnvironment(simulator)
+import os
+#endif
 
 /// Reads the installed container without opening the application's migrating writer.
 /// A SQLite online backup includes committed WAL rows without checkpointing the source.
@@ -69,6 +72,23 @@ enum PersistenceDiagnostics {
     // Inventory is descriptive metadata, not the authoritative persisted bytes.
     // Avoid a second large JSON object graph; the original bytes remain in the plist.
     static let maximumInventoryJSONBytes = 8 * 1024 * 1024
+    // Advisory safety margin, not a device-independent iOS limit.
+    static let minimumExportHeadroom: UInt64 = 128 * 1024 * 1024
+
+    static func availableMemoryBytes() -> UInt64? {
+        #if os(iOS) && !targetEnvironment(simulator)
+        return UInt64(os_proc_available_memory())
+        #else
+        return nil // Simulator/macOS do not provide the iOS app jetsam budget.
+        #endif
+    }
+
+    static func requireMemoryHeadroom(_ available: UInt64?) throws {
+        guard let available else { return }
+        guard available >= minimumExportHeadroom else {
+            throw Failure(message: "Export stopped safely because available app memory is low. Retry after sync or analysis finishes. Original data is unchanged.")
+        }
+    }
 
     /// Bounded, private breadcrumbs: no health records, filenames, hardware IDs or error strings.
     /// A running marker after relaunch is evidence of interruption, not proof of a crash.
@@ -81,6 +101,8 @@ enum PersistenceDiagnostics {
         var outcome: String
         var sampledFootprintBytes: UInt64?
         var peakSampledFootprintBytes: UInt64?
+        // Optional for backward compatibility with earlier checkpoint JSON.
+        var availableMemoryBytes: UInt64? = nil
         var processedFiles: Int
     }
 
@@ -118,6 +140,7 @@ enum PersistenceDiagnostics {
             lastSampleUptime = uptime
             state.stage = stage
             state.updatedAt = Date()
+            state.availableMemoryBytes = PersistenceDiagnostics.availableMemoryBytes()
             if let sample = HistoryProcessResources.read() {
                 state.sampledFootprintBytes = sample.footprintBytes
                 state.peakSampledFootprintBytes = max(state.peakSampledFootprintBytes ?? 0, sample.footprintBytes)
@@ -238,9 +261,10 @@ enum PersistenceDiagnostics {
     static func permittedKey(_ key: String) -> Bool { permittedKeys.contains(key) }
 
     /// Capture only the allowlisted records and the identity hash input.
-    static func capturePreferences(_ defaults: UserDefaults = .standard) -> [String: Any] {
+    static func capturePreferences(_ defaults: UserDefaults = .standard) throws -> [String: Any] {
         var values: [String: Any] = [:]
         for key in permittedKeys.union([DeviceIdentityEvidence.preferredBandIDKey]) {
+            try requireMemoryHeadroom(availableMemoryBytes())
             autoreleasepool {
                 if let value = defaults.object(forKey: key) { values[key] = value }
             }
@@ -254,10 +278,25 @@ enum PersistenceDiagnostics {
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
                       report: (Stage) -> Void = { _ in }) throws -> URL {
+        try write(support: support, documents: documents, preferencesProvider: { preferences },
+                  destinationDirectory: destinationDirectory, fullBackup: fullBackup,
+                  defaults: defaults, cancellation: cancellation, report: report)
+    }
+
+    /// Acquire the export lease before creating any large preference snapshot.
+    /// Call from a background worker. Existing callers with explicit fixtures
+    /// can continue to use the dictionary overload without a format change.
+    static func write(support: URL, documents: URL, preferencesProvider: () throws -> [String: Any],
+                      destinationDirectory: URL = FileManager.default.temporaryDirectory,
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard,
+                      cancellation: Progress? = nil,
+                      report: (Stage) -> Void = { _ in }) throws -> URL {
         func checkCancellation() throws {
             if cancellation?.isCancelled == true { throw CancellationError() }
+            try requireMemoryHeadroom(availableMemoryBytes())
         }
-        try checkCancellation()
+        if cancellation?.isCancelled == true { throw CancellationError() }
         guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
         defer { exportLock.unlock() }
         let journal = ExportJournal(support: support, fullBackup: fullBackup)
@@ -277,11 +316,15 @@ enum PersistenceDiagnostics {
             if journal.state.stage == "collectingFiles" { journal.update("collectingFiles", files: files.count) }
         }
         journal.update("preferences", force: true)
+        try checkCancellation()
+        let preferences = try preferencesProvider()
+        try checkCancellation()
         let safe = preferences.filter { permittedKey($0.key) }
         try autoreleasepool {
             let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
             try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
         }
+        try checkCancellation()
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
@@ -294,6 +337,7 @@ enum PersistenceDiagnostics {
                 journal.update("database")
                 report(stage)
             }
+            try checkCancellation()
             // Read checkpoint identity from the standalone copy, never the live file.
             checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
@@ -360,15 +404,18 @@ enum PersistenceDiagnostics {
             }
         }
         journal.update("manifest", files: files.count, force: true)
+        try checkCancellation()
         // Optional identity evidence for the upgrade verifier. Contains only a
         // salted SHA-256 of the paired-band identifier, never the raw value.
         let deviceIdentity = DeviceIdentityEvidence.make(
             identifier: DeviceIdentityEvidence.preferredBandID(preferences: preferences, defaults: defaults),
             checkpoint: checkpoint)
+        let inventoryRecords = inventory(safe)
+        try checkCancellation()
         let manifest = Manifest(formatVersion: 1, purpose: fullBackup ? "strap-backup" : "diagnostics", createdAt: Date(),
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
-            files: files.sorted { $0.path < $1.path }, persistedRecords: inventory(safe), missing: missing,
+            files: files.sorted { $0.path < $1.path }, persistedRecords: inventoryRecords, missing: missing,
             note: "Versioned persisted-record snapshot; health data is private. Source sidecar checksums are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
             deviceIdentity: deviceIdentity)
         let encoder = JSONEncoder()
