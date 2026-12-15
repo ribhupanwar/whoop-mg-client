@@ -54,7 +54,7 @@ actor DailyLocalBackup {
         let recorded = defaults.object(forKey: Self.lastSuccessKey) as? Date
         let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
         guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return false }
-        let preferences = defaults.dictionaryRepresentation()
+        let preferences = PersistenceDiagnostics.capturePreferences(defaults)
         runIfDue(preferences: preferences, now: now)
         return true
     }
