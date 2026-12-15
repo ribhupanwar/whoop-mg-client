@@ -25,6 +25,9 @@ on:
       - 'tools/research_activity_events_v276.cjs'
       - 'tests/activity_events_v276.test.cjs'
       - 'tools/research_activity_ulift_stream_v276.cjs'
+      - 'tools/research_activity_consolidation_v282.cjs'
+      - 'tools/research_activity_ulift_consolidation_v282.cjs'
+      - 'tests/activity_consolidation_v282.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -80,6 +83,14 @@ jobs:
           set -euo pipefail
           node tools/research_activity_ulift_stream_v276.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/ulift-stream-v276.json"
           cat "$RUNNER_TEMP/v40-report/ulift-stream-v276.json"
+      - name: Frozen classifier and calibrated continuous workout consolidation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_consolidation_v282.test.cjs
+          reports="$RUNNER_TEMP/v40-report"
+          node tools/research_activity_ulift_consolidation_v282.cjs "$RUNNER_TEMP/ulift-v40" "$reports/ulift-stream-v276.json" > "$reports/ulift-consolidation-v282.json"
+          cat "$reports/ulift-consolidation-v282.json"
       - name: Preserve only research reports, not raw input data
         if: always()
         uses: actions/upload-artifact@v4
@@ -185,6 +196,17 @@ jobs:
           reports="$RUNNER_TEMP/recofit-report"
           node tools/research_activity_events_v276.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/open-set-v270.json" > "$reports/events-v276.json"
           cat "$reports/events-v276.json"
+      - name: Edge estimates, ranker agreement and third-trial negative validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/673a2cc426707706c8a2578951b6b61b88777d78/DATA
+          for i in $(seq -w 1 23); do
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_03_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_03_sw.csv"
+          done
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_consolidation_v282.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/events-v276.json" > "$reports/consolidation-v282.json"
+          cat "$reports/consolidation-v282.json"
       - name: Preserve aggregate development reports only
         if: always()
         uses: actions/upload-artifact@v4
