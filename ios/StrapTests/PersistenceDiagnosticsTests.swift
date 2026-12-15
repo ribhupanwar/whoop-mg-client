@@ -61,6 +61,28 @@ final class PersistenceDiagnosticsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
     }
 
+    func testOperationReportRetainsPriorInterruptedMarkerAndCompletesNextExport() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = PersistenceDiagnostics.ExportCheckpoint(operation: "diagnostics", build: "test",
+            startedAt: Date(), updatedAt: Date(), stage: "packaging", outcome: "running",
+            sampledFootprintBytes: 100, peakSampledFootprintBytes: 200, processedFiles: 8)
+        try JSONEncoder().encode(marker).write(to: root.appendingPathComponent("last-export-operation.json"))
+        _ = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
+                                             destinationDirectory: root)
+        let report = try PersistenceDiagnostics.exportOperationReport(support: root, destinationDirectory: root)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let records = try decoder.decode([String: PersistenceDiagnostics.ExportCheckpoint].self,
+                                         from: Data(contentsOf: report))
+        XCTAssertEqual(records["latest"]?.outcome, "completed")
+        XCTAssertEqual(records["previousInterrupted"]?.outcome, "running")
+        XCTAssertEqual(records["previousInterrupted"]?.stage, "packaging")
+        XCTAssertEqual(records["previousInterrupted"]?.peakSampledFootprintBytes, 200)
+        XCTAssertLessThan(try Data(contentsOf: report).count, 4096)
+    }
+
     func testStreamingDigestMatchesExistingManifestDigest() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -87,7 +109,12 @@ final class PersistenceDiagnosticsTests: XCTestCase {
                 if case let .database(copied, _) = stage, copied > 0 { cancellation.cancel() }
             }) { XCTAssertTrue($0 is CancellationError) }
         XCTAssertEqual(try Data(contentsOf: source), original)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [source.lastPathComponent])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)),
+                       Set([source.lastPathComponent, "last-export-operation.json"]))
+        let checkpoint = try JSONDecoder().decode(PersistenceDiagnostics.ExportCheckpoint.self,
+            from: Data(contentsOf: root.appendingPathComponent("last-export-operation.json")))
+        XCTAssertEqual(checkpoint.outcome, "cancelled")
+        XCTAssertEqual(checkpoint.stage, "database")
     }
 
     func testReadOnlySnapshotIncludesCommittedWALAndNeverMigratesSource() throws {
