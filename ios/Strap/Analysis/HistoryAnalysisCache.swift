@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Durable work checkpoints. A fingerprint covers the exact input, settings and
 /// recipe version; a completed unit is reusable across app termination/relaunch.
@@ -41,6 +44,7 @@ final class HistoryAnalysisCache {
         let misses: Int
         let stores: Int
         let l1EntryCount: Int
+        let l1PayloadBytes: Int
         let totalHashNanoseconds: UInt64
     }
 
@@ -55,6 +59,9 @@ final class HistoryAnalysisCache {
     private let lock = NSLock()
     private var memoryCache: [String: MemoryEntry] = [:]
     private let maxMemoryEntries: Int
+    private let maxMemoryBytes: Int
+    private var memoryPayloadBytes = 0
+    private var memoryWarningObserver: NSObjectProtocol?
     private var accessCounter: UInt64 = 0
     private var l1Hits = 0
     private var l2Hits = 0
@@ -63,10 +70,23 @@ final class HistoryAnalysisCache {
     private var totalHashNanoseconds: UInt64 = 0
     private(set) var lastError: String?
 
-    init(url: URL, maxMemoryEntries: Int = 96) throws {
+    init(url: URL, maxMemoryEntries: Int = 96, maxMemoryBytes: Int = 16 * 1024 * 1024) throws {
         database = try HistoryDatabase(url: url)
         self.maxMemoryEntries = max(8, maxMemoryEntries)
+        self.maxMemoryBytes = max(0, maxMemoryBytes)
         encoder.outputFormatting = [.sortedKeys]
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.invalidateMemoryCache() }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
     }
 
     /// Zero-allocation canonical SHA-256 fingerprint across `context` and every field
@@ -165,9 +185,10 @@ final class HistoryAnalysisCache {
         lock.lock()
         defer { lock.unlock() }
         if let key {
-            memoryCache.removeValue(forKey: key)
+            removeMemoryEntry(key)
         } else {
-            memoryCache.removeAll()
+            memoryCache.removeAll(keepingCapacity: false)
+            memoryPayloadBytes = 0
         }
     }
 
@@ -180,6 +201,7 @@ final class HistoryAnalysisCache {
             misses: misses,
             stores: stores,
             l1EntryCount: memoryCache.count,
+            l1PayloadBytes: memoryPayloadBytes,
             totalHashNanoseconds: totalHashNanoseconds
         )
     }
@@ -216,12 +238,27 @@ final class HistoryAnalysisCache {
     private func storeMemory(key: String, fingerprint: String, data: Data, countStore: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        if countStore { stores += 1 }
+        // Replace stale entries even when the new payload cannot be cached.
+        // L1 contains derived, reconstructible bytes only; the SQLite save is
+        // still performed by the caller for every value.
+        removeMemoryEntry(key)
+        guard maxMemoryBytes > 0, data.count <= maxMemoryBytes else { return }
+        // Evict before insertion; subtraction avoids an overflowing sum.
+        while memoryCache.count >= maxMemoryEntries || memoryPayloadBytes > maxMemoryBytes - data.count {
+            guard let oldest = memoryCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key else { return }
+            removeMemoryEntry(oldest)
+        }
         accessCounter &+= 1
         memoryCache[key] = MemoryEntry(fingerprint: fingerprint, payload: data, lastAccessTick: accessCounter)
-        if countStore { stores += 1 }
-        while memoryCache.count > maxMemoryEntries,
-              let oldestKey = memoryCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
-            memoryCache.removeValue(forKey: oldestKey)
+        memoryPayloadBytes += data.count
+    }
+
+    /// Caller holds lock. Budget accounts for retained encoded payload bytes,
+    /// not Foundation/Dictionary overhead or the active decoder's transient work.
+    private func removeMemoryEntry(_ key: String) {
+        if let removed = memoryCache.removeValue(forKey: key) {
+            memoryPayloadBytes -= removed.payload.count
         }
     }
 

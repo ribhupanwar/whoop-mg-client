@@ -1,5 +1,8 @@
 import Foundation
 import XCTest
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import Strap
 
 private func cacheSample(_ unix: Int,
@@ -141,6 +144,101 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
         XCTAssertEqual(c.last?.recorded?.strain, 14.2)
         XCTAssertEqual(PerformanceProfiler.snapshot().timelineCacheMisses, 2)
     }
+
+    func testHistoryAnalysisCacheBudgetEvictsLRUAndPreservesSQLiteResults() throws {
+        let url = directory.appendingPathComponent("budget.sqlite")
+        let cache = try HistoryAnalysisCache(url: url, maxMemoryBytes: 256)
+        let value = String(repeating: "x", count: 100)
+        let a = HistoryAnalysisCache.Ticket(key: "a", fingerprint: "v1")
+        let b = HistoryAnalysisCache.Ticket(key: "b", fingerprint: "v1")
+        let c = HistoryAnalysisCache.Ticket(key: "c", fingerprint: "v1")
+        cache.save(value, ticket: a)
+        cache.save(value, ticket: b)
+        XCTAssertEqual(cache.load(String.self, ticket: a), value) // a is MRU
+        cache.save(value, ticket: c)
+        XCTAssertEqual(cache.telemetrySnapshot().l1EntryCount, 2)
+        XCTAssertLessThanOrEqual(cache.telemetrySnapshot().l1PayloadBytes, 256)
+        let before = cache.telemetrySnapshot()
+        XCTAssertEqual(cache.load(String.self, ticket: b), value)
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, before.l2Hits + 1)
+        cache.invalidateMemoryCache()
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        let reopened = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        for ticket in [a, b, c] {
+            XCTAssertEqual(reopened.load(String.self, ticket: ticket), value)
+        }
+        XCTAssertEqual(reopened.telemetrySnapshot().l1EntryCount, 0)
+    }
+
+    func testOversizedHistoryCacheReplacementDoesNotPinOldPayload() throws {
+        let url = directory.appendingPathComponent("oversized.sqlite")
+        let cache = try HistoryAnalysisCache(url: url, maxMemoryBytes: 128)
+        let old = HistoryAnalysisCache.Ticket(key: "day", fingerprint: "old")
+        let new = HistoryAnalysisCache.Ticket(key: "day", fingerprint: "new")
+        let large = String(repeating: "z", count: 4096)
+        cache.save("old", ticket: old)
+        XCTAssertGreaterThan(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        cache.save(large, ticket: new)
+        XCTAssertEqual(cache.telemetrySnapshot().l1EntryCount, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        XCTAssertNil(cache.load(String.self, ticket: old))
+        XCTAssertEqual(cache.load(String.self, ticket: new), large)
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        cache.save("small", ticket: new)
+        cache.invalidateMemoryCache(forKey: new.key)
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        XCTAssertEqual(cache.load(String.self, ticket: new), "small")
+    }
+
+    func testTimelineMultipleWindowsShareOneGenerationAndOldGenerationIsReleased() {
+        let memo = MetricTimelineMemoizer()
+        PerformanceProfiler.resetForTesting()
+        let calendar = Calendar(identifier: .gregorian)
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        let day = JournalStore.dayKey(for: end, calendar: calendar)
+        func query(_ strain: Double, count: Int) -> [MetricDay] {
+            memo.timeline(days: [DayMetrics(dateKey: day, state: "awake",
+                restingHR: 58, lnRMSSD: nil, hrvWindowSeconds: 0, sleepHours: nil,
+                sleepStartUnix: nil, sleepEndUnix: nil, strain: strain, steps: 100)],
+                live: [], manual: [], caloriesByDay: [:], ending: end,
+                count: count, sleepNeedHours: 8, calendar: calendar)
+        }
+        _ = query(3, count: 7)
+        _ = query(3, count: 30)
+        _ = query(3, count: 7)
+        XCTAssertEqual(PerformanceProfiler.snapshot().timelineCacheHits, 1)
+        XCTAssertEqual(query(8, count: 7).last?.recorded?.strain, 8)
+        let misses = PerformanceProfiler.snapshot().timelineCacheMisses
+        XCTAssertEqual(query(3, count: 30).last?.recorded?.strain, 3)
+        XCTAssertEqual(PerformanceProfiler.snapshot().timelineCacheMisses, misses + 1)
+        memo.clear()
+        _ = query(3, count: 30)
+        XCTAssertEqual(PerformanceProfiler.snapshot().timelineCacheMisses, misses + 2)
+    }
+
+    #if canImport(UIKit)
+    func testMemoryWarningReleasesDerivedCacheWithoutDeletingDiskCheckpoint() throws {
+        let cache = try HistoryAnalysisCache(url: directory.appendingPathComponent("pressure.sqlite"))
+        let ticket = HistoryAnalysisCache.Ticket(key: "day", fingerprint: "current")
+        cache.save("durable", ticket: ticket)
+        let memo = MetricTimelineMemoizer()
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        func query() {
+            _ = memo.timeline(days: [], live: [], manual: [], caloriesByDay: [:],
+                              ending: end, count: 7, sleepNeedHours: 8)
+        }
+        PerformanceProfiler.resetForTesting()
+        query()
+        query()
+        XCTAssertEqual(PerformanceProfiler.snapshot().timelineCacheHits, 1)
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        XCTAssertEqual(cache.load(String.self, ticket: ticket), "durable")
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, 1)
+        query()
+        XCTAssertEqual(PerformanceProfiler.snapshot().timelineCacheMisses, 2)
+    }
+    #endif
 
     func testBLEDiagnosticLogRotatesDualFilesWithoutTruncatingRecentLines() throws {
         let logURL = directory.appendingPathComponent("ble-test.log")
