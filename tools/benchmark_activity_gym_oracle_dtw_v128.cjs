@@ -48,7 +48,7 @@ function rows(sessions,cohort){
  if(!same(sessions.map(x=>x.id).sort((a,b)=>a-b),cohort.map(x=>x[0])))throw Error("wrong participant cohort");
  const out=[];
  for(const s of sessions){
-  if(!same(s.truth.map(t=>t.label).sort((a,b)=>a-b),labels))throw Error("unexpected set census");
+  if(!s.truth.length||s.truth.some(t=>!labels.includes(t.label))||labels.some(l=>!s.truth.some(t=>t.label===l)))throw Error("unexpected set census");
   for(const t of s.truth){const v=trajectory(s.windows,t);if(v)out.push({id:s.id,label:t.label,...v});}
  }
  return out;
@@ -72,18 +72,19 @@ function predict(train,row){
  // Fixed equal-weight normalized distance fusion; no target-label or development tuning.
  return {pooled:choose(x=>x.p),temporal:choose(x=>x.t),fusion:choose(x=>x.p/pScale+x.t/tScale)};
 }
-function summarize(predictions,total){
+function summarize(predictions,truth){
+ const total=truth.length;
  const modes=["pooled","temporal","fusion"];
  return Object.fromEntries(modes.map(mode=>[mode,{correct:predictions.filter(x=>x[mode]===x.truth).length,total,available:predictions.length,
-  byLabel:labels.map(label=>{const p=predictions.filter(x=>x.truth===label);return {label,available:p.length,correct:p.filter(x=>x[mode]===label).length,confusions:p.filter(x=>x[mode]!==label).map(x=>x[mode])};}),
-  perSubject:[...new Set(predictions.map(x=>x.id))].map(id=>{const p=predictions.filter(x=>x.id===id);return {id,available:p.length,correct:p.filter(x=>x[mode]===x.truth).length};})}]));
+  byLabel:labels.map(label=>{const p=predictions.filter(x=>x.truth===label);return {label,total:truth.filter(t=>t.label===label).length,available:p.length,correct:p.filter(x=>x[mode]===label).length,confusions:p.filter(x=>x[mode]!==label).map(x=>x[mode])};}),
+  perSubject:[...new Set(truth.map(x=>x.id))].map(id=>{const p=predictions.filter(x=>x.id===id);return {id,total:truth.filter(t=>t.id===id).length,available:p.length,correct:p.filter(x=>x[mode]===x.truth).length};})}]));
 }
 function evaluate(cal,dev){
  const train=rows(cal,pooled.COHORT),test=rows(dev,DEV);
  const calPred=train.map(row=>({id:row.id,truth:row.label,...predict(train.filter(x=>x.id!==row.id),row)}));
  const devPred=test.map(row=>({id:row.id,truth:row.label,...predict(train,row)}));
  return {scope:"oracle set naming; calibration LOSO and fixed independent development; not automatic boundary/reps/native or final",
-  trainingSets:train.length,calibration:summarize(calPred,75),development:summarize(devPred,75),finalAccess:false,productionEligible:false};
+  trainingSets:train.length,calibration:summarize(calPred,cal.flatMap(s=>s.truth.map(t=>({id:s.id,label:t.label})))),development:summarize(devPred,dev.flatMap(s=>s.truth.map(t=>({id:s.id,label:t.label})))),finalAccess:false,productionEligible:false};
 }
 function selfTest(){
  const assert=(v,m)=>{if(!v)throw Error(m);};
@@ -92,7 +93,9 @@ function selfTest(){
  assert(setDistance([a,b],[b,a])===0,"window permutation");
  assert(setDistance([a],[b])>0,"set difference");
  let rejected=false;try{rows([{id:21}],DEV);}catch(e){rejected=true;}assert(rejected,"final cohort reject");
- return {passed:6};
+ const result=summarize([{id:17,truth:0,pooled:0,temporal:1,fusion:0}],[{id:17,label:0},{id:17,label:0},{id:19,label:1}]);
+ assert(result.pooled.total===3&&result.pooled.byLabel[0].total===2&&result.pooled.perSubject[1].available===0,"repeat and missing descriptor accounting");
+ return {passed:7};
 }
 function main(){
  if(process.argv[2]==="--self-test"){console.log(JSON.stringify(selfTest()));return;}
