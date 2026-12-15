@@ -8,6 +8,7 @@ on:
       - 'tools/*activity*gym*'
       - 'tests/*activity*gym*'
       - 'tools/research_activity_rep_consensus_v240.cjs'
+      - 'tools/research_activity_clock_phase_v241.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -53,6 +54,8 @@ jobs:
         run: node tools/benchmark_activity_gym_vector_v52.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v52.json"
       - name: Compare frozen and adaptive counters on 15 verified annotated development sets
         run: node tools/research_activity_rep_consensus_v240.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/rep-consensus.json"
+      - name: Audit sample-clock integrity and complete-phase counter
+        run: node tools/research_activity_clock_phase_v241.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/clock-phase.json"
       - name: Preserve only research reports, not raw input data
         if: always()
         uses: actions/upload-artifact@v4
