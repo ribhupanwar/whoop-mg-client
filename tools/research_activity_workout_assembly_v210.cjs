@@ -15,7 +15,8 @@ function assemble(windows, policy) {
  if(typeof w.label!=="string"||!w.label||!Array.isArray(w.reps)||w.reps.some((t,i)=>!Number.isFinite(t)||t<w.start||t>=w.end||(i&&t<=w.reps[i-1])))throw Error("exercise evidence");
  if(set&&set.label===w.label){set.end=w.end;set.reps.push(...w.reps);work.end=w.end;continue;}
  finishSet();
- if(pending.length&&pending[0].label!==w.label)pending=[];
+ if(pending.length&&pending[0].label!==w.label){finish("unconfirmed-transition");}
+ if(work&&!pending.length&&w.start!==(rest?rest.end:work.end))finish("unqualified-gap");
  pending.push(w);
  if(pending.length>=confirm){
  const start=pending[0].start;
@@ -24,7 +25,7 @@ function assemble(windows, policy) {
  rest=null;set={label:w.label,start,end:w.end,confirmedAt:w.end,reps:pending.flatMap(x=>x.reps)};work.end=w.end;pending=[];
  }
  }else if(w.kind==="rest"){
- finishSet();pending=[];
+ finishSet();if(pending.length)finish("unconfirmed-transition");pending=[];
  if(work){if(!rest)rest={start:w.start,end:w.end};else if(rest.end===w.start)rest.end=w.end;else {finish("unqualified-gap");continue;}if(rest.end-rest.start>restLimit)finish("rest-limit");}
  }else finish(w.kind);
  }
@@ -40,6 +41,9 @@ function selftest(){
  ck(assemble([w(0,"exercise"),w(2,"exercise")],p).length===0);
  a=assemble([w(0,"exercise"),w(1,"exercise"),w(2,"rest"),w(3,"rest"),w(4,"rest")],p);ck(a[0].end===4&&a[0].reason==="rest-limit");
  let bad=false;try{assemble([w(0,"exercise","press",[2])],p)}catch{bad=true}ck(bad);
+ a=assemble([w(0,"exercise"),w(1,"exercise"),w(2,"exercise","other"),w(3,"exercise"),w(4,"exercise")],p);ck(a.length===2&&a[0].end===4&&a[1].start===6);
+ a=assemble([w(0,"exercise"),w(1,"exercise"),w(2,"rest"),w(3,"exercise","other"),w(4,"rest"),w(5,"exercise"),w(6,"exercise")],p);ck(a.length===2&&a[0].end===4&&a[1].start===10);
+ a=assemble([w(0,"exercise"),w(1,"exercise"),w(2,"exercise","squat"),w(3,"exercise","squat")],p);ck(a.length===1&&a[0].sets.length===2&&a[0].activeDuration===a[0].duration);
  return n;
 }
 module.exports={assemble,selftest};
