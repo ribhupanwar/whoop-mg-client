@@ -43,11 +43,26 @@ enum StrapBackup {
             || name == "sleep-recovery" || name.hasPrefix("sleep-recovery/")
             || name == "Strap"
     }
+    // Bound expanded data by free storage as well as an absolute safety ceiling.
+    // The previous 2 GB aggregate limit rejected legitimately retained history.
+    // The per-entry limit stays unchanged pending large-entry/ZIP64 validation.
+    static func extractionBudget(availableBytes: Int64?) throws -> UInt64 {
+        let reserve: Int64 = 512 * 1024 * 1024
+        let ceiling: UInt64 = 16 * 1024 * 1024 * 1024
+        guard let availableBytes, availableBytes > reserve else {
+            throw failure("Insufficient or unknown free storage for safe backup verification.")
+        }
+        return min(UInt64(availableBytes - reserve), ceiling)
+    }
+
     static func inspect(_ url: URL) throws -> Preview {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
+            let space = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+            let budget = try extractionBudget(availableBytes: space.volumeAvailableCapacityForImportantUsage
+                ?? space.volumeAvailableCapacity.map(Int64.init))
             let archive = try Archive(url: url, accessMode: .read)
             var size: UInt64 = 0
             var paths = Set<String>()
@@ -60,7 +75,9 @@ enum StrapBackup {
                     throw failure("Unsafe, unknown or duplicate backup path: " + entry.path)
                 }
                 let bytes = UInt64(entry.uncompressedSize)
-                guard bytes <= 1_000_000_000, size <= 2_000_000_000 - bytes else { throw failure("Backup exceeds 2 GB extraction limit.") }
+                guard bytes <= 1_000_000_000, bytes <= budget, size <= budget - bytes else {
+                    throw failure("Backup exceeds available staging space or supported archive limits.")
+                }
                 size += bytes
             }
             // Preflight every path (including directories) before extraction.
@@ -81,13 +98,14 @@ enum StrapBackup {
                 _ = try archive.extract(entry) { chunk in
                     actual += UInt64(chunk.count)
                     extracted += UInt64(chunk.count)
-                    guard actual <= UInt64(entry.uncompressedSize), extracted <= 2_000_000_000 else {
+                    guard actual <= UInt64(entry.uncompressedSize), extracted <= size, extracted <= budget else {
                         throw failure("Backup extraction exceeds declared size.")
                     }
                     try handle.write(contentsOf: chunk)
                 }
                 guard actual == UInt64(entry.uncompressedSize) else { throw failure("Incomplete backup file.") }
             }
+            guard extracted == size else { throw failure("Incomplete backup extraction.") }
             return try validate(folder)
         } catch {
             try? fm.removeItem(at: folder)
