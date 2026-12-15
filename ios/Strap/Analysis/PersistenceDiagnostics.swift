@@ -94,9 +94,10 @@ enum PersistenceDiagnostics {
 
         init(support: URL, fullBackup: Bool) {
             let fm = FileManager.default
-            url = support.appendingPathComponent(PersistenceDiagnostics.checkpointName)
-            if let bytes = try? Data(contentsOf: url),
-               bytes.count <= 16_384,
+            let checkpointURL = support.appendingPathComponent(PersistenceDiagnostics.checkpointName)
+            url = checkpointURL
+            if let size = try? checkpointURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size <= 16_384, let bytes = try? Data(contentsOf: checkpointURL),
                let previous = try? JSONDecoder().decode(ExportCheckpoint.self, from: bytes),
                previous.outcome == "running" {
                 try? bytes.write(to: support.appendingPathComponent(PersistenceDiagnostics.interruptedName), options: .atomic)
