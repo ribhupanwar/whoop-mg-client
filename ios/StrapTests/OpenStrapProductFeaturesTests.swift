@@ -352,6 +352,47 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
     }
 
     @MainActor
+    func testStaleBiometricCompletionCannotClearNewAttemptInFlight() async throws {
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let lock = AppBiometricLock(defaults: suite)
+        lock.isEnabled = true
+        lock.lockIfEnabled()
+
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        var oldResult: CheckedContinuation<Bool, Never>?
+        let oldTask = Task { @MainActor in
+            await lock.unlockWithDeviceAuth { _ in
+                await withCheckedContinuation { continuation in
+                    oldResult = continuation
+                    signal.yield(())
+                    signal.finish()
+                }
+            }
+        }
+        for await _ in started { break }
+        let completion = try XCTUnwrap(oldResult)
+        XCTAssertTrue(lock.isAuthenticating)
+
+        lock.lockIfEnabled()
+        await lock.unlockWithDeviceAuth { _ in
+            completion.resume(returning: true)
+            await oldTask.value
+            XCTAssertFalse(lock.isUnlocked, "An invalidated result must not unlock the app")
+            XCTAssertTrue(lock.isAuthenticating, "The newer attempt still owns the authentication slot")
+            var duplicateEvaluated = false
+            await lock.unlockWithDeviceAuth { _ in
+                duplicateEvaluated = true
+                return true
+            }
+            XCTAssertFalse(duplicateEvaluated, "Do not start another prompt while the current one is in flight")
+            return true
+        }
+        XCTAssertTrue(lock.isUnlocked)
+        XCTAssertFalse(lock.isAuthenticating)
+        XCTAssertFalse(lock.shouldShieldContent)
+    }
+
+    @MainActor
     func testHealthKitExportSerializesConcurrentCallsAndReconcilesSupersededSafely() async {
         let nightStart = 1_796_256_000
         let overnight = SleepSession(

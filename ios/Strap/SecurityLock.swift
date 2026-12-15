@@ -81,7 +81,11 @@ final class AppBiometricLock: ObservableObject {
         guard !isAuthenticating else { return }
         isAuthenticating = true
         let attemptGeneration = lockGeneration
-        defer { isAuthenticating = false }
+        defer {
+            // A background relock can invalidate this attempt and start a new one.
+            // Only the current generation owns the in-flight state.
+            if attemptGeneration == lockGeneration { isAuthenticating = false }
+        }
 
         if let evaluator {
             let ok = await evaluator(attemptGeneration)
