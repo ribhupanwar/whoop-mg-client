@@ -119,7 +119,7 @@ final class HistoryAnalysisCache {
             l1Hits += 1
             let payload = cached.payload
             lock.unlock()
-            if let decoded = try? JSONDecoder().decode(type, from: payload) {
+            if let decoded = autoreleasepool(invoking: { try? JSONDecoder().decode(type, from: payload) }) {
                 PerformanceProfiler.recordCacheLookup(l1Hit: true, l2Hit: false)
                 return decoded
             }
@@ -128,11 +128,9 @@ final class HistoryAnalysisCache {
         }
 
         do {
-            if let diskValue = try database.cached(type, key: ticket.key, fingerprint: ticket.fingerprint) {
-                if let encodable = diskValue as? any Encodable,
-                   let data = try? encodeAnyEncodable(encodable) {
-                    storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: data, countStore: false)
-                }
+            if let data = try database.cachedPayload(key: ticket.key, fingerprint: ticket.fingerprint),
+               let diskValue = autoreleasepool(invoking: { try? JSONDecoder().decode(type, from: data) }) {
+                storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: data, countStore: false)
                 lock.lock()
                 l2Hits += 1
                 lock.unlock()
@@ -157,9 +155,11 @@ final class HistoryAnalysisCache {
     func save<T: Encodable>(_ value: T, ticket: Ticket?) {
         guard let ticket else { return }
         do {
-            let encoded = try JSONEncoder().encode(value)
+            // Encode once and commit the durable checkpoint first. Both tiers
+            // use identical bytes and the existing exact-input fingerprint.
+            let encoded = try autoreleasepool { try encoder.encode(value) }
+            try database.cachePayload(encoded, key: ticket.key, fingerprint: ticket.fingerprint)
             storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: encoded, countStore: true)
-            try database.cache(value, key: ticket.key, fingerprint: ticket.fingerprint)
         } catch {
             lock.lock()
             lastError = error.localizedDescription
@@ -242,10 +242,6 @@ final class HistoryAnalysisCache {
         if let entry = memoryCache.removeValue(forKey: key) {
             memoryBytes -= entry.payload.count
         }
-    }
-
-    private func encodeAnyEncodable<E: Encodable>(_ value: E) throws -> Data {
-        try JSONEncoder().encode(value)
     }
 
     // MARK: - Canonical binary SHA-256 encoder (zero heap allocation per sample)
