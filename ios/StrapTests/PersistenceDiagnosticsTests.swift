@@ -4,6 +4,63 @@ import ZIPFoundation
 @testable import Strap
 
 final class PersistenceDiagnosticsTests: XCTestCase {
+    func testOversizedInventoryDefersMetadataWithoutAlteringOriginalBytes() {
+        let data = Data(repeating: 0x20, count: PersistenceDiagnostics.maximumInventoryJSONBytes + 1)
+        let key = "strap.capture.summary.v1"
+        let values: [String: Any] = [key: data]
+        let inventory = PersistenceDiagnostics.inventory(values)
+        XCTAssertEqual(inventory.count, 1)
+        XCTAssertEqual(inventory.first?.key, key)
+        XCTAssertTrue(inventory.first?.decoding.contains("deferred") == true)
+        XCTAssertEqual(values[key] as? Data, data)
+    }
+
+    func testInventoryPreservesTimeBoundsAndUniqueVersions() {
+        let values: [String: Any] = [
+            "rows": [["startUnix": 100, "endUnix": 300], ["startUnix": 50, "endUnix": 200]],
+            "summary": ["sleepSessions": [["version": 18], ["version": 17], ["version": 18]]]
+        ]
+        let inventory = PersistenceDiagnostics.inventory(values)
+        let rows = inventory.first { $0.key == "rows" }
+        let summary = inventory.first { $0.key == "summary" }
+        XCTAssertEqual(rows?.oldestUnix, 50)
+        XCTAssertEqual(rows?.latestUnix, 300)
+        XCTAssertEqual(rows?.counts["records"], 2)
+        XCTAssertEqual(summary?.sleepAlgorithmVersions, [17, 18])
+    }
+
+    func testScopedPreferencesExcludeUnrelatedValuesButRetainIdentityInput() throws {
+        let suite = "PersistenceDiagnosticsTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("[]".utf8), forKey: "strap.days.v1")
+        defaults.set("private", forKey: "strap.auth.token")
+        defaults.set("test-band", forKey: DeviceIdentityEvidence.preferredBandIDKey)
+        let captured = PersistenceDiagnostics.capturePreferences(defaults)
+        XCTAssertEqual(captured["strap.days.v1"] as? Data, Data("[]".utf8))
+        XCTAssertNil(captured["strap.auth.token"])
+        XCTAssertEqual(captured[DeviceIdentityEvidence.preferredBandIDKey] as? String, "test-band")
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey(DeviceIdentityEvidence.preferredBandIDKey))
+    }
+
+    func testNestedExportFailsWithoutTouchingSource() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var nestedRejected = false
+        let output = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
+            destinationDirectory: root) { stage in
+                if stage == .collectingFiles {
+                    XCTAssertThrowsError(try PersistenceDiagnostics.write(support: root, documents: root,
+                        preferences: [:], destinationDirectory: root)) { error in
+                        nestedRejected = error.localizedDescription.contains("Another diagnostics")
+                    }
+                }
+            }
+        XCTAssertTrue(nestedRejected)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    }
+
     func testStreamingDigestMatchesExistingManifestDigest() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
