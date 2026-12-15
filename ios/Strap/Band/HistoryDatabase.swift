@@ -858,6 +858,20 @@ final class HistoryDatabase {
         sqlite3_bind_int64(statement, 2, Int64(end))
         return try readSamples(statement)
     }
+    /// A stable SQLite cursor, with bounded decoded batches. Use for archive
+    /// operations whose results need not be materialized simultaneously.
+    /// Callback must consume the batch synchronously without re-entering this
+    /// connection. A thrown error finalizes the cursor and releases its snapshot.
+    func forEachSampleBatch(from start: Int, through end: Int, batchSize: Int = 2000,
+                            _ accept: ([V18Sample]) throws -> Void) throws {
+        guard start <= end else { return }
+        let statement = try prepare(HistoryStatement.range.rawValue)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        try streamDecodedBatches(V18Sample.self, statement: statement, batchSize: batchSize, accept)
+    }
+
     /// Require one committed history row for every second in the half-open night.
     /// The primary key makes retries unable to hide a missing second.
     func hasCompleteOxygenCoverage(in night: NightSpan, analyzedSeconds: Int) throws -> Bool {
@@ -882,17 +896,27 @@ final class HistoryDatabase {
         return String(cString: value)
     }
     func cached<T: Decodable>(_ type: T.Type, key: String, fingerprint: String) throws -> T? {
+        guard let data = try cachedPayload(key: key, fingerprint: fingerprint) else { return nil }
+        return autoreleasepool { try? decoder.decode(type, from: data) }
+    }
+
+    /// The same serialized bytes can serve both durable L2 and bounded L1.
+    /// Never decode and re-encode a checkpoint just to promote it to memory.
+    func cachedPayload(key: String, fingerprint: String) throws -> Data? {
         let s = try prepare("SELECT result FROM analysis_checkpoint WHERE key = ? AND fingerprint = ?")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
         let status = sqlite3_step(s)
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW else { throw failure() }
-        let data = try blob(s, column: 0)
-        return try? decoder.decode(type, from: data) // Obsolete derived caches may be recomputed.
+        return try blob(s, column: 0)
     }
     func cache<T: Encodable>(_ result: T, key: String, fingerprint: String) throws {
-        let data = try encoder.encode(result)
+        let data = try autoreleasepool { try encoder.encode(result) }
+        try cachePayload(data, key: key, fingerprint: fingerprint)
+    }
+
+    func cachePayload(_ data: Data, key: String, fingerprint: String) throws {
         let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result WHERE analysis_checkpoint.fingerprint IS NOT excluded.fingerprint OR analysis_checkpoint.result IS NOT excluded.result")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
@@ -1124,7 +1148,16 @@ final class HistoryDatabase {
     func migrateLegacyLiveRR(_ samples: [LiveSample]) throws -> Int {
         try transaction {
             if try metadata("legacy_live_rr_preferences_imported") == nil {
-                _ = try insertLiveRR(samples.map { try LiveRRRecord.legacy($0) })
+                // Keep the existing all-or-nothing migration marker, but do
+                // not create a second full-size array of legacy notifications.
+                var offset = 0
+                while offset < samples.count {
+                    let end = offset + min(2000, samples.count - offset)
+                    try autoreleasepool {
+                        _ = try insertLiveRR(samples[offset..<end].map { try LiveRRRecord.legacy($0) })
+                    }
+                    offset = end
+                }
                 try setMetadata("legacy_live_rr_preferences_imported", value: "1")
             }
             return try liveRRCount()
@@ -1157,9 +1190,45 @@ final class HistoryDatabase {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { return rows }
             guard status == SQLITE_ROW else { throw failure() }
-            rows.append(try decoder.decode(LiveRRRecord.self, from: blob(statement, column: 0)))
+            let row = try autoreleasepool { try decoder.decode(LiveRRRecord.self, from: blob(statement, column: 0)) }
+            rows.append(row)
         }
     }
+
+    /// Same timestamp/source ordering as liveRR(from:through:), including
+    /// distinct notifications in one second. Older backup schemas may lack
+    /// the table entirely; that is an empty legacy stream, not invented data.
+    func forEachLiveRRBatch(from start: Int, through end: Int, batchSize: Int = 2000,
+                            _ accept: ([LiveRRRecord]) throws -> Void) throws {
+        guard start <= end, try hasTable("live_rr_record") else { return }
+        let statement = try prepare("SELECT payload FROM live_rr_record WHERE unix BETWEEN ? AND ? ORDER BY unix, source_id")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        try streamDecodedBatches(LiveRRRecord.self, statement: statement, batchSize: batchSize, accept)
+    }
+
+    private func streamDecodedBatches<T: Decodable>(_ type: T.Type, statement: OpaquePointer,
+                                                     batchSize: Int,
+                                                     _ accept: ([T]) throws -> Void) throws {
+        let limit = min(2000, max(1, batchSize))
+        var batch: [T] = []
+        batch.reserveCapacity(limit)
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE {
+                if !batch.isEmpty { try autoreleasepool { try accept(batch) } }
+                return
+            }
+            guard status == SQLITE_ROW else { throw failure() }
+            batch.append(try autoreleasepool { try decoder.decode(type, from: blob(statement, column: 0)) })
+            if batch.count == limit {
+                try autoreleasepool { try accept(batch) }
+                batch.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
     private func insertLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
         let statement = try prepare("INSERT OR IGNORE INTO live_rr_record(source_id, unix, payload) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(statement) }
