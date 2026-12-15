@@ -16,6 +16,8 @@ on:
       - 'tests/activity_paired_ablation_v246.test.cjs'
       - 'tools/research_activity_rep_fallback_v252.cjs'
       - 'tests/activity_rep_fallback_v252.test.cjs'
+      - 'tools/research_activity_variable_cycle_v258.cjs'
+      - 'tests/activity_variable_cycle_v258.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -119,6 +121,14 @@ jobs:
           node --test tests/activity_rep_fallback_v252.test.cjs
           reports="$RUNNER_TEMP/recofit-report"
           node tools/research_activity_rep_fallback_v252.cjs "$RUNNER_TEMP/recofit" "$reports/paired-recofit-v246.json" > "$reports/rep-fallback-v252.json"
+      - name: Variable-cycle, raw-axis and stitched-segmentation diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_variable_cycle_v258.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_variable_cycle_v258.cjs "$RUNNER_TEMP/recofit" "$reports/rep-fallback-v252.json" > "$reports/variable-cycle-v258.json"
+          cat "$reports/variable-cycle-v258.json"
       - name: Replay independent wrist walking and seated-motion negatives
         shell: bash
         run: |
