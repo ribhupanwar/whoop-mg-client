@@ -10,6 +10,10 @@ on:
       - 'tools/research_activity_rep_consensus_v240.cjs'
       - 'tools/research_activity_clock_phase_v241.cjs'
       - 'tools/research_activity_recofit_joint_v242.cjs'
+      - 'tools/research_activity_orientation_features_v243.cjs'
+      - 'tools/benchmark_activity_geometry_dtw_v158.cjs'
+      - 'tools/research_activity_paired_ablation_v246.cjs'
+      - 'tests/activity_paired_ablation_v246.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -57,6 +61,8 @@ jobs:
         run: node tools/research_activity_rep_consensus_v240.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/rep-consensus.json"
       - name: Audit sample-clock integrity and complete-phase counter
         run: node tools/research_activity_clock_phase_v241.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/clock-phase.json"
+      - name: Compare V17, V19, V240 and V241 on the same uLift annotations
+        run: node tools/research_activity_paired_ablation_v246.cjs ulift "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/paired-ulift-v246.json"
       - name: Preserve only research reports, not raw input data
         if: always()
         uses: actions/upload-artifact@v4
@@ -96,6 +102,14 @@ jobs:
           set -euo pipefail
           node tools/research_activity_recofit_joint_v242.cjs --selftest
           node tools/research_activity_recofit_joint_v242.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/joint-v242.json"
+      - name: Separate feature, confidence and counter effects on paired RecoFit sets
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_paired_ablation_v246.test.cjs
+          node tools/research_activity_orientation_features_v243.cjs --selftest
+          node tools/research_activity_orientation_features_v243.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/orientation-v243.json"
+          node tools/research_activity_paired_ablation_v246.cjs recofit "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/paired-recofit-v246.json"
       - name: Replay independent wrist walking and seated-motion negatives
         shell: bash
         run: |
