@@ -18,11 +18,17 @@ function calibrate({model,labels,trainPeople,rows}){
   for(const label of labels){
     const pos=rows.filter(r=>r.truth===label&&r.candidate===label&&r.margin>0),neg=rows.filter(r=>r.truth!==label&&r.candidate===label);
     let best=null;
-    for(const d of new Set(pos.map(r=>r.d)))for(const margin of new Set(pos.map(r=>r.margin))){
-      const pass=r=>r.d<=d&&r.margin>=margin;
-      if(neg.some(pass))continue;
-      const accepted=pos.filter(pass),people=new Set(accepted.map(r=>r.person)).size;
+    // For a fixed distance, the lowest observed positive margin strictly above
+    // every eligible negative maximizes support; avoid a cubic threshold search.
+    const negatives=neg.slice().sort((a,b)=>a.d-b.d);
+    const distances=[...new Set(pos.map(r=>r.d))].sort((a,b)=>a-b);
+    let ni=0,highestNegative=-Infinity;
+    for(const d of distances){
+      while(ni<negatives.length&&negatives[ni].d<=d){highestNegative=Math.max(highestNegative,negatives[ni].margin);ni++}
+      const accepted=pos.filter(r=>r.d<=d&&r.margin>highestNegative);
+      const people=new Set(accepted.map(r=>r.person)).size;
       if(accepted.length<3||people<2)continue;
+      const margin=accepted.reduce((m,r)=>Math.min(m,r.margin),Infinity);
       const c={d,margin,support:accepted.length,people};
       if(!best||c.support>best.support||(c.support===best.support&&(c.people>best.people||(c.people===best.people&&(c.d<best.d||(c.d===best.d&&c.margin>best.margin))))))best=c;
     }
@@ -47,15 +53,17 @@ function testGate(lock,rows){
 }
 
 function qualifyNative(blocks){
-  assert(Array.isArray(blocks)&&blocks.length>0&&blocks.length<=86400,"invalid block list");let previous=null,qualified=0,segments=0,current=0,maxContiguous=0;const reasons=Object.create(null);
+  assert(Array.isArray(blocks)&&blocks.length>0&&blocks.length<=86400,"invalid block list");let previous=null,qualified=0,segments=0,current=0,maxContiguous=0;const reasons=Object.create(null),lastQualified=new Map();
   for(const b of blocks){
     let reason=null;
     if(!b||![b.source,b.session,b.clock].every(str)||!Number.isInteger(b.index)||b.index<0||b.index>0xffffffff||!Number.isSafeInteger(b.q15Tick)||b.q15Tick<0)reason="identity_or_time";
     else if(b.crcVerified!==true||b.profileVerified!==true||b.hz!==100||b.accelCount!==100||b.gyroCount!==100)reason="qualification";
     else if(!Array.isArray(b.accel)||!Array.isArray(b.gyro)||[b.accel,b.gyro].some(v=>v.length!==100||v.some(t=>!Array.isArray(t)||t.length!==3||t.some(x=>!Number.isInteger(x)||x<=-32768||x>=32767))))reason="samples";
     if(reason){reasons[reason]=(reasons[reason]??0)+1;previous=null;current=0;continue}
+    const key=JSON.stringify([b.source,b.session,b.clock]);
+    if(lastQualified.has(key)&&b.q15Tick<=lastQualified.get(key))throw Error("nonmonotonic or duplicate qualified block clock");
+    lastQualified.set(key,b.q15Tick);
     const same=previous&&["source","session","clock"].every(k=>b[k]===previous[k]);
-    if(same&&b.q15Tick<=previous.q15Tick)throw Error("nonmonotonic block clock");
     const continuous=same&&b.q15Tick-previous.q15Tick===32768&&b.index===((previous.index+1)>>>0);
     if(!continuous){segments++;current=0}
     qualified++;current++;maxContiguous=Math.max(maxContiguous,current);previous=b;
@@ -120,6 +128,24 @@ function selftest(){
   const model="a".repeat(64),labels=["press","row"],base={model},r=(person,id,truth,candidate,d=.2,margin=.4)=>({...base,person,id,truth,candidate,d,margin});
   const rows=[r("c1","1","press","press"),r("c2","1","press","press",.3),r("c2","2","press","press",.4),r("c3","1","other","press",.5),r("c1","2","row","row"),r("c2","3","row","row"),r("c3","2","row","row"),r("c3","3","other","row",.1,.5)];
   const lock=calibrate({model,labels,trainPeople:["t1","t2","t3"],rows});
+  // Cross-check optimized calibration against the original exhaustive policy.
+  for(let seed=1;seed<=24;seed++){
+    let v=seed;const rand=()=>{v=(Math.imul(v,1664525)+1013904223)>>>0;return v%9};
+    const samples=Array.from({length:36},(_,i)=>r("p"+(i%4),String(i),i%5===0?"other":labels[i%2],labels[i%2],rand()/10,rand()/10));
+    const actual=calibrate({model,labels,trainPeople:["t1","t2","t3"],rows:samples});
+    for(const l of labels){let best=null;
+      const pos=samples.filter(x=>x.truth===l&&x.candidate===l&&x.margin>0),neg=samples.filter(x=>x.truth!==l&&x.candidate===l);
+      for(const d of new Set(pos.map(x=>x.d)))for(const margin of new Set(pos.map(x=>x.margin))){
+        const pass=x=>x.d<=d&&x.margin>=margin;
+        if(neg.some(pass))continue;
+        const a=pos.filter(pass),people=new Set(a.map(x=>x.person)).size;
+        if(a.length<3||people<2)continue;
+        const c={d,margin,support:a.length,people};
+        if(!best||c.support>best.support||(c.support===best.support&&(c.people>best.people||(c.people===best.people&&(c.d<best.d||(c.d===best.d&&c.margin>best.margin))))))best=c;
+      }
+      ck(JSON.stringify(actual.gates[l])===JSON.stringify(best));
+    }
+  }
   ck(lock.gates.press.support===3&&lock.gates.press.d===.4);ck(lock.gates.row===null);ck(accepted(r("z","1","press","press",.41),lock)===null);ck(accepted(r("z","1","press","press",.2,0),lock)===null);
   const result=testGate(lock,[r("z","1","press","press"),r("z","2","row","row"),r("z","3","other","press",.9),r("z","4","press",null)]);
   ck(result.n===4&&result.correctAccepted===1&&result.coverage===.25);ck(result.negativeExamples===1&&result.negativeAccepted===0);
@@ -128,6 +154,8 @@ function selftest(){
   const q=qualifyNative([make(0xffffffff,0),make(0,32768),make(2,98304),{...make(3,131072),crcVerified:false},make(4,163840)]);
   ck(q.qualified===4&&q.qualifiedVectors===400&&q.segments===3&&q.maxContiguousSeconds===2);ck(q.reasons.qualification===1);ck(qualifyNative([{...make(1,0),gyroCount:99}]).qualified===0);
   const rail=make(1,0);rail.accel[0][0]=32767;ck(qualifyNative([rail]).reasons.samples===1);bad(()=>qualifyNative([make(1,32768),make(2,0)]));
+  bad(()=>qualifyNative([make(1,0),{...make(2,32768),source:"b"},make(1,0)]));
+  bad(()=>qualifyNative([make(1,0),{...make(2,32768),crcVerified:false},make(1,0)]));
   const a=(start,end,label,firstObservedAt)=>({start,end,label,firstObservedAt});
   const x={person:"u",session:"s",clock:"x",start:0,end:10000,independentTruth:true,fullAnnotation:true,truth:[a(1000,3000,"press"),a(5000,7000,"row")],whoop:[a(1100,3100,"press",3200),a(5000,7000,"row",7500)],strap:[a(900,2800,"press",2900),a(5000,7000,null),a(8000,9000,"row")]};
   const m=auditPaired([x]);ck(m.truthCount===2&&m.negativeMs===6000);ck(m.whoop.tp===2&&m.whoop.correct===2&&m.whoop.fp===0);ck(m.strap.tp===2&&m.strap.correct===1&&m.strap.fp===1);ck(m.strap.namedAccuracy===1&&m.strap.truthLevelNameRecall===.5);ck(m.bothMatched===2&&m.bothNamed===1&&m.sameName===1&&m.allTruthSameNameRate===.5);ck(m.strap.negativeEvents===1&&m.strap.negativeEventsPerHour===600);ck(m.whoop.meanAbsoluteOnsetMs===50&&m.whoop.meanFirstObservedRelativeToTruthEndMs===350);ck(m.strap.observedTimeCount===1&&m.strap.meanFirstObservedRelativeToTruthEndMs===-100);
