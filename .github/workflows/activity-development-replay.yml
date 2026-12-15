@@ -57,3 +57,36 @@ jobs:
           path: ${{ runner.temp }}/v40-report/*.json
           if-no-files-found: ignore
           retention-days: 14
+  recofit-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch and verify pinned RecoFit converted development source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/recofit-report"
+          base=https://raw.githubusercontent.com/erenalpckroglu/imu-repcognition/e302cc2dd1907fde18c1999d966865b0a56c69dd/data
+          curl --fail --location --retry 3 --max-time 180 "$base/recordings.csv" -o "$RUNNER_TEMP/recofit/recordings.csv"
+          curl --fail --location --retry 3 --max-time 180 "$base/samples.csv" -o "$RUNNER_TEMP/recofit/samples.csv"
+          test "$(git hash-object "$RUNNER_TEMP/recofit/recordings.csv")" = bc7179fcec292eb46aadf4d3988e07eaaa6667f8
+          test "$(git hash-object "$RUNNER_TEMP/recofit/samples.csv")" = 68ef6b4aa2d482b1c8e6d4b3cdd73fed7a5dc8d7
+      - name: Replay geometry and press specialist on development cohort
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/benchmark_activity_geometry_dtw_v158.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/geometry.json"
+          node tools/research_activity_press_pair_v197.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/press.json"
+          node --test tests/activity_workout_assembly_v210.test.cjs
+      - name: Preserve aggregate development reports only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recofit-development-report-${{ github.sha }}
+          path: ${{ runner.temp }}/recofit-report/*.json
+          if-no-files-found: warn
+          retention-days: 14
