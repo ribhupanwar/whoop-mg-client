@@ -55,6 +55,11 @@ struct NativeSensorSnapshot: Equatable, Codable {
             [unsigned98Raw, unsigned99Raw].map { V18OpticalMeanQuantization($0) }
         }
 
+        // Raw log-domain reference only; never used to qualify a metric.
+        var opticalLogEvidence: [V18OpticalLogEvidence?] {
+            [signed100Raw, signed101Raw].map { V18OpticalLogEvidence($0) }
+        }
+
         init?(sample: V18Sample) {
             guard let aux = sample.auxiliaryDiagnostics,
                   let b97 = aux.rawByte(at: 97),
@@ -73,6 +78,92 @@ struct NativeSensorSnapshot: Equatable, Codable {
     }
 
     var writerFields: WriterFields? = nil
+
+    /// Retained V18 wire evidence from the same measured sample as the
+    /// snapshot. Not a calibrated metric; missing legacy fields stay nil.
+    struct WireEvidence: Equatable, Codable {
+        let recordIndex: UInt32
+        let unix: UInt32
+        let subsecQ15: Int
+        let auxiliary: V18AuxiliaryDiagnostics?
+        let cardiacWordRaw: UInt32?
+        let secondCardiacWordRaw: UInt32?
+        let alternateHRRaw: Int?
+        let cardiacStatusRaw: Int?
+        let primaryStepCounterRaw: Int?
+        let alternateStepCounterRaw: Int?
+        let stepOverrideRaw: Int?
+        let hardwareStepCounterCandidate: Int?
+        let softwareStepCounterCandidate: Int?
+        let signalByte97Raw: Int?
+        let opticalBRaw98: Int?
+        let opticalARaw99: Int?
+        let psnrBRaw100: Int?
+        let psnrARaw101: Int?
+        let statusWordsRaw: [Int?]
+        let oxygenRaw74: Int?
+
+        init(_ sample: V18Sample) {
+            recordIndex = sample.header.recordIndex
+            unix = sample.header.unix
+            subsecQ15 = sample.header.subsecQ15
+            auxiliary = sample.auxiliaryDiagnostics
+            cardiacWordRaw = sample.sigprocStatusWordRaw
+            secondCardiacWordRaw = sample.sigprocSecondStatusWordRaw
+            alternateHRRaw = sample.heartRateAlt
+            cardiacStatusRaw = sample.auxiliaryDiagnostics?.cardiacStatusRaw
+            primaryStepCounterRaw = sample.stepCounter
+            alternateStepCounterRaw = sample.auxiliaryDiagnostics?.alternateStepCounterRaw
+            stepOverrideRaw = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            hardwareStepCounterCandidate = sample.hardwareStepCounterCandidate
+            softwareStepCounterCandidate = sample.softwareStepCounterCandidate
+            signalByte97Raw = sample.sigprocSignalByteRaw
+            opticalBRaw98 = sample.quantizedOpticalBRaw
+            opticalARaw99 = sample.quantizedOpticalARaw
+            // A recorded 0x80 is an unavailable value, not a missing wire byte.
+            psnrBRaw100 = sample.opticalRawB
+            psnrARaw101 = sample.opticalRawA
+            statusWordsRaw = [sample.statusWord, sample.statusWord1, sample.statusWord2]
+            oxygenRaw74 = sample.spo2CandidateRaw
+        }
+
+        private func code(_ value: Int?) -> String {
+            value.map { String($0) } ?? "missing"
+        }
+
+        private func hex(_ value: UInt32?) -> String {
+            value.map { String(format: "0x%08X", $0) } ?? "missing"
+        }
+
+        private func psnrCode(_ value: Int?) -> String {
+            guard let value else { return "missing" }
+            return String(format: "0x%02X", value) + (value == 0x80 ? " (unavailable)" : "")
+        }
+
+        var cardiacBit6ReferenceComparison: V18ReferenceCardiacBit6? {
+            V18ReferenceCardiacBit6.classify(firstWord: cardiacWordRaw, secondWord: secondCardiacWordRaw)
+        }
+
+        var cardiacSummary: String {
+            "Cardiac words 24–27 / 28–31: " + hex(cardiacWordRaw) + " / " + hex(secondCardiacWordRaw)
+                + " · byte 32: " + code(cardiacStatusRaw)
+                + " · bit 6 (50.41.1.0 reference): " + (cardiacBit6ReferenceComparison?.diagnosticLabel ?? "unavailable")
+        }
+
+        var opticalSummary: String {
+            "Raw 97 / 98 / 99: " + code(signalByte97Raw) + " / " + code(opticalBRaw98) + " / " + code(opticalARaw99)
+                + " · pSNR B/A (100/101): " + psnrCode(psnrBRaw100) + " / " + psnrCode(psnrARaw101)
+        }
+
+        var stepSummary: String {
+            "Step words 49 / 53: " + code(primaryStepCounterRaw) + " / " + code(alternateStepCounterRaw)
+                + " · override 56: " + code(stepOverrideRaw)
+                + " · HW/SW candidates: " + code(hardwareStepCounterCandidate) + " / " + code(softwareStepCounterCandidate)
+        }
+    }
+
+    // Optional additive field so old diagnostic snapshots remain decodable.
+    var wireEvidence: WireEvidence? = nil
 
     var opticalRawA: Int? { psnrA.map { $0 & 0xFF } }
     var opticalRawB: Int? { psnrB.map { $0 & 0xFF } }
@@ -178,7 +269,8 @@ struct NativeSensorSnapshot: Equatable, Codable {
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
             batteryVoltageMV: statusPacket?.batteryMV,
             stepWireReference: latestSample.flatMap { FirmwareStepWireReference.read($0) },
-            writerFields: latestSample.flatMap { WriterFields(sample: $0) }
+            writerFields: latestSample.flatMap { WriterFields(sample: $0) },
+            wireEvidence: latestSample.map { WireEvidence($0) }
         )
     }
 }
@@ -197,8 +289,8 @@ struct NativeDeepTelemetry: Equatable {
         let angularVelocityRMSDPS: Double
         let gyroRailSampleCount: Int?
         let accelRailSampleCount: Int?
-        // Keep the raw zero placeholder for compatibility; a missing or
-        // single-sample acceleration block is not measured centered motion.
+        // A constant clipped block can have zero centered RMS. Do not
+        // publish it as measured stillness; the raw diagnostic stays intact.
         var qualifiedCenteredAccelerationRMSG: Double? {
             guard accelerationSamples > 1, accelRailSampleCount == 0,
                   centeredAccelerationRMSG.isFinite,
@@ -211,6 +303,7 @@ struct NativeDeepTelemetry: Equatable {
             return angularVelocityRMSDPS
         }
         let features: Gen5IMUBuffer.BlockFeatures?
+        let accelerationFeatures: Gen5IMUBuffer.AccelerationFeatures?
         let rawMetadata: Gen5IMUBuffer.RawMetadata?
         let firmwareMotionReference: FirmwareMotionReference?
 
@@ -218,7 +311,9 @@ struct NativeDeepTelemetry: Equatable {
             firmwareMotionReference = FirmwareMotionReference.compare(record)
             gyroRailSampleCount = record.gyroRailSampleCount
             accelRailSampleCount = record.accelRailSampleCount
-            features = record.gyroRailSampleCount == 0 && record.accelRailSampleCount == 0 ? record.blockFeatures : nil
+            features = record.gyroRailSampleCount == 0 && record.accelRailSampleCount == 0
+                ? record.blockFeatures : nil
+            accelerationFeatures = record.accelerationFeatures
             rawMetadata = record.rawMetadata
             version = record.version
             unix = record.unix
@@ -278,8 +373,50 @@ struct NativeDeepTelemetry: Equatable {
         let channelStateRaw: UInt16?
         let primaryFlagsRaw: UInt8?
         let ambiguousWindowCount: Int?
+        var legacyTag3AmbiguousWindowCount: Int? = nil
         // Bounded latest-record comparison, never a provenance or metric assertion.
         var writerComparison: Gen5V22FirmwareStaticEvidence? = nil
+    }
+
+    /// Bounded telemetry consumed by every validated V22 history route.
+    /// Writer comparisons are diagnostics, not new packet acceptance or metrics.
+    struct V22WriterCoverage: Equatable {
+        struct Tag6Observation: Equatable {
+            let unix: UInt32
+            let subsecQ15: Int
+            let recordIndex: UInt32
+            let fields: Gen5V22Record.Tag6WireFields
+        }
+
+        private(set) var tag6Frames = 0
+        private(set) var tag6SuffixHighByteNonzeroFrames = 0
+        private(set) var latestTag6: Tag6Observation?
+        private(set) var tag3Frames = 0
+        private(set) var tag3WriterCandidateSamples = 0
+        private(set) var tag3UnwrittenNonzeroWords = 0
+        private(set) var tag3UnwrittenRailWords = 0
+
+        mutating func record(_ record: Gen5V22Record) {
+            if let fields = record.tag6WireFields {
+                tag6Frames += 1
+                if !fields.suffixHighByteZero { tag6SuffixHighByteNonzeroFrames += 1 }
+                let unix = record.header.unix
+                let subsec = record.header.subsecQ15
+                let index = record.header.recordIndex
+                if latestTag6.map({ (unix, subsec, index) > ($0.unix, $0.subsecQ15, $0.recordIndex) }) ?? true {
+                    latestTag6 = Tag6Observation(unix: unix, subsecQ15: subsec,
+                                                 recordIndex: index, fields: fields)
+                }
+            }
+            if let layout = record.tag3FirmwareLayout {
+                tag3Frames += 1
+                tag3WriterCandidateSamples += layout.windows.reduce(0) { $0 + 1 + $1.deltas.count }
+                tag3UnwrittenNonzeroWords += layout.unwrittenWordsRaw.filter { $0 != 0 }.count
+                tag3UnwrittenRailWords += layout.unwrittenWordsRaw.filter {
+                    $0 == 0x8000 || $0 == 0x7FFF
+                }.count
+            }
+        }
     }
 
     struct PIP: Equatable {
@@ -353,6 +490,11 @@ struct NativeDeepTelemetry: Equatable {
         let heartKeyStressRaw: UInt8
         let variabilityRaw: UInt16?
         let variabilityCandidateMatches: Bool?
+        let packetType: UInt8?
+        let subseconds: UInt16
+        let sequence: UInt32
+        let wireSignalShape: ECGWireSignalShape?
+        let unreadableFlagsRaw: UInt8
 
         init(
             revision: UInt8,
@@ -360,7 +502,11 @@ struct NativeDeepTelemetry: Equatable {
             sampleCount: Int,
             leadSlotCount: Int,
             status: NativeECGStatus,
-            variabilityCandidateMatches: Bool?
+            variabilityCandidateMatches: Bool?,
+            packetType: UInt8? = nil,
+            subseconds: UInt16 = 0,
+            sequence: UInt32 = 0,
+            wireSignalShape: ECGWireSignalShape? = nil
         ) {
             self.revision = revision
             self.unix = unix
@@ -380,6 +526,23 @@ struct NativeDeepTelemetry: Equatable {
             self.heartKeyStressRaw = status.heartKeyStressRaw
             self.variabilityRaw = status.variabilityRaw
             self.variabilityCandidateMatches = variabilityCandidateMatches
+            self.packetType = packetType
+            self.subseconds = subseconds
+            self.sequence = sequence
+            self.wireSignalShape = wireSignalShape
+            self.unreadableFlagsRaw = status.flagsRaw
+        }
+
+        // Canonical status presentation only. Equal-time R16 and R17 are
+        // complementary observations, not interchangeable waveform samples.
+        func isNewer(than other: ECGSummary?) -> Bool {
+            guard let other else { return true }
+            if unix != other.unix { return unix > other.unix }
+            if subseconds != other.subseconds { return subseconds > other.subseconds }
+            if revision != other.revision { return revision == 17 }
+            if sequence != other.sequence { return sequence > other.sequence }
+            // Prefer a proven live route over its exact-time historical copy.
+            return packetType == 43 && other.packetType != 43
         }
     }
 
@@ -392,12 +555,18 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var rawECGSampleCount: Int?
     private(set) var rawECGLeadCount: Int?
     private(set) var ecgSummary: ECGSummary?
+    private(set) var latestRawECGSummary: ECGSummary?
+    private(set) var latestFilteredECGSummary: ECGSummary?
     private(set) var opticalQuality = Gen5V20DrainQuality()
     private(set) var opticalPulseEvidence = V20MultiChannelPulseEvidence()
+    private(set) var v20AcquisitionReadiness = V20AcquisitionReadiness()
+    private(set) var v26AcquisitionReadiness = V26AcquisitionReadiness()
     var v20Frames: Int { opticalQuality.frames }
     private(set) var imuFrames = 0
     private(set) var v22Frames = 0
     private(set) var unknownV22Frames = 0
+    private(set) var v22WriterCoverage = V22WriterCoverage()
+    private(set) var v22ReferenceOpticalCoverage = V22ReferenceOpticalCoverage()
     private(set) var v26Frames = 0
     private(set) var v26Non25HzFrames = 0
     var hasAnyRecords: Bool {
@@ -416,32 +585,32 @@ struct NativeDeepTelemetry: Equatable {
             rawECGFrames += 1
             rawECGSampleCount = record.samples.count
             rawECGLeadCount = record.leadI.count
-            if ecgSummary.map({ record.strapSeconds >= $0.unix }) ?? true {
-                ecgSummary = ECGSummary(
-                    revision: 16,
-                    unix: record.strapSeconds,
-                    sampleCount: record.samples.count,
-                    leadSlotCount: record.leadI.count,
-                    status: record.status,
-                    variabilityCandidateMatches: nil
-                )
-            }
+            let summary = ECGSummary(
+                revision: 16, unix: record.strapSeconds,
+                sampleCount: record.samples.count, leadSlotCount: record.leadI.count,
+                status: record.status, variabilityCandidateMatches: nil,
+                packetType: record.packetType, subseconds: record.subseconds,
+                sequence: record.sequence, wireSignalShape: record.wireSignalShape
+            )
+            if summary.isNewer(than: latestRawECGSummary) { latestRawECGSummary = summary }
+            if summary.isNewer(than: ecgSummary) { ecgSummary = summary }
         } else if let record = MGEcgPacket.decodeVerifiedInner(inner) {
             filteredECGFrames += 1
-            if let status = record.status,
-               ecgSummary.map({ record.strapSeconds >= $0.unix }) ?? true {
-                let candidateMatch = record.samples.count >= 30 ? record.variabilityCandidate().matches : nil
-                ecgSummary = ECGSummary(
-                    revision: 17,
-                    unix: record.strapSeconds,
-                    sampleCount: record.samples.count,
-                    leadSlotCount: 0,
-                    status: status,
-                    variabilityCandidateMatches: candidateMatch
+            if let status = record.status {
+                let candidate = record.variabilityCandidate()
+                let summary = ECGSummary(
+                    revision: 17, unix: record.strapSeconds,
+                    sampleCount: record.samples.count, leadSlotCount: 0, status: status,
+                    variabilityCandidateMatches: candidate.candidateValue == nil ? nil : candidate.matches,
+                    packetType: record.packetType, subseconds: record.subseconds,
+                    sequence: record.sequence, wireSignalShape: record.wireSignalShape
                 )
+                if summary.isNewer(than: latestFilteredECGSummary) { latestFilteredECGSummary = summary }
+                if summary.isNewer(than: ecgSummary) { ecgSummary = summary }
             }
         } else if let record = Gen5V26Record.decode(inner) {
             v26Frames += 1
+            v26AcquisitionReadiness.record(record)
             if record.header.ppgSampleRateHz != 25 {
                 v26Non25HzFrames += 1
             }
@@ -458,6 +627,7 @@ struct NativeDeepTelemetry: Equatable {
             }
         } else if let record = Gen5V20Record.decode(inner) {
             opticalQuality.record(record)
+            v20AcquisitionReadiness.record(record)
             opticalPulseEvidence.ingest(record)
             v20RespiratoryEvidence.ingest(record)
             if optical.map({ record.header.unix >= $0.unix }) ?? true {
@@ -477,6 +647,8 @@ struct NativeDeepTelemetry: Equatable {
             }
         } else if let record = Gen5V22Record.decode(inner) {
             v22Frames += 1
+            v22WriterCoverage.record(record)
+            v22ReferenceOpticalCoverage.record(inner)
             if !record.hasKnownLayout { unknownV22Frames += 1 }
             if tagged.map({ record.header.unix >= $0.unix }) ?? true {
                 taggedActivityReference = FirmwareActivityWireReference.read(record)
@@ -503,6 +675,7 @@ struct NativeDeepTelemetry: Equatable {
                     channelStateRaw: fields?.channelStateRaw,
                     primaryFlagsRaw: fields?.primaryFlagsRaw,
                     ambiguousWindowCount: fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count,
+                    legacyTag3AmbiguousWindowCount: record.legacyTag3Windows?.filter { $0.firstAmbiguousIndex != nil }.count,
                     writerComparison: Gen5V22FirmwareStaticEvidence.compareRawLayout(inner)
                 )
             }

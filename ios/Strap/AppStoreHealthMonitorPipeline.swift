@@ -38,25 +38,27 @@ extension AppStore {
             sleepSessionID: session.lifecycleID
         ) == true) ? respiratoryAssessment : nil
 
-        // Never attribute a transient biometric result to a different
-        // sleep window, even during interleaved @Published updates.
+        // Bounded morning analysis can qualify RR before canonical hydration.
+        // Keep the other canonical vitals and apply only the exact-night RR tuple.
+        var effectiveDays = days
         if let immediateRecoveryDay,
-           DailyAnalysis.recoveryDay(for: session, in: days) == nil,
            DailyAnalysis.recoveryDay(for: session, in: [immediateRecoveryDay]) != nil {
-            var effectiveDays = days.filter { $0.dateKey != immediateRecoveryDay.dateKey }
-            effectiveDays.append(immediateRecoveryDay)
-            effectiveDays.sort { $0.dateKey < $1.dateKey }
-            return HealthMonitor.make(
-                days: effectiveDays,
-                session: session,
-                analyzing: analyzing,
-                oxygenAssessment: scopedOxygen,
-                respiratoryAssessment: scopedRespiratory,
-                dailyVitals: dailyVitals
-            )
+            if let canonical = DailyAnalysis.recoveryDay(for: session, in: days) {
+                if canonical.qualifiedRespiratoryRate == nil,
+                   let rate = immediateRecoveryDay.qualifiedRespiratoryRate,
+                   let index = effectiveDays.firstIndex(of: canonical) {
+                    effectiveDays[index].respiratoryRate = rate
+                    effectiveDays[index].respiratoryWindows = immediateRecoveryDay.respiratoryWindows
+                    effectiveDays[index].respiratoryReason = immediateRecoveryDay.respiratoryReason
+                }
+            } else {
+                effectiveDays.removeAll { $0.dateKey == immediateRecoveryDay.dateKey }
+                effectiveDays.append(immediateRecoveryDay)
+                effectiveDays.sort { $0.dateKey < $1.dateKey }
+            }
         }
         return HealthMonitor.make(
-            days: days,
+            days: effectiveDays,
             session: session,
             analyzing: analyzing,
             oxygenAssessment: scopedOxygen,

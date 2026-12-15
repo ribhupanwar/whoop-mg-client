@@ -29,8 +29,13 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         v21[2] = 0x80
         writeLE32(seq, into: &v21, offset: 3)
         writeLE32(unix, into: &v21, offset: 7)
+        v21[13] = 4
+        writeLE16(100, into: &v21, offset: 14)
         writeLE16(100, into: &v21, offset: 16)
+        v21[18] = 3
+        writeLE16(100, into: &v21, offset: 620)
         writeLE16(100, into: &v21, offset: 622)
+        v21[624] = 5; v21[625] = 2
         for i in 0..<100 {
             writeLE16(UInt16(bitPattern: accelZRaw), into: &v21, offset: 420 + i * 2)
         }
@@ -158,8 +163,11 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertNil(warmupRecord.gyroRailSampleCount)
         XCTAssertEqual(railRecord.gyroRailSampleCount, 2)
         XCTAssertEqual(railRecord.angularVelocityDPS[0][0], -2000)
-        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(cleanRecord))
-        XCTAssertNil(NativeIMUClassifierEvidence.Second(railRecord))
+        XCTAssertEqual(NativeIMUClassifierEvidence.Second(cleanRecord)?.meanRotation, 0)
+        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(warmupRecord))
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(warmupRecord)?.meanRotation)
+        XCTAssertNotNil(NativeIMUClassifierEvidence.Second(railRecord))
+        XCTAssertNil(NativeIMUClassifierEvidence.Second(railRecord)?.meanRotation)
         let cleanMotion = NativeDeepTelemetry.Motion(cleanRecord)
         let warmupMotion = NativeDeepTelemetry.Motion(warmupRecord)
         let railMotion = NativeDeepTelemetry.Motion(railRecord)
@@ -337,6 +345,186 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         let query = provider.querySleepSession(expectedDeviceID: "v26-quality", session: session)
         XCTAssertEqual(query.v26Valid25HzCoverageFraction,
             1 / Double(session.endUnix - session.startUnix), accuracy: 1e-9)
+    }
+
+    func testV21RailOnlyCacheCanAcquireIndependentFeaturesWithoutFalseConflict() throws {
+        let frame = makeV21Frame(unix: 1_796_000_000, seq: 1)
+        let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: frame))
+        XCTAssertNotNil(current.qualifiedAccelerationFeatures)
+        var railOnly = current
+        railOnly.independentAccelerationFeatures = nil
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(railOnly, with: current), current)
+        XCTAssertEqual(PhysiologicalFeatureProvider.V21SecondSummary.merge(current, with: railOnly), current)
+        var unassessed = current
+        unassessed.accelRailSampleCount = nil
+        XCTAssertNil(unassessed.qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(PhysiologicalFeatureProvider.V21SecondSummary.merge(unassessed, with: railOnly).qualifiedAccelerationFeatures)
+        XCTAssertNil(PhysiologicalFeatureProvider.V21SecondSummary.merge(railOnly, with: unassessed).qualifiedAccelerationFeatures)
+        var different = current
+        different.independentAccelerationFeatures = Gen5IMUBuffer.AccelerationFeatures(
+            magnitudeVariationG: 123, adjacentMagnitudeChangeRMSG: 456)
+        XCTAssertTrue(PhysiologicalFeatureProvider.V21SecondSummary.merge(current, with: different).hasConflictingFrames)
+    }
+
+    func testV21IndependentAccelerationSurvivesGyroWarmupAndRejectsRailEvidence() throws {
+        let base: UInt32 = 1_796_000_000
+        var warmup = makeV21Frame(unix: base, seq: 1)
+        writeLE16(0, into: &warmup, offset: 622)
+        for i in 0..<100 {
+            writeLE16(UInt16(i.isMultiple(of: 2) ? 4096 : 8192), into: &warmup, offset: 420 + 2 * i)
+        }
+        let record = try XCTUnwrap(Gen5IMUBuffer.decode(warmup))
+        XCTAssertNil(record.blockFeatures)
+        let evidence = try XCTUnwrap(record.accelerationFeatures)
+        XCTAssertEqual(evidence.magnitudeVariationG, 0.5, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(evidence.adjacentMagnitudeChangeRMSG), 1, accuracy: 1e-12)
+        let live = NativeDeepTelemetry.Motion(record)
+        XCTAssertEqual(live.accelerationFeatures, evidence)
+        XCTAssertNil(live.qualifiedAngularVelocityRMSDPS)
+        XCTAssertNil(live.features)
+
+        var rail = warmup
+        writeLE16(UInt16(bitPattern: Int16.min), into: &rail, offset: 420)
+        let clipped = try XCTUnwrap(Gen5IMUBuffer.decode(rail))
+        XCTAssertEqual(clipped.accelRailSampleCount, 1)
+        XCTAssertNil(clipped.accelerationFeatures)
+        XCTAssertNil(NativeDeepTelemetry.Motion(clipped).accelerationFeatures)
+        var one = warmup
+        writeLE16(1, into: &one, offset: 16)
+        XCTAssertNil(try XCTUnwrap(Gen5IMUBuffer.decode(one)).accelerationFeatures)
+
+        let current = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: warmup))
+        XCTAssertEqual(current.qualifiedAccelerationFeatures, evidence)
+        var legacy = current
+        legacy.accelRailSampleCount = nil
+        legacy.independentAccelerationFeatures = nil
+        let decodedLegacy = try JSONDecoder().decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+            from: JSONEncoder().encode(legacy))
+        XCTAssertNil(decodedLegacy.qualifiedAccelerationFeatures)
+        let upgraded = PhysiologicalFeatureProvider.V21SecondSummary.merge(decodedLegacy, with: current)
+        XCTAssertEqual(upgraded.qualifiedAccelerationFeatures, evidence)
+        XCTAssertFalse(upgraded.hasConflictingFrames)
+        var conflicting = current
+        conflicting.accelRailSampleCount = 1
+        conflicting.independentAccelerationFeatures = nil
+        let conflict = PhysiologicalFeatureProvider.V21SecondSummary.merge(current, with: conflicting)
+        XCTAssertTrue(conflict.hasConflictingFrames)
+        XCTAssertNil(conflict.qualifiedAccelerationFeatures)
+    }
+
+    func testConstantAccelerationRailCannotMasqueradeAsMeasuredStillness() throws {
+        let base: UInt32 = 1_796_000_000
+        let clippedFrame = makeV21Frame(unix: base, seq: 1, accelZRaw: Int16.min)
+        let record = try XCTUnwrap(Gen5IMUBuffer.decode(clippedFrame))
+        let motion = NativeDeepTelemetry.Motion(record)
+        XCTAssertEqual(motion.accelRailSampleCount, 100)
+        XCTAssertEqual(motion.centeredAccelerationRMSG, 0)
+        XCTAssertNil(motion.qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(motion.accelerationFeatures)
+        XCTAssertNil(motion.features)
+        XCTAssertEqual(motion.qualifiedAngularVelocityRMSDPS, 0)
+
+        let summary = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: clippedFrame))
+        XCTAssertEqual(summary.accelRailSampleCount, 100)
+        XCTAssertEqual(summary.centeredAccelerationRMSG, 0)
+        XCTAssertNil(summary.qualifiedCenteredAccelerationRMSG)
+        XCTAssertNil(summary.qualifiedAccelerationFeatures)
+        let provider = PhysiologicalFeatureProvider.build(deviceID: "rail-proof", archiveRevision: 1,
+            hydrationGeneration: 1, samples: [], deepFrames: [clippedFrame],
+            now: Date(timeIntervalSince1970: Double(base) + 1))
+        let epoch = provider.querySleepEpoch(expectedDeviceID: "rail-proof",
+            sleepSessionID: "rail", epochStartUnix: Int(base), epochEndUnixExclusive: Int(base) + 1)
+        XCTAssertNil(epoch.imuMovementIntensityG.value)
+        XCTAssertEqual(epoch.imuMovementIntensityG.coverageFraction, 0)
+        let live = provider.queryLiveMeasurement(expectedDeviceID: "rail-proof",
+            nowUnix: Int(base) + 1, liveIMU: motion)
+        XCTAssertNil(live.liveMotionIntensityG.value)
+        XCTAssertEqual(live.liveAngularVelocityDPS.value, 0)
+    }
+
+    func testLiveIMUClockGateAndObservationTimestamp() throws {
+        let base: UInt32 = 1_796_000_000
+        let frame = makeV21Frame(unix: base, seq: 1)
+        let motion = NativeDeepTelemetry.Motion(try XCTUnwrap(Gen5IMUBuffer.decode(frame)))
+        func snapshot(_ reliable: Bool) -> PhysiologicalFeatureProvider.Snapshot {
+            PhysiologicalFeatureProvider.build(deviceID: "clock-proof", archiveRevision: 1,
+                hydrationGeneration: 1, samples: [], deepFrames: [], clockReliable: reliable,
+                now: Date(timeIntervalSince1970: Double(base) + 20))
+        }
+        let fresh = snapshot(true).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+            nowUnix: Int(base) + 1, liveIMU: motion)
+        XCTAssertEqual(fresh.liveMotionIntensityG.value, 0)
+        XCTAssertEqual(fresh.observedAtUnix, Int(base))
+        let stale = snapshot(true).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+            nowUnix: Int(base) + 16, liveIMU: motion)
+        XCTAssertNil(stale.liveMotionIntensityG.value)
+        XCTAssertNil(stale.observedAtUnix)
+        XCTAssertEqual(stale.liveMotionIntensityG.artifactStatus, .missingData)
+        for blocked in [
+            snapshot(false).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+                nowUnix: Int(base) + 1, liveIMU: motion),
+            snapshot(true).queryLiveMeasurement(expectedDeviceID: "clock-proof",
+                nowUnix: Int(base) - 1, liveIMU: motion)
+        ] {
+            XCTAssertNil(blocked.liveMotionIntensityG.value)
+            XCTAssertNil(blocked.liveAngularVelocityDPS.value)
+            XCTAssertNil(blocked.observedAtUnix)
+            XCTAssertEqual(blocked.liveMotionIntensityG.artifactStatus, .clockUnreliable)
+        }
+    }
+
+    func testV21V4BackfillUpgradesLegacyWarmupSummaryWithoutDeletingRawHistory() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("V21Independent-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let source = "band-independent-v4"
+        var warmup = makeV21Frame(unix: 1_796_000_000, seq: 1)
+        writeLE16(0, into: &warmup, offset: 622)
+        _ = try db.commitRevisionEvidenceBatched(source: source, frames: [warmup])
+        var legacy = try XCTUnwrap(PhysiologicalFeatureProvider.V21SecondSummary.from(frame: warmup))
+        legacy.accelRailSampleCount = nil
+        legacy.independentAccelerationFeatures = nil
+        let hex = try JSONEncoder().encode(legacy).map { String(format: "%02x", $0) }.joined()
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        guard let connection else { return XCTFail("Could not open fixture database") }
+        XCTAssertEqual(sqlite3_exec(connection, "UPDATE imu_second_summary SET payload = X'\(hex)' WHERE source = 'band-independent-v4'; INSERT OR REPLACE INTO history_meta(key,value) VALUES ('imu_summary_backfill_v3:band-independent-v4','done'); DELETE FROM history_meta WHERE key = 'imu_summary_backfill_v4:band-independent-v4';", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(connection)
+        XCTAssertTrue(try db.imuSummaryBackfillPending(source: source))
+        let rows = try db.imuSecondSummaries(source: source)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.qualifiedAccelerationFeatures?.magnitudeVariationG, 0)
+        XCTAssertFalse(try XCTUnwrap(rows.first).hasConflictingFrames)
+        XCTAssertFalse(try db.imuSummaryBackfillPending(source: source))
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: source)[21], 1)
+        XCTAssertTrue(try db.imuSecondSummaries(source: "other-band").isEmpty)
+    }
+
+    func testActivityMotionConfidenceRequiresSimultaneousWornHRAndIMU() throws {
+        let start = 1_796_000_000
+        let frames = (60..<120).map { makeV21Frame(unix: UInt32(start + $0), seq: UInt32($0)) }
+        let activity = ActivitySession(startUnix: start, endUnix: start + 119, kind: "walk",
+            steps: 0, meanHR: 90, walkTicks: 0, runTicks: 0)
+        func assess(_ rows: [V18Sample]) throws -> ActivityMotionIntelligence.SessionMotionAssessment {
+            let provider = PhysiologicalFeatureProvider.build(deviceID: "band-pairing", archiveRevision: 1,
+                hydrationGeneration: 1, samples: rows, deepFrames: frames,
+                now: Date(timeIntervalSince1970: Double(start + 120)))
+            let report = try XCTUnwrap(ActivityMotionIntelligence.evaluate(provider: provider,
+                deviceID: "band-pairing", activities: [activity], sleepSessions: []))
+            return try XCTUnwrap(report.assessedActivities.first)
+        }
+        let early = (0..<60).map { makeSample(start + $0, hr: 90) }
+        let offBody = (60..<120).map { makeSample(start + $0, hr: 0) }
+        let disjoint = try assess(early + offBody)
+        XCTAssertEqual(disjoint.imuPairedSeconds, 0)
+        XCTAssertEqual(disjoint.confidence, .moderate)
+        XCTAssertEqual(disjoint.v21QualifiedAccelerationSeconds, 60)
+        XCTAssertEqual(disjoint.v21MagnitudeVariationG, 0)
+        let aligned = try assess(early + (60..<120).map { makeSample(start + $0, hr: 90) })
+        XCTAssertEqual(aligned.imuPairedSeconds, 60)
+        XCTAssertEqual(aligned.confidence, .high)
     }
 
     func testSleepSessionOpticalQualitySeparatesReceivedAndQualifiedCoverage() {

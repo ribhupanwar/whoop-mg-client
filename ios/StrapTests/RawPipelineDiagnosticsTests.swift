@@ -233,6 +233,360 @@ final class RawPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(old.framesSampled, 2)
     }
 
+    func testFirmwareReferenceEvidenceFlowsThroughParsedInnerDiagnostics() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[25] = 1
+        inner[27] = 0x40
+        inner[73] = 0x21
+        inner[98] = 1
+        inner[99] = 2
+        inner[100] = 35
+        inner[101] = 36
+        let codes: [UInt8] = [0, 98, 93, 70, 100, 1, 2, 3, 4, 128, 188, 255]
+        for code in codes {
+            inner[74] = code
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        }
+        inner[74] = 98
+        inner[98] = 0
+        inner[100] = 0x80
+        inner[73] = 0x30
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        let reference = try XCTUnwrap(layout.v18FirmwareReference)
+        XCTAssertEqual(reference.frames, 13)
+        XCTAssertEqual(reference.sleepStateWordMatches, 12)
+        XCTAssertEqual(reference.contactWordMatches, 12)
+        XCTAssertEqual(reference.oxygenZero, 1)
+        XCTAssertEqual(reference.oxygen98EstimateOrFallback, 2)
+        XCTAssertEqual(reference.oxygen98WithEitherOpticalByteZero, 1)
+        XCTAssertEqual(reference.oxygen98WithEitherPSNRUnavailable, 1)
+        XCTAssertEqual(reference.oxygenOtherEstimateCodes, 3)
+        XCTAssertEqual(reference.oxygenBelowRangeCode, 1)
+        XCTAssertEqual(reference.oxygenAboveRangeCode, 2)
+        XCTAssertEqual(reference.oxygenDiagnosticFlagCodes, 3)
+        XCTAssertEqual(reference.oxygenDiagnosticBit7, 2)
+        XCTAssertEqual(reference.oxygenOpaqueCodes, 1)
+        // A comparison does not rewrite the existing accepted decoder value.
+        XCTAssertEqual(V18Decoder.decode(inner)?.spo2CandidatePct, 98)
+
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: Array(inner.dropLast()), wroteJSONL: true)
+        inner[1] = 22
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        XCTAssertNil(diagnostics.byteEvidence?.layouts["data|47|18|111"]?.v18FirmwareReference)
+        XCTAssertNil(diagnostics.byteEvidence?.layouts["data|47|22|112"]?.v18FirmwareReference)
+    }
+
+    func testFirmwareReferenceUsesExistingSampleBudgetAndLegacyExports() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[74] = 98
+        for _ in 0..<128 {
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        }
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        XCTAssertEqual(layout.framesSeen, 128)
+        XCTAssertEqual(layout.framesSampled, 18)
+        XCTAssertEqual(layout.v18FirmwareReference?.frames, 18)
+        XCTAssertEqual(layout.v18FirmwareReference?.oxygen98EstimateOrFallback, 18)
+        let encoded = try JSONEncoder().encode(layout)
+        XCTAssertEqual(try JSONDecoder().decode(RawByteEvidence.Layout.self, from: encoded), layout)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "v18FirmwareReference")
+        let decodedLegacy = try JSONDecoder().decode(RawByteEvidence.Layout.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(decodedLegacy.v18FirmwareReference)
+        XCTAssertEqual(decodedLegacy.framesSampled, 18)
+        XCTAssertEqual(decodedLegacy.v18Relationships, layout.v18Relationships)
+    }
+
+    func testFirmwareReferenceZeroFillCountersPreserveDataAndLegacyDenominator() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[74] = 98
+        inner[98] = 77
+        inner[101] = 35
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[75] = 7
+        inner[111] = 128
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        let reference = try XCTUnwrap(layout.v18FirmwareReference)
+        XCTAssertEqual(reference.zeroFill?.frames, 2)
+        XCTAssertEqual(reference.zeroFill?.framesWithConflicts, 1)
+        XCTAssertEqual(reference.zeroFill?.nonzeroCountsByOffset, [75: 1, 111: 1])
+        XCTAssertEqual(V18Decoder.decode(inner)?.spo2CandidatePct, 98)
+        XCTAssertEqual(V18Decoder.decode(inner)?.psnrA, 35)
+
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "zeroFill")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.zeroFill)
+        XCTAssertEqual(restored.frames, 2)
+        restored.observe(inner)
+        XCTAssertEqual(restored.frames, 3)
+        XCTAssertEqual(restored.zeroFill?.frames, 1)
+        XCTAssertEqual(restored.zeroFill?.framesWithConflicts, 1)
+    }
+
+    func testFirmwareStatusWordsOnDecodedAndPersistedV18() throws {
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner.replaceSubrange(24..<32, with: [0x40, 1, 0, 0xA0, 0x44, 0x33, 0x22, 0x11])
+        inner[74] = 98
+        inner.replaceSubrange(97..<102, with: [255, 180, 182, 128, 35])
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(sample.sigprocStatusWordRaw, 0xA0000140)
+        XCTAssertEqual(sample.sigprocSecondStatusWordRaw, 0x11223344)
+        XCTAssertEqual(sample.sigprocSleepCodeRaw, 1)
+        XCTAssertEqual(sample.sigprocSignalByteRaw, 255)
+        XCTAssertEqual(sample.quantizedOpticalBRaw, 180)
+        XCTAssertEqual(sample.quantizedOpticalARaw, 182)
+        XCTAssertEqual(sample.spo2Reference98Ambiguous, true)
+        XCTAssertEqual(sample.spo2CandidatePct, 98)
+        XCTAssertNil(sample.availablePSNRB)
+        XCTAssertEqual(sample.availablePSNRA, 35)
+        XCTAssertEqual(sample.heartRate, 70)
+
+        let encoded = try JSONEncoder().encode(sample)
+        let restored = try JSONDecoder().decode(V18Sample.self, from: encoded)
+        XCTAssertEqual(restored.sigprocStatusWordRaw, sample.sigprocStatusWordRaw)
+        XCTAssertEqual(restored.sigprocSecondStatusWordRaw, sample.sigprocSecondStatusWordRaw)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "auxiliaryDiagnostics")
+        let old = try JSONDecoder().decode(V18Sample.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.sigprocStatusWordRaw)
+        XCTAssertNil(old.sigprocSecondStatusWordRaw)
+        XCTAssertNil(old.sigprocSignalByteRaw)
+        XCTAssertEqual(old.spo2Reference98Ambiguous, true)
+        XCTAssertEqual(old.heartRate, 70)
+    }
+
+    func testFirmwareReferenceStrapFitCountsAndLegacyDenominator() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        for (code, bit11) in [(0, false), (1, false), (2, true), (2, false), (3, true)] {
+            inner[73] = UInt8(code << 2)
+            inner[25] = bit11 ? 8 : 0
+            diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        }
+        let reference = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"]?.v18FirmwareReference)
+        XCTAssertEqual(reference.strapFit?.frames, 5)
+        XCTAssertEqual(reference.strapFit?.countsByCode, [0: 1, 1: 1, 2: 2, 3: 1])
+        XCTAssertEqual(reference.strapFit?.code2WithStatusBit11, 1)
+        XCTAssertEqual(reference.strapFit?.code2WithoutStatusBit11, 1)
+        XCTAssertEqual(reference.strapFit?.otherCodeWithStatusBit11, 1)
+        XCTAssertEqual(V18Decoder.decode(inner)?.strapFitStateRaw, 3)
+
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "strapFit")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.strapFit)
+        XCTAssertEqual(restored.frames, 5)
+        restored.observe(inner)
+        XCTAssertEqual(restored.frames, 6)
+        XCTAssertEqual(restored.strapFit?.frames, 1)
+        XCTAssertEqual(restored.strapFit?.countsByCode, [3: 1])
+    }
+
+    func testFirmwareSensorWordsFlowThroughNativeDiagnostics() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        // Physically observed words, with synthetic frame envelopes.
+        inner.replaceSubrange(67..<73, with: [0x50, 0x0b, 0x01, 0x0c, 0x06, 0x0c])
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(decoded.statusWord, 0x0b50)
+        XCTAssertEqual(decoded.statusWord1, 0x0c01)
+        XCTAssertEqual(decoded.statusWord2, 0x0c06)
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner.replaceSubrange(67..<69, with: [0x60, 0x49])
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        // Preserve contrary words without relabeling or rejecting the packet.
+        inner.replaceSubrange(67..<73, with: [0x03, 0xf0, 0x05, 0x0c, 0x02, 0x0c])
+        XCTAssertNotNil(V18Decoder.decode(inner))
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        var reference = try XCTUnwrap(layout.v18FirmwareReference)
+        let words = try XCTUnwrap(reference.sensorWords)
+        XCTAssertEqual(words.frames, 3)
+        XCTAssertEqual(words.group0.selectorMatches, 2)
+        XCTAssertEqual(words.group0.referencePrefixMatches, 2)
+        XCTAssertEqual(words.group1.selectorMatches, 3)
+        XCTAssertEqual(words.group1.referencePrefixMatches, 2)
+        XCTAssertEqual(words.group2.referencePrefixMatches, 3)
+        XCTAssertEqual(words.group0.disabledPathPatternFrames, 0)
+        XCTAssertEqual(words.group1.disabledPathPatternFrames, 3)
+        XCTAssertEqual(words.group2.disabledPathPatternFrames, 3)
+        XCTAssertEqual(words.group0.upperNibbleNonzeroFrames, 2)
+        XCTAssertEqual(words.group0.bits4To5Counts, [0: 1, 1: 1, 2: 1])
+        XCTAssertEqual(words.group0.bits6To7Counts, [0: 1, 1: 2])
+        XCTAssertEqual(words.group0.bits8To11Counts, [0: 1, 9: 1, 11: 1])
+        XCTAssertEqual(words.group0.bits12To15Counts, [0: 1, 4: 1, 15: 1])
+
+        let before = reference
+        reference.observe(Array(inner.dropLast()))
+        XCTAssertEqual(reference, before)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "sensorWords")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.sensorWords)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.sensorWords?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
+    func testFirmwareClassifierEvidenceTracksRRWithoutGatingDecoder() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[32] = 239
+        inner[15] = 1
+        inner[16] = 0xE8; inner[17] = 0x03
+        inner[100] = 35; inner[101] = 34
+        let original = V18Decoder.decode(inner)
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[32] = 240
+        inner[15] = 0
+        inner[100] = 0x80
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[32] = 255
+        inner[15] = 1
+        inner[100] = 35
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let reference = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"]?.v18FirmwareReference)
+        let classifier = try XCTUnwrap(reference.classifier)
+        XCTAssertEqual(classifier.frames, 3)
+        XCTAssertEqual(classifier.countsByCode, [239: 1, 240: 1, 255: 1])
+        XCTAssertEqual(classifier.below240.framesWithDeclaredRRInRange, 1)
+        XCTAssertEqual(classifier.atLeast240.framesWithDeclaredRRInRange, 1)
+        XCTAssertEqual(classifier.atLeast240.framesWithBothPSNRAvailable, 1)
+        XCTAssertEqual(V18Decoder.decode(inner)?.rrIntervalsMS, original?.rrIntervalsMS)
+
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "classifier")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.classifier)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.classifier?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
+    func testFirmwareCardiacCandidateSlotsReachNativeDiagnostics() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 85
+        inner[29] = 85
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[14] = 83
+        inner[30] = 15
+        inner[31] = 21
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(decoded.heartRateAlt, 85)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacCandidateSlot0Raw, 15)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacCandidateSlot1Raw, 21)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.packedRRRaw, 0x150F)
+        XCTAssertNil(decoded.nativeRespRateRPM)
+        inner[28] = 0x80
+        inner[14] = 0
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        var reference = try XCTUnwrap(layout.v18FirmwareReference)
+        let evidence = try XCTUnwrap(reference.cardiacCandidates)
+        XCTAssertEqual(evidence.frames, 3)
+        XCTAssertEqual(evidence.bit7Clear.primaryAndCandidateNonzero, 2)
+        XCTAssertEqual(evidence.bit7Clear.candidateEqualsPrimary, 1)
+        XCTAssertEqual(evidence.bit7Clear.candidateDiffersFromPrimary, 1)
+        XCTAssertEqual(evidence.bit7Clear.byte30Nonzero, 1)
+        XCTAssertEqual(evidence.bit7Clear.byte31Nonzero, 1)
+        XCTAssertEqual(evidence.bit7Set.frames, 1)
+        XCTAssertEqual(evidence.bit7Set.primaryAndCandidateNonzero, 0)
+        XCTAssertEqual(evidence.bit7Set.byte30Nonzero, 1)
+        XCTAssertEqual(evidence.bit7Set.byte31Nonzero, 1)
+
+        let before = reference
+        reference.observe(Array(inner.dropLast()))
+        XCTAssertEqual(reference, before)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "cardiacCandidates")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.cardiacCandidates)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.cardiacCandidates?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
+    func testFirmwareCardiacSidebandPreservesIndependentRawFields() throws {
+        var diagnostics = RawPipelineDiagnostics()
+        var inner = makeHistInner(version: 18, length: 112)
+        inner[14] = 70
+        inner[26] = 0xAB
+        inner[27] = 0x45
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[26] = 0
+        inner[27] = 0x40
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        inner[26] = 0xFE
+        inner[27] = 0xD2
+        diagnostics.recordParsedInner(characteristicUUID: "data", inner: inner, wroteJSONL: true)
+        let decoded = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordNibbleRaw, 2)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordByte26Raw, 0xFE)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordBit12Raw, 1)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.cardiacWordHighBitRaw, 1)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.mirroredBandStateRaw, 2)
+        XCTAssertEqual(decoded.auxiliaryDiagnostics?.packedCardiacStateWordRaw, 0xD2FE)
+        XCTAssertNil(decoded.nativeRespRateRPM)
+
+        let layout = try XCTUnwrap(diagnostics.byteEvidence?.layouts["data|47|18|112"])
+        var reference = try XCTUnwrap(layout.v18FirmwareReference)
+        let sideband = try XCTUnwrap(reference.cardiacSideband)
+        XCTAssertEqual(sideband.frames, 3)
+        XCTAssertEqual(sideband.bit15Clear.nibbleCounts, [0: 1, 5: 1])
+        XCTAssertEqual(sideband.bit15Clear.byte26Nonzero, 1)
+        XCTAssertEqual(sideband.bit15Clear.bit12Set, 0)
+        XCTAssertEqual(sideband.bit15Set.nibbleCounts, [2: 1])
+        XCTAssertEqual(sideband.bit15Set.byte26Nonzero, 1)
+        XCTAssertEqual(sideband.bit15Set.bit12Set, 1)
+
+        let before = reference
+        reference.observe(Array(inner.dropLast()))
+        XCTAssertEqual(reference, before)
+        let encoded = try JSONEncoder().encode(reference)
+        XCTAssertEqual(try JSONDecoder().decode(V18FirmwareReferenceEvidence.self, from: encoded), reference)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "cardiacSideband")
+        var restored = try JSONDecoder().decode(V18FirmwareReferenceEvidence.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.cardiacSideband)
+        XCTAssertEqual(restored.frames, 3)
+        restored.observe(inner)
+        XCTAssertEqual(restored.cardiacSideband?.frames, 1)
+        XCTAssertEqual(restored.frames, 4)
+    }
+
     func testBoundedByteEvidenceKeepsSampleCountsAndLayoutIdentity() throws {
         var diag = RawPipelineDiagnostics()
         var v18 = makeHistInner(version: 18, length: 112)

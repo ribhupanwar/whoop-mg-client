@@ -294,6 +294,49 @@ class V18Sample:
         value = self.auxiliary_byte(24)
         return None if value is None else (value >> 6) & 1
 
+    @staticmethod
+    def _reference_word(*values: int | None) -> int | None:
+        if len(values) != 4 or any(type(v) is not int or not 0 <= v <= 255 for v in values):
+            return None
+        return int.from_bytes(bytes(values), "little")
+
+    @property
+    def sigproc_status_word_raw(self) -> int | None:
+        """Pinned reference serializer's inner[24:28], not inner[67:69]."""
+        if self.auxiliary_diagnostic_bytes is None or len(self.auxiliary_diagnostic_bytes) != 12:
+            return None
+        return self._reference_word(self.auxiliary_byte(24), self.cardiac_flags,
+                                    self.auxiliary_byte(26), self.auxiliary_byte(27))
+
+    @property
+    def sigproc_second_status_word_raw(self) -> int | None:
+        if self.auxiliary_diagnostic_bytes is None or len(self.auxiliary_diagnostic_bytes) != 12:
+            return None
+        return self._reference_word(self.hr_quality_flags, self.heart_rate_alt,
+                                    self.auxiliary_byte(30), self.auxiliary_byte(31))
+
+    @property
+    def sigproc_sleep_code_raw(self) -> int | None:
+        word = self.sigproc_status_word_raw
+        return None if word is None else (word >> 29) & 3
+
+    @property
+    def sigproc_signal_byte_raw(self) -> int | None:
+        return self.auxiliary_byte(97) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def quantized_optical_b_raw(self) -> int | None:
+        return self.auxiliary_byte(98) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def quantized_optical_a_raw(self) -> int | None:
+        return self.auxiliary_byte(99) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def spo2_reference_98_ambiguous(self) -> bool | None:
+        """98 may be an estimate or fallback in 50.41.1.0; not a validity gate."""
+        return None if self.spo2_candidate_raw is None else self.spo2_candidate_raw == 98
+
     @property
     def packed_auxiliary_status_word_raw(self) -> int | None:
         return self._auxiliary_word(30)
@@ -1022,6 +1065,16 @@ class V20DrainQuality:
     saturated_samples: int = 0
     flatline_slots: int = 0
     dark_active_blocks: int = 0
+    # Declared counts, not the fixed capacity of each detector. An empty
+    # detector is not a zero-valued optical sample.
+    declared_samples: int = 0
+    valid_samples: int = 0
+    empty_detector_slots: int = 0
+
+    @property
+    def valid_sample_fraction(self) -> float | None:
+        """Container validity only; rail samples are valid codes, not usable physiology."""
+        return self.valid_samples / self.declared_samples if self.declared_samples else None
 
     def record(self, frame: V20OpticalBuffer) -> None:
         self.frames += 1
@@ -1029,10 +1082,30 @@ class V20DrainQuality:
             if block.is_dark_block and (block.detector_a.samples or block.detector_b.samples):
                 self.dark_active_blocks += 1
             for slot in (block.detector_a, block.detector_b):
-                self.invalid_samples += sum(sample is None for sample in slot.samples)
+                count = len(slot.samples)
+                invalid = sum(sample is None for sample in slot.samples)
+                self.declared_samples += count
+                self.valid_samples += count - invalid
+                self.invalid_samples += invalid
+                if count == 0:
+                    self.empty_detector_slots += 1
                 self.saturated_samples += slot.saturated_sample_count
                 if slot.is_flatline:
                     self.flatline_slots += 1
+
+    def diagnostic_summary(self) -> dict:
+        """Aggregate counters only; no raw waveform or clinical quality claim."""
+        return {
+            "frames": self.frames,
+            "declared_samples": self.declared_samples,
+            "valid_samples": self.valid_samples,
+            "invalid_samples": self.invalid_samples,
+            "valid_sample_fraction": self.valid_sample_fraction,
+            "saturated_samples": self.saturated_samples,
+            "empty_detector_slots": self.empty_detector_slots,
+            "flatline_slots": self.flatline_slots,
+            "dark_active_blocks": self.dark_active_blocks,
+        }
 
 
 @dataclass
@@ -1126,6 +1199,58 @@ class V22QueuedWireFields:
     opaque_tail: bytes
 
 
+@dataclass(frozen=True)
+class V22Tag5WireFields:
+    """Raw tag-5 reference writer view; no physical freshness or validity claim."""
+    embedded_word_raw: int
+    prefix_halfwords_raw: tuple[int, int]
+    anchor_bits: int
+    deltas_raw: tuple[int, ...]
+    suffix_word_raw: int
+    suffix_halfword_raw: int
+    source_flag_raw: int
+    source_processing_result_raw: int
+    copied_ring_suffix_raw: bytes
+    opaque_tail: bytes
+
+
+@dataclass(frozen=True)
+class V22Tag6WireFields:
+    """Raw body fields corroborated by the pinned 50.41.1.0 tag-6 writer.
+
+    No calibration, units, timing or freshness is inferred from metadata.
+    The final two bytes were not written by this routine and remain opaque.
+    """
+    prefix_halfword_raw: int
+    prefix_byte_raw: int
+    acceleration_axes_raw: tuple[tuple[int, ...], ...]
+    axis_activity_counters_raw: tuple[int, int, int]
+    suffix_byte_raw: int
+    suffix_halfword_raw: int
+    opaque_tail: bytes
+
+    @property
+    def suffix_high_byte_zero(self) -> bool:
+        """The observed writer zero-extends an input byte; diagnostic only."""
+        return self.suffix_halfword_raw <= 0xFF
+
+
+@dataclass(frozen=True)
+class V22Tag3FirmwareLayout:
+    """Candidate layout from the pinned firmware 50.41.1.0 tag-3 writer.
+
+    The writer stores 23 deltas per anchor, not 24. Two intervening words
+    are not written by that routine. This view is research-only: the outer
+    packet linkage and cross-firmware equivalence are not yet established.
+    """
+    windows: tuple[V22OpticalWindow, V22OpticalWindow]
+    unwritten_words_raw: tuple[int, int]
+    signal_words_raw: tuple[int, ...]
+    metadata_words_raw: tuple[int, int, int]
+    flags_raw: tuple[int, int]
+    opaque_tail: bytes
+
+
 @dataclass
 class V22ResearchRecord:
     header: RecordHeader
@@ -1135,6 +1260,74 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def tag3_firmware_layout(self) -> V22Tag3FirmwareLayout | None:
+        """Separate writer-backed 24-sample windows from unwritten words.
+
+        Do not silently substitute this for the reference-based tagged_fields
+        view or use it for physiological scoring before capture validation.
+        """
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 3 or body[:2] != b"\x03\x00":
+            return None
+        windows = tuple(
+            V22OpticalWindow(
+                offset + V22_TAG_OFFSET,
+                struct.unpack_from("<i", body, offset)[0],
+                list(struct.unpack_from("<23h", body, offset + 4)),
+            )
+            for offset in (2, 54)
+        )
+        return V22Tag3FirmwareLayout(
+            windows=(windows[0], windows[1]),
+            unwritten_words_raw=(struct.unpack_from("<H", body, 52)[0],
+                                 struct.unpack_from("<H", body, 104)[0]),
+            signal_words_raw=struct.unpack_from("<5I", body, 106),
+            metadata_words_raw=struct.unpack_from("<3H", body, 126),
+            flags_raw=(body[132], body[133]),
+            opaque_tail=body[134:163],
+        )
+
+    @property
+    def tag5_wire_fields(self) -> V22Tag5WireFields | None:
+        """Compare tag 5/sub0 with the pinned 50.41.1.0 ring copy.
+
+        Neither copied byte 69 nor the unwritten tail is a validity gate.
+        This additive raw view does not establish installed firmware identity.
+        """
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 5 or body[:2] != b"\x05\x00":
+            return None
+        return V22Tag5WireFields(
+            embedded_word_raw=struct.unpack_from("<I", body, 2)[0],
+            prefix_halfwords_raw=struct.unpack_from("<2H", body, 6),
+            anchor_bits=struct.unpack_from("<I", body, 10)[0],
+            deltas_raw=struct.unpack_from("<24h", body, 14),
+            suffix_word_raw=struct.unpack_from("<I", body, 62)[0],
+            suffix_halfword_raw=struct.unpack_from("<H", body, 66)[0],
+            source_flag_raw=body[68],
+            source_processing_result_raw=body[69],
+            copied_ring_suffix_raw=body[2:70],
+            opaque_tail=body[70:163],
+        )
+
+    @property
+    def tag6_wire_fields(self) -> V22Tag6WireFields | None:
+        """Expose exact raw tag-6 offsets without changing the existing decoder."""
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 6 or body[:2] != b"\x06\x00":
+            return None
+        return V22Tag6WireFields(
+            prefix_halfword_raw=struct.unpack_from("<H", body, 2)[0],
+            prefix_byte_raw=body[4],
+            acceleration_axes_raw=tuple(struct.unpack_from("<25h", body, start)
+                                        for start in (5, 55, 105)),
+            axis_activity_counters_raw=(body[155], body[156], body[157]),
+            suffix_byte_raw=body[158],
+            suffix_halfword_raw=struct.unpack_from("<H", body, 159)[0],
+            opaque_tail=body[161:163],
+        )
 
     @property
     def queued_wire_fields(self) -> V22QueuedWireFields | None:
@@ -1174,6 +1367,17 @@ class V22ResearchRecord:
             first_ambiguous_index=ambiguous,
             packed_metadata=struct.unpack_from("<H", self.raw_body, 116)[0],
         )
+
+    @property
+    def legacy_tag3_windows(self) -> list[V22OpticalWindow] | None:
+        """Alternate raw 24-delta interpretation, not the primary writer view."""
+        if self.tag != 3 or len(self.raw_body) != 163 or self.raw_body[1] != 0:
+            return None
+        return [
+            V22OpticalWindow(offset, struct.unpack_from("<i", self.raw_body, offset - V22_TAG_OFFSET)[0],
+                             list(struct.unpack_from("<24h", self.raw_body, offset + 4 - V22_TAG_OFFSET)))
+            for offset in (15, 67)
+        ]
 
     @property
     def tagged_fields(self) -> V22TaggedFields | None:
