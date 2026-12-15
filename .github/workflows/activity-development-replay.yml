@@ -20,6 +20,8 @@ on:
       - 'tests/activity_variable_cycle_v258.test.cjs'
       - 'tools/research_activity_continuous_v264.cjs'
       - 'tests/activity_continuous_v264.test.cjs'
+      - 'tools/research_activity_open_set_v270.cjs'
+      - 'tests/activity_open_set_v270.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -149,6 +151,19 @@ jobs:
           reports="$RUNNER_TEMP/recofit-report"
           node tools/research_activity_continuous_v264.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/variable-cycle-v258.json" > "$reports/continuous-v264.json"
           cat "$reports/continuous-v264.json"
+      - name: Open-set recurrence, bridge calibration and fresh participant negatives
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/673a2cc426707706c8a2578951b6b61b88777d78/DATA
+          for i in $(seq -w 11 23); do
+            mkdir -p "$RUNNER_TEMP/tug/s$i"
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_01_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_01_sw.csv"
+          done
+          node --test tests/activity_open_set_v270.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_open_set_v270.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/continuous-v264.json" > "$reports/open-set-v270.json"
+          cat "$reports/open-set-v270.json"
       - name: Preserve aggregate development reports only
         if: always()
         uses: actions/upload-artifact@v4
