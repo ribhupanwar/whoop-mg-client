@@ -376,11 +376,119 @@ def explicit(t, pool, anchors, entry):
             "cycle_fields": ["Cycle.cycleResult.activities", "Cycle.activities"]}
 
 
+# Home interactor witness, service witness, feature enum, feature description
+WAD = {
+    "5.80.2": (0x10B19A668, 0x10B196D38, 0x10A22C6A0, 0x100AA68D4),
+    "5.83.0": (0x10B955558, 0x10B9515C0, 0x10A985814, 0x101C5DF50),
+}
+
+
+def source_literal(words):
+    """Decode the nine-byte Swift source string from moves into x9 and x10."""
+    require(len(words) == 6, "Expected source literal")
+    value = bytearray()
+    for word, fixed in zip(words, (0xD2800009, 0xF2A00009, 0xF2C00009, 0xF2E00009,
+                                  0xD280000A, 0xF2E0000A)):
+        require(word & 0xFFE0001F == fixed, "Unexpected source register or lane")
+        value.extend(((word >> 5) & 65535).to_bytes(2, "little"))
+    require(value[9:] == b"\0\0\xe9" and value[:9].isascii(), "Invalid source string")
+    return value[:9].decode("ascii")
+
+
+def implementation(t, table, owner, protocol):
+    conf = t.rebase(table)
+    desc, proto = t.rel(conf + 4), t.rel(conf)
+    if proto & 1:
+        proto = t.rebase(proto - 1)
+    require(t.rel(conf + 8) == table and t.name(desc) == owner and t.name(proto) == protocol,
+            "Wrong service witness")
+    return desc, proto
+
+
+def followup(t, source, feature, description):
+    # The success continuation obtains the trigger from the same interactor.
+    callback = t.pair(source + 0x74, 9)
+    checks(t, callback, {0x1C: 0xF940A260, 0x24: 0xF900A674, 0x34: 0xB4000094,
+                         0x40: 0x14000003})
+    ok = t.pair(callback + 0x44, 0)
+    require(ok != t.pair(callback + 0x38, 0), "Error and success branches coincide")
+    checks(t, ok, {0x28: 0xF94066C8, 0x2C: 0xA9496114, 0x30: 0x9101E100,
+                   0x40: 0x52800120, 0x44: 0xAA1403E1, 0x48: 0xAA1803E2})
+    trigger = t.branch(ok + 0x50, "BL")
+    checks(t, trigger, {0x24: 0xAA0203F5, 0x2C: 0xB815C3A0, 0x100: 0xF9400AA8,
+                        0x10C: 0xB855C3A2, 0x118: 0xAA1503E4, 0x11C: 0xD63F0100})
+    # Independent checks of the reflected discriminator and its string jump table.
+    require(t.name(feature) == "ProcessNowFeature" and
+            list(t.fields(feature))[9:10] == ["saveWADActivity"], "Wrong feature enum")
+    checks(t, description, {0: 0xAA0003E8, 0x20: 0x92401D08, 0x2C: 0x1000008A,
+                            0x30: 0x3868692B, 0x34: 0x8B0B094A, 0x38: 0xD61F0140})
+    jump = t.pair(description + 0x24, 9)
+    case = description + 0x3C + 4 * t.image.data[t.at(jump + 9, 1)]
+    checks(t, case, {0: 0xD2800220, 4: 0xF2FA0000})
+    t.literal(t.pair(case + 8, 8), "WAD Activity Save")
+    return ok
+
+
+def home_save(t, version):
+    home, service, feature, description = WAD[version]
+    owner, _ = implementation(t, home, "HomeProcessorInteractor", "HomeProcessorInteractorProtocol")
+    _, proto = implementation(t, service, "ActivitiesService", "ActivitiesServiceProtocol")
+    props = list(t.fields(owner))
+    meta = t.pair(t.rel(owner + 12) + 8, 0)
+    require(t.rebase(meta + 64) == owner and t.word(owner + 40) == 10
+            and props[0] == "activitiesService" and props[4] == "processNowService"
+            and t.word(meta + 80) == 16 and t.word(meta + 112) == 120, "Wrong interactor layout")
+    typ = field_type(t, owner, "activitiesService")
+    require(symbolic(t, typ, "ActivitiesServiceProtocol") == proto, "Wrong service type")
+    t.literal(typ + 5, "_p")
+    symbolic(t, field_type(t, owner, "processNowService"), "ProcessNowTriggering")
+    wrapper = t.rel(t.rebase(home + 8))
+    checks(t, wrapper, {0x1C: 0xAA0303F3, 0x2C: 0xF9400294, 0x5C: 0xAA1303E3})
+    entry = t.branch(wrapper + 0x74)
+    checks(t, entry, {0x14: 0x39054EC3, 0x18: 0xA90C52C2})
+    resume = t.pair(entry + 0xC8, 0)
+    # The w3 == 1 branch takes the date parsing route. The other branch
+    # includes SleepProcessCard. No assertion about which UI event supplies w3.
+    checks(t, resume, {0x24: 0x39454EC8, 0x28: 0x7100051F, 0x2C: 0x54000341,
+                       0x38: 0xB40020B4, 0x78: 0xB4001F93})
+    t.literal(t.pair(resume + 0x108, 8), "SleepProcessCard")
+    expect_start = t.branch(resume + 0x90)
+    require(expect_start == resume + 0x46C, "Unexpected post-parse block")
+    checks(t, resume, {0x4B0: 0x7100041F, 0x4B4: 0x540005C1, 0x5D4: 0x54000701})
+    source = resume + 0x600
+    # The 80-byte model starts at frame +96. +144 is the signed ID, +152
+    # the GPS byte, +160 the source. Copy the value to +16 for dispatch.
+    checks(t, source, {-0x28: 0xF94066C8, -0x18: 0xA9064ED4, -0x14: 0xA90706C0,
+                       -0x10: 0xA90856CA, -12: 0x92800009, -8: 0xF9004AC9, -4: 0x390262DF,
+                       0x18: 0xA90A2AC9, 0x1C: 0xAD4306C0, 0x20: 0xAD448AC3,
+                       0x24: 0xAD020AC3, 0x28: 0x3CC802C2, 0x2C: 0xAD010AC1,
+                       0x30: 0x3C8102C0, 0x34: 0xA942DD13, 0x38: 0x91004100,
+                       0x48: 0xF9400AE8, 0x4C: 0x29406109, 0x50: 0x93407D29,
+                       0x54: 0x8B080120, 0x58: 0xF9001FE0, 0x70: 0xF900A2C0,
+                       0x7C: 0xA9002416, 0x80: 0x910042C0, 0x90: 0xF9401FE3, 0xB0: 0xD61F0060})
+    value = source_literal([t.insn(source + i * 4) for i in range(6)])
+    require(value == "auto+user", "Wrong save source")
+    # Resolve the +16 protocol slot for this concrete implementation only.
+    method = t.rel(t.rebase(service + 16))
+    checks(t, method, {0x18: 0xAA0003F3, 0x1C: 0xA9405295, 0x40: 0xAA1303E0})
+    forward = t.branch(method + 0x5C)
+    checks(t, forward, {0: 0xA9118AC1, 4: 0xF9008AC0})
+    send = t.pair(forward + 8, 0)
+    require(send == ANCHORS[version].detected_send, "Different request dispatch")
+    checks(t, send, {0x18: 0xF9408AC0, 0x1C: 0x3DC00000, 0x24: 0xAD408801, 0x28: 0xAD419003,
+                     0x48: 0x3C8982C3, 0x4C: 0x3C8882C2, 0x50: 0x3C8782C1})
+    ok = followup(t, source, feature, description)
+    return {"model_start": hex(source - 0x18), "sportId": -1, "gpsEnabled": False,
+            "source": value, "service_implementation": hex(method), "request_dispatch": hex(send),
+            "success_continuation": hex(ok), "process_now_case": 9, "label": "WAD Activity Save"}
+
+
 def audit(path):
     t, build = pinned_trace(path)
     pool = import_pool(t.image.data)
     anchors = ANCHORS[build.version]
     return {"version": build.version, "program_sha256": build.sha256,
+            "home_save": home_save(t, build.version),
             "detected": detected(t, pool, anchors.detected_send),
             "user_path": explicit(t, pool, anchors, ENTRIES[build.version]),
             "runtime_observed": False, "same_workout_join_verified": False,

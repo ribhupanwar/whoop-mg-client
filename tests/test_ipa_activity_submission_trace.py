@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from tools.ipa_activity_candidate_trace import Trace
-from tools.ipa_activity_submission_trace import BODY, fields, inline_eight, keys, selector
+from tools.ipa_activity_submission_trace import BODY, fields, inline_eight, keys, selector, source_literal
 
 
 def literal(value):
@@ -43,6 +43,22 @@ class SubmissionTraceTests(unittest.TestCase):
         for words in [literal(b"activity")[:-1], literal(b"station\xff")]:
             with self.assertRaises(ValueError):
                 inline_eight(words)
+
+    def test_nine_byte_source_spans_two_registers(self):
+        moves = [0xD28EAC29, 0xF2ADEE89, 0xF2CEA569, 0xF2ECAE69, 0xD2800E4A, 0xF2FD200A]
+        self.assertEqual(source_literal(moves), "auto+user")
+        moves[4] ^= 1 << 5
+        self.assertEqual(source_literal(moves), "auto+uses")
+
+    def test_source_tag_register_padding_and_truncation(self):
+        moves = [0xD28EAC29, 0xF2ADEE89, 0xF2CEA569, 0xF2ECAE69, 0xD2800E4A, 0xF2FD200A]
+        for idx, mask in [(5, 1 << 13), (4, 1), (4, 1 << 13), (3, 1 << 21)]:
+            changed = moves.copy()
+            changed[idx] ^= mask
+            with self.subTest(idx=idx, mask=mask), self.assertRaises(ValueError):
+                source_literal(changed)
+        with self.assertRaises(ValueError):
+            source_literal(moves[:-1])
 
     def test_selector_identity_includes_terminator(self):
         t = stub_fixture()

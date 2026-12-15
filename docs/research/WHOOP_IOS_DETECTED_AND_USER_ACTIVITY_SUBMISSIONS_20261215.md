@@ -19,6 +19,24 @@ The detected-workout request starts with an integer `sportId` in memory. Its JSO
 
 The scope is two request implementations and a specific user-source caller. The code does not establish that every automatic detection runs either request, the actual HTTP response bytes, or which other uploads a session might involve.
 
+## Home action and the save callback
+
+Both builds contain the same concrete example of the detected path. The home processor constructs a model with **sportId −1, GPS disabled and source `auto+user`**. The negative ID is already present before the request. The earlier [Android action trace](WHOOP_ANDROID_WAD_ACTION_TO_SYNC_AND_EXERCISE_BRIDGE_20261215.md) found the same initial values. The two encoders have different shapes. The iOS body adds the literal `type` field described above.
+
+| Stage | 5.80.2 | 5.83.0 |
+| --- | --- | --- |
+| Home processor model stores | `0x1072e0458` | `0x107f43178` |
+| ActivitiesService async wrapper | `0x10728c56c` | `0x107ee9dbc` |
+| Detected request dispatch | `0x10728c23c` | `0x107ee9a8c` |
+| Successful continuation | `0x1072e074c` | `0x107f4346c` |
+| ProcessNow trigger helper | `0x100aad3f4` | `0x101c64b18` |
+| Feature description routine | `0x100aa68d4` | `0x101c5df50` |
+
+1. The `HomeProcessorInteractorProtocol` witness forwards a branch argument. The value 1 takes a date parsing route and skips the nearby `SleepProcessCard` block. The workout path is conditional on further checks. The UI event supplying this argument remains unverified.
+2. At async frame +96 the code assembles the 80-byte model. It writes −1 at +144, a zero byte at +152 and a nine-byte Swift string at +160. The verifier decodes that string and checks the copy to +16 for the call.
+3. The interactor's `activitiesService` property at object offset +16 has type `ActivitiesServiceProtocol`. The call selects witness slot +16. In the concrete `ActivitiesService` conformance this resolves to the async wrapper above. The wrapper passes the model to the detected request dispatch verified below. Dependency injection at runtime remains unobserved.
+4. On the no-error continuation the interactor uses its `processNowService` property at +120. It passes 9 to a helper that forwards the value into the trigger protocol call. In both binaries case 9 of `ProcessNowFeature` is `saveWADActivity`. The corresponding description jump table selects `WAD Activity Save`. This connects the save callback to a processing trigger. It does not demonstrate upload completion, a sport decision, or the routine that first detected the interval.
+
 ## From the input model to the request body
 
 The dispatch passes an `APIRequest` witness and `PostActivityDetectedRequest` metadata. Its first member is an 80-byte `ActivityDetectedModel`. The body builder copies this model into the converter. These are byte offsets in the pinned Swift layouts.
