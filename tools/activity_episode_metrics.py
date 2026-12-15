@@ -35,13 +35,15 @@ def _offset_summary(offsets):
             "median_absolute_seconds": median(map(abs, offsets)) if offsets else None}
 
 
-def score_episode_streams(streams):
+def score_episode_streams(streams, *, window_seconds=WINDOW_SECONDS):
     """Score independent streams of (joins_previous, truth, prediction).
 
     Truth is a target, 'unknown' (labelled non-target), or None (unscored).
-    Prediction is a target or 'unknown'. Five-second window edges are
+    Prediction is a target or 'unknown'. Fixed-duration window edges are
     proxies, not sample-precise workout boundaries. No threshold is fitted.
     """
+    if type(window_seconds) is not int or window_seconds <= 0:
+        raise ValueError("window_seconds must be a positive integer")
     fields = ("truth_runs", "detected_truth_runs", "fragmented_truth_runs",
               "predicted_runs", "matched_predicted_runs", "merged_predicted_runs",
               "wrong_only_predicted_runs", "unmatched_mixed_predicted_runs",
@@ -101,8 +103,8 @@ def score_episode_streams(streams):
                 if any(rows[i][1] is None for i in range(min(ta, pa), max(tb, pb))):
                     continue
                 if _boundary_observed(rows, ta) and _boundary_observed(rows, pa):
-                    starts[label].append((pa - ta) * WINDOW_SECONDS)
+                    starts[label].append((pa - ta) * window_seconds)
                 if _boundary_observed(rows, tb) and _boundary_observed(rows, pb):
-                    ends[label].append((pb - tb) * WINDOW_SECONDS)
+                    ends[label].append((pb - tb) * window_seconds)
     return {label: {**counts[label], "start_error": _offset_summary(starts[label]),
                     "end_error": _offset_summary(ends[label])} for label in LABELS}

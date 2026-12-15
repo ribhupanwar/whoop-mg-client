@@ -106,7 +106,7 @@ def score_timelines(training, calibration, timelines):
     return scored, limits
 
 
-def elliptical_run_delays(timelines, decisions):
+def elliptical_run_delays(timelines, decisions, *, window_seconds=5):
     delays = {name: [] for name in POLICIES}
     for key, timeline in timelines.items():
         elapsed = 0
@@ -120,7 +120,7 @@ def elliptical_run_delays(timelines, decisions):
                 detected.clear()
                 for values in delays.values():
                     values.append(None)
-            elapsed += 5
+            elapsed += window_seconds
             for name, values in delays.items():
                 if name not in detected and decisions[key][name][index][1] == ELLIPTICAL:
                     values[-1] = elapsed
@@ -128,12 +128,12 @@ def elliptical_run_delays(timelines, decisions):
     return delays
 
 
-def report(timelines, decisions, *, elliptical_activity, cycling_activities, **options):
+def report(timelines, decisions, *, elliptical_activity, cycling_activities, window_seconds=5, **options):
     total_windows = sum(map(len, timelines.values()))
     omitted = sum(row.motion.activity == 0 for timeline in timelines.values() for row in timeline)
     pooled = {}
     per_subject = defaultdict(dict)
-    run_delays = elliptical_run_delays(timelines, decisions)
+    run_delays = elliptical_run_delays(timelines, decisions, window_seconds=window_seconds)
     for name in POLICIES:
         all_scored = []
         for subject, variants in decisions.items():
@@ -149,13 +149,14 @@ def report(timelines, decisions, *, elliptical_activity, cycling_activities, **o
         result["elliptical_runs_detected"] = len(detected)
         result["median_first_detection_seconds"] = median(detected) if detected else None
         result["episodes"] = score_episode_streams(
-            [
+            ([
                 (window.joins_previous,
                  (window.motion.label if window.motion.activity != 0 else None),
                  label)
                 for window, (_, label) in zip(timeline, decisions[key][name], strict=True)
             ]
-            for key, timeline in timelines.items()
+            for key, timeline in timelines.items()),
+            window_seconds=window_seconds,
         )
         pooled[name] = result
     baseline = pooled["v2_refit"]
