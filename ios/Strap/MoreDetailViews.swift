@@ -1057,6 +1057,7 @@ struct DiagnosticsSupportView: View {
     @State private var preparingExport = false
     @State private var diagnosticProgress: Progress?
     @State private var diagnosticStage: PersistenceDiagnostics.Stage?
+    @State private var exportOperationReportURL: URL?
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
@@ -1250,6 +1251,20 @@ struct DiagnosticsSupportView: View {
                             .padding(.vertical, 6)
                         }
                     }
+
+                    Button("Generate Export Failure Report") {
+                        exportError = nil
+                        do {
+                            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                            exportOperationReportURL = try PersistenceDiagnostics.exportOperationReport(support: support)
+                        } catch { exportError = error.localizedDescription }
+                    }
+                    if let exportOperationReportURL {
+                        ShareLink("Share Export Failure JSON", item: exportOperationReportURL)
+                    }
+                    Text("Small operation log with sampled memory and last export stage. An incomplete operation is not proof of a crash.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
 
                     Button("Generate Activity Decision Report") {
                         preparingExport = true
