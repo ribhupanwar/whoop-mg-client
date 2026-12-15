@@ -18,7 +18,7 @@ function describe(rows,hz=50){
  const sensor=Array.from({length:6},(_,j)=>b.map(r=>r[j])).flatMap(x=>summary(x).slice(1));
  return {invariant,sensor:[...invariant,...sensor]};
 }
-function parse(meta,samples){
+function parse(meta,samples,extract=describe){
  const labels=["Chest Press (rack)","Squat Rack Shoulder Press","Lateral Raise"],records=new Map(),ids=new Map(),rev=new Map();
  const m=meta.trimEnd().split(/\r?\n/);if(m.shift()!=="record_uid,activity_name,subject_row_index,subject_id,recording_id,activity_reps,incomplete_data,master_sample_rows")throw Error("metadata header");
  for(const l of m){const a=l.split(","),[id,label,p,sid,rec,reps,inc,n]=a;
@@ -28,7 +28,7 @@ function parse(meta,samples){
  const data=samples.trimEnd().split(/\r?\n/);if(data.shift()!=="record_uid,activity_name,sample_index,time_s,accel_x_g,accel_y_g,accel_z_g,gyro_x_dps,gyro_y_dps,gyro_z_dps")throw Error("sample header");
  for(const l of data){const a=l.split(","),[id,label,i,t,...vals]=a,r=records.get(id);if(!r)throw Error("unmapped row");const v=vals.map(Number),ts=Number(t);if(a.length!==10||a.some(x=>!x.trim())||!/^\d+$/.test(i)||+i!==r.rows.length+1||label!==r.label||!Number.isFinite(ts)||v.some(x=>!Number.isFinite(x))||r.last!==null&&(ts-r.last<.015||ts-r.last>.025))r.bad=true;r.last=ts;r.rows.push(v);}
  const groups={train:[],cal:[],dev:[]};let excluded=0;
- for(const r of records.values()){if(r.inc||r.reps<5||r.bad||r.rows.length!==r.n){excluded++;continue;}const d=describe(r.rows);if(!d){excluded++;continue;}groups[r.person%5===0?"dev":r.person%5===1?"cal":"train"].push({person:r.person,label:r.label,...d});}
+ for(const r of records.values()){if(r.inc||r.reps<5||r.bad||r.rows.length!==r.n){excluded++;continue;}const d=extract(r.rows);if(!d){excluded++;continue;}groups[r.person%5===0?"dev":r.person%5===1?"cal":"train"].push({id:r.id,person:r.person,label:r.label,reps:r.reps,...d});}
  return {groups,samples:data.length,sets:records.size,excluded};
 }
 function fit(groups,mode,method){
