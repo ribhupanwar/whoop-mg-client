@@ -39,3 +39,9 @@ jobs:
         with:
           node-version: "22"
       - run: node --test tests/activity_*.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: python -m tools.test_research_activity_validation_v360 -v
+      - run: python -m tools.research_activity_temporal_repair_v343 -v
