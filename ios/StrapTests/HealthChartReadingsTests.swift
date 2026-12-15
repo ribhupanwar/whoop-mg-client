@@ -59,25 +59,27 @@ final class HealthChartReadingsTests: XCTestCase {
 
 final class HomeHistoryRefreshTests: XCTestCase {
     func testRefreshFollowsTransferThroughSavingAndAnalysis() {
-        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .authenticating, saving: false, analyzing: false, failed: false))
-        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .draining, saving: false, analyzing: false, failed: false))
-        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, saving: true, analyzing: false, failed: false))
-        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, saving: false, analyzing: true, failed: false))
-        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .ready, saving: false, analyzing: false, failed: false))
+        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .authenticating, stage: .idle))
+        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, stage: .preparing))
+        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .draining, stage: .receiving))
+        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .draining, stage: .validating))
+        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, stage: .saving))
+        XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, stage: .analyzing))
+        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .ready, stage: .complete))
     }
 
     func testFailureStopsLoadingAndAllowsRetryWhenLinkIsReady() {
-        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .disconnected("Out of range"),
-                                                   saving: true, analyzing: false, failed: true))
-        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .draining, saving: true, analyzing: true, failed: true))
-        XCTAssertTrue(HomeHistoryRefresh.canRequest(status: .ready, saving: false, analyzing: false))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .draining, saving: false, analyzing: false))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .authenticating, saving: false, analyzing: false))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .scanning, saving: false, analyzing: false))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .connecting("WHOOP"), saving: false, analyzing: false))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, saving: true, analyzing: false))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, saving: false, analyzing: true))
-        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .reconnecting(attempt: 1), saving: false, analyzing: false))
+        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .disconnected("Out of range"), stage: .failed))
+        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .draining, stage: .failed))
+        XCTAssertTrue(HomeHistoryRefresh.canRequest(status: .ready, stage: .failed))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .draining, stage: .idle))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .authenticating, stage: .idle))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .scanning, stage: .idle))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .connecting("WHOOP"), stage: .idle))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .preparing))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .saving))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .analyzing))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .reconnecting(attempt: 1), stage: .idle))
     }
 
     func testRefreshIndicatorFitsTheMinimumTouchTarget() {

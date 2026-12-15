@@ -172,6 +172,27 @@ struct OxygenPipelineAssessment: Equatable, Codable {
     // Optional for backward-compatible decoding of existing assessments.
     var writerCensus: V18OxygenWriterCensus? = nil
 
+    /// Coverage and rejection evidence, not a calibrated oxygen measurement.
+    /// Optional on the outer assessment to retain older Codable compatibility.
+    struct EvidenceCounts: Equatable, Codable {
+        let v18EligibleSeconds: Int
+        let v18QualityAcceptedSeconds: Int
+        let v18ObservedWindows: Int
+        let v18AcceptedWindows: Int
+        // Wire occurrences only, deduplicated by second. A raw 98 code does
+        // not distinguish the reference firmware's zero-input fallback from
+        // a computed candidate; do not infer how many are fallback readings.
+        let v18ObservedRaw98Seconds: Int
+        let v20QualifiedSeconds: Int
+        let quietMultiConfigSeconds: Int
+        // Structural 25 Hz coverage only; not wavelength or SpO2 evidence.
+        let v26Structural25HzSeconds: Int
+        // Optional to keep prior persisted diagnostic exports decodable.
+        var v26MorphologyEligible25HzSeconds: Int? = nil
+    }
+
+    var evidenceCounts: EvidenceCounts? = nil
+
     func belongsTo(deviceID: String?, archiveRevision: Int?, sleepSessionID: String?) -> Bool {
         guard let sleepSessionID, self.sleepSessionID == sleepSessionID else { return false }
         if let deviceID, !deviceID.isEmpty, self.deviceID != deviceID { return false }
@@ -186,13 +207,38 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         provider: PhysiologicalFeatureProvider.Snapshot? = nil,
         deviceID: String? = nil
     ) -> OxygenPipelineAssessment {
-        let sessionSamples: [V18Sample]
-        if let session {
-            sessionSamples = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
-        } else {
-            sessionSamples = samples
+        // Never attach candidate evidence from an unscoped archive,
+        // an unauthorized source, or an unreliable band clock to a night.
+        func blocked(_ reason: String) -> OxygenPipelineAssessment {
+            OxygenPipelineAssessment(
+                deviceID: deviceID ?? "",
+                archiveRevision: provider?.archiveRevision ?? 0,
+                sleepSessionID: session?.lifecycleID,
+                v18CandidatePct: nil, v18QualifiedSeconds: 0,
+                v20ActiveSeconds: 0, v20DistinctEmitterConfigs: 0,
+                v20SaturatedOrFlatlineSeconds: 0, quietContactConfirmedSeconds: 0,
+                calibrationProvenance: .blockedNoQualifiedOpticalSignal,
+                confidence: .unavailable, wavelengthMappingVerified: false,
+                blocker: reason
+            )
+        }
+        guard let session, session.endUnix > session.startUnix else {
+            return blocked("No valid canonical sleep window for oxygen assessment")
+        }
+        if let provider {
+            guard let deviceID, provider.isAuthorized(expectedDeviceID: deviceID) else {
+                return blocked("Optical evidence device identity does not match the requested source")
+            }
+            guard provider.clockReliable else {
+                return blocked("Band clock unreliable during capture; oxygen candidate assessment blocked")
+            }
+        }
+
+        let sessionSamples = samples.filter {
+            session.startUnix <= $0.unix && $0.unix < session.endUnix
         }
         let highSignal = OxygenHighSignalEvidence.calculate(sessionSamples)
+        let raw98Seconds = Set(sessionSamples.lazy.filter { $0.spo2CandidateRaw == 98 }.map(\.unix)).count
         let writerCensus = V18OxygenWriterCensus(observations: sessionSamples.lazy.map {
             V18OxygenWriterCensus.Observation(unix: $0.unix, raw: $0.spo2CandidateRaw, wearing: $0.wearing)
         })
@@ -202,44 +248,61 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         var maxQuietEmitterConfigs = 0
         var v20ArtifactSeconds = 0
         var quietConfirmed = 0
+        var v20Qualified = 0
+        var quietMultiConfig = 0
+        var v26Structural = 0
+        var v26MorphologyEligible = 0
 
-        if let provider, let deviceID,
-           provider.isAuthorized(expectedDeviceID: deviceID),
-           provider.clockReliable {
-            let start = session?.startUnix ?? (provider.v20ByUnix.keys.min() ?? 0)
-            let end = session?.endUnix ?? ((provider.v20ByUnix.keys.max() ?? 0) + 1)
-            if end > start {
-                for unix in start..<end {
-                    if let v20 = provider.v20ByUnix[unix] {
-                        v20Active += 1
-                        maxEmitterConfigs = max(maxEmitterConfigs, v20.distinctEmitterConfigs)
-                        if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 || v20.hasConflictingFrames {
-                            v20ArtifactSeconds += 1
-                        }
-                        // Never treat missing wear or missing motion as proof of a motion-free optical window.
-                        guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
-                        let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
-                        let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
-                        let v18G = v18.dynamicAccelG
-                        // A gyro-only block, an ambiguous IMU second, or a
-                        // single acceleration sample cannot prove stillness.
-                        guard imuG != nil || v22G != nil || v18G != nil else { continue }
-                        let quietV18 = v18G.map { $0.isFinite && (0...0.02).contains($0) } ?? true
-                        let quietIMU = imuG.map { $0 <= 0.025 } ?? true
-                        let quietV22 = v22G.map { $0.isFinite && (0...0.025).contains($0) } ?? true
-                        if quietV18 && quietIMU && quietV22 && v20.isConflictFreeClean25Hz {
-                            quietConfirmed += 1
-                            // The quiet/worn condition and multiple qualified
-                            // configurations must occur in the SAME second.
-                            maxQuietEmitterConfigs = max(maxQuietEmitterConfigs, v20.distinctEmitterConfigs)
-                        }
+        if let provider {
+            let start = session.startUnix
+            let end = session.endUnix
+            for unix in start..<end {
+                if provider.v26ByUnix[unix]?.isStructural25Hz == true {
+                    v26Structural += 1
+                }
+                if provider.v26ByUnix[unix]?.isMorphologyEligible25Hz == true {
+                    v26MorphologyEligible += 1
+                }
+                if let v20 = provider.v20ByUnix[unix] {
+                    v20Active += 1
+                    maxEmitterConfigs = max(maxEmitterConfigs, v20.distinctEmitterConfigs)
+                    if v20.saturatedSamples > 0 || v20.flatlineSlots > 0 || v20.hasConflictingFrames {
+                        v20ArtifactSeconds += 1
+                    }
+                    // Align with the existing V20 producer's clean 25 Hz,
+                    // >=90% valid-sample, driven-channel and artifact gates.
+                    // An asserted clean-channel flag alone is insufficient.
+                    guard v20.sampleRateHz == 25, v20.isConflictFreeClean25Hz,
+                          v20.distinctEmitterConfigs > 0,
+                          v20.saturatedSamples == 0, v20.flatlineSlots == 0,
+                          let fraction = v20.validFraction, fraction.isFinite,
+                          (0.9...1).contains(fraction) else { continue }
+                    v20Qualified += 1
+
+                    // Never treat missing wear or missing motion as proof of a motion-free optical window.
+                    guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
+                    let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
+                    let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
+                    let v18G = v18.dynamicAccelG
+                    // A gyro-only block, an ambiguous IMU second, or a
+                    // single acceleration sample cannot prove stillness.
+                    guard imuG != nil || v22G != nil || v18G != nil else { continue }
+                    let quietV18 = v18G.map { $0.isFinite && (0...0.02).contains($0) } ?? true
+                    let quietIMU = imuG.map { $0 <= 0.025 } ?? true
+                    let quietV22 = v22G.map { $0.isFinite && (0...0.025).contains($0) } ?? true
+                    if quietV18 && quietIMU && quietV22 {
+                        quietConfirmed += 1
+                        // Configurations (including drive settings) are not
+                        // physical emitter identities or verified wavelengths.
+                        maxQuietEmitterConfigs = max(maxQuietEmitterConfigs, v20.distinctEmitterConfigs)
+                        if v20.distinctEmitterConfigs >= 2 { quietMultiConfig += 1 }
                     }
                 }
             }
         }
 
-        // Use the same V2 recipe as daily persistence. A partial set of
-        // seconds from separate, unqualified bursts cannot authorize a value
+        // Use the existing qualified-burst recipe from daily persistence.
+        // A partial set of seconds from separate, unqualified bursts cannot authorize a value
         // or borrow a candidate from a previous analysis snapshot.
         let consistentCandidatePct = highSignal.candidateMedian
 
@@ -247,11 +310,7 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         let confidence: FeatureConfidence
         let blocker: String
 
-        if let provider, !provider.clockReliable {
-            provenance = .blockedNoQualifiedOpticalSignal
-            confidence = .unavailable
-            blocker = "Band clock unreliable during capture; oxygen candidate assessment blocked"
-        } else if maxQuietEmitterConfigs >= 2 {
+        if maxQuietEmitterConfigs >= 2 {
             provenance = .multipleEmitterConfigsUnverifiedWavelengths
             confidence = .low
             blocker = "Multiple V20 emitter configurations observed, but LED wavelengths (red/IR vs green) and SpO2 ratio-of-ratios calibration are unverified"
@@ -270,9 +329,9 @@ struct OxygenPipelineAssessment: Equatable, Codable {
         }
 
         return OxygenPipelineAssessment(
-            deviceID: deviceID ?? provider?.deviceID ?? "",
+            deviceID: deviceID ?? "",
             archiveRevision: provider?.archiveRevision ?? 0,
-            sleepSessionID: session?.lifecycleID,
+            sleepSessionID: session.lifecycleID,
             v18CandidatePct: consistentCandidatePct,
             v18QualifiedSeconds: highSignal.acceptedWindowSeconds,
             v20ActiveSeconds: v20Active,
@@ -283,7 +342,18 @@ struct OxygenPipelineAssessment: Equatable, Codable {
             confidence: confidence,
             wavelengthMappingVerified: false,
             blocker: writerCensus.observedSeconds > 0 ? blocker + " · " + writerCensus.diagnosticText : blocker,
-            writerCensus: writerCensus
+            writerCensus: writerCensus,
+            evidenceCounts: EvidenceCounts(
+                v18EligibleSeconds: highSignal.eligibleSeconds,
+                v18QualityAcceptedSeconds: highSignal.acceptedSeconds,
+                v18ObservedWindows: highSignal.observedWindows,
+                v18AcceptedWindows: highSignal.acceptedWindows,
+                v18ObservedRaw98Seconds: raw98Seconds,
+                v20QualifiedSeconds: v20Qualified,
+                quietMultiConfigSeconds: quietMultiConfig,
+                v26Structural25HzSeconds: v26Structural,
+                v26MorphologyEligible25HzSeconds: v26MorphologyEligible
+            )
         )
     }
 }
@@ -400,9 +470,7 @@ enum HealthMonitor {
         switch vital {
         case .rhr: return DailyMetricPresentation.qualifiedRHR(day)
         case .hrv: return DailyMetricPresentation.qualifiedHRV(day)
-        case .respiration:
-            guard (day.respiratoryWindows ?? 0) > 0 else { return nil }
-            value = day.respiratoryRate
+        case .respiration: return day.qualifiedRespiratoryRate
         case .temperature:
             value = day.qualifiedSkinTemperature
         case .oxygen: value = day.qualifiedOxygenCandidate
@@ -410,7 +478,7 @@ enum HealthMonitor {
         guard let value, value.isFinite, value > 0 else { return nil }
         switch vital {
         case .rhr, .hrv: return value
-        case .respiration: return (8...25).contains(value) ? value : nil
+        case .respiration: return value
         case .temperature: return (20...43).contains(value) ? value : nil
         case .oxygen: return (70...100).contains(value) ? value : nil
         }

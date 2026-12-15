@@ -61,7 +61,7 @@ struct StressMonitorPresentation {
             lastUnix = legacy.index != nil ? legacy.diagnostics?.lastUpdateUnix : historical?.unix
             method = nil
             confidence = nil
-            reason = legacy.reason
+            reason = index == nil ? (v2?.reason ?? legacy.reason) : legacy.reason
         }
     }
 

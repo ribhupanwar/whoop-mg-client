@@ -49,6 +49,7 @@ from .constants import (
 from .data_range import DataRangeResponse, decode_data_range_response
 from .framing import GEN5_PROFILE, FrameReassembler, build_frame, pad_inner, parse_frame
 from .gatt import BATTERY_SERVICE, DEVICE_INFO_SERVICE, GEN5, HEART_RATE_SERVICE
+from .r22_reference_policy import interpret_reference_r22_policy
 from .packets import decode_puffin_event
 from .records import (
     MAX_RR_MS,
@@ -1593,6 +1594,7 @@ class WhoopWindowsBridgeSession:
             "reference_firmware": "50.42.1.0",
             "effective_emission_verified": False,
             "readings": readings,
+            "reference_policy": interpret_reference_r22_policy(readings),
         }
         self.state.marker("r22_readback", **report)
         return report
