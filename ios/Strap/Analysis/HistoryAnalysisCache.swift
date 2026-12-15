@@ -41,6 +41,7 @@ final class HistoryAnalysisCache {
         let misses: Int
         let stores: Int
         let l1EntryCount: Int
+        let l1PayloadBytes: Int
         let totalHashNanoseconds: UInt64
     }
 
@@ -55,6 +56,10 @@ final class HistoryAnalysisCache {
     private let lock = NSLock()
     private var memoryCache: [String: MemoryEntry] = [:]
     private let maxMemoryEntries: Int
+    // A count limit alone can retain many very large serialized checkpoints.
+    // This bounds reconstructible RAM only; SQLite checkpoints are unaffected.
+    private let maxMemoryBytes: Int
+    private var memoryBytes = 0
     private var accessCounter: UInt64 = 0
     private var l1Hits = 0
     private var l2Hits = 0
@@ -63,9 +68,10 @@ final class HistoryAnalysisCache {
     private var totalHashNanoseconds: UInt64 = 0
     private(set) var lastError: String?
 
-    init(url: URL, maxMemoryEntries: Int = 96) throws {
+    init(url: URL, maxMemoryEntries: Int = 96, maxMemoryBytes: Int = 32 * 1024 * 1024) throws {
         database = try HistoryDatabase(url: url)
         self.maxMemoryEntries = max(8, maxMemoryEntries)
+        self.maxMemoryBytes = max(0, maxMemoryBytes)
         encoder.outputFormatting = [.sortedKeys]
     }
 
@@ -165,9 +171,10 @@ final class HistoryAnalysisCache {
         lock.lock()
         defer { lock.unlock() }
         if let key {
-            memoryCache.removeValue(forKey: key)
+            removeMemoryEntry(key)
         } else {
             memoryCache.removeAll()
+            memoryBytes = 0
         }
     }
 
@@ -180,6 +187,7 @@ final class HistoryAnalysisCache {
             misses: misses,
             stores: stores,
             l1EntryCount: memoryCache.count,
+            l1PayloadBytes: memoryBytes,
             totalHashNanoseconds: totalHashNanoseconds
         )
     }
@@ -216,12 +224,23 @@ final class HistoryAnalysisCache {
     private func storeMemory(key: String, fingerprint: String, data: Data, countStore: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        if countStore { stores += 1 }
+        // Remove a superseded fingerprint before deciding whether to retain its replacement.
+        removeMemoryEntry(key)
+        guard maxMemoryBytes > 0, data.count <= maxMemoryBytes else { return }
+        while (memoryCache.count >= maxMemoryEntries || memoryBytes > maxMemoryBytes - data.count),
+              let oldestKey = memoryCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
+            removeMemoryEntry(oldestKey)
+        }
         accessCounter &+= 1
         memoryCache[key] = MemoryEntry(fingerprint: fingerprint, payload: data, lastAccessTick: accessCounter)
-        if countStore { stores += 1 }
-        while memoryCache.count > maxMemoryEntries,
-              let oldestKey = memoryCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
-            memoryCache.removeValue(forKey: oldestKey)
+        memoryBytes += data.count
+    }
+
+    /// Call only while holding lock.
+    private func removeMemoryEntry(_ key: String) {
+        if let entry = memoryCache.removeValue(forKey: key) {
+            memoryBytes -= entry.payload.count
         }
     }
 
