@@ -87,6 +87,16 @@ final class StrapBackupTests: XCTestCase {
         XCTAssertEqual(defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]], ["100": [110, 190]])
     }
 
+    func testExtractionBudgetSupportsLargeHistoryButPreservesDiskReserve() throws {
+        let gib: Int64 = 1024 * 1024 * 1024
+        XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: nil))
+        XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: gib / 2))
+        XCTAssertEqual(try StrapBackup.extractionBudget(availableBytes: 5 * gib),
+                       UInt64(5 * gib - gib / 2))
+        XCTAssertEqual(try StrapBackup.extractionBudget(availableBytes: 64 * gib),
+                       UInt64(16 * gib))
+    }
+
     func testBackupDirectoryMetadataRejectsTraversalAndUnsupportedRoots() {
         XCTAssertTrue(StrapBackup.allowedDirectoryPath("captures/"))
         XCTAssertTrue(StrapBackup.allowedDirectoryPath("captures/2026/11/"))
