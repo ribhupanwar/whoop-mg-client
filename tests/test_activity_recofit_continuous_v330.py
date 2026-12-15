@@ -32,3 +32,14 @@ class ContinuousTests(unittest.TestCase):
         self.assertEqual(annotations(rec[0]),[{"label":"Chest Press (rack)","start":2.,"end":8.,"reps":5}])
         rec[0]["activityStartMatrix"]=np.array([["Chest Press (rack)",2.,8.,"",5],["Lateral Raise",4.,9.,"",5]],dtype=object)
         with self.assertRaisesRegex(ValueError,"overlapping_targets"): annotations(rec[0])
+
+    def test_seven_column_original_source_schema(self):
+        rec=np.empty(1,dtype=[("activityStartMatrix","O")])
+        rec[0]["activityStartMatrix"]=np.array([
+            ["Chest Press (rack)",2.,8.,"",5,"unknown-metadata",999],
+            ["Lateral Raise",10.,20.,"",7,"unknown-metadata",1000]],dtype=object)
+        self.assertEqual(annotations(rec[0]),[
+            {"label":"Chest Press (rack)","start":2.,"end":8.,"reps":5},
+            {"label":"Lateral Raise","start":10.,"end":20.,"reps":7}])
+        rec[0]["activityStartMatrix"]=np.empty((2,6),dtype=object)
+        with self.assertRaisesRegex(ValueError,"annotation_schema"): annotations(rec[0])

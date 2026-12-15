@@ -86,8 +86,7 @@ def prior_subjects(path):
 def annotation_census(rec, raw_labels, shapes, errors):
     a = field(rec, "activityStartMatrix")
     shapes[str(getattr(a, "shape", None))] += 1
-    if not isinstance(a, np.ndarray) or a.ndim != 2 or a.shape[1] != 5:
-        errors["annotation_schema"] += 1
+    if not isinstance(a, np.ndarray) or a.ndim != 2 or a.shape[1] not in (5, 7):
         return
     for row in a:
         try:
@@ -104,11 +103,11 @@ def annotations(rec, repairs=None):
     if repairs is None:
         repairs = Counter()
     a = field(rec, "activityStartMatrix")
-    if not isinstance(a, np.ndarray) or a.ndim != 2 or a.shape[1] != 5:
+    if not isinstance(a, np.ndarray) or a.ndim != 2 or a.shape[1] not in (5, 7):
         raise ValueError("annotation_schema")
     out = []
     canonical = {" ".join(k.split()).casefold(): k for k in TARGETS}
-    for label, start, end, notes, reps in a:
+    for label, start, end, notes, reps in a[:, :5]:
         label = scalar(label)
         start, end = float(scalar(start)), float(scalar(end))
         if not isinstance(label, str) or not label.strip() or not np.isfinite([start, end]).all() or end < start:
