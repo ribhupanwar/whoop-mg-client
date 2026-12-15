@@ -1176,6 +1176,22 @@ final class HistoryDatabase {
         guard !rows.isEmpty else { return 0 }
         return try transaction { try insertLiveRR(rows) }
     }
+    /// A replay receipt and its original RR identities commit together.
+    /// Retained segment files are immutable evidence and are not deleted here.
+    func hasLiveRRRetryReceipt(_ digest: String) throws -> Bool {
+        try metadata("live_rr_retry:" + digest) == "1"
+    }
+
+    @discardableResult
+    func commitLiveRRRetrySegment(_ rows: [LiveRRRecord], digest: String) throws -> Int {
+        try transaction {
+            guard try !hasLiveRRRetryReceipt(digest) else { return 0 }
+            let inserted = try insertLiveRR(rows)
+            try setMetadata("live_rr_retry:" + digest, value: "1")
+            return inserted
+        }
+    }
+
     /// Row count without decoding or materializing any payload.
     func historySampleCount() throws -> Int {
         let statement = try prepare("SELECT COUNT(*) FROM history_sample")

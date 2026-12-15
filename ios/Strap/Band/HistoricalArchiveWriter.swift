@@ -39,6 +39,9 @@ final class HistoricalArchiveWriter {
     private var pendingRevisions: [String: [[UInt8]]] = [:]
     private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
+    private let liveRRRetrySpool: LiveRRRetrySpool
+    // Always reconcile retained segments on the first RR operation after launch.
+    private var liveRRRetryNeedsReplay = true
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
     // These are diagnostic high-water marks, not admission limits. A failed
@@ -80,6 +83,11 @@ final class HistoricalArchiveWriter {
         legacyURL = url
         self.captureDirectory = captureDirectory
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
+        // The production writer supplies Documents/captures. Tests and custom
+        // archives without a capture directory use their own isolated sibling.
+        let root = captureDirectory ?? url.deletingLastPathComponent()
+        liveRRRetrySpool = LiveRRRetrySpool(directory: root.appendingPathComponent(
+            "live-rr-retry", isDirectory: true))
     }
 
     var lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome? {
@@ -555,10 +563,29 @@ final class HistoricalArchiveWriter {
             // only after the transaction succeeds.
             pendingLiveRR.removeAll(keepingCapacity: pendingLiveRR.count < 1024)
             liveRRBacklog.reset()
-            let count = try liveRRCount.map { $0 + inserted } ?? opened.liveRRCount()
+            let recovered = liveRRRetryNeedsReplay ? try liveRRRetrySpool.replay(into: opened) : 0
+            liveRRRetryNeedsReplay = false
+            let count = try liveRRCount.map { $0 + inserted + recovered } ?? opened.liveRRCount()
             liveRRCount = count
             return count
         } catch {
+            // A failed main transaction is not a reason to discard notifications.
+            // Spill bounded immutable segments when the filesystem is writable.
+            // A successfully published/synchronized segment owns those rows;
+            // all unspilled rows remain in the original retry dictionary.
+            liveRRRetryNeedsReplay = true
+            do {
+                let spilled = try liveRRRetrySpool.spill(&pendingLiveRR)
+                if spilled > 0 {
+                    BLEDiagnosticLog.shared.log("liveRRRetrySpool retained rows=\(spilled)")
+                }
+                if pendingLiveRR.isEmpty {
+                    pendingLiveRR.removeAll(keepingCapacity: false)
+                    liveRRBacklog.reset()
+                }
+            } catch {
+                BLEDiagnosticLog.shared.log("liveRRRetrySpool write failed; rows still in RAM=\(pendingLiveRR.count)")
+            }
             database = nil; liveRRCount = nil
             throw error
         }
@@ -681,6 +708,8 @@ final class HistoricalArchiveWriter {
                 BLEDiagnosticLog.shared.log("history sqlite corrupted; quarantined=\(quarantinedURL.lastPathComponent) restoredRows=\(restoredRows) incomplete=\(incomplete)")
                 let reopened = try HistoryDatabase(url: databaseURL)
                 database = reopened
+                liveRRRetryNeedsReplay = true
+                liveRRCount = nil
                 return reopened
             case .transientLockPreserved, .healthy:
                 if let cause { throw cause }

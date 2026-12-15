@@ -862,6 +862,7 @@ final class BandLink: NSObject, ObservableObject {
     private var lastLiveStressAttemptUnix: Int?
     private var liveRRFlushWork: DispatchWorkItem?
     private var liveRRMigrationComplete = false
+    private var liveRRRetryPending = false
     @Published private(set) var type40RRPackets = 0
     @Published private(set) var type40HRPackets = 0
     @Published private(set) var standardHRPackets = 0
@@ -1982,8 +1983,10 @@ final class BandLink: NSObject, ObservableObject {
             case .success(let count):
                 self?.persistedLiveRRCount = count
                 self?.liveRRMigrationComplete = true
+                self?.liveRRRetryPending = false
             case .failure(let error):
                 self?.historySyncError = "Live R-R archive migration failed; original preferences preserved: " + error.localizedDescription
+                self?.scheduleLiveRRStorageRetry()
             }
         }
         lastCapturePath = UserDefaults.standard.string(forKey: Keys.capturePath)
@@ -4613,11 +4616,21 @@ final class BandLink: NSObject, ObservableObject {
         isConnected && wristState == .onWrist && !isCharging && !workoutStepRecordingRequested
     }
 
+    private func scheduleLiveRRStorageRetry() {
+        liveRRRetryPending = true
+        guard liveRRFlushWork == nil else { return }
+        let retry = DispatchWorkItem { [weak self] in
+            self?.persistLiveRRArchive(force: true)
+        }
+        liveRRFlushWork = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
+    }
+
     func persistLiveRRArchive(force: Bool = false) {
-        guard !archivedLiveRRSamples.isEmpty else { return }
+        guard !archivedLiveRRSamples.isEmpty || !pendingLiveRRRecords.isEmpty || liveRRRetryPending else { return }
         let needsSQLiteWrite = !pendingLiveRRRecords.isEmpty
         let needsDefaultsWrite = liveRRMigrationComplete && hasDirtyLiveRRUserDefaults
-        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete else { return }
+        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete || liveRRRetryPending else { return }
         let interval = refreshPowerBudgetPolicy().rrArchiveFlushIntervalSeconds
         guard force || Date().timeIntervalSince(lastLiveRRSaveAt) >= interval else { return }
         lastLiveRRSaveAt = Date()
@@ -4630,14 +4643,11 @@ final class BandLink: NSObject, ObservableObject {
             case .success(let count):
                 self?.persistedLiveRRCount = count
                 self?.liveRRMigrationComplete = true
+                self?.liveRRRetryPending = false
             case .failure(let error):
                 self?.historySyncError = "Live R-R save failed; pending records retained for retry: " + error.localizedDescription
-                // Writer owns its failed records; retry even without another notification.
-                if let self, self.liveRRFlushWork == nil {
-                    let retry = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
-                    self.liveRRFlushWork = retry
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
-                }
+                // Retry even after migration, with no new packet or UI tail.
+                self?.scheduleLiveRRStorageRetry()
             }
         }
         if liveRRMigrationComplete && hasDirtyLiveRRUserDefaults {
