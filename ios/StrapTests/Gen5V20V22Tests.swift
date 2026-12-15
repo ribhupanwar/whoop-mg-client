@@ -365,6 +365,178 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertNil(Gen5V22Record.decode(bytes))
     }
 
+    func testNativeDeepTelemetryRetainsSeparateR22ReferenceStatusCoverage() throws {
+        var inner = [UInt8](repeating: 0, count: 176)
+        inner[0] = 0x2F; inner[1] = 22; inner[7] = 20; inner[13] = 3
+        // The reference writer leaves these halfwords unwritten. Legacy
+        // decoding still observes both; the separate reference view must not.
+        inner[65] = 0x00; inner[66] = 0x80
+        inner[117] = 0xFF; inner[118] = 0x7F
+        inner[122] = 0x40
+        var deep = NativeDeepTelemetry()
+        XCTAssertTrue(deep.ingest(inner))
+        XCTAssertEqual(deep.v22Frames, 1)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.observations, 1)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.writtenPositions, 48)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.unambiguousPrefixPositions, 48)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.byTag[3]?.statusCodeCounts, [2: 1])
+        XCTAssertEqual(deep.tagged?.ambiguousWindowCount, 0)
+        XCTAssertEqual(deep.tagged?.legacyTag3AmbiguousWindowCount, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 2)
+        inner[14] = 1
+        XCTAssertTrue(deep.ingest(inner))
+        XCTAssertEqual(deep.v22Frames, 2)
+        XCTAssertEqual(deep.v22ReferenceOpticalCoverage.observations, 1)
+    }
+
+    func testFirmwareTag3CandidateExcludesUnwrittenRailWords() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47
+        bytes[1] = 22
+        bytes[7] = 20
+        bytes[13] = 3
+        func put16(_ offset: Int, _ value: UInt16) {
+            bytes[offset] = UInt8(truncatingIfNeeded: value)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            put16(offset, UInt16(truncatingIfNeeded: value))
+            put16(offset + 2, UInt16(truncatingIfNeeded: value >> 16))
+        }
+        for (offset, anchor, delta) in [(15, -12345, -2), (67, 67890, 3)] {
+            put32(offset, UInt32(bitPattern: Int32(anchor)))
+            for i in 0..<23 {
+                put16(offset + 4 + i * 2, UInt16(bitPattern: Int16(delta)))
+            }
+            put16(offset + 50, 0x7FFF)
+        }
+        let signalWords: [UInt32] = [0x10203040, 0x11223344, 0x89ABCDEF, 0xFFFFFFFF, 0x80000000]
+        for (i, word) in signalWords.enumerated() { put32(119 + 4 * i, word) }
+        put16(139, 0xCAFE)
+        put16(141, 0xBEEF)
+        put16(143, 0xABCD)
+        bytes[145] = 0xA1
+        bytes[146] = 0x5A
+        let tail = (1...29).map { UInt8($0) }
+        bytes.replaceSubrange(147..<176, with: tail)
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let layout = try XCTUnwrap(record.tag3FirmwareLayout)
+        XCTAssertEqual(layout.windows.map(\.innerOffset), [15, 67])
+        XCTAssertEqual(layout.windows.map(\.firstADC), [-12345, 67890])
+        XCTAssertEqual(layout.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(layout.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertTrue(layout.windows.allSatisfy { $0.firstAmbiguousIndex == nil })
+        XCTAssertEqual(layout.unwrittenWordsRaw, [0x7FFF, 0x7FFF])
+        XCTAssertEqual(layout.signalWordsRaw, signalWords)
+        XCTAssertEqual(layout.metadataWordsRaw, [0xCAFE, 0xBEEF, 0xABCD])
+        XCTAssertEqual(layout.flagsRaw, [0xA1, 0x5A])
+        XCTAssertEqual(layout.opaqueTail, tail)
+        XCTAssertEqual(record.rawBody, Array(bytes[13...]))
+        XCTAssertEqual(record.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(record.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
+
+        put16(19, 0x8000)
+        XCTAssertEqual(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout?.windows[0].firstAmbiguousIndex, 1)
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout)
+        bytes[14] = 0
+        bytes[13] = 6
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag3FirmwareLayout)
+        XCTAssertNil(Gen5V22Record.decode(Array(bytes.dropLast())))
+    }
+
+    func testFirmwareTag5RawRingCopyAndOpaqueTail() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 47; bytes[1] = 22; bytes[7] = 20; bytes[13] = 5
+        func put16(_ offset: Int, _ value: UInt16) {
+            bytes[offset] = UInt8(truncatingIfNeeded: value)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            put16(offset, UInt16(truncatingIfNeeded: value))
+            put16(offset + 2, UInt16(truncatingIfNeeded: value >> 16))
+        }
+        put32(15, 0x12345678); put16(19, 0xABCD); put16(21, 0xBEEF)
+        put32(23, 0xFFFFFFFF)
+        let deltas: [Int16] = [Int16.min, Int16.max] + (0..<22).map { Int16($0) }
+        for (i, delta) in deltas.enumerated() {
+            put16(27 + 2 * i, UInt16(bitPattern: delta))
+        }
+        put32(75, 0x01020304); put16(79, 0xFEDC)
+        bytes[81] = 0xA5; bytes[82] = 0xFE
+        for i in 83..<176 { bytes[i] = UInt8(i - 83) }
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let fields = try XCTUnwrap(record.tag5WireFields)
+        XCTAssertEqual(fields.embeddedWordRaw, 0x12345678)
+        XCTAssertEqual(fields.prefixHalfwordsRaw, [0xABCD, 0xBEEF])
+        XCTAssertEqual(fields.anchorBits, 0xFFFFFFFF)
+        XCTAssertEqual(fields.deltasRaw, deltas)
+        XCTAssertEqual(fields.suffixWordRaw, 0x01020304)
+        XCTAssertEqual(fields.suffixHalfwordRaw, 0xFEDC)
+        XCTAssertEqual(fields.sourceFlagRaw, 0xA5)
+        XCTAssertEqual(fields.sourceProcessingResultRaw, 0xFE)
+        XCTAssertEqual(fields.copiedRingSuffixRaw, Array(bytes[15..<83]))
+        XCTAssertEqual(fields.opaqueTail, Array(bytes[83..<176]))
+        XCTAssertTrue(record.hasKnownLayout)
+        for value in [UInt8(0), 1, 2, 255] {
+            bytes[82] = value
+            XCTAssertEqual(Gen5V22Record.decode(bytes)?.tag5WireFields?.sourceProcessingResultRaw, value)
+        }
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag5WireFields)
+        bytes[14] = 0; bytes[13] = 4
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag5WireFields)
+    }
+
+    func testFirmwareTag6RawWordsAndCounters() throws {
+        var bytes = [UInt8](repeating: 0, count: 176)
+        bytes[0] = 0x2F
+        bytes[1] = 22
+        bytes[7] = 20
+        bytes[13] = 6
+        bytes[15] = 0xEF
+        bytes[16] = 0xBE
+        bytes[17] = 0xA2
+        let axes: [[Int16]] = [
+            (-12...12).map { Int16($0) },
+            (100..<125).map { Int16($0) },
+            [Int16.min, Int16.max] + Array(repeating: 0, count: 23)
+        ]
+        for (start, axis) in zip([18, 68, 118], axes) {
+            for (index, value) in axis.enumerated() {
+                let raw = UInt16(bitPattern: value)
+                bytes[start + 2 * index] = UInt8(truncatingIfNeeded: raw)
+                bytes[start + 2 * index + 1] = UInt8(truncatingIfNeeded: raw >> 8)
+            }
+        }
+        bytes.replaceSubrange(168..<176, with: [4, 9, 21, 0xAB, 0xFE, 0, 0xA5, 0x5A])
+        let record = try XCTUnwrap(Gen5V22Record.decode(bytes))
+        let fields = try XCTUnwrap(record.tag6WireFields)
+        XCTAssertEqual(fields.prefixHalfwordRaw, 0xBEEF)
+        XCTAssertEqual(fields.prefixByteRaw, 0xA2)
+        XCTAssertEqual(fields.accelerationAxesRaw, axes)
+        XCTAssertEqual(fields.axisActivityCountersRaw, [4, 9, 21])
+        XCTAssertEqual(fields.suffixByteRaw, 0xAB)
+        XCTAssertEqual(fields.suffixHalfwordRaw, 0xFE)
+        XCTAssertTrue(fields.suffixHighByteZero)
+        XCTAssertEqual(fields.opaqueTail, [0xA5, 0x5A])
+        XCTAssertEqual(record.rawBody, Array(bytes[13...]))
+        XCTAssertEqual(record.taggedFields?.accelerationAxesG,
+                       axes.map { $0.map { Double($0) / 4096.0 } })
+
+        bytes[173] = 0xAB
+        let other = try XCTUnwrap(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        XCTAssertEqual(other.suffixHalfwordRaw, 0xABFE)
+        XCTAssertFalse(other.suffixHighByteZero)
+        XCTAssertEqual(other.opaqueTail, [0xA5, 0x5A])
+        bytes[14] = 1
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        bytes[14] = 0
+        bytes[13] = 5
+        XCTAssertNil(Gen5V22Record.decode(bytes)?.tag6WireFields)
+        XCTAssertNil(Gen5V22Record.decode(Array(bytes.dropLast())))
+    }
+
     func testGen5V26IncludesAccelDeltaG() {
         var bytes = [UInt8](repeating: 0, count: 76)
         bytes[0] = 0x2F

@@ -529,6 +529,11 @@ struct HealthView: View {
                         }
                     }
                 }
+                if let readiness = optical.acquisitionReadiness {
+                    Text("Live R20 structural pair support: \(readiness.framesWithSameDetectorPair)/\(readiness.observedFrames) frames · longest stable raw pair \(readiness.longestPairSeconds)s · wavelengths and DC mapping unverified")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
             }
             Text("Raw IMU pipeline stage: \(pipeline.diagnoseRawIMUPipeline().rawValue) · chunks: \(pipeline.totalDataNotifications) · drops: \(pipeline.totalDataReassemblyDrops) · JSONL frames: \(pipeline.jsonlWrittenFrames)")
                 .font(StrapTypography.body(11))
@@ -607,7 +612,7 @@ struct HealthView: View {
                 let opticalB = sensor.opticalRawB.map(String.init) ?? "unavailable"
                 let logVar = sensor.signalQualityLogVariance.map { String(format: "%.2f", $0) } ?? "—"
                 let qualityFresh = store.band.isConnected && sensor.isSampleFresh(at: clock) ? "FRESH" : "STALE"
-                Text("Optical bytes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
+                Text("Available pSNR codes A/B: \(opticalA) / \(opticalB) · logVar: \(logVar) · \(qualityFresh)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 if let raw = sensor.writerFields {
@@ -622,6 +627,23 @@ struct HealthView: View {
                     Text("Optical status: \(status) · \(raw.nonReportingCompatibleWordCount)/3 non-reporting-compatible words")
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
+                }
+                if let evidence = sensor.wireEvidence {
+                    Text("V18 raw diagnostic evidence · \(Date(timeIntervalSince1970: Double(evidence.unix)).formatted()) · \(qualityFresh)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text(evidence.cardiacSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text(evidence.opticalSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text(evidence.stepSummary)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if evidence.oxygenRaw74 == 98 {
+                        Hint("Raw oxygen code 98 is ambiguous in the reference firmware; it does not independently establish a calibrated oxygen value.")
+                    }
                 }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
                     Text("Native cadence: \(cadence) spm · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
@@ -644,9 +666,20 @@ struct HealthView: View {
                 let contact = ecg.electrodePresent ? "contact" : "no contact"
                 let verdict = ecg.hasCandidateRhythmVerdict ? "candidate code \(ecg.classifierCode)" : "no candidate verdict"
                 let reasons = ecg.unreadableReasons.isEmpty ? "" : " · flags: \(ecg.unreadableReasons.joined(separator: ", "))"
+                let progress = ecg.progressRaw == 255 ? "invalid/aborted" : (ecg.progressRaw <= 100 ? "\(ecg.progressRaw)%" : "raw \(ecg.progressRaw)")
                 let byte20 = ecg.liveHR.map { "HR-related raw \($0)" } ?? "opaque \(ecg.statusByte20Raw)"
-                Text("R\(ecg.revision) ECG status: quality \(ecg.qualityCode) · \(contact) · progress \(ecg.progressRaw)% · HR-related raw \(ecg.averageHR) · byte 20: \(byte20) · \(verdict)\(reasons) (uncalibrated)")
+                Text("R\(ecg.revision) ECG status: quality code \(ecg.qualityCode) · \(contact) · progress \(progress) · HR-related raw \(ecg.averageHR) · byte 20: \(byte20) · \(verdict)\(reasons) (uncalibrated)")
                     .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let raw = deep.latestRawECGSummary {
+                Text("R16 raw ECG: \(raw.sampleCount) samples · \(raw.leadSlotCount) lead pairs · \(raw.wireSignalShape?.rawValue ?? "unknown") · \(Date(timeIntervalSince1970: Double(raw.unix)).formatted())")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            if let filtered = deep.latestFilteredECGSummary {
+                Text("R17 filtered ECG: \(filtered.sampleCount) samples · \(filtered.wireSignalShape?.rawValue ?? "unknown") · variability raw \(filtered.variabilityRaw.map { String($0) } ?? "unavailable") · \(Date(timeIntervalSince1970: Double(filtered.unix)).formatted())")
+                    .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }
             if let motion = deep.motion {
@@ -666,9 +699,10 @@ struct HealthView: View {
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
-                if let features = motion.features {
+                if let features = motion.accelerationFeatures {
                     let change = features.adjacentMagnitudeChangeRMSG.map { String(format: "%.3f g/sample", $0) } ?? "—"
-                    Text(String(format: "Magnitude variation %.3f g · mean rotation %.1f °/s", features.magnitudeVariationG, features.meanAngularSpeedDPS) + " · adjacent change " + change)
+                    let rotation = motion.features.map { String(format: "%.1f °/s", $0.meanAngularSpeedDPS) } ?? "unavailable"
+                    Text(String(format: "Magnitude variation %.3f g", features.magnitudeVariationG) + " · mean rotation " + rotation + " · adjacent change " + change)
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -688,6 +722,10 @@ struct HealthView: View {
                 Text("V20 sample quality (\(validFraction)) · invalid: \(quality.invalidSamples) · at ADC rails: \(quality.saturatedSamples) · flatline slots: \(quality.flatlineSlots)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                let readiness = deep.v20AcquisitionReadiness
+                Text("V20 calibration input evidence: \(readiness.framesWithSameDetectorPair)/\(readiness.observedFrames) raw pair frames · longest \(readiness.longestPairSeconds)s · identical pair observations \(readiness.equalWaveformPairObservations) · calibration unverified")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
             }
             if deep.opticalPulseEvidence.attemptedWindows > 0 {
                 Text("V20 research pulse windows: \(deep.opticalPulseEvidence.acceptedWindows)/\(deep.opticalPulseEvidence.attemptedWindows) accepted")
@@ -704,6 +742,37 @@ struct HealthView: View {
             }
             if deep.respiratoryEvidence.attemptedBursts > 0 {
                 Text("V26 morphology research: \(deep.respiratoryEvidence.morphologyBursts)/\(deep.respiratoryEvidence.attemptedBursts) clean bursts with pulse shape evidence")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            let writer = deep.v22WriterCoverage
+            if let latest = writer.latestTag6 {
+                let counters = latest.fields.axisActivityCountersRaw.map { String($0) }.joined(separator: "/")
+                let prefix = String(format: "%04X/%02X", latest.fields.prefixHalfwordRaw, latest.fields.prefixByteRaw)
+                let suffix = String(format: "%02X/%04X", latest.fields.suffixByteRaw, latest.fields.suffixHalfwordRaw)
+                Text("R22 tag-6 raw metadata: \(prefix) · \(suffix) · axis counters \(counters)")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                Text("R22 tag-6: \(writer.tag6Frames) observations · suffix high-byte nonzero: \(writer.tag6SuffixHighByteNonzeroFrames) · latest \(Date(timeIntervalSince1970: Double(latest.unix)).formatted())")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+            let referenceOptical = deep.v22ReferenceOpticalCoverage
+            if referenceOptical.observations > 0 {
+                Text("R22 reference writer 50.41.1.0: \(referenceOptical.unambiguousPrefixPositions)/\(referenceOptical.writtenPositions) unambiguous prefix positions · \(referenceOptical.ambiguousWindows) rail-ambiguous windows · \(referenceOptical.observations) observations · firmware equivalence unverified")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                ForEach(referenceOptical.byTag.keys.sorted(), id: \.self) { tag in
+                    if let coverage = referenceOptical.byTag[tag] {
+                        let counts = (0...3).map { String(coverage.statusCodeCounts[UInt8($0)] ?? 0) }.joined(separator: "/")
+                        Text("R22 tag-\(tag) internal status bits 29–30 (0/1/2/3): \(counts) · not sleep stages")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                }
+            }
+            if writer.tag3Frames > 0 {
+                Text("R22 tag-3 reference writer (50.41.1.0): \(writer.tag3Frames) observations · \(writer.tag3WriterCandidateSamples) candidate positions · other slots nonzero/rail: \(writer.tag3UnwrittenNonzeroWords)/\(writer.tag3UnwrittenRailWords) · version unverified")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
@@ -759,10 +828,10 @@ struct HealthView: View {
             }
             if let evidence = store.band.nativeIMUClassifierReport {
                 let error = evidence.motionMeanAbsoluteDifferenceG.map { String(format: "%.4f g", $0) } ?? "—"
-                Text("Paired IMU/R18: \(evidence.pairedSeconds) seconds · motion difference \(error) (\(evidence.motionComparisonSeconds) pairs)")
+                Text("Paired dense acceleration/R18: \(evidence.pairedSeconds)s · motion difference \(error) (\(evidence.motionComparisonSeconds) pairs) · qualified gyro \(evidence.pairedGyroSeconds)s")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
-                Text("Sleep evidence: \(evidence.sleepPairedSeconds) paired seconds · \(evidence.inactiveSleepWindows)/\(evidence.sleepAngleWindows) inactive orientation windows")
+                Text("Sleep evidence: \(evidence.sleepPairedSeconds) paired seconds · \(evidence.inactiveSleepWindows)/\(evidence.sleepAngleWindows) stable acceleration-angle windows (not proof of stillness)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 Text("Activity evidence: \(evidence.activityHRAndMotionSeconds)/\(evidence.activityPairedSeconds) paired HR + movement seconds · research only")
@@ -789,9 +858,24 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let oxyAssessment = store.band.oxygenPipelineAssessment {
-                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitters \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
+                Text("SpO₂ pipeline: \(oxyAssessment.calibrationProvenance.rawValue) · emitter configurations \(oxyAssessment.v20DistinctEmitterConfigs) · quiet optical \(oxyAssessment.quietContactConfirmedSeconds)s · \(oxyAssessment.blocker)")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
+                if let evidence = oxyAssessment.evidenceCounts {
+                    Text("Oxygen evidence: V18 \(evidence.v18AcceptedWindows)/\(evidence.v18ObservedWindows) accepted bursts · \(oxyAssessment.v18QualifiedSeconds)s in qualified bursts · V20 \(evidence.v20QualifiedSeconds)/\(oxyAssessment.v20ActiveSeconds)s qualified · quiet multi-config \(evidence.quietMultiConfigSeconds)s · V26 structural 25 Hz \(evidence.v26Structural25HzSeconds)s")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    if let eligible = evidence.v26MorphologyEligible25HzSeconds {
+                        Text("V26 morphology-eligible 25 Hz \(eligible)s · not a calibrated oxygen or respiration result")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    if evidence.v18ObservedRaw98Seconds > 0 {
+                        Text("Raw oxygen code 98 observed in \(evidence.v18ObservedRaw98Seconds)s; wire code alone cannot distinguish the reference firmware fallback from a computed estimate.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                }
             }
             if let respSummary = store.band.respiratoryEvidenceSummary {
                 let rrLabel = respSummary.v18ProductionRPM.map { String(format: "%.1f", $0) } ?? "—"
@@ -807,7 +891,10 @@ struct HealthView: View {
                     .foregroundStyle(Color.appMuted)
             }
             if let actMotion = store.band.activityMotionReport, !actMotion.assessedActivities.isEmpty {
-                let summaryText = actMotion.assessedActivities.map { "\($0.kind): \($0.profile.rawValue)" }.joined(separator: ", ")
+                let summaryText = actMotion.assessedActivities.map {
+                    let support = $0.v21QualifiedAccelerationSeconds.map { " · \($0) qualified accel s" } ?? ""
+                    return "\($0.kind): \($0.profile.rawValue)" + support
+                }.joined(separator: ", ")
                 Text("Activity motion intelligence: \(summaryText)")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
@@ -829,6 +916,12 @@ struct HealthView: View {
                 Text("Type-43 IMU: \(motion.accelerationSamples) accel / \(motion.gyroSamples) gyro samples · \(recent ? "recent" : "stale")")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if recent, let features = motion.accelerationFeatures {
+                    let change = features.adjacentMagnitudeChangeRMSG.map { String(format: "%.3f g/sample", $0) } ?? "—"
+                    Text(String(format: "Live acceleration variation %.3f g", features.magnitudeVariationG) + " · adjacent change " + change)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let metadata = motion.rawMetadata {
                     let fixedFields = metadata.writerFixedFieldsMatch.map { $0 ? "writer shape match" : "writer shape differs" } ?? "writer shape unknown"
                     Text("IMU raw metadata: " + metadata.summary + " · " + fixedFields)
@@ -860,6 +953,13 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                 Text("V26 waveform coverage: \(pip.clean25HzWaveform ? "qualified" : "unqualified") · morphology raw \(pip.morphologyByte) · flatline \(pip.isFlatline ? "yes" : "no") · primary raw \(pip.primaryFlagsByte) · tail raw \(pip.alignedTailByte)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                let readiness = deep.v26AcquisitionReadiness
+                Text("V26 structural waveform: \(readiness.structuralFrames)/\(readiness.observedFrames) frames · longest stable run \(readiness.longestSeconds)s · rails \(readiness.railFrames) · flatlines \(readiness.flatlineFrames) · single waveform, not wavelength pair")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("V26 morphology prerequisite: \(readiness.morphologyEligibleFrames)/\(readiness.structuralFrames) structural frames · longest eligible run \(readiness.longestMorphologySeconds)s · raw code 0 observations \(readiness.morphologyCodeCounts[0, default: 0])")
                     .font(StrapTypography.body(11))
                     .foregroundStyle(Color.appMuted)
             }

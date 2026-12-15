@@ -823,15 +823,15 @@ extension HistoryDatabaseTests {
         let db = try HistoryDatabase(url: url)
         try db.commit([historySample(baseUnix, hr: 54, rr: [1110])])
 
-        // Inject stale recipe=1 burst alongside real raw V26 frames in revision_evidence.
+        // Inject stale recipe=5 burst alongside real raw V26 frames in revision_evidence.
         try db.commitRevisionEvidence(source: "BAND-UPG", frames: v26Frames)
         let stale = V26RespiratoryEvidence.Candidate(
             endUnix: UInt32(baseUnix + 999), breathsPerMinute: 11.0,
             intensityConcentration: 0.71, amplitudeConcentration: 0.69, morphology: nil
         )
-        try db.commitOpticalRespiratoryBursts(source: "BAND-UPG", v26: [stale], v20: [], recipe: 1)
+        try db.commitOpticalRespiratoryBursts(source: "BAND-UPG", v26: [stale], v20: [], recipe: 5)
 
-        // Archive writer upgrade hydration must purge stale recipe=1, rebuild canonical burst, and preserve raw data.
+        // Archive writer upgrade hydration must purge stale recipe=5, rebuild canonical burst, and preserve raw data.
         let writer = HistoricalArchiveWriter(url: directory.appendingPathComponent("history.json"))
         let exp = expectation(description: "hydrate after upgrade")
         var snapshot: HistoricalArchiveWriter.RevisionEvidenceSnapshotResult?
@@ -845,6 +845,8 @@ extension HistoryDatabaseTests {
         XCTAssertFalse(loaded.opticalV26Bursts.contains(where: { $0.endUnix == UInt32(baseUnix + 999) }))
         XCTAssertEqual(try db.samples(from: 0, through: Int.max).count, 1)
         XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-UPG")[26], 40)
+        XCTAssertEqual(HistoryDatabase.opticalRespiratoryBurstRecipe, 6)
+        XCTAssertEqual(try db.opticalRespiratoryBurstRecipe(source: "BAND-UPG"), 6)
 
         // Out-of-order reverse BLE chunks + duplicate delivery across app restart must yield the same 1 burst.
         let oooDir = directory.appendingPathComponent("ooo", isDirectory: true)

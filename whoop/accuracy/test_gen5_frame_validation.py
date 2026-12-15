@@ -44,5 +44,60 @@ class Gen5FrameValidationTests(unittest.TestCase):
             decode_frame(raw + bytes((0,)))
 
 
+class Format2EnvelopeObservationTests(unittest.TestCase):
+    @staticmethod
+    def candidate(body=b"\x40\x01\x00\x00", field=1):
+        # Synthetic layout fixture, not a captured or approved format-2 packet.
+        import binascii
+        from whoop.accuracy.gen5_frame_validation import crc16_modbus
+        prefix = (b"\xaa\x02" + (len(body) + 4).to_bytes(2, "little")
+                  + field.to_bytes(2, "little"))
+        return (prefix + crc16_modbus(prefix).to_bytes(2, "little") + body
+                + binascii.crc32(body).to_bytes(4, "little"))
+
+    def test_structural_observation_does_not_accept_or_expose_payload(self):
+        from whoop.accuracy.gen5_frame_validation import inspect_format2_envelope
+        raw = self.candidate()
+        observation = inspect_format2_envelope(raw)
+        self.assertEqual(observation.field, 1)
+        self.assertEqual(observation.declared_length, 8)
+        self.assertEqual(observation.padded_body_length, 4)
+        self.assertTrue(observation.header_crc_matches_format1)
+        self.assertTrue(observation.body_crc_matches_format1)
+        self.assertFalse(hasattr(observation, "inner"))
+        with self.assertRaises(ValueError):
+            decode_frame(raw)
+
+    def test_checksum_comparisons_are_independent(self):
+        from whoop.accuracy.gen5_frame_validation import inspect_format2_envelope
+        raw = bytearray(self.candidate())
+        raw[6] ^= 1
+        observation = inspect_format2_envelope(bytes(raw))
+        self.assertFalse(observation.header_crc_matches_format1)
+        self.assertTrue(observation.body_crc_matches_format1)
+        raw = bytearray(self.candidate())
+        raw[-1] ^= 1
+        observation = inspect_format2_envelope(bytes(raw))
+        self.assertTrue(observation.header_crc_matches_format1)
+        self.assertFalse(observation.body_crc_matches_format1)
+
+    def test_structural_bounds(self):
+        from whoop.accuracy.gen5_frame_validation import inspect_format2_envelope
+        raw = self.candidate()
+        for bad in (raw[:-1], raw + b"\0", b"\xaa\x01" + raw[2:],
+                    self.candidate(b"123"), self.candidate(b"x" * 65_524),
+                    b"\xaa\x02"):
+            with self.subTest(length=len(bad)):
+                with self.assertRaises(ValueError):
+                    inspect_format2_envelope(bad)
+
+    def test_empty_body_is_structural_only(self):
+        from whoop.accuracy.gen5_frame_validation import inspect_format2_envelope
+        raw = self.candidate(b"")
+        self.assertEqual(inspect_format2_envelope(raw).padded_body_length, 0)
+        with self.assertRaises(ValueError):
+            decode_frame(raw)
+
+
 if __name__ == "__main__":
     unittest.main()
