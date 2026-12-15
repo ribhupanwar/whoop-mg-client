@@ -1,4 +1,4 @@
-"""Offline structural checks of the Add Activity candidate path in two pinned IPAs.
+"""Offline structural checks of Add Activity candidates and workout decoders in two pinned IPAs.
 
 Run with python -m tools.ipa_activity_candidate_trace FILE.ipa [FILE.ipa ...].
 Checks are build-specific. Only the main executable is read. No app execution,
@@ -12,7 +12,8 @@ import struct
 import zipfile
 
 from .ipa_activity_index import (BINARY, Image, SHA256, SIZE, UUID, adr_target,
-                                 code_section, direct_branch_target, u32)
+                                 code_section, direct_branch_target,
+                                 direct_conformance_candidates, u32)
 
 
 @dataclass(frozen=True)
@@ -213,6 +214,141 @@ def check_fields(t, build):
             "prediction_marker": "EditActivity.fromPrediction, ActivityObject.fromPrediction"}
 
 
+def import_pool(data):
+    """For the two pinned Mach-O files, only uncompressed 4-byte import records."""
+    pos = 32
+    pieces = []
+    # The Image constructor has validated load command bounds.
+    for _ in range(u32(data, 16)):
+        cmd, length = struct.unpack_from("<II", data, pos)
+        if cmd == 0x80000034:  # LC_DYLD_CHAINED_FIXUPS
+            require(length == 16, "Malformed chained fixups command")
+            start, size = struct.unpack_from("<II", data, pos + 8)
+            require(size >= 28 and start + size <= len(data), "Malformed chained fixups span")
+            pieces.append(memoryview(data)[start:start + size])
+        pos += length
+    require(len(pieces) == 1, "Expected one chained fixups command")
+    pool = pieces[0]
+    version, starts, imports, names, count, kind, fmt = struct.unpack_from("<7I", pool)
+    require((version, kind, fmt) == (0, 1, 0) and 28 <= starts < imports
+            and imports + 4 * count <= names < len(pool), "Unsupported chained imports")
+    return pool, imports, names, count
+
+
+def matches_bind(pool_info, raw, expected):
+    """Match a known Swift import by name, rejecting rebases, addends and invalid ordinals."""
+    pool, imports, names, count = pool_info
+    index = raw & 0xFFFFFF
+    require(raw >> 63 == 1 and (raw >> 24) & 0x7FFFFFF == 0 and index < count,
+            "Expected a zero-addend 64-bit bind")
+    start = names + (u32(pool, imports + 4 * index) >> 9)
+    name = expected.encode("ascii") + b"\0"
+    require(start < len(pool), "Invalid import string offset")
+    return pool[start:start + len(name)] == name
+
+
+def verify_decode_call(t, pool, call, symbol):
+    """Follow a BL and bounded direct branch veneers to an ARM64 import stub."""
+    branch = direct_branch_target(t.insn(call), call)
+    require(branch and branch[0] == "BL", "Expected decoder call")
+    pc = branch[1]
+    for _ in range(4):
+        if any(seg == "__TEXT" and sec == "__stubs" and va <= pc <= va + size - 12
+               and (pc - va) % 12 == 0 for seg, sec, va, size, _ in t.image.sections):
+            slot = address_pair(pc, t.word(pc), t.word(pc + 4), 16, load=True)
+            require(t.word(pc + 8) == 0xD61F0200, "Expected br x16")
+            raw, = struct.unpack_from("<Q", t.image.data, t.at(slot, 8))
+            require(matches_bind(pool, raw, "_$ss22KeyedDecodingContainerV" + symbol),
+                    "Unexpected Swift decoder overload")
+            return
+        if t.insn(pc) == 0xAA1603F5:  # mov x21, x22 before the string decoder
+            pc += 4
+        branch = direct_branch_target(t.insn(pc), pc)
+        require(branch and branch[0] == "B", "Unexpected decoder veneer")
+        pc = branch[1]
+    raise ValueError("No decoder import stub in range")
+
+
+def verify_key(t, body, index, offset, workout):
+    """Check the coding-key immediate in w8 and the key pointer passed in x0."""
+    pc = body + offset
+    t.expect(pc, 0x52800008 | (index << 5))
+    if workout:
+        helper = t.branch(pc + 4, "BL")
+        if index == 23:
+            t.expect(helper, 0x381BF3A8)
+            t.expect(helper + 4, 0xD10107A0)
+            t.expect(helper + 8, 0xD65F03C0)
+            t.expect(pc + 8, 0xF9400661)
+            t.expect(pc + 12, 0xAA1903F4)
+            return pc + 16
+        t.expect(helper, 0x39056268)
+        t.expect(helper + 4, 0x91056260)
+        t.expect(helper + 8, 0xF9400661 if index == 19 else 0xAA1803E1)
+        t.expect(helper + 12, 0xAA1903F4)
+        t.expect(helper + 16, 0xAA1603F5)
+        t.expect(helper + 20, 0xD65F03C0)
+        return pc + 8
+    t.expect(pc + 4, 0x3813F3A8 if index == 4 else 0x39020268)
+    t.expect(pc + 8, 0xD10307A0 if index == 4 else 0x91020260)
+    t.expect(pc + 12, 0xAA1903E1)
+    t.expect(pc + 16, 0xAA1A03F4)
+    t.expect(pc + 20, 0xAA1C03F5 if index == 2 else 0xAA1703F5)
+    return pc + 24
+
+
+def check_decoders(t, version):
+    """Resolve both Decodable witnesses, coding keys, reflected types and call sites."""
+    workout, post = {"5.80.2": (0x10A20B3AC, 0x10A2961EC),
+                     "5.83.0": (0x10A92205C, 0x10AA13B20)}[version]
+    owners = {workout: "NewWorkoutDTO", post: "PostActivityData"}
+    cases = {
+        workout: [(3, "sportId", "SiSg", 0x1C4, "SiSgSim"),
+                  (7, "activityId", "SuSg", 0x230, "SuSgSum"),
+                  (19, "autoDetected", "SbSg", 0x424, "SbSgSbm"),
+                  (23, "source", "SSSg", 0x4B8, "SSSgSSm")],
+        post: [(2, "sportId", "Si", 0x19C, "S2im"),
+               (3, "source", "SS", 0x1C4, "S2Sm"),
+               (4, "gpsEnabled", "Sb", 0x240, "S2bm")],
+    }
+    pool = import_pool(t.image.data)
+    results = {}
+
+    def imported(slot, expected):
+        raw, = struct.unpack_from("<Q", t.image.data, t.at(int(slot, 16), 8))
+        return matches_bind(pool, raw, expected)
+
+    for row in direct_conformance_candidates(t.image, owners)["candidates"]:
+        if not row["protocol_reference_indirect"] or not imported(row["protocol_reference_va"], "_$sSeMp"):
+            continue
+        desc = int(row["type_descriptor_va"], 16)
+        name = t.name(desc)
+        require(name == owners[desc] and name not in results and len(row["witnesses"]) == 1,
+                "Unexpected Decodable owner or conformance")
+        witness = row["witnesses"][0]
+        require(witness["requirement_reference_indirect"] and imported(
+            witness["requirement_reference_va"], "_$sSe4fromxs7Decoder_p_tKcfCTq"),
+            "Unexpected Decodable requirement")
+        entry = int(witness["executable_candidate_va"], 16)
+        body = t.branch(entry + (28 if desc == workout else 24), "BL")
+        keys = t.rebase(t.pair(body + (0x7C if desc == workout else 0x90), 0) + 8)
+        context = t.rel(keys + 4)
+        require(t.name(keys) == "CodingKeys" and t.word(context) & 31 == 2
+                and t.rel(context + 4) == desc, "Coding keys from the wrong owner")
+        labels, fields = list(t.fields(keys)), t.fields(desc)
+        calls = {}
+        for index, label, field_type, offset, suffix in cases[desc]:
+            require(labels[index:index+1] == [label] and label in fields, "Coding key mismatch")
+            t.literal(t.rel(fields[label] + 4), field_type)
+            call = verify_key(t, body, index, offset, desc == workout)
+            prefix = "15decodeIfPresent" if desc == workout else "6decode"
+            verify_decode_call(t, pool, call, prefix + "_6forKey" + suffix + "_xtKF")
+            calls[label] = hex(call)
+        results[name] = {"witness": hex(entry), "decoder": hex(body), "calls": calls}
+    require(set(results) == set(owners.values()), "Missing workout decoder")
+    return results
+
+
 def audit(path):
     with zipfile.ZipFile(path) as z:
         entries = [i for i in z.infolist() if i.filename == BINARY]
@@ -227,7 +363,8 @@ def audit(path):
     t = Trace(image)
     return {"version": build.version, "program_sha256": build.sha256,
             **check_service(t, build.factory), **check_consumer(t, build),
-            **check_fields(t, build), "runtime_observed": False,
+            **check_fields(t, build), "decoders": check_decoders(t, build.version),
+            "runtime_observed": False,
             "automatic_sport_assignment_verified": False}
 
 

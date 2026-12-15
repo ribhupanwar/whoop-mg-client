@@ -65,6 +65,27 @@ Detailed 5.83.0 checks follow. The older build independently passes the correspo
 4. A separate selection closure at 0x1072c41fc branches into 0x1072aa5a0. Its cast targets ActivityTileViewState (metadata 0x10b5b4a40) and the optional EditActivity type, resolved via 0x10bac2798 to 0x10aa39d5c. The success path references `EditDetailsView - Predicted activity selected` at 0x1072aa85c. Both EditActivity and ActivityObject have Swift Bool `fromPrediction`. We did not establish an unconditional write of true, a wire field of the same name, or that every candidate takes this path.
 5. ActivityDetectionPreferences includes optional Booleans for detection and classification. ActivityDetectionPreferencesUpdate carries just `autoDetectWorkout` as Bool in both versions. This corroborates [the Android toggle finding](WHOOP_ANDROID_54830_AUTODETECT_AUTOCLASSIFY_PREFERENCE_BOUNDARY_20261215.md) at the schema level. It does not establish any account default.
 
+## Two previously unresolved iOS decoders
+
+The [earlier pipeline report](IPA_583_ACTIVITY_PIPELINE_20261214.md) identified two decoder candidates missing from its function index. The pinned executables now establish both through Swift Decodable conformances and executable calls. The two structures can carry a sport value, but the decoding operations only read a value supplied to them. The origin of the decoder's input remains open.
+
+| Swift type and field | CodingKeys case | Swift read | 5.80.2 call | 5.83.0 call |
+| --- | ---: | --- | --- | --- |
+| NewWorkoutDTO.sportId | 3 | Int? | 0x100334e1c | 0x10038b248 |
+| NewWorkoutDTO.activityId | 7 | UInt? | 0x100334e88 | 0x10038b2b4 |
+| NewWorkoutDTO.autoDetected | 19 | Bool? | 0x10033507c | 0x10038b4a8 |
+| NewWorkoutDTO.source | 23 | String? | 0x100335118 | 0x10038b544 |
+| PostActivityData.sportId | 2 | Int | 0x103067a24 | 0x1064891ac |
+| PostActivityData.source | 3 | String | 0x103067a4c | 0x1064891d4 |
+| PostActivityData.gpsEnabled | 4 | Bool | 0x103067ac8 | 0x106489250 |
+
+The verifier resolves the protocol and `init(from:)` requirement via the chained import table. It follows the witness's direct call, identifies the coding enum by its enclosing type, checks case ordinals against reflection and verifies each ARM64 key argument setup and imported overload. Case numbers are internal enum positions. No claim is made about literal JSON key spelling. The checks are restricted to these two SHA-pinned executables and selected call sites.
+
+- NewWorkoutDTO on 5.83.0 has conformance 0x1097b8d48, witness 0x10038bb30 and decoder 0x10038b07c. The 5.80.2 equivalents are 0x1091410b8, 0x100335704 and 0x100334c50. These four calls resolve to `decodeIfPresent`. For example on 5.83.0 the sport payload and optional tag are stored at 0x10038b254/258 and the detection value at 0x10038b4b4. Missing sport, a present value of −1 and a missing detection marker must remain distinguishable. A true detection marker alone gives no evidence of how the sport was chosen.
+- PostActivityData on 5.83.0 has conformance 0x109bc4b0c, witness 0x106488de0 and decoder 0x106488ff8. The 5.80.2 equivalents are 0x1093d063c, 0x103067658 and 0x103067870. All three selected calls resolve to required `decode` overloads. The 5.83.0 sport result at 0x1064891b8 is moved through 0x10648929c/2a0 and 0x1064892d8/2dc to offset 64 of the result. A required integer can still be a placeholder. The existence of this decoder does not establish its use in WAD submission or a conversion from NewWorkoutDTO.
+
+The distinction matters for replay. A matching activity record ID, an automatic interval, a suggested type and the final sport are separate facts. Preserve absent fields when comparing them. No paired observation was found in the checked historical summaries. The existing V51 raw-overlap report counted 21,556 R21 occurrences outside all 59 reference workout intervals. Its stored-row comparison likewise had 0 of 197 R21 rows inside the selected intervals. These numbers describe those snapshots only. They are from earlier aggregate logs, with no new raw replay or assumption about other exports.
+
 ## Reproduction and limits
 
 Run from the repository root with Python 3.11 or later and the owner's local files. The scripts pin the Android archive or the iOS main executable. The full ZIP CRC sweeps and 12-DEX census were separate checks.
@@ -75,6 +96,6 @@ python -m tools.android_activity_result_trace "$APKM_54830"
 python -m unittest discover -s tests -p 'test*activity*.py'
 ```
 
-All three inputs passed. The two new test modules add 12 synthetic tests. Alongside the 19 existing IPA index tests, all 31 targeted tests passed. The existing 5.83.0 deep batch also completed. No binary files, personal results, model weights or app changes are included.
+All three inputs passed. The two new test modules add 17 synthetic tests. Alongside the 19 existing IPA index tests, all 36 targeted tests passed. The existing 5.83.0 deep batch also completed. No binary files, personal results, model weights or app changes are included.
 
 For a discriminating normal-use comparison, start with a new, unedited workout and no prior synced label for that interval. Record detection, first visible label before opening Add/Edit, network state, sync completion, any change on refresh and whether a suggestion was selected. Keep auto results separate from user acceptance and integrations. An already populated screen or candidate event alone cannot resolve inference location. Even a fresh post-sync label would demonstrate timing, not the exact model.
