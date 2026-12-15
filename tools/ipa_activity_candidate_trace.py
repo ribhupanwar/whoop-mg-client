@@ -247,10 +247,10 @@ def matches_bind(pool_info, raw, expected):
     return pool[start:start + len(name)] == name
 
 
-def verify_decode_call(t, pool, call, symbol):
-    """Follow a BL and bounded direct branch veneers to an ARM64 import stub."""
+def verify_import_call(t, pool, call, symbol, *, kind="BL"):
+    """Follow a call or tail branch and bounded veneers to a named ARM64 import."""
     branch = direct_branch_target(t.insn(call), call)
-    require(branch and branch[0] == "BL", "Expected decoder call")
+    require(kind in ("BL", "B") and branch and branch[0] == kind, "Unexpected branch")
     pc = branch[1]
     for _ in range(4):
         if any(seg == "__TEXT" and sec == "__stubs" and va <= pc <= va + size - 12
@@ -258,15 +258,18 @@ def verify_decode_call(t, pool, call, symbol):
             slot = address_pair(pc, t.word(pc), t.word(pc + 4), 16, load=True)
             require(t.word(pc + 8) == 0xD61F0200, "Expected br x16")
             raw, = struct.unpack_from("<Q", t.image.data, t.at(slot, 8))
-            require(matches_bind(pool, raw, "_$ss22KeyedDecodingContainerV" + symbol),
-                    "Unexpected Swift decoder overload")
+            require(matches_bind(pool, raw, symbol), "Unexpected import")
             return
         if t.insn(pc) == 0xAA1603F5:  # mov x21, x22 before the string decoder
             pc += 4
         branch = direct_branch_target(t.insn(pc), pc)
-        require(branch and branch[0] == "B", "Unexpected decoder veneer")
+        require(branch and branch[0] == "B", "Unexpected import veneer")
         pc = branch[1]
-    raise ValueError("No decoder import stub in range")
+    raise ValueError("No import stub in range")
+
+
+def verify_decode_call(t, pool, call, symbol):
+    verify_import_call(t, pool, call, "_$ss22KeyedDecodingContainerV" + symbol)
 
 
 def verify_key(t, body, index, offset, workout):
@@ -349,7 +352,7 @@ def check_decoders(t, version):
     return results
 
 
-def audit(path):
+def pinned_trace(path):
     with zipfile.ZipFile(path) as z:
         entries = [i for i in z.infolist() if i.filename == BINARY]
         require(len(entries) == 1, "Expected exactly one main executable")
@@ -360,7 +363,11 @@ def audit(path):
     require(hashlib.sha256(data).hexdigest() == build.sha256, "Executable hash mismatch")
     image = Image(data)
     require(image.uuid == build.uuid and image.cryptid == 0, "Unexpected image identity")
-    t = Trace(image)
+    return Trace(image), build
+
+
+def audit(path):
+    t, build = pinned_trace(path)
     return {"version": build.version, "program_sha256": build.sha256,
             **check_service(t, build.factory), **check_consumer(t, build),
             **check_fields(t, build), "decoders": check_decoders(t, build.version),
