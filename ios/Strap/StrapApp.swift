@@ -40,64 +40,66 @@ struct StrapApp: App {
                     Text("Original records are preserved. Restart STRAP to retry before live data writers start.")
                 }.padding()
             } else {
-                ZStack {
-                    RootView()
-                        .blur(radius: biometricLock.shouldShieldContent ? 16 : 0)
-                        .allowsHitTesting(!biometricLock.shouldShieldContent)
-                        .disabled(biometricLock.shouldShieldContent)
-                        .accessibilityHidden(biometricLock.shouldShieldContent)
-                        .task {
-                            WatchRunLink.shared.activate()
-                            if biometricLock.isEnabled && !biometricLock.isUnlocked {
-                                await biometricLock.unlockWithDeviceAuth()
-                            }
+                // Keep the privacy cover out of RootView's layout negotiation.
+                RootView()
+                    .opacity(biometricLock.shouldShieldContent ? 0 : 1)
+                    .allowsHitTesting(!biometricLock.shouldShieldContent)
+                    .disabled(biometricLock.shouldShieldContent)
+                    .accessibilityHidden(biometricLock.shouldShieldContent)
+                    .task {
+                        WatchRunLink.shared.activate()
+                        if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                            await biometricLock.unlockWithDeviceAuth()
                         }
-                        .onChange(of: scenePhase) { _, phase in
-                            switch phase {
-                            case .active:
-                                WatchRunLink.shared.flush()
-                                biometricLock.handleSceneTransition(to: .active)
-                                if biometricLock.isEnabled && !biometricLock.isUnlocked {
-                                    Task { await biometricLock.unlockWithDeviceAuth() }
-                                }
-                            case .inactive:
-                                biometricLock.handleSceneTransition(to: .inactive)
-                            case .background:
-                                biometricLock.handleSceneTransition(to: .background)
-                            @unknown default:
-                                break
-                            }
-                        }
-                    if biometricLock.shouldShieldContent {
-                        VStack(spacing: 16) {
-                            Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 42))
-                                .foregroundStyle(Color.appAccent)
-                            Text("STRAP Locked")
-                                .font(StrapTypography.body(18, weight: .bold))
-                                .foregroundStyle(Color.appFG)
-                            if let err = biometricLock.lastError {
-                                Text(err)
-                                    .font(StrapTypography.body(12))
-                                    .foregroundStyle(Color.appMuted)
-                                    .multilineTextAlignment(.center)
-                            }
-                            if !biometricLock.isUnlocked {
-                                Button("Unlock with Face ID / Passcode") {
-                                    Task { await biometricLock.unlockWithDeviceAuth() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Color.appAccent)
-                                .disabled(biometricLock.isAuthenticating)
-                            }
-                        }
-                        .padding(32)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.appBG.ignoresSafeArea())
-                        .accessibilityAddTraits(.isModal)
-                        .accessibilityIdentifier("securityLock.overlay")
                     }
-                }
+                    .onChange(of: scenePhase) { _, phase in
+                        switch phase {
+                        case .active:
+                            WatchRunLink.shared.flush()
+                            biometricLock.handleSceneTransition(to: .active)
+                            if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                                Task { await biometricLock.unlockWithDeviceAuth() }
+                            }
+                        case .inactive:
+                            biometricLock.handleSceneTransition(to: .inactive)
+                        case .background:
+                            biometricLock.handleSceneTransition(to: .background)
+                        @unknown default:
+                            break
+                        }
+                    }
+                    .overlay {
+                        if biometricLock.shouldShieldContent {
+                            VStack(spacing: 16) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.system(size: 42))
+                                    .foregroundStyle(Color.appAccent)
+                                Text("STRAP Locked")
+                                    .font(StrapTypography.body(18, weight: .bold))
+                                    .foregroundStyle(Color.appFG)
+                                if let err = biometricLock.lastError {
+                                    Text(err)
+                                        .font(StrapTypography.body(12))
+                                        .foregroundStyle(Color.appMuted)
+                                        .multilineTextAlignment(.center)
+                                }
+                                if !biometricLock.isUnlocked {
+                                    Button("Unlock with Face ID / Passcode") {
+                                        Task { await biometricLock.unlockWithDeviceAuth() }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Color.appAccent)
+                                    .disabled(biometricLock.isAuthenticating)
+                                }
+                            }
+                            .padding(32)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.appBG.ignoresSafeArea())
+                            .background(Color.black.ignoresSafeArea())
+                            .accessibilityAddTraits(.isModal)
+                            .accessibilityIdentifier("securityLock.overlay")
+                        }
+                    }
             }
         }
     }
