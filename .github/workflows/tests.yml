@@ -50,7 +50,7 @@ jobs:
   activity-temporal-full-replay:
     if: ${{ github.event_name == 'pull_request' && github.head_ref == 'fix/activity-confirmed-sleep-boundary-20261214' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -63,6 +63,10 @@ jobs:
           python -c "import numpy, scipy, sklearn"
           python -m tools.research_activity_temporal_repair_v343
           python -m unittest tests.test_activity_recofit_seeded_v342 -v
+      - name: Verify hierarchical and quality balance contracts
+        run: |
+          python -m tools.research_activity_hierarchical_names --self-test
+          python -m tools.research_activity_quality_balance --self-test
       - name: Acquire exact original archive
         shell: bash
         run: |
@@ -83,6 +87,13 @@ jobs:
           cat "$RUNNER_TEMP/seeded-report/v348.json"
           python -m tools.research_activity_failure_funnel "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$RUNNER_TEMP/seeded-report/failure-funnel.json"
           cat "$RUNNER_TEMP/seeded-report/failure-funnel.json"
+      - name: Compare guarded quality and naming candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+          python -m tools.research_activity_quality_balance "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$RUNNER_TEMP/seeded-report/quality-balance.json"
+          cat "$RUNNER_TEMP/seeded-report/quality-balance.json"
       - name: Preserve aggregate report only
         if: always()
         uses: actions/upload-artifact@v4
