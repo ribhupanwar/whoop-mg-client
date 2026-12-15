@@ -30,7 +30,12 @@ function runOpenSet(groups,phaseDistance,gate,modelIdFor){
     const cr=convert(cal),dr=convert(dev),lock=gate.calibrate({model,labels:ls,trainPeople:[...new Set(bank.map(r=>String(r.subject)))],rows:cr});
     const e=gate.testGate(lock,dr),ca=cr.filter(r=>gate.accepted(r,lock)!==null),wrong=ca.filter(r=>gate.accepted(r,lock)!==r.truth).length;
     if(wrong)throw Error("calibration false accept");
-    results.push({held,trainingSets:bank.length,calibrationSets:cr.length,calibrationAccepted:ca.length,calibrationWrong:wrong,gates:lock.gates,dev:e});
+    const acceptedConfusion=Object.create(null);
+    for(const r of dr){const prediction=gate.accepted(r,lock),key=prediction===null?"<abstain>":prediction;
+      const row=acceptedConfusion[r.truth]??(acceptedConfusion[r.truth]=Object.create(null));
+      row[key]=(row[key]??0)+1;
+    }
+    results.push({held,trainingSets:bank.length,calibrationSets:cr.length,calibrationAccepted:ca.length,calibrationWrong:wrong,gates:lock.gates,dev:e,acceptedConfusion});
   }
   return results;
 }
@@ -40,7 +45,7 @@ function selftest(phaseDistance,gate){
   const row=(label,subject,v)=>({label,subject,sensor:Array.from({length:16},()=>[v])});
   const labels=["a","b","c"],groups={train:labels.flatMap((l,i)=>[1,2,3].map(p=>row(l,p,10*i))),cal:labels.flatMap((l,i)=>[4,5,6].map(p=>row(l,p,10*i))),dev:labels.map((l,i)=>row(l,7,10*i))};
   const r=runOpenSet(groups,phaseDistance,gate,held=>String(labels.indexOf(held)+2).padStart(64,"0"));
-  ck(r.length===4);ck(r[0].dev.correctAccepted===3);ck(r[0].dev.accepted===3);ck(r.slice(1).every(x=>x.dev.negativeExamples===1&&x.dev.negativeAccepted===0));ck(r.slice(1).every(x=>x.dev.correctAccepted===2));ck(r.every(x=>x.calibrationWrong===0));
+  ck(r.length===4);ck(r[0].dev.correctAccepted===3);ck(r[0].dev.accepted===3);ck(r.slice(1).every(x=>x.dev.negativeExamples===1&&x.dev.negativeAccepted===0));ck(r.slice(1).every(x=>x.dev.correctAccepted===2));ck(r.every(x=>x.calibrationWrong===0));ck(r.slice(1).every(x=>x.acceptedConfusion[x.held]["<abstain>"]===1));
   throws(()=>runOpenSet({...groups,dev:[row("a",1,0)]},phaseDistance,gate,()=>"a".repeat(64)));
   throws(()=>runOpenSet({...groups,train:groups.train.filter(r=>r.subject!==3)},phaseDistance,gate,()=>"a".repeat(64)));
   const missing={...groups,dev:[{label:"a",subject:7,sensor:null},...groups.dev.slice(1)]};
@@ -51,14 +56,14 @@ function selftest(phaseDistance,gate){
 module.exports={rankSensor,runOpenSet,selftest};
 if(require.main===module){
  const fs=require("node:fs"),path=require("node:path"),crypto=require("node:crypto");
- const v158=require("./benchmark_activity_geometry_dtw_v158.cjs"),v176=require("./research_activity_paired_validation_v176.cjs");
- function verified(file,sha){
+  function verified(file,sha){
    const b=fs.readFileSync(file),actual=crypto.createHash("sha1").update("blob "+b.length+"\0").update(b).digest("hex");
    if(actual!==sha)throw Error("Git blob SHA1 mismatch: "+path.basename(file));
    return b.toString("utf8");
  }
  verified(path.join(__dirname,"benchmark_activity_geometry_dtw_v158.cjs"),"04be890527a2fc1b9f0befbff65b5bcf3a265b76");
  verified(path.join(__dirname,"research_activity_paired_validation_v176.cjs"),"445a709b3801b493d52f1e42844c91cbc45fe5c0");
+ const v158=require("./benchmark_activity_geometry_dtw_v158.cjs"),v176=require("./research_activity_paired_validation_v176.cjs");
  if(process.argv[2]==="--selftest")console.log(JSON.stringify({checks:selftest(v158.phaseDistance,v176)}));
  else if(process.argv.length===3){
    const root=process.argv[2],meta=verified(path.join(root,"recordings.csv"),"bc7179fcec292eb46aadf4d3988e07eaaa6667f8"),samples=verified(path.join(root,"samples.csv"),"68ef6b4aa2d482b1c8e6d4b3cdd73fed7a5dc8d7");
