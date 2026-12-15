@@ -145,17 +145,17 @@ function research(v288,v29,v37,v24,fusion,v264,base,v17,v16,v19,v240,assembly){
  function assembleSession(s,rs,policy,p){
    const out=[];let previous=null;
    for(const r of rs){
-     const e=r.event;
-     if(previous){
+     const e=r.event,session=String(s.id)+":"+String(e.block);
+     if(previous&&previous.event.block===e.block){
        const start=previous.event.end+1,end=e.start;
        if(end<start)throw Error("overlap");
        if(end>start){
          const w=s.windows.filter(x=>x.start>=start&&x.end<end);
          const rest=previous.event.block===e.block&&w.length&&w[0].start===start&&w.at(-1).end===end-1&&w.every((x,i)=>x.work<p.exit&&(!i||x.start===w[i-1].end+1));
-         out.push({session:String(s.id),start,end,kind:rest?"rest":"unknown"});
+         out.push({session,start,end,kind:rest?"rest":"unknown"});
        }
      }
-     out.push({session:String(s.id),start:e.start,end:e.end+1,kind:r.label===null?"unknown":"exercise",label:String(r.label),reps:[]});previous=r;
+     out.push({session,start:e.start,end:e.end+1,kind:r.label===null?"unknown":"exercise",label:String(r.label),reps:[]});previous=r;
    }
    const w=assembly.assemble(out,{confirm:1,restLimit:2500});let sets=0,known=0,restSamples=0,activeSamples=0;
    for(const x of w){
