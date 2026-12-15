@@ -150,7 +150,12 @@ struct HistoryDrainBuffer<Element> {
         guard absoluteOffset >= base, absoluteOffset <= count else { return false }
         let removed = absoluteOffset - base
         guard removed > 0 else { return true }
-        elements = Array(elements.dropFirst(removed))
+        if removed == elements.count {
+            elements.removeAll(keepingCapacity: false)
+        } else {
+            // No fresh suffix array on each partial durable-prefix eviction.
+            elements.removeFirst(removed)
+        }
         base = absoluteOffset
         return true
     }
@@ -4577,7 +4582,12 @@ final class BandLink: NSObject, ObservableObject {
             archivedLiveRRSamples.append(entry)
             hasDirtyLiveRRUserDefaults = true
         }
-        archivedLiveRRSamples = Array(archivedLiveRRSamples.suffix(3600))
+        // The diagnostic tail is not the durable archive. Keep the same
+        // 3600 samples, avoiding a full suffix assignment on every packet.
+        if archivedLiveRRSamples.count > 3600 {
+            let excess = archivedLiveRRSamples.count - 3600
+            archivedLiveRRSamples.removeFirst(excess)
+        }
         persistLiveRRArchive()
     }
     private func refreshLiveStressIfNeeded(unix: Int) {

@@ -904,17 +904,27 @@ final class HistoryDatabase {
         return String(cString: value)
     }
     func cached<T: Decodable>(_ type: T.Type, key: String, fingerprint: String) throws -> T? {
+        guard let data = try cachedPayload(key: key, fingerprint: fingerprint) else { return nil }
+        return try? decoder.decode(type, from: data) // Obsolete derived caches may be recomputed.
+    }
+
+    /// Share the exact persisted bytes with the memory cache, without a second encode.
+    func cachedPayload(key: String, fingerprint: String) throws -> Data? {
         let s = try prepare("SELECT result FROM analysis_checkpoint WHERE key = ? AND fingerprint = ?")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
         let status = sqlite3_step(s)
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW else { throw failure() }
-        let data = try blob(s, column: 0)
-        return try? decoder.decode(type, from: data) // Obsolete derived caches may be recomputed.
+        return try blob(s, column: 0)
     }
+
     func cache<T: Encodable>(_ result: T, key: String, fingerprint: String) throws {
-        let data = try encoder.encode(result)
+        try cacheEncoded(encoder.encode(result), key: key, fingerprint: fingerprint)
+    }
+
+    /// Encoded checkpoint supplied by the same analysis worker.
+    func cacheEncoded(_ data: Data, key: String, fingerprint: String) throws {
         let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result WHERE analysis_checkpoint.fingerprint IS NOT excluded.fingerprint OR analysis_checkpoint.result IS NOT excluded.result")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
@@ -1077,9 +1087,9 @@ final class HistoryDatabase {
         var previous = Int.min
         for row in rows {
             if row.unix < previous {
-                return rows.enumerated()
-                    .sorted { ($0.element.unix, $0.offset) < ($1.element.unix, $1.offset) }
-                    .map { $0.element }
+                // Swift 5.8+ guarantees stable sorting. Equal seconds keep
+                // input order without allocating an indexed tuple array.
+                return rows.sorted { $0.unix < $1.unix }
             }
             previous = row.unix
         }
@@ -1162,7 +1172,7 @@ final class HistoryDatabase {
         }
     }
     @discardableResult
-    func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
+    func commitLiveRR<Rows: Collection>(_ rows: Rows) throws -> Int where Rows.Element == LiveRRRecord {
         guard !rows.isEmpty else { return 0 }
         return try transaction { try insertLiveRR(rows) }
     }
@@ -1192,7 +1202,7 @@ final class HistoryDatabase {
             rows.append(row)
         }
     }
-    private func insertLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
+    private func insertLiveRR<Rows: Collection>(_ rows: Rows) throws -> Int where Rows.Element == LiveRRRecord {
         let statement = try prepare("INSERT OR IGNORE INTO live_rr_record(source_id, unix, payload) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(statement) }
         var changed = 0

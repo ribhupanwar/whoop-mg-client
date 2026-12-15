@@ -169,3 +169,17 @@ extension LiveRRArchiveTests {
         XCTAssertEqual(try reopened.liveRRCount(), 1500)
     }
 }
+
+
+extension LiveRRArchiveTests {
+    func testCollectionCommitDoesNotRequireMaterializedArrayAndRetainsEveryIdentity() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let records = (0..<2048).map { record(1000 + $0) }
+        let byID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        XCTAssertEqual(try database.commitLiveRR(byID.values), records.count)
+        XCTAssertEqual(try database.commitLiveRR(byID.values), 0)
+        XCTAssertEqual(try database.liveRR(from: 1000, through: 3047), records)
+    }
+}

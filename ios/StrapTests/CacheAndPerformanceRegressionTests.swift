@@ -170,6 +170,39 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
         XCTAssertEqual(reopened.telemetrySnapshot().l1EntryCount, 0)
     }
 
+    private final class CheckpointEncodingProbe: Codable {
+        static var encodingCalls = 0
+        let value: String
+        init(_ value: String) { self.value = value }
+        required init(from decoder: Decoder) throws {
+            value = try decoder.singleValueContainer().decode(String.self)
+        }
+        func encode(to encoder: Encoder) throws {
+            Self.encodingCalls += 1
+            var container = encoder.singleValueContainer()
+            try container.encode(value)
+        }
+    }
+
+    func testHistoryCheckpointEncodesOnceAndDiskHitReusesOriginalBytes() throws {
+        let url = directory.appendingPathComponent("shared-checkpoint.sqlite")
+        let ticket = HistoryAnalysisCache.Ticket(key: "shared", fingerprint: "v1")
+        CheckpointEncodingProbe.encodingCalls = 0
+        let cache = try HistoryAnalysisCache(url: url)
+        cache.save(CheckpointEncodingProbe("value"), ticket: ticket)
+        XCTAssertEqual(CheckpointEncodingProbe.encodingCalls, 1)
+        XCTAssertEqual(cache.load(CheckpointEncodingProbe.self, ticket: ticket)?.value, "value")
+
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+        XCTAssertEqual(try reader.cached(String.self, key: ticket.key, fingerprint: ticket.fingerprint), "value")
+        let reopened = try HistoryAnalysisCache(url: url)
+        XCTAssertEqual(reopened.load(CheckpointEncodingProbe.self, ticket: ticket)?.value, "value")
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 1)
+        XCTAssertEqual(reopened.load(CheckpointEncodingProbe.self, ticket: ticket)?.value, "value")
+        XCTAssertEqual(reopened.telemetrySnapshot().l1Hits, 1)
+        XCTAssertEqual(CheckpointEncodingProbe.encodingCalls, 1)
+    }
+
     func testOversizedHistoryCacheReplacementDoesNotPinOldPayload() throws {
         let url = directory.appendingPathComponent("oversized.sqlite")
         let cache = try HistoryAnalysisCache(url: url, maxMemoryBytes: 128)

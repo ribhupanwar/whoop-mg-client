@@ -41,6 +41,11 @@ final class HistoricalArchiveWriter {
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
+    // These are diagnostic high-water marks, not admission limits. A failed
+    // transaction must retain its records; never cap a retry by dropping rows.
+    private var historyBacklog = ArchiveBacklogMilestone(minimum: 8192)
+    private var revisionBacklog = ArchiveBacklogMilestone(minimum: 4096)
+    private var liveRRBacklog = ArchiveBacklogMilestone(minimum: 1024)
     private let hydrationLock = NSLock()
     private var hydrations = 0
     private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
@@ -536,14 +541,20 @@ final class HistoricalArchiveWriter {
     }
     private func commitLiveRR(_ records: [LiveRRRecord]) throws -> Int {
         for record in records { pendingLiveRR[record.id] = record }
+        if liveRRBacklog.note(pendingLiveRR.count) {
+            BLEDiagnosticLog.shared.log("archiveBacklog kind=liveRR rows=\(pendingLiveRR.count)")
+        }
         do {
             let opened = try open()
             if let legacy = pendingLegacyLiveRR {
                 liveRRCount = try opened.migrateLegacyLiveRR(legacy)
                 pendingLegacyLiveRR = nil
             }
-            let inserted = try opened.commitLiveRR(Array(pendingLiveRR.values))
-            pendingLiveRR.removeAll(keepingCapacity: true)
+            let inserted = try opened.commitLiveRR(pendingLiveRR.values)
+            // Keep small reusable allocations, release high-water storage
+            // only after the transaction succeeds.
+            pendingLiveRR.removeAll(keepingCapacity: pendingLiveRR.count < 1024)
+            liveRRBacklog.reset()
             let count = try liveRRCount.map { $0 + inserted } ?? opened.liveRRCount()
             liveRRCount = count
             return count
@@ -578,7 +589,9 @@ final class HistoricalArchiveWriter {
                 ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
                     .appendingPathComponent("captures", isDirectory: true)
             let legacy = legacyURL
-            let pendingLiveSnapshot = Array(pendingLiveRR.values)
+            // Immutable COW snapshot of the retry dictionary; SQLite consumes
+            // its values directly without a second materialized row array.
+            let pendingLiveSnapshot = pendingLiveRR.values
             let legacyLiveSnapshot = pendingLegacyLiveRR
             var captureAudit = HistoricalCaptureRecovery.ReplayAudit(
                 completed: captures == nil,
@@ -692,6 +705,13 @@ final class HistoricalArchiveWriter {
                 pendingRevisions[batch.source, default: []].append(frame)
             }
         }
+        if historyBacklog.note(pending.count) {
+            BLEDiagnosticLog.shared.log("archiveBacklog kind=history rows=\(pending.count)")
+        }
+        let revisionCount = pendingRevisions.values.reduce(0) { $0 + $1.count }
+        if revisionBacklog.note(revisionCount) {
+            BLEDiagnosticLog.shared.log("archiveBacklog kind=revision rows=\(revisionCount)")
+        }
         let orderedRevisionBatches = pendingRevisions
             .keys.sorted()
             .compactMap { source -> (source: String, frames: [[UInt8]])? in
@@ -714,7 +734,9 @@ final class HistoricalArchiveWriter {
             }
 
             let progress = try opened.commitReportingProgress(
-                Array(pending.values),
+                // Pending keys are unique by unix. Sort directly into one
+                // array instead of materializing and then sorting a copy.
+                pending.values.sorted { $0.unix < $1.unix },
                 token: token,
                 checkpoint: checkpoint,
                 revisionBatches: orderedRevisionBatches,
@@ -726,9 +748,11 @@ final class HistoricalArchiveWriter {
             if let changed = progress.earliestChangedUnix {
                 earliestHydrationChange = min(earliestHydrationChange ?? changed, changed)
             }
-            pending.removeAll(keepingCapacity: true)
-            pendingRevisions.removeAll(keepingCapacity: true)
-            pendingRevisionKeys.removeAll(keepingCapacity: true)
+            pending.removeAll(keepingCapacity: pending.count < 8192)
+            pendingRevisions.removeAll(keepingCapacity: revisionCount < 4096)
+            pendingRevisionKeys.removeAll(keepingCapacity: revisionCount < 4096)
+            historyBacklog.reset()
+            revisionBacklog.reset()
 
             // Maintain derived optical respiratory bursts after durable Phase 1 commit so raw durability
             // and BLE ACK progress never stall or lose state. Identical retransmissions insert zero new
