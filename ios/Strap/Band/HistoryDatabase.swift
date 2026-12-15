@@ -787,23 +787,45 @@ final class HistoryDatabase {
     func migrateLegacyJSON(at url: URL) throws {
         guard try metadata("legacy_json_imported") == nil else { return }
         guard FileManager.default.fileExists(atPath: url.path) else { return }
-        var rows: [V18Sample] = []
-        if FileManager.default.fileExists(atPath: url.path) {
-            let data = try Data(contentsOf: url)
-            do { rows = try decoder.decode([V18Sample].self, from: data) }
-            catch is DecodingError {
-                let backup = url.deletingPathExtension().appendingPathExtension("invalid-\(PersistenceDiagnostics.digest(data)).json")
-                if !FileManager.default.fileExists(atPath: backup.path) {
-                    try FileManager.default.copyItem(at: url, to: backup)
+        do {
+            try transaction {
+                // Check again inside the transaction to avoid racing a second
+                // connection that just completed the same migration.
+                guard try metadata("legacy_json_imported") == nil else { return }
+                var batch: [V18Sample] = []
+                var encodedBytes = 0
+                let batchLimit = 256
+                let byteLimit = 1024 * 1024
+                func flushBatch() throws {
+                    guard !batch.isEmpty else { return }
+                    _ = try self.insert(batch)
+                    batch.removeAll(keepingCapacity: true)
+                    encodedBytes = 0
                 }
-                // An unreadable file is not a completed migration. Keep it,
-                // allow raw BLE writes, and retry the legacy source on reopen.
-                return
+                try LegacyJSONObjectArray.read(url) { data in
+                    if batch.count >= batchLimit || encodedBytes > byteLimit - data.count {
+                        try flushBatch()
+                    }
+                    let row = try autoreleasepool { try self.decoder.decode(V18Sample.self, from: data) }
+                    batch.append(row)
+                    encodedBytes += data.count
+                    if encodedBytes >= byteLimit { try flushBatch() }
+                }
+                try flushBatch()
+                // The parser has now validated the entire outer array, including
+                // the last delimiter and trailing bytes. A failure rolls back
+                // every earlier batch; original legacy bytes remain untouched.
+                try setMetadata("legacy_json_imported", value: "1")
             }
-        }
-        try transaction {
-            _ = try insert(rows)
-            try setMetadata("legacy_json_imported", value: "1")
+        } catch let error as DecodingError {
+            // Hash in chunks; do not allocate the malformed file just to name
+            // its evidence copy. Keep raw BLE writes available and retry later.
+            let hash = try PersistenceDiagnostics.fileRecord(url, relativePath: url.lastPathComponent).sha256
+            let backup = url.deletingPathExtension().appendingPathExtension("invalid-\(hash).json")
+            if !FileManager.default.fileExists(atPath: backup.path) {
+                try FileManager.default.copyItem(at: url, to: backup)
+            }
+            BLEDiagnosticLog.shared.log("legacy JSON migration deferred: \(error.localizedDescription)")
         }
     }
 
@@ -1124,7 +1146,16 @@ final class HistoryDatabase {
     func migrateLegacyLiveRR(_ samples: [LiveSample]) throws -> Int {
         try transaction {
             if try metadata("legacy_live_rr_preferences_imported") == nil {
-                _ = try insertLiveRR(samples.map { try LiveRRRecord.legacy($0) })
+                // Preserve deterministic legacy identities and one rollback
+                // boundary without constructing a second full history array.
+                let batchSize = 256
+                for start in stride(from: 0, to: samples.count, by: batchSize) {
+                    let end = min(start + batchSize, samples.count)
+                    try autoreleasepool {
+                        let rows = try samples[start..<end].map { try LiveRRRecord.legacy($0) }
+                        _ = try self.insertLiveRR(rows)
+                    }
+                }
                 try setMetadata("legacy_live_rr_preferences_imported", value: "1")
             }
             return try liveRRCount()
@@ -1157,7 +1188,8 @@ final class HistoryDatabase {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { return rows }
             guard status == SQLITE_ROW else { throw failure() }
-            rows.append(try decoder.decode(LiveRRRecord.self, from: blob(statement, column: 0)))
+            let row = try autoreleasepool { try decoder.decode(LiveRRRecord.self, from: blob(statement, column: 0)) }
+            rows.append(row)
         }
     }
     private func insertLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
@@ -1168,7 +1200,8 @@ final class HistoryDatabase {
             sqlite3_reset(statement); sqlite3_clear_bindings(statement)
             sqlite3_bind_text(statement, 1, row.id, -1, transient)
             sqlite3_bind_int64(statement, 2, Int64(row.sample.unix))
-            bind(try encoder.encode(row), to: statement, column: 3)
+            let payload = try autoreleasepool { try encoder.encode(row) }
+            bind(payload, to: statement, column: 3)
             guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
             changed += Int(sqlite3_changes(db))
         }

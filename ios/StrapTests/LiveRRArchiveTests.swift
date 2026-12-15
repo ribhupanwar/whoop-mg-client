@@ -149,3 +149,23 @@ extension LiveRRArchiveTests {
         XCTAssertEqual(try reopened.liveRRCount(), 2)
     }
 }
+
+
+extension LiveRRArchiveTests {
+    func testBatchedLegacyMigrationPreservesEveryDistinctRecordAndReplayMarker() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("history.sqlite")
+        let samples = (0..<1500).map {
+            LiveSample(unix: 1000 + $0, heartRate: 60, rrIntervalsMS: [900, 950])
+        }
+        let expected = try samples.map { try LiveRRRecord.legacy($0) }
+        let database = try HistoryDatabase(url: url)
+        XCTAssertEqual(try database.migrateLegacyLiveRR(samples + [samples[0], samples[700]]), 1500)
+        XCTAssertEqual(try database.liveRR(from: 1000, through: 2499), expected)
+        XCTAssertEqual(try database.metadata("legacy_live_rr_preferences_imported"), "1")
+        let reopened = try HistoryDatabase(url: url)
+        XCTAssertEqual(try reopened.migrateLegacyLiveRR(samples), 1500)
+        XCTAssertEqual(try reopened.liveRRCount(), 1500)
+    }
+}
