@@ -715,13 +715,12 @@ struct DataManagementView: View {
         Task {
             do {
                 if fullBackup { try await store.band.flushPersistedCaches() }
-                let preferences = PersistenceDiagnostics.capturePreferences()
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 exportURL = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: fullBackup)
+                        preferencesProvider: { try PersistenceDiagnostics.capturePreferences() }, fullBackup: fullBackup)
                 }.value
             } catch { exportError = error.localizedDescription }
             preparingExport = false
@@ -1425,17 +1424,20 @@ struct DiagnosticsSupportView: View {
                 preparingExport = false
             }
             do {
-                var preferences = PersistenceDiagnostics.capturePreferences()
-                if anonymizeDiagnostics {
-                    preferences.removeValue(forKey: "strap.band.preferredID")
-                    preferences.removeValue(forKey: "strap.band.cachedSerial")
-                }
+                let anonymize = anonymizeDiagnostics
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 let url = try await Task.detached(priority: .utility) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: false, cancellation: progress) { stage in
+                        preferencesProvider: {
+                            var preferences = try PersistenceDiagnostics.capturePreferences()
+                            if anonymize {
+                                preferences.removeValue(forKey: "strap.band.preferredID")
+                                preferences.removeValue(forKey: "strap.band.cachedSerial")
+                            }
+                            return preferences
+                        }, fullBackup: false, cancellation: progress) { stage in
                             DispatchQueue.main.async {
                                 if diagnosticProgress === progress { diagnosticStage = stage }
                             }
