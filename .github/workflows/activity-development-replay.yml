@@ -7,6 +7,8 @@ on:
       - '.github/workflows/activity-development-replay.yml'
       - 'tools/*activity*gym*'
       - 'tests/*activity*gym*'
+      - 'tools/research_activity_rep_consensus_v240.cjs'
+      - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
 permissions:
@@ -49,6 +51,8 @@ jobs:
           cat "$RUNNER_TEMP/v40-report/v44.json"
       - name: Compare V48 vector fallback with V31 and V40
         run: node tools/benchmark_activity_gym_vector_v52.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v52.json"
+      - name: Compare frozen and adaptive counters on 15 verified annotated development sets
+        run: node tools/research_activity_rep_consensus_v240.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/rep-consensus.json"
       - name: Preserve only research reports, not raw input data
         if: always()
         uses: actions/upload-artifact@v4
@@ -82,6 +86,16 @@ jobs:
           node tools/benchmark_activity_geometry_dtw_v158.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/geometry.json"
           node tools/research_activity_press_pair_v197.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/press.json"
           node --test tests/activity_workout_assembly_v210.test.cjs
+      - name: Replay independent wrist walking and seated-motion negatives
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/v1.0.0/DATA
+          for i in $(seq -w 1 10); do
+            mkdir -p "$RUNNER_TEMP/tug/s$i"
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_01_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_01_sw.csv"
+          done
+          node tools/research_activity_wrist_tug_v192.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" > "$RUNNER_TEMP/recofit-report/wrist-negatives.json"
       - name: Preserve aggregate development reports only
         if: always()
         uses: actions/upload-artifact@v4
