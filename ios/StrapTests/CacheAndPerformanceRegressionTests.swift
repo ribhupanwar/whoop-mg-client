@@ -126,6 +126,35 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
         XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
     }
 
+    func testDurableCheckpointEncodesOnceAndIdenticalInputsReuseFingerprint() throws {
+        final class Counter { var calls = 0 }
+        struct Probe: Encodable {
+            let counter: Counter
+            func encode(to encoder: Encoder) throws {
+                counter.calls += 1
+                var container = encoder.singleValueContainer()
+                try container.encode("checkpoint")
+            }
+        }
+        let url = directory.appendingPathComponent("single-encoding.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let samples = [cacheSample(1000), cacheSample(1001)]
+        let first = try XCTUnwrap(cache.ticket(key: "day", samples: samples, context: "same"))
+        let related = try XCTUnwrap(HistoryAnalysisCache.ticketForIdenticalInputs(first, key: "incremental"))
+        XCTAssertEqual(related, cache.ticket(key: "incremental", samples: samples, context: "same"))
+        XCTAssertNil(HistoryAnalysisCache.ticketForIdenticalInputs(nil, key: "incremental"))
+        let counter = Counter()
+        cache.save(Probe(counter: counter), ticket: first)
+        XCTAssertEqual(counter.calls, 1)
+        cache.invalidateMemoryCache()
+        XCTAssertEqual(cache.load(String.self, ticket: first), "checkpoint")
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, 1)
+        XCTAssertEqual(counter.calls, 1)
+        let reopened = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        XCTAssertEqual(reopened.load(String.self, ticket: first), "checkpoint")
+        XCTAssertEqual(reopened.telemetrySnapshot().l1PayloadBytes, 0)
+    }
+
     func testMetricTimelineMemoizerReusesIdenticalQueriesAndInvalidatesImmediatelyOnAnyChange() {
         let memoizer = MetricTimelineMemoizer(maxEntries: 4)
         PerformanceProfiler.resetForTesting()
