@@ -54,12 +54,15 @@ actor DailyLocalBackup {
         let recorded = defaults.object(forKey: Self.lastSuccessKey) as? Date
         let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
         guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return false }
-        let preferences = PersistenceDiagnostics.capturePreferences(defaults)
-        runIfDue(preferences: preferences, now: now)
+        runIfDue(preferencesProvider: { try PersistenceDiagnostics.capturePreferences(defaults) }, now: now)
         return true
     }
 
     func runIfDue(preferences: [String: Any], now: Date = Date()) {
+        runIfDue(preferencesProvider: { preferences }, now: now)
+    }
+
+    private func runIfDue(preferencesProvider: () throws -> [String: Any], now: Date) {
         guard !running, UserDefaults.standard.bool(forKey: Self.enabledKey),
               let cadence = Self.interval() else { return }
         running = true
@@ -82,7 +85,7 @@ actor DailyLocalBackup {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: staging) }
             let output = try PersistenceDiagnostics.write(
-                support: support, documents: documents, preferences: preferences,
+                support: support, documents: documents, preferencesProvider: preferencesProvider,
                 destinationDirectory: staging, fullBackup: true)
             let preview = try StrapBackup.inspect(output)
             defer { try? fm.removeItem(at: preview.folder) }
