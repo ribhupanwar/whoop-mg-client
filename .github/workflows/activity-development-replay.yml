@@ -28,6 +28,8 @@ on:
       - 'tools/research_activity_consolidation_v282.cjs'
       - 'tools/research_activity_ulift_consolidation_v282.cjs'
       - 'tests/activity_consolidation_v282.test.cjs'
+      - 'tools/research_activity_joint_continuous_v288.cjs'
+      - 'tests/activity_joint_continuous_v288.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -91,6 +93,14 @@ jobs:
           reports="$RUNNER_TEMP/v40-report"
           node tools/research_activity_ulift_consolidation_v282.cjs "$RUNNER_TEMP/ulift-v40" "$reports/ulift-stream-v276.json" > "$reports/ulift-consolidation-v282.json"
           cat "$reports/ulift-consolidation-v282.json"
+      - name: All-class set naming and inferred-boundary repetition calibration
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_joint_continuous_v288.test.cjs
+          reports="$RUNNER_TEMP/v40-report"
+          node tools/research_activity_joint_continuous_v288.cjs "$RUNNER_TEMP/ulift-v40" "$reports/ulift-consolidation-v282.json" > "$reports/joint-continuous-v288.json"
+          cat "$reports/joint-continuous-v288.json"
       - name: Preserve only research reports, not raw input data
         if: always()
         uses: actions/upload-artifact@v4
