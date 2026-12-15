@@ -53,3 +53,34 @@ test("missing, bad response and wrong hash fail without writes",async()=>{
     await assert.rejects(fs.stat(path.join(root,f.path)),{code:"ENOENT"});
   }finally{await fs.rm(root,{recursive:true,force:true});}
 });
+
+test("pinned raw route uses the planned path, checks the same bytes and reuses verified files",async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"strap-v40-"));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const f=fixture(), file=buildPlan(f.manifest,f.entries,f.selected,f.segments)[0];
+  const bytes=Buffer.from("abc");
+  file.sha=digest(bytes);
+  let calls=0;
+  const request=async(url,options)=>{
+    calls++;
+    assert.equal(url,"https://raw.githubusercontent.com/JeiKeiLim/uLift-dataset/58edaf05c26c24fc1e856dc2383647efa2cc0be0/uLift_sensor_dataset/"+file.path);
+    assert.equal(options.redirect,"error");
+    assert.deepEqual(options.headers,{});
+    return new Response(bytes);
+  };
+  assert.equal((await prepare(root,[file],true,request,"raw")).downloaded,1);
+  assert.equal((await prepare(root,[file],false,request)).existing,1);
+  assert.equal(calls,1);
+});
+
+test("raw downloads reject mismatched, oversized and missing bytes before writing",async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"strap-v40-"));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const f=fixture(), file=buildPlan(f.manifest,f.entries,f.selected,f.segments)[0];
+  file.sha=digest(Buffer.from("abc"));
+  const load=response=>prepare(root,[file],true,async()=>response,"raw");
+  await assert.rejects(load(new Response("abd")),/input blob mismatch/);
+  await assert.rejects(load(new Response("abc",{headers:{"content-length":"9000000"}})),/oversized response/);
+  await assert.rejects(load(new Response("missing",{status:404})),/HTTP 404/);
+  await assert.rejects(fs.stat(path.join(root,file.path)),{code:"ENOENT"});
+});

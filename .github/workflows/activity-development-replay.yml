@@ -40,7 +40,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/v40-report"
           node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --plan > "$RUNNER_TEMP/v40-report/input-plan.json"
-          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --fetch > "$RUNNER_TEMP/v40-report/input-fetch.json"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --fetch-raw > "$RUNNER_TEMP/v40-report/input-fetch.json"
           node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --verify > "$RUNNER_TEMP/v40-report/input-verification.json"
       - name: Reproduce V40 development benchmark
         run: node tools/benchmark_activity_gym_variable_cycle_v40.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v40.json"

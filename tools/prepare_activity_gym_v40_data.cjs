@@ -3,6 +3,9 @@
 const fs=require("node:fs/promises"), path=require("node:path"), crypto=require("node:crypto");
 const SOURCE="https://github.com/JeiKeiLim/uLift-dataset";
 const TREE="fd2ba9eedadae5566a1c657309fe4216dc022ee2";
+// This commit contains the pinned development files under uLift_sensor_dataset.
+// The manifest's size and Git blob checks remain authoritative on both transports.
+const RAW_ROOT="https://raw.githubusercontent.com/JeiKeiLim/uLift-dataset/58edaf05c26c24fc1e856dc2383647efa2cc0be0/uLift_sensor_dataset/";
 const LIMIT=8*1024*1024;
 const subject=p=>p.split("/")[0];
 const digest=b=>crypto.createHash("sha1").update("blob "+b.length+"\0").update(b).digest("hex");
@@ -57,15 +60,17 @@ async function readBounded(response){
   }
   return Buffer.concat(chunks,n);
 }
-async function prepare(root,plan,fetchMissing=false,fetcher=fetch){
+async function prepare(root,plan,fetchMissing=false,fetcher=fetch,transport="blob"){
+  if(!["blob","raw"].includes(transport))throw Error("invalid data transport");
   let existing=0,downloaded=0;
   for(const f of plan){
     const target=path.join(root,f.path);
     try{verifyBlob(f,await fs.readFile(target));existing++;continue;}
     catch(e){if(e.code!=="ENOENT")throw e;}
     if(!fetchMissing)throw Error("missing input: "+f.path);
-    const url="https://api.github.com/repos/JeiKeiLim/uLift-dataset/git/blobs/"+f.sha;
-    const response=await fetcher(url,{headers:{Accept:"application/vnd.github.raw+json"},redirect:"error",signal:AbortSignal.timeout(60000)});
+    const url=transport==="raw" ? RAW_ROOT+f.path : "https://api.github.com/repos/JeiKeiLim/uLift-dataset/git/blobs/"+f.sha;
+    const headers=transport==="raw" ? {} : {Accept:"application/vnd.github.raw+json"};
+    const response=await fetcher(url,{headers,redirect:"error",signal:AbortSignal.timeout(60000)});
     const b=verifyBlob(f,await readBounded(response));
     await fs.mkdir(path.dirname(target),{recursive:true});
     // Never overwrite a preexisting file, including on a concurrent fetch.
@@ -75,15 +80,17 @@ async function prepare(root,plan,fetchMissing=false,fetcher=fetch){
 }
 async function main(){
   const [root,mode]=process.argv.slice(2);
-  if(!root||!["--plan","--verify","--fetch"].includes(mode)||process.argv.length!==4)
-    throw Error("usage: node tools/prepare_activity_gym_v40_data.cjs DATA_ROOT --plan|--verify|--fetch");
+  if(!root||!["--plan","--verify","--fetch","--fetch-raw"].includes(mode)||process.argv.length!==4)
+    throw Error("usage: node tools/prepare_activity_gym_v40_data.cjs DATA_ROOT --plan|--verify|--fetch|--fetch-raw");
   const manifest=require("./activity_gym_ulift_manifest.json");
   const {entries}=require("./benchmark_activity_gym_pilot.cjs");
   const {selectFresh}=require("./benchmark_activity_gym_fresh.cjs");
   const segments=require("./benchmark_activity_gym_reps_v17.cjs").validateManifest(require("./activity_gym_ulift_rep_dev_manifest.json"));
   const plan=buildPlan(manifest,entries,selectFresh(manifest,entries),segments);
   const report={source:SOURCE,tree:TREE,files:plan.length,wholeBytes:plan.filter(f=>f.kind==="whole").reduce((s,f)=>s+f.size,0),finalCohortAccess:false};
-  console.log(JSON.stringify(mode==="--plan"?{...report,plan}:{...report,...await prepare(root,plan,mode==="--fetch")},null,2));
+  const transport=mode==="--fetch-raw"?"raw":"blob";
+  const result=mode==="--plan"?{plan}:await prepare(root,plan,mode==="--fetch"||mode==="--fetch-raw",fetch,transport);
+  console.log(JSON.stringify({...report,...result},null,2));
 }
 module.exports={buildPlan,verifyBlob,prepare};
 if(require.main===module)main().catch(e=>{console.error(e.message);process.exitCode=1;});
