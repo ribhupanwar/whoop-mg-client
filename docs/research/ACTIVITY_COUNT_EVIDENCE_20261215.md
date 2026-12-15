@@ -9,3 +9,5 @@
 - Freeze all choices before reused development features. This is not a fresh independent cohort or native MG result. No production changes, no raw data or model exports, MM-Fit reserved participants remain untouched.
 
 Data Source: Microsoft RecoFit, CDLA-Permissive-2.0, Morris et al., CHI 2014, DOI 10.1145/2556288.2557116. New CI pending.
+
+First focused CI [49585453769](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/49585453769): 3/4 tests passed; a gradually drifting pair of sensor peak trains incorrectly met the residual tolerance. Added a cumulative phase-spread veto (range <=35% of the shorter period), preserved the original failing test and added constant-phase and drift regression cases. Actual source replay did not run on the failed commit. New run required before claiming qualification.

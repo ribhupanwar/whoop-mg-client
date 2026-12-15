@@ -55,6 +55,9 @@ def agree(a,b):
     delta=x-y
     if abs(np.median(delta))>.5*max(a["lag"],b["lag"]):return None
     if np.max(np.abs(delta-np.median(delta)))>.25*max(a["lag"],b["lag"]):return None
+    # Reject accumulating phase drift even when individual residuals
+    # fit the broader phase-jitter band. Constant offset is still allowed.
+    if np.ptp(delta)>.35*min(a["lag"],b["lag"]):return None
     return int(len(x))
 
 

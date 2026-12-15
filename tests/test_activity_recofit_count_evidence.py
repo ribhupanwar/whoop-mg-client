@@ -21,6 +21,8 @@ class CountEvidenceTests(unittest.TestCase):
         b={"peaks":np.array([5,25,45,65]),"lag":20}
         self.assertIsNone(agree(a,b))
         self.assertIsNone(agree(a,{"peaks":np.array([5,30,56]),"lag":25}))
+        self.assertEqual(agree(a,{"peaks":np.array([8,28,48]),"lag":20}),3)
+        self.assertIsNone(agree(a,{"peaks":np.array([5,29,53]),"lag":24}))
     def test_count_errors_and_median_control(self):
         r={"person":1,"label":"Squat","truthLabel":"Squat","reps":8,
            "completeTruth":True,"scored":True,"estimates":{"motion":8}}
