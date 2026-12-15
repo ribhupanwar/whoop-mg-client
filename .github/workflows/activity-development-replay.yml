@@ -18,6 +18,8 @@ on:
       - 'tests/activity_rep_fallback_v252.test.cjs'
       - 'tools/research_activity_variable_cycle_v258.cjs'
       - 'tests/activity_variable_cycle_v258.test.cjs'
+      - 'tools/research_activity_continuous_v264.cjs'
+      - 'tests/activity_continuous_v264.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -139,6 +141,14 @@ jobs:
             curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_01_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_01_sw.csv"
           done
           node tools/research_activity_wrist_tug_v192.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" > "$RUNNER_TEMP/recofit-report/wrist-negatives.json"
+      - name: Standalone trajectory, calibrated segmentation and continuous negative replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_continuous_v264.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_continuous_v264.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/variable-cycle-v258.json" > "$reports/continuous-v264.json"
+          cat "$reports/continuous-v264.json"
       - name: Preserve aggregate development reports only
         if: always()
         uses: actions/upload-artifact@v4
