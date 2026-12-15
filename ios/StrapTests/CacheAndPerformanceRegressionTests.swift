@@ -95,6 +95,37 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
         XCTAssertNotEqual(baseTicket.fingerprint, mutatedTicket.fingerprint)
     }
 
+    func testHistoryCacheByteBudgetEvictsOnlyMemoryAndPreservesDiskCheckpoints() throws {
+        let cache = try HistoryAnalysisCache(url: directory.appendingPathComponent("budget.sqlite"),
+                                             maxMemoryEntries: 8, maxMemoryBytes: 200)
+        let a = HistoryAnalysisCache.Ticket(key: "budget-a", fingerprint: "v1")
+        let b = HistoryAnalysisCache.Ticket(key: "budget-b", fingerprint: "v1")
+        let big = HistoryAnalysisCache.Ticket(key: "budget-big", fingerprint: "v1")
+        let small = String(repeating: "a", count: 120)
+        let large = String(repeating: "b", count: 512)
+
+        cache.save(small, ticket: a)
+        cache.save(small, ticket: b)
+        XCTAssertEqual(cache.telemetrySnapshot().l1EntryCount, 1)
+        XCTAssertLessThanOrEqual(cache.telemetrySnapshot().l1PayloadBytes, 200)
+        XCTAssertEqual(cache.load(String.self, ticket: a), small)
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, 1)
+
+        cache.save(large, ticket: big)
+        XCTAssertLessThanOrEqual(cache.telemetrySnapshot().l1PayloadBytes, 200)
+        XCTAssertEqual(cache.load(String.self, ticket: big), large)
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, 2)
+
+        let revised = HistoryAnalysisCache.Ticket(key: a.key, fingerprint: "v2")
+        cache.save(large, ticket: revised)
+        XCTAssertEqual(cache.telemetrySnapshot().l1EntryCount, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+        XCTAssertNil(cache.load(String.self, ticket: a))
+        XCTAssertEqual(cache.load(String.self, ticket: revised), large)
+        cache.invalidateMemoryCache()
+        XCTAssertEqual(cache.telemetrySnapshot().l1PayloadBytes, 0)
+    }
+
     func testMetricTimelineMemoizerReusesIdenticalQueriesAndInvalidatesImmediatelyOnAnyChange() {
         let memoizer = MetricTimelineMemoizer(maxEntries: 4)
         PerformanceProfiler.resetForTesting()
