@@ -715,7 +715,7 @@ struct DataManagementView: View {
         Task {
             do {
                 if fullBackup { try await store.band.flushPersistedCaches() }
-                let preferences = UserDefaults.standard.dictionaryRepresentation()
+                let preferences = PersistenceDiagnostics.capturePreferences()
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -1410,7 +1410,7 @@ struct DiagnosticsSupportView: View {
                 preparingExport = false
             }
             do {
-                var preferences = UserDefaults.standard.dictionaryRepresentation()
+                var preferences = PersistenceDiagnostics.capturePreferences()
                 if anonymizeDiagnostics {
                     preferences.removeValue(forKey: "strap.band.preferredID")
                     preferences.removeValue(forKey: "strap.band.cachedSerial")
