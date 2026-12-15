@@ -14,6 +14,8 @@ on:
       - 'tools/benchmark_activity_geometry_dtw_v158.cjs'
       - 'tools/research_activity_paired_ablation_v246.cjs'
       - 'tests/activity_paired_ablation_v246.test.cjs'
+      - 'tools/research_activity_rep_fallback_v252.cjs'
+      - 'tests/activity_rep_fallback_v252.test.cjs'
       - 'tests/activity_workout_assembly_v210.test.cjs'
   workflow_dispatch:
 
@@ -110,6 +112,13 @@ jobs:
           node tools/research_activity_orientation_features_v243.cjs --selftest
           node tools/research_activity_orientation_features_v243.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/orientation-v243.json"
           node tools/research_activity_paired_ablation_v246.cjs recofit "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/paired-recofit-v246.json"
+      - name: Check count fallbacks against frozen V246 naming and counting
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_rep_fallback_v252.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_rep_fallback_v252.cjs "$RUNNER_TEMP/recofit" "$reports/paired-recofit-v246.json" > "$reports/rep-fallback-v252.json"
       - name: Replay independent wrist walking and seated-motion negatives
         shell: bash
         run: |
