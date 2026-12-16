@@ -22,6 +22,8 @@ UCI_PREFIX="https://archive.ics.uci.edu/static/public/1128/"
 UCI_ZIP=UCI_PREFIX+"recgym%3A%2Bgym%2Bworkouts%2Brecognition%2Bdataset%2Bwith%2Bimu%2Band%2Bcapacitive%2Bsensor-7.zip"
 AUTHOR_KAGGLE="https://www.kaggle.com/api/v1/datasets/download/zhaxidelebsz/10-gym-exercises-with-615-abstracted-features"
 UCI_HOSTS={"archive.ics.uci.edu","www.archive.ics.uci.edu","uci-ics-mlr-prod.aws.uci.edu"}
+# Actual author-linked archive observed in CI run 49713597610.
+AUTHOR_IDENTITY=(116_851_172,"0abc140fd2e60ef0edb25a97656eb78a6fbe12c83318fa367646b1b0811e6f92")
 MAX_ARCHIVE=200_000_000
 MIN_DATA=50_000_000
 
@@ -71,7 +73,7 @@ def write_manifest(path,manifest):
     temp.replace(path)
 
 
-def acquire(directory,manifest_path,fetch=download,minimum=MIN_DATA):
+def acquire(directory,manifest_path,fetch=download,minimum=MIN_DATA,author_identity=AUTHOR_IDENTITY):
     directory.mkdir(parents=True,exist_ok=True)
     attempts=[]
     manifest={"dataset":"RecGym","doi":"10.24432/C5PW4K","license":"CC BY 4.0",
@@ -102,6 +104,10 @@ def acquire(directory,manifest_path,fetch=download,minimum=MIN_DATA):
             fetch(uri,destination,benchmark.MAX_CSV if kind=="csv" else MAX_ARCHIVE,minimum,240)
             item["downloadBytes"]=destination.stat().st_size
             item["downloadSha256"]=benchmark.sha_file(destination)
+            if route=="author-kaggle-zip":
+                if (item["downloadBytes"],item["downloadSha256"])!=author_identity:
+                    raise ValueError("author archive byte identity changed")
+                item["pinnedIdentityMatched"]=True
             if kind=="csv":
                 streams,audit=benchmark.read_csv(destination)
             else:
