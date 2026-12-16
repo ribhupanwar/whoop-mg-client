@@ -87,6 +87,34 @@ final class StrapBackupTests: XCTestCase {
         XCTAssertEqual(defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]], ["100": [110, 190]])
     }
 
+    func testScopedExportRetainsOriginalPreferenceBytesAndCompactManifestEvidence() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let suite = "StrapBackupTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "strap.capture.summary.v1"
+        let oversized = Data(repeating: 0x20, count: PersistenceDiagnostics.maximumInventoryJSONBytes + 1)
+        let pairedID = "fixture-band"
+        let backup = try PersistenceDiagnostics.write(support: root, documents: root,
+            preferencesProvider: {
+                [key: oversized, DeviceIdentityEvidence.preferredBandIDKey: pairedID,
+                 "strap.auth.token": "not-for-export"]
+            }, destinationDirectory: root, fullBackup: true, defaults: defaults)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        let plistData = try Data(contentsOf: preview.folder.appendingPathComponent("persisted-records.plist"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+        XCTAssertEqual(plist[key] as? Data, oversized)
+        XCTAssertNil(plist[DeviceIdentityEvidence.preferredBandIDKey])
+        XCTAssertNil(plist["strap.auth.token"])
+        XCTAssertEqual(preview.manifest.persistedRecords.map(\.key), [key])
+        XCTAssertTrue(preview.manifest.persistedRecords.first?.decoding.contains("deferred") == true)
+        XCTAssertEqual(preview.manifest.deviceIdentity?.bandIdHash, DeviceIdentityEvidence.hash(pairedID))
+    }
+
     func testExtractionBudgetSupportsLargeHistoryButPreservesDiskReserve() throws {
         let gib: Int64 = 1024 * 1024 * 1024
         XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: nil))
