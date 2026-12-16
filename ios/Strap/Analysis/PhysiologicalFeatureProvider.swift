@@ -1182,17 +1182,16 @@ enum PhysiologicalFeatureProvider {
             )
             let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
 
-            // Bounded incremental chunked R21 gym analysis: indexes up to 28,800 frames (8h) in-place (zero Array copy)
-            // and decodes at most 300 frames (~1.5 MB peak) inside an autoreleasepool per chunk (stride 240 -> 60s overlap),
-            // so total memory is O(raw_input_refs) + O(300) decode buffer + O(sets), never truncating >2h workouts.
+            // Bounded incremental chunked R21 gym analysis across ALL frames (including >8h sessions without silent truncation):
+            // slices deepFrames in-place (zero Array copy) in 300-frame overlapping chunks (stride 240 -> 60s overlap)
+            // wrapped in autoreleasepool so peak transient decoded memory stays O(300) (~1.5 MB/chunk) + O(sets) output.
             var gymSummary: GymExerciseIntelligence.Summary? = nil
             if !deepFrames.isEmpty {
-                let frameStart = max(0, deepFrames.count - 28_800)
                 let frameEnd = deepFrames.count
                 let chunkSize = 300
                 let strideSize = 240
                 var mergedSets: [GymExerciseIntelligence.ExerciseSetSegment] = []
-                var offset = frameStart
+                var offset = 0
                 while offset < frameEnd {
                     let end = min(frameEnd, offset + chunkSize)
                     autoreleasepool {

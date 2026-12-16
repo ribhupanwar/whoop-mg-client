@@ -234,5 +234,13 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let gymLoaded = try db.queryShadowGymSets(source: "band-test")
         XCTAssertEqual(gymLoaded.count, 1)
         XCTAssertEqual(gymLoaded[0].repCount, 9)
+
+        let e70 = GymExerciseIntelligence.embedMotionWindow70D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e70.count, 70)
+        XCTAssertEqual(e70.reduce(0.0) { $0 + $1 * $1 }.squareRoot(), 1.0, accuracy: 1e-6)
+        let shPred = GymExerciseIntelligence.classifyShadow70D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(shPred.exercise, .shoulderPress)
+        let spSess = GymExerciseIntelligence.analyzeSession(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(spSess.sets.first?.shadow70DExercise, .shoulderPress)
     }
 }

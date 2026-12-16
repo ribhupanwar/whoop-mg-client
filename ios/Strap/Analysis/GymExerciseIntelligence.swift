@@ -29,6 +29,8 @@ enum GymExerciseIntelligence {
         let confidence: Double
         let source: String
         var partialRepsRejected: Int = 0
+        var shadow70DExercise: ExerciseKind? = nil
+        var shadow70DConfidence: Double? = nil
     }
 
     struct RestSegment: Codable, Equatable {
@@ -285,6 +287,81 @@ enum GymExerciseIntelligence {
         return l2Normalize(Array(feats.prefix(64)))
     }
 
+    static func embedMotionWindow70D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 10 else { return [Double](repeating: 0, count: 70) }
+        let f64 = embedMotionWindow64D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let mx = Stats.mean(Array(ax.prefix(n))), my = Stats.mean(Array(ay.prefix(n))), mz = Stats.mean(Array(az.prefix(n)))
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let gh = (mx / gm, my / gm, mz / gm)
+
+        var parVals: [Double] = []; parVals.reserveCapacity(n)
+        var perpSq = 0.0, totSq = 0.0
+        for i in 0..<n {
+            let dx = ax[i] - mx, dy = ay[i] - my, dz = az[i] - mz
+            let p = dx * gh.0 + dy * gh.1 + dz * gh.2
+            let d2 = dx * dx + dy * dy + dz * dz
+            parVals.append(p)
+            perpSq += max(0.0, d2 - p * p)
+            totSq += d2
+        }
+        let meanTot = max(1e-9, totSq / Double(n))
+        let parE = Stats.mean(parVals.map { $0 * $0 }) / meanTot
+        let perpE = (perpSq / Double(n)) / meanTot
+
+        let alpha = min(0.08, 1.0 / max(8.0, 0.8 * sampleRateHz))
+        var bx = ax[0], by = ay[0], bz = az[0]
+        var minDot = 1.0, maxDot = -1.0
+        for i in 0..<n {
+            bx = (1.0 - alpha) * bx + alpha * ax[i]
+            by = (1.0 - alpha) * by + alpha * ay[i]
+            bz = (1.0 - alpha) * bz + alpha * az[i]
+            let bm = max(1e-6, (bx * bx + by * by + bz * bz).squareRoot())
+            let d = (bx * gh.0 + by * gh.1 + bz * gh.2) / bm
+            if d < minDot { minDot = d }
+            if d > maxDot { maxDot = d }
+        }
+        let tiltSweep = min(2.0, max(0.0, maxDot - minDot))
+        let parRMS = max(1e-6, Stats.mean(parVals.map { $0 * $0 }).squareRoot())
+        let skewG = max(-3.0, min(3.0, Stats.mean(parVals.map { pow($0 / parRMS, 3) })))
+        var gParFrac = 0.0, rotParRatio = 0.0
+        if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS, gx.count >= n, gy.count >= n, gz.count >= n {
+            let gPar = Stats.mean((0..<n).map { let p = gx[$0]*gh.0 + gy[$0]*gh.1 + gz[$0]*gh.2; return p*p })
+            let gTot = max(1e-6, Stats.mean((0..<n).map { gx[$0]*gx[$0] + gy[$0]*gy[$0] + gz[$0]*gz[$0] }))
+            gParFrac = gPar / gTot
+            rotParRatio = min(4.0, gTot.squareRoot() / max(0.08, parRMS * 140.0))
+        }
+        return l2Normalize(f64 + [parE, perpE, tiltSweep, skewG, gParFrac, rotParRatio])
+    }
+
+    static func classifyShadow70D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> (exercise: ExerciseKind, confidence: Double) {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 20 else { return (.unknown, 0) }
+        let e70 = embedMotionWindow70D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let (emb14, _, _, _) = embedMotionWindow(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS)
+        let diffParPerp = e70[64] - e70[65]
+        let tiltSweep = e70[66]
+        let scored = multiCentroids14D.map { kind, protos -> (ExerciseKind, Double) in
+            let baseS = protos.map { p in zip(emb14, p).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            var adj = 0.0
+            if [.shoulderPress, .squat, .pullUp, .deadlift].contains(kind) { adj = 0.25 * diffParPerp }
+            else if [.chestPress, .benchPress, .pushUp].contains(kind) { adj = -0.25 * diffParPerp }
+            else if [.lateralRaise, .bicepCurl].contains(kind) { adj = 0.20 * tiltSweep }
+            return (kind, baseS + adj)
+        }.sorted { $0.1 > $1.1 }
+        let best = scored[0]
+        if best.1 < 0.70 { return (.unknown, max(0.0, best.1)) }
+        return (best.0, min(0.99, max(0.0, best.1)))
+    }
+
     static func buildTemporalRepWindow11Ch(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
@@ -313,12 +390,17 @@ enum GymExerciseIntelligence {
         return out
     }
 
+    private static let rotationalExercises: Set<ExerciseKind> = [
+        .lateralRaise, .bicepCurl, .tricepExtension, .dumbbellRow
+    ]
+
     private static func countRepsDetailed(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
         sampleRateHz: Double = 100.0,
         minProminence: Double = 0.09,
-        minPeriodS: Double = 0.75
+        minPeriodS: Double = 0.75,
+        exerciseHint: ExerciseKind? = nil
     ) -> (reps: [Double], partialRejected: Int) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= max(10, Int(sampleRateHz)) else { return ([], 0) }
@@ -334,27 +416,35 @@ enum GymExerciseIntelligence {
             bz = (1.0 - alpha) * bz + alpha * az[i]
             dx.append(ax[i] - bx); dy.append(ay[i] - by); dz.append(az[i] - bz)
         }
-        let chunk = max(10, Int((2.0 * sampleRateHz).rounded()))
-        var rawLin: [Double] = []
-        rawLin.reserveCapacity(n)
-        var base = 0
-        while base < n {
-            let end = min(n, base + chunk)
-            let svx = Stats.mean((base..<end).map { dx[$0] * dx[$0] })
-            let svy = Stats.mean((base..<end).map { dy[$0] * dy[$0] })
-            let svz = Stats.mean((base..<end).map { dz[$0] * dz[$0] })
-            if svx >= svy && svx >= svz { rawLin.append(contentsOf: dx[base..<end]) }
-            else if svy >= svz { rawLin.append(contentsOf: dy[base..<end]) }
-            else { rawLin.append(contentsOf: dz[base..<end]) }
-            base = end
-        }
         let stds = [
             Stats.mean(dx.map { $0 * $0 }).squareRoot(),
             Stats.mean(dy.map { $0 * $0 }).squareRoot(),
             Stats.mean(dz.map { $0 * $0 }).squareRoot(),
         ]
+        var rawLin: [Double] = []
+        if exerciseHint != nil {
+            if stds[0] >= stds[1] && stds[0] >= stds[2] { rawLin = dx }
+            else if stds[1] >= stds[2] { rawLin = dy }
+            else { rawLin = dz }
+        } else {
+            let chunk = max(10, Int((2.0 * sampleRateHz).rounded()))
+            rawLin.reserveCapacity(n)
+            var base = 0
+            while base < n {
+                let end = min(n, base + chunk)
+                let svx = Stats.mean((base..<end).map { dx[$0] * dx[$0] })
+                let svy = Stats.mean((base..<end).map { dy[$0] * dy[$0] })
+                let svz = Stats.mean((base..<end).map { dz[$0] * dz[$0] })
+                if svx >= svy && svx >= svz { rawLin.append(contentsOf: dx[base..<end]) }
+                else if svy >= svz { rawLin.append(contentsOf: dy[base..<end]) }
+                else { rawLin.append(contentsOf: dz[base..<end]) }
+                base = end
+            }
+        }
         var useRotational = false
-        if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+        if let hint = exerciseHint, hint != .unknown {
+            useRotational = rotationalExercises.contains(hint)
+        } else if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
             let m = min(n, min(gx.count, min(gy.count, gz.count)))
             if m > 0 {
                 let gMax = [
@@ -363,6 +453,15 @@ enum GymExerciseIntelligence {
                     Stats.mean((0..<m).map { gz[$0] * gz[$0] }).squareRoot(),
                 ].max() ?? 0.0
                 if gMax > 45.0 && (gMax / 140.0) > (stds.max() ?? 0.0) * 1.15 { useRotational = true }
+            }
+        }
+        if exerciseHint == .shoulderPress {
+            let mx = Stats.mean(Array(ax.prefix(n))), my = Stats.mean(Array(ay.prefix(n))), mz = Stats.mean(Array(az.prefix(n)))
+            let gm = max(1e-6, (mx*mx + my*my + mz*mz).squareRoot())
+            let gh = (mx / gm, my / gm, mz / gm)
+            let gProj = (0..<n).map { dx[$0]*gh.0 + dy[$0]*gh.1 + dz[$0]*gh.2 }
+            if Stats.mean(gProj.map { $0 * $0 }).squareRoot() >= 0.70 * (stds.max() ?? 0.0) {
+                rawLin = gProj
             }
         }
         let raw: [Double]
@@ -384,7 +483,7 @@ enum GymExerciseIntelligence {
         var s10: [Double] = []
         var si = 0
         while si < n { s10.append(smooth[si]); si += step10 }
-        var minGapS = minPeriodS
+        var minGapS = useRotational ? 0.85 : max(minPeriodS, exerciseHint != nil ? 1.00 : minPeriodS)
         if s10.count >= 60 && !useRotational {
             let m10 = Stats.mean(s10)
             let c10 = s10.map { $0 - m10 }
@@ -404,7 +503,7 @@ enum GymExerciseIntelligence {
                         }
                     }
                     if (acf[bestLag] ?? 0.0) >= 0.25 {
-                        minGapS = max(minPeriodS, 0.68 * (Double(bestLag) / 10.0))
+                        minGapS = max(minGapS, 0.70 * (Double(bestLag) / 10.0))
                     }
                 }
             }
@@ -450,11 +549,13 @@ enum GymExerciseIntelligence {
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
         sampleRateHz: Double = 100.0,
         minProminence: Double = 0.09,
-        minPeriodS: Double = 0.75
+        minPeriodS: Double = 0.75,
+        exerciseHint: ExerciseKind? = nil
     ) -> [Double] {
         countRepsDetailed(
             ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS,
-            sampleRateHz: sampleRateHz, minProminence: minProminence, minPeriodS: minPeriodS
+            sampleRateHz: sampleRateHz, minProminence: minProminence, minPeriodS: minPeriodS,
+            exerciseHint: exerciseHint
         ).reps
     }
 
@@ -523,17 +624,33 @@ enum GymExerciseIntelligence {
         for (idxCl, cl) in splitClusters.enumerated() where cl.count >= minRepsPerSet {
             let i0 = max(0, Int(((cl[0] - 1.0) * sampleRateHz).rounded()))
             let i1 = min(ax.count, Int(((cl.last! + 0.5) * sampleRateHz).rounded()))
-            let (ex, conf) = classifyWindow(
-                ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]),
-                gxDPS: gxDPS.map { Array($0[i0..<min($0.count, i1)]) },
-                gyDPS: gyDPS.map { Array($0[i0..<min($0.count, i1)]) },
-                gzDPS: gzDPS.map { Array($0[i0..<min($0.count, i1)]) }
+            let gxS = gxDPS.map { Array($0[i0..<min($0.count, i1)]) }
+            let gyS = gyDPS.map { Array($0[i0..<min($0.count, i1)]) }
+            let gzS = gzDPS.map { Array($0[i0..<min($0.count, i1)]) }
+            let (ex, conf) = classifyWindow(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS)
+            let (shEx, shConf) = classifyShadow70D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let w0Pad = max(0, i0 - Int((1.5 * sampleRateHz).rounded()))
+            let w1Pad = min(ax.count, i1 + Int((1.5 * sampleRateHz).rounded()))
+            let cc = countRepsDetailed(
+                ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
+                gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gyDPS: gyDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                sampleRateHz: sampleRateHz, exerciseHint: ex
             )
+            let tLo = Double(i0 - w0Pad) / sampleRateHz - 0.5
+            let tHi = Double(i1 - w0Pad) / sampleRateHz + 0.5
+            let ccIn = cc.reps.filter { $0 >= tLo && $0 <= tHi }
+            let useCC = ccIn.count >= minRepsPerSet && abs(ccIn.count - cl.count) <= max(2, cl.count / 2)
+            let repCnt = useCC ? ccIn.count : cl.count
+            let rejCnt = max(idxCl == 0 ? detailed.partialRejected : 0, useCC ? cc.partialRejected : 0)
             sets.append(ExerciseSetSegment(
                 startUnix: startUnix + max(0, cl[0] - 1.0),
                 endUnix: startUnix + cl.last!,
-                exercise: ex, repCount: cl.count, confidence: conf, source: source,
-                partialRepsRejected: idxCl == 0 ? detailed.partialRejected : 0
+                exercise: ex, repCount: repCnt, confidence: conf, source: source,
+                partialRepsRejected: rejCnt,
+                shadow70DExercise: shEx,
+                shadow70DConfidence: shConf
             ))
         }
         var rests: [RestSegment] = []

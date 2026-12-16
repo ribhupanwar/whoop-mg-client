@@ -118,6 +118,8 @@ class ExerciseSetSegment:
     confidence: float
     source: str
     partial_reps_rejected: int = 0
+    shadow_70d_exercise: ExerciseKind | None = None
+    shadow_70d_confidence: float | None = None
 
 
 @dataclass(frozen=True)
@@ -329,6 +331,103 @@ def embed_motion_window_64d(
     return _l2_normalize((feats + extra)[:64])
 
 
+def embed_motion_window_70d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> tuple[float, ...]:
+    """70-D L2 unit-norm embedding: 64-D temporal+kinematic + 6 gravity-aligned physics invariants."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 10:
+        return (0.0,) * 70
+    f64 = list(embed_motion_window_64d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz))
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    gh = (mx / gm, my / gm, mz / gm)
+
+    par_vals: list[float] = []
+    perp_sq: list[float] = []
+    tot_sq: list[float] = []
+    for i in range(n):
+        dx = ax[i] - mx
+        dy = ay[i] - my
+        dz = az[i] - mz
+        p = dx * gh[0] + dy * gh[1] + dz * gh[2]
+        d2 = dx * dx + dy * dy + dz * dz
+        par_vals.append(p)
+        perp_sq.append(max(0.0, d2 - p * p))
+        tot_sq.append(d2)
+
+    mean_tot = max(1e-9, statistics.fmean(tot_sq))
+    par_e = statistics.fmean(v * v for v in par_vals) / mean_tot
+    perp_e = statistics.fmean(perp_sq) / mean_tot
+
+    alpha = min(0.08, 1.0 / max(8.0, 0.8 * sample_rate_hz))
+    bx, by, bz = ax[0], ay[0], az[0]
+    dot_gs: list[float] = []
+    for i in range(n):
+        bx = (1.0 - alpha) * bx + alpha * ax[i]
+        by = (1.0 - alpha) * by + alpha * ay[i]
+        bz = (1.0 - alpha) * bz + alpha * az[i]
+        bm = max(1e-6, math.sqrt(bx * bx + by * by + bz * bz))
+        dot_gs.append((bx * gh[0] + by * gh[1] + bz * gh[2]) / bm)
+    tilt_sweep = min(2.0, max(dot_gs) - min(dot_gs))
+    par_rms = max(1e-6, math.sqrt(statistics.fmean(v * v for v in par_vals)))
+    skew_g = max(-3.0, min(3.0, statistics.fmean((v / par_rms) ** 3 for v in par_vals)))
+
+    if gx_dps and gy_dps and gz_dps and len(gx_dps) >= n and len(gy_dps) >= n and len(gz_dps) >= n:
+        g_par = [(gx_dps[i] * gh[0] + gy_dps[i] * gh[1] + gz_dps[i] * gh[2]) ** 2 for i in range(n)]
+        g_tot = max(1e-6, statistics.fmean(gx_dps[i] ** 2 + gy_dps[i] ** 2 + gz_dps[i] ** 2 for i in range(n)))
+        g_par_frac = statistics.fmean(g_par) / g_tot
+        rot_par_ratio = min(4.0, math.sqrt(g_tot) / max(0.08, par_rms * 140.0))
+    else:
+        g_par_frac = 0.0
+        rot_par_ratio = 0.0
+
+    return _l2_normalize(f64 + [par_e, perp_e, tilt_sweep, skew_g, g_par_frac, rot_par_ratio])
+
+
+def classify_shadow_70d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> tuple[ExerciseKind, float]:
+    """Shadow 70-D directional+temporal embedding classifier wired alongside heuristic classification."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 20:
+        return ExerciseKind.UNKNOWN, 0.0
+    e70 = embed_motion_window_70d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    emb14, _, _, _ = embed_motion_window(ax, ay, az, gx_dps, gy_dps, gz_dps)
+    diff_par_perp = e70[64] - e70[65]
+    tilt_sweep = e70[66]
+    scores: list[tuple[ExerciseKind, float]] = []
+    for kind, protos in MULTI_CENTROIDS_14D.items():
+        base_s = max(sum(a * b for a, b in zip(emb14, p)) for p in protos)
+        adj = 0.0
+        if kind in (ExerciseKind.SHOULDER_PRESS, ExerciseKind.SQUAT, ExerciseKind.PULL_UP, ExerciseKind.DEADLIFT):
+            adj = 0.25 * diff_par_perp
+        elif kind in (ExerciseKind.CHEST_PRESS, ExerciseKind.BENCH_PRESS, ExerciseKind.PUSH_UP):
+            adj = -0.25 * diff_par_perp
+        elif kind in (ExerciseKind.LATERAL_RAISE, ExerciseKind.BICEP_CURL):
+            adj = 0.20 * tilt_sweep
+        scores.append((kind, base_s + adj))
+    scores.sort(key=lambda item: item[1], reverse=True)
+    best_kind, best_sc = scores[0]
+    if best_sc < 0.70:
+        return ExerciseKind.UNKNOWN, round(max(0.0, best_sc), 3)
+    return best_kind, round(min(0.99, max(0.0, best_sc)), 3)
+
+
 def build_temporal_rep_window_11ch(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -362,6 +461,14 @@ def build_temporal_rep_window_11ch(
     return out
 
 
+_ROTATIONAL_EXERCISES = {
+    ExerciseKind.LATERAL_RAISE,
+    ExerciseKind.BICEP_CURL,
+    ExerciseKind.TRICEP_EXTENSION,
+    ExerciseKind.DUMBBELL_ROW,
+}
+
+
 def _count_reps_detailed(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -373,8 +480,9 @@ def _count_reps_detailed(
     sample_rate_hz: float = 100.0,
     min_prominence: float = 0.09,
     min_period_s: float = 0.75,
+    exercise_hint: ExerciseKind | None = None,
 ) -> tuple[list[float], int]:
-    """Return qualified rep timestamps and count of partial reps rejected via adaptive ROM gating."""
+    """Return qualified rep timestamps and count of partial reps rejected via class-conditioned 4-phase ROM gating."""
     n = min(len(ax), len(ay), len(az))
     if n < max(10, int(sample_rate_hz)):
         return [], 0
@@ -394,27 +502,44 @@ def _count_reps_detailed(
         dy.append(ay[i] - by)
         dz.append(az[i] - bz)
 
-    # Project onto local 2s dominant dynamic axis so exercise transitions (e.g. Z->X supersets) retain peaks
-    chunk = max(int(round(2.0 * sample_rate_hz)), 10)
-    raw_lin: list[float] = []
-    for base in range(0, n, chunk):
-        end = min(n, base + chunk)
-        sv = [
-            statistics.fmean(v * v for v in dx[base:end]),
-            statistics.fmean(v * v for v in dy[base:end]),
-            statistics.fmean(v * v for v in dz[base:end]),
-        ]
-        k = sv.index(max(sv))
-        raw_lin.extend((dx, dy, dz)[k][base:end])
-
     stds = [math.sqrt(statistics.fmean(v * v for v in arr)) for arr in (dx, dy, dz)]
-    use_rotational = False
-    if gx_dps and gy_dps and gz_dps:
-        m = min(n, len(gx_dps), len(gy_dps), len(gz_dps))
-        if m > 0:
-            gstds = [math.sqrt(statistics.fmean(v * v for v in arr[:m])) for arr in (gx_dps, gy_dps, gz_dps)]
-            if max(gstds) > 45.0 and (max(gstds) / 140.0) > max(stds) * 1.15:
-                use_rotational = True
+    # Consistent single dominant axis per already-segmented set avoids mid-rep 2s axis-flip transients;
+    # 2s chunked projection is used when scanning an unsegmented stream (exercise_hint is None) that may contain supersets.
+    if exercise_hint is not None:
+        dom_k = stds.index(max(stds))
+        raw_lin = (dx, dy, dz)[dom_k]
+    else:
+        chunk = max(int(round(2.0 * sample_rate_hz)), 10)
+        raw_lin = []
+        for base in range(0, n, chunk):
+            end = min(n, base + chunk)
+            sv = [
+                statistics.fmean(v * v for v in dx[base:end]),
+                statistics.fmean(v * v for v in dy[base:end]),
+                statistics.fmean(v * v for v in dz[base:end]),
+            ]
+            k = sv.index(max(sv))
+            raw_lin.extend((dx, dy, dz)[k][base:end])
+    if exercise_hint in _ROTATIONAL_EXERCISES:
+        use_rotational = True
+    elif exercise_hint is not None and exercise_hint != ExerciseKind.UNKNOWN:
+        use_rotational = False
+    else:
+        use_rotational = False
+        if gx_dps and gy_dps and gz_dps:
+            m = min(n, len(gx_dps), len(gy_dps), len(gz_dps))
+            if m > 0:
+                gstds = [math.sqrt(statistics.fmean(v * v for v in arr[:m])) for arr in (gx_dps, gy_dps, gz_dps)]
+                if max(gstds) > 45.0 and (max(gstds) / 140.0) > max(stds) * 1.15:
+                    use_rotational = True
+
+    if exercise_hint == ExerciseKind.SHOULDER_PRESS:
+        mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+        gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+        gh = (mx / gm, my / gm, mz / gm)
+        g_proj = [dx[i] * gh[0] + dy[i] * gh[1] + dz[i] * gh[2] for i in range(n)]
+        if math.sqrt(statistics.fmean(v * v for v in g_proj)) >= 0.70 * max(stds):
+            raw_lin = g_proj
 
     if use_rotational:
         raw_sig: Sequence[float] = raw_lin
@@ -435,7 +560,7 @@ def _count_reps_detailed(
     # Estimate fundamental rep period at 10 Hz with strict (>1.05x) octave guard to prevent double counting
     step10 = max(1, int(round(sample_rate_hz / 10.0)))
     s10 = [smooth[i] for i in range(0, n, step10)]
-    min_gap_s = min_period_s
+    min_gap_s = 0.85 if use_rotational else max(min_period_s, 1.00 if exercise_hint is not None else min_period_s)
     if len(s10) >= 60 and not use_rotational:
         m10 = statistics.fmean(s10)
         c10 = [v - m10 for v in s10]
@@ -453,7 +578,7 @@ def _count_reps_detailed(
                         best_lag = cand_d
                         break
                 if acf[best_lag] >= 0.25:
-                    min_gap_s = max(min_period_s, 0.68 * (best_lag / 10.0))
+                    min_gap_s = max(min_gap_s, 0.70 * (best_lag / 10.0))
 
     srt = sorted(smooth)
     dyn_range = srt[min(n - 1, int(0.90 * n))] - srt[int(0.10 * n)]
@@ -514,13 +639,15 @@ def count_reps_causal(
     sample_rate_hz: float = 100.0,
     min_prominence: float = 0.09,
     min_period_s: float = 0.75,
+    exercise_hint: ExerciseKind | None = None,
 ) -> list[float]:
-    """Return rep completion timestamps (seconds from start) rejecting partial half-ROM repetitions."""
+    """Return rep completion timestamps (seconds from start) with optional class conditioning."""
     reps, _ = _count_reps_detailed(
         ax, ay, az, gx_dps, gy_dps, gz_dps,
         sample_rate_hz=sample_rate_hz,
         min_prominence=min_prominence,
         min_period_s=min_period_s,
+        exercise_hint=exercise_hint,
     )
     return reps
 
@@ -602,15 +729,44 @@ def analyze_gym_session(
             gy_dps[i0:i1] if gy_dps else None,
             gz_dps[i0:i1] if gz_dps else None,
         )
+        sh_ex, sh_conf = classify_shadow_70d(
+            ax[i0:i1],
+            ay[i0:i1],
+            az[i0:i1],
+            gx_dps[i0:i1] if gx_dps else None,
+            gy_dps[i0:i1] if gy_dps else None,
+            gz_dps[i0:i1] if gz_dps else None,
+            sample_rate_hz=sample_rate_hz,
+        )
+        w0_pad = max(0, i0 - int(round(1.5 * sample_rate_hz)))
+        w1_pad = min(len(ax), i1 + int(round(1.5 * sample_rate_hz)))
+        cc_reps, cc_rej = _count_reps_detailed(
+            ax[w0_pad:w1_pad],
+            ay[w0_pad:w1_pad],
+            az[w0_pad:w1_pad],
+            gx_dps[w0_pad:w1_pad] if gx_dps else None,
+            gy_dps[w0_pad:w1_pad] if gy_dps else None,
+            gz_dps[w0_pad:w1_pad] if gz_dps else None,
+            sample_rate_hz=sample_rate_hz,
+            exercise_hint=ex,
+        )
+        t_lo = (i0 - w0_pad) / sample_rate_hz - 0.5
+        t_hi = (i1 - w0_pad) / sample_rate_hz + 0.5
+        cc_in = [t for t in cc_reps if t_lo <= t <= t_hi]
+        use_cc = len(cc_in) >= min_reps_per_set and abs(len(cc_in) - len(cl)) <= max(2, len(cl) // 2)
+        rep_cnt = len(cc_in) if use_cc else len(cl)
+        rej_cnt = max(partial_rejected if cl_idx == 0 else 0, cc_rej if use_cc else 0)
         sets.append(
             ExerciseSetSegment(
                 start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
                 end_unix=round(start_unix + cl[-1], 2),
                 exercise=ex,
-                rep_count=len(cl),
+                rep_count=rep_cnt,
                 confidence=conf,
                 source=source,
-                partial_reps_rejected=partial_rejected if cl_idx == 0 else 0,
+                partial_reps_rejected=rej_cnt,
+                shadow_70d_exercise=sh_ex,
+                shadow_70d_confidence=sh_conf,
             )
         )
 

@@ -17,9 +17,11 @@ from whoop.gym_exercise_intelligence import (
     analyze_gym_session,
     build_temporal_rep_window_11ch,
     classify_exercise_window,
+    classify_shadow_70d,
     count_reps_causal,
     embed_motion_window,
     embed_motion_window_64d,
+    embed_motion_window_70d,
 )
 from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
 
@@ -315,6 +317,19 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         az_dbl = [0.25] * n
         reps = count_reps_causal(ax_dbl, ay_dbl, az_dbl, [5.0] * n, [2.0] * n, [2.0] * n, sample_rate_hz=hz)
         self.assertLessEqual(abs(len(reps) - 6), 1)
+
+        # Class-conditioned shoulder press retains velocity integration even when rotational gyro > 45 dps
+        reps_cc = count_reps_causal(ax_dbl, ay_dbl, az_dbl, [65.0 * math.cos(w * (i / hz)) for i in range(n)], [10.0] * n, [10.0] * n, sample_rate_hz=hz, exercise_hint=ExerciseKind.SHOULDER_PRESS)
+        self.assertLessEqual(abs(len(reps_cc) - 6), 1)
+
+        e70 = embed_motion_window_70d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e70), 70)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in e70)), 1.0, places=6)
+        sh_ex, sh_conf = classify_shadow_70d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(sh_ex, ExerciseKind.SHOULDER_PRESS)
+        self.assertGreater(sh_conf, 0.70)
+        summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
+        self.assertEqual(summ.sets[0].shadow_70d_exercise, ExerciseKind.SHOULDER_PRESS)
 
 
 if __name__ == "__main__":
