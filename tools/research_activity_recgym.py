@@ -84,10 +84,25 @@ def read_rows(stream,check_census=True):
                    "columns":fields,"identityColumn":idcol}
 
 
-def read_archive(path):
+def sha_file(path):
     h=hashlib.sha256()
     with path.open("rb") as f:
         for b in iter(lambda:f.read(1024*1024),b""):h.update(b)
+    return h.hexdigest()
+
+
+def read_csv(path):
+    if not 0<path.stat().st_size<=MAX_CSV:
+        raise ValueError("unexpected CSV size")
+    with path.open("r",encoding="utf-8-sig",newline="") as f:
+        streams,audit=read_rows(f)
+    audit.update(sourceFormat="csv",sourceSha256=sha_file(path),
+                 sourceBytes=path.stat().st_size,csvBytes=path.stat().st_size)
+    return streams,audit
+
+
+def read_archive(path):
+    digest=sha_file(path)
     with zipfile.ZipFile(path) as z:
         infos=[i for i in z.infolist() if i.filename.rsplit("/",1)[-1]=="RecGym.csv"]
         if len(infos)!=1 or not 0<infos[0].file_size<=MAX_CSV:
@@ -95,7 +110,8 @@ def read_archive(path):
         info=infos[0]
         with z.open(info,"r") as binary,io.TextIOWrapper(binary,encoding="utf-8-sig",newline="") as f:
             streams,audit=read_rows(f)
-        audit.update(archiveSha256=h.hexdigest(),archiveBytes=path.stat().st_size,
+        audit.update(sourceFormat="zip",sourceSha256=digest,sourceBytes=path.stat().st_size,
+                     archiveSha256=digest,archiveBytes=path.stat().st_size,
                      csvBytes=info.file_size,csvCRC32=f"{info.CRC:08x}")
     return streams,audit
 
@@ -243,8 +259,7 @@ def segment_metrics(rows,policy):
     return {**dict(n),"jointNameF1":2*n["correctSpans"]/max(1,n["truthSpans"]+n["predictedSpans"])}
 
 
-def evaluate(path):
-    streams,source=read_archive(path)
+def evaluate_streams(streams,source):
     train=[prepare(s) for s in streams if s["split"]=="train"]
     cal=[prepare(s) for s in streams if s["split"]=="cal"]
     reports={};models={};gates={}
@@ -270,6 +285,11 @@ def evaluate(path):
             "source":source,"trainPeople":6,"calibrationPeople":2,"testPeople":2,
             "labels":LABELS,"confusionColumns":[*LABELS,"@rejected"],
             "selectedFromCalibration":selected,"results":reports}
+
+
+def evaluate(path):
+    streams,source=read_csv(path) if path.suffix.lower()==".csv" else read_archive(path)
+    return evaluate_streams(streams,source)
 
 
 if __name__=="__main__":
