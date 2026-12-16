@@ -787,23 +787,29 @@ final class HistoryDatabase {
     func migrateLegacyJSON(at url: URL) throws {
         guard try metadata("legacy_json_imported") == nil else { return }
         guard FileManager.default.fileExists(atPath: url.path) else { return }
-        var rows: [V18Sample] = []
-        if FileManager.default.fileExists(atPath: url.path) {
-            let data = try Data(contentsOf: url)
-            do { rows = try decoder.decode([V18Sample].self, from: data) }
-            catch is DecodingError {
-                let backup = url.deletingPathExtension().appendingPathExtension("invalid-\(PersistenceDiagnostics.digest(data)).json")
-                if !FileManager.default.fileExists(atPath: backup.path) {
-                    try FileManager.default.copyItem(at: url, to: backup)
+        do {
+            try transaction {
+                try LegacyJSONArrayReader.forEachBatch(V18Sample.self, at: url) { rows in
+                    _ = try insert(rows)
                 }
-                // An unreadable file is not a completed migration. Keep it,
-                // allow raw BLE writes, and retry the legacy source on reopen.
-                return
+                try setMetadata("legacy_json_imported", value: "1")
             }
-        }
-        try transaction {
-            _ = try insert(rows)
-            try setMetadata("legacy_json_imported", value: "1")
+        } catch let error as LegacyJSONArrayReader.Failure {
+            // Even a malformed final record rolls back every batch and leaves
+            // the migration marker unset. Hash the source without loading it.
+            let digest = try PersistenceDiagnostics.fileRecord(url, relativePath: url.lastPathComponent).sha256
+            let prefix: String
+            switch error {
+            case .malformed: prefix = "invalid-"
+            case .oversizedRecord: prefix = "oversized-"
+            }
+            let backup = url.deletingPathExtension().appendingPathExtension(prefix + digest + ".json")
+            if !FileManager.default.fileExists(atPath: backup.path) {
+                try FileManager.default.copyItem(at: url, to: backup)
+            }
+            // Keep original evidence and allow raw BLE writes. Retry on
+            // reopen; an unsupported record is never marked as imported.
+            return
         }
     }
 
