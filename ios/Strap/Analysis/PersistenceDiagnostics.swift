@@ -296,7 +296,8 @@ enum PersistenceDiagnostics {
                       fullBackup: Bool = false,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
-                      report: (Stage) -> Void = { _ in }) throws -> URL {
+                      report: (Stage) -> Void = { _ in },
+                      packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
         func checkCancellation() throws {
             if cancellation?.isCancelled == true { throw CancellationError() }
             try requireMemoryHeadroom(availableMemoryBytes())
@@ -445,6 +446,15 @@ enum PersistenceDiagnostics {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(manifest).write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
+        // Automatic backups store the staged tree incrementally instead of zipping it.
+        if let packager {
+            try checkCancellation()
+            journal.update("packaging", files: 0, force: true)
+            report(.packaging)
+            let published = try packager(folder, manifest)
+            outcome = "completed"
+            return published
+        }
         let destination = destinationDirectory.appendingPathComponent(folder.lastPathComponent + ".zip")
         do {
             try checkCancellation()

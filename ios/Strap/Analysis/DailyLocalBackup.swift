@@ -1,7 +1,7 @@
 import Foundation
 
 /// Opportunistic local backups: never promise precise background scheduling.
-/// Existing WAL-safe snapshot/manifest and verified restore pipeline are reused.
+/// Existing WAL-safe snapshot and manifest are reused; storage is incremental.
 actor DailyLocalBackup {
     static let shared = DailyLocalBackup()
     static let enabledKey = "strap.backup.daily.enabled"
@@ -50,7 +50,8 @@ actor DailyLocalBackup {
         let filtered = archives.filter {
             $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-")
         }
-        let newest = filtered.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }.max()
+        let newest = (filtered.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }
+                      + [Self.repository(in: directory).newestDate()].compactMap { $0 }).max()
         let recorded = defaults.object(forKey: Self.lastSuccessKey) as? Date
         let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
         guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return false }
@@ -75,41 +76,88 @@ actor DailyLocalBackup {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             let archives = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])
                 .filter { $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-") }
-            let newest = archives.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }.max()
+            let repository = Self.repository(in: directory)
+            let newest = (archives.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }
+                          + [repository.newestDate()].compactMap { $0 }).max()
             let recorded = UserDefaults.standard.object(forKey: Self.lastSuccessKey) as? Date
             let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
             guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return }
-            // An unverified archive must not count as the newest successful backup.
-            // Keep it in a hidden sibling directory until verification succeeds.
+            try Self.requireStagingSpace(support: support, documents: documents)
             let staging = directory.appendingPathComponent(".pending-" + UUID().uuidString, isDirectory: true)
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: staging) }
-            let output = try PersistenceDiagnostics.write(
+            _ = try PersistenceDiagnostics.write(
                 support: support, documents: documents, preferencesProvider: preferencesProvider,
-                destinationDirectory: staging, fullBackup: true)
-            let preview = try StrapBackup.inspect(output)
-            defer { try? fm.removeItem(at: preview.folder) }
-            try fm.moveItem(at: output, to: directory.appendingPathComponent(output.lastPathComponent))
-            let all = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])
-                .filter { $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-") }
-                .sorted {
-                    let a = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-                    let b = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-                    return a > b
-                }
-            // Never delete the newest verified backup, even when retention has expired.
+                destinationDirectory: staging, fullBackup: true,
+                packager: { folder, manifest in
+                    try Self.publishSnapshot(folder: folder, manifest: manifest, repository: repository, now: now)
+                })
+            var retentionError: Error?
             if let days = Self.retentionDays() {
                 let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
-                for old in all.dropFirst() {
-                    let created = (try? old.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantFuture
-                    if created < cutoff { try? fm.removeItem(at: old) }
-                }
+                do {
+                    // The newest snapshot is always kept, so older legacy ZIPs may expire.
+                    try repository.prune(olderThan: cutoff)
+                    for old in archives {
+                        let created = (try? old.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantFuture
+                        if created < cutoff { try? fm.removeItem(at: old) }
+                    }
+                } catch { retentionError = error }
             }
             UserDefaults.standard.set(now, forKey: Self.lastSuccessKey)
-            UserDefaults.standard.removeObject(forKey: Self.lastErrorKey)
+            if let retentionError {
+                UserDefaults.standard.set(retentionError.localizedDescription, forKey: Self.lastErrorKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.lastErrorKey)
+            }
         } catch {
             // A failed backup must not delete or modify existing archives.
             UserDefaults.standard.set(error.localizedDescription, forKey: Self.lastErrorKey)
         }
     }
+
+    static func repository(in directory: URL) -> ChunkedBackupRepository {
+        ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
+    }
+
+    /// Staging holds one temporary full copy of the source data.
+    private static func requireStagingSpace(support: URL, documents: URL) throws {
+        let fm = FileManager.default
+        var needed = ChunkedBackupRepository.defaultReserveBytes
+        var urls = ["", "-wal"].map { support.appendingPathComponent("strap-history-v18.sqlite" + $0) }
+        for folder in [documents.appendingPathComponent("captures"), support.appendingPathComponent("sleep-recovery")] {
+            urls += (fm.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey])?.allObjects as? [URL]) ?? []
+        }
+        for url in urls { needed += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        guard let free = ChunkedBackupRepository.freeBytes(support), free >= needed else {
+            throw ChunkedBackupRepository.Failure(message: "Not enough free storage for a backup. Existing backups are unchanged.")
+        }
+    }
+
+    /// Publishes exactly the files the manifest lists, after the same checksum
+    /// and preference validation that restore applies, then reads them back.
+    static func publishSnapshot(folder: URL, manifest: PersistenceDiagnostics.Manifest,
+                                repository: ChunkedBackupRepository, now: Date) throws -> URL {
+        let fm = FileManager.default
+        let listed = manifest.files.filter { !$0.path.hasPrefix("source-inventory/") }
+        let keep = Set(listed.map(\.path) + ["manifest.json"])
+        // Drop platform SQLite sidecars from the temporary staging tree.
+        if let entries = fm.enumerator(atPath: folder.path) {
+            for case let path as String in entries where !keep.contains(path) {
+                if entries.fileAttributes?[.type] as? FileAttributeType == .typeRegular {
+                    try fm.removeItem(at: folder.appendingPathComponent(path))
+                }
+            }
+        }
+        _ = try StrapBackup.validate(folder)
+        let files = listed.map { ChunkedBackupRepository.SourceFile(path: $0.path, expectedSHA256: $0.sha256) }
+            + [ChunkedBackupRepository.SourceFile(path: "manifest.json", expectedSHA256: nil)]
+        let id = try repository.commit(folder: folder, files: files, now: now).snapshot.id
+        do { try repository.verify(id) } catch {
+            try? repository.remove(id)
+            throw error
+        }
+        return repository.root.appendingPathComponent("snapshots/" + id + ".json")
+    }
+
 }
