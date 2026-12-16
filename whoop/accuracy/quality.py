@@ -62,6 +62,8 @@ class QualityReport:
     spo2_candidate_readings: int = 0
     spo2_saturated_count: int = 0
     spo2_diagnostic_count: int = 0
+    motion_contaminated_optical_seconds: int = 0
+    reliable_optical_seconds: int = 0
 
 
 class SensorQualityMonitor:
@@ -190,6 +192,20 @@ class SensorQualityMonitor:
         spo2_readings = sum(1 for s in sorted_samples if s.spo2_candidate_status == "pct")
         spo2_sat = sum(1 for s in sorted_samples if s.spo2_candidate_status == "saturated")
         spo2_diag = sum(1 for s in sorted_samples if s.spo2_candidate_status == "diagnostic")
+        motion_contam_opt = sum(
+            1 for s in sorted_samples
+            if s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g) and s.dynamic_accel_g > 0.10
+            and (
+                (s.optical_quality_raw is not None and s.optical_quality_raw < 120)
+                or (s.available_psnr_a is not None and s.available_psnr_a <= 5)
+                or s.optical_saturated is True
+            )
+        )
+        reliable_opt = sum(
+            1 for s in sorted_samples
+            if s.optical_saturated is False
+            or (s.optical_quality_raw is not None and s.optical_quality_raw >= 120 and s.optical_saturated is not True)
+        )
 
         # Diagnostic state determination
         if total_samples < 60:
@@ -217,6 +233,8 @@ class SensorQualityMonitor:
             issues.append(f"Detected {gaps_gt_5s} data gaps exceeding 5 seconds (max gap: {max_gap:.1f}s).")
         if telemetry.optical.saturated_seconds > 0:
             issues.append(f"Optical saturation detected across {telemetry.optical.saturated_seconds} seconds.")
+        if motion_contam_opt > 0:
+            issues.append(f"Motion-contaminated optical PPG detected in {motion_contam_opt} seconds.")
 
         flat_pct = (
             round(telemetry.orientation.stationary_flat_fraction * 100.0, 2)
@@ -256,4 +274,6 @@ class SensorQualityMonitor:
             spo2_candidate_readings=spo2_readings,
             spo2_saturated_count=spo2_sat,
             spo2_diagnostic_count=spo2_diag,
+            motion_contaminated_optical_seconds=motion_contam_opt,
+            reliable_optical_seconds=reliable_opt,
         )

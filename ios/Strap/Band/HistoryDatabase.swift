@@ -1980,6 +1980,54 @@ final class HistoryDatabase {
         guard bindStatus == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
     }
 
+    private func advanceFirmwareSummaryBackfill(source: String, cutoff: Int64, latest: Int64) throws {
+        let key = "firmware_summary_backfill_v1:" + source
+        let checkpoint = try metadata(key)
+        if checkpoint == "done" { return }
+        let upper = min(checkpoint.flatMap { Int64($0) } ?? latest, latest)
+        guard upper >= cutoff else {
+            try transaction { try setMetadata(key, value: "done") }
+            return
+        }
+        try transaction {
+            let st = try prepare("""
+                WITH selected_seconds AS (
+                    SELECT DISTINCT epoch FROM revision_evidence
+                    WHERE source = ? AND revision = 22 AND epoch BETWEEN ? AND ?
+                    ORDER BY epoch DESC LIMIT 1024
+                )
+                SELECT r.epoch, r.payload FROM selected_seconds s
+                JOIN revision_evidence r ON r.source = ? AND r.revision = 22 AND r.epoch = s.epoch
+                ORDER BY r.epoch DESC, r.subsec DESC, r.sequence DESC, r.payload
+                """)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, upper) == SQLITE_OK,
+                  sqlite3_bind_text(st, 4, source, -1, transient) == SQLITE_OK else { throw failure() }
+            var earliest: Int64?
+            var distinctSeconds = 0
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                if earliest != epoch { distinctSeconds += 1; earliest = epoch }
+                let bytes = [UInt8](try blob(st, column: 1))
+                if let v22 = Gen5V22Record.decode(bytes) {
+                    try upsertFirmwareSecondSummary(source: source, record: v22)
+                }
+            }
+            let next: String
+            if distinctSeconds == 1024, let earliest, earliest > cutoff {
+                next = String(earliest - 1)
+            } else {
+                next = "done"
+            }
+            try setMetadata(key, value: next)
+        }
+    }
+
     func queryFirmwareSecondSummaries(
         source: String,
         maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
@@ -1987,14 +2035,17 @@ final class HistoryDatabase {
     ) throws -> [FirmwareSecondSummary] {
         guard !source.isEmpty else { return [] }
         let cappedLimit = max(1, min(limit, 259_200))
-        let latestSt = try prepare("SELECT MAX(unix) FROM firmware_second_summary WHERE source = ?")
-        defer { sqlite3_finalize(latestSt) }
-        guard sqlite3_bind_text(latestSt, 1, source, -1, transient) == SQLITE_OK,
-              sqlite3_step(latestSt) == SQLITE_ROW else { return [] }
-        guard sqlite3_column_type(latestSt, 0) != SQLITE_NULL else { return [] }
-        let latest = sqlite3_column_int64(latestSt, 0)
+        guard let latestRaw = try revisionEvidenceLatest(source: source, revision: 22),
+              latestRaw.isFinite, latestRaw >= 0, latestRaw < Double(UInt32.max) + 1 else {
+            return []
+        }
+        let latest = Int64(latestRaw)
+        let retainedAge = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
         let age = Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds)))
         let cutoff = max(0, latest - age)
+        if sqlite3_db_readonly(db, "main") == 0 {
+            try advanceFirmwareSummaryBackfill(source: source, cutoff: max(0, latest - retainedAge), latest: latest)
+        }
 
         let st = try prepare("""
             SELECT payload FROM firmware_second_summary

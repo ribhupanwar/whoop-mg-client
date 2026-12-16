@@ -1,0 +1,187 @@
+"""Tests for continuous automatic workout intelligence, gym sets/reps, and quality checks."""
+
+import math
+import statistics
+import unittest
+
+from whoop.accuracy.quality import SensorQualityMonitor
+from whoop.continuous_activity_intelligence import (
+    MotionSourceProvenance,
+    R21SecondSummary,
+    SportKind,
+    _provenance_step_rate_spm,
+    detect_continuous_workouts,
+)
+from whoop.gym_exercise_intelligence import (
+    ExerciseKind,
+    analyze_gym_session,
+    classify_exercise_window,
+)
+from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
+
+AUX_OFFSETS = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+
+
+def _v18(
+    unix: int,
+    *,
+    hr: int = 62,
+    dyn: float = 0.01,
+    gx: float = 0.0,
+    gy: float = 0.0,
+    gz: float = 1.0,
+    steps: int = 0,
+    gait: int = 0,
+    sw_override: int = 0,
+    opt_q: int = 210,
+    spectral_bin: int = 0,
+    psnr_a: int = 20,
+    status0: int = 0,
+) -> V18Sample:
+    raw = {24: 0, 26: 0, 27: 0, 30: 0, 31: 0, 32: opt_q, 53: 0, 54: 0, 56: sw_override, 97: spectral_bin, 98: 64, 99: 64}
+    return V18Sample(
+        header=RecordHeader(version=18, flags=0x80, record_index=unix, unix=unix, subsec_q15=0),
+        heart_rate=hr,
+        rr_intervals_ms=[int(round(60000 / max(40, hr)))],
+        dynamic_accel_g=dyn,
+        gravity_g=(gx, gy, gz),
+        step_motion_counter=steps,
+        activity_class=gait,
+        skin_temp_c=34.0,
+        psnr_a=psnr_a,
+        psnr_b=20,
+        status_word=status0,
+        status_word_1=1,
+        status_word_2=2,
+        auxiliary_diagnostic_bytes=tuple(raw[k] for k in AUX_OFFSETS),
+    )
+
+
+def _synth_gym_wave(seconds: float, hz: float, rep_hz: float, gx_dc: float, gy_dc: float, gz_dc: float, ax_amp: float, ay_amp: float, az_amp: float, gyro_amp_dps: float):
+    n = int(round(seconds * hz))
+    ax, ay, az, gx, gy, gz = [], [], [], [], [], []
+    w = 2.0 * math.pi * rep_hz
+    for i in range(n):
+        t = i / hz
+        s = math.sin(w * t)
+        ax.append(gx_dc + ax_amp * s)
+        ay.append(gy_dc + ay_amp * s)
+        az.append(gz_dc + az_amp * s)
+        gx.append(gyro_amp_dps * math.cos(w * t))
+        gy.append(0.3 * gyro_amp_dps * math.sin(w * t))
+        gz.append(0.2 * gyro_amp_dps * math.cos(w * t))
+    return ax, ay, az, gx, gy, gz
+
+
+class TestContinuousAndGymIntelligence(unittest.TestCase):
+    def test_step_provenance_switch_does_not_fabricate_step_rate(self):
+        rows = [
+            _v18(t, steps=500 + t, sw_override=0) for t in range(10)
+        ] + [
+            _v18(10 + t, steps=5 + t, sw_override=0x10) for t in range(10)
+        ]
+        spm = _provenance_step_rate_spm(rows)
+        self.assertAlmostEqual(spm, 60.0, delta=1.0)
+
+    def test_daily_micro_burst_rejected_and_pause_resume_preserved(self):
+        # 60s daily burst surrounded by rest must yield 0 sessions
+        burst = [_v18(t, hr=62, dyn=0.01) for t in range(120)] + [
+            _v18(120 + t, hr=95, dyn=0.14, steps=t * 2, gait=1) for t in range(60)
+        ] + [_v18(180 + t, hr=64, dyn=0.01) for t in range(180)]
+        self.assertEqual(detect_continuous_workouts(burst, resting_hr=62.0), [])
+
+        # Walk (180s) -> 60s pause (stop light) -> Walk (180s) stays one continuous session with paused_seconds == 60
+        stream = []
+        steps = 0
+        for t in range(180):
+            if t % 2 == 0:
+                steps += 3
+            stream.append(_v18(1000 + t, hr=118, dyn=0.14, steps=steps, gait=1))
+        for t in range(60):
+            stream.append(_v18(1180 + t, hr=82, dyn=0.01, steps=steps, gait=0))
+        for t in range(180):
+            if t % 2 == 0:
+                steps += 3
+            stream.append(_v18(1240 + t, hr=122, dyn=0.14, steps=steps, gait=1))
+        for t in range(180):
+            stream.append(_v18(1420 + t, hr=62, dyn=0.01, steps=steps, gait=0))
+
+        sessions = detect_continuous_workouts(
+            stream,
+            [R21SecondSummary(unix=1000 + t, accel_rms_g=(0.14 if t < 180 or 240 <= t < 420 else 0.01), gyro_rms_dps=30.0) for t in range(600)],
+            resting_hr=62.0,
+        )
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].sport, SportKind.WALKING)
+        self.assertGreaterEqual(sessions[0].paused_seconds, 60)
+        self.assertEqual(sessions[0].provenance, MotionSourceProvenance.R21_PRIMARY)
+
+    def test_multi_sport_discrimination_and_r22_fallback(self):
+        # Cycling with R22 Tag-6 fallback (no R21)
+        xs = tuple([0] * 25)
+        ys = tuple([0] * 25)
+        zs = tuple(4096 if i % 2 == 0 else 4424 for i in range(25))  # 0.08g jerk
+        tag6 = V22Tag6WireFields(0, 0, (xs, ys, zs), (2, 1, 2), 0, 0, b"\x00\x00")
+        tag6_map = {2000 + t: tag6 for t in range(210)}
+        cyc = [_v18(2000 + t, hr=135, dyn=0.08, steps=10, gait=0, spectral_bin=120) for t in range(210)]
+        sessions = detect_continuous_workouts(cyc, r22_tag6_by_unix=tag6_map, resting_hr=60.0)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].sport, SportKind.CYCLING)
+        self.assertEqual(sessions[0].provenance, MotionSourceProvenance.R22_TAG6_FALLBACK)
+
+        # Running vs Rowing with R21
+        run_v18 = [_v18(3000 + t, hr=160, dyn=0.35, steps=t * 3, gait=2) for t in range(180)]
+        run_r21 = [R21SecondSummary(unix=3000 + t, accel_rms_g=0.35, gyro_rms_dps=110.0) for t in range(180)]
+        run_s = detect_continuous_workouts(run_v18, run_r21, resting_hr=60.0)
+        self.assertEqual(run_s[0].sport, SportKind.RUNNING)
+
+        row_tag6 = V22Tag6WireFields(0, 0, (xs, ys, zs), (14, 4, 2), 0, 0, b"\x00\x00")
+        row_v18 = [_v18(4000 + t, hr=138, dyn=0.16, steps=5, gait=0, spectral_bin=38) for t in range(180)]
+        row_r21 = [R21SecondSummary(unix=4000 + t, accel_rms_g=0.18, gyro_rms_dps=65.0) for t in range(180)]
+        row_s = detect_continuous_workouts(row_v18, row_r21, {4000 + t: row_tag6 for t in range(180)}, resting_hr=60.0)
+        self.assertEqual(row_s[0].sport, SportKind.ROWING)
+
+    def test_gym_exercise_classification_sets_rest_and_rep_counting(self):
+        # Verify distinct exercises: Shoulder Press, Bench Press, Bicep Curl, Squat, and Unknown rest
+        sp = _synth_gym_wave(20, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        bp = _synth_gym_wave(20, 50.0, 0.4, 0.15, 0.20, 0.92, 0.05, 0.05, 0.55, 22.0)
+        bc = _synth_gym_wave(20, 50.0, 0.4, 0.18, 0.55, 0.72, 0.05, 0.25, 0.25, 130.0)
+        sq = _synth_gym_wave(20, 50.0, 0.4, 0.20, 0.92, 0.20, 0.04, 0.30, 0.10, 8.0)
+
+        self.assertEqual(classify_exercise_window(*sp)[0], ExerciseKind.SHOULDER_PRESS)
+        self.assertEqual(classify_exercise_window(*bp)[0], ExerciseKind.BENCH_PRESS)
+        self.assertEqual(classify_exercise_window(*bc)[0], ExerciseKind.BICEP_CURL)
+        self.assertEqual(classify_exercise_window(*sq)[0], ExerciseKind.SQUAT)
+
+        quiet = _synth_gym_wave(15, 50.0, 0.4, 0.0, 0.0, 1.0, 0.005, 0.005, 0.005, 1.0)
+        self.assertEqual(classify_exercise_window(*quiet)[0], ExerciseKind.UNKNOWN)
+
+        # Two 6-rep Shoulder Press sets separated by 12s rest
+        set_ax, set_ay, set_az, set_gx, set_gy, set_gz = _synth_gym_wave(15.0, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        rest_ax, rest_ay, rest_az, rest_gx, rest_gy, rest_gz = _synth_gym_wave(15.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.004, 0.004, 0.004, 0.5)
+        ax = set_ax + rest_ax + set_ax
+        ay = set_ay + rest_ay + set_ay
+        az = set_az + rest_az + set_az
+        gx = set_gx + rest_gx + set_gx
+        gy = set_gy + rest_gy + set_gy
+        gz = set_gz + rest_gz + set_gz
+
+        summary = analyze_gym_session(ax, ay, az, gx, gy, gz, sample_rate_hz=50.0)
+        self.assertEqual(len(summary.sets), 2)
+        self.assertEqual(len(summary.rests), 1)
+        self.assertGreaterEqual(summary.rests[0].duration_seconds, 10.0)
+        self.assertEqual(summary.sets[0].exercise, ExerciseKind.SHOULDER_PRESS)
+        self.assertAlmostEqual(summary.total_reps, 12, delta=2)
+
+    def test_sensor_quality_flags_motion_contaminated_optical(self):
+        rows = [
+            _v18(100 + i, dyn=0.22, opt_q=80, psnr_a=3, status0=0x1000 if i == 0 else 0)
+            for i in range(65)
+        ]
+        rep = SensorQualityMonitor().assess_samples(rows)
+        self.assertEqual(rep.motion_contaminated_optical_seconds, 65)
+        self.assertTrue(any("Motion-contaminated optical PPG" in m for m in rep.issues))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -64,6 +64,18 @@ enum DataQuality {
                 total: fw.optical.nonSaturatedSeconds + fw.optical.saturatedSeconds,
                 reason: "inner[32] median: \(fw.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "n/a"); pSNR-A valid: \(fw.optical.validPSNRASeconds); saturated: \(fw.optical.saturatedSeconds)."
             ))
+            let contamCount = snapshot?.v18ByUnix.values.filter {
+                guard let g = $0.dynamicAccelG, g.isFinite, g > 0.10 else { return false }
+                return ($0.opticalQualityRaw ?? 255) < 120 || ($0.availablePSNRA ?? 99) <= 5 || $0.opticalSaturated == true
+            }.count ?? 0
+            if contamCount > 0 {
+                items.append(Item(
+                    name: "Motion-contaminated optical PPG",
+                    available: contamCount,
+                    total: max(fw.telemetry.uniqueSeconds, contamCount),
+                    reason: "\(contamCount)s had dynamic accel > 0.10 g paired with low optical quality or saturation."
+                ))
+            }
             items.append(Item(
                 name: "Step & orientation telemetry",
                 available: fw.steps.hardwareEDMPSeconds + fw.steps.softwareMLPOverrideSeconds,

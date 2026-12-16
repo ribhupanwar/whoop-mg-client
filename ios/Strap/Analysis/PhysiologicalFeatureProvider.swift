@@ -237,6 +237,8 @@ enum PhysiologicalFeatureProvider {
         var queuedRetainedChannelRaw: Bool? = nil
         var hasConflictingFrames: Bool = false
         var isOpticalRingCopyOfR26: Bool = false
+        var tag6AxisZeroCrossings: [Int]? = nil
+        var tag6PeakJerkG: Double? = nil
     }
 
     // Tag/subversion/channel are numeric wire identities, not wavelengths
@@ -306,6 +308,8 @@ enum PhysiologicalFeatureProvider {
             let ambiguous = (fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0)
                 + (queued?.firstAmbiguousIndex != nil ? 1 : 0)
             let isR26Copy = record.isOpticalRingCopyOfR26
+            let tag6 = record.tag6WireFields
+            let zeroCrossings = tag6?.axisZeroCrossings.map { [$0.x, $0.y, $0.z] }
             return V22SecondSummary(
                 unix: Int(record.header.unix), tag: record.tag,
                 hasKnownLayout: record.hasKnownLayout,
@@ -317,7 +321,9 @@ enum PhysiologicalFeatureProvider {
                 recordIndex: record.header.recordIndex, subsecQ15: record.header.subsecQ15,
                 embeddedUnixRaw: fields?.embeddedUnix,
                 queuedChannelRaw: queued?.channel, queuedRetainedChannelRaw: queued?.isRetainedChannel,
-                isOpticalRingCopyOfR26: isR26Copy
+                isOpticalRingCopyOfR26: isR26Copy,
+                tag6AxisZeroCrossings: zeroCrossings,
+                tag6PeakJerkG: tag6?.dynamicAccelPeakJerkG
             )
         }
 
@@ -558,6 +564,8 @@ enum PhysiologicalFeatureProvider {
         var stationaryFlatFraction: Double? = nil
         var softwareMLPStepOverrideFraction: Double? = nil
         var spectralHarmonicMedianCPM: Double? = nil
+        var axisZeroCrossings: [Int]? = nil
+        var tag6PeakJerkG: Double? = nil
     }
 
     struct LiveMeasurementFeatureQuery: Equatable {
@@ -1075,6 +1083,15 @@ enum PhysiologicalFeatureProvider {
             let swOverrideFrac: Double? = totalProvSeconds > 0
                 ? Double(telemetry.steps.softwareMLPOverrideSeconds) / Double(totalProvSeconds)
                 : nil
+            let tag6Rows = range.compactMap { v22ByUnix[$0] }
+            let zcRows = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
+            let meanZC: [Int]? = zcRows.isEmpty ? nil : [
+                zcRows.map { $0[0] }.reduce(0, +) / zcRows.count,
+                zcRows.map { $0[1] }.reduce(0, +) / zcRows.count,
+                zcRows.map { $0[2] }.reduce(0, +) / zcRows.count
+            ]
+            let tag6Jerks = tag6Rows.compactMap(\.tag6PeakJerkG)
+            let meanTag6Jerk = tag6Jerks.isEmpty ? nil : Stats.mean(tag6Jerks)
 
             return ActivityFeatureQuery(
                 staleOrMismatched: false,
@@ -1125,7 +1142,9 @@ enum PhysiologicalFeatureProvider {
                 orientationChange5sCount: telemetry.orientation.orientationChange5sCount,
                 stationaryFlatFraction: telemetry.orientation.stationaryFlatFraction,
                 softwareMLPStepOverrideFraction: swOverrideFrac,
-                spectralHarmonicMedianCPM: telemetry.optical.medianSpectralPeakCPM
+                spectralHarmonicMedianCPM: telemetry.optical.medianSpectralPeakCPM,
+                axisZeroCrossings: meanZC,
+                tag6PeakJerkG: meanTag6Jerk
             )
         }
 

@@ -1,0 +1,346 @@
+"""Continuous automatic workout detection & multi-sport classification.
+
+Uses verified R21 100 Hz primary + R22 Tag-6 25 Hz fallback + R18 telemetry:
+- R21 accel RMS & gyro RMS
+- R22 Tag-6 dynamic peak jerk & X/Y/Z axis zero-crossings
+- R18 0x000b2574 5s orientation shifts & stationary flatness
+- Provenance-isolated EDMP / SW-MLP step rate (never bridges inner[56]&0x10 switches)
+- EDMP activity_class & inner[97] PPG motion-harmonic consistency (not rep count)
+- Hysteresis start/pause/resume/transition/end FSM with unknown-activity rejection
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+import math
+import statistics
+from typing import Iterable, Sequence
+
+from whoop.firmware_telemetry import evaluate_orientation_and_stillness
+from whoop.records import V18Sample, V22Tag6WireFields
+
+
+class SportKind(str, Enum):
+    WALKING = "walking"
+    RUNNING = "running"
+    CYCLING = "cycling"
+    ELLIPTICAL = "elliptical"
+    ROWING = "rowing"
+    STRENGTH_TRAINING = "strength_training"
+    STATIONARY_REST = "stationary_rest"
+    UNKNOWN = "unknown"
+
+
+class MotionSourceProvenance(str, Enum):
+    R21_PRIMARY = "r21_primary_100hz"
+    R22_TAG6_FALLBACK = "r22_tag6_25hz_fallback"
+    V18_ONLY = "v18_only"
+
+
+@dataclass(frozen=True)
+class R21SecondSummary:
+    unix: int
+    accel_rms_g: float
+    gyro_rms_dps: float
+
+
+@dataclass(frozen=True)
+class ContinuousWorkoutSession:
+    start_unix: int
+    end_unix: int
+    sport: SportKind
+    confidence: float
+    provenance: MotionSourceProvenance
+    mean_hr_bpm: float | None
+    mean_dyn_accel_g: float
+    step_delta: int
+    paused_seconds: int
+    orientation_changes: int
+    spectral_consistency_cpm: float | None
+
+
+def _provenance_step_rate_spm(samples: Sequence[V18Sample]) -> float:
+    """Compute step rate (spm) without bridging inner[56]&0x10 provenance switches."""
+    total_steps = 0
+    total_secs = 0
+    prev_step: int | None = None
+    prev_prov: str | None = None
+    for s in samples:
+        prov = s.step_source_provenance
+        cur = s.step_motion_counter
+        if prev_prov is not None and prov != prev_prov:
+            prev_step = cur
+            prev_prov = prov
+            continue
+        if cur is not None and cur >= 0:
+            if prev_step is not None:
+                total_steps += (cur - prev_step) if cur >= prev_step else cur
+                total_secs += 1
+            prev_step = cur
+        prev_prov = prov
+    return (total_steps / max(1, total_secs)) * 60.0 if total_secs > 0 else 0.0
+
+
+def _score_window(
+    window_v18: Sequence[V18Sample],
+    r21_by_unix: dict[int, R21SecondSummary],
+    tag6_by_unix: dict[int, V22Tag6WireFields],
+    resting_hr: float,
+) -> tuple[SportKind, float, MotionSourceProvenance, float, float, int, float | None]:
+    if not window_v18 or sum(1 for s in window_v18 if s.wearing) < max(1, len(window_v18) // 2):
+        return SportKind.UNKNOWN, 0.0, MotionSourceProvenance.V18_ONLY, 0.0, 0.0, 0, None
+
+    r21_rows = [r21_by_unix[s.unix] for s in window_v18 if s.unix in r21_by_unix]
+    tag6_rows = [tag6_by_unix[s.unix] for s in window_v18 if s.unix in tag6_by_unix]
+    if r21_rows:
+        prov = MotionSourceProvenance.R21_PRIMARY
+        mean_accel = statistics.fmean(r.accel_rms_g for r in r21_rows)
+        mean_gyro = statistics.fmean(r.gyro_rms_dps for r in r21_rows)
+    elif tag6_rows:
+        prov = MotionSourceProvenance.R22_TAG6_FALLBACK
+        jerks = [j for r in tag6_rows if (j := r.dynamic_accel_peak_jerk_g) is not None]
+        mean_accel = statistics.fmean(jerks) if jerks else 0.0
+        mean_gyro = 0.0
+    else:
+        prov = MotionSourceProvenance.V18_ONLY
+        acc = [s.dynamic_accel_g for s in window_v18 if s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g)]
+        mean_accel = statistics.fmean(acc) if acc else 0.0
+        mean_gyro = 0.0
+
+    hrs = [float(s.heart_rate) for s in window_v18 if 35 <= s.heart_rate <= 220]
+    mean_hr = statistics.fmean(hrs) if hrs else resting_hr
+    hr_lift = mean_hr - resting_hr
+
+    orient = evaluate_orientation_and_stillness(list(window_v18))
+    flat_frac = orient.stationary_flat_fraction or 0.0
+    orient_changes = orient.orientation_change_5s_count
+
+    step_spm = _provenance_step_rate_spm(window_v18)
+    walk_frac = sum(1 for s in window_v18 if s.activity_class == 1) / len(window_v18)
+    run_frac = sum(1 for s in window_v18 if s.activity_class == 2) / len(window_v18)
+    zc_means = [r.axis_zero_crossings for r in tag6_rows]
+    zc_x = statistics.fmean(z[0] for z in zc_means) if zc_means else 0.0
+    zc_z = statistics.fmean(z[2] for z in zc_means) if zc_means else 0.0
+
+    dyn_vals = [s.dynamic_accel_g for s in window_v18 if s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g)]
+    p90_dyn = sorted(dyn_vals)[min(len(dyn_vals) - 1, int(0.90 * len(dyn_vals)))] if dyn_vals else mean_accel
+    med_dyn = statistics.median(dyn_vals) if dyn_vals else mean_accel
+    burst_ratio = (p90_dyn - med_dyn) if dyn_vals else 0.0
+
+    cpms = [s.spectral_peak_cpm for s in window_v18 if s.spectral_peak_cpm is not None and s.spectral_peak_cpm > 0]
+    spectral_cpm = statistics.median(cpms) if cpms else None
+
+    # Optical saturation / severe motion contamination check prevents overconfident sport guessing on bad data
+    sat_frac = sum(1 for s in window_v18 if s.optical_saturated is True) / len(window_v18)
+    if sat_frac > 0.70 and mean_accel < 0.08:
+        return SportKind.UNKNOWN, 0.25, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+    # Stationary rest & sleep protection (very low acceleration + negligible steps is rest even during HR recovery)
+    if mean_accel < 0.03 and step_spm < 12.0:
+        return SportKind.STATIONARY_REST, 0.90, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+    if flat_frac >= 0.70 and mean_accel < 0.05 and step_spm < 12.0 and hr_lift < 20.0:
+        return SportKind.STATIONARY_REST, 0.92, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+    if (mean_accel < 0.05 and step_spm < 20.0 and mean_gyro < 18.0 and hr_lift < 22.0) or (
+        step_spm < 12.0 and orient_changes == 0 and hr_lift < 14.0 and mean_accel < 0.09
+    ):
+        return SportKind.STATIONARY_REST, 0.85, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+    # Ambiguous uncalibrated artifact check
+    if hr_lift < 10.0 and burst_ratio > 0.35 and orient_changes == 0 and step_spm < 5.0 and mean_gyro < 10.0:
+        return SportKind.UNKNOWN, 0.30, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+    scores: dict[SportKind, float] = {k: 0.0 for k in SportKind}
+
+    # Walking (requires real HR lift or corroborated gait+steps)
+    if 65.0 <= step_spm <= 136.0 and (hr_lift >= 12.0 or walk_frac >= 0.35):
+        scores[SportKind.WALKING] += 0.48
+    if walk_frac >= 0.35 and hr_lift >= 10.0:
+        scores[SportKind.WALKING] += 0.38
+    if 0.05 <= mean_accel <= 0.23 and run_frac < 0.15 and step_spm >= 50.0:
+        scores[SportKind.WALKING] += 0.20
+
+    # Running
+    if run_frac >= 0.25:
+        scores[SportKind.RUNNING] += 0.45
+    if step_spm >= 142.0:
+        scores[SportKind.RUNNING] += 0.42
+    if mean_accel >= 0.26 and step_spm >= 120.0:
+        scores[SportKind.RUNNING] += 0.24
+
+    # Cycling: steady HR elevation + steady handlebars (low step rate & low burstiness & low orient flips)
+    if hr_lift >= 20.0 and step_spm < 18.0 and burst_ratio < 0.08:
+        scores[SportKind.CYCLING] += 0.40
+    if 0.04 <= mean_accel <= 0.15 and burst_ratio < 0.08 and orient_changes <= 1:
+        scores[SportKind.CYCLING] += 0.34
+    if 10.0 <= mean_gyro <= 42.0 or (spectral_cpm is not None and 60.0 <= spectral_cpm <= 115.0 and step_spm < 18.0 and burst_ratio < 0.08):
+        scores[SportKind.CYCLING] += 0.26
+
+    # Elliptical: smooth bilateral swing without high impact jerk, elevated gyro + moderate steps/cadence
+    if 28.0 <= mean_gyro <= 95.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10:
+        scores[SportKind.ELLIPTICAL] += 0.44
+    if 85.0 <= step_spm <= 145.0 and run_frac < 0.10 and walk_frac < 0.40:
+        scores[SportKind.ELLIPTICAL] += 0.36
+    if spectral_cpm is not None and 95.0 <= spectral_cpm <= 150.0 and run_frac < 0.10:
+        scores[SportKind.ELLIPTICAL] += 0.18
+
+    # Rowing: rhythmic low-frequency stroke (~18..40 spm -> continuous cyclic gyro, low burstiness, near-zero steps)
+    if step_spm < 12.0 and mean_gyro >= 42.0 and 0.09 <= mean_accel <= 0.32 and burst_ratio < 0.08:
+        scores[SportKind.ROWING] += 0.48
+    if orient_changes <= 2 and burst_ratio < 0.08 and (zc_x > zc_z or (spectral_cpm is not None and 18.0 <= spectral_cpm <= 46.0)):
+        scores[SportKind.ROWING] += 0.38
+    if hr_lift >= 18.0 and step_spm < 12.0 and burst_ratio < 0.08:
+        scores[SportKind.ROWING] += 0.16
+
+    # Strength training: intermittent set/rest bouts (burst_ratio or orient flips) with low step count
+    if step_spm < 28.0 and (orient_changes >= 2 or burst_ratio >= 0.08):
+        scores[SportKind.STRENGTH_TRAINING] += 0.54
+    if mean_gyro >= 18.0 and step_spm < 28.0 and walk_frac < 0.20 and (orient_changes >= 1 or burst_ratio >= 0.08):
+        scores[SportKind.STRENGTH_TRAINING] += 0.28
+    if 0.06 <= p90_dyn <= 0.45 and hr_lift >= 12.0 and step_spm < 28.0:
+        scores[SportKind.STRENGTH_TRAINING] += 0.22
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    top_kind, top_score = ranked[0]
+    second_score = ranked[1][1]
+    margin = top_score - second_score
+    if top_score < 0.55 or margin < 0.08:
+        return SportKind.UNKNOWN, min(0.49, top_score), prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+    return top_kind, min(0.99, top_score), prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+
+def detect_continuous_workouts(
+    samples: Iterable[V18Sample],
+    r21_summaries: Iterable[R21SecondSummary] = (),
+    r22_tag6_by_unix: dict[int, V22Tag6WireFields] | None = None,
+    *,
+    resting_hr: float = 62.0,
+    min_duration_s: int = 120,
+    max_pause_s: int = 90,
+) -> list[ContinuousWorkoutSession]:
+    """Stateful continuous workout onset, pause/resume, transition, and end detector."""
+    by_unix: dict[int, V18Sample] = {}
+    for s in samples:
+        prev = by_unix.get(s.unix)
+        if prev is None or s.header.record_index >= prev.header.record_index:
+            by_unix[s.unix] = s
+    ordered = [by_unix[u] for u in sorted(by_unix)]
+    if len(ordered) < min_duration_s:
+        return []
+
+    r21_map = {r.unix: r for r in r21_summaries}
+    tag6_map = r22_tag6_by_unix or {}
+
+    step_s = 30
+    win_s = 30
+    windows = []
+    idx = 0
+    while idx < len(ordered):
+        start_u = ordered[idx].unix
+        w = [s for s in ordered[idx : idx + win_s] if s.unix - start_u < win_s]
+        if len(w) >= 20:
+            kind, conf, prov, mhr, macc, ocnt, scpm = _score_window(w, r21_map, tag6_map, resting_hr)
+            steps = 0
+            if len(w) >= 2:
+                s0 = w[0].step_motion_counter
+                s1 = w[-1].step_motion_counter
+                if s0 is not None and s1 is not None and s1 >= s0:
+                    steps = s1 - s0
+            windows.append((w[0].unix, w[-1].unix, kind, conf, prov, mhr, macc, steps, ocnt, scpm))
+        idx += step_s
+
+    sessions: list[ContinuousWorkoutSession] = []
+    active: list[tuple] = []
+    paused: list[tuple] = []
+    pending_shift: list[tuple] = []
+    bridged_pause_seconds = 0
+
+    def _flush() -> None:
+        nonlocal active, paused, pending_shift, bridged_pause_seconds
+        if not active:
+            paused = []
+            pending_shift = []
+            bridged_pause_seconds = 0
+            return
+        dur = active[-1][1] - active[0][0] + 1
+        if dur >= min_duration_s:
+            kinds = [row[2] for row in active if row[2] not in (SportKind.STATIONARY_REST, SportKind.UNKNOWN)]
+            dom = max(set(kinds), key=kinds.count) if kinds else SportKind.UNKNOWN
+            if dom != SportKind.UNKNOWN:
+                confs = [row[3] for row in active]
+                provs = [row[4] for row in active]
+                prov = (
+                    MotionSourceProvenance.R21_PRIMARY
+                    if MotionSourceProvenance.R21_PRIMARY in provs
+                    else (MotionSourceProvenance.R22_TAG6_FALLBACK if MotionSourceProvenance.R22_TAG6_FALLBACK in provs else MotionSourceProvenance.V18_ONLY)
+                )
+                sessions.append(
+                    ContinuousWorkoutSession(
+                        start_unix=active[0][0],
+                        end_unix=active[-1][1],
+                        sport=dom,
+                        confidence=round(statistics.fmean(confs), 3),
+                        provenance=prov,
+                        mean_hr_bpm=round(statistics.fmean(row[5] for row in active), 1),
+                        mean_dyn_accel_g=round(statistics.fmean(row[6] for row in active), 4),
+                        step_delta=sum(row[7] for row in active),
+                        paused_seconds=bridged_pause_seconds,
+                        orientation_changes=sum(row[8] for row in active),
+                        spectral_consistency_cpm=(
+                            round(statistics.median(c), 1)
+                            if (c := [row[9] for row in active if row[9] is not None])
+                            else None
+                        ),
+                    )
+                )
+        active = []
+        paused = []
+        pending_shift = []
+        bridged_pause_seconds = 0
+
+    onset_buf: list[tuple] = []
+    for row in windows:
+        kind = row[2]
+        is_rest_or_unknown = kind in (SportKind.STATIONARY_REST, SportKind.UNKNOWN)
+        if not active:
+            if not is_rest_or_unknown:
+                onset_buf.append(row)
+                if onset_buf[-1][1] - onset_buf[0][0] + 1 >= min_duration_s:
+                    active = list(onset_buf)
+                    onset_buf = []
+            else:
+                onset_buf = []
+            continue
+
+        # Already inside an active workout
+        if is_rest_or_unknown:
+            paused.append(row)
+            pause_span = paused[-1][1] - paused[0][0] + 1
+            if pause_span > max_pause_s:
+                _flush()
+            continue
+
+        # Resumed from short pause
+        if paused:
+            bridged_pause_seconds += sum(row_p[1] - row_p[0] + 1 for row_p in paused)
+            active.extend(paused)
+            paused = []
+
+        dom = active[0][2]
+        if kind != dom:
+            pending_shift.append(row)
+            shift_span = pending_shift[-1][1] - pending_shift[0][0] + 1
+            if shift_span >= min_duration_s:
+                _flush()
+                active = list(pending_shift)
+                pending_shift = []
+        else:
+            if pending_shift:
+                active.extend(pending_shift)
+                pending_shift = []
+            active.append(row)
+
+    _flush()
+    return sessions
