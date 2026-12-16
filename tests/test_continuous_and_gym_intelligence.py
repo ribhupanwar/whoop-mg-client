@@ -16,6 +16,7 @@ from whoop.gym_exercise_intelligence import (
     ExerciseKind,
     analyze_gym_session,
     classify_exercise_window,
+    embed_motion_window,
 )
 from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
 
@@ -257,6 +258,36 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             for t in range(240)
         ]
         self.assertEqual(detect_continuous_workouts(desk, resting_hr=62.0), [])
+
+    def test_independent_14d_embedding_and_low_strain_low_power_rejection(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        emb, dyn_rms, _, _ = embed_motion_window(*sp)
+        self.assertEqual(len(emb), 14)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in emb)), 1.0, places=6)
+        self.assertGreater(dyn_rms, 0.1)
+
+        # Chaotic non-periodic spikes scattered equally across axes must be rejected as UNKNOWN
+        n = 750
+        chaotic_ax = [0.15 + (0.65 if i % 47 == 0 else -0.02) for i in range(n)]
+        chaotic_ay = [0.90 + (0.65 if i % 31 == 0 else -0.02) for i in range(n)]
+        chaotic_az = [0.25 + (0.65 if i % 59 == 0 else -0.02) for i in range(n)]
+        chaotic_gx = [80.0 if i % 29 == 0 else 5.0 for i in range(n)]
+        self.assertEqual(classify_exercise_window(chaotic_ax, chaotic_ay, chaotic_az, chaotic_gx, chaotic_gx, chaotic_gx)[0], ExerciseKind.UNKNOWN)
+
+        # Low-strain (<103 bpm) AND low-power (<0.135g) non-IMU daily fidgeting rejects, while vigorous lifting (0.18g) detects
+        fidget = [_v18(9000 + t, hr=64, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(9180 + t, hr=99, dyn=0.115, steps=t // 15, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(360)
+        ]
+        self.assertEqual(detect_continuous_workouts(fidget, resting_hr=62.0), [])
+
+        lift = [_v18(10000 + t, hr=64, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(10180 + t, hr=98, dyn=0.18, steps=t // 12, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(360)
+        ]
+        lift_res = detect_continuous_workouts(lift, resting_hr=62.0)
+        self.assertEqual(len(lift_res), 1)
+        self.assertEqual(lift_res[0].sport, SportKind.STRENGTH_TRAINING)
 
 
 if __name__ == "__main__":

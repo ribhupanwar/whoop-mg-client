@@ -371,10 +371,11 @@ def detect_continuous_workouts(
                 net_active_s = max(0, ref_dur - bridged_pause_seconds)
                 low_drive_brief = (mean_hr_val - base_used) < 28.0 and step_delta_val < 80 and net_active_s < 300
                 low_hr_non_locomotor = (not has_imu) and mean_hr_val < 96.5 and step_delta_val < 120
+                low_strain_low_power = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_hr_val < 103.0 and statistics.fmean(row[6] for row in active) < 0.135
                 brief_household = (not has_imu) and net_active_s < 270 and (mean_hr_val - base_used) < 36.0
                 excess_pause_non_imu = (not has_imu) and bridged_pause_seconds > 0.30 * max(1, ref_dur)
                 confirm_u = max(refined_start, causal_confirm_u if causal_confirm_u is not None else active[0][1])
-                if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not brief_household and not excess_pause_non_imu:
+                if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not low_strain_low_power and not brief_household and not excess_pause_non_imu:
                     sessions.append(
                         ContinuousWorkoutSession(
                             start_unix=refined_start,

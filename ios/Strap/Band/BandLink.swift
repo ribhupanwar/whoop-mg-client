@@ -366,6 +366,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
     @Published private(set) var continuousActivityReport: PhysiologicalFeatureProvider.Snapshot.ContinuousActivityAndGymReport?
     @Published private(set) var persistedContinuousWorkouts: [ContinuousActivityIntelligence.ContinuousSession] = []
+    @Published private(set) var hasMoreContinuousWorkouts: Bool = false
     struct AssessmentIdentity: Equatable {
         let deviceID: String?
         let archiveRevision: Int
@@ -9153,7 +9154,33 @@ final class BandLink: NSObject, ObservableObject {
                 self.continuousActivityReport = continuousReport
                 if !allPersistedContinuous.isEmpty {
                     self.persistedContinuousWorkouts = allPersistedContinuous
+                    self.hasMoreContinuousWorkouts = allPersistedContinuous.count >= 128
                 }
+            }
+        }
+    }
+
+    func loadOlderContinuousWorkoutsPage(limit: Int = 64) {
+        guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
+        let oldestStart = persistedContinuousWorkouts.map(\.startUnix).min()
+        let clampedLimit = max(1, min(256, limit))
+        let dbURL = archiveWriter.databaseURL
+        analysisQueue.async(qos: .utility) { [weak self] in
+            guard let db = try? HistoryDatabase(url: dbURL),
+                  let page = try? db.queryContinuousWorkouts(source: deviceID, beforeStartUnix: oldestStart, limit: clampedLimit) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !page.isEmpty else {
+                    self?.hasMoreContinuousWorkouts = false
+                    return
+                }
+                var byStart: [Int: ContinuousActivityIntelligence.ContinuousSession] = Dictionary(
+                    uniqueKeysWithValues: self.persistedContinuousWorkouts.map { ($0.startUnix, $0) }
+                )
+                for row in page { byStart[row.startUnix] = row }
+                self.persistedContinuousWorkouts = byStart.values.sorted { $0.startUnix < $1.startUnix }
+                self.hasMoreContinuousWorkouts = page.count >= clampedLimit
             }
         }
     }

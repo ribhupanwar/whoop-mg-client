@@ -63,10 +63,17 @@ struct FirmwareImageLabView: View {
                             informationRow("5s orient shifts (0xb2574)", value: "\(summary.telemetry.orientation.orientationChange5sCount)")
                             informationRow("Shadow vitals", value: "Resp \(summary.shadowVitals.respiratoryEligibleSeconds)s · SpO₂ \(summary.shadowVitals.spo2CandidateReadings)c")
                             if let cont = store.band.continuousActivityReport {
-                                informationRow("Auto workouts", value: "\(cont.continuousSessions.count) detected (\(cont.continuousSessions.first?.sport.rawValue ?? "none"))")
+                                informationRow("Auto workouts", value: "\(cont.continuousSessions.count) live · \(store.band.persistedContinuousWorkouts.count) saved (\(cont.continuousSessions.first?.sport.rawValue ?? "none"))")
                                 if let gym = cont.gymSummary, !gym.sets.isEmpty {
                                     informationRow("Shadow gym sets", value: "\(gym.sets.count) sets · \(gym.totalReps) reps (\(gym.sets.first?.exercise.rawValue ?? "unknown"))")
                                 }
+                            }
+                            if store.band.hasMoreContinuousWorkouts {
+                                Button("Load older continuous workouts") {
+                                    store.band.loadOlderContinuousWorkoutsPage(limit: 64)
+                                }
+                                .font(StrapTypography.body(12, weight: .semibold))
+                                .foregroundStyle(Color.appAccent)
                             }
                         }
                     } else {

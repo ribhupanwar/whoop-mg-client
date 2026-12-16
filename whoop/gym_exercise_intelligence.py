@@ -31,21 +31,81 @@ class ExerciseKind(str, Enum):
     UNKNOWN = "unknown"
 
 
-# Normalized gravity-posture + dynamic-axis + gyro-energy prototypes:
-# [|mean_gx|, |mean_gy|, |mean_gz|, dyn_x_frac, dyn_y_frac, dyn_z_frac, gyro_norm]
-_PROTOTYPES: dict[ExerciseKind, tuple[float, ...]] = {
-    ExerciseKind.SHOULDER_PRESS:   (0.16, 0.90, 0.25, 0.02, 0.96, 0.02, 0.16),
-    ExerciseKind.CHEST_PRESS:      (0.25, 0.85, 0.35, 0.02, 0.02, 0.96, 0.16),
-    ExerciseKind.BENCH_PRESS:      (0.16, 0.22, 0.92, 0.02, 0.02, 0.96, 0.15),
-    ExerciseKind.SQUAT:            (0.20, 0.92, 0.20, 0.02, 0.90, 0.08, 0.06),
-    ExerciseKind.BICEP_CURL:       (0.18, 0.55, 0.72, 0.02, 0.49, 0.49, 0.92),
-    ExerciseKind.TRICEP_EXTENSION: (0.14, 0.80, 0.48, 0.04, 0.76, 0.20, 0.68),
-    ExerciseKind.DEADLIFT:         (0.22, 0.88, 0.38, 0.03, 0.68, 0.29, 0.06),
-    ExerciseKind.LUNGE:            (0.16, 0.95, 0.18, 0.24, 0.72, 0.04, 0.08),
-    ExerciseKind.DUMBBELL_ROW:     (0.36, 0.68, 0.62, 0.58, 0.24, 0.18, 0.24),
-    ExerciseKind.LATERAL_RAISE:    (0.76, 0.54, 0.28, 0.72, 0.20, 0.08, 0.48),
-    ExerciseKind.PUSH_UP:          (0.58, 0.18, 0.78, 0.06, 0.08, 0.86, 0.04),
-    ExerciseKind.PULL_UP:          (0.36, 0.90, 0.22, 0.10, 0.82, 0.08, 0.22),
+# Clean-room STRAP 14-D Multi-Centroid Embedding Classifier (independent of any external model weights):
+# 3 L2-normalized sub-centroids per exercise covering varied wrist tilt & tempo around nominal posture:
+# [|gx|, |gy|, |gz|, vx/vtot, vy/vtot, vz/vtot, gyro_ratio, grot_x, grot_y, grot_z, vert_score, lat_ratio, crest, coherence]
+def _l2_normalize(v: Sequence[float]) -> tuple[float, ...]:
+    norm = math.sqrt(sum(x * x for x in v))
+    if norm <= 1e-12:
+        return tuple(0.0 for _ in v)
+    return tuple(x / norm for x in v)
+
+
+_BASE_14D_CENTERS: dict[ExerciseKind, list[tuple[float, ...]]] = {
+    ExerciseKind.SHOULDER_PRESS: [
+        (0.16, 0.90, 0.25, 0.02, 0.96, 0.02, 0.25, 0.78, 0.14, 0.08, 0.82, 0.04, 0.56, 0.55),
+        (0.20, 0.86, 0.30, 0.06, 0.90, 0.04, 0.32, 0.72, 0.18, 0.10, 0.78, 0.10, 0.58, 0.45),
+        (0.12, 0.94, 0.18, 0.04, 0.92, 0.04, 0.22, 0.76, 0.16, 0.08, 0.88, 0.08, 0.55, 0.60),
+    ],
+    ExerciseKind.CHEST_PRESS: [
+        (0.25, 0.85, 0.35, 0.02, 0.02, 0.96, 0.26, 0.78, 0.14, 0.08, 0.75, 0.98, 0.56, 0.45),
+        (0.20, 0.82, 0.44, 0.06, 0.08, 0.86, 0.30, 0.74, 0.16, 0.10, 0.69, 0.92, 0.58, 0.40),
+        (0.30, 0.88, 0.26, 0.04, 0.06, 0.90, 0.22, 0.76, 0.16, 0.08, 0.81, 0.94, 0.55, 0.50),
+    ],
+    ExerciseKind.BENCH_PRESS: [
+        (0.16, 0.22, 0.92, 0.02, 0.02, 0.96, 0.25, 0.78, 0.14, 0.08, 0.15, 0.98, 0.56, 0.45),
+        (0.22, 0.28, 0.88, 0.06, 0.06, 0.88, 0.28, 0.74, 0.16, 0.10, 0.20, 0.94, 0.58, 0.42),
+        (0.12, 0.16, 0.96, 0.04, 0.04, 0.92, 0.22, 0.76, 0.16, 0.08, 0.10, 0.96, 0.55, 0.48),
+    ],
+    ExerciseKind.SQUAT: [
+        (0.20, 0.92, 0.20, 0.02, 0.90, 0.08, 0.14, 0.78, 0.14, 0.08, 0.86, 0.10, 0.56, 0.35),
+        (0.24, 0.88, 0.26, 0.06, 0.82, 0.12, 0.18, 0.72, 0.18, 0.10, 0.81, 0.18, 0.58, 0.32),
+        (0.14, 0.95, 0.15, 0.04, 0.88, 0.08, 0.10, 0.76, 0.16, 0.08, 0.90, 0.12, 0.55, 0.38),
+    ],
+    ExerciseKind.BICEP_CURL: [
+        (0.18, 0.55, 0.72, 0.02, 0.49, 0.49, 0.95, 0.78, 0.14, 0.08, 0.41, 0.51, 0.56, 0.65),
+        (0.22, 0.48, 0.78, 0.06, 0.40, 0.54, 0.98, 0.74, 0.16, 0.10, 0.35, 0.60, 0.58, 0.60),
+        (0.14, 0.62, 0.66, 0.04, 0.54, 0.42, 0.88, 0.76, 0.16, 0.08, 0.48, 0.46, 0.55, 0.70),
+    ],
+    ExerciseKind.TRICEP_EXTENSION: [
+        (0.14, 0.80, 0.48, 0.04, 0.76, 0.20, 0.86, 0.78, 0.14, 0.08, 0.66, 0.24, 0.56, 0.60),
+        (0.18, 0.76, 0.54, 0.08, 0.68, 0.24, 0.92, 0.74, 0.16, 0.10, 0.61, 0.32, 0.58, 0.55),
+        (0.12, 0.86, 0.40, 0.04, 0.82, 0.14, 0.80, 0.76, 0.16, 0.08, 0.73, 0.18, 0.55, 0.65),
+    ],
+    ExerciseKind.DEADLIFT: [
+        (0.22, 0.88, 0.38, 0.03, 0.68, 0.29, 0.12, 0.78, 0.14, 0.08, 0.75, 0.32, 0.56, 0.30),
+        (0.26, 0.82, 0.44, 0.06, 0.60, 0.34, 0.16, 0.72, 0.18, 0.10, 0.69, 0.40, 0.58, 0.28),
+        (0.18, 0.92, 0.32, 0.04, 0.74, 0.22, 0.10, 0.76, 0.16, 0.08, 0.80, 0.26, 0.55, 0.34),
+    ],
+    ExerciseKind.LUNGE: [
+        (0.16, 0.95, 0.18, 0.24, 0.72, 0.04, 0.15, 0.78, 0.14, 0.08, 0.88, 0.28, 0.56, 0.35),
+        (0.22, 0.90, 0.22, 0.30, 0.64, 0.06, 0.18, 0.72, 0.18, 0.10, 0.84, 0.36, 0.58, 0.32),
+        (0.12, 0.96, 0.14, 0.18, 0.78, 0.04, 0.12, 0.76, 0.16, 0.08, 0.91, 0.22, 0.55, 0.38),
+    ],
+    ExerciseKind.DUMBBELL_ROW: [
+        (0.36, 0.68, 0.62, 0.58, 0.24, 0.18, 0.40, 0.78, 0.14, 0.08, 0.53, 0.76, 0.56, 0.42),
+        (0.42, 0.62, 0.66, 0.52, 0.28, 0.20, 0.44, 0.74, 0.16, 0.10, 0.48, 0.72, 0.58, 0.40),
+        (0.30, 0.74, 0.56, 0.64, 0.20, 0.16, 0.34, 0.76, 0.16, 0.08, 0.59, 0.80, 0.55, 0.45),
+    ],
+    ExerciseKind.LATERAL_RAISE: [
+        (0.76, 0.54, 0.28, 0.72, 0.20, 0.08, 0.72, 0.78, 0.14, 0.08, 0.63, 0.80, 0.56, 0.55),
+        (0.70, 0.58, 0.34, 0.66, 0.24, 0.10, 0.78, 0.74, 0.16, 0.10, 0.62, 0.76, 0.58, 0.52),
+        (0.82, 0.48, 0.22, 0.76, 0.16, 0.08, 0.68, 0.76, 0.16, 0.08, 0.63, 0.84, 0.55, 0.58),
+    ],
+    ExerciseKind.PUSH_UP: [
+        (0.58, 0.18, 0.78, 0.06, 0.08, 0.86, 0.08, 0.78, 0.14, 0.08, 0.20, 0.92, 0.56, 0.25),
+        (0.52, 0.22, 0.82, 0.08, 0.10, 0.82, 0.12, 0.72, 0.18, 0.10, 0.20, 0.90, 0.58, 0.25),
+        (0.64, 0.14, 0.74, 0.08, 0.06, 0.86, 0.06, 0.76, 0.16, 0.08, 0.20, 0.94, 0.55, 0.25),
+    ],
+    ExerciseKind.PULL_UP: [
+        (0.36, 0.90, 0.22, 0.10, 0.82, 0.08, 0.36, 0.78, 0.14, 0.08, 0.84, 0.18, 0.56, 0.42),
+        (0.42, 0.86, 0.26, 0.14, 0.76, 0.10, 0.40, 0.74, 0.16, 0.10, 0.80, 0.24, 0.58, 0.40),
+        (0.30, 0.93, 0.18, 0.08, 0.86, 0.06, 0.32, 0.76, 0.16, 0.08, 0.88, 0.14, 0.55, 0.45),
+    ],
+}
+
+MULTI_CENTROIDS_14D: dict[ExerciseKind, tuple[tuple[float, ...], ...]] = {
+    k: tuple(_l2_normalize(c) for c in cs) for k, cs in _BASE_14D_CENTERS.items()
 }
 
 
@@ -81,6 +141,72 @@ def _cosine_sim(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / (na * nb) if na > 1e-9 and nb > 1e-9 else 0.0
 
 
+def embed_motion_window(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+) -> tuple[tuple[float, ...], float, float, float]:
+    """Compute STRAP's independent 14-D unit-norm kinematic embedding + (dyn_rms, gnorm, crest)."""
+    n = min(len(ax), len(ay), len(az))
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    vx = statistics.fmean(v * v for v in dx)
+    vy = statistics.fmean(v * v for v in dy)
+    vz = statistics.fmean(v * v for v in dz)
+    vtot = vx + vy + vz
+    dyn_rms = math.sqrt(max(0.0, vtot))
+    mags = [math.sqrt(dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i]) for i in range(n)]
+    max_dyn = max(mags) if mags else 0.0
+    crest = min(1.0, max_dyn / max(1e-6, 4.0 * dyn_rms)) if dyn_rms > 1e-6 else 0.0
+
+    gnorm = 0.0
+    grot = (0.78, 0.14, 0.08)
+    coherence = 0.35
+    if gx_dps and gy_dps and gz_dps:
+        m = min(n, len(gx_dps), len(gy_dps), len(gz_dps))
+        if m > 0:
+            gx2 = statistics.fmean(gx_dps[i] ** 2 for i in range(m))
+            gy2 = statistics.fmean(gy_dps[i] ** 2 for i in range(m))
+            gz2 = statistics.fmean(gz_dps[i] ** 2 for i in range(m))
+            gtot = gx2 + gy2 + gz2
+            grms = math.sqrt(max(0.0, gtot))
+            gnorm = min(1.0, grms / 140.0)
+            if gtot > 1e-6:
+                grot = (gx2 / gtot, gy2 / gtot, gz2 / gtot)
+            dom_a = dx[:m] if vx >= vy and vx >= vz else (dy[:m] if vy >= vz else dz[:m])
+            da_rms = math.sqrt(max(1e-9, statistics.fmean(v * v for v in dom_a)))
+            g0_rms = math.sqrt(max(1e-9, gx2))
+            if da_rms > 1e-6 and g0_rms > 1e-6:
+                # Phase shift between derivative (cos) & linear wave (sin) or in-phase RMS envelope coupling
+                coherence = min(1.0, statistics.fmean(abs(dom_a[i] * gx_dps[i]) for i in range(m)) / (da_rms * g0_rms))
+
+    if gy_dps is None and gnorm == 0.0 and vtot < 0.03:
+        gnorm = 0.08
+
+    raw = (
+        min(1.0, abs(mx)),
+        min(1.0, abs(my)),
+        min(1.0, abs(mz)),
+        vx / max(1e-9, vtot),
+        vy / max(1e-9, vtot),
+        vz / max(1e-9, vtot),
+        gnorm,
+        grot[0],
+        grot[1],
+        grot[2],
+        min(1.0, max(0.0, 0.5 + 0.5 * (abs(my) - abs(mz)))),
+        min(1.0, (vx + vz) / max(1e-9, vtot)),
+        crest,
+        coherence,
+    )
+    return _l2_normalize(raw), dyn_rms, gnorm, crest
+
+
 def classify_exercise_window(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -91,9 +217,13 @@ def classify_exercise_window(
     *,
     min_dynamic_g: float = 0.06,
 ) -> tuple[ExerciseKind, float]:
-    """Classify one active gym set window with explicit unknown-activity rejection."""
+    """Classify one active gym set window via STRAP unit-norm multi-centroid cosine similarity + unknown rejection."""
     n = min(len(ax), len(ay), len(az))
     if n < 20:
+        return ExerciseKind.UNKNOWN, 0.0
+
+    emb, dyn_rms, gnorm, crest = embed_motion_window(ax, ay, az, gx_dps, gy_dps, gz_dps)
+    if dyn_rms < min_dynamic_g:
         return ExerciseKind.UNKNOWN, 0.0
 
     mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
@@ -101,35 +231,19 @@ def classify_exercise_window(
     vy = statistics.fmean((ay[i] - my) ** 2 for i in range(n))
     vz = statistics.fmean((az[i] - mz) ** 2 for i in range(n))
     vtot = vx + vy + vz
-    if math.sqrt(vtot) < min_dynamic_g:
-        return ExerciseKind.UNKNOWN, 0.0
 
-    gnorm = 0.0
-    if gx_dps and gy_dps and gz_dps:
-        m = min(n, len(gx_dps), len(gy_dps), len(gz_dps))
-        if m > 0:
-            grms = math.sqrt(statistics.fmean(gx_dps[i] ** 2 + gy_dps[i] ** 2 + gz_dps[i] ** 2 for i in range(m)))
-            gnorm = min(1.0, grms / 140.0)
+    # Score class via max cosine similarity across each exercise's unit-norm sub-centroids
+    class_scores: list[tuple[ExerciseKind, float]] = []
+    for kind, protos in MULTI_CENTROIDS_14D.items():
+        best_c = max(sum(a * b for a, b in zip(emb, p)) for p in protos)
+        class_scores.append((kind, best_c))
+    class_scores.sort(key=lambda item: item[1], reverse=True)
+    best_kind, best_sim = class_scores[0]
 
-    if gy_dps is None and gnorm == 0.0 and vtot < 0.03:
-        gnorm = 0.08
-
-    vec = (
-        min(1.0, abs(mx)),
-        min(1.0, abs(my)),
-        min(1.0, abs(mz)),
-        vx / vtot,
-        vy / vtot,
-        vz / vtot,
-        gnorm,
-    )
-
-    scored = sorted(
-        ((kind, _cosine_sim(vec, proto)) for kind, proto in _PROTOTYPES.items()),
-        key=lambda item: item[1],
-        reverse=True,
-    )
-    best_kind, best_sim = scored[0]
+    # Reject sparse non-periodic chaotic impulse transients (periodic lifts have crest sqrt(2) ~= 1.41 <= 2.3x RMS -> normalized <= 0.58)
+    max_axis_frac = max(vx, vy, vz) / max(1e-9, vtot)
+    if crest >= 0.65 and max_axis_frac < 0.75:
+        return ExerciseKind.UNKNOWN, round(max(0.0, best_sim * 0.65), 3)
 
     # Kinematic confusion-pair disambiguation rules
     if best_kind in (ExerciseKind.SHOULDER_PRESS, ExerciseKind.SQUAT, ExerciseKind.PULL_UP, ExerciseKind.DEADLIFT, ExerciseKind.LUNGE) and vy >= 0.42 * vtot:
@@ -162,7 +276,7 @@ def classify_exercise_window(
         else:
             best_kind = ExerciseKind.DUMBBELL_ROW
 
-    if best_sim < 0.72:
+    if best_sim < 0.78:
         return ExerciseKind.UNKNOWN, round(best_sim, 3)
     return best_kind, round(min(0.99, best_sim), 3)
 

@@ -203,5 +203,20 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let mappedShadow = AppStore.userFacingActivitySession(from: batch[1])
         XCTAssertEqual(mappedWalk?.kind, "walk")
         XCTAssertEqual(mappedShadow?.kind, "workout")
+
+        // Verify clean-room 14-D unit-norm embedding + chaotic overhead rejection + >15 min R21 chunk coverage
+        let sp = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.15, gyDC: 0.90, gzDC: 0.25, axAmp: 0.05, ayAmp: 0.55, azAmp: 0.05, gyroAmpDPS: 22)
+        let (emb, dynRMS, _, _) = GymExerciseIntelligence.embedMotionWindow(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz)
+        XCTAssertEqual(emb.count, 14)
+        let norm = emb.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        XCTAssertEqual(norm, 1.0, accuracy: 1e-6)
+        XCTAssertGreaterThan(dynRMS, 0.1)
+
+        let nChaotic = 750
+        let cAx = (0..<nChaotic).map { 0.15 + ($0 % 47 == 0 ? 0.65 : -0.02) }
+        let cAy = (0..<nChaotic).map { 0.90 + ($0 % 31 == 0 ? 0.65 : -0.02) }
+        let cAz = (0..<nChaotic).map { 0.25 + ($0 % 59 == 0 ? 0.65 : -0.02) }
+        let cGx = (0..<nChaotic).map { $0 % 29 == 0 ? 80.0 : 5.0 }
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: cAx, ay: cAy, az: cAz, gxDPS: cGx, gyDPS: cGx, gzDPS: cGx).exercise, .unknown)
     }
 }

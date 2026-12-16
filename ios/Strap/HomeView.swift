@@ -1191,7 +1191,8 @@ struct HomeView: View {
             let kcal = store.activeKcal(for: session).map { " · \(Int($0.rounded())) kcal" } ?? ""
             let strainText = session.strain.map { " · Strain \(String(format: "%.1f", $0))" } ?? ""
             let key = "band-\(session.startUnix)"
-            let corrected = correctedLabels[key].flatMap(ActivityKind.init(rawValue:))
+            let corrected = store.userCorrectedActivityKind(for: session)
+                ?? correctedLabels[key].flatMap(ActivityKind.init(rawValue:))
             return ActivityRowModel(
                 id: key,
                 icon: corrected?.icon ?? ActivityIconRegistry.detectedIcon(session.kind),

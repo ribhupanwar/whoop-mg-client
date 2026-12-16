@@ -381,7 +381,17 @@ final class AppStore: ObservableObject {
 
     func userCorrectedActivityKind(for session: ActivitySession) -> ActivityKind? {
         let map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
-        return map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:))
+        if let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
+            return exact
+        }
+        // Preserve user labels across minor <= 60s retrospective boundary refinements
+        for (key, value) in map where key.hasPrefix("band-") {
+            if let ts = Int(key.dropFirst("band-".count)), abs(ts - session.startUnix) <= 60,
+               let kind = ActivityKind(rawValue: value) {
+                return kind
+            }
+        }
+        return nil
     }
 
     private func syncContinuousDetectedActivities() {

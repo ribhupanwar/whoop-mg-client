@@ -43,30 +43,129 @@ enum GymExerciseIntelligence {
         let totalReps: Int
     }
 
-    private static let prototypes: [ExerciseKind: [Double]] = [
-        .shoulderPress:   [0.16, 0.90, 0.25, 0.02, 0.96, 0.02, 0.16],
-        .chestPress:      [0.25, 0.85, 0.35, 0.02, 0.02, 0.96, 0.16],
-        .benchPress:      [0.16, 0.22, 0.92, 0.02, 0.02, 0.96, 0.15],
-        .squat:           [0.20, 0.92, 0.20, 0.02, 0.90, 0.08, 0.06],
-        .bicepCurl:       [0.18, 0.55, 0.72, 0.02, 0.49, 0.49, 0.92],
-        .tricepExtension: [0.14, 0.80, 0.48, 0.04, 0.76, 0.20, 0.68],
-        .deadlift:        [0.22, 0.88, 0.38, 0.03, 0.68, 0.29, 0.06],
-        .lunge:           [0.16, 0.95, 0.18, 0.24, 0.72, 0.04, 0.08],
-        .dumbbellRow:     [0.36, 0.68, 0.62, 0.58, 0.24, 0.18, 0.24],
-        .lateralRaise:    [0.76, 0.54, 0.28, 0.72, 0.20, 0.08, 0.48],
-        .pushUp:          [0.58, 0.18, 0.78, 0.06, 0.08, 0.86, 0.04],
-        .pullUp:          [0.36, 0.90, 0.22, 0.10, 0.82, 0.08, 0.22]
+    private static func l2Normalize(_ v: [Double]) -> [Double] {
+        let n = v.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        guard n > 1e-12 else { return [Double](repeating: 0, count: v.count) }
+        return v.map { $0 / n }
+    }
+
+    private static let baseCenters14D: [ExerciseKind: [[Double]]] = [
+        .shoulderPress: [
+            [0.16, 0.90, 0.25, 0.02, 0.96, 0.02, 0.25, 0.78, 0.14, 0.08, 0.82, 0.04, 0.56, 0.55],
+            [0.20, 0.86, 0.30, 0.06, 0.90, 0.04, 0.32, 0.72, 0.18, 0.10, 0.78, 0.10, 0.58, 0.45],
+            [0.12, 0.94, 0.18, 0.04, 0.92, 0.04, 0.22, 0.76, 0.16, 0.08, 0.88, 0.08, 0.55, 0.60],
+        ],
+        .chestPress: [
+            [0.25, 0.85, 0.35, 0.02, 0.02, 0.96, 0.26, 0.78, 0.14, 0.08, 0.75, 0.98, 0.56, 0.45],
+            [0.20, 0.82, 0.44, 0.06, 0.08, 0.86, 0.30, 0.74, 0.16, 0.10, 0.69, 0.92, 0.58, 0.40],
+            [0.30, 0.88, 0.26, 0.04, 0.06, 0.90, 0.22, 0.76, 0.16, 0.08, 0.81, 0.94, 0.55, 0.50],
+        ],
+        .benchPress: [
+            [0.16, 0.22, 0.92, 0.02, 0.02, 0.96, 0.25, 0.78, 0.14, 0.08, 0.15, 0.98, 0.56, 0.45],
+            [0.22, 0.28, 0.88, 0.06, 0.06, 0.88, 0.28, 0.74, 0.16, 0.10, 0.20, 0.94, 0.58, 0.42],
+            [0.12, 0.16, 0.96, 0.04, 0.04, 0.92, 0.22, 0.76, 0.16, 0.08, 0.10, 0.96, 0.55, 0.48],
+        ],
+        .squat: [
+            [0.20, 0.92, 0.20, 0.02, 0.90, 0.08, 0.14, 0.78, 0.14, 0.08, 0.86, 0.10, 0.56, 0.35],
+            [0.24, 0.88, 0.26, 0.06, 0.82, 0.12, 0.18, 0.72, 0.18, 0.10, 0.81, 0.18, 0.58, 0.32],
+            [0.14, 0.95, 0.15, 0.04, 0.88, 0.08, 0.10, 0.76, 0.16, 0.08, 0.90, 0.12, 0.55, 0.38],
+        ],
+        .bicepCurl: [
+            [0.18, 0.55, 0.72, 0.02, 0.49, 0.49, 0.95, 0.78, 0.14, 0.08, 0.41, 0.51, 0.56, 0.65],
+            [0.22, 0.48, 0.78, 0.06, 0.40, 0.54, 0.98, 0.74, 0.16, 0.10, 0.35, 0.60, 0.58, 0.60],
+            [0.14, 0.62, 0.66, 0.04, 0.54, 0.42, 0.88, 0.76, 0.16, 0.08, 0.48, 0.46, 0.55, 0.70],
+        ],
+        .tricepExtension: [
+            [0.14, 0.80, 0.48, 0.04, 0.76, 0.20, 0.86, 0.78, 0.14, 0.08, 0.66, 0.24, 0.56, 0.60],
+            [0.18, 0.76, 0.54, 0.08, 0.68, 0.24, 0.92, 0.74, 0.16, 0.10, 0.61, 0.32, 0.58, 0.55],
+            [0.12, 0.86, 0.40, 0.04, 0.82, 0.14, 0.80, 0.76, 0.16, 0.08, 0.73, 0.18, 0.55, 0.65],
+        ],
+        .deadlift: [
+            [0.22, 0.88, 0.38, 0.03, 0.68, 0.29, 0.12, 0.78, 0.14, 0.08, 0.75, 0.32, 0.56, 0.30],
+            [0.26, 0.82, 0.44, 0.06, 0.60, 0.34, 0.16, 0.72, 0.18, 0.10, 0.69, 0.40, 0.58, 0.28],
+            [0.18, 0.92, 0.32, 0.04, 0.74, 0.22, 0.10, 0.76, 0.16, 0.08, 0.80, 0.26, 0.55, 0.34],
+        ],
+        .lunge: [
+            [0.16, 0.95, 0.18, 0.24, 0.72, 0.04, 0.15, 0.78, 0.14, 0.08, 0.88, 0.28, 0.56, 0.35],
+            [0.22, 0.90, 0.22, 0.30, 0.64, 0.06, 0.18, 0.72, 0.18, 0.10, 0.84, 0.36, 0.58, 0.32],
+            [0.12, 0.96, 0.14, 0.18, 0.78, 0.04, 0.12, 0.76, 0.16, 0.08, 0.91, 0.22, 0.55, 0.38],
+        ],
+        .dumbbellRow: [
+            [0.36, 0.68, 0.62, 0.58, 0.24, 0.18, 0.40, 0.78, 0.14, 0.08, 0.53, 0.76, 0.56, 0.42],
+            [0.42, 0.62, 0.66, 0.52, 0.28, 0.20, 0.44, 0.74, 0.16, 0.10, 0.48, 0.72, 0.58, 0.40],
+            [0.30, 0.74, 0.56, 0.64, 0.20, 0.16, 0.34, 0.76, 0.16, 0.08, 0.59, 0.80, 0.55, 0.45],
+        ],
+        .lateralRaise: [
+            [0.76, 0.54, 0.28, 0.72, 0.20, 0.08, 0.72, 0.78, 0.14, 0.08, 0.63, 0.80, 0.56, 0.55],
+            [0.70, 0.58, 0.34, 0.66, 0.24, 0.10, 0.78, 0.74, 0.16, 0.10, 0.62, 0.76, 0.58, 0.52],
+            [0.82, 0.48, 0.22, 0.76, 0.16, 0.08, 0.68, 0.76, 0.16, 0.08, 0.63, 0.84, 0.55, 0.58],
+        ],
+        .pushUp: [
+            [0.58, 0.18, 0.78, 0.06, 0.08, 0.86, 0.08, 0.78, 0.14, 0.08, 0.20, 0.92, 0.56, 0.25],
+            [0.52, 0.22, 0.82, 0.08, 0.10, 0.82, 0.12, 0.72, 0.18, 0.10, 0.20, 0.90, 0.58, 0.25],
+            [0.64, 0.14, 0.74, 0.08, 0.06, 0.86, 0.06, 0.76, 0.16, 0.08, 0.20, 0.94, 0.55, 0.25],
+        ],
+        .pullUp: [
+            [0.36, 0.90, 0.22, 0.10, 0.82, 0.08, 0.36, 0.78, 0.14, 0.08, 0.84, 0.18, 0.56, 0.42],
+            [0.42, 0.86, 0.26, 0.14, 0.76, 0.10, 0.40, 0.74, 0.16, 0.10, 0.80, 0.24, 0.58, 0.40],
+            [0.30, 0.93, 0.18, 0.08, 0.86, 0.06, 0.32, 0.76, 0.16, 0.08, 0.88, 0.14, 0.55, 0.45],
+        ],
     ]
 
-    private static func cosine(_ a: [Double], _ b: [Double]) -> Double {
-        var dot = 0.0, na = 0.0, nb = 0.0
-        for (x, y) in zip(a, b) {
-            dot += x * y
-            na += x * x
-            nb += y * y
+    private static let multiCentroids14D: [ExerciseKind: [[Double]]] = baseCenters14D.mapValues { $0.map(l2Normalize) }
+
+    static func embedMotionWindow(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil
+    ) -> (embedding: [Double], dynRMS: Double, gnorm: Double, crest: Double) {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n > 0 else { return ([], 0, 0, 0) }
+        let mx = Stats.mean(Array(ax.prefix(n)))
+        let my = Stats.mean(Array(ay.prefix(n)))
+        let mz = Stats.mean(Array(az.prefix(n)))
+        let dx = (0..<n).map { ax[$0] - mx }
+        let dy = (0..<n).map { ay[$0] - my }
+        let dz = (0..<n).map { az[$0] - mz }
+        let vx = Stats.mean(dx.map { $0 * $0 })
+        let vy = Stats.mean(dy.map { $0 * $0 })
+        let vz = Stats.mean(dz.map { $0 * $0 })
+        let vtot = vx + vy + vz
+        let dynRMS = max(0.0, vtot).squareRoot()
+        let mags = (0..<n).map { (dx[$0] * dx[$0] + dy[$0] * dy[$0] + dz[$0] * dz[$0]).squareRoot() }
+        let maxDyn = mags.max() ?? 0.0
+        let crest = dynRMS > 1e-6 ? min(1.0, maxDyn / max(1e-6, 4.0 * dynRMS)) : 0.0
+
+        var gnorm = 0.0
+        var grot = (0.78, 0.14, 0.08)
+        var coherence = 0.35
+        if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+            let m = min(n, min(gx.count, min(gy.count, gz.count)))
+            if m > 0 {
+                let gx2 = Stats.mean((0..<m).map { gx[$0] * gx[$0] })
+                let gy2 = Stats.mean((0..<m).map { gy[$0] * gy[$0] })
+                let gz2 = Stats.mean((0..<m).map { gz[$0] * gz[$0] })
+                let gtot = gx2 + gy2 + gz2
+                gnorm = min(1.0, max(0.0, gtot).squareRoot() / 140.0)
+                if gtot > 1e-6 { grot = (gx2 / gtot, gy2 / gtot, gz2 / gtot) }
+                let domA = (vx >= vy && vx >= vz) ? dx : (vy >= vz ? dy : dz)
+                let daRMS = max(1e-9, Stats.mean((0..<m).map { domA[$0] * domA[$0] })).squareRoot()
+                let g0RMS = max(1e-9, gx2).squareRoot()
+                if daRMS > 1e-6 && g0RMS > 1e-6 {
+                    coherence = min(1.0, Stats.mean((0..<m).map { abs(domA[$0] * gx[$0]) }) / (daRMS * g0RMS))
+                }
+            }
         }
-        let denom = na.squareRoot() * nb.squareRoot()
-        return denom > 1e-9 ? dot / denom : 0.0
+        if gyDPS == nil && gnorm == 0.0 && vtot < 0.03 { gnorm = 0.08 }
+
+        let raw = [
+            min(1.0, abs(mx)), min(1.0, abs(my)), min(1.0, abs(mz)),
+            vx / max(1e-9, vtot), vy / max(1e-9, vtot), vz / max(1e-9, vtot),
+            gnorm, grot.0, grot.1, grot.2,
+            min(1.0, max(0.0, 0.5 + 0.5 * (abs(my) - abs(mz)))),
+            min(1.0, (vx + vz) / max(1e-9, vtot)),
+            crest, coherence,
+        ]
+        return (l2Normalize(raw), dynRMS, gnorm, crest)
     }
 
     static func classifyWindow(
@@ -76,6 +175,9 @@ enum GymExerciseIntelligence {
     ) -> (exercise: ExerciseKind, confidence: Double) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= 20 else { return (.unknown, 0) }
+        let (emb, dynRMS, gnorm, crest) = embedMotionWindow(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS)
+        guard dynRMS >= minDynamicG else { return (.unknown, 0) }
+
         let mx = Stats.mean(Array(ax.prefix(n)))
         let my = Stats.mean(Array(ay.prefix(n)))
         let mz = Stats.mean(Array(az.prefix(n)))
@@ -83,19 +185,17 @@ enum GymExerciseIntelligence {
         let vy = Stats.mean((0..<n).map { (ay[$0] - my) * (ay[$0] - my) })
         let vz = Stats.mean((0..<n).map { (az[$0] - mz) * (az[$0] - mz) })
         let vtot = vx + vy + vz
-        guard vtot.squareRoot() >= minDynamicG else { return (.unknown, 0) }
 
-        var gnorm = 0.0
-        if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
-            let m = min(n, min(gx.count, min(gy.count, gz.count)))
-            if m > 0 {
-                let grms = Stats.mean((0..<m).map { gx[$0]*gx[$0] + gy[$0]*gy[$0] + gz[$0]*gz[$0] }).squareRoot()
-                gnorm = min(1.0, grms / 140.0)
-            }
-        }
-        let vec = [min(1.0, abs(mx)), min(1.0, abs(my)), min(1.0, abs(mz)), vx / vtot, vy / vtot, vz / vtot, gnorm]
-        let scored = prototypes.map { ($0.key, cosine(vec, $0.value)) }.sorted { $0.1 > $1.1 }
+        let scored = multiCentroids14D.map { kind, protos in
+            let maxSim = protos.map { p in zip(emb, p).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            return (kind, maxSim)
+        }.sorted { $0.1 > $1.1 }
         var best = scored[0]
+
+        let maxAxisFrac = max(vx, max(vy, vz)) / max(1e-9, vtot)
+        if crest >= 0.65 && maxAxisFrac < 0.75 {
+            return (.unknown, max(0.0, best.1 * 0.65))
+        }
 
         if [.shoulderPress, .squat, .pullUp, .deadlift, .lunge].contains(best.0), vy >= 0.42 * vtot {
             let ySlice = ay.prefix(n)
@@ -123,7 +223,7 @@ enum GymExerciseIntelligence {
             best.0 = (abs(mx) >= 0.55 && gnorm >= 0.35) ? .lateralRaise : .dumbbellRow
         }
 
-        if best.1 < 0.72 { return (.unknown, best.1) }
+        if best.1 < 0.78 { return (.unknown, best.1) }
         return (best.0, min(0.99, best.1))
     }
 

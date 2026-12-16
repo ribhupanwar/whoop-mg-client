@@ -328,10 +328,11 @@ enum ContinuousActivityIntelligence {
             let minFrac = dominant == .strengthTraining ? 0.40 : 0.60
             let lowDriveBrief = (meanHRVal - baseUsed) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
             let lowHRNonLocomotor = !hasIMU && meanHRVal < 96.5 && stepDeltaVal < 120
+            let lowStrainLowPower = !hasIMU && dominant == .strengthTraining && meanHRVal < 103.0 && Stats.mean(active.map(\.eval.meanAccel)) < 0.135
             let briefHousehold = !hasIMU && netActiveS < 270 && (meanHRVal - baseUsed) < 36.0
             let excessPauseNonIMU = !hasIMU && Double(bridgedPauseSeconds) > 0.30 * Double(max(1, refDur))
             let confirmU = max(refStart, causalConfirmU ?? first.eval.endUnix)
-            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !briefHousehold && !excessPauseNonIMU else { return }
+            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !lowStrainLowPower && !briefHousehold && !excessPauseNonIMU else { return }
             sessions.append(ContinuousSession(
                 startUnix: refStart,
                 endUnix: refEnd,
