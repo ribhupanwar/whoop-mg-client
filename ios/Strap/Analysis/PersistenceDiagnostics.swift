@@ -116,6 +116,11 @@ enum PersistenceDiagnostics {
                           sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
     }
     // Explicit data keys only: never export arbitrary strap.* tokens/credentials.
+    // `strap.capture.sourceMap.v1` and `strap.capture.sourceOrder.v1` map local
+    // capture filenames to raw `CBPeripheral` UUID strings and are intentionally
+    // excluded so diagnostic plists/manifests never leak device identifiers;
+    // verified capture ownership travels privately inside `history.sqlite`
+    // (`capture_inventory`) during full-backup restore.
     static func permittedKey(_ key: String) -> Bool {
         let exact: Set<String> = [
             "strap.days.v1", "strap.capture.summary.v1", "strap.sleep.analysis.v1",
@@ -189,13 +194,17 @@ enum PersistenceDiagnostics {
             try record(legacy.lastPathComponent)
         } else { missing.append(legacy.lastPathComponent) }
         let captures = documents.appendingPathComponent("captures", isDirectory: true)
+        let resolvedCaptures = captures.resolvingSymlinksInPath().path
+        let capturesPrefix = resolvedCaptures.hasSuffix("/") ? resolvedCaptures : resolvedCaptures + "/"
         if let entries = fm.enumerator(at: captures, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
             for case let url as URL in entries {
                 try checkCancellation()
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
                       ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) else { continue }
-                let relative = "captures/" + String(url.path.dropFirst(captures.path.count + 1))
+                let resolvedURL = url.resolvingSymlinksInPath().path
+                guard resolvedURL.hasPrefix(capturesPrefix) else { continue }
+                let relative = "captures/" + String(resolvedURL.dropFirst(capturesPrefix.count))
                 let target = folder.appendingPathComponent(relative)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.copyItem(at: url, to: target)

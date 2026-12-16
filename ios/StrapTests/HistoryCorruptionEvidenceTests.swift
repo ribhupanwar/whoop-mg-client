@@ -197,4 +197,45 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
         XCTAssertEqual(try database.samples(from: base, through: base + 10).count, 3)
         XCTAssertEqual(try database.historySampleCount(), 3)
     }
+
+    func testSalvagePreservesVerifiedCaptureInventoryOwnershipWithoutDefaults() throws {
+        do {
+            let db = try HistoryDatabase(url: databaseURL)
+            try db.commit([sample(0), sample(1)])
+            try db.registerCaptureSource(filename: "owned-a.jsonl", source: "BAND-SALVAGE-A", confidence: "explicit_runtime")
+            try db.registerCaptureSource(filename: "owned-b.jsonl", source: "BAND-SALVAGE-B", confidence: "verified_payload_anchor")
+            try db.registerCaptureSource(filename: "unverified.jsonl", source: "BAND-UNVERIFIED", confidence: "unverified")
+        }
+        // Corrupt an unrelated index, not the entire file. The verified
+        // ownership table must remain readable in the quarantined evidence.
+        try damageIndexPage()
+
+        let outcome = try HistoryCorruptionRecovery.recover(databaseURL: databaseURL)
+        guard case .recovered(_, let restored) = outcome else {
+            return XCTFail("Expected corruption recovery")
+        }
+        XCTAssertEqual(restored, 2)
+        let rebuilt = try HistoryDatabase(url: databaseURL)
+        XCTAssertEqual(try rebuilt.attributedSource(forCapture: "owned-a.jsonl"), "BAND-SALVAGE-A")
+        XCTAssertEqual(try rebuilt.attributedSource(forCapture: "owned-b.jsonl"), "BAND-SALVAGE-B")
+        XCTAssertEqual(try rebuilt.captureInventoryEntry(filename: "owned-b.jsonl")?.sourceConfidence, "verified_payload_anchor")
+        XCTAssertNil(try rebuilt.attributedSource(forCapture: "unverified.jsonl"))
+        XCTAssertEqual(try rebuilt.historySampleCount(), 2)
+    }
+
+    func testCompletelyDestroyedInventoryDoesNotInventCaptureOwnership() throws {
+        do {
+            let db = try HistoryDatabase(url: databaseURL)
+            try db.registerCaptureSource(filename: "lost.jsonl", source: "BAND-LOST")
+        }
+        // A seven-byte replacement contains no SQLite pages or ownership.
+        let destroyed = Data("CORRUPT".utf8)
+        try destroyed.write(to: databaseURL)
+        guard case .recovered(let evidence, _) = try HistoryCorruptionRecovery.recover(databaseURL: databaseURL) else {
+            return XCTFail("Expected corruption recovery")
+        }
+        XCTAssertEqual(try Data(contentsOf: evidence), destroyed)
+        let rebuilt = try HistoryDatabase(url: databaseURL)
+        XCTAssertNil(try rebuilt.attributedSource(forCapture: "lost.jsonl"))
+    }
 }
