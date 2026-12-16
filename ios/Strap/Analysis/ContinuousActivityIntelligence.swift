@@ -147,7 +147,7 @@ enum ContinuousActivityIntelligence {
         }
         if (meanAccel < 0.03 && stepSPM < 12.0)
             || (flatFrac >= 0.70 && meanAccel < 0.05 && stepSPM < 12.0 && hrLift < 20.0)
-            || (meanAccel < 0.05 && stepSPM < 20.0 && meanGyro < 18.0 && hrLift < 22.0)
+            || (meanAccel < 0.05 && stepSPM < 20.0 && meanGyro < 18.0 && (hrLift < 26.0 || meanHR < 95.0))
             || (stepSPM < 12.0 && orientChanges == 0 && hrLift < 14.0 && meanAccel < 0.09) {
             return WindowEval(startUnix: s0, endUnix: s1, sport: .stationaryRest, confidence: 0.90,
                               provenance: prov, meanHR: meanHR, meanAccel: meanAccel,
@@ -164,8 +164,8 @@ enum ContinuousActivityIntelligence {
         if meanAccel >= 0.26 && stepSPM >= 120.0 { scores[.running, default: 0] += 0.24 }
 
         if hrLift >= 20.0 && stepSPM < 18.0 && burstRatio < 0.08 { scores[.cycling, default: 0] += 0.40 }
-        if (0.04...0.15).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 1 { scores[.cycling, default: 0] += 0.34 }
-        if (10.0...42.0).contains(meanGyro) || (spectralCPM.map { (60.0...115.0).contains($0) && stepSPM < 18.0 && burstRatio < 0.08 } ?? false) {
+        if (0.04...0.15).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 1 && stepSPM < 25.0 && walkFrac < 0.30 { scores[.cycling, default: 0] += 0.34 }
+        if ((10.0...42.0).contains(meanGyro) && stepSPM < 25.0 && walkFrac < 0.30) || (spectralCPM.map { (60.0...115.0).contains($0) && stepSPM < 18.0 && burstRatio < 0.08 } ?? false) {
             scores[.cycling, default: 0] += 0.26
         }
 
@@ -186,11 +186,15 @@ enum ContinuousActivityIntelligence {
             scores[.rowing, default: 0] += 0.38
         }
 
-        let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06 || meanGyro < 40.0
-        if stepSPM < 42.0 && (orientChanges >= 2 || burstRatio >= 0.08 || (meanAccel >= 0.16 && hrLift >= 15.0 && nonSmooth)) { scores[.strengthTraining, default: 0] += 0.54 }
+        let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06
+        if stepSPM < 42.0 && (
+            (meanAccel >= 0.11 && (hrLift >= 8.0 || orientChanges >= 2 || burstRatio >= 0.08))
+            || (meanAccel >= 0.065 && hrLift >= 13.0 && nonSmooth)
+            || (meanGyro >= 18.0 && (orientChanges >= 2 || burstRatio >= 0.08))
+        ) { scores[.strengthTraining, default: 0] += 0.54 }
         if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (orientChanges >= 1 || burstRatio >= 0.08) { scores[.strengthTraining, default: 0] += 0.28 }
-        if p90Dyn >= 0.06 && hrLift >= 14.0 && stepSPM < 42.0 { scores[.strengthTraining, default: 0] += 0.22 }
-        if meanAccel >= 0.065 && hrLift >= 26.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
+        if p90Dyn >= 0.075 && hrLift >= 12.0 && stepSPM < 42.0 { scores[.strengthTraining, default: 0] += 0.22 }
+        if meanAccel >= 0.065 && hrLift >= 23.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
 
         let ranked = scores.sorted { $0.value > $1.value }
         let top = ranked[0]
@@ -203,6 +207,20 @@ enum ContinuousActivityIntelligence {
         return WindowEval(startUnix: s0, endUnix: s1, sport: top.key, confidence: min(0.99, top.value),
                           provenance: prov, meanHR: meanHR, meanAccel: meanAccel,
                           orientationChanges: orientChanges, spectralCPM: spectralCPM)
+    }
+
+    private static func rollingBaselines(_ ordered: [V18Sample]) -> [Double?] {
+        var out: [Double?] = []
+        out.reserveCapacity(ordered.count)
+        var lo = 0
+        var hi = 0
+        for (i, s) in ordered.enumerated() {
+            while lo < i && ordered[lo].unix < s.unix - 900 { lo += 1 }
+            while hi < i && ordered[hi].unix <= s.unix - 180 { hi += 1 }
+            let hrs = ordered[lo..<hi].map(\.heartRate).filter { (35...220).contains($0) }.map(Double.init)
+            out.append(hrs.count >= 30 ? Stats.median(hrs) : nil)
+        }
+        return out
     }
 
     static func detect(
@@ -221,89 +239,112 @@ enum ContinuousActivityIntelligence {
         let ordered = dedup.keys.sorted().compactMap { dedup[$0] }
         guard ordered.count >= minimumDurationS else { return [] }
 
-        var windows: [WindowEval] = []
+        let rBases = rollingBaselines(ordered)
+        var posMap: [Int: Int] = [:]
+        for (i, s) in ordered.enumerated() { posMap[s.unix] = i }
+
+        let confirmS = min(75, minimumDurationS)
+        var windows: [(eval: WindowEval, baseHR: Double)] = []
         var idx = 0
+        var latchedBase: Double? = nil
+        var lastEvU: Int? = nil
         while idx < ordered.count {
             let startU = ordered[idx].unix
             let slice = ordered[idx..<min(ordered.count, idx + 30)].filter { $0.unix - startU < 30 }
             if slice.count >= 20 {
-                windows.append(scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: restingHR))
+                let effBase = rBases[idx].map { max(restingHR, min(86.0, $0)) } ?? restingHR
+                if let lu = lastEvU, startU - lu > 120 { latchedBase = nil }
+                let useBase = latchedBase ?? effBase
+                let ev = scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: useBase)
+                if ev.sport != .stationaryRest && ev.sport != .unknown {
+                    if latchedBase == nil { latchedBase = effBase }
+                    lastEvU = slice.last?.unix
+                }
+                windows.append((ev, useBase))
             }
-            idx += 30
+            idx += 15
         }
 
         var sessions: [ContinuousSession] = []
-        var active: [WindowEval] = []
-        var paused: [WindowEval] = []
-        var pendingShift: [WindowEval] = []
-        var onsetBuf: [WindowEval] = []
+        var active: [(eval: WindowEval, baseHR: Double)] = []
+        var paused: [(eval: WindowEval, baseHR: Double)] = []
+        var pendingShift: [(eval: WindowEval, baseHR: Double)] = []
+        var onsetBuf: [(eval: WindowEval, baseHR: Double)] = []
         var bridgedPauseSeconds = 0
+        var causalConfirmU: Int? = nil
+        var lastEmittedEnd = 0
 
-        func refineBoundaries(rawStart: Int, rawEnd: Int) -> (Int, Int) {
-            var posMap: [Int: Int] = [:]
-            for (idx, s) in ordered.enumerated() { posMap[s.unix] = idx }
-            var iStart = posMap[rawStart] ?? 0
+        func refineBoundaries(rawStart: Int, rawEnd: Int, baseHR: Double) -> (Int, Int) {
+            let minI = lastEmittedEnd > 0 ? (posMap[lastEmittedEnd + 1] ?? 0) : 0
+            var iStart = max(minI, posMap[rawStart] ?? 0)
             var iEnd = posMap[rawEnd] ?? max(0, ordered.count - 1)
             func isActiveSec(_ i: Int) -> Bool {
                 let s = ordered[i]
                 let dyn = (s.dynamicAccelG.flatMap { $0.isFinite ? $0 : nil }) ?? 0.0
-                let hrOK = (35...220).contains(s.heartRate) && (Double(s.heartRate) - restingHR) >= 24.0
+                let hrOK = (35...220).contains(s.heartRate) && (Double(s.heartRate) - baseHR) >= 14.0
                 let gaitOK = s.activityClass == 1 || s.activityClass == 2
-                return dyn >= 0.055 || gaitOK || (hrOK && dyn >= 0.030)
+                return dyn >= 0.065 || gaitOK || (hrOK && dyn >= 0.035)
             }
             while iStart < iEnd && !isActiveSec(iStart) { iStart += 1 }
             while iEnd > iStart && !isActiveSec(iEnd) { iEnd -= 1 }
             var gap = 0
             var cursor = iStart - 1
-            while cursor >= 0 && (ordered[iStart].unix - ordered[cursor].unix) <= 180 {
+            let anchorS = iStart
+            while cursor >= minI && (ordered[anchorS].unix - ordered[cursor].unix) <= 45 {
                 if isActiveSec(cursor) { iStart = cursor; gap = 0 }
-                else { gap += 1; if gap > 10 { break } }
+                else { gap += 1; if gap > 8 { break } }
                 cursor -= 1
             }
             return (ordered[iStart].unix, ordered[iEnd].unix)
         }
 
         func flush() {
-            defer { active.removeAll(); paused.removeAll(); pendingShift.removeAll(); bridgedPauseSeconds = 0 }
+            defer { active.removeAll(); paused.removeAll(); pendingShift.removeAll(); bridgedPauseSeconds = 0; causalConfirmU = nil }
             guard let first = active.first, let last = active.last,
-                  last.endUnix - first.startUnix + 1 >= minimumDurationS else { return }
-            let kinds = active.map(\.sport).filter { $0 != .stationaryRest && $0 != .unknown }
+                  last.eval.endUnix - first.eval.startUnix + 1 >= minimumDurationS else { return }
+            let kinds = active.map(\.eval.sport).filter { $0 != .stationaryRest && $0 != .unknown }
             guard let dominant = Dictionary(grouping: kinds, by: { $0 }).max(by: { $0.value.count < $1.value.count })?.key else { return }
-            let provs = Set(active.map(\.provenance))
+            let provs = Set(active.map(\.eval.provenance))
             let prov: FirmwareMotionTelemetry.MotionSourceProvenance = provs.contains(.r21Primary) ? .r21Primary : (provs.contains(.r22Tag6Fallback) ? .r22Tag6Fallback : .unavailable)
-            let cpms = active.compactMap(\.spectralCPM)
-            let confirmU = active[min(active.count - 1, 3)].endUnix
-            let (refStart, refEnd) = refineBoundaries(rawStart: first.startUnix, rawEnd: last.endUnix)
+            let cpms = active.compactMap(\.eval.spectralCPM)
+            let baseUsed = Stats.mean(active.map(\.baseHR))
+            let (refStart, refEnd) = refineBoundaries(rawStart: first.eval.startUnix, rawEnd: last.eval.endUnix, baseHR: baseUsed)
             let refDur = refEnd - refStart + 1
-            let meanHRVal = Stats.mean(active.map(\.meanHR))
+            let meanHRVal = Stats.mean(active.map(\.eval.meanHR))
             let netActiveS = max(0, refDur - bridgedPauseSeconds)
             let refSteps = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }.compactMap(\.stepMotionCounter)
             let stepDeltaVal = (refSteps.first != nil && refSteps.last != nil && refSteps.last! >= refSteps.first!) ? (refSteps.last! - refSteps.first!) : 0
-            let lowDriveBrief = (meanHRVal - restingHR) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
-            guard refDur >= minimumDurationS && !lowDriveBrief else { return }
+            let spm = Double(stepDeltaVal) / max(1.0, Double(refDur) / 60.0)
+            let activeFrac = Double(kinds.count) / Double(max(1, active.count))
+            let lowDriveBrief = (meanHRVal - baseUsed) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
+            let briefAmbiguous = netActiveS < 300 && (meanHRVal - baseUsed) < 22.0 && spm < 90.0
+            let confirmU = max(refStart, causalConfirmU ?? first.eval.endUnix)
+            guard refDur >= minimumDurationS && activeFrac >= 0.60 && !lowDriveBrief && !briefAmbiguous else { return }
             sessions.append(ContinuousSession(
                 startUnix: refStart,
                 endUnix: refEnd,
                 sport: dominant,
-                confidence: Stats.mean(active.map(\.confidence)),
+                confidence: Stats.mean(active.map(\.eval.confidence)),
                 provenance: prov,
-                meanHRBPM: Stats.mean(active.map(\.meanHR)),
-                meanDynAccelG: Stats.mean(active.map(\.meanAccel)),
+                meanHRBPM: meanHRVal,
+                meanDynAccelG: Stats.mean(active.map(\.eval.meanAccel)),
                 pausedSeconds: bridgedPauseSeconds,
-                orientationChanges: active.reduce(0) { $0 + $1.orientationChanges },
+                orientationChanges: active.reduce(0) { $0 + $1.eval.orientationChanges },
                 spectralConsistencyCPM: cpms.isEmpty ? nil : Stats.median(cpms),
                 confirmedUnix: confirmU,
                 detectionLatencyS: max(0, confirmU - refStart)
             ))
+            lastEmittedEnd = refEnd
         }
 
         for row in windows {
-            let inactive = row.sport == .stationaryRest || row.sport == .unknown
+            let inactive = row.eval.sport == .stationaryRest || row.eval.sport == .unknown
             if active.isEmpty {
                 if !inactive {
                     onsetBuf.append(row)
-                    if let f = onsetBuf.first, row.endUnix - f.startUnix + 1 >= minimumDurationS {
+                    if let f = onsetBuf.first, row.eval.endUnix - f.eval.startUnix + 1 >= confirmS {
                         active = onsetBuf
+                        causalConfirmU = row.eval.endUnix
                         onsetBuf.removeAll()
                     }
                 } else {
@@ -312,23 +353,28 @@ enum ContinuousActivityIntelligence {
                 continue
             }
             if inactive {
+                pendingShift.removeAll()
                 paused.append(row)
-                if let p0 = paused.first, row.endUnix - p0.startUnix + 1 > maxPauseS {
+                if let p0 = paused.first, row.eval.startUnix - p0.eval.startUnix + 15 > maxPauseS {
                     flush()
                 }
                 continue
             }
             if !paused.isEmpty {
-                bridgedPauseSeconds += paused.reduce(0) { $0 + ($1.endUnix - $1.startUnix + 1) }
+                if let p0 = paused.first, let p1 = paused.last {
+                    bridgedPauseSeconds += p1.eval.startUnix - p0.eval.startUnix + 15
+                }
                 active.append(contentsOf: paused)
                 paused.removeAll()
             }
-            if let dom = active.first?.sport, row.sport != dom {
+            if let dom = active.first?.eval.sport, row.eval.sport != dom {
                 pendingShift.append(row)
-                if let sh0 = pendingShift.first, row.endUnix - sh0.startUnix + 1 >= minimumDurationS {
+                if let sh0 = pendingShift.first, row.eval.endUnix - sh0.eval.startUnix + 1 >= confirmS {
                     let next = pendingShift
+                    let nextCU = row.eval.endUnix
                     flush()
                     active = next
+                    causalConfirmU = nextCU
                 }
             } else {
                 if !pendingShift.isEmpty {

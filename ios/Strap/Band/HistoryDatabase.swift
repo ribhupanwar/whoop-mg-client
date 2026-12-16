@@ -2071,14 +2071,14 @@ final class HistoryDatabase {
         return rows
     }
 
-    /// Bounded idempotent persistence of continuous automatic workouts with overlap
-    /// duplicate suppression and 72h / 256-session retention pruning.
+    /// Durable idempotent persistence of continuous automatic workouts with overlap
+    /// duplicate suppression and full multi-day user activity retention (no 72h/256-row truncation).
     func persistContinuousWorkouts(
         source: String,
         sessions: [ContinuousActivityIntelligence.ContinuousSession]
     ) throws {
         guard !source.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
-        let existing = try queryContinuousWorkouts(source: source, maxAgeSeconds: PhysiologicalFeatureProvider.maxRetainedSeconds)
+        let existing = try queryContinuousWorkouts(source: source, maxAgeSeconds: nil, limit: nil)
         try transaction {
             var merged: [ContinuousActivityIntelligence.ContinuousSession] = existing
             for cand in sessions {
@@ -2097,13 +2097,8 @@ final class HistoryDatabase {
                 }
                 if !replaced { merged.append(cand) }
             }
-            let maxEnd = merged.map(\.endUnix).max() ?? 0
-            let cutoff = max(0, maxEnd - PhysiologicalFeatureProvider.maxRetainedSeconds)
-            let bounded = Array(
-                merged.filter { $0.endUnix >= cutoff }
-                    .sorted { $0.startUnix < $1.startUnix }
-                    .suffix(256)
-            )
+            let ordered = merged.sorted { $0.startUnix < $1.startUnix }
+            let maxEnd = ordered.map(\.endUnix).max() ?? 0
             let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ?")
             defer { sqlite3_finalize(del) }
             guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
@@ -2111,7 +2106,7 @@ final class HistoryDatabase {
 
             let ins = try prepare("INSERT OR REPLACE INTO continuous_activity_session (source, start_unix, sport, payload) VALUES (?, ?, ?, ?)")
             defer { sqlite3_finalize(ins) }
-            for row in bounded {
+            for row in ordered {
                 let encoded = try encoder.encode(row)
                 sqlite3_reset(ins); sqlite3_clear_bindings(ins)
                 guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
@@ -2128,28 +2123,36 @@ final class HistoryDatabase {
 
     func queryContinuousWorkouts(
         source: String,
-        maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
-        limit: Int = 256
+        maxAgeSeconds: Int? = nil,
+        limit: Int? = nil
     ) throws -> [ContinuousActivityIntelligence.ContinuousSession] {
         guard !source.isEmpty else { return [] }
-        let capped = max(1, min(limit, 256))
         let latestSt = try prepare("SELECT MAX(start_unix) FROM continuous_activity_session WHERE source = ?")
         defer { sqlite3_finalize(latestSt) }
         guard sqlite3_bind_text(latestSt, 1, source, -1, transient) == SQLITE_OK,
               sqlite3_step(latestSt) == SQLITE_ROW,
               sqlite3_column_type(latestSt, 0) != SQLITE_NULL else { return [] }
         let latest = sqlite3_column_int64(latestSt, 0)
-        let cutoff = max(0, latest - Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds))))
-        let st = try prepare("""
-            SELECT payload FROM continuous_activity_session
-            WHERE source = ? AND start_unix BETWEEN ? AND ?
-            ORDER BY start_unix DESC LIMIT ?
-            """)
+        let cutoff: Int64 = maxAgeSeconds.map { max(0, latest - Int64(max(1, $0))) } ?? 0
+        let sql = limit != nil
+            ? """
+              SELECT payload FROM continuous_activity_session
+              WHERE source = ? AND start_unix BETWEEN ? AND ?
+              ORDER BY start_unix DESC LIMIT ?
+              """
+            : """
+              SELECT payload FROM continuous_activity_session
+              WHERE source = ? AND start_unix BETWEEN ? AND ?
+              ORDER BY start_unix DESC
+              """
+        let st = try prepare(sql)
         defer { sqlite3_finalize(st) }
         guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
               sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
-              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK,
-              sqlite3_bind_int(st, 4, Int32(capped)) == SQLITE_OK else { throw failure() }
+              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK else { throw failure() }
+        if let limit {
+            guard sqlite3_bind_int(st, 4, Int32(max(1, limit))) == SQLITE_OK else { throw failure() }
+        }
         var out: [ContinuousActivityIntelligence.ContinuousSession] = []
         while true {
             let status = sqlite3_step(st)

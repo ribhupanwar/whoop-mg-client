@@ -153,5 +153,26 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(loaded.count, 1)
         XCTAssertEqual(loaded[0].endUnix, 10_720)
         XCTAssertEqual(loaded[0].pausedSeconds, 30)
+
+        // Verify unbounded >72h & >256-row historical user workout retention (Item 7)
+        let batch = (0..<270).map { i in
+            ContinuousActivityIntelligence.ContinuousSession(
+                startUnix: 100_000 + i * 3_600, endUnix: 100_000 + i * 3_600 + 600,
+                sport: i % 2 == 0 ? .walking : .strengthTraining, confidence: 0.85,
+                provenance: .v18Only, meanHRBPM: 118, meanDynAccelG: 0.16,
+                pausedSeconds: 0, orientationChanges: 4, spectralConsistencyCPM: nil,
+                confirmedUnix: 100_000 + i * 3_600 + 75, detectionLatencyS: 75
+            )
+        }
+        try db.persistContinuousWorkouts(source: "band-test", sessions: batch)
+        let retained = try db.queryContinuousWorkouts(source: "band-test")
+        XCTAssertEqual(retained.count, 271)
+        XCTAssertEqual(retained.first?.startUnix, 10_010)
+
+        // Unvalidated sport labels remain in shadow mode ("workout" for user UI, "walk"/"run" for ambulatory)
+        let mappedWalk = AppStore.userFacingActivitySession(from: overlapBetter)
+        let mappedShadow = AppStore.userFacingActivitySession(from: batch[1])
+        XCTAssertEqual(mappedWalk?.kind, "walk")
+        XCTAssertEqual(mappedShadow?.kind, "workout")
     }
 }

@@ -365,6 +365,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var oxygenPipelineAssessment: OxygenPipelineAssessment?
     @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
     @Published private(set) var continuousActivityReport: PhysiologicalFeatureProvider.Snapshot.ContinuousActivityAndGymReport?
+    @Published private(set) var persistedContinuousWorkouts: [ContinuousActivityIntelligence.ContinuousSession] = []
     struct AssessmentIdentity: Equatable {
         let deviceID: String?
         let archiveRevision: Int
@@ -609,6 +610,7 @@ final class BandLink: NSObject, ObservableObject {
         oxygenPipelineAssessment = nil
         activityMotionReport = nil
         continuousActivityReport = nil
+        persistedContinuousWorkouts = []
         retainedDeepFrames = []
         retainedDeepFramesDeviceID = nil
         retainedIMUSummaries = []
@@ -8875,12 +8877,14 @@ final class BandLink: NSObject, ObservableObject {
                 let telemetry = deep
                 let imuEvidence = imu
                 let ecg = latestEcg
+                let hydratedContinuousWorkouts = (try? HistoryDatabase(url: self.archiveWriter.databaseURL).queryContinuousWorkouts(source: capturedDeviceID)) ?? []
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     guard self.revisionHydrationGeneration == capturedGeneration,
                           self.activeRevisionDeviceID == capturedDeviceID else {
                         return
                     }
+                    self.persistedContinuousWorkouts = hydratedContinuousWorkouts
                     self.revisionHydrationInFlight = false
                     self.revisionHydrationCancellation = nil
                     if cancellation.isCancelled || !self.allowsHistoryResearch {
@@ -9108,9 +9112,13 @@ final class BandLink: NSObject, ObservableObject {
                 restingHR: matchedDay?.restingHR ?? 62.0,
                 minArchiveRevision: archiveRevAtStart
             )
+            var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
             if let continuousReport, !continuousReport.continuousSessions.isEmpty,
                let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
                 try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
+                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID)) ?? continuousReport.continuousSessions
+            } else if let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
+                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID)) ?? []
             }
             _ = calendar
 
@@ -9142,6 +9150,9 @@ final class BandLink: NSObject, ObservableObject {
                 self.oxygenPipelineAssessment = oxyAssessment
                 self.activityMotionReport = activityReport
                 self.continuousActivityReport = continuousReport
+                if !allPersistedContinuous.isEmpty {
+                    self.persistedContinuousWorkouts = allPersistedContinuous
+                }
             }
         }
     }

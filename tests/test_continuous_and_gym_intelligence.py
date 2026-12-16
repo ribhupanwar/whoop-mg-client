@@ -202,6 +202,7 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertIsNotNone(res[0].confirmed_unix)
         self.assertGreaterEqual(res[0].confirmed_unix, res[0].start_unix)
         self.assertEqual(res[0].detection_latency_s, res[0].confirmed_unix - res[0].start_unix)
+        self.assertLessEqual(res[0].detection_latency_s, 120)
 
         # Brief 210s restless sleep rollover (moderate HR lift < 28, steps < 80, net active < 300s) must not trigger
         t_roll = []
@@ -209,6 +210,14 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             ox = 0.40 if t % 4 < 2 else -0.40
             t_roll.append(_v18(7000 + t, hr=85, dyn=0.14, steps=10 + (t // 10), gait=0, gx=ox, gz=0.9165))
         self.assertEqual(detect_continuous_workouts(t_roll, resting_hr=63.0), [])
+
+        # Trailing daytime desk baseline (84 bpm for 15 min) + light arm gestures must not trigger a workout
+        desk = [_v18(8000 + t, hr=84, dyn=0.04, steps=0, gait=0) for t in range(300)]
+        desk += [
+            _v18(8300 + t, hr=92, dyn=0.075, steps=0, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(240)
+        ]
+        self.assertEqual(detect_continuous_workouts(desk, resting_hr=62.0), [])
 
 
 if __name__ == "__main__":
