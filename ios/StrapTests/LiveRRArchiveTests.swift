@@ -132,8 +132,11 @@ final class LiveRRArchiveTests: XCTestCase {
         defer { try? fm.removeItem(at: preview.folder) }
         XCTAssertEqual(preview.manifest.database?.liveRRRecords, 2)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "LiveRRRestore-" + UUID().uuidString))
-        for _ in 0..<2 {
-            try StrapBackup.stage(preview, support: target)
+        for iteration in 0..<2 {
+            let currentPreview = iteration == 0 ? preview : try StrapBackup.inspect(zip)
+            defer { StrapBackup.discard(currentPreview) }
+            try StrapBackup.stage(currentPreview, support: target)
+            XCTAssertFalse(fm.fileExists(atPath: currentPreview.folder.path))
             try StrapBackup.activatePending(support: target, documents: root.appendingPathComponent("restored-documents"), defaults: defaults)
         }
         let restored = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
