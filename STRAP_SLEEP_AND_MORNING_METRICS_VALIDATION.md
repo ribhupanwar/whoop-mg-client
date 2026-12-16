@@ -194,3 +194,43 @@ All 12 nights (`diag_nov28/history.sqlite`) were processed independently using c
 
 - **Swift XCTest**: [`ios/StrapTests/SleepMorningChampionshipTests.swift`](ios/StrapTests/SleepMorningChampionshipTests.swift) — tests actual compiled `SleepDetect`, `SleepStager` (`Prod` vs `shadowV16`), `RespirationV4Evidence` (fixed `attempted` denominator + flat non-fabrication), `Hrv` vs `AdaptiveHRVShadow` (clean RSA + PVC ectopy + transient bradycardia resilience), `SleepReliabilityV5` gates, `PhysiologicalShadowLab`, `PhysiologicalDriftShadow`, and an 8-hour full-night Swift latency assertion.
 - **Python Unit Tests**: [`tests/test_sleep_morning_championship.py`](tests/test_sleep_morning_championship.py) — tests the `detect_sleep` pre-split `>12h` stationary-run fix (`2026-11-18` regression), Goertzel vs DFT equivalence, and end-to-end staging/HRV/RHR duplicate & ectopic invariance.
+
+---
+
+## 8. P0 Post-IPA-Install Sleep Preservation & Automatic Upgrade Reconciliation
+
+### Root Causes Found Across IPA Upgrades
+
+1. **No build/algorithm upgrade stamp check on launch (`BandLink.init`)**: Previously, `SavedBandMetrics` (`days`, `summary`, `lastSleepAnalysis`, `estimatedSleepPerformance`) loaded blindly across IPA installs with no comparison against `StrapBuildRevision`, bundle version, `SleepSession.algorithmVersion`, or `HistoryAnalysisCache.recipe`.
+2. **Morning pass lock-in beyond `75m` (`BandLink.scheduleMorningMetrics` + `SleepReliabilityV5.shouldReDetectMorningSession`)**: Cached stale pre-upgrade sessions whose wake boundary was `> 75` minutes before the SQLite tail skipped re-detection on launch.
+3. **Boundary-shift lock-in in `SleepSession.retainingUncovered`**: Unedited stale sessions whose durable SQLite replacement shifted boundaries by `> 3` minutes without a 300s continuous firmware `sleepState == 2` tail were kept by `unsupportedExtension`.
+4. **Legacy `isEdited` without `SleepCorrectionStore` freezing `BandLink.merge` and `DailyAnalysis.replacesSleep`**: `BandLink.merge` checked raw `.isEdited` on old `summary?.sleepSessions` instead of `SleepCorrectionStore.times(...)`, and `DailyAnalysis.replacesSleep` required `coverageStart <= previous.sleepStartUnix` even when durable SQLite covered the full newly validated night.
+5. **`HistoryAnalysisCache` recipe `4`**: Stale SQLite `analysis_checkpoint` entries needed invalidation without deleting retained raw `history_sample` rows.
+
+### Fixes Implemented
+
+- [SleepUpgradeReconciliation.swift](ios/Strap/Analysis/SleepUpgradeReconciliation.swift): Tracks `BuildStamp` (`buildRevision`, `bundleVersion`, `sleepAlgorithmVersion`, `historyCacheRecipe`), queues launch reconciliation automatically on IPA/algorithm/recipe upgrades or incomplete/pending sessions, protects explicit `SleepCorrectionStore` manual corrections, demotes stale unedited incomplete sessions when dense SQLite lacks valid HR/RR/motion, guards morning commits with `canonicalSleepGeneration`, and only persists `reconciledBuildStamp` after durable reconciliation settles (`!hasUnsavedArchiveRecords && !hasIncompleteHistory && !latestSleepPublicationPending`).
+- [HistoryAnalysisCache.swift](ios/Strap/Analysis/HistoryAnalysisCache.swift): Bumped `recipe` from `4` to `5` (invalidating derived checkpoints cleanly while preserving SQLite `history_sample` records).
+- [BandLink.swift](ios/Strap/Band/BandLink.swift), [SleepSession.swift](ios/Strap/Analysis/SleepSession.swift), [CaptureAnalysis.swift](ios/Strap/Analysis/CaptureAnalysis.swift), [SleepReliabilityV5.swift](ios/Strap/Analysis/SleepReliabilityV5.swift): Wired upgrade reconciliation across launch, foreground hydration, morning scoring, and `DayMetrics` merge without deleting history or altering sleep thresholds.
+- [HomeView.swift](ios/Strap/HomeView.swift) and [SleepAnalysisView.swift](ios/Strap/SleepAnalysisView.swift): Bound pending/updating state consistently to `store.band.isReconcilingSleepUpgrade`, `latestSleepSession`, `lastSleepAnalysis`, and `Recovery` so stale pre-upgrade scores never display as validated post-upgrade results.
+- [SleepUpgradeReconciliationTests.swift](ios/StrapTests/SleepUpgradeReconciliationTests.swift): XCTest coverage for IPA SHA upgrades, SQLite preservation + automatic timing reconciliation, `SleepCorrectionStore` edit preservation, insufficient/delayed history pending behavior, stale morning commit rejection, and `BuildStamp` revision tracking.
+
+---
+
+## 9. Investigation & Fix: 1-Minute `UNCLASSIFIED` Sleep Regression
+
+### Comparison Across Earlier vs Current STRAP Implementations & Hardware Captures
+
+- **Archive scan (`diag_extracted`, `diag_nov28` — 1,248,917 SQLite rows across 19 detected periods)**:
+  - All 7 nights in `diag_nov28` (`Nov 23–28`) had `0` unclassified epochs (`99.99%–100.00%` valid worn HR coverage).
+  - Across `diag_extracted` (`Nov 16–24`), all overnight nights had `0` unclassified epochs; only one daytime rest window (`11-17 13:09:30..<13:10:00`, `1794901170..<1794901200`) had a `30 s` (`0.50 m`) unclassified epoch caused by a genuine `20 s` sensor dropout (`1794901175..1794901183` absent, `1794901184..1794901194` `heartRate = 0`, `rrIntervalsMS = []`, `10/30 = 33.3% < 50%` valid worn HR). Across all 1.25M rows, `hr=0` with valid RR or `heartRateAlt` occurred `0` times.
+- **Root causes vs pre-`a87cdd79` / pre-`ae7fbdc4` STRAP**:
+  1. Earlier STRAP (`before a87cdd79`) did not display `UNCLASSIFIED` (`total = minutes.values.reduce(0, +)`), whereas `SleepAnalysisView` (`lines 536, 705, 763, 821`) checked `session.unclassifiedHours > 0` without tolerance — letting sub-second IEEE-754 floating-point summation drift (`< 1 s` when `session.isComplete == true`) render `"UNCLASSIFIED 0:00"` / `"Unknown 0:00"`.
+  2. `SleepStageDisplay.rounded(stageMinutes:windowMinutes:)` ranked `unknown` alongside the four sleep stages by fractional remainder. Whenever a small `< 30 s` (`0 < unknown < 0.5 m`) clipped boundary remainder exceeded the individual stage remainders on a rounded-up window, `SleepStageDisplay.rounded` allocated the extra whole minute to `unclassified`, rendering `"UNCLASSIFIED 0:01"`.
+
+### Targeted Fixes
+
+- [SleepSession.swift](ios/Strap/Analysis/SleepSession.swift): Return `0` from `unclassifiedHours` whenever `isComplete` is `true` (`abs(timeInBedHours - classified) < 1.0 / 3600`), removing IEEE-754 drift while preserving every genuine `>= 1 s` unknown interval.
+- [SleepStageDisplay.swift](ios/Strap/Analysis/SleepStageDisplay.swift): Rank measured sleep stages ahead of sub-half-minute (`0 < unknown < 0.5`) remainders so `< 30 s` boundary edges never inflate to `"UNCLASSIFIED 0:01"` while preserving `stages + unclassified == window` and keeping genuine `>= 30 s` gaps (`>= 0.5 m`) visible.
+- [SleepAnalysisView.swift](ios/Strap/SleepAnalysisView.swift): Gate `"UNCLASSIFIED"` stage rows on `!session.isComplete && displayed.unclassified > 0` and `"Unknown ..."` on `session.unclassifiedHours >= 30.0 / 3600` (suppressing `"0:00"` rows).
+- [SleepStageDisplayTests.swift](ios/StrapTests/SleepStageDisplayTests.swift): Added regression tests for sub-30s boundary remainders, genuine `>= 30 s` unclassified preservation, and non-aligned floating-point complete sessions.

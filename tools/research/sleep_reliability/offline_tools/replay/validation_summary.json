@@ -1,0 +1,41 @@
+{
+  "finding": "Standalone replay shell compiled unrelated archive I/O with unavailable app/Darwin dependencies",
+  "classification": "confirmed source/tool compile defect; native synthetic smoke verification",
+  "main_based_head": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "main_swift_sources_identical_before_after": true,
+  "shadow_layout_reference": "5ef3e32d442843d3a469af88110c03565fad90c8",
+  "baseline_shell_sha256": "4fd3d1e3dce8fc15cbb7485f5be2251813b71bdbc8440e6c167ba032c5735464",
+  "patched_shell_sha256": "8b76b4ae8d42591f2cdf1498e0d6682e1d840568b7b4a9bceacf3084ce156816",
+  "replay_swift_body_unchanged_sha256": "c80509e581b8dc7fdd14e1d2b778affb63b59613b09fc9cf59c58c4c9e21203f",
+  "fixture_sha256": "6428bdc070569361ee6376eabfab2f901616835d54d00ca27458c4196c1605da",
+  "before": {
+    "exit_code": 1,
+    "runtime_executed": false,
+    "errors": [
+      "HistoryDatabase unavailable",
+      "autoreleasepool unavailable"
+    ]
+  },
+  "after_main": {
+    "exit_code": 0,
+    "records": 8,
+    "sleep_windows": 0,
+    "optional_shadow_files_compiled": 0
+  },
+  "after_shadow": {
+    "exit_code": 0,
+    "records": 8,
+    "sleep_windows": 0,
+    "optional_shadow_files_compiled": 2
+  },
+  "actual_runs": [
+    "evidence/before_main",
+    "evidence/after_main",
+    "evidence/after_shadow_5ef"
+  ],
+  "app_swift_changed_by_fix": false,
+  "replay_algorithm_body_changed": false,
+  "runtime_nonempty_staging_tested": false,
+  "hardware_or_psg_accuracy_established": false,
+  "full_ios_build_tested_here": false
+}

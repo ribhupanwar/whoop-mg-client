@@ -1,0 +1,103 @@
+/tmp/strap-calibration-history-4nbjaqli/main.swift:246:6: error: consecutive declarations on a line must be separated by ';'
+244 |             sleepComponent: sleepComponent.map { Stats.rounded($0, 1) }
+245 |         )
+246 |     }static func logistic(_ z: Double) -> Double {
+    |      `- error: consecutive declarations on a line must be separated by ';'
+247 |         100.0 / (1.0 + exp(-z))
+248 |     }}
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:263:6: error: consecutive declarations on a line must be separated by ';'
+261 |         return matching.last { $0.dateKey == key }
+262 |             ?? matching.last { $0.dateKey == fallbackKey }
+263 |     }static func baseline(from days: [DayMetrics]) -> Baseline? {
+    |      `- error: consecutive declarations on a line must be separated by ';'
+264 |         let pairs = days.compactMap { day -> (lnRMSSD: Double, rhr: Double)? in
+265 |             guard let hrv = day.lnRMSSD, let rhr = day.restingHR else { return nil }
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:180:46: error: cannot find 'minBaselineDays' in scope
+178 |         nocturnalStress: Double? = nil
+179 |     ) -> RecoveryResult {
+180 |         guard let baseline, baseline.days >= minBaselineDays else {
+    |                                              `- error: cannot find 'minBaselineDays' in scope
+181 |             return RecoveryResult(
+182 |                 score: nil,
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:183:43: error: cannot find 'minBaselineDays' in scope
+181 |             return RecoveryResult(
+182 |                 score: nil,
+183 |                 reason: "needs at least \(minBaselineDays) days of baseline",
+    |                                           `- error: cannot find 'minBaselineDays' in scope
+184 |                 hrvComponent: nil, rhrComponent: nil, sleepComponent: nil
+185 |             )
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:207:39: error: cannot find 'hrvWeight' in scope
+205 |         let rhrComponent = logistic(rhrZ)
+206 | 
+207 |         var weighted = hrvComponent * hrvWeight + rhrComponent * rhrWeight
+    |                                       `- error: cannot find 'hrvWeight' in scope
+208 |         var weight = hrvWeight + rhrWeight
+209 |         var sleepComponent: Double?
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:207:66: error: cannot find 'rhrWeight' in scope
+205 |         let rhrComponent = logistic(rhrZ)
+206 | 
+207 |         var weighted = hrvComponent * hrvWeight + rhrComponent * rhrWeight
+    |                                                                  `- error: cannot find 'rhrWeight' in scope
+208 |         var weight = hrvWeight + rhrWeight
+209 |         var sleepComponent: Double?
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:208:22: error: cannot find 'hrvWeight' in scope
+206 | 
+207 |         var weighted = hrvComponent * hrvWeight + rhrComponent * rhrWeight
+208 |         var weight = hrvWeight + rhrWeight
+    |                      `- error: cannot find 'hrvWeight' in scope
+209 |         var sleepComponent: Double?
+210 |         if let sleepPerformance, sleepPerformance.isFinite, sleepPerformance >= 0 {
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:208:34: error: cannot find 'rhrWeight' in scope
+206 | 
+207 |         var weighted = hrvComponent * hrvWeight + rhrComponent * rhrWeight
+208 |         var weight = hrvWeight + rhrWeight
+    |                                  `- error: cannot find 'rhrWeight' in scope
+209 |         var sleepComponent: Double?
+210 |         if let sleepPerformance, sleepPerformance.isFinite, sleepPerformance >= 0 {
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:213:33: error: cannot find 'sleepWeight' in scope
+211 |             let sleep = min(100.0, sleepPerformance)
+212 |             sleepComponent = sleep
+213 |             weighted += sleep * sleepWeight
+    |                                 `- error: cannot find 'sleepWeight' in scope
+214 |             weight += sleepWeight
+215 |         } else if let sleepHours, sleepHours.isFinite, sleepHours >= 0,
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:214:23: error: cannot find 'sleepWeight' in scope
+212 |             sleepComponent = sleep
+213 |             weighted += sleep * sleepWeight
+214 |             weight += sleepWeight
+    |                       `- error: cannot find 'sleepWeight' in scope
+215 |         } else if let sleepHours, sleepHours.isFinite, sleepHours >= 0,
+216 |                   let sleepNeedHours, sleepNeedHours.isFinite, sleepNeedHours > 0 {
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:219:33: error: cannot find 'sleepWeight' in scope
+217 |             let sleep = 100.0 * min(sleepHours / sleepNeedHours, 1.0)
+218 |             sleepComponent = sleep
+219 |             weighted += sleep * sleepWeight
+    |                                 `- error: cannot find 'sleepWeight' in scope
+220 |             weight += sleepWeight
+221 |         }
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:220:23: error: cannot find 'sleepWeight' in scope
+218 |             sleepComponent = sleep
+219 |             weighted += sleep * sleepWeight
+220 |             weight += sleepWeight
+    |                       `- error: cannot find 'sleepWeight' in scope
+221 |         }
+222 |         var score = weighted / weight
+
+/tmp/strap-calibration-history-4nbjaqli/main.swift:315:70: error: type 'Recovery' has no member 'minBaselineDays'
+313 |         let matchedDay = day.flatMap { $0.dateKey == dateKey ? $0 : nil }
+314 |         let validRespRates = baselineCandidates.compactMap(\.respiratoryRate).filter { $0.isFinite && $0 > 0 }
+315 |         let respBaseline: Double? = validRespRates.count >= Recovery.minBaselineDays ? Stats.mean(validRespRates) : nil
+    |                                                                      `- error: type 'Recovery' has no member 'minBaselineDays'
+316 |         let result = Recovery.score(
+317 |             lnRMSSD: matchedDay?.lnRMSSD,

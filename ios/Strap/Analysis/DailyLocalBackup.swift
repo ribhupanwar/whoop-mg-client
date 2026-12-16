@@ -35,6 +35,30 @@ actor DailyLocalBackup {
         return now.timeIntervalSince(lastSuccess) >= interval
     }
 
+    /// Checks schedule eligibility first so `defaults.dictionaryRepresentation()`
+    /// is never materialized on the main thread or when no backup is due.
+    @discardableResult
+    func runIfDueDeferred(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
+        guard !running, defaults.bool(forKey: Self.enabledKey),
+              let cadence = Self.interval(defaults) else { return false }
+        let fm = FileManager.default
+        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return false }
+        let directory = support.appendingPathComponent("daily-backups", isDirectory: true)
+        let archives = (try? fm.contentsOfDirectory(at: directory,
+                                                    includingPropertiesForKeys: [.creationDateKey],
+                                                    options: [.skipsHiddenFiles])) ?? []
+        let filtered = archives.filter {
+            $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-")
+        }
+        let newest = filtered.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }.max()
+        let recorded = defaults.object(forKey: Self.lastSuccessKey) as? Date
+        let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
+        guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return false }
+        let preferences = defaults.dictionaryRepresentation()
+        runIfDue(preferences: preferences, now: now)
+        return true
+    }
+
     func runIfDue(preferences: [String: Any], now: Date = Date()) {
         guard !running, UserDefaults.standard.bool(forKey: Self.enabledKey),
               let cadence = Self.interval() else { return }

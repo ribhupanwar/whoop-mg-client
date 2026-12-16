@@ -32,7 +32,7 @@ struct DashboardView: View {
                 .foregroundStyle(Color.appMuted)
             HStack(spacing: 10) {
                 analyticsStat("RECORDED DAYS", "\(recentDays.count)/\(trendWindow)")
-                analyticsStat("HRV + RHR", "\(recentDays.filter { $0.lnRMSSD != nil && $0.restingHR != nil }.count) days")
+                analyticsStat("HRV + RHR", "\(recentDays.filter { hrv($0) != nil && rhr($0) != nil }.count) days")
                 analyticsStat("SLEEP", "\(recentDays.filter { $0.reliableSleepHours != nil }.count) nights")
             }
             .padding(.top, 10)
@@ -74,7 +74,18 @@ struct DashboardView: View {
         formatter.dateFormat = "yyyy-MM-dd"
         let first = formatter.string(from: from)
         let last = formatter.string(from: through)
-        return store.historyDays.filter { $0.dateKey >= first && $0.dateKey <= last }
+        return presentationDays.filter { $0.dateKey >= first && $0.dateKey <= last }
+    }
+
+    private func hrv(_ day: DayMetrics) -> Double? { store.dailyVitals(on: day.dateKey)?.hrv }
+    private func rhr(_ day: DayMetrics) -> Double? { store.dailyVitals(on: day.dateKey)?.rhr }
+
+    private var presentationDays: [DayMetrics] {
+        let archive = store.historyDays
+        let today = JournalStore.dayKey(for: Date())
+        guard !archive.contains(where: { $0.dateKey == today }),
+              let day = store.dailyVitals(on: today)?.day else { return archive }
+        return archive + [day]
     }
 
     private func mean(_ values: [Double]) -> Double? {
@@ -83,15 +94,15 @@ struct DashboardView: View {
     }
 
     private var hrvChangeText: String {
-        let recent = lastSevenDays.compactMap { $0.lnRMSSD.map(exp) }.filter { $0.isFinite }
-        let previous = previousSevenDays.compactMap { $0.lnRMSSD.map(exp) }.filter { $0.isFinite }
+        let recent = lastSevenDays.compactMap(hrv)
+        let previous = previousSevenDays.compactMap(hrv)
         guard let a = mean(recent), let b = mean(previous), b > 0 else { return "—" }
         return String(format: "%+.0f%%", (a / b - 1) * 100)
     }
 
     private var rhrChangeText: String {
-        guard let a = mean(lastSevenDays.compactMap { $0.restingHR }),
-              let b = mean(previousSevenDays.compactMap { $0.restingHR }) else { return "—" }
+        guard let a = mean(lastSevenDays.compactMap(rhr)),
+              let b = mean(previousSevenDays.compactMap(rhr)) else { return "—" }
         return String(format: "%+.1f bpm", a - b)
     }
 
@@ -110,7 +121,7 @@ struct DashboardView: View {
         formatter.dateFormat = "yyyy-MM-dd"
         let first = formatter.string(from: from)
         let last = formatter.string(from: start)
-        return store.historyDays.filter { $0.dateKey >= first && $0.dateKey <= last }
+        return presentationDays.filter { $0.dateKey >= first && $0.dateKey <= last }
     }
 
     private var averageSleepText: String {
@@ -126,14 +137,13 @@ struct DashboardView: View {
     }
 
     private var averageRHRText: String {
-        let values = lastSevenDays.compactMap { $0.restingHR }
+        let values = lastSevenDays.compactMap(rhr)
         guard !values.isEmpty else { return "—" }
         return String(format: "%.0f", values.reduce(0, +) / Double(values.count))
     }
 
     private var averageHRVText: String {
-        let values = lastSevenDays.compactMap { $0.lnRMSSD.map { exp($0) } }
-            .filter { $0.isFinite }
+        let values = lastSevenDays.compactMap(hrv)
         guard !values.isEmpty else { return "—" }
         return String(format: "%.0f", values.reduce(0, +) / Double(values.count))
     }
@@ -187,7 +197,7 @@ struct DashboardView: View {
         formatter.dateFormat = "yyyy-MM-dd"
         let startKey = formatter.string(from: start)
         let endKey = formatter.string(from: today)
-        return store.historyDays
+        return presentationDays
             .filter { $0.dateKey >= startKey && $0.dateKey <= endKey }
             .sorted { $0.dateKey < $1.dateKey }
     }
@@ -224,16 +234,16 @@ struct DashboardView: View {
             trendChart(
                 title: "RESTING HEART RATE",
                 unit: "bpm",
-                values: recentDays.map { $0.restingHR },
+                values: recentDays.map(rhr),
                 color: .appWarn,
-                upper: max(100, (recentDays.compactMap { $0.restingHR }.max() ?? 80) + 10)
+                upper: max(100, (recentDays.compactMap(rhr).max() ?? 80) + 10)
             )
             trendChart(
                 title: "HRV · RMSSD",
                 unit: "ms",
-                values: recentDays.map { $0.lnRMSSD.map { exp($0) } },
+                values: recentDays.map(hrv),
                 color: .appGood,
-                upper: max(100, (recentDays.compactMap { $0.lnRMSSD }.map { exp($0) }.max() ?? 70) + 10)
+                upper: max(100, (recentDays.compactMap(hrv).max() ?? 70) + 10)
             )
             trendChart(
                 title: "SLEEP",
@@ -256,10 +266,17 @@ struct DashboardView: View {
         formatter.calendar = calendar
         formatter.dateFormat = "yyyy-MM-dd"
         let daysByKey = Dictionary(uniqueKeysWithValues: store.historyDays.map { ($0.dateKey, $0) })
+        let latestNight = store.latestNightDisplay
         let end = calendar.startOfDay(for: Date())
         return (0..<trendWindow).compactMap { offset -> (date: Date, score: Double?)? in
             guard let date = calendar.date(byAdding: .day, value: offset - trendWindow + 1, to: end) else { return nil }
             let key = formatter.string(from: date)
+            if key == JournalStore.dayKey(for: Date()) {
+                return (date: date, score: store.currentNightValue(.recovery, on: date))
+            }
+            if let latestNight, latestNight.dateKey == key {
+                return (date: date, score: latestNight.value(.recovery))
+            }
             guard daysByKey[key] != nil else { return (date: date, score: nil) }
             let result = DatedRecovery.evaluate(day: store.band.days.last { $0.dateKey == key },
                 priorDays: store.band.days, date: date, sleepNeedHours: store.settings.sleepNeedHours,
@@ -341,14 +358,14 @@ struct DashboardView: View {
         VStack(alignment: .leading, spacing: 12) {
             weeklyRecoveryCard(
                 title: "HEART RATE VARIABILITY",
-                values: recentDays.map { $0.lnRMSSD.map { exp($0) } },
+                values: recentDays.map(hrv),
                 unit: "ms",
                 color: .appAccent,
                 maximum: 110
             )
             weeklyRecoveryCard(
                 title: "RESTING HEART RATE",
-                values: recentDays.map { $0.restingHR },
+                values: recentDays.map(rhr),
                 unit: "bpm",
                 color: .appAccent,
                 maximum: 110
@@ -521,9 +538,9 @@ struct DashboardView: View {
 
     private var baselinePanel: some View {
         Panel {
-            SectionTitle("Baseline progress")
+            SectionTitle("Recovery baseline")
             HStack(spacing: 5) {
-                ForEach(1...7, id: \.self) { day in
+                ForEach(1...Recovery.minBaselineDays, id: \.self) { day in
                     let filled = day <= filledDays
                     Text("\(day)")
                         .font(StrapTypography.body(11))
@@ -536,12 +553,12 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
 
-            Hint("\(filledDays)/7 scored days. The small number under each metric is your comparison value — it stays absent until there is history to compare against, which is the whole point of a personal baseline.")
+            Hint("\(filledDays)/\(Recovery.minBaselineDays) prior days with measured HRV and resting heart rate. A new Recovery also needs valid measurements from the current night.")
         }
         .padding(.top, 12)
     }
 
     private var filledDays: Int {
-        demo ? 1 : min(store.recordedDayCount, 7)
+        demo ? 1 : min(store.recoveryBaselineDayCount, Recovery.minBaselineDays)
     }
 }

@@ -41,6 +41,25 @@ final class HealthKitMappingTests: XCTestCase {
         ])
     }
 
+    func testWorkoutLookupMatchesTheAppSourceAndLegacyExternalID() throws {
+        let source = NSPredicate(value: false)
+        let id = HealthKitBridge.externalID(startUnix: 1_700_000_000)
+        let predicate = HealthKitBridge.workoutLookupPredicate(id: id, sourcePredicate: source)
+        let compound = try XCTUnwrap(predicate as? NSCompoundPredicate)
+        XCTAssertEqual(compound.compoundPredicateType, .and)
+        XCTAssertEqual(compound.subpredicates as? [NSPredicate], [
+            source,
+            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
+                                        operatorType: .equalTo, value: id)
+        ])
+    }
+
+    func testECGRequiresAppleWatchProductAttribution() {
+        XCTAssertTrue(AppleWatchECGReader.isAppleWatch(productType: "Watch6,4"))
+        XCTAssertFalse(AppleWatchECGReader.isAppleWatch(productType: "iPhone16,2"))
+        XCTAssertFalse(AppleWatchECGReader.isAppleWatch(productType: nil))
+    }
+
     func testHealthKitDefaultsOff() throws {
         XCTAssertFalse(AppSettings().healthKitEnabled)
         let roundTrip = try JSONDecoder().decode(

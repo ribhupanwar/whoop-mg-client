@@ -45,9 +45,10 @@ final class ActivityIconRegistryTests: XCTestCase {
         XCTAssertEqual(MoreMenuItem.bandAlarms.metadata.icon, "alarm")
         XCTAssertEqual(MoreMenuItem.sleepPlanner.metadata.icon, "moon.stars")
         XCTAssertEqual(MoreMenuItem.notifications.metadata.icon, "bell")
-        XCTAssertEqual(AppTab.home.iconAsset, .navHome)
-        XCTAssertEqual(AppTab.more.iconAsset, .navMore)
-        XCTAssertNil(AppTab.humans.iconAsset)
+        for tab in AppTab.allCases {
+            XCTAssertNotNil(UIImage(systemName: tab.icon), "Missing icon for \(tab.label)")
+            XCTAssertNotNil(UIImage(systemName: tab.selectedIcon), "Missing selected icon for \(tab.label)")
+        }
         XCTAssertEqual(IconAsset.deviceBatteryLow.sfSymbolFallback, StrapIcon.Device.batteryLow)
         XCTAssertEqual(IconAsset.deviceBatteryCritical.sfSymbolFallback, StrapIcon.Device.batteryCritical)
     }

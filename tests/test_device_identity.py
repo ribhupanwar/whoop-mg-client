@@ -4,10 +4,10 @@ Verifies the privacy-preserving stable device fingerprint:
 
 1. Same raw identifier -> same digest (stable across app updates).
 2. Different raw identifiers -> different digests (differs per band).
-3. Raw identifier is never recoverable from the digest (privacy).
-4. Missing/empty identifier -> None (no crash, INCONCLUSIVE path).
-5. Guardian report never exposes raw device identifiers (only digest prefix).
-6. Guardian report includes device_fingerprint_a/b (hashed only).
+3. Raw identifier is not exposed in the digest or report.
+4. Missing/empty token -> None (no crash, INCONCLUSIVE path).
+5. Guardian report never exposes raw device identifiers (only full hashed tokens).
+6. Guardian compatibility check includes identity_hash_a/b (hashed only).
 7. Mismatched fingerprints -> FAIL; missing fingerprints -> INCONCLUSIVE.
 """
 
@@ -26,7 +26,11 @@ TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 
 from ipa_upgrade_integrity_guardian import (  # noqa: E402
-    _device_fingerprint,
+    _band_identity_hash,
+    BAND_IDENTITY_HASH_PREFIX,
+    _identity_token,
+    Snapshot,
+    render_human,
     verify,
     EXIT_PASS,
     EXIT_FAIL,
@@ -120,33 +124,42 @@ def sleep_session(source_start: int, start: int, end: int, version: int = 14,
 
 class TestDeviceFingerprint(unittest.TestCase):
     def test_stable_same_input_same_digest(self):
-        d1 = _device_fingerprint("band-A-12345")
-        d2 = _device_fingerprint("band-A-12345")
+        d1 = _band_identity_hash("band-A-12345", BAND_IDENTITY_HASH_PREFIX)
+        d2 = _band_identity_hash("band-A-12345", BAND_IDENTITY_HASH_PREFIX)
         self.assertEqual(d1, d2)
         self.assertIsNotNone(d1)
-        self.assertLessEqual(len(d1), 16)
+        self.assertEqual(len(d1), 64)
+        self.assertEqual(d1, hashlib.sha256(b"strap.band.identity.v1:band-a-12345").hexdigest())
+        self.assertEqual(d1, _band_identity_hash(" BAND-A-12345 ", BAND_IDENTITY_HASH_PREFIX))
 
     def test_different_input_different_digest(self):
-        d1 = _device_fingerprint("band-A-12345")
-        d2 = _device_fingerprint("band-B-67890")
+        d1 = _band_identity_hash("band-A-12345", BAND_IDENTITY_HASH_PREFIX)
+        d2 = _band_identity_hash("band-B-67890", BAND_IDENTITY_HASH_PREFIX)
         self.assertIsNotNone(d1)
         self.assertIsNotNone(d2)
         self.assertNotEqual(d1, d2)
 
-    def test_raw_identifier_not_recoverable(self):
-        digest = _device_fingerprint("band-A-12345")
+    def test_raw_identifier_not_exposed(self):
+        digest = _band_identity_hash("band-A-12345", BAND_IDENTITY_HASH_PREFIX)
         self.assertNotIn("band-A-12345", digest)
         self.assertNotEqual(digest, "band-A-12345")
 
     def test_missing_identifier_none(self):
-        self.assertIsNone(_device_fingerprint(None))
-        self.assertIsNone(_device_fingerprint(""))
-        self.assertIsNone(_device_fingerprint("   "))
+        missing = Snapshot(Path("."), {}, {}, [], [])
+        self.assertEqual(_identity_token(missing), (None, None))
+        missing.checkpoint_device_id = ""
+        self.assertEqual(_identity_token(missing), (None, None))
 
 
 class TestGuardianDeviceIdentity(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="ipa-device-"))
+        temp = tempfile.TemporaryDirectory(prefix="ipa-device-")
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+
+    @staticmethod
+    def _identity_details(report):
+        return next(c.details for c in report.checks if c.name == "snapshot_compatibility")
 
     def _code(self, a: Path, b: Path):
         return verify(str(a), str(b)).exit_code
@@ -160,9 +173,9 @@ class TestGuardianDeviceIdentity(unittest.TestCase):
                           checkpoint_device="band-A-12345")
         self.assertEqual(self._code(a, b), EXIT_PASS)
         report = verify(str(a), str(b))
-        self.assertIsNotNone(report.device_fingerprint_a)
-        self.assertIsNotNone(report.device_fingerprint_b)
-        self.assertEqual(report.device_fingerprint_a, report.device_fingerprint_b)
+        self.assertIsNotNone(self._identity_details(report)["identity_hash_a"])
+        self.assertIsNotNone(self._identity_details(report)["identity_hash_b"])
+        self.assertEqual(self._identity_details(report)["identity_hash_a"], self._identity_details(report)["identity_hash_b"])
         # Raw identifier must not appear anywhere in the JSON report.
         report_json = json.dumps(report.to_dict())
         self.assertNotIn("band-A-12345", report_json)
@@ -176,9 +189,9 @@ class TestGuardianDeviceIdentity(unittest.TestCase):
                           checkpoint_device="band-B-67890")
         self.assertEqual(self._code(a, b), EXIT_FAIL)
         report = verify(str(a), str(b))
-        self.assertIsNotNone(report.device_fingerprint_a)
-        self.assertIsNotNone(report.device_fingerprint_b)
-        self.assertNotEqual(report.device_fingerprint_a, report.device_fingerprint_b)
+        self.assertIsNotNone(self._identity_details(report)["identity_hash_a"])
+        self.assertIsNotNone(self._identity_details(report)["identity_hash_b"])
+        self.assertNotEqual(self._identity_details(report)["identity_hash_a"], self._identity_details(report)["identity_hash_b"])
 
     def test_missing_device_identity_inconclusive(self):
         sessions = [sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800)]
@@ -189,8 +202,19 @@ class TestGuardianDeviceIdentity(unittest.TestCase):
                           checkpoint_device=None)
         self.assertEqual(self._code(a, b), EXIT_INCONCLUSIVE)
         report = verify(str(a), str(b))
-        self.assertIsNone(report.device_fingerprint_a)
-        self.assertIsNone(report.device_fingerprint_b)
+        self.assertIsNone(self._identity_details(report)["identity_hash_a"])
+        self.assertIsNone(self._identity_details(report)["identity_hash_b"])
+
+    def test_invalid_checkpoint_identity_fails_closed(self):
+        sessions = [sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800)]
+        manifest = {"algorithmVersion": 14, "build": "b1"}
+        for i, value in enumerate(("", "   ")):
+            with self.subTest(value=value):
+                a = make_snapshot(self.tmp, f"invalid-{i}", [(BASE_UNIX, {"heartRate": 60})],
+                                  sessions, manifest, checkpoint_device=value)
+                b = make_snapshot(self.tmp, f"valid-{i}", [(BASE_UNIX, {"heartRate": 60})],
+                                  sessions, manifest, checkpoint_device="band-A-12345")
+                self.assertEqual(self._code(a, b), EXIT_FAIL)
 
     def test_one_side_missing_device_identity_inconclusive(self):
         sessions = [sleep_session(BASE_UNIX, BASE_UNIX, BASE_UNIX + 28800)]
@@ -212,8 +236,9 @@ class TestGuardianDeviceIdentity(unittest.TestCase):
         self.assertEqual(self._code(a, b), EXIT_PASS)
         report = verify(str(a), str(b))
         report_json = json.dumps(report.to_dict())
-        report_human = verify(str(a), str(b))  # placeholder; human render not tested here
+        report_human = render_human(report)
         self.assertNotIn(raw, report_json)
+        self.assertNotIn(raw, report_human)
         self.assertNotIn(raw, str(report.checks))
 
 

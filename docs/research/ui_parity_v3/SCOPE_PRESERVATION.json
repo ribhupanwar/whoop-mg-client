@@ -1,0 +1,7 @@
+{
+  "base": "b691b6aae15f76c8529c53ef4fc2ae1ae2729d79",
+  "checked_files": 178,
+  "changed_files": [],
+  "scope": "Production physiology, band protocol, recording/storage models, WatchRunCore, production Watch entry, packaging and freeze guards",
+  "evidence": "VERIFIED source equality; native behavior still requires CI"
+}

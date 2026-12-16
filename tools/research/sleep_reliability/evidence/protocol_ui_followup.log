@@ -1,0 +1,111 @@
+..........................................................................................................................................................................................................................................................................................................................................................................................................xxx..x............................................................................................................................................................................................................................................................................s............................................................................s..............................................................xxx.....................................
+----------------------------------------------------------------------
+Ran 848 tests in 54.385s
+
+OK (skipped=2, expected failures=7)
+[FAIL] D1_ALIGNMENT_BYTES_REJECTED @ inner[226:228] (frame[234:236]): independent=decoded(tail_end=7f7f) vs strap=None
+[FAIL] D2_FIXED_228_LENGTH_REJECTS_VALID_SHORT_OR_LONG @ inner[0:124] (frame[0:136]): independent=decoded(n=49) vs strap=None
+[FAIL] D3_STORED_TYPE47_WITHOUT_ALLOW_GATE @ inner[0] (frame[8]): independent(allow_stored=False)=False vs strap=True
+[PASS] D4_DROPPED_HEADER_AND_TAIL_FIELDS @ inner[2], inner[3:7], inner[7:11], inner[11:13], inner[23], inner[30:228]: independent has sequence=23940969, strap_seconds=1787823784, reserved=9, tail_len=198; MGEcgPacket omits all
+[PASS] D5_FRAMING_PY_ACCEPTS_REV2_AND_TRAILING_BYTES @ frame[1] and frame[total:]: whoop.framing.parse_frame(fmt=0x02)=rejected vs Gen5Frame.parse=rejected
+[FAIL] D6_ROUNDING_HALF_TO_EVEN_VS_AWAY_FROM_ZERO @ inner[21:23] vs R17EcgDiagnostics.variabilityCandidate: candidate=2.5: Swift .rounded() match=True vs Python round() match=False
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+
+=== Phase 1: Bounded Live HR Capture (0.1s) ===
+  TOGGLE_REALTIME_HR(1) ACK: SUCCESS
+  [HR] type40_valid=1 type40_zero=0 2a37=1 last_bpm=68 wrist_on=True
+  TOGGLE_REALTIME_HR(0) ACK: SUCCESS (diagnosis=observed)
+
+=== Phase 2: Bounded Raw IMU Capture (0.1s) ===
+  START_RAW_DATA(81) ACK: SUCCESS
+  TOGGLE_IMU_MODE(106,[1,1]) ACK: SUCCESS
+  [IMU] raw43=1 decoded43=1 rej43=0 accel_only=0 (accel=100, gyro=100, rail=0, mismatches=0) type51=0 type52=0 v21_hist=0
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+
+=== Control Probe: GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) ===
+  GET_CLOCK(11) ACK: SUCCESS
+  strap clock: {'strap_unix': 1796206895, 'payload_len': 11, 'payload_hex': '2ff10f6bb87e0000000000'}
+  GET_DATA_RANGE(34) ACK: SUCCESS
+  data range: pages_behind=200 write=84425 trim=84225 used=2461 newest_unix=1796206894
+
+=== Phase 3: Non-Destructive Historical Packet Peek (0.1s) ===
+  SEND_HISTORICAL_DATA(22) ACK: SUCCESS
+  ABORT_HISTORICAL_TRANSMITS(20) ACK: SUCCESS
+  [HIST] total_0x2F=0 versions={} meta=0 type52=0
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+
+=== Phase 2: Bounded Raw IMU Capture (0.1s) ===
+  START_RAW_DATA(81) ACK: FAILURE
+  Aborting IMU capture because START_RAW_DATA was not accepted.
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribe fd4b0003_cmd failed: RuntimeError: GATT Error: Insufficient Authentication
+  subscribe fd4b0004_evt failed: RuntimeError: GATT Error: Insufficient Authentication
+  subscribe fd4b0005_data failed: RuntimeError: GATT Error: Insufficient Authentication
+  subscribed (2): ['fd4b0007_memfault', '2a37_hr']
+  unbonded link detected -> sending CLIENT_HELLO (0x91) to establish Just-Works bond
+  post-bond subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%

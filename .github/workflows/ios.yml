@@ -2,6 +2,11 @@ name: ios
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_private_typography:
+        description: Verify the owner's licensed fonts in a disposable iPhone simulator
+        type: boolean
+        default: false
   push:
     branches: [main, ui/dsta-dashboard-polish]
     paths:
@@ -30,11 +35,12 @@ permissions:
 # Rapid pushes to main each spawn an ~8-min macOS job (billed 10x on a private
 # repo). Cancel the superseded run so only the newest commit builds an IPA.
 concurrency:
-  group: ios-${{ github.ref }}
+  group: ios-${{ github.ref }}-${{ inputs.verify_private_typography && 'private-typography' || 'public' }}
   cancel-in-progress: true
 
 jobs:
   build-test-ipa:
+    if: ${{ !inputs.verify_private_typography }}
     # Native Liquid Glass requires the iOS 26 SDK (Xcode 26+).
     runs-on: macos-15
     # Xcode 26 simulator tests and IPA archive can exceed 25 minutes on busy
@@ -44,8 +50,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_ANALYTICS: 1
+      SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Select Xcode 26 for native Liquid Glass
         uses: maxim-lobanov/setup-xcode@v1
@@ -59,38 +68,6 @@ jobs:
 
       - name: Install XcodeGen
         run: brew install xcodegen
-
-      - name: Normalize bundled Proxima Nova face metadata for iOS
-        run: |
-          set -euo pipefail
-          # Repair only the two licensed font copies with missing naming records.
-          # Source glyphs and outlines remain untouched; the original repo files
-          # are not rewritten or redistributed outside the app build.
-          python3 -m venv "$RUNNER_TEMP/strap-font-venv"
-          "$RUNNER_TEMP/strap-font-venv/bin/python" -m pip install --quiet fonttools
-          "$RUNNER_TEMP/strap-font-venv/bin/python" - <<'PY'
-          from fontTools.ttLib import TTFont
-          from pathlib import Path
-
-          for filename, style, postscript in (
-              ("proxima-nova-medium.ttf", "Medium", "ProximaNova-Medium"),
-              ("proxima-nova-semibold.ttf", "Semibold", "ProximaNova-Semibold"),
-          ):
-              path = Path("ios/Strap/Fonts") / filename
-              font = TTFont(path)
-              names = font["name"]
-              for name_id, value in (
-                  (1, "Proxima Nova"), (2, style),
-                  (4, "Proxima Nova " + style), (6, postscript),
-                  (16, "Proxima Nova"), (17, style),
-              ):
-                  names.setName(value, name_id, 3, 1, 0x409)
-                  names.setName(value, name_id, 1, 0, 0)
-              font.save(path)
-              check = TTFont(path)
-              assert check["name"].getDebugName(6) == postscript
-              print("Validated iOS font naming:", filename, postscript)
-          PY
 
       # Source artwork may be uploaded larger than Apple's required 1024x1024.
       # Normalize only the checked-out build copy, preserving the original art.
@@ -120,7 +97,7 @@ jobs:
           xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
             -destination "generic/platform=iOS Simulator" \
             -configuration Debug -derivedDataPath build \
-            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log
+            STRAP_BUILD_REVISION="$SOURCE_REVISION" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log
           exit ${PIPESTATUS[0]}
 
       - name: Archive and package SideStore-ready ad-hoc signed IPA
@@ -129,7 +106,7 @@ jobs:
           xcodebuild archive -project ios/Strap.xcodeproj -scheme Strap \
             -configuration Release -destination "generic/platform=iOS" \
             -archivePath "$RUNNER_TEMP/Strap.xcarchive" \
-            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO 2>&1 | tee archive.log
+            STRAP_BUILD_REVISION="$SOURCE_REVISION" CODE_SIGNING_ALLOWED=NO 2>&1 | tee archive.log
           code=${PIPESTATUS[0]}
           if [ "$code" -ne 0 ]; then exit "$code"; fi
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
@@ -178,49 +155,52 @@ jobs:
           /usr/bin/zip -qry STRAP-iPhone-Only.ipa Payload
           shasum -a 256 STRAP-iPhone-Only.ipa STRAP-Elite-Watch.ipa
 
-      - name: Verify licensed fonts are bundled in IPA
+      - name: Verify revision and licensed font payload inside both IPAs
         run: |
-          set -euo pipefail
-          APP="$RUNNER_TEMP/ipa/Payload/Strap.app"
-          for font in ProximaNova-Regular ProximaNova-Bold ProximaNova-Light ProximaNova-RegularIt ProximaNova-BoldIt ProximaNova-LightIt proxima-nova-medium proxima-nova-semibold DINPro-Regular DINPro-Light DINPro-Bold; do
-            if ! find "$APP" -type f -name "$font.ttf" -print -quit | grep -q .; then
-              echo "::error::Missing bundled font: $font.ttf"
-              exit 1
-            fi
-          done
-          echo "All eleven licensed fonts are present in the IPA payload"
-
-      - name: Verify release metadata inside IPA
-        run: |
-          python3 - "$RUNNER_TEMP/ipa/STRAP-iPhone-Only.ipa" "$GITHUB_SHA" <<'PY'
+          python3 - "$RUNNER_TEMP/ipa" "$SOURCE_REVISION" <<'PY'
           import plistlib
           import sys
           import zipfile
+          from pathlib import Path
+          from scripts.prepare_private_typography import FACES
 
-          path, expected_revision = sys.argv[1:]
+          directory, revision = sys.argv[1:]
           app = "Payload/Strap.app/"
-          with zipfile.ZipFile(path) as ipa:
-              info = plistlib.loads(ipa.read(app + "Info.plist"))
-              names = set(ipa.namelist())
-              fonts = info.get("UIAppFonts", [])
-              checks = {
-                  "bundle identifier": info.get("CFBundleIdentifier") == "com.ribhupanwar.strap",
-                  "source revision": info.get("StrapBuildRevision") == expected_revision,
-                  "release version": bool(info.get("CFBundleShortVersionString") and info.get("CFBundleVersion")),
-                  "Bluetooth background mode": "bluetooth-central" in info.get("UIBackgroundModes", []),
-                  "live activity entitlement support": info.get("NSSupportsLiveActivities") is True,
-                  "steps WidgetKit extension": app + "PlugIns/StrapWorkoutWidget.appex/Info.plist" in names,
-                  "permission usage descriptions": all(
-                      info.get(key) for key in ("NSBluetoothAlwaysUsageDescription",
-                                              "NSHealthShareUsageDescription", "NSHealthUpdateUsageDescription")
-                  ),
-                  "font registration": len(fonts) == len(set(fonts)) == 11 and all(app + font in names for font in fonts),
-              }
-              invalid = [name for name, passed in checks.items() if not passed]
-              if invalid:
-                  raise SystemExit("Invalid IPA metadata: " + ", ".join(invalid))
-              print(f"STRAP version {info['CFBundleShortVersionString']} build {info['CFBundleVersion']}")
-              print(f"Source revision {info['StrapBuildRevision']}")
+          watch = app + "Watch/StrapWatch.app/Info.plist"
+          staging = Path("ios/PrivateFontResources")
+          expected_fonts = {app + f"PrivateFontResources/{face}.ttf" for face in FACES}
+          for name, includes_watch in (("STRAP-iPhone-Only.ipa", False), ("STRAP-Elite-Watch.ipa", True)):
+              with zipfile.ZipFile(Path(directory) / name) as ipa:
+                  info = plistlib.loads(ipa.read(app + "Info.plist"))
+                  names = set(ipa.namelist())
+                  checks = {
+                      "bundle identifier": info.get("CFBundleIdentifier") == "com.ribhupanwar.strap",
+                      "source revision": info.get("StrapBuildRevision") == revision,
+                      "release version": bool(info.get("CFBundleShortVersionString") and info.get("CFBundleVersion")),
+                      "Bluetooth background mode": "bluetooth-central" in info.get("UIBackgroundModes", []),
+                      "history background mode": "processing" in info.get("UIBackgroundModes", []),
+                      "history task identifier": "com.ribhupanwar.strap.history-sync" in
+                          info.get("BGTaskSchedulerPermittedIdentifiers", []),
+                      "live activity support": info.get("NSSupportsLiveActivities") is True,
+                      "steps widget": app + "PlugIns/StrapWorkoutWidget.appex/Info.plist" in names,
+                      "Watch companion layout": (watch in names) == includes_watch,
+                      "permission usage descriptions": all(
+                          info.get(key) for key in ("NSBluetoothAlwaysUsageDescription",
+                                                  "NSHealthShareUsageDescription", "NSHealthUpdateUsageDescription")
+                      ),
+                      "no embedded IPA": not any(file.lower().endswith(".ipa") for file in names),
+                      "only approved font resources": expected_fonts == {
+                          file for file in names if file.lower().endswith((".ttf", ".otf"))
+                      },
+                      "original font files": all(
+                          file in names and ipa.read(file) == (staging / Path(file).name).read_bytes()
+                          for file in expected_fonts
+                      ),
+                  }
+                  invalid = [key for key, passed in checks.items() if not passed]
+                  if invalid:
+                      raise SystemExit(f"Invalid {name} metadata: " + ", ".join(invalid))
+                  print(f"{name} source revision {info['StrapBuildRevision']}")
           PY
 
       - name: Verify packaged HealthKit entitlement
@@ -310,7 +290,8 @@ jobs:
             -configuration Debug -derivedDataPath build \
             -resultBundlePath "$RUNNER_TEMP/TestResults.xcresult" \
             -parallel-testing-enabled NO \
-            STRAP_BUILD_REVISION="$GITHUB_SHA" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
+            -skip-testing:StrapUITests/VisualCaptureTests \
+            STRAP_BUILD_REVISION="$SOURCE_REVISION" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log
           exit ${PIPESTATUS[0]}
 
       # Native screenshots are intentionally excluded from the IPA delivery job.
@@ -353,10 +334,13 @@ jobs:
           retention-days: 14
 
   build-test-watch:
+    if: ${{ !inputs.verify_private_typography }}
     runs-on: macos-15
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           # macos-15 ships a matching 26.2 Watch simulator runtime.
@@ -437,3 +421,31 @@ jobs:
             watch-simulator-candidate.txt
             ${{ runner.temp }}/WatchTestResults.xcresult
           if-no-files-found: ignore
+
+  verify-private-typography:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_private_typography && github.actor == github.repository_owner }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Generate the simulator-only project
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          sips -z 1024 1024 ios/Strap/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png >/dev/null
+          (cd ios && xcodegen generate --spec project.private.yml)
+      - name: Verify the original faces through CoreText and UIKit
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
+            -destination 'platform=iOS Simulator,name=iPhone 17 Pro,OS=26.2' \
+            -derivedDataPath "$RUNNER_TEMP/PrivateTypographyBuild" \
+            -parallel-testing-enabled NO \
+            -only-testing:StrapTests/TypographyTests/testAppBundleRegistersEveryLicensedFaceInCoreTextAndUIKit \
+            CODE_SIGNING_ALLOWED=NO test

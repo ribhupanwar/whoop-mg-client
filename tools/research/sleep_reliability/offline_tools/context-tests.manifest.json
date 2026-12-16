@@ -1,0 +1,20 @@
+{
+  "command": [
+    "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python3",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "tests",
+    "-p",
+    "test_sleep_export*.py",
+    "-v"
+  ],
+  "exit_code": 0,
+  "source_sha256": {
+    "tools/analyze_sleep_export.py": "0046f1aa2045d97d3e2244196f2a26b60266cdc134a8060f46aef33f5f8285a3",
+    "tests/test_sleep_export_context.py": "19dceb4f0e5b99b27476442da9b4c0157d0da300b5074b81217c056ee645a552",
+    "tests/test_sleep_export_audit.py": "726a7f03db0555ba0a464acd2bfe2feb3b81ce2a3ddd0d7e11fd3c0b832bf123"
+  },
+  "scope": "Python standard-library unit and CLI tests; synthetic CSVs only"
+}
